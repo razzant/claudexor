@@ -17,7 +17,10 @@ extension AppModel {
         if existing.phase.isTerminal && task.phase.isActive { return existing }
         // Locally-hydrated payloads the summary never re-sends.
         if !existing.activity.isEmpty { task.activity = existing.activity }
-        if !existing.diff.isEmpty { task.diff = existing.diff }
+        if !existing.diff.isEmpty {
+            task.diff = existing.diff
+            task.diffConnectionIdentity = existing.diffConnectionIdentity
+        }
         if !existing.findings.isEmpty { task.findings = existing.findings }
         task.reviewVerdict = existing.reviewVerdict
         if !existing.plan.isEmpty { task.plan = existing.plan }
@@ -25,11 +28,26 @@ extension AppModel {
         // Earlier assistant text rides only the addressed detail, never a list summary.
         task.earlierAnswerText = existing.earlierAnswerText
         task.earlierAnswerNote = existing.earlierAnswerNote
+        // A list row can add diagnostic references (e.g. a delivery receipt),
+        // but it cannot replace the inventory vouched for by an addressed read.
+        // The read and its inventory move together, only for the same run.
+        if (existing.resolvedRunId ?? existing.id) == summary.runId {
+            task.addressedDetail = existing.addressedDetail
+        }
         task.capturedArtifactPaths = existing.capturedArtifactPaths
         task.primaryOutputPath = existing.primaryOutputPath
         task.primaryOutputTruncated = existing.primaryOutputTruncated
-        task.diagnosticText = existing.diagnosticText ?? task.diagnosticText
-        if task.artifactPaths.isEmpty { task.artifactPaths = existing.artifactPaths }
+        // Keep the richer detail across routine refreshes, but do not retain
+        // an older cause when the summary actually supplies a new one.
+        if summary.failure.map({ sameDiagnosticCause($0, existing.failureRecord) }) != false {
+            task.diagnosticText = existing.diagnosticText ?? task.diagnosticText
+        }
+        if let proof = task.addressedDetail, !proof.failed, proof.phase == task.phase {
+            var seen = Set(existing.artifactPaths)
+            task.artifactPaths = existing.artifactPaths + task.artifactPaths.filter { seen.insert($0).inserted }
+        } else if task.artifactPaths.isEmpty {
+            task.artifactPaths = existing.artifactPaths
+        }
         // Carry hydrated questions only while the daemon still says the run waits on
         // the user; otherwise an answered/timed-out interaction would resurrect on
         // every list refresh.
@@ -81,5 +99,11 @@ extension AppModel {
             task.revertable = existing.revertable
         }
         return task
+    }
+
+    private static func sameDiagnosticCause(_ fresh: RunFailureInfo, _ old: RunFailureInfo?) -> Bool {
+        fresh.phase == old?.phase && fresh.category == old?.category && fresh.code == old?.code
+            && fresh.harnessId == old?.harnessId && fresh.attemptId == old?.attemptId
+            && fresh.safeMessage == old?.safeMessage
     }
 }

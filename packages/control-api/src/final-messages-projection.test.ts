@@ -71,15 +71,19 @@ const final = (seq: number, text: string) =>
   });
 
 /**
- * A finished Ask run. `recorded` is what its terminal settled: "document" (the
+ * A finished run. `recorded` is what its terminal settled: "document" (the
  * producer's pointer), a typed gap, or "legacy" (an older engine recorded none).
  */
-function finishedRun(report: string, recorded: "document" | "legacy" | FinalMessagesOutcome) {
+function finishedRun(
+  report: string,
+  recorded: "document" | "legacy" | FinalMessagesOutcome,
+  mode: "ask" | "agent" = "ask",
+) {
   const runDir = mkdtempSync(join(tmpdir(), "cx-final-messages-api-"));
   roots.push(runDir);
   mkdirSync(join(runDir, "final"));
-  writeFileSync(join(runDir, "final/answer.md"), `# Answer\n\n${ACK}\n`);
-  const events = [event(1, "run.created", { mode: "ask" }), final(2, report), final(3, ACK)];
+  if (mode === "ask") writeFileSync(join(runDir, "final/answer.md"), `# Answer\n\n${ACK}\n`);
+  const events = [event(1, "run.created", { mode }), final(2, report), final(3, ACK)];
   const pointer = writeFinalMessages(runDir, "run-fm", { events, malformed: 0 });
   const outcome = recorded === "document" ? pointer : recorded === "legacy" ? null : recorded;
   const terminal = event(4, "run.completed", {
@@ -94,7 +98,7 @@ function finishedRun(report: string, recorded: "document" | "legacy" | FinalMess
     taskId: "task-fm",
     state: "succeeded",
     runDir,
-    params: { mode: "ask", scope: { kind: "project", root: runDir }, prompt: "fixture" },
+    params: { mode, scope: { kind: "project", root: runDir }, prompt: "fixture" },
   };
   const append = (row: RunEvent) => appendFileSync(path, `${JSON.stringify(row)}\n`);
   return { runDir, record, pointer, append };
@@ -256,6 +260,16 @@ describe("final-messages discovery and bytes over HTTP", () => {
             description: expect.stringContaining("earlier assistant text"),
           },
           {
+            name: "patchReferenceOnly",
+            location: "query",
+            required: false,
+            repeatable: false,
+            enum: ["true", "false"],
+            schemaRef: null,
+            description:
+              "Return a reference instead of inline text for a patch primary output. Omission or false keeps the original run detail.",
+          },
+          {
             name: "x-claudexor-capabilities",
             location: "header",
             required: false,
@@ -267,7 +281,7 @@ describe("final-messages discovery and bytes over HTTP", () => {
         ],
       });
       const readAs620 = releasedRunReader("ControlRunDetail");
-      for (const suffix of ["", "?includeFinalMessages=false"]) {
+      for (const suffix of ["", "?includeFinalMessages=false", "?patchReferenceOnly=true"]) {
         const res = await get("/runs/run-fm" + suffix);
         expect(res.status).toBe(200);
         const plain = await res.json();
@@ -281,6 +295,9 @@ describe("final-messages discovery and bytes over HTTP", () => {
       expect(readAs620(detail)).toBe(false);
       const outcome = ControlRunDetail.parse(detail).finalMessages;
       expect(outcome).toEqual(pointer);
+      const both = await get("/runs/run-fm?includeFinalMessages=true&patchReferenceOnly=true");
+      expect(both.status).toBe(200);
+      expect(await both.json()).toEqual(detail);
       if (!outcome || outcome.state === "unavailable") throw new Error("Expected a saved document");
       expect(pointer).toMatchObject({ state: "partial", count: 2, throughEventSeq: 3 });
       const artifact = `/runs/run-fm/artifacts/${outcome.path}`;
@@ -319,6 +336,90 @@ describe("final-messages discovery and bytes over HTTP", () => {
       });
       const malformed = await get("/runs/run-fm?includeFinalMessages=notes");
       expect(malformed.status).toBe(400);
+    });
+  });
+
+  it("projects only the patch reference when asked; plain and explicit artifact reads stay intact", async () => {
+    const r = finishedRun("Earlier note.", "document", "agent");
+    const path = "final/patch.diff";
+    const text =
+      "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-before\n+after🙂\n";
+    writeFileSync(join(r.runDir, path), text);
+    await withRunApi(r.record, async (get) => {
+      const base = "/runs/run-fm";
+      const read = async (suffix: string) => {
+        const res = await get(base + suffix);
+        expect(res.status).toBe(200);
+        return ControlRunDetail.parse(await res.json());
+      };
+      const reference = await read("?patchReferenceOnly=true");
+      expect(reference).not.toHaveProperty("finalMessages");
+      expect(reference.primaryOutput).toEqual({
+        kind: "patch",
+        path,
+        text: null,
+        bytes: Buffer.byteLength(text),
+        truncated: true,
+      });
+      expect(reference.artifacts).toContainEqual(expect.objectContaining({ path }));
+      const both = await read("?includeFinalMessages=true&patchReferenceOnly=true");
+      expect(both.primaryOutput).toEqual(reference.primaryOutput);
+      expect(both.finalMessages).toEqual(r.pointer);
+      const plain = await read("");
+      expect(plain.primaryOutput).toMatchObject({ kind: "patch", path, text });
+      expect(await read("?patchReferenceOnly=false")).toEqual(plain);
+      expect(reference.summary.outputReadyState).toBe(plain.summary.outputReadyState);
+      expect(releasedRunReader("ControlRunDetail")(plain)).toBe(true);
+      for (const invalid of [
+        "?patchReferenceOnly=1",
+        "?patchReferenceOnly=true&patchReferenceOnly=false",
+      ]) {
+        expect((await get(base + invalid)).status).toBe(400);
+      }
+      const artifact = await get(`${base}/artifacts/${path}`);
+      expect(artifact.status).toBe(200);
+      expect(Buffer.from(await artifact.arrayBuffer())).toEqual(Buffer.from(text));
+    });
+  });
+});
+
+describe("a patch reference beside the earlier-output option in one addressed read", () => {
+  const BOTH =
+    "?includeFinalMessages=true&includeEarlierAssistantOutput=true&patchReferenceOnly=true";
+  const EARLIER = "Earlier report A, said before the background check finished.\n";
+  // The orchestrator's own status shape, as events.jsonl stores it (#787).
+  const status = (payload: Record<string, true>) =>
+    event(9, "harness.event", {
+      type: "status",
+      title: "Earlier assistant text",
+      text: "",
+      payload,
+    });
+
+  it("returns only the patch reference with both options; the explicit read serves the patch", async () => {
+    const r = finishedRun("Earlier note.", "document", "agent");
+    const path = "final/patch.diff";
+    const text = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n";
+    writeFileSync(join(r.runDir, path), text);
+    writeFileSync(join(r.runDir, "final/earlier-assistant-output.md"), EARLIER);
+    r.append(status({ earlier_assistant_output_saved: true }));
+    await withRunApi(r.record, async (get) => {
+      const res = await get("/runs/run-fm" + BOTH);
+      expect(res.status).toBe(200);
+      const both = ControlRunDetail.parse(await res.json());
+      expect(both.primaryOutput).toEqual({
+        kind: "patch",
+        path,
+        text: null,
+        bytes: Buffer.byteLength(text),
+        truncated: true,
+      });
+      expect(both.finalMessages).toEqual(r.pointer);
+      const plain = ControlRunDetail.parse(await (await get("/runs/run-fm")).json());
+      expect(plain.primaryOutput).toMatchObject({ kind: "patch", path, text });
+      const artifact = await get(`/runs/run-fm/artifacts/${path}`);
+      expect(artifact.status).toBe(200);
+      expect(Buffer.from(await artifact.arrayBuffer())).toEqual(Buffer.from(text));
     });
   });
 });

@@ -49,10 +49,38 @@ import ClaudexorKit
     }
 
     func navigate(to id: String, anchor: UnitPoint) {
+        cancelChangesReveal()
         navigationY = nil
         navigationTarget = id
         navigationAnchor = anchor
         navigationRevision += 1
+    }
+
+    private var pendingChangesReveal: (turnID: String, token: UUID)?
+    nonisolated static let changesViewport = "conversation-viewport"
+    nonisolated static let changesContent = "conversation-content"
+
+    func requestChangesReveal(_ turnID: String) -> UUID {
+        let token = UUID()
+        pendingChangesReveal = (turnID, token)
+        return token
+    }
+
+    func cancelChangesReveal(_ token: UUID? = nil) {
+        if token == nil || pendingChangesReveal?.token == token { pendingChangesReveal = nil }
+    }
+
+    func isChangesRevealPending(_ token: UUID) -> Bool { pendingChangesReveal?.token == token }
+
+    /// This comes from the first actual diff row's laid-out frame, not from
+    /// the async response, nor from a nested ID outside scrollTargetLayout.
+    func changesLaidOut(_ token: UUID, frame: CGRect, contentY: CGFloat) {
+        guard let request = pendingChangesReveal, request.token == token,
+              mountedIDs.contains(request.turnID), frame.height > 0, viewportHeight > 0 else { return }
+        pendingChangesReveal = nil
+        guard frame.minY < 0 || frame.maxY > viewportHeight else { return }
+        viewport = .reading(anchor: request.turnID)
+        navigate(toY: max(0, contentY - Theme.Spacing.md))
     }
 
     func navigate(toY y: CGFloat) {
@@ -133,7 +161,8 @@ struct ConversationFeed: View {
                         TurnCard(turn: turn.turnInfo, target: model.turnStartTarget(
                             locationID: history.locationID, thread: thread),
                             routingOptions: routingOptions,
-                            executionRoot: ThreadWorkspacePanel.executionRoot(for: thread), historyRow: turn)
+                            executionRoot: ThreadWorkspacePanel.executionRoot(for: thread), historyRow: turn,
+                            isChangesRevealPending: state.isChangesRevealPending)
                             .conversationMeasure().padding(.bottom, Theme.Spacing.md).id(turn.id)
                     }
                     Color.clear.frame(height: 0).id(state.markerID(for: turn.id, bottom: true))
@@ -145,8 +174,9 @@ struct ConversationFeed: View {
                         .frame(maxWidth: .infinity).padding(.bottom, Theme.Spacing.md)
                 } else if history.header?.sessions.isEmpty == false { sessions }
                 Color.clear.frame(height: 1).id(state.markerID(for: ConversationFeedState.bottomID))
-            }
+            }.coordinateSpace(name: ConversationFeedState.changesContent)
         }
+        .coordinateSpace(name: ConversationFeedState.changesViewport)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(state.follows ? .bottom : .top, for: .sizeChanges)
         .defaultScrollAnchor(.top, for: .alignment)

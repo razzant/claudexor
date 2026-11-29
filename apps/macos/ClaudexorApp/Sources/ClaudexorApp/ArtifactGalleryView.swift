@@ -22,6 +22,8 @@ struct ArtifactGalleryView: View {
     /// images read their bytes only there; nil (no tree, or a delegated thread's
     /// missing workspace) shows none rather than the project's same-named files.
     var executionRoot: String? = nil
+    /// Set by the workspace's explicit route filter, never inferred from run count.
+    var savedImagesRunID: String? = nil
     /// D15: identity-keyed load slot — switching the run set shows loading/empty,
     /// never the previous set's artifact list.
     @State private var slot = PayloadSlot<[RunArtifact]>()
@@ -51,12 +53,14 @@ struct ArtifactGalleryView: View {
         locationID: ExecutionLocationID = .local,
         runIds: [String],
         produced: Bool = false,
-        executionRoot: String? = nil
+        executionRoot: String? = nil,
+        savedImagesRunID: String? = nil
     ) {
         self.locationID = locationID
         self.runIds = runIds
         self.produced = produced
         self.executionRoot = executionRoot
+        self.savedImagesRunID = savedImagesRunID
     }
 
     private var plane: PayloadPlane { produced ? .produced : .run }
@@ -98,9 +102,17 @@ struct ArtifactGalleryView: View {
     /// touched, same canonical scope gate as inline chat previews.
     private var runChangedImages: [ChangedImage] {
         guard produced else { return [] }
+        // Register the same observable replacement signal the addressed readers and
+        // the saved-image selection use: `remoteClients` is not observed, so a
+        // replaced SSH client is otherwise invisible here and the PREVIOUS
+        // connection's changed images would keep rendering after a reconnect.
+        _ = model.detailReadConnection(at: locationID)
+        let client = model.gateway(for: locationID)
         return Self.changedImages(
-            runs: runIds.compactMap { id in
-                model.task(id, at: locationID).map { (id, $0.diff.map(\.path)) }
+            runs: runIds.compactMap { id -> (id: String, diffPaths: [String])? in
+                guard let run = model.task(id, at: locationID),
+                      run.diffBelongs(to: client) else { return nil }
+                return (id: id, diffPaths: run.diff.map(\.path))
             },
             executionRoot: executionRoot,
             locationID: locationID)
@@ -153,8 +165,21 @@ struct ArtifactGalleryView: View {
             .compactMap { ScopedInlineImage.scopedImagePath($0, roots: [root]) }
     }
 
+    /// The explicitly selected terminal run's saved-image source, or nil. Hoisted
+    /// so the empty-state copy below can scope itself to LIVE outputs whenever a
+    /// saved section is mounted (never a contradictory "No project outputs yet").
+    private var savedSource: SavedRunImagesSource? {
+        guard produced else { return nil }
+        return SavedRunImagesSource.selected(
+            savedImagesRunID, runIDs: runIds, at: locationID, in: model)
+    }
+
     var body: some View {
         ScrollView {
+            if let source = savedSource {
+                ArtifactGallerySavedImages(source: source).id(source.identity)
+                Divider()
+            }
             if !runChangedImages.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                     Label("Images this run changed", systemImage: "photo.badge.checkmark")
@@ -199,7 +224,9 @@ struct ArtifactGalleryView: View {
                     .frame(maxWidth: .infinity).padding(Theme.Spacing.xl)
             } else if displayArtifacts.isEmpty && runChangedImages.isEmpty {
                 Text(produced
-                     ? "No project outputs yet — files the run writes into the project's artifacts/ folder (and any images its diff touches) show up here."
+                     ? (savedSource != nil
+                        ? "No live project outputs yet — the run's saved copies appear above when available."
+                        : "No project outputs yet — files the run writes into the project's artifacts/ folder (and any images its diff touches) show up here.")
                      : "No artifacts produced yet — files appear here as the run finishes its output.")
                     .font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(Theme.Spacing.xl)
@@ -345,12 +372,13 @@ struct ArtifactGalleryView: View {
 
 // MARK: - Image card (large thumbnail)
 
-private struct ArtifactImageCard: View {
+struct ArtifactImageCard: View {
     @Environment(AppModel.self) private var model
     let locationID: ExecutionLocationID
     let runId: String
     let art: ArtifactInfo
     var produced: Bool = false
+    var savedSource: SavedRunImagesSource? = nil
     /// D15 identity-keyed image slot: a card reused for a different run/path never
     /// shows the previous file's bytes. `DecodedImage` boxes the actor crossing.
     @State private var imageSlot = PayloadSlot<DecodedImage>()
@@ -371,12 +399,16 @@ private struct ArtifactImageCard: View {
         Button {
             Task {
                 do {
-                    previewRequest = try await stagedArtifactPreview(
-                        model: model,
-                        locationID: locationID,
-                        runId: runId,
-                        path: art.path,
-                        produced: produced, mime: art.mime)
+                    if let savedSource {
+                        let data = try await savedSource.bytes(for: art, in: model)
+                        previewRequest = try makeStagedArtifactPreview(data,
+                            task: model.task(runId, at: locationID), path: art.path, mime: art.mime)
+                    } else {
+                        previewRequest = try await stagedArtifactPreview(model: model, locationID: locationID,
+                            runId: runId, path: art.path, produced: produced, mime: art.mime)
+                    }
+                } catch is CancellationError {
+                    // Selection or gateway retired; no preview remains to show.
                 } catch {
                     previewFailed = true
                 }
@@ -427,11 +459,15 @@ private struct ArtifactImageCard: View {
         let id = identity
         imageSlot.begin(id)
         guard imageSlot.state.value == nil else { return }
-        let data = produced
-            ? await model.producedBytes(
-                runId: runId, path: art.path, locationID: locationID)
-            : await model.artifactBytes(
-                runId: runId, path: art.path, locationID: locationID)
+        let data: Data?
+        if let savedSource {
+            data = try? await savedSource.bytes(for: art, in: model)
+        } else {
+            data = produced
+                ? await model.producedBytes(runId: runId, path: art.path, locationID: locationID)
+                : await model.artifactBytes(runId: runId, path: art.path, locationID: locationID)
+        }
+        guard !Task.isCancelled else { return }
         guard let data else {
             imageSlot.commit(.failed(.offline), for: id)
             return
@@ -439,11 +475,13 @@ private struct ArtifactImageCard: View {
         // W3.7: the SAME bounded decode as inline chat previews, OFF the main
         // actor — a gallery of full-resolution screenshots must not full-decode
         // in `body`'s task.
-        let key =
-            "\(locationID.rawValue)|\(runId)|\(produced ? "produced" : "run")|\(art.path)"
+        let connection = savedSource?.identity.connectionID?.uuidString ?? ""
+        let key = "\(locationID.rawValue)|\(runId)|\(produced ? "produced" : "run")|\(art.path)|\(connection)"
         let decoded = await Task.detached(priority: .userInitiated) {
             DecodedImage(image: ScopedInlineImage.boundedPreview(data: data, cacheKey: key))
         }.value
+        guard !Task.isCancelled else { return }
+        if let savedSource, (try? savedSource.checkCurrent(in: model)) == nil { return }
         if decoded.image != nil {
             imageSlot.commit(.loaded(decoded), for: id)
         } else {
@@ -454,6 +492,21 @@ private struct ArtifactImageCard: View {
 
 // MARK: - Document row (compact: name, size, one-line preview)
 
+/// A run's patch and its sealed copies are read only when their row is
+/// pressed: the final patch, and each reviewer packet's
+/// `reviews/<attempt>-reviewers/evidence/DIFF.patch`, which carries the same
+/// run diff. Mounting such a row (scrolling, a thread switch with Evidence
+/// open) neither fetches nor stages the body. Other text rows, including the
+/// reviewer packet's neighbouring files, keep their one-line preview. The
+/// produced plane is the project's own files, not a run diff.
+enum ArtifactPatchCopy {
+    static func isRunPatch(_ path: String) -> Bool {
+        if path == RunChangesFacts.patch { return true }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        return parts.count >= 3 && parts.first == "reviews" && parts.last == "DIFF.patch"
+    }
+}
+
 private struct ArtifactRow: View {
     @Environment(AppModel.self) private var model
     let locationID: ExecutionLocationID
@@ -461,23 +514,18 @@ private struct ArtifactRow: View {
     let art: ArtifactInfo
     var produced: Bool = false
 
-    /// One identity-keyed snapshot feeds both the row and its immediately
-    /// presented loading/error/content sheet; a click never duplicates its fetch.
-    @State private var previewSlot = PayloadSlot<SafeFilePreviewRequest>()
-    @State private var showPreview = false
+    @State private var preview = ArtifactRowPreview()
 
     private var category: ArtifactCategory { ArtifactCategory.of(mime: art.mime, path: art.path) }
     private var isText: Bool { category == .text }
-    private var identity: PayloadIdentity {
-        PayloadIdentity(
-            runId: "\(locationID.rawValue)|\(runId)",
-            plane: produced ? .produced : .run,
-            path: art.path)
+    private var request: ArtifactRowPreview.Request {
+        .init(locationID: locationID, runID: runId, path: art.path, mime: art.mime, produced: produced)
     }
     private var fileName: String { (art.path as NSString).lastPathComponent }
 
     var body: some View {
-        Button(action: tap) {
+        @Bindable var preview = preview
+        Button(action: preview.buttonAction(for: request, in: model)) {
             HStack(spacing: Theme.Spacing.sm) {
                 Image(systemName: glyph).font(.body).foregroundStyle(.secondary)
                     .frame(width: 22)
@@ -499,10 +547,11 @@ private struct ArtifactRow: View {
         }
         .buttonStyle(.plain)
         .help("\(art.path) — preview")
-        .task(id: identity) { if isText { await loadPreview() } }
-        .sheet(isPresented: $showPreview) {
-            ArtifactPreviewSheet(state: previewSlot.state, path: art.path) {
-                Task { await loadPreview(force: true) }
+        .accessibilityIdentifier("artifact-preview:\(art.path)")
+        .task(id: request.identity) { await preview.prefetch(request, in: model) }
+        .sheet(isPresented: $preview.isPresented) {
+            ArtifactPreviewSheet(state: preview.slot.state, path: art.path) {
+                Task { await preview.load(request, in: model, force: true) }
             }
         }
     }
@@ -521,14 +570,15 @@ private struct ArtifactRow: View {
 
     /// The first non-blank line of the loaded text, bounded — the row preview.
     private var previewLine: String? {
-        switch previewSlot.state {
+        switch preview.slot.state {
         case .loaded(let request):
             guard let text = request.source?.text else { return nil }
             let line = text.split(whereSeparator: \.isNewline)
                 .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             return line.map { String($0.prefix(140)) } ?? "(blank)"
         case .empty: return "(empty file)"
-        case .loading, .idle: return "Loading…"
+        case .loading: return "Loading…"
+        case .idle: return request.prefetchesText ? "Loading…" : nil
         case .failed: return nil
         }
     }
@@ -542,27 +592,5 @@ private struct ArtifactRow: View {
         }
         if art.mime == "application/pdf" { return "doc.richtext" }
         return "doc"
-    }
-
-    private func tap() {
-        showPreview = true
-        Task { await loadPreview() }
-    }
-
-    private func loadPreview(force: Bool = false) async {
-        let id = identity
-        if force { previewSlot = PayloadSlot<SafeFilePreviewRequest>() }
-        if previewSlot.identity == id, previewSlot.state != .idle { return }
-        previewSlot.begin(id)
-        do {
-            let request = try await stagedArtifactPreview(
-                model: model, locationID: locationID, runId: runId,
-                path: art.path, produced: produced, mime: art.mime)
-            previewSlot.commit(.loaded(request), for: id)
-        } catch {
-            let reason = error as? PayloadError
-                ?? .notRenderable("\(art.path): The file could not be staged for preview. Try again.")
-            previewSlot.commit(.failed(reason), for: id)
-        }
     }
 }

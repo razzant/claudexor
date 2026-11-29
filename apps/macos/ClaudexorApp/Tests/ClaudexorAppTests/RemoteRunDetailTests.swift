@@ -75,7 +75,7 @@ import Testing
         let requests = RemoteRunDetailCounter()
         RemoteRunDetailURLProtocol.handler = { request in
             guard request.url?.path == "/v2/runs/run-speaks",
-                  request.url?.query == "includeEarlierAssistantOutput=true" else {
+                  request.url?.query == "includeEarlierAssistantOutput=true&patchReferenceOnly=true" else {
                 throw RemoteRunDetailError.badRequest // No implicit full-artifact fetch.
             }
             // The old route tolerates the unknown query and returns its normal answer.
@@ -114,8 +114,8 @@ import Testing
                 let list = #"{"runs":[{"runId":"run-local","state":"succeeded","mode":"ask","outputReadyState":"ready"}]}"#
                 return (response(for: request), Data(list.utf8), 0)
             }
-            let addressed = query == "includeEarlierAssistantOutput=true"
-            guard request.url?.path == "/v2/runs/run-local", addressed || query.isEmpty else {
+            let addressed = query == "includeEarlierAssistantOutput=true&patchReferenceOnly=true"
+            guard request.url?.path == "/v2/runs/run-local", addressed || query == "patchReferenceOnly=true" else {
                 throw RemoteRunDetailError.badRequest
             }
             queries.append(query)
@@ -128,13 +128,13 @@ import Testing
 
         // An ordinary view (Evidence, Changes) hydrates the run without earlier text.
         await model.ensureRunDetail("run-local")
-        #expect(queries.values == [""])
+        #expect(queries.values == ["patchReferenceOnly=true"])
         #expect(model.task("run-local")?.answerText == "Accepted text.")
         #expect(model.task("run-local")?.earlierAnswerText == nil)
 
         // Opening the run's detail is not satisfied by that cached plain load.
         await model.ensureAddressedRunDetail("run-local", locationID: .local)
-        #expect(queries.values == ["", "includeEarlierAssistantOutput=true"])
+        #expect(queries.values == ["patchReferenceOnly=true", "includeEarlierAssistantOutput=true&patchReferenceOnly=true"])
         let earlier = "## Earlier assistant text (not the accepted final)\n\nInitial swatch report."
         #expect(model.task("run-local")?.earlierAnswerText == earlier)
         #expect(model.task("run-local")?.earlierAnswerNote == nil)
@@ -150,7 +150,7 @@ import Testing
         // A later milestone load of the addressed run is itself authoritative.
         state.append("gap")
         await model.loadRunDetail("run-local")
-        #expect(queries.values.last == "includeEarlierAssistantOutput=true")
+        #expect(queries.values.last == "includeEarlierAssistantOutput=true&patchReferenceOnly=true")
         let task = try #require(model.task("run-local"))
         #expect(task.earlierAnswerText == nil)
         #expect(task.earlierAnswerNote
@@ -166,14 +166,14 @@ import Testing
         let queries = RemoteRunDetailRecorder()
         RemoteRunDetailURLProtocol.handler = { request in
             queries.append(request.url?.query ?? "")
-            let earlier = request.url?.query == "includeEarlierAssistantOutput=true"
+            let earlier = request.url?.query == "includeEarlierAssistantOutput=true&patchReferenceOnly=true"
                 ? ###","earlierAssistantOutput":{"path":"final/earlier-assistant-output.md","text":"Initial swatch report.","bytes":22,"truncated":false}"### : ""
             let body = #"{"summary":{"runId":"run-local","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false\#(earlier)},"lastSeq":4}"#
             return (response(for: request), Data(body.utf8), 0)
         }
         await model.ensureRunDetail("run-local")
         #expect(await model.loadRunDetail("run-local", locationID: .local))
-        #expect(queries.values == ["", "includeEarlierAssistantOutput=true"])
+        #expect(queries.values == ["patchReferenceOnly=true", "includeEarlierAssistantOutput=true&patchReferenceOnly=true"])
         #expect(model.task("run-local")?.earlierAnswerText == "Initial swatch report.")
         #expect(model.task("run-local")?.answerText == "Accepted text.")
     }
@@ -190,7 +190,7 @@ import Testing
                 return (response(for: request, status: 404), Data("{}".utf8), 0)
             }
             queries.append(request.url?.query ?? "")
-            let earlier = request.url?.query == "includeEarlierAssistantOutput=true"
+            let earlier = request.url?.query == "includeEarlierAssistantOutput=true&patchReferenceOnly=true"
                 ? ###","earlierAssistantOutput":{"path":"final/earlier-assistant-output.md","text":"Initial swatch report.","bytes":22,"truncated":false}"### : ""
             let body = #"{"summary":{"runId":"run-local","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false\#(earlier)},"lastSeq":4}"#
             return (response(for: request), Data(body.utf8), 0)
@@ -202,12 +202,12 @@ import Testing
         ]
         for (label, boundary) in boundaries {
             await model.ensureAddressedRunDetail("run-local", locationID: .local)
-            #expect(queries.last == "includeEarlierAssistantOutput=true", "\(label)")
+            #expect(queries.last == "includeEarlierAssistantOutput=true&patchReferenceOnly=true", "\(label)")
             #expect(model.addressedRunDetails["run-local"] == true, "\(label)")
             await boundary()
             #expect(model.addressedRunDetails.isEmpty, "\(label)")
             await model.loadRunDetail("run-local")
-            #expect(queries.last == "", "\(label)")
+            #expect(queries.last == "patchReferenceOnly=true", "\(label)")
             #expect(model.addressedRunDetails.isEmpty, "\(label)")
             // The plain read keeps the view it was shown beside the same answer.
             #expect(model.task("run-local")?.earlierAnswerText == "Initial swatch report.", "\(label)")
@@ -223,7 +223,7 @@ import Testing
             case ("/v2/runs", nil):
                 let list = #"{"runs":[{"runId":"run-remote","state":"succeeded","mode":"ask","outputReadyState":"ready"}]}"#
                 return (response(for: request), Data(list.utf8), 0)
-            case ("/v2/runs/run-remote", "includeEarlierAssistantOutput=true"):
+            case ("/v2/runs/run-remote", "includeEarlierAssistantOutput=true&patchReferenceOnly=true"):
                 let body = #"{"summary":{"runId":"run-remote","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false,"earlierAssistantOutputUnavailable":"publication_failed"},"lastSeq":5}"#
                 return (response(for: request), Data(body.utf8), 0)
             default:
@@ -288,7 +288,7 @@ import Testing
         #expect(model.task("mock-run-0") == nil && model.hydratedRunDetails.contains("mock-run-0"))
         model.route = .task("mock-run-0")
         await reopen()
-        #expect(reads.values == Array(repeating: "includeEarlierAssistantOutput=true", count: 2))
+        #expect(reads.values == Array(repeating: "includeEarlierAssistantOutput=true&patchReferenceOnly=true", count: 2))
         #expect(model.task("mock-run-0")?.earlierAnswerText == "Initial swatch report.")
         // Control: a selection that no longer names the run authorizes no insertion.
         model.route = .threads
@@ -319,7 +319,7 @@ import Testing
         let reads = RemoteRunDetailRecorder()
         RemoteRunDetailURLProtocol.handler = { request in
             switch (request.url?.path, request.url?.query) {
-            case ("/v2/runs/mock-run-0", nil):
+            case ("/v2/runs/mock-run-0", "patchReferenceOnly=true"):
                 reads.append("parent")
                 let body = #"{"summary":{"runId":"mock-run-0","state":"succeeded","mode":"agent"},"children":[{"runId":"run-child","state":"succeeded","mode":"ask","delegatedFromRunId":"mock-run-0"}],"lastSeq":6}"#
                 return (response(for: request), Data(body.utf8), 0)
@@ -343,11 +343,11 @@ import Testing
         let summary = try #require(model.task(child))
         try #require(model.workspaceRunIDs.contains(child) && summary.delegatedFromRunId == "mock-run-0")
         try #require(summary.earlierAnswerText == nil && summary.answerText == nil)
-        try #require(reads.values == ["includeEarlierAssistantOutput=true", "parent"])
+        try #require(reads.values == ["includeEarlierAssistantOutput=true&patchReferenceOnly=true", "parent"])
 
         model.route = .task(child)
         for _ in 0..<2 { await model.ensureAddressedRunDetail(child, locationID: .local) }
-        #expect(reads.values == ["includeEarlierAssistantOutput=true", "parent", "includeEarlierAssistantOutput=true"])
+        #expect(reads.values == ["includeEarlierAssistantOutput=true&patchReferenceOnly=true", "parent", "includeEarlierAssistantOutput=true&patchReferenceOnly=true"])
         #expect(model.task(child)?.earlierAnswerText == "Initial swatch report.")
         #expect(model.task(child)?.answerText == "Accepted text.")
     }
@@ -505,7 +505,7 @@ private func select(_ source: HistoryTestSource, in model: AppModel, at location
     model.selectedExecutionLocation = location
     model.selectedThreadId = source.detail.thread.id
     model.selectedHistory = try? source.store(location: location, loaded: true)
-    model.workspaceHistoryVisible = true
+    model.inspectorPresented = true
     model.selectedThreadDetail = source.detail
     model.route = .task(id)
 }
@@ -517,7 +517,7 @@ private func familyFixture(_ request: URLRequest) throws -> (HTTPURLResponse, Da
         let rows = (0..<200).map { #"{"runId":"run-new-\#($0)","state":"succeeded","mode":"ask"}"# }
         return (response(for: request), Data(#"{"runs":[\#(rows.joined(separator: ","))]}"#.utf8), 0)
     }
-    guard path.hasPrefix("/v2/runs/"), request.url?.query == "includeEarlierAssistantOutput=true" else {
+    guard path.hasPrefix("/v2/runs/"), request.url?.query == "includeEarlierAssistantOutput=true&patchReferenceOnly=true" else {
         throw RemoteRunDetailError.badRequest
     }
     let id = String(path.dropFirst("/v2/runs/".count))

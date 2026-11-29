@@ -11,6 +11,7 @@ struct RunEvidenceView: View {
     @Environment(AppModel.self) private var model
     let locationID: ExecutionLocationID
     let task: TaskRun
+    let detailPhase: WorkspaceRunDetailReads.Phase
 
     @State private var actionError: String?
     @State private var retrying = false
@@ -63,7 +64,7 @@ struct RunEvidenceView: View {
                     ? "The SwiftPM development build has no bundled CLI; copy the run id instead."
                     : "Copy a directly runnable command using the full run id.")
                 Button {
-                    copyDiagnostics(task)
+                    copyToPasteboard(Self.diagnosticsCopyText(task, detailPhase: detailPhase))
                 } label: {
                     Label("Copy Summary", systemImage: "doc.on.doc")
                 }
@@ -150,7 +151,7 @@ struct RunEvidenceView: View {
             if let actionError {
                 Text(actionError).font(.caption).foregroundStyle(Theme.status(.negative)).textSelection(.enabled)
             }
-            if let error = task.engineError, !error.isEmpty {
+            if let error = Self.presentedEngineError(task, detailPhase: detailPhase) {
                 Panel(padding: Theme.Spacing.md) {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
@@ -159,7 +160,8 @@ struct RunEvidenceView: View {
                 }
             }
             Panel {
-                Text(task.diagnosticText ?? "Diagnostics are not loaded yet. Refresh this run or reconnect the engine.")
+                Text(Self.presentedDiagnostics(task, detailPhase: detailPhase)
+                    ?? "Diagnostics are not loaded yet. Refresh this run or reconnect the engine.")
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -234,9 +236,30 @@ struct RunEvidenceView: View {
         .frame(width: 560)
     }
 
-    /// The Copy Diagnostics text: the run's identity, then the same diagnostics the
-    /// panel above shows (`diagnosticText`).
-    static func diagnosticsCopyText(_ task: TaskRun) -> String {
+    /// A blocked reader (e.g. offline) offers Retry but does not prove a new
+    /// detail read failed or that an error from the earlier row is current.
+    static func diagnosticReadPhase(_ phase: WorkspaceRunDetailReads.Phase,
+                                    hasCurrentFailure: Bool) -> WorkspaceRunDetailReads.Phase {
+        phase == .failed && !hasCurrentFailure ? .idle : phase
+    }
+
+    /// Do not claim a carried summary describes a new phase, connection or opening.
+    /// A current failed detail read can still report its own error directly.
+    static func presentedDiagnostics(_ task: TaskRun, detailPhase: WorkspaceRunDetailReads.Phase) -> String? {
+        guard let text = task.diagnosticText else { return nil }
+        if detailPhase == .loaded || (detailPhase == .failed && text == task.engineError) { return text }
+        return "Last available diagnostics (not confirmed for the current run state).\n\n\(text)"
+    }
+
+    private static func presentedEngineError(_ task: TaskRun, detailPhase: WorkspaceRunDetailReads.Phase) -> String? {
+        guard let error = task.engineError, !error.isEmpty else { return nil }
+        if detailPhase == .loaded || detailPhase == .failed { return error }
+        return "Last available engine error (not confirmed for the current run state).\n\n\(error)"
+    }
+
+    /// A standalone snapshot may already come from a completed detail read;
+    /// a mounted workspace always passes its current addressed read state.
+    static func diagnosticsCopyText(_ task: TaskRun, detailPhase: WorkspaceRunDetailReads.Phase = .loaded) -> String {
         var text = [
             "run: \(task.id)",
             "mode: \(task.mode.apiValue)",
@@ -244,13 +267,13 @@ struct RunEvidenceView: View {
             "project: \(task.project)",
         ].joined(separator: "\n")
         if let runDir = task.runDir { text += "\nrunDir: \(runDir)" }
-        if let engineError = task.engineError { text += "\n\n# Engine Error\n\(engineError)" }
-        if let diagnostics = task.diagnosticText { text += "\n\n# Diagnostics\n\(diagnostics)" }
+        if let error = presentedEngineError(task, detailPhase: detailPhase) {
+            text += "\n\n# Engine Error\n\(error)"
+        }
+        if let diagnostics = presentedDiagnostics(task, detailPhase: detailPhase) {
+            text += "\n\n# Diagnostics\n\(diagnostics)"
+        }
         return text
-    }
-
-    private func copyDiagnostics(_ task: TaskRun) {
-        copyToPasteboard(Self.diagnosticsCopyText(task))
     }
 
     private func copyToPasteboard(_ text: String) {

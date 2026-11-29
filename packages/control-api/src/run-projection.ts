@@ -142,7 +142,11 @@ function ancestorFacts(runDir: string) {
 }
 
 /** Run detail passes its folded event facts, which also add continuity receipts. */
-export function summarizeRun(rec: DaemonRunRecord, facts?: RunEventFacts): ControlRunSummary {
+export function summarizeRun(
+  rec: DaemonRunRecord,
+  facts?: RunEventFacts,
+  primaryOptions?: { patchReferenceOnly: boolean },
+): ControlRunSummary {
   const p = paramsRecord(rec);
   const project = projectMetadata(rec);
   // safeParse everywhere: one malformed job record (e.g. an old/foreign mode id)
@@ -255,6 +259,7 @@ export function summarizeRun(rec: DaemonRunRecord, facts?: RunEventFacts): Contr
       parsedMode.success ? parsedMode.data : null,
       failure,
       terminalFacts.runFacts,
+      primaryOptions,
     ),
     toolWarningsTotal: telemetry?.tool_warnings_total ?? 0,
     result: controlRunResult(rec),
@@ -282,10 +287,12 @@ export function detailFor(
     retentionProblem,
     includeFinalMessages,
     includeEarlierAssistantOutput,
+    patchReferenceOnly,
   }: {
     retentionProblem?: string | null;
     includeFinalMessages?: boolean | undefined;
     includeEarlierAssistantOutput?: boolean | undefined;
+    patchReferenceOnly?: boolean | undefined;
   } = {},
 ): ControlRunDetail {
   // Capture the resume fence before projection. Events arriving during queued
@@ -303,7 +310,9 @@ export function detailFor(
   // fallback, plan progress, continuity). The bulk worker keeps a run's folded
   // prefix between requests, so a repeated detail parses only appended lines.
   const facts = readRunEventFacts(rec);
-  const summary = summarizeRun(rec, facts);
+  // Use the same bounded read for ready-state and output within this projection.
+  const primaryOptions = { patchReferenceOnly: patchReferenceOnly === true };
+  const summary = summarizeRun(rec, facts, primaryOptions);
   // applyEligibility is non-null exactly when the run has an applyable patch —
   // the authoritative "something to apply" banner signal (a convergence patch
   // may carry kind:patch with no meta.result_kind, so result.kind alone would
@@ -346,6 +355,7 @@ export function detailFor(
     primaryOutput: retentionProblem
       ? { kind: "diagnostic", path: "events.jsonl", text: retentionProblem }
       : primaryOutput(rec, summary.mode, failure, runFacts, {
+          ...primaryOptions,
           includeEarlierAssistantOutput,
           earlierAssistantOutputFact: facts.earlierAssistantOutputFact,
         }),

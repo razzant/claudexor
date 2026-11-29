@@ -7,12 +7,51 @@ import FoundationNetworking
 /// GatewayClient core (complexity ratchet) so the strict-decode / honest-empty
 /// fixes live with their own small, testable owner.
 extension GatewayClient {
+    /// Narrow consumer of the existing run-detail route. Missing artifact
+    /// metadata is not an explicit empty list. Do not decode or retain inline
+    /// answers, timeline entries or unrelated evidence for a Changes read.
+    public struct RunChangesDetail: Decodable, Sendable {
+        public let summary: RunSummary
+        public let artifacts: [ArtifactInfo]
+        /// Narrow retention projection ONLY: the exact diagnostic tombstone the
+        /// control API emits once retention reclaims a run
+        /// (`primaryOutput {kind:"diagnostic", path:"tombstone.yaml"}`). It never
+        /// decodes or retains the tombstone's raw text or any other primary output.
+        private let primaryOutput: PrimaryOutput?
+        private struct PrimaryOutput: Decodable, Sendable {
+            let kind: String
+            let path: String
+        }
+        /// True only for that exact diagnostic tombstone — retention removed this
+        /// run's artifacts, so a saved-image listing is a permanent absence, not a
+        /// transient failure. Any other/absent primary output reads false.
+        public var artifactsExpiredByRetention: Bool {
+            primaryOutput?.kind == "diagnostic" && primaryOutput?.path == "tombstone.yaml"
+        }
+    }
+
+    public func runChangesDetail(runId: String) async throws -> RunChangesDetail {
+        try Self.decoder.decode(RunChangesDetail.self,
+            from: await runDetailData(runId: runId, patchReferenceOnly: true))
+    }
+
     public func artifactText(runId: String, path: String) async throws -> String {
-        let escaped = path.split(separator: "/").map { part in
-            String(part).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(part)
-        }.joined(separator: "/")
-        let req = request("runs/\(runId)/artifacts/\(escaped)", method: "GET")
-        let (data, resp) = try await session.data(for: req)
+        try await readArtifactText(runId: runId, path: path, bypassCache: false)
+    }
+
+    /// Used by explicit Changes reads; keep raw patch bytes out of URLCache
+    /// while still letting the full tab retain its parsed diff model.
+    public func uncachedArtifactText(runId: String, path: String) async throws -> String {
+        try await readArtifactText(runId: runId, path: path, bypassCache: true)
+    }
+
+    private func readArtifactText(runId: String, path: String, bypassCache: Bool) async throws -> String {
+        // Pass the path RAW: `request` appends it via `appendingPathComponent`,
+        // which performs the ONE percent-encoding. Pre-encoding here was encoded
+        // a second time (`%20` → `%2520`), so a space-named file resolved to the
+        // wrong name and a literal `%20` in a name was double-escaped.
+        let req = request("runs/\(runId)/artifacts/\(path)", method: "GET")
+        let (data, resp) = try await session.data(for: bypassCache ? uncachedEvidenceRequest(req) : req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw GatewayError.http(status: status, body: String(decoding: data, as: UTF8.self))
@@ -45,10 +84,9 @@ extension GatewayClient {
     }
 
     public func artifactData(runId: String, path: String) async throws -> Data {
-        let escaped = path.split(separator: "/").map { part in
-            String(part).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(part)
-        }.joined(separator: "/")
-        let req = request("runs/\(runId)/artifacts/\(escaped)", method: "GET")
+        // Raw path; `request`/`appendingPathComponent` does the single encoding
+        // (see readArtifactText). Same mechanism for direct and SSH gateways.
+        let req = request("runs/\(runId)/artifacts/\(path)", method: "GET")
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
@@ -74,10 +112,9 @@ extension GatewayClient {
     }
 
     public func producedData(runId: String, path: String) async throws -> Data {
-        let escaped = path.split(separator: "/").map { part in
-            String(part).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(part)
-        }.joined(separator: "/")
-        let req = request("runs/\(runId)/produced/\(escaped)", method: "GET")
+        // Raw path; `request`/`appendingPathComponent` does the single encoding
+        // (see readArtifactText). Same mechanism for direct and SSH gateways.
+        let req = request("runs/\(runId)/produced/\(path)", method: "GET")
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? -1

@@ -5,12 +5,17 @@ struct HistoryEvidenceNotice: View {
     let row: ThreadHistoryTurn
     let locationID: ExecutionLocationID
 
+    /// A patch primary has its own explicit readers; it is not a saved answer.
+    static func offersSavedAnswer(_ output: ThreadHistoryOutput) -> Bool {
+        output.kind != "patch" && (output.truncated || output.text == nil)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             if row.primaryOutputStatus == "not_retained" {
                 Text("The saved answer is no longer retained.")
                     .help("Run retention no longer provides the saved answer or its artifact address.")
-            } else if let output = row.primaryOutput, output.truncated || output.text == nil,
+            } else if let output = row.primaryOutput, Self.offersSavedAnswer(output),
                       let runID = row.runId {
                 Text("Answer preview is limited. Open the saved output for the full text.")
                 HistoryArtifactButton(title: "Open saved output", runID: runID,

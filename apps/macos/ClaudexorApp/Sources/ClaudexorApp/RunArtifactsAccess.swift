@@ -113,6 +113,31 @@ extension AppModel {
 /// the artifact PATH (round-3 #2) so the failure view names the exact file, never
 /// a bare basename or a generic "engine offline" blob. Pure + testable — no network.
 enum ArtifactFetchError {
+    enum NotFound { case run, artifact, unknown }
+
+    /// Both run lookup and artifact lookup use the same HTTP 404. Match the
+    /// exact producer messages in the normalized problem or the older `error`
+    /// envelope; a generic/proxy 404 is not evidence that the patch is absent.
+    static func notFound(body: String) -> NotFound {
+        struct Body: Decodable {
+            let code: String?
+            let message: String?
+            let error: String?
+        }
+        guard let decoded = try? JSONDecoder().decode(Body.self, from: Data(body.utf8)) else { return .unknown }
+        let message: String?
+        switch (decoded.code, decoded.message, decoded.error) {
+        case ("http_404", let normalized?, nil): message = normalized
+        case (nil, nil, let legacy?): message = legacy
+        default: return .unknown
+        }
+        switch message {
+        case "no such run": return .run
+        case "no such artifact": return .artifact
+        default: return .unknown
+        }
+    }
+
     /// The engine was unreachable (or the error was not a recognizable HTTP
     /// status) for THIS file — carries the path so the failure view + Retry name
     /// the exact artifact (round-3 #2).
@@ -126,11 +151,14 @@ enum ArtifactFetchError {
         case .http(let status, let body):
             switch status {
             case 409: return .notRenderable("\(path): \(sensitiveRefusalMessage(body: body))")
+            case 410:
+                if let expired = retentionExpiredMessage(body: body, path: path) { return .notRenderable(expired) }
+                return offline(path: path)
             case 413:
                 // #535: an exact result too large to render as one patch is a typed
                 // absence of the VIEW (it stays applyable and revertable).
                 if let unrendered = unrenderedPatchMessage(body: body) { return .notRenderable(unrendered) }
-                return .notRenderable("\(path): Too large to preview here — open it from the run folder.")
+                return .notRenderable(oversizeArtifactMessage(path: path))
             default: return offline(path: path)
             }
         case .decoding:
@@ -158,22 +186,65 @@ enum ArtifactFetchError {
     /// daemon never emits) falls back generically.
     /// The engine's typed `patch_view_unavailable` 413 (#535) as one honest line;
     /// nil for any other body (an ordinary oversize artifact).
+    ///
+    /// Wire shape: the daemon funnels every >=400 JSON body through
+    /// `controlProblemError` → `problemBody` (packages/control-api/src/
+    /// problem-response.ts, daemon-server.ts), which moves the producer's
+    /// non-reserved top-level fields (`reason`, `estimatedBytes`, `inventory`)
+    /// INTO `context` and keeps `code` top-level. Read the nested context first;
+    /// keep the historical top-level shape as a compatibility fallback for older
+    /// engines and the recorded fixtures. Neither shape promises a re-read: the
+    /// view is a typed absence, Apply/Revert still work, the run folder holds the
+    /// exact bytes.
     static func unrenderedPatchMessage(body: String) -> String? {
         struct Body: Decodable {
             struct Inventory: Decodable { var changedFiles: Int? }
+            struct Context: Decodable {
+                var reason: String?
+                var estimatedBytes: Int?
+                var inventory: Inventory?
+            }
             var code: String?
             var reason: String?
             var estimatedBytes: Int?
             var inventory: Inventory?
+            var context: Context?
         }
         guard let decoded = body.data(using: .utf8).flatMap({ try? JSONDecoder().decode(Body.self, from: $0) }),
               decoded.code == "patch_view_unavailable"
         else { return nil }
-        let files = decoded.inventory?.changedFiles.map { "\($0) changed file\($0 == 1 ? "" : "s"); " } ?? ""
-        let lead = decoded.reason == "render_failed"
+        let reason = decoded.context?.reason ?? decoded.reason
+        let inventory = decoded.context?.inventory ?? decoded.inventory
+        let files = inventory?.changedFiles.map { "\($0) changed file\($0 == 1 ? "" : "s"); " } ?? ""
+        let lead = reason == "render_failed"
             ? "The patch for these changes could not be rendered"
             : "These changes are too large to show as one patch"
         return "\(lead) (\(files)kept exactly). Apply and Revert still work; open the run folder to inspect the files."
+    }
+
+    /// The engine's typed `run_expired_by_retention` 410: retention reclaimed
+    /// the run's artifacts. Permanent (a re-read gets the same answer), so it
+    /// names the file and the reason instead of offering Retry. Nil for any
+    /// other 410 body. Reads the normalized problem (`context.deleted_at`) and
+    /// the producer's top-level shape.
+    static func retentionExpiredMessage(body: String, path: String) -> String? {
+        struct Body: Decodable {
+            struct Context: Decodable { var deleted_at: String? }
+            var code: String?
+            var deleted_at: String?
+            var context: Context?
+        }
+        guard let decoded = body.data(using: .utf8).flatMap({ try? JSONDecoder().decode(Body.self, from: $0) }),
+              decoded.code == "run_expired_by_retention" else { return nil }
+        let when = (decoded.context?.deleted_at ?? decoded.deleted_at).map { " on \($0)" } ?? ""
+        return "\(path) is no longer available: retention removed this run's artifacts\(when)."
+    }
+
+    /// An ordinary oversize artifact (the text reader's 4 MiB cap / binary cap):
+    /// a typed, permanent absence of the VIEW, never a retryable transport
+    /// failure and never the daemon's raw host path. The exact bytes stay on disk.
+    static func oversizeArtifactMessage(path: String) -> String {
+        "\(path) is too large to preview here. Open the run folder for the exact bytes."
     }
 
     static func sensitiveRefusalMessage(body: String) -> String {

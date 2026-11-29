@@ -244,6 +244,30 @@ pnpm test
 - Check the inline per-turn review/diff surfaces and other dense content (in the
   run inspector and on turn cards) do not force the whole app window to a wide
   fixed minimum.
+- Check a turn's Changes on the latest and on an older turn: the first changed
+  lines come into view under the matching answer, the composer keeps its draft
+  and width, and "Open full changes" reaches the last line of the last file of
+  that run, even if it was already open in Evidence. Scroll during a delayed
+  load and close another: neither may pull the viewport back. A collapsed
+  preview makes no requests; a disclosed list-only row with HTTP 500 offers
+  Retry, then shows its own patch without reading legacy answer artifacts.
+- After a relaunch, open an old Cursor Ask's receipt: Run details shows the early
+  and the final answer from one detail read and no patch read. With Evidence
+  open, switch to a one-run thread: nothing expands or reads. A reviewer
+  `reviews/*/evidence/DIFF.patch` row reads only when pressed while its
+  neighbouring summary previews; a full-tab 413 keeps Apply/Revert, no Retry.
+- Check the quick look's footer on a patch with four or more omitted files: it
+  names at most the first three and says the complete list opens via "Open full
+  changes"; that transition reaches the fourth file and every unclipped line.
+  A typed `patch_view_unavailable` 413 (nested context), a plain 4 MiB text-cap
+  413, malformed UTF-8 and a non-diff body each show their own reason with NO
+  Retry and no raw host path; a rename/metadata-only or error outcome clears the
+  pending reveal instead of waiting for a geometry that never arrives.
+- Check quoted and spaced paths render their real names: a git C-quoted
+  non-ASCII header (`"a/\303\251.txt"`), an unquoted path containing spaces
+  (`a/my file.txt b/my file.txt`), a rename, a delete, and a plain GNU
+  `diff -ruN` document all project the correct path; hunk content that looks
+  like a `---`/`+++` header stays content.
 - Check budget cap editing uses validated currency input fields, not sliders.
 - Check completed runs show Outcome/answer first, running runs show Timeline,
   and failures without output show Diagnostics.

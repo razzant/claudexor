@@ -3279,7 +3279,7 @@ struct AppModelRefreshTests {
         }
 
         await model.openThread("thread-wrong")
-        model.workspaceHistoryVisible = true
+        model.inspectorPresented = true
         await model.loadWorkspaceHistory()
         await model.ensureRunDetail("run-parent", insertingIfMissing: true)
 
@@ -3307,7 +3307,7 @@ struct AppModelRefreshTests {
         model.selectedThreadId = thread.id
         model.selectedThreadDetail = ThreadDetailResponse(
             thread: thread, sessions: [], turns: [turn])
-        model.workspaceHistoryVisible = true
+        model.inspectorPresented = true
         AppRequestStubURLProtocol.handler = { request in
             guard request.url?.path == "/v2/runs/run-child-projected" else {
                 throw AppRefreshTestError.badRequest
@@ -3991,7 +3991,7 @@ struct AppModelRefreshTests {
     }
 
     @MainActor
-    @Test func oversizedDiffReturnsVisibleFailureInsteadOfPerpetualLoading() async {
+    @Test func oversizedDiffReturnsPermanentAbsenceInsteadOfPerpetualLoading() async {
         defer { AppRequestStubURLProtocol.handler = nil }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppRequestStubURLProtocol.self]
@@ -4018,13 +4018,11 @@ struct AppModelRefreshTests {
 
         let outcome = await model.loadRunDiff("run-large-diff")
 
-        guard case .failed(let message) = outcome else {
-            Issue.record("expected a visible diff load failure")
+        guard case .tooLarge(let message) = outcome else {
+            Issue.record("expected a permanent text-cap absence, without Retry")
             return
         }
-        #expect(message.contains("413"))
-        // Round-3 #2: the failure names the artifact PATH, not just a run id.
-        #expect(message.contains("final/patch.diff"))
+        #expect(message == "final/patch.diff is too large to preview here. Open the run folder for the exact bytes.")
         #expect(model.liveTasks[0].hasPatchArtifact)
     }
 

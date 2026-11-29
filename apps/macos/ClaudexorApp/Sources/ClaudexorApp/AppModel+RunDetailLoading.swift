@@ -9,7 +9,7 @@ extension AppModel {
     /// Unlike milestone `loadRunDetail`, overlapping callers do not request a
     /// trailing second snapshot.
     func ensureRunDetail(_ id: String, insertingIfMissing: Bool = false) async {
-        if hydratedRunDetails.contains(id) { return }
+        if hydratedRunDetails.contains(id), !insertingIfMissing || task(id, at: .local) != nil { return }
         if let inFlight = runDetailLoads[id] {
             await inFlight.value
             return
@@ -19,24 +19,37 @@ extension AppModel {
 
     /// The explicitly opened run detail. A remote load always asks for earlier
     /// assistant text. A local run is first addressed (`addressedRunDetails`
-    /// key), so this and later milestone loads ask for it too; the value records
-    /// that the last successful load carried it, so a cached plain hydration
-    /// never stands in; nor do markers for a row a list refresh has since
-    /// removed. A load that started plain is joined, then followed.
+    /// key), so this and later milestone loads ask for it too. Only the row's
+    /// own proof of an addressed read on the current client, open and phase
+    /// stands in: neither a cached plain hydration, nor markers that survived a
+    /// soft reconnect, nor a row a list refresh rebuilt. A load in flight is
+    /// joined without asking for a trailing snapshot, then checked again.
     func ensureAddressedRunDetail(
         _ id: String,
         locationID: ExecutionLocationID,
         insertingIfMissing: Bool = false
     ) async {
+        guard !Task.isCancelled, selectedExecutionLocation == locationID,
+              let admitted = gateway(for: locationID),
+              !holdsAddressedRunDetail(id, at: locationID) else { return }
         guard locationID == .local else {
-            await loadRunDetail(id, locationID: locationID)
+            await loadRunDetail(id, locationID: locationID, joiningExisting: true)
             return
         }
+        let connection = connectionGeneration, thread = threadLoadGeneration
         addressRunDetail(id)
-        if runDetailLoads[id] != nil { await loadRunDetail(id, insertingIfMissing: insertingIfMissing) }
-        if hydratedRunDetails.contains(id), addressedRunDetails[id] == true,
-           liveTasks.contains(where: { $0.id == id }) { return }
-        await loadRunDetail(id, insertingIfMissing: insertingIfMissing)
+        if let inFlight = runDetailLoads[id] {
+            await inFlight.value
+            // A plain head read may settle after the opener has left. It
+            // cannot authorize another GET in someone else's thread open.
+            guard !Task.isCancelled, selectedExecutionLocation == .local, client === admitted,
+                  connectionGeneration == connection, threadLoadGeneration == thread,
+                  addressedRunDetails[id] != nil else { return }
+            // An addressed success OR failure settles this phase. Only a
+            // plain or older-phase result needs a separate addressed read.
+            if currentAddressedRunDetail(id, at: .local) != nil { return }
+        }
+        await loadRunDetail(id, insertingIfMissing: insertingIfMissing, requestTrailing: false)
     }
 
     func addressRunDetail(_ id: String) {
@@ -46,9 +59,9 @@ extension AppModel {
     /// Milestone refreshes coalesce concurrent triggers into one lead plus at
     /// most one trailing snapshot. A UUID token prevents an old connection's
     /// completion from clearing a new same-run request after reconnect.
-    func loadRunDetail(_ id: String, insertingIfMissing: Bool = false) async {
+    func loadRunDetail(_ id: String, insertingIfMissing: Bool = false, requestTrailing: Bool = true) async {
         if let inFlight = runDetailLoads[id] {
-            if runDetailAcceptingTrailing.contains(id) { runDetailTrailing.insert(id) }
+            if requestTrailing, runDetailAcceptingTrailing.contains(id) { runDetailTrailing.insert(id) }
             await inFlight.value
             return
         }
@@ -78,7 +91,7 @@ extension AppModel {
     }
 
     func selectedThreadAuthorizesColdRun(_ runId: String) -> Bool {
-        if workspaceHistoryVisible, selectedThreadDetail?.thread.id == selectedThreadId,
+        if inspectorPresented, selectedThreadDetail?.thread.id == selectedThreadId,
            selectedThreadDetail?.turns.contains(where: {
                $0.runId == runId || ($0.run?.delegatedChildRunIds ?? []).contains(runId)
            }) == true { return true }
@@ -109,12 +122,14 @@ extension AppModel {
         client: GatewayClient,
         runId: String
     ) async -> String? {
+        // Both an inline legacy patch and a reference-only patch are a known
+        // output: neither is prose or a reason to probe legacy answer files.
+        if detail.primaryOutput?.kind == "patch" { return nil }
         if let primary = detail.primaryOutput,
            let text = primary.text,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            guard primary.kind != "patch",
-                  primary.kind != "diagnostic",
+            guard primary.kind != "diagnostic",
                   detail.summary.outputReadyState != "diagnostic" || primary.kind == "report"
             else { return nil }
             if detail.summary.outputReadyState == "diagnostic" { return text }

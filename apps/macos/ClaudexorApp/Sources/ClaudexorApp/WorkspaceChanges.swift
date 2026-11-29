@@ -11,19 +11,17 @@ import ClaudexorKit
 // instead, never twice (D42).
 
 struct WorkspaceChangesView: View {
-    let locationID: ExecutionLocationID
-    let threadId: String
+    let scope: WorkspaceChangesScope
     let isolated: Bool
     let runIds: [String]
-    /// True when scoped to a single selected receipt (adds that run's apply/revert).
-    let filtered: Bool
+    let opensScopedRun: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             // The thread-cumulative apply (isolated threads) rides the whole-thread
             // view; when filtered to one run its own apply/revert takes over.
-            if isolated && !filtered {
-                Panel(padding: 0) { ApplyThreadBar(threadId: threadId) }
+            if isolated && scope.runID == nil {
+                Panel(padding: 0) { ApplyThreadBar(threadId: scope.threadID) }
             }
             if runIds.isEmpty {
                 EmptyStateView(
@@ -32,28 +30,46 @@ struct WorkspaceChangesView: View {
                     systemImage: "plusminus.circle")
             } else {
                 ForEach(runIds, id: \.self) { runId in
-                    RunDiffSection(
-                        locationID: locationID,
-                        runId: runId,
-                        showActions: filtered)
+                    WorkspaceRunChanges(scope: scope, runID: runId, opensOnDemand: opensScopedRun)
                 }
             }
         }
     }
 }
 
-/// One run's diff section inside the Changes tab. Loads the run's patch into an
-/// identity-keyed slot (D15 — a run switch never paints another run's diff) and,
-/// when the panel is scoped to this run, renders its server-eligibility gated
-/// Apply / Revert (item f).
-struct RunDiffSection: View {
+/// List cold runs honestly, without treating unrequested content as empty.
+/// The scoped run's Apply / Revert follow the server facts of its detail read,
+/// which opening the run already made; they never wait for the patch text.
+private struct WorkspaceRunChanges: View {
+    let scope: WorkspaceChangesScope
+    let runID: String
+    let opensOnDemand: Bool
+    @State private var opened = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            if opensOnDemand || opened {
+                RunDiffSection(scope: scope, runId: runID)
+            } else {
+                SectionLabel("Run \(String(runID.suffix(6)))", systemImage: "plusminus.circle")
+                Button("Show changes") { opened = true }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .accessibilityLabel("Show changes for run \(String(runID.suffix(6)))")
+            }
+            if scope.runID == runID {
+                RunChangeActions(locationID: scope.locationID, runId: runID)
+            }
+        }
+    }
+}
+
+/// The scoped run's server-eligibility gated Apply / Revert (item f). Apply is
+/// HIDDEN unless the server says the run is eligible; a decision-flow run
+/// applies from its chat receipt instead, never twice (D42).
+struct RunChangeActions: View {
     @Environment(AppModel.self) private var model
     let locationID: ExecutionLocationID
     let runId: String
-    /// True when this is the single selected receipt (show apply/revert).
-    let showActions: Bool
-
-    @State private var diffSlot = PayloadSlot<[DiffFile]>()
     @State private var actionError: String?
     @State private var applied = false
     @State private var reverting = false
@@ -71,87 +87,13 @@ struct RunDiffSection: View {
     /// can be applied now, it is still `not_applied` (INV-093: a CLI apply/revert
     /// projected onto the list summary retires the affordance even if the
     /// detail-only eligibility is stale), and it is not a decision-flow run.
+    /// Nil eligibility is no patch or not loaded, not permission to infer apply.
     private var canApply: Bool {
         !isDecisionFlow && run?.applyEligibility?.eligible == true
             && run?.applyState == "not_applied" && !applied
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            header
-            diffBody
-            if showActions { actions }
-        }
-        // Lifecycle phase is part of the invalidation (QA-069): an active run with
-        // no captured final patch is PENDING, and must transition to a terminal
-        // state once the run finishes even if `hasPatchArtifact` stays false. The
-        // key carries the FULL `phase.rawValue`, not just `isTerminal`: a lost
-        // stream `running → unknown` leaves BOTH non-terminal, so keying on
-        // terminality alone never re-runs the loader and strands the slot in
-        // `.loading` (an indefinite bare spinner with no reason, no Retry).
-        .task(id: Self.diffLoadKey(
-            locationID: locationID,
-            runId: runId,
-            hasPatchArtifact: run?.hasPatchArtifact == true,
-                                   phase: run?.phase)) { await loadDiff() }
-        // A scoped run needs its detail (eligibility/revertable) to gate apply.
-        .task(id: showActions ? runId : "") {
-            if showActions, let run, run.applyEligibility == nil || run.isLive {
-                if locationID == .local {
-                    await model.ensureRunDetail(runId)
-                } else {
-                    await model.loadRunDetail(runId, locationID: locationID)
-                }
-            }
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: Theme.Spacing.sm) {
-            SectionLabel("Run \(String(runId.suffix(6)))", systemImage: "plusminus.circle")
-            if case .loaded(let files) = diffSlot.state, !files.isEmpty {
-                let adds = files.reduce(0) { $0 + $1.added }
-                let dels = files.reduce(0) { $0 + $1.removed }
-                Text("\(files.count) file\(files.count == 1 ? "" : "s") · +\(adds) −\(dels)")
-                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-            }
-            Spacer()
-        }
-    }
-
-    @ViewBuilder private var diffBody: some View {
-        switch diffSlot.state {
-        case .loaded(let files):
-            DiffView(files: files)
-        case .failed(let error):
-            Panel {
-                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                    Label(error.message, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Theme.status(.caution))
-                    Button("Retry") { Task { await loadDiff() } }
-                        .buttonStyle(.bordered).controlSize(.small)
-                }
-            }
-        case .empty:
-            Text("No changes in this run.")
-                .font(.caption).foregroundStyle(.secondary)
-        case .idle, .loading:
-            // QA-069: an active run has no final patch yet — say so honestly
-            // instead of borrowing the terminal "No changes" copy. The final diff
-            // is finalization output; its absence mid-run is not a no-change fact.
-            if run?.phase.isActive == true {
-                HStack(spacing: Theme.Spacing.sm) {
-                    ProgressView().controlSize(.small)
-                    Text("Changes will appear after the run captures its final patch.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            } else {
-                ProgressView().controlSize(.small)
-            }
-        }
-    }
-
-    @ViewBuilder private var actions: some View {
         if let run {
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 if applied {
@@ -200,52 +142,209 @@ struct RunDiffSection: View {
             }
         }
     }
+}
 
-    private func loadDiff() async {
-        let id = PayloadIdentity(
-            runId: "\(locationID.rawValue)|\(runId)",
-            plane: .diff)
-        diffSlot.begin(id)
-        if locationID == .local, model.task(runId, at: locationID) == nil {
-            await model.ensureRunDetail(runId, insertingIfMissing: true)
+/// One run's diff section inside the Changes tab. Loads the run's patch into an
+/// identity-keyed slot (D15 — a run switch never paints another run's diff).
+/// When the panel is scoped to this run it first joins the workspace's shared
+/// addressed detail read. Full Changes can cache files until the client at
+/// this location changes.
+struct RunDiffSection: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.workspaceRunDetailReads) private var panelReads
+    let scope: WorkspaceChangesScope
+    let runId: String
+
+    @State private var diffSlot = PayloadSlot<[DiffFile]>()
+    @State private var retryRevision = 0
+    @State private var automaticReadKey: String?
+    @State private var terminalWithoutPatch = false
+    @State private var pendingPatchFactsKey: String?
+    /// A reader mounted outside the workspace panel keeps its own join.
+    @State private var ownReads = WorkspaceRunDetailReads()
+
+    private var locationID: ExecutionLocationID { scope.locationID }
+    /// The scoped run's section owns the detail read behind its facts.
+    private var ownsRunDetail: Bool { scope.runID == runId }
+    private var waitingForPatch: Bool { pendingPatchFactsKey != nil }
+    private var run: TaskRun? { model.task(runId, at: locationID) }
+    private var reads: WorkspaceRunDetailReads { panelReads ?? ownReads }
+    /// The row's current addressed read, phase included: a newer success
+    /// changes it even when an older read of this connection was already held.
+    private var detailProof: AddressedDetailStamp? {
+        reads.holds(runId, locationID: locationID, in: model) ? run?.addressedDetail : nil
+    }
+
+    var body: some View {
+        let key = loadKey
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            header
+            diffBody
         }
-        let run = model.task(runId, at: locationID)
-        switch Self.diffLoadStep(runExists: run != nil, diffIsEmpty: run?.diff.isEmpty ?? true,
-                                 phase: run?.phase, hasPatchArtifact: run?.hasPatchArtifact == true) {
-        case .noRun:
-            // Every id on this surface came from the server-owned thread
-            // projection. A failed cold detail GET is unavailable evidence,
-            // never proof that the projected child made no changes.
-            diffSlot.commit(.failed(.transport(Self.missingProjectedRunMessage)), for: id)
-        case .noPatch:
-            diffSlot.commit(.empty, for: id)
-        case .hydrated:
-            diffSlot.commit(.loaded(run?.diff ?? []), for: id)
-        case .pending:
-            // QA-069: an ACTIVE run whose final patch has not been captured yet is
-            // PENDING, not empty — keep the slot in `.loading` (honest pending
-            // copy). The task-id change re-runs this loader once the run advances.
-            diffSlot.commit(.loading, for: id)
-        case .lostEngineState:
-            // Lost stream: `.unknown` with no captured patch is NOT a clean "no
-            // changes" — the engine lifecycle state was lost, so we cannot know
-            // whether the run produced a patch. Surface it as a typed failure with
-            // Retry (the diffBody `.failed` case) rather than a bare spinner or a
-            // dishonest "No changes in this run."
-            diffSlot.commit(.failed(.transport(
-                "Lost the engine connection before this run's changes were captured — retry to reload.")),
-                for: id)
-        case .fetch:
-            switch await model.loadRunDiff(runId, locationID: locationID) {
-            case .loaded:
-                diffSlot.commit(
-                    .loaded(model.task(runId, at: locationID)?.diff ?? []),
-                    for: id)
-            case .unavailable, .empty: diffSlot.commit(.empty, for: id)
-            case .tooLarge(let message): diffSlot.commit(.failed(.notRenderable(message)), for: id)
-            case .failed(let message): diffSlot.commit(.failed(.transport(message)), for: id)
+        .task(id: key) { await loadDiff(at: key) }
+        // Our own metadata write may change patch facts. Do not cancel the
+        // reader mid-load; only a settled pending or no-patch view follows
+        // new facts (a run that finished while open lands its patch later).
+        .onChange(of: patchFactsKey) { _, current in
+            if let pendingPatchFactsKey, pendingPatchFactsKey != current {
+                self.pendingPatchFactsKey = nil
+                reloadFromFacts()
             }
         }
+        // A failed detail read that another surface's Retry or a stream
+        // refresh has since satisfied reloads without a second click. A failed
+        // patch read keeps its own Retry.
+        .onChange(of: detailProof) { _, proof in
+            if proof != nil, case .failed(let error) = diffSlot.state, Self.recoversWithDetail(error) {
+                reloadFromFacts()
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            SectionLabel("Run \(String(runId.suffix(6)))", systemImage: "plusminus.circle")
+            if case .loaded(let files) = diffSlot.state, !files.isEmpty {
+                let adds = files.reduce(0) { $0 + $1.added }
+                let dels = files.reduce(0) { $0 + $1.removed }
+                Text("\(files.count) file\(files.count == 1 ? "" : "s") · +\(adds) −\(dels)")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Spacer()
+        }
+    }
+
+    @ViewBuilder private var diffBody: some View {
+        switch diffSlot.state {
+        case .loaded(let files):
+            DiffView(files: files)
+        case .failed(let error):
+            Panel {
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    Label(error.message, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.status(.caution))
+                    if let path = Self.disclosedPath(for: error) {
+                        Text(path).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    }
+                    // The same typed absence the quick look shows: a retry
+                    // would read the same bytes. Apply/Revert stay below.
+                    if Self.offersRetry(error) {
+                        Button("Retry") { retryRevision += 1 }
+                            .buttonStyle(.bordered).controlSize(.small)
+                    }
+                }
+            }
+        case .empty:
+            Text(terminalWithoutPatch ? RunChangesRead<[DiffFile]>.noPatchMessage : RunChangesRead<[DiffFile]>.noChangesMessage)
+                .font(.caption).foregroundStyle(.secondary)
+        case .idle, .loading:
+            // QA-069: an active run has no final patch yet — say so honestly
+            // instead of borrowing the terminal "No changes" copy. The final diff
+            // is finalization output; its absence mid-run is not a no-change fact.
+            if waitingForPatch || run?.phase.isActive == true {
+                HStack(spacing: Theme.Spacing.sm) {
+                    ProgressView().controlSize(.small)
+                    Text(RunChangesRead<[DiffFile]>.pendingMessage)
+                        .font(.caption).foregroundStyle(.secondary)
+                    if waitingForPatch { Button("Retry") { retryRevision += 1 }.controlSize(.small) }
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+    }
+
+    private var loadKey: String {
+        "\(model.detailReadConnection(at: locationID))|\(model.threadLoadGeneration)|\(retryRevision)"
+    }
+
+    private var patchFactsKey: String {
+        let base = Self.diffLoadKey(locationID: locationID, runId: runId,
+            hasPatchArtifact: run?.hasPatchArtifact == true, phase: run?.phase)
+        let detailFailed = ownsRunDetail && model.currentAddressedRunDetail(runId, at: locationID)?.failed == true
+        return "\(base)|\(run?.outcomeFacts?.noChanges == true)|\(run?.outputReadyState ?? "")|\(detailFailed)"
+    }
+
+    private func reloadFromFacts() {
+        retryRevision += 1
+        automaticReadKey = loadKey
+    }
+
+    private func stillRequested() -> Bool {
+        guard model.inspectorPresented, model.selectedThreadId == scope.threadID,
+              model.selectedExecutionLocation == locationID else { return false }
+        let selectedRun: String?
+        if case .task(let id) = model.route, model.workspaceRunIDs.contains(id) { selectedRun = id }
+        else { selectedRun = nil }
+        return selectedRun == scope.runID
+    }
+
+    private func loadDiff(at key: String) async {
+        guard key == loadKey, stillRequested(), !Task.isCancelled else { return }
+        let id = PayloadIdentity(runId: "\(locationID.rawValue)|\(runId)", plane: .diff)
+        diffSlot.begin(id)
+        pendingPatchFactsKey = nil
+        // The scoped section's facts come from the shared addressed read.
+        // Only a successful read on this connection can prove patch absence.
+        if ownsRunDetail {
+            guard let client = model.gateway(for: locationID) else {
+                diffSlot.commit(.failed(.transport(AppModel.turnChangesOffline)), for: id)
+                return
+            }
+            // Join the panel's read of this opened run instead of racing it.
+            let hydrated = await reads.ensure(runId, locationID: locationID, in: model,
+                                              retryAfterFailure: key != automaticReadKey)
+            guard key == loadKey, stillRequested(), !Task.isCancelled,
+                  model.isCurrentGateway(client, at: locationID) else { return }
+            guard hydrated else {
+                diffSlot.commit(.failed(.transport(AppModel.missingChangesDetail)), for: id)
+                return
+            }
+        }
+        let factsBeforeRead = patchFactsKey
+        let result = await model.readFullRunChanges(runId, locationID: locationID,
+            useHydratedMetadata: ownsRunDetail, isStillRequested: { key == loadKey && stillRequested() })
+        guard key == loadKey, stillRequested(), !Task.isCancelled else { return }
+        terminalWithoutPatch = false
+        switch result {
+        case .loaded(let files): diffSlot.commit(.loaded(files), for: id)
+        case .noChanges: diffSlot.commit(.empty, for: id)
+        case .noPatch:
+            terminalWithoutPatch = true
+            // Keep following the facts: a patch listed later replaces this.
+            if factsBeforeRead != patchFactsKey { reloadFromFacts() }
+            else { pendingPatchFactsKey = factsBeforeRead }
+            diffSlot.commit(.empty, for: id)
+        case .pending:
+            if factsBeforeRead != patchFactsKey { reloadFromFacts() }
+            else { pendingPatchFactsKey = factsBeforeRead }
+            diffSlot.commit(.loading, for: id)
+        case .notRenderable(let message): diffSlot.commit(.failed(.notRenderable(message)), for: id)
+        case .failed(let message): diffSlot.commit(.failed(.transport(message)), for: id)
+        case .cancelled: break
+        }
+    }
+
+    /// A permanent typed absence (413 patch view or text cap, malformed UTF-8,
+    /// a non-diff body) offers no Retry; offline, a failed detail read, a 500
+    /// or a listed 404 does.
+    nonisolated static func offersRetry(_ error: PayloadError) -> Bool {
+        if case .notRenderable = error { return false }
+        return true
+    }
+
+    /// A failure of the run's DETAIL read (the shared addressed read or the
+    /// Changes fallback read), which a newer addressed success satisfies.
+    static func recoversWithDetail(_ error: PayloadError) -> Bool {
+        guard case .transport(let message) = error else { return false }
+        return message == AppModel.missingChangesDetail || message.hasPrefix(AppModel.changesDetailFailurePrefix)
+    }
+
+    /// A permanent absence names the artifact that stays in the run folder.
+    nonisolated static func disclosedPath(for error: PayloadError) -> String? {
+        guard case .notRenderable(let message) = error,
+              !message.contains(RunChangesFacts.patch) else { return nil }
+        return RunChangesFacts.patch
     }
 
     /// The diff loader's invalidation key. It MUST include the full lifecycle
@@ -268,26 +367,8 @@ struct RunDiffSection: View {
     static func diffLoadStep(
         runExists: Bool, diffIsEmpty: Bool, phase: RunPhase?, hasPatchArtifact: Bool
     ) -> DiffLoadStep {
-        if !runExists { return .noRun }
-        if !diffIsEmpty { return .hydrated }
-        if let phase, phase.isActive, !hasPatchArtifact { return .pending }
-        if phase == .unknown, !hasPatchArtifact { return .lostEngineState }
-        if !hasPatchArtifact { return .noPatch }
-        return .fetch
+        AppModel.diffLoadStep(runExists: runExists, diffIsEmpty: diffIsEmpty,
+                              phase: phase, hasPatchArtifact: hasPatchArtifact)
     }
 
-    static let missingProjectedRunMessage =
-        "Could not load this projected run's detail. Check the engine connection and retry."
-}
-
-/// The pre-fetch outcomes of `RunDiffSection.diffLoadStep` — separated from the
-/// slot mutation so the lost-stream mapping (`.unknown` + no patch → disclosed
-/// failure, never a false "no changes") is unit-tested.
-enum DiffLoadStep: Equatable {
-    case noRun            // projected run detail unavailable → disclosed retryable failure
-    case hydrated         // the run's diff is already present → loaded
-    case pending          // active, no captured patch yet → keep loading
-    case lostEngineState  // `.unknown` with no captured patch → disclosed failure
-    case noPatch          // terminal, no patch artifact → empty (a real no-change)
-    case fetch            // a captured patch exists → fetch it
 }

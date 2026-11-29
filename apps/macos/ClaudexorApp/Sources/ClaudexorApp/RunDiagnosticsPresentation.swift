@@ -55,13 +55,12 @@ enum RunDiagnosticsPresentation {
             if let ref = web.rawDetailRef { lines.append("detail: \(ref)") }
             sections.append("# Web Evidence\n\n" + lines.joined(separator: "\n"))
         }
-        if (detail.primaryOutput?.kind == "diagnostic"
-                || detail.summary.outputReadyState == "diagnostic"),
-           let primary = detail.primaryOutput?.text,
-           !primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let bounded = String(primary.prefix(8_000))
-            let suffix = primary.count > 8_000
-                ? "\n\n[\(primary.count - 8_000) more characters remain in the artifact.]"
+        if let primary = detail.primaryOutput, primary.kind != "patch",
+           primary.kind == "diagnostic" || detail.summary.outputReadyState == "diagnostic",
+           let text = primary.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let bounded = String(text.prefix(8_000))
+            let suffix = text.count > 8_000
+                ? "\n\n[\(text.count - 8_000) more characters remain in the artifact.]"
                 : ""
             sections.append("# Diagnostic Output\n\n\(bounded)\(suffix)")
         }

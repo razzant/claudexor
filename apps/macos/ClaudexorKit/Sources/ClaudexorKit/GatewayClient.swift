@@ -4,6 +4,8 @@ import FoundationNetworking
 #endif
 
 public final class GatewayClient: Sendable {
+    /// Identity of one client instance, not of an endpoint or install.
+    public let connectionIdentity = UUID()
     private let baseURL: URL
     private let token: String
     let session: URLSession

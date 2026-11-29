@@ -26,6 +26,7 @@ struct TurnCard: View {
     /// project; nil leaves only the run's own directory in scope.
     let executionRoot: String?
     var historyRow: ThreadHistoryTurn? = nil
+    var isChangesRevealPending: @MainActor (UUID) -> Bool = { _ in true }
 
     /// Roots whose files this turn's answer and transcript may open or render.
     static func fileScopeRoots(executionRoot: String?, runDir: String?) -> [String] {
@@ -64,6 +65,18 @@ struct TurnCard: View {
             if let presentation { presentation.expanded["answer:" + turn.id] = newValue }
             else { localAnswerExpanded = newValue }
         }
+    }
+
+    // A quick look is a local disclosure, keyed to the actual execution.
+    // Remounting a history page does not reissue a past opening gesture.
+    @Environment(\.conversationReadingPosition) private var readingPosition
+    @State private var changesRun: RunDetailLoadKey?
+    @State private var changesReveal: UUID?
+
+    private func toggleChanges(_ key: RunDetailLoadKey) {
+        if let changesReveal { readingPosition?.cancelChangesReveal(changesReveal) }
+        if changesRun == key { changesRun = nil; changesReveal = nil }
+        else { changesRun = key; changesReveal = readingPosition?.requestChangesReveal(turn.id) }
     }
 
     private var run: TaskRun? {
@@ -153,6 +166,8 @@ struct TurnCard: View {
                     }
                     answerBubble(run)
                 }
+                let changesKey = RunDetailLoadKey(locationID: target.locationID, runId: runId)
+                let changesExpanded = changesRun == changesKey
                 // ONE persistent receipt row: the whole row toggles inline activity.
                 TurnReceiptRow(
                     run: run, runId: runId, locationID: target.locationID,
@@ -163,7 +178,17 @@ struct TurnCard: View {
                         }
                         else { transcriptExpanded = !(transcriptExpanded ?? run.phase.isActive) }
                     },
-                    onOpenWorkspace: { model.openRun(run.id) }, historyRun: historyRow?.run)
+                    onOpenWorkspace: { model.openRun(run.id) }, historyRun: historyRow?.run,
+                    changesExpanded: run.offersTurnChanges ? changesExpanded : nil,
+                    onToggleChanges: { toggleChanges(changesKey) })
+                if changesExpanded, run.offersTurnChanges {
+                    TurnChangesPreviewView(
+                        runId: runId, locationID: target.locationID, turnID: turn.id,
+                        historyNoChanges: historyRow?.run?.outcomeFacts?.noChanges == true,
+                        revealToken: changesReveal, isRevealPending: isChangesRevealPending,
+                        openFullChanges: { model.openFullRunChanges(runId, locationID: target.locationID) })
+                        .id(changesKey)
+                }
                 if let warning = DelegationPresentation.warning(run.delegation, phase: run.phase) {
                     DelegationWarningRow(warning: warning)
                 }

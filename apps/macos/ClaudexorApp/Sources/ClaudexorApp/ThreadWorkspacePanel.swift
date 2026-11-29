@@ -13,15 +13,20 @@ import ClaudexorKit
 
 struct ThreadWorkspacePanel: View {
     @Environment(AppModel.self) private var model
-    @State private var tab: WorkspaceTab = .changes
-    @State private var userSelectedTab = false
+    @State private var tabSelection = WorkspaceTabSelection()
     @State private var showPreview = false
     /// The run-filtered facts are a COMPACT COLLAPSIBLE header (not a static
     /// upper floor): collapsed by default so the per-tab content is visible
     /// without scrolling; expanding reveals the full run Outcome section.
     @State private var runFactsExpanded = false
+    /// One addressed detail read per explicitly opened run, shared with the
+    /// scoped Evidence and Changes readers mounted inside this panel.
+    @State private var detailReads = WorkspaceRunDetailReads()
 
-    private var detail: ThreadDetailResponse? { model.selectedThreadDetail }
+    private var detail: ThreadDetailResponse? {
+        guard model.selectedThreadDetail?.thread.id == model.selectedThreadId else { return nil }
+        return model.selectedThreadDetail
+    }
 
     /// Project identity is not an execution address for caller-owned workspaces.
     static func executionRoot(for thread: ThreadSummary) -> String? {
@@ -109,26 +114,72 @@ struct ThreadWorkspacePanel: View {
     private var filteredRun: TaskRun? { filterRunId.flatMap { model.task($0) } }
 
     private func tabInputs() -> WorkspaceTabInputs {
-        let failedNoOutput: Bool = filteredRun.map { run in
-            run.phase.isFailureShaped && run.answerText == nil && !run.hasPatchArtifact
-        } ?? false
-        return WorkspaceTabInputs(runSelected: filterRunId != nil, selectedRunFailedNoOutput: failedNoOutput)
+        model.workspaceTabInputs(for: filterRunId)
     }
 
-    private func autoSelectDefaultTab() {
-        tab = WorkspaceTabPolicy.resolve(current: tab, userSelected: userSelectedTab, inputs: tabInputs())
+    private var tab: WorkspaceTab {
+        requestedScopedChanges ? .changes : tabSelection.tab(available: availableTabs, inputs: tabInputs())
+    }
+
+    private var changesScope: WorkspaceChangesScope? {
+        guard let detail else { return nil }
+        return WorkspaceChangesScope(locationID: model.selectedExecutionLocation,
+            threadID: detail.thread.id, runID: filterRunId)
+    }
+
+    private var requestedScopedChanges: Bool {
+        guard let request = model.workspaceChangesRequest else { return false }
+        guard model.inspectorPresented, let scope = changesScope,
+              request.threadID == scope.threadID, request.run.locationID == scope.locationID,
+              request.run.runId == scope.runID else { return false }
+        return true
+    }
+
+    private func selectRequestedChanges() {
+        guard requestedScopedChanges, let scope = changesScope else { return }
+        tabSelection.select(.changes, at: scope)
+        model.workspaceChangesRequest = nil
+    }
+
+    /// Opening a receipt (click, workspace button, "Open full changes") is the
+    /// explicit action that reads that run's detail; a closed panel, a thread
+    /// switch or the whole-thread view reads nothing. The key follows the
+    /// row's proof, so an evicted or summary-restored opened run reads again.
+    private var scopedDetailKey: String? {
+        guard let id = filterRunId, detail != nil else { return nil }
+        return detailReads.mountKey(id, locationID: model.selectedExecutionLocation, in: model)
+    }
+
+    private func loadScopedRunDetail(retryAfterFailure: Bool = false) async {
+        guard model.inspectorPresented, let id = filterRunId, detail != nil else { return }
+        await detailReads.ensure(id, locationID: model.selectedExecutionLocation, in: model,
+                                retryAfterFailure: retryAfterFailure)
     }
 
     var body: some View {
-        panel
-            .task(id: model.selectedLocatedThreadID) {
-                model.workspaceHistoryVisible = true
-                await model.loadWorkspaceHistory()
+        // A native inspector can mount its content while closed. Keep the tab
+        // choice in this shell; only a presented workspace mounts its readers.
+        Group {
+            if model.inspectorPresented {
+                panel.task(id: model.selectedLocatedThreadID) {
+                    await model.loadWorkspaceHistory()
+                }
+                .task(id: scopedDetailKey) {
+                    await loadScopedRunDetail()
+                }
+                .environment(\.workspaceRunDetailReads, detailReads)
             }
-            .onDisappear {
-                model.workspaceHistoryVisible = false
-                model.selectedThreadDetail = nil
+        }
+        .onChange(of: model.selectedLocatedThreadID) { _, _ in
+            if let request = model.workspaceChangesRequest,
+               request.threadID != model.selectedThreadId || request.run.locationID != model.selectedExecutionLocation {
+                model.workspaceChangesRequest = nil
             }
+            tabSelection.move(to: changesScope, available: availableTabs)
+        }
+        .onChange(of: model.inspectorPresented) { _, presented in
+            if !presented { tabSelection.move(to: nil, available: availableTabs) }
+        }
     }
 
     @ViewBuilder private var panel: some View {
@@ -144,8 +195,10 @@ struct ThreadWorkspacePanel: View {
                 Divider().overlay(Theme.separator)
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                        if let run = filteredRun {
-                            runFilterHeader(run)
+                        // A cold opened run (no row yet) keeps its chip and
+                        // details toggle; its facts arrive with the scoped read.
+                        if let id = filterRunId {
+                            runFilterHeader(id: id, run: filteredRun)
                         }
                         content(detail)
                     }
@@ -159,26 +212,14 @@ struct ThreadWorkspacePanel: View {
                 }
                 .scrollContentBackground(.hidden)
             }
-            // Filtering to a fresh receipt loads that run's detail (eligibility,
-            // review, diagnostics) — the run-filtered view IS the demoted detail.
-            .task(id: "\(model.selectedExecutionLocation.rawValue)|\(filterRunId ?? "")") {
-                let locationID = model.selectedExecutionLocation
-                if let id = filterRunId {
-                    await model.ensureAddressedRunDetail(
-                        id, locationID: locationID,
-                        insertingIfMissing: model.task(id, at: locationID) == nil)
-                }
+            .onChange(of: changesScope, initial: true) { _, scope in
+                tabSelection.move(to: scope, available: availableTabs)
+                runFactsExpanded = false
+                selectRequestedChanges()
             }
-            .onChange(of: filterRunId) { _, _ in userSelectedTab = false; autoSelectDefaultTab() }
-            .onChange(of: filteredRun?.phase) { _, _ in autoSelectDefaultTab() }
-            .onChange(of: model.selectedLocatedThreadID) { _, _ in
-                userSelectedTab = false
-                tab = WorkspaceTabPolicy.validated(
-                    current: tab,
-                    available: availableTabs)
-                autoSelectDefaultTab()
+            .onChange(of: model.workspaceChangesRequest) { _, value in
+                if value != nil { selectRequestedChanges() }
             }
-            .onAppear { autoSelectDefaultTab() }
         } else if model.selectedThreadId != nil {
             VStack {
                 Text(model.workspaceHistoryError ?? "Loading workspace…")
@@ -212,11 +253,12 @@ struct ThreadWorkspacePanel: View {
     /// panel to one run: the filter chip + a disclosure toggle. Collapsed by
     /// default (the per-tab content stays visible without scrolling); expanding
     /// reveals the full run Outcome facts. Keeps the filter chip (round-3 item 2).
-    private func runFilterHeader(_ run: TaskRun) -> some View {
+    private func runFilterHeader(id: String, run: TaskRun?) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             HStack(spacing: Theme.Spacing.sm) {
-                filterChip(RunInspectCommand.diagnosticRunID(
-                    stableID: run.id, resolvedRunID: run.resolvedRunId))
+                filterChip(run.map {
+                    RunInspectCommand.diagnosticRunID(stableID: $0.id, resolvedRunID: $0.resolvedRunId)
+                } ?? id)
                 Spacer()
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { runFactsExpanded.toggle() }
@@ -235,7 +277,38 @@ struct ThreadWorkspacePanel: View {
                 .help("Show or hide this run's Outcome, answer, plan, candidates, and review")
             }
             if runFactsExpanded {
-                RunOutcomeSection(task: run, locationID: model.selectedExecutionLocation)
+                runFacts(run)
+            }
+        }
+    }
+
+    /// List-only facts are not the run's detail: before the scoped read lands
+    /// they would claim "No answer artifact" for a run that has an answer. The
+    /// state is the shared read's, so a Retry in Changes or Evidence clears an
+    /// old failure here too.
+    @ViewBuilder private func runFacts(_ run: TaskRun?) -> some View {
+        let phase = filterRunId.map {
+            detailReads.phase($0, locationID: model.selectedExecutionLocation, in: model)
+        } ?? .idle
+        if let run, phase == .loaded {
+            RunOutcomeSection(task: run, locationID: model.selectedExecutionLocation)
+        } else if phase == .failed {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                Label("Could not load this run's details. Check the engine connection.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(Theme.status(.caution))
+                Button("Retry") {
+                    let opening = scopedDetailKey
+                    Task {
+                        guard scopedDetailKey == opening else { return }
+                        await loadScopedRunDetail(retryAfterFailure: true)
+                    }
+                }.buttonStyle(.bordered).controlSize(.small)
+            }
+        } else {
+            HStack(spacing: Theme.Spacing.sm) {
+                ProgressView().controlSize(.small)
+                Text("Loading run details…").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -281,8 +354,7 @@ struct ThreadWorkspacePanel: View {
         ScrollView(.horizontal, showsIndicators: false) {
             SegmentedTabs(items: availableTabs.map { ($0, $0.label, $0.glyph) },
                           selection: Binding(get: { tab }, set: { newValue in
-                              userSelectedTab = true
-                              tab = newValue
+                              tabSelection.select(newValue, at: changesScope)
                           }),
                           badge: { _ in nil })
                 .padding(.horizontal, Theme.Spacing.xxl)
@@ -320,18 +392,20 @@ struct ThreadWorkspacePanel: View {
             let scope = filterRunId.map { [$0] } ?? runIds
             switch tab {
             case .changes:
-                WorkspaceChangesView(
-                    locationID: model.selectedExecutionLocation,
-                    threadId: detail.thread.id,
-                    isolated: detail.thread.workspaceMode == "isolated",
-                    runIds: scope,
-                    filtered: filterRunId != nil)
+                if let changesScope {
+                    WorkspaceChangesView(scope: changesScope,
+                        isolated: detail.thread.workspaceMode == "isolated", runIds: scope,
+                        opensScopedRun: requestedScopedChanges || tabSelection.requestsChanges(at: changesScope))
+                        .id(changesScope)
+                }
             case .artifacts:
                 artifactsTab(detail, scope: scope)
             case .evidence:
                 WorkspaceEvidenceView(
                     locationID: model.selectedExecutionLocation,
-                    runIds: scope)
+                    runIds: scope,
+                    scopedRun: filterRunId != nil)
+                    .id(changesScope)
             case .terminal:
                 EmptyView()
             }
@@ -372,8 +446,15 @@ struct ThreadWorkspacePanel: View {
                 locationID: model.selectedExecutionLocation,
                 runIds: scope,
                 produced: true,
-                executionRoot: Self.executionRoot(for: detail.thread))
+                executionRoot: Self.executionRoot(for: detail.thread),
+                savedImagesRunID: filterRunId)
                 .frame(minHeight: 200)
         }
     }
+}
+
+extension EnvironmentValues {
+    /// Set only inside a presented `ThreadWorkspacePanel`; a reader mounted
+    /// elsewhere falls back to its own addressed read.
+    @Entry var workspaceRunDetailReads: WorkspaceRunDetailReads? = nil
 }

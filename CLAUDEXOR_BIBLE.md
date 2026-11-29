@@ -1365,15 +1365,33 @@ invariant or operator decision before proceeding.
   per-run milestone bursts are exactly one in-flight request plus at most one
   trailing refresh (events during the trailing load cannot chain more GETs);
   thread/run hydration loads typed summaries + artifact metadata, never raw
-  event/rollout/log bodies or tab-only patch bytes; chat renders a disclosed
-  bounded tail rather than every retained transcript row/character; long
+  event/rollout/log bodies or patch bytes (one compatibility case below).
+  Patch text is read only when the user explicitly opens Changes, including
+  the quick look below a response. Opening a run in the workspace reads its
+  reference-only detail once. A hidden workspace, passive thread navigation or
+  a whole-thread view without opening a run requests neither detail nor patch
+  (head/Delegate hydration is separate, below). Evidence reads a patch file
+  only on its own row press, apart from Changes.
+  Quick look keeps the existing 4 MiB source limit per file, retains only a
+  short preview rather than caching the full diff, and identifies read failures
+  and files too large to preview. The full Changes tab opens separately.
+  Compatibility: the app requests reference-only run detail, but a supported
+  older engine that ignores the request may embed its bounded inline patch
+  preview in any run-detail response; head/Delegate restoration still reads
+  that detail automatically. The app discards that embedded fragment: it does
+  not show it, does not keep it in app state, chat, the diff model, model
+  context or any cache, and does not write it to a log, and it makes no
+  separate patch read before an explicit open.
+  Chat renders a disclosed bounded tail rather than every retained transcript
+  row/character; long
   interviews use a lazy bounded scroller with fixed actions. Complete
   untruncated evidence remains reachable in the run artifact plane, and every
   omitted count/path is disclosed. No monospaced multi-megabyte `Text`, eager
   raw-artifact fetch, N+1 detail hydration, or unbounded card may enter a
   release. verify: DESIGN_SYSTEM §3.2; detail single-flight + diagnostics/
-  patch no-fetch tests; >4 MiB/transient Diff failures disclose path + Retry
-  rather than spin; transcript row/text-bound tests; Spec interview visual QA.
+  patch no-fetch tests; permanent Diff absences (413/4 MiB, malformed UTF-8,
+  non-diff) show reason + path, no Retry; transient ones Retry; none spins;
+  transcript row/text-bound tests; Spec interview visual QA.
 - **INV-141** Claudexor-owned presentation (UI strings, CLI output, docs,
   generated notices, dates and numbers) is English-only, independent of the
   host locale. User, model, and vendor content is never rewritten or

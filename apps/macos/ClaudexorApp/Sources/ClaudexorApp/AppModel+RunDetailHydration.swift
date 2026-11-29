@@ -9,6 +9,7 @@ extension AppModel {
     ) async {
         guard let requestClient = client else { return }
         let requestGeneration = connectionGeneration
+        let requestThreadGeneration = threadLoadGeneration
         // A cold insert/restoration belongs to one selected thread generation.
         // Capture that authority before the request and re-prove it after every
         // suspension so a late response from thread A cannot repopulate rows or
@@ -23,6 +24,12 @@ extension AppModel {
         }
         guard insertingIfMissing || liveTasks.contains(where: { $0.id == id }) else { return }
         let includeEarlier = addressedRunDetails[id] != nil
+        let requestedPhase = task(id, at: .local)?.phase
+        // Addressed demand belongs to the thread open that asked for it: after
+        // A→B→A its body or error writes nothing (no row, diagnostics, markers
+        // or history publish); a new addressed read brings the current one.
+        // Plain milestone/head/Delegate reads keep serving the row.
+        func addressedScopeLeft() -> Bool { includeEarlier && threadLoadGeneration != requestThreadGeneration }
         // Snapshot fence, write side: stream events arriving DURING this load
         // are deferred and re-applied after the snapshot lands. Without this,
         // the final `liveTasks[writeIdx] = task` write (built from a pre-await
@@ -50,11 +57,11 @@ extension AppModel {
         }
         do {
             let detail = try await requestClient.runDetail(
-                runId: id, includeEarlierAssistantOutput: includeEarlier)
+                runId: id, includeEarlierAssistantOutput: includeEarlier, patchReferenceOnly: true)
             guard !Task.isCancelled,
                   connectionGeneration == requestGeneration,
                   client === requestClient,
-                  runDetailLoadTokens[id] == loadToken else { return }
+                  runDetailLoadTokens[id] == loadToken, !addressedScopeLeft() else { return }
             if let fence = insertionThreadFence {
                 guard selectedThreadId == fence.id,
                       threadLoadGeneration == fence.generation,
@@ -213,14 +220,13 @@ extension AppModel {
             guard !Task.isCancelled,
                   connectionGeneration == requestGeneration,
                   client === requestClient,
-                  runDetailLoadTokens[id] == loadToken else { return }
+                  runDetailLoadTokens[id] == loadToken, !addressedScopeLeft() else { return }
             if let fence = insertionThreadFence {
                 guard selectedThreadId == fence.id,
                       threadLoadGeneration == fence.generation,
                       selectedThreadAuthorizesColdRun(id) else { return }
             }
-            // Diff bytes are TAB-DEMAND payload (INV-136): hydration records
-            // artifact existence; TaskDetail loads/parses only when Diff opens.
+            // INV-136: hydration records artifact metadata; Changes owns patch text.
             if !detail.timeline.isEmpty {
                 foldTimelineNotices(id, detail.timeline)
                 task.activity = detail.timeline.map(Self.activityEvent(from:))
@@ -256,10 +262,19 @@ extension AppModel {
             // inserted or removed rows during the awaits above.
             if let writeIdx = liveTasks.firstIndex(where: { $0.id == id }),
                !liveTasks[writeIdx].phase.isTerminal || phase.isTerminal {
+                let current = liveTasks[writeIdx]
+                guard current.resolvedRunId == nil || current.resolvedRunId == detail.summary.runId else { return }
                 // Only delivered SSE advances Last-Event-ID. The snapshot owns
                 // spend and lifecycle through lastSeq, including on reconnect.
                 snapshotReplayFences[id] = max(fence, detail.lastSeq)
                 reconcileHistoryInteractions(&task, lastSeq: detail.lastSeq, at: .local)
+                task.carryDemandIndependentOutput(from: current, detail: detail, on: requestClient)
+                // Only an addressed read is the opened run's detail; a plain
+                // milestone read keeps whatever read the row already carries.
+                task.addressedDetail = includeEarlier && addressedRunDetails[id] != nil
+                    ? AddressedDetailStamp(connection: requestClient.connectionIdentity,
+                                           threadGeneration: requestThreadGeneration, phase: task.phase)
+                    : current.addressedDetail
                 liveTasks[writeIdx] = task
                 hydratedRunDetails.insert(id)
                 // Mark, never resurrect: a thread switch may have retired the address.
@@ -270,10 +285,16 @@ extension AppModel {
             guard !Task.isCancelled,
                   connectionGeneration == requestGeneration,
                   client === requestClient,
-                  runDetailLoadTokens[id] == loadToken else { return }
-            if let idx = liveTasks.firstIndex(where: { $0.id == id }) {
+                  runDetailLoadTokens[id] == loadToken, !addressedScopeLeft() else { return }
+            if let requestedPhase,
+               let idx = liveTasks.firstIndex(where: { $0.id == id && $0.phase == requestedPhase }) {
                 liveTasks[idx].engineError = "Could not load run detail: \(error)"
                 liveTasks[idx].diagnosticText = liveTasks[idx].engineError
+                if includeEarlier, addressedRunDetails[id] != nil {
+                    liveTasks[idx].addressedDetail = AddressedDetailStamp(
+                        connection: requestClient.connectionIdentity,
+                        threadGeneration: requestThreadGeneration, phase: requestedPhase, failed: true)
+                }
                 liveTasks[idx].updatedAt = .now
             }
         }

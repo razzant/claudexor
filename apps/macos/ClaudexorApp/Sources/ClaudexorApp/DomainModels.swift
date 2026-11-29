@@ -523,6 +523,10 @@ struct TaskRun: Identifiable, Hashable {
     var candidates: [Candidate]
     var findings: [Finding]
     var diff: [DiffFile]
+    var diffConnectionIdentity: UUID? = nil
+    /// The last addressed detail read written into THIS row. A row rebuilt
+    /// from a summary (eviction, reinsertion, child restore) starts without it.
+    var addressedDetail: AddressedDetailStamp? = nil
     var isLive: Bool = false
     var answerText: String?
     var earlierAnswerText: String?
@@ -601,9 +605,6 @@ struct TaskRun: Identifiable, Hashable {
     /// Server-owned outcome headline (D18), rendered VERBATIM as the Run Detail
     /// Outcome headline — never composed client-side. Nil while non-terminal.
     var outcomeBanner: String?
-    /// Derived apply-gate verdict (single producer: the delivery gate). Apply
-    /// controls in Run Detail follow THIS exclusively. Nil when no patch / not
-    /// yet loaded (chat cards fall back to phase + review state).
     var applyEligibility: ApplyEligibility?
     /// Server-derived plan readiness (D17); nil for non-plan runs.
     var planReadiness: PlanReadiness?

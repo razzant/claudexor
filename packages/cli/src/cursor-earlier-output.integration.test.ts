@@ -311,6 +311,23 @@ it.each(cases)(
       const detailResponse = await get("?includeEarlierAssistantOutput=true");
       expect(detailResponse.status).toBe(200);
       const detail = ControlRunDetail.parse(await detailResponse.json());
+      // The app's addressed read sends both options in one request: an answer
+      // keeps the earlier view (or its typed absence) and the accepted answer.
+      for (const query of [
+        "?includeEarlierAssistantOutput=true&patchReferenceOnly=true",
+        "?includeFinalMessages=true&includeEarlierAssistantOutput=true&patchReferenceOnly=true",
+      ]) {
+        const combined = await get(query);
+        expect(combined.status).toBe(200);
+        const both = ControlRunDetail.parse(await combined.json());
+        expect(both.primaryOutput).toEqual(detail.primaryOutput);
+        expect(both.finalMessages === undefined).toBe(!query.includes("includeFinalMessages"));
+      }
+      const referenceOnly = await get("?patchReferenceOnly=true");
+      expect(referenceOnly.status).toBe(200);
+      expect(ControlRunDetail.parse(await referenceOnly.json()).primaryOutput).toEqual(
+        ordinaryPrimary[0],
+      );
       const answer = readFileSync(join(produced.runDir, "final/answer.md"), "utf8");
       expect(detail.primaryOutput).toMatchObject({
         path: "final/answer.md",
