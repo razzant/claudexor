@@ -17,7 +17,10 @@ import {
   readUploadRow,
   type ResourceRow,
 } from "./resource-rows.js";
-import { MODEL_SETTLED_RECEIPT_RETENTION_MS } from "./model-transport-retention.js";
+import {
+  isRetiredLegacyUpload,
+  MODEL_SETTLED_RECEIPT_RETENTION_MS,
+} from "./model-transport-retention.js";
 import { RETENTION_AGE_REVISIT_MS, RETENTION_ROW_WINDOW } from "./retention-pages.js";
 import type { EngineStore } from "./store.js";
 
@@ -121,6 +124,13 @@ function legacyBindingUnavailable(
   );
 }
 
+const COMMAND_REFERENCES_RESOURCE_SQL = `SELECT (
+  EXISTS(SELECT 1 FROM command INDEXED BY command_request_resource
+    WHERE request_resource_id = ?1 AND request_resource_id IS NOT NULL)
+  OR EXISTS(SELECT 1 FROM command INDEXED BY command_response_resource
+    WHERE response_resource_id = ?1 AND response_resource_id IS NOT NULL)
+) AS referenced`;
+
 function uploadBindingRetentionMs(purpose: string | undefined | null): number {
   return purpose === "model" ? MODEL_UPLOAD_BINDING_RETENTION_MS : UPLOAD_BINDING_RETENTION_MS;
 }
@@ -183,10 +193,14 @@ export class UploadBindings {
     const resource = operation === "finalize" ? (legacy.result as ControlResource) : undefined;
     const now = this.store.now().getTime();
     const existingUpload = readUploadRow(this.store, targetId);
+    // An unflagged imported pre-SQL upload whose SQL row was pruned must never resurrect as open.
+    if (operation === "create" && !existingUpload && isRetiredLegacyUpload(this.store, targetId))
+      return undefined;
     // Metadata or model age guards SQL cleanup, so a legacy JSON file cannot resurrect a retired binding.
     if (
       this.targetExpired(targetId) ||
       (resource &&
+        !(resource.purpose === "model" && this.commandReferencesResource(resource.resourceId)) &&
         expired(
           readResourceRow(this.store, resource.resourceId),
           now,
@@ -310,12 +324,20 @@ export class UploadBindings {
     return { removed, interrupted: true };
   }
 
+  private commandReferencesResource(resourceId: string): boolean {
+    const row = this.store.prepare(COMMAND_REFERENCES_RESOURCE_SQL).get(resourceId) as {
+      referenced: number | bigint;
+    };
+    return Number(row.referenced) === 1;
+  }
+
   private targetExpired(id: string): boolean {
     const upload = readUploadRow(this.store, id);
-    return (
-      !!upload?.resourceId &&
-      expired(readResourceRow(this.store, upload.resourceId), this.store.now().getTime())
-    );
+    if (!upload?.resourceId) return false;
+    const resourceRow = readResourceRow(this.store, upload.resourceId);
+    const isModel = upload.request.purpose === "model" || resourceRow?.resource.purpose === "model";
+    if (isModel && this.commandReferencesResource(upload.resourceId)) return false;
+    return expired(resourceRow, this.store.now().getTime());
   }
   private readLegacy(
     operation: LegacyUploadBinding["operation"],

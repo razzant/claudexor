@@ -78,6 +78,8 @@ export interface RetentionDeps {
   refreshReferences?: () => Promise<void>;
   /** Runtime namespaces whose registration changed during the pass: held, not deleted. */
   deferredRuntimes?: () => ReadonlySet<string>;
+  /** Runtime namespaces held from the start of the pass by unsettled non-message deliveries. */
+  heldRuntimes?: () => ReadonlySet<string>;
   now?: () => number;
   /** Bounded batches: one pass deletes at most this many trees (disclosed). */
   maxDeletionsPerPass?: number;
@@ -451,6 +453,7 @@ export async function runRetentionPass(
     preparationQuiet: deps.preparationQuiet,
     signal: deps.signal,
     deferredRuntimes: deps.deferredRuntimes,
+    heldRuntimes: deps.heldRuntimes,
     deferred,
     anchorsCurrent,
     proofCurrent,

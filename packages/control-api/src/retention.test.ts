@@ -1003,33 +1003,52 @@ describe("runRetentionPass", () => {
     const otherYoung = seedRun(other.project.runsDir, "other-young");
     writeFileSync(join(otherYoung, "final", "work_product.yaml"), "meta: [unterminated");
 
-    const coldProjects = Array.from({ length: 4 }, (_, i) => {
+    const coldEntries = Array.from({ length: 4 }, (_, i) => {
       const p = sandbox();
-      execFileSync("git", ["init", "--bare", "-q", join(p.root, "git-store")]);
-      void i;
-      return p.project;
+      const gitStore = join(p.root, "git-store");
+      execFileSync("git", ["init", "--bare", "-q", gitStore]);
+      const oid = execFileSync("git", ["--git-dir", gitStore, "hash-object", "-w", "--stdin"], {
+        input: `unreferenced-cold-${i}\n`,
+        encoding: "utf8",
+      }).trim();
+      const loosePath = join(gitStore, "objects", oid.slice(0, 2), oid.slice(2));
+      const aged = new Date(Date.now() - 3 * 3_600_000);
+      utimesSync(loosePath, aged, aged);
+      return { project: p.project, loosePath };
     });
+    const coldProjects = coldEntries.map((entry) => entry.project);
+    const presentCount = () => coldEntries.filter((entry) => existsSync(entry.loosePath)).length;
 
     const batchTriggers: number[] = [];
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: false },
-      {
-        projects: () => [project, other.project, ...coldProjects],
-        records: () => [
-          { runId: "run-young-broken-yaml", state: "succeeded", finishedAt: daysAgo(1) },
-          { runId: "other-young", state: "succeeded", finishedAt: daysAgo(1) },
-        ],
-        referencedRunIds: () => new Set(),
-        now: () => NOW,
-        maxColdGitStoreSweepsPerPass: 2,
-        onBatchTruncated: () => batchTriggers.push(1),
-      },
-    );
+    const passDeps = {
+      projects: () => [project, other.project, ...coldProjects],
+      records: () => [
+        { runId: "run-young-broken-yaml", state: "succeeded", finishedAt: daysAgo(1) },
+        { runId: "other-young", state: "succeeded", finishedAt: daysAgo(1) },
+      ],
+      referencedRunIds: () => new Set<string>(),
+      now: () => NOW,
+      maxColdGitStoreSweepsPerPass: 2,
+      onBatchTruncated: () => batchTriggers.push(1),
+    };
+
+    // Dry-run touches nothing and does NOT advance coldGitStoreCursor!
+    await runRetentionPass(POLICY, { dry_run: true }, passDeps);
+    expect(presentCount()).toBe(4);
+
+    // Pass 1 sweeps exactly 2 of the 4 cold git-stores:
+    const receipt = await runRetentionPass(POLICY, { dry_run: false }, passDeps);
     expect(receipt.kept.young).toBe(2);
     expect(receipt.holds).toEqual([]);
     expect(receipt.errors).toEqual([]);
     expect(batchTriggers).toEqual([]);
+    expect(presentCount()).toBe(2);
+    const sweptFirstPass = coldEntries.map((entry) => !existsSync(entry.loosePath));
+    expect(sweptFirstPass.filter(Boolean)).toHaveLength(2);
+
+    // Pass 2 rotates round-robin onto the remaining 2 cold git-stores!
+    await runRetentionPass(POLICY, { dry_run: false }, passDeps);
+    expect(presentCount()).toBe(0);
     void root;
   });
 });

@@ -200,11 +200,21 @@ describe("model response expiry through the SQL composition", () => {
     expect((await f.operations.create(op.request, op.key)).id).toBe(op.id);
     expect(f.enqueue).toHaveBeenCalledOnce();
     expect(f.resolveModel).not.toHaveBeenCalled();
+    // While `op` survives in `command`, its caller upload bindings stay protected as part of the INV-064 bundle;
+    // once `pruneHistory` retires `op` past 24h, its bindings retire with it!
     f.setNow("2026-04-02T01:00:00.000Z");
     expect(await f.graph.resources.pruneUploadBindings()).toEqual({
-      removed: 2,
+      removed: 0,
       interrupted: false,
     });
+    expect(f.bindings(op.request)).toBe(2);
+    expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual([
+      op.id,
+    ]);
+    await f.store.flushed();
+    expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual(
+      [],
+    );
     expect(f.bindings(op.request)).toBe(0);
   });
 
@@ -233,9 +243,19 @@ describe("model response expiry through the SQL composition", () => {
       expiresAt: EXPIRES,
     });
     expect(await f.graph.resources.pruneUploadBindings()).toEqual({
-      removed: 2,
+      removed: 0,
       interrupted: false,
     });
+    f.setNow("2026-04-02T01:00:00.000Z");
+    expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual([
+      op.id,
+    ]);
+    await f.store.flushed();
+    expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual(
+      [],
+    );
+    expect(f.bindings(op.request)).toBe(0);
+    expect(f.bindings(op.response)).toBe(0);
     expect(f.operations.reconcileResources().released).toEqual([]);
     expect(f.resolveModel).not.toHaveBeenCalled();
   });
@@ -257,8 +277,9 @@ describe("model response expiry through the SQL composition", () => {
         releasedAt: expired ? EXPIRES : now,
         expiresAt: expired ? EXPIRES : null,
       });
+      // Surviving command still holds caller upload bindings until command retirement.
       expect(await f.graph.resources.pruneUploadBindings()).toEqual({
-        removed: expired ? 2 : 0,
+        removed: 0,
         interrupted: false,
       });
       expect(f.operations.acknowledge(op.id, op.response.sha256).response.state).toBe(
@@ -290,10 +311,13 @@ describe("model response expiry through the SQL composition", () => {
       releasedAt: laterExpiry,
       expiresAt: laterExpiry,
     });
+    expect(
+      f.graph.commands.pruneHistory(500, 0, Date.parse("2026-07-02T01:00:00.000Z")).sort(),
+    ).toEqual([first.id, second.id].sort());
     expect(await f.graph.resources.pruneUploadBindings()).toEqual({
       removed: 6,
       interrupted: false,
-    }); // two requests plus the response
+    }); // two requests plus the shared response once both commands retired
     await f.graph.resources.drainCleanup();
     expect(f.graph.resources.readModel(sibling).toString()).toBe('{"answer":"done"}');
   });

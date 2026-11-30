@@ -196,7 +196,12 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
             for (const project of gcProjects) {
               const { root } = project;
               const runtime = dirname(project.runsDir);
-              if (globalStores.has(project.runsDir) || heldRoots.has(root)) continue;
+              if (
+                globalStores.has(project.runsDir) ||
+                heldRoots.has(root) ||
+                references.heldRuntimes?.().has(runtime)
+              )
+                continue;
               if (!healthyRoots.has(root) && references.registeredProjectRoots.has(root)) continue;
               await yieldToAdmission();
               if (signal.aborted) break;
@@ -232,7 +237,10 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
           request,
           {
             signal,
-            anchorsHeld: !!references.blocked || heldRoots.size > 0,
+            anchorsHeld:
+              !!references.blocked ||
+              heldRoots.size > 0 ||
+              (references.heldRuntimes?.().size ?? 0) > 0,
             projects: () => gcProjects,
             records: () => references.records,
             referencedRunIds: () => references.referencedRunIds,
@@ -242,6 +250,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
             ...(references.deferredRuntimes
               ? { deferredRuntimes: references.deferredRuntimes }
               : {}),
+            ...(references.heldRuntimes ? { heldRuntimes: references.heldRuntimes } : {}),
             maxDeletionsPerPass: deps.maxDeletionsPerPass,
             ...(deps.preparationQuiet ? { preparationQuiet: deps.preparationQuiet } : {}),
             onTruncated: () => {
@@ -301,8 +310,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
           receipt.freed_bytes += native.freedBytes;
           receipt.errors.push(...native.errors);
           morePending ||= native.truncated;
-          if (native.reports.some((report) => report.truncated && report.deleted_files.length > 0))
-            batchTruncated = true;
+          if (native.budgetExhausted) batchTruncated = true;
           receipt.holds.push(...(native.holds ?? []));
           receipt.held.native_homes = native.heldHomes ?? 0;
           if (request.native_home_report) receipt.native_homes = native.reports;

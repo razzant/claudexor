@@ -153,6 +153,7 @@ export class SqlUploads {
         status,
         state: "open",
         finalizeSha: null,
+        sql: true,
         ...(importBinding ? { import: importBinding } : {}),
       });
       if (bindKey)

@@ -8,7 +8,7 @@ import type { RetentionDeps, RetentionProject } from "./retention.js";
 
 /** Namespace deferral and its install-wide anchor consequence share one disclosure. */
 export function retentionDeferral(
-  deps: Pick<RetentionDeps, "deferredRuntimes" | "onTruncated">,
+  deps: Pick<RetentionDeps, "deferredRuntimes" | "heldRuntimes" | "onTruncated">,
   holds: GcHold[],
   proofCurrent: () => boolean,
 ) {
@@ -16,6 +16,7 @@ export function retentionDeferral(
   const heldNamespaces = new Set<string>();
   const deferred = (project: RetentionProject) => {
     const runtime = dirname(project.runsDir);
+    if (deps.heldRuntimes?.().has(runtime)) return true;
     if (!deps.deferredRuntimes?.().has(runtime)) return false;
     if (!heldNamespaces.has(runtime)) {
       heldNamespaces.add(runtime);

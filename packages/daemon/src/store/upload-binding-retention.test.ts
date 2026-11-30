@@ -308,6 +308,48 @@ describe("upload binding retention and legacy point replay", () => {
     expect(booted.status(crashed.uploadId)).toMatchObject({ state: "open", receivedBytes: 0 });
   });
 
+  it("mints a fresh writable upload instead of resurrecting a deleted v6.6.0-imported upload on legacy create replay", async () => {
+    const path = root();
+    const legacyRoot = join(path, "daemon", "resource-store");
+    const old = new FrozenResourceStore(legacyRoot);
+    const legacyOpen = old.create(uploadRequest, "migrated-create-key");
+    const f = await open(path);
+    legacyMarker(f, "present");
+
+    // Simulate a v6.6.0-imported open upload (`legacy` and `sql` both omitted!) finalized under SQL without create replay:
+    runMutation(f.store, (tx) =>
+      putUploadInTx(tx, {
+        request: uploadRequest,
+        status: legacyOpen,
+        state: "open",
+        finalizeSha: null,
+      }),
+    );
+    await f.resources.write(legacyOpen.uploadId, chunks("test"));
+    const resource = f.resources.finalize(legacyOpen.uploadId, undefined, "migrated-finalize-key");
+    await f.tick();
+    f.resources.releaseModel(payloadRef(resource));
+
+    clock += MODEL_UPLOAD_BINDING_RETENTION_MS + 1;
+    new SqlCommandPruner(f.store, f.blobs).pruneHistory(500, 30 * 86_400_000, clock);
+    expect(readUploadRow(f.store, legacyOpen.uploadId)).toBeUndefined();
+    expect(readResourceRow(f.store, resource.resourceId)).toBeUndefined();
+
+    // Replay the original pre-SQL `create` Idempotency-Key: must mint a NEW open, writable upload!
+    const fresh = f.resources.create(uploadRequest, "migrated-create-key");
+    expect(fresh.uploadId).not.toBe(legacyOpen.uploadId);
+    expect(fresh.state).toBe("open");
+    await expect(f.resources.write(fresh.uploadId, chunks("test"))).resolves.toMatchObject({
+      uploadId: fresh.uploadId,
+      state: "uploaded",
+    });
+    expect(
+      f.store
+        .prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?")
+        .get(legacyOpen.uploadId),
+    ).toEqual({ n: 0 });
+  });
+
   it("keeps pid0 bindings across global quarantine and disables legacy reads when marked absent", async () => {
     const f = await open();
     const initial = await uploaded(f);

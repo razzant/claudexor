@@ -1,7 +1,9 @@
-import { type BlobFiles, deleteUnownedInlineInTx } from "./blob-files.js";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { type BlobFiles, deleteUnownedInlineInTx, sha256Hex } from "./blob-files.js";
 import { collectReleasedBodies } from "./event-store.js";
 import { deleteTargetIdempotencyInTx } from "./idempotency.js";
-import { runMutation } from "./mutation.js";
+import { runMutation, type SqlWriteContext } from "./mutation.js";
 import type { EngineStore } from "./store.js";
 
 /** Settled model receipt and transport retention (`1A`, `INV-064`): 24 hours after
@@ -10,6 +12,8 @@ import type { EngineStore } from "./store.js";
 export const MODEL_SETTLED_RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const MODEL_RETENTION_BATCH = 100;
 const MODEL_UPLOAD_PRUNE_BATCH = 200;
+const RETIRED_LEGACY_UPLOADS_META_KEY = "retired_legacy_uploads";
+const MAX_SYNTHETIC_RETIRED_LEGACY_UPLOADS = 512;
 
 export interface ModelReceiptCursor {
   readonly prefixIndex: number;
@@ -44,9 +48,14 @@ const SETTLED_ELIGIBILITY_SQL = `live = 1
       AND (r.state NOT IN ('released','expired')
         OR coalesce(r.released_at, CASE WHEN r.state = 'expired' THEN r.expires_at END) > ?5))`;
 
+const RESPONSE_RESOURCE_CLOCK_SQL = `(SELECT coalesce(r.released_at, CASE WHEN r.state = 'expired' THEN r.expires_at END)
+  FROM resource r WHERE r.id = command.response_resource_id)`;
+
 /** Bounded page over one `(response_state, NULL)` prefix of `command_expiry`. */
 export const MODEL_RECEIPT_PAGE_SQL = `SELECT rowid AS retention_rowid,
-  CASE WHEN ${SETTLED_ELIGIBILITY_SQL} THEN id END AS eligible_id
+  CASE WHEN ${SETTLED_ELIGIBILITY_SQL} THEN id END AS eligible_id,
+  result_sha,
+  ${RESPONSE_RESOURCE_CLOCK_SQL} AS response_resource_clock
   FROM command INDEXED BY command_expiry
   WHERE kind = 'model' AND response_state IS ?1 AND response_expires_at IS NULL
     AND rowid > ?2 AND rowid <= ?3
@@ -55,7 +64,9 @@ export const MODEL_RECEIPT_PAGE_SQL = `SELECT rowid AS retention_rowid,
 /** Covers any `response_state = 'expired'` row carrying a non-null `response_expires_at`. */
 export const MODEL_RECEIPT_EXPIRED_EXPIRY_PAGE_SQL = `SELECT rowid AS retention_rowid,
   response_expires_at,
-  CASE WHEN rowid <= ?3 AND ${SETTLED_ELIGIBILITY_SQL} THEN id END AS eligible_id
+  CASE WHEN rowid <= ?3 AND ${SETTLED_ELIGIBILITY_SQL} THEN id END AS eligible_id,
+  result_sha,
+  ${RESPONSE_RESOURCE_CLOCK_SQL} AS response_resource_clock
   FROM command INDEXED BY command_expiry
   WHERE kind = 'model' AND response_state = 'expired'
     AND response_expires_at IS NOT NULL AND response_expires_at <= ?5
@@ -85,6 +96,36 @@ function maxTableRowid(store: EngineStore, table: "command" | "upload"): number 
   return row.n === null ? null : Number(row.n);
 }
 
+/** Pre-SQL imported model receipts may have no `resource` row left on disk while
+ * `import-records.ts` preserved `response.releasedAt` in the command's `result_sha` blob. */
+function persistedResponseSettledByCutoff(
+  store: EngineStore,
+  resultSha: string | null,
+  cutoffMs: number,
+): boolean {
+  if (resultSha === null) return true;
+  const blob = store.prepare("SELECT size, inline FROM blob WHERE sha256 = ?").get(resultSha) as
+    { size: number | bigint; inline: Uint8Array | null } | undefined;
+  if (!blob) return false;
+  let bytes: Buffer;
+  try {
+    bytes = blob.inline
+      ? Buffer.from(blob.inline)
+      : /^[0-9a-f]{64}$/.test(resultSha)
+        ? readFileSync(join(store.paths.blobs, resultSha))
+        : Buffer.alloc(0);
+    if (bytes.byteLength !== Number(blob.size) || sha256Hex(bytes) !== resultSha) return false;
+    const parsed = JSON.parse(bytes.toString("utf8")) as {
+      response?: { releasedAt?: unknown; expiresAt?: unknown };
+    } | null;
+    const raw = parsed?.response?.releasedAt ?? parsed?.response?.expiresAt;
+    const stamp = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
+    return Number.isFinite(stamp) && stamp <= cutoffMs;
+  } catch {
+    return false;
+  }
+}
+
 /** Examine at most `window` (default `batch`) index entries in `command_expiry`
  * across the settled non-`ready` prefixes, advancing `(prefixIndex, afterRowid)`
  * and wrapping at `highWater` so late-ACKed older rowids are always revisited. */
@@ -111,7 +152,8 @@ export function modelReceiptCandidates(
   highWater ??= maxTableRowid(store, "command") ?? undefined;
   if (highWater === undefined) return { ids: [], next: INITIAL_MODEL_RECEIPT_CURSOR };
 
-  const cutoff = new Date(input.now.getTime() - MODEL_SETTLED_RECEIPT_RETENTION_MS).toISOString();
+  const cutoffMs = input.now.getTime() - MODEL_SETTLED_RECEIPT_RETENTION_MS;
+  const cutoff = new Date(cutoffMs).toISOString();
   const nullExpiryStmt = store.prepare(MODEL_RECEIPT_PAGE_SQL);
   const nonNullExpiredStmt = store.prepare(MODEL_RECEIPT_EXPIRED_EXPIRY_PAGE_SQL);
   const ids: string[] = [];
@@ -123,10 +165,17 @@ export function modelReceiptCandidates(
   ) {
     const prefix = MODEL_SETTLED_PREFIXES[prefixIndex]!;
     const ask = Math.min(remaining, batch - ids.length > 0 ? remaining : 1);
+    const needsBodyClockFallback =
+      prefix.kind === "non_null_expired" ||
+      prefix.state === "acknowledged" ||
+      prefix.state === "expired";
+
     if (prefix.kind === "null_expiry") {
       const rows = nullExpiryStmt.all(prefix.state, afterRowid, highWater, ask, cutoff) as Array<{
         retention_rowid: number | bigint;
         eligible_id: string | null;
+        result_sha: string | null;
+        response_resource_clock: string | null;
       }>;
       let consumed = 0;
       let stoppedEarly = false;
@@ -134,10 +183,16 @@ export function modelReceiptCandidates(
         consumed += 1;
         afterRowid = Number(row.retention_rowid);
         if (row.eligible_id !== null) {
-          ids.push(row.eligible_id);
-          if (ids.length >= batch) {
-            stoppedEarly = consumed < rows.length || rows.length === ask;
-            break;
+          const settled =
+            !needsBodyClockFallback ||
+            row.response_resource_clock !== null ||
+            persistedResponseSettledByCutoff(store, row.result_sha, cutoffMs);
+          if (settled) {
+            ids.push(row.eligible_id);
+            if (ids.length >= batch) {
+              stoppedEarly = consumed < rows.length || rows.length === ask;
+              break;
+            }
           }
         }
       }
@@ -161,6 +216,8 @@ export function modelReceiptCandidates(
         retention_rowid: number | bigint;
         response_expires_at: string;
         eligible_id: string | null;
+        result_sha: string | null;
+        response_resource_clock: string | null;
       }>;
       let consumed = 0;
       let stoppedEarly = false;
@@ -169,10 +226,15 @@ export function modelReceiptCandidates(
         afterExpiresAt = row.response_expires_at;
         afterRowid = Number(row.retention_rowid);
         if (row.eligible_id !== null) {
-          ids.push(row.eligible_id);
-          if (ids.length >= batch) {
-            stoppedEarly = consumed < rows.length || rows.length === ask;
-            break;
+          const settled =
+            row.response_resource_clock !== null ||
+            persistedResponseSettledByCutoff(store, row.result_sha, cutoffMs);
+          if (settled) {
+            ids.push(row.eligible_id);
+            if (ids.length >= batch) {
+              stoppedEarly = consumed < rows.length || rows.length === ask;
+              break;
+            }
           }
         }
       }
@@ -225,7 +287,9 @@ FROM (
 ) u
 LEFT JOIN resource r ON r.id = u.target_resource_id`;
 
-const CONFIRM_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha, r.sha256 AS resource_sha
+const CONFIRM_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha,
+  coalesce(json_extract(CAST(u.body AS TEXT), '$.sql'), 0) AS is_sql_native,
+  r.sha256 AS resource_sha
   FROM upload u
   JOIN resource r ON r.id = ?2
   WHERE u.id = ?1
@@ -243,6 +307,41 @@ const CONFIRM_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha, r.sha256 AS resource_sh
     AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_response_resource
       WHERE c.response_resource_id = r.id AND c.response_resource_id IS NOT NULL)
     AND NOT EXISTS(SELECT 1 FROM resource_use ru WHERE ru.resource_id = r.id)`;
+
+interface RetiredLegacyUploadsRecord {
+  pinned: string[];
+  recent: string[];
+}
+
+function readRetiredLegacyUploads(
+  sql: Pick<SqlWriteContext, "prepare">,
+): RetiredLegacyUploadsRecord {
+  const row = sql
+    .prepare("SELECT value FROM meta WHERE key = ?")
+    .get(RETIRED_LEGACY_UPLOADS_META_KEY) as { value: string } | undefined;
+  if (!row) return { pinned: [], recent: [] };
+  try {
+    const parsed = JSON.parse(row.value) as Partial<RetiredLegacyUploadsRecord>;
+    return {
+      pinned: Array.isArray(parsed.pinned)
+        ? parsed.pinned.filter((x): x is string => typeof x === "string")
+        : [],
+      recent: Array.isArray(parsed.recent)
+        ? parsed.recent.filter((x): x is string => typeof x === "string")
+        : [],
+    };
+  } catch {
+    return { pinned: [], recent: [] };
+  }
+}
+
+export function isRetiredLegacyUpload(
+  sql: Pick<SqlWriteContext, "prepare">,
+  uploadId: string,
+): boolean {
+  const record = readRetiredLegacyUploads(sql);
+  return record.pinned.includes(uploadId) || record.recent.includes(uploadId);
+}
 
 export function pruneModelUploads(
   store: EngineStore,
@@ -282,16 +381,42 @@ export function pruneModelUploads(
 
   if (candidates.length === 0) return { removed: 0, next };
 
+  const legacyDirPresent =
+    (
+      store.prepare("SELECT value FROM meta WHERE key='legacy_idempotency_dir'").get() as
+        { value: string } | undefined
+    )?.value === "present";
+
   let removed = 0;
   const released = runMutation(store, (tx) => {
     const confirm = tx.prepare(CONFIRM_MODEL_UPLOAD_SQL);
+    const hasSqlCreateKey = legacyDirPresent
+      ? tx.prepare(
+          "SELECT 1 FROM idempotency INDEXED BY idempotency_target WHERE target_id = ? AND owner = 'upload' AND pid = 0 AND operation = 'create' LIMIT 1",
+        )
+      : null;
     const deleteUpload = tx.prepare("DELETE FROM upload WHERE id = ?");
     const deleteResource = tx.prepare("DELETE FROM resource WHERE id = ?");
     const digests: string[] = [];
+    const retiredPinned: string[] = [];
+    const retiredRecent: string[] = [];
+
     for (const { uploadId, resourceId } of candidates) {
       const confirmed = confirm.get(uploadId, resourceId, cutoff) as
-        { finalize_sha: string | null; resource_sha: string } | undefined;
+        | { finalize_sha: string | null; is_sql_native: number | bigint; resource_sha: string }
+        | undefined;
       if (!confirmed) continue;
+      if (
+        legacyDirPresent &&
+        Number(confirmed.is_sql_native) !== 1 &&
+        !hasSqlCreateKey!.get(uploadId)
+      ) {
+        if (existsSync(join(store.paths.resourceStore, "uploads", `${uploadId}.json`))) {
+          retiredPinned.push(uploadId);
+        } else {
+          retiredRecent.push(uploadId);
+        }
+      }
       deleteTargetIdempotencyInTx(tx, "upload", 0, uploadId);
       deleteUpload.run(uploadId);
       deleteResource.run(resourceId);
@@ -304,6 +429,18 @@ export function pruneModelUploads(
       tx.changes.uploadChanged(uploadId);
       removed += 1;
     }
+
+    if (retiredPinned.length > 0 || retiredRecent.length > 0) {
+      const current = readRetiredLegacyUploads(tx);
+      const pinned = [...new Set([...current.pinned, ...retiredPinned])];
+      const recent = [...new Set([...current.recent, ...retiredRecent])].slice(
+        -MAX_SYNTHETIC_RETIRED_LEGACY_UPLOADS,
+      );
+      tx.prepare(
+        "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      ).run(RETIRED_LEGACY_UPLOADS_META_KEY, JSON.stringify({ pinned, recent }));
+    }
+
     tx.changes.blobChanged(...digests);
     return digests;
   });

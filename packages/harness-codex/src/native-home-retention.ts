@@ -90,6 +90,7 @@ async function prune(input: NativeHomeRetentionInput) {
   if (cancelled() || !pending.size) return result;
   if (input.maxDeletions <= 0) {
     result.truncated = true;
+    result.budgetExhausted = true;
     return result;
   }
   const archiveChanged = await inventory.scan(home, "archived_sessions", cancelled);
@@ -119,6 +120,7 @@ async function prune(input: NativeHomeRetentionInput) {
       if (cancelled()) return result;
       if (result.deleted_files.length >= input.maxDeletions) {
         result.truncated = true;
+        result.budgetExhausted = true;
         return result;
       }
       try {

@@ -221,6 +221,7 @@ export async function commandRetentionReferences(
           storeId: store.storeId ?? null,
           blobsDir: store.paths.blobs,
           retainedPids,
+          quarantinedPids: [],
           ignoreThreadIds: [],
           cursor,
         },

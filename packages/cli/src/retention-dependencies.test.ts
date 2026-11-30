@@ -12,11 +12,13 @@ import { join } from "node:path";
 import { beforeEach, expect, it } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { ControlRunStartRequest, WorkProduct } from "@claudexor/schema";
+import { oneShotRuntimeDir } from "@claudexor/util";
 import { writeContinuationSources } from "@claudexor/workspace";
 import { completeDeliveryCommand } from "../../daemon/src/delivery-command.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { admitCommandRequest } from "../../daemon/src/command-rpc.js";
 import { createRetentionRunner } from "./retention-service.js";
+import { readLastRetention, recordLastRetention } from "./retention-last-pass.js";
 import { continuationForRun } from "./continue-from-run.js";
 import { exactRetryProcessingIntent } from "./retry-processing.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
@@ -278,6 +280,118 @@ it("holds only the unsettled delivery scope without throwing, ignores delivery.r
   expect(() =>
     sql.graph.commands.beginDelivery(params(), { ...input, key: "new-delivery" }),
   ).toThrow(expect.objectContaining({ code: "run_expired_by_retention" }));
+});
+
+it("holds oneShotRuntimeDir on unsettled ephemeral run.decision.revert and scopes registered thread.apply to its project partition", async () => {
+  writeFileSync(
+    join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+    "retention:\n  keep_last_runs_per_project: 0\n",
+  );
+  // 1. Production ephemeral layout (`oneShotRuntimeDir()`): aged applied patch under unsettled `run.decision.revert`!
+  const ephPaths = new ArtifactStore(repo, { claudexorDir: oneShotRuntimeDir() }).createRun(
+    "eph-revert",
+  );
+  writeFileSync(join(ephPaths.finalDir, "patch.diff"), "diff --git a/x b/x\n");
+  writeFileSync(
+    join(ephPaths.finalDir, "work_product.yaml"),
+    JSON.stringify(
+      WorkProduct.parse({
+        id: "wp-eph",
+        kind: "patch",
+        source_task_id: "task-eph",
+        files: { patch: "final/patch.diff" },
+        meta: { result_kind: "patch", lifecycle: "succeeded", apply_state: "applied" },
+      }),
+    ),
+  );
+  accept("job-eph");
+  sql.graph.commands.current().update("job-eph", {
+    state: "succeeded",
+    runId: "eph-revert",
+    runDir: ephPaths.root,
+    finishedAt: "2020-01-01T00:00:00.000Z",
+  });
+  const revertDelivery = sql.graph.commands.beginDelivery(params(), {
+    key: "revert-eph",
+    client: "control-api",
+    operation: "run.decision.revert",
+    request: { runId: "eph-revert", action: "revert_run" },
+  });
+
+  // 2. Registered project A (`thread.apply` with `scope_root = NULL`) vs unrelated registered project B:
+  const projARoot = join(root, "proj-a");
+  const projBRoot = join(root, "proj-b");
+  mkdirSync(projARoot);
+  mkdirSync(projBRoot);
+  sql.graph.projects.register({ root: projARoot, idempotencyKey: "pa", clientId: "fixture" });
+  sql.graph.projects.register({ root: projBRoot, idempotencyKey: "pb", clientId: "fixture" });
+  const threadA = sql.graph.threads.createThread({
+    title: "Project A thread",
+    repoRoot: projARoot,
+    workspace: "in_place",
+  });
+  const seedRegRun = (projectRoot: string, runId: string) => {
+    const p = new ArtifactStore(projectRoot).createRun(runId);
+    writeFileSync(join(p.finalDir, "answer.md"), runId);
+    writeFileSync(
+      join(p.finalDir, "work_product.yaml"),
+      JSON.stringify(
+        WorkProduct.parse({
+          id: `wp-${runId}`,
+          kind: "report",
+          source_task_id: `task-${runId}`,
+          files: { answer: "final/answer.md" },
+          meta: { result_kind: "report", lifecycle: "succeeded" },
+        }),
+      ),
+    );
+    const req = { mode: "ask", prompt: "reg", scope: { kind: "project", root: projectRoot } };
+    sql.graph.commands
+      .forRequest(req)
+      .accept({ id: `job-${runId}`, params: req, idempotencyKey: `job-${runId}`, clientId: "f" });
+    sql.graph.commands.forRequest(req).update(`job-${runId}`, {
+      state: "succeeded",
+      runId,
+      runDir: p.root,
+      finishedAt: "2020-01-01T00:00:00.000Z",
+    });
+    return p;
+  };
+  const runAPaths = seedRegRun(projARoot, "run-proj-a");
+  const runBPaths = seedRegRun(projBRoot, "run-proj-b");
+
+  const threadApplyDelivery = sql.graph.commands.beginDelivery(
+    { threadId: threadA.id },
+    {
+      key: "thread-apply-a",
+      client: "control-api",
+      operation: "thread.apply",
+      request: { threadId: threadA.id },
+    },
+  );
+  expect(
+    sql.store.prepare("SELECT scope_root FROM command WHERE id = ?").get(threadApplyDelivery.id),
+  ).toEqual({ scope_root: null });
+
+  const trackedGc = recordLastRetention(runner(), sql.store);
+  const held = await trackedGc({ dry_run: false });
+  // Unrelated project B retires, while BOTH `oneShotRuntimeDir()` (`eph-revert`) AND project A (`run-proj-a`) survive!
+  expect(held.deleted_runs.map((r) => r.run_id)).toEqual(["run-proj-b"]);
+  expect(existsSync(join(ephPaths.finalDir, "patch.diff"))).toBe(true);
+  expect(existsSync(join(runAPaths.finalDir, "answer.md"))).toBe(true);
+  expect(existsSync(join(runBPaths.finalDir, "answer.md"))).toBe(false);
+  expect(held.truncated).toBe(false);
+  expect(held.holds.map((h) => h.class)).toEqual(["cleanup_suppressed", "cleanup_suppressed"]);
+  expect(readLastRetention(sql.store)?.outcome).toBe("held");
+
+  // Settle both deliveries -> next pass retires both `eph-revert` and `run-proj-a` cleanly!
+  sql.graph.commands.completeDelivery(revertDelivery.id, { reverted: true });
+  sql.graph.commands.completeDelivery(threadApplyDelivery.id, { applied: true });
+  const afterSettle = await trackedGc({ dry_run: false });
+  expect(afterSettle.deleted_runs.map((r) => r.run_id).sort()).toEqual(
+    ["eph-revert", "run-proj-a"].sort(),
+  );
+  expect(readLastRetention(sql.store)?.outcome).toBe("completed");
 });
 
 it.each(["retryOf", "planRunId", "planRef"])(

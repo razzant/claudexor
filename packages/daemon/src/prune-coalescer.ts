@@ -10,11 +10,12 @@ export class TerminalPruneCoalescer {
 
   constructor(
     private readonly runPrune: () => void,
-    private readonly stopping: () => boolean,
+    private readonly suppressed: () => boolean,
+    private readonly onError?: (error: unknown) => void,
   ) {}
 
   onJobSettled(params: unknown): void {
-    if (this.stopping()) return;
+    if (this.suppressed()) return;
     if (!isModelOperation(params)) {
       this.clear();
       this.runPrune();
@@ -30,7 +31,12 @@ export class TerminalPruneCoalescer {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.pending = 0;
-      if (!this.stopping()) this.runPrune();
+      if (this.suppressed()) return;
+      try {
+        this.runPrune();
+      } catch (error) {
+        this.onError?.(error);
+      }
     }, MODEL_PRUNE_DEBOUNCE_MS);
     this.timer.unref?.();
   }

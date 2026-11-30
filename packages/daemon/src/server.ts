@@ -85,12 +85,11 @@ export interface DaemonOptions extends RuntimeReplacementAuthority {
   onRunTerminal?: (runId: string, threadId?: string) => void;
   /** Best-effort observer after a durable terminal; it must not throw. */
   onCommandTerminal?: (record: JobRecord) => void;
-  /** Called when a job that carried a pre-created thread turn (params.turnId)
-   * settles failure-shaped WITHOUT ever binding a run — i.e. the refusal
-   * happened before the run materialized (trust gate, preflight validation).
-   * The observer persists one sanitized typed problem on the turn so it is
-   * never a silent orphan bubble and no recovery field is dropped. */
+  /** Called when a job carrying `params.turnId` fails before binding a run;
+   * persists one sanitized typed problem on the turn without dropping recovery fields. */
   onTurnEnqueueFailed?: (turnId: string, problem: TurnEnqueueProblemValue) => void;
+  /** Best-effort observer for background coalesced command-prune errors. */
+  onMaintenanceError?: (error: unknown) => void;
   onShutdownRequested?: (sender: DaemonStopSender) => Promise<void>;
   onRuntimeReplacementRequested?: () => Promise<void>;
   runDeadlines?: rd.RunDeadlineOptions;
@@ -119,7 +118,8 @@ export class DaemonServer {
   private readonly commands: CommandBackend;
   private readonly pruneCoalescer = new TerminalPruneCoalescer(
     () => this.pruneHistory(),
-    () => this.stopping,
+    () => this.stopping || servingModeOf(this.opts.servingMode) !== "normal",
+    (error) => this.opts.onMaintenanceError?.(error),
   );
   readonly deferred: DeferredMessages;
   private get active(): number {

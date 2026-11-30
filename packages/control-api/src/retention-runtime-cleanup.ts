@@ -23,6 +23,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
   preparationQuiet?: PreparationQuietRead;
   signal?: AbortSignal;
   deferredRuntimes?: () => ReadonlySet<string>;
+  heldRuntimes?: () => ReadonlySet<string>;
   deferred: (project: RetentionProject) => boolean;
   anchorsCurrent: () => boolean;
   proofCurrent: () => boolean;
@@ -35,12 +36,15 @@ export async function sweepProjectRuntimeArtifacts(input: {
   let effectsUnknown = false;
   let namedAnchors: Set<string> | undefined;
 
+  const isSkippedRuntime = (runtime: string) =>
+    Boolean(input.deferredRuntimes?.().has(runtime) || input.heldRuntimes?.().has(runtime));
+
   if (!input.anchorsHeld && input.proofCurrent()) {
     try {
       const dueAnchors = await hasDueRunAnchors(
         input.projects,
         input.runCutoff,
-        (project) => Boolean(input.deferredRuntimes?.().has(dirname(project.runsDir))),
+        (project) => isSkippedRuntime(dirname(project.runsDir)),
         input.signal,
       );
       if (dueAnchors) {
@@ -69,7 +73,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
       (project) =>
         project.namespaceMaintenance !== false &&
         !deletedProjectRoots.has(project.root) &&
-        !input.deferredRuntimes?.().has(dirname(project.runsDir)) &&
+        !isSkippedRuntime(dirname(project.runsDir)) &&
         existsSync(join(dirname(project.runsDir), "git-store", "objects")),
     )
     .map((project) => dirname(project.runsDir));
@@ -81,7 +85,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
     for (let i = 0; i < count; i++) {
       selectedColdStores.add(coldStoreRuntimes[(start + i) % coldStoreRuntimes.length]!);
     }
-    coldGitStoreCursor = (start + count) % coldStoreRuntimes.length;
+    if (!input.dryRun) coldGitStoreCursor = (start + count) % coldStoreRuntimes.length;
   }
 
   for (const project of input.projects) {

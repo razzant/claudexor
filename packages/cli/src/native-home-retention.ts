@@ -20,6 +20,7 @@ export interface NativeRetentionResult {
   errors: string[];
   freedBytes: number;
   truncated: boolean;
+  budgetExhausted?: boolean;
   heldHomes?: number;
   holds?: GcHold[];
 }
@@ -37,6 +38,7 @@ export function createNativeHomeRetention(deps: {
       errors: [],
       freedBytes: 0,
       truncated: false,
+      budgetExhausted: false,
     };
     const holds: GcHold[] = [];
     result.holds = holds;
@@ -175,7 +177,7 @@ export function createNativeHomeRetention(deps: {
                 }
               },
             });
-            const { holdReason, ...counts } = pruned;
+            const { holdReason, budgetExhausted, ...counts } = pruned;
             const reason =
               holdReason ??
               (vetoed ? `ownership or setup changed during pruning: ${report.home}` : undefined);
@@ -188,6 +190,8 @@ export function createNativeHomeRetention(deps: {
             result.freedBytes += pruned.freed_bytes;
             result.errors.push(...pruned.errors);
             result.truncated ||= pruned.truncated;
+            if (budgetExhausted || (pruned.truncated && !request.signal?.aborted && remaining <= 0))
+              result.budgetExhausted = true;
           } catch (error) {
             report.reason = error instanceof Error ? error.message : String(error);
             hold("native_home_veto", `${harness}: ${report.reason}`);

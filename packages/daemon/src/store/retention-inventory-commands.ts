@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StatementSync } from "node:sqlite";
 import {
@@ -213,8 +213,14 @@ export function evaluateInventoryCommandRow(
         terminal && !context.changed
           ? context.memo.continuationsByRunDir.get(row.runDir)
           : undefined;
+      if (sources && sources.length > 0 && existsSync(join(row.runDir, "tombstone.yaml"))) {
+        sources = [];
+        memoSet(context.memo.continuationsByRunDir, row.runDir, sources);
+      }
       if (!sources) {
-        sources = readContinuationSources(row.runDir, { strict: true });
+        sources = existsSync(join(row.runDir, "tombstone.yaml"))
+          ? []
+          : readContinuationSources(row.runDir, { strict: true });
         if (terminal) memoSet(context.memo.continuationsByRunDir, row.runDir, sources);
       }
       for (const source of sources) sink.addReference(source.runId);
@@ -259,7 +265,7 @@ export function runCommandInventoryPhase(
   sql: InventorySqlReader,
   blobsDir: string,
   retained: (pid: number) => boolean,
-  cursor: Exclude<RetentionInventoryCursor, { phase: "threads" | "deferred" }>,
+  cursor: Exclude<RetentionInventoryCursor, { phase: "interactions" | "threads" | "deferred" }>,
   memo: RetentionInventoryMemo,
   sink: InventoryCommandSink,
   started: number,

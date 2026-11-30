@@ -30,15 +30,47 @@ export {
 
 const RetainedTurn = ThreadTurn.omit({ prompt: true });
 const SLICE_BUDGET_MS = 50;
+const INTERACTION_PAGE_LIMIT = 250;
 const THREAD_PAGE_LIMIT = 100;
+const SESSION_PAGE_LIMIT = 250;
 const TURN_PAGE_LIMIT = 250;
 const DEFERRED_PAGE_LIMIT = 100;
 
+export const INVENTORY_INTERACTIONS_PAGE_SQL = `SELECT pid,run_id,rowid AS retention_rowid
+  FROM interaction INDEXED BY interaction_partition_pending
+  WHERE state='pending' AND (pid,run_id,rowid)>(?1,?2,?3)
+  ORDER BY pid,run_id,rowid LIMIT ?4`;
+
+export const INVENTORY_SESSIONS_PAGE_SQL = `SELECT insertion_ordinal,id,pid,thread_id,harness_id,body
+  FROM session INDEXED BY session_order
+  WHERE thread_id=?1 AND (insertion_ordinal,id)>(?2,?3)
+  ORDER BY insertion_ordinal,id LIMIT ?4`;
+
+export const INVENTORY_TURNS_PAGE_SQL = `SELECT ordinal,id,pid,thread_id,body
+  FROM turn INDEXED BY turn_thread
+  WHERE thread_id=?1 AND ordinal>?2
+  ORDER BY ordinal LIMIT ?3`;
+
+export interface PendingThreadCursor {
+  id: string;
+  pid: number;
+  afterSessionOrdinal: number;
+  afterSessionId: string;
+  sessionsDone: boolean;
+  afterTurnOrdinal: number;
+}
+
 export type RetentionInventoryCursor =
+  | {
+      phase: "interactions";
+      afterPid: number;
+      afterRunId: string;
+      afterRowid: number;
+    }
   | {
       phase: "threads";
       afterThreadRowid: number;
-      pendingThread?: { id: string; pid: number; afterTurnRowid: number };
+      pendingThread?: PendingThreadCursor;
     }
   | { phase: "deferred"; afterRowid: number }
   | { phase: "commands_live_product"; before: [string, string] | null }
@@ -59,6 +91,7 @@ export interface RetentionInventorySliceInput {
   storeId: string | null;
   blobsDir: string;
   retainedPids: number[];
+  quarantinedPids: number[];
   ignoreThreadIds: string[];
   cursor: RetentionInventoryCursor;
 }
@@ -113,6 +146,7 @@ export function runRetentionInventorySlice(
   }
 
   const retainedSet = new Set(input.retainedPids);
+  const quarantinedSet = new Set(input.quarantinedPids);
   const retained = (pid: number) => retainedSet.has(pid);
   const ignoredThreads = new Set(input.ignoreThreadIds);
   const out = emptySliceResult();
@@ -153,38 +187,97 @@ export function runRetentionInventorySlice(
   };
 
   const cursor = input.cursor;
-  if (cursor.phase === "threads") {
-    if (cursor.afterThreadRowid === 0 && !cursor.pendingThread) {
-      const quarantined = sql
-        .prepare(
-          `SELECT t.id FROM thread t JOIN partition q ON q.id=t.pid
-           LEFT JOIN project p ON p.id=q.project_id LEFT JOIN partition g ON g.id=p.pid
-           WHERE t.state<>'purged' AND (q.status='quarantined' OR g.status='quarantined')`,
-        )
-        .all() as unknown as Array<{ id: string }>;
-      for (const row of quarantined) lanes.add(row.id);
-
-      const interactions = sql
-        .prepare("SELECT pid,run_id FROM interaction WHERE state='pending'")
-        .all() as unknown as Array<{ pid: number; run_id: string }>;
-      for (const row of interactions) if (retained(row.pid)) refs.add(row.run_id);
+  if (cursor.phase === "interactions") {
+    const rows = sql
+      .prepare(INVENTORY_INTERACTIONS_PAGE_SQL)
+      .all(
+        cursor.afterPid,
+        cursor.afterRunId,
+        cursor.afterRowid,
+        INTERACTION_PAGE_LIMIT,
+      ) as unknown as Array<{
+      pid: number;
+      run_id: string;
+      retention_rowid: number | bigint;
+    }>;
+    for (const row of rows) {
+      if (retained(row.pid)) refs.add(row.run_id);
     }
+    if (rows.length < INTERACTION_PAGE_LIMIT) {
+      out.nextCursor = { phase: "threads", afterThreadRowid: 0 };
+    } else {
+      const last = rows[rows.length - 1]!;
+      out.nextCursor = {
+        phase: "interactions",
+        afterPid: last.pid,
+        afterRunId: last.run_id,
+        afterRowid: Number(last.retention_rowid),
+      };
+    }
+  } else if (cursor.phase === "threads") {
+    const readSessionsPage = (
+      threadId: string,
+      afterOrdinal: number,
+      afterId: string,
+    ): { ordinal: number; id: string } | null => {
+      const sessionRows = sql
+        .prepare(INVENTORY_SESSIONS_PAGE_SQL)
+        .all(threadId, afterOrdinal, afterId, SESSION_PAGE_LIMIT) as unknown as Array<{
+        insertion_ordinal: number | bigint;
+        id: string;
+        pid: number;
+        thread_id: string;
+        harness_id: string;
+        body: Uint8Array;
+      }>;
+      let lastOrdinal = afterOrdinal;
+      let lastId = afterId;
+      for (const sessionRow of sessionRows) {
+        lastOrdinal = Number(sessionRow.insertion_ordinal);
+        lastId = sessionRow.id;
+        if (!retained(sessionRow.pid)) continue;
+        let session: Session;
+        try {
+          session = Session.parse(decodeBody(sessionRow));
+        } catch (error) {
+          throw new Error(
+            `retention session ${sessionRow.id} in partition ${sessionRow.pid}: ${String(error)}`,
+            { cause: error },
+          );
+        }
+        if (
+          session.thread_id !== threadId ||
+          session.harness_id !== sessionRow.harness_id ||
+          session.id !== sessionRow.id
+        ) {
+          throw new Error(
+            `session ${sessionRow.id} in partition ${sessionRow.pid}: retention owner disagrees`,
+          );
+        }
+        if (session.native_session_id) {
+          let ids = sessions.get(session.harness_id);
+          if (!ids) sessions.set(session.harness_id, (ids = new Set()));
+          ids.add(session.native_session_id);
+        }
+      }
+      return sessionRows.length === SESSION_PAGE_LIMIT
+        ? { ordinal: lastOrdinal, id: lastId }
+        : null;
+    };
 
-    const readTurnsPage = (threadId: string, afterTurnRowid: number): number | null => {
+    const readTurnsPage = (threadId: string, afterTurnOrdinal: number): number | null => {
       const turnRows = sql
-        .prepare(
-          "SELECT rowid AS retention_rowid,id,pid,thread_id,body FROM turn WHERE thread_id=? AND rowid>? ORDER BY rowid LIMIT ?",
-        )
-        .all(threadId, afterTurnRowid, TURN_PAGE_LIMIT) as unknown as Array<{
-        retention_rowid: number | bigint;
+        .prepare(INVENTORY_TURNS_PAGE_SQL)
+        .all(threadId, afterTurnOrdinal, TURN_PAGE_LIMIT) as unknown as Array<{
+        ordinal: number | bigint;
         id: string;
         pid: number;
         thread_id: string;
         body: Uint8Array;
       }>;
-      let lastTurnRowid = afterTurnRowid;
+      let lastOrdinal = afterTurnOrdinal;
       for (const turnRow of turnRows) {
-        lastTurnRowid = Number(turnRow.retention_rowid);
+        lastOrdinal = Number(turnRow.ordinal);
         if (!retained(turnRow.pid)) continue;
         let turn: ReturnType<typeof RetainedTurn.parse>;
         try {
@@ -209,19 +302,36 @@ export function runRetentionInventorySlice(
           if (runId) refs.add(runId);
         }
       }
-      return turnRows.length === TURN_PAGE_LIMIT ? lastTurnRowid : null;
+      return turnRows.length === TURN_PAGE_LIMIT ? lastOrdinal : null;
+    };
+
+    const advanceThreadChildren = (state: PendingThreadCursor): PendingThreadCursor | undefined => {
+      let current = state;
+      if (!current.sessionsDone) {
+        const moreSessions = readSessionsPage(
+          current.id,
+          current.afterSessionOrdinal,
+          current.afterSessionId,
+        );
+        if (moreSessions !== null) {
+          return {
+            ...current,
+            afterSessionOrdinal: moreSessions.ordinal,
+            afterSessionId: moreSessions.id,
+          };
+        }
+        current = { ...current, sessionsDone: true };
+        if (performance.now() - started >= SLICE_BUDGET_MS) return current;
+      }
+      const moreTurns = readTurnsPage(current.id, current.afterTurnOrdinal);
+      return moreTurns !== null ? { ...current, afterTurnOrdinal: moreTurns } : undefined;
     };
 
     if (cursor.pendingThread) {
-      const moreTurns = readTurnsPage(cursor.pendingThread.id, cursor.pendingThread.afterTurnRowid);
-      out.nextCursor =
-        moreTurns !== null
-          ? {
-              phase: "threads",
-              afterThreadRowid: cursor.afterThreadRowid,
-              pendingThread: { ...cursor.pendingThread, afterTurnRowid: moreTurns },
-            }
-          : { phase: "threads", afterThreadRowid: cursor.afterThreadRowid };
+      const pendingThread = advanceThreadChildren(cursor.pendingThread);
+      out.nextCursor = pendingThread
+        ? { phase: "threads", afterThreadRowid: cursor.afterThreadRowid, pendingThread }
+        : { phase: "threads", afterThreadRowid: cursor.afterThreadRowid };
     } else {
       const threadRows = sql
         .prepare(
@@ -238,7 +348,7 @@ export function runRetentionInventorySlice(
         out.nextCursor = { phase: "deferred", afterRowid: 0 };
       } else {
         let lastRowid = cursor.afterThreadRowid;
-        let pendingThread: { id: string; pid: number; afterTurnRowid: number } | undefined;
+        let pendingThread: PendingThreadCursor | undefined;
         for (const row of threadRows) {
           lastRowid = Number(row.retention_rowid);
           if (row.state === "purged") {
@@ -249,6 +359,11 @@ export function runRetentionInventorySlice(
             ) {
               lanes.add(row.id);
             }
+            continue;
+          }
+          // Quarantined partitions keep lane ownership without decoding potentially malformed bodies.
+          if (quarantinedSet.has(row.pid)) {
+            lanes.add(row.id);
             continue;
           }
           if (!retained(row.pid)) continue;
@@ -272,48 +387,15 @@ export function runRetentionInventorySlice(
           for (const runId of thread.run_ids) if (runId) refs.add(runId);
           if (thread.head_run_id) refs.add(thread.head_run_id);
 
-          const sessionRows = sql
-            .prepare("SELECT id,pid,thread_id,harness_id,body FROM session WHERE thread_id=?")
-            .all(thread.id) as unknown as Array<{
-            id: string;
-            pid: number;
-            thread_id: string;
-            harness_id: string;
-            body: Uint8Array;
-          }>;
-          for (const sessionRow of sessionRows) {
-            if (!retained(sessionRow.pid)) continue;
-            let session: Session;
-            try {
-              session = Session.parse(decodeBody(sessionRow));
-            } catch (error) {
-              throw new Error(
-                `retention session ${sessionRow.id} in partition ${sessionRow.pid}: ${String(error)}`,
-                { cause: error },
-              );
-            }
-            if (
-              session.thread_id !== thread.id ||
-              session.harness_id !== sessionRow.harness_id ||
-              session.id !== sessionRow.id
-            ) {
-              throw new Error(
-                `session ${sessionRow.id} in partition ${sessionRow.pid}: retention owner disagrees`,
-              );
-            }
-            if (session.native_session_id) {
-              let ids = sessions.get(session.harness_id);
-              if (!ids) sessions.set(session.harness_id, (ids = new Set()));
-              ids.add(session.native_session_id);
-            }
-          }
-
-          const moreTurns = readTurnsPage(thread.id, 0);
-          if (moreTurns !== null) {
-            pendingThread = { id: thread.id, pid: row.pid, afterTurnRowid: moreTurns };
-            break;
-          }
-          if (performance.now() - started >= SLICE_BUDGET_MS) break;
+          pendingThread = advanceThreadChildren({
+            id: thread.id,
+            pid: row.pid,
+            afterSessionOrdinal: -1,
+            afterSessionId: "",
+            sessionsDone: false,
+            afterTurnOrdinal: -1,
+          });
+          if (pendingThread || performance.now() - started >= SLICE_BUDGET_MS) break;
         }
         out.nextCursor = pendingThread
           ? { phase: "threads", afterThreadRowid: lastRowid, pendingThread }

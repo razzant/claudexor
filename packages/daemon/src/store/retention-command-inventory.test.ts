@@ -9,11 +9,16 @@ import { createPartition } from "./partitions.js";
 import { retentionChanges } from "./retention-changes.js";
 import { commandRetentionReferences } from "./retention-command-references.js";
 import {
+  INVENTORY_INTERACTIONS_PAGE_SQL,
   INVENTORY_LIVE_DELIVERY_SQL,
   INVENTORY_LIVE_PRODUCT_FIRST_SQL,
   INVENTORY_LIVE_PRODUCT_NEXT_SQL,
   INVENTORY_NONLIVE_PARTITION_SQL,
+  INVENTORY_SESSIONS_PAGE_SQL,
+  INVENTORY_TURNS_PAGE_SQL,
 } from "./retention-inventory-slices.js";
+import { writeContinuationSources } from "@claudexor/workspace";
+import { writeFileSync } from "node:fs";
 import { diskRetentionReferences } from "./retention-references.js";
 import { retentionPages } from "./retention-pages.js";
 import { queryPlan } from "./retention.js";
@@ -340,5 +345,141 @@ describeStore("indexed and off-thread retention command inventory", () => {
     }
     expect(seen.at(-1)).toBe("reused-f");
     expect(seen).toHaveLength(751);
+  });
+
+  it("pages pending interactions, sessions, turns (zero TEMP B-TREE), quarantined lanes, and invalidates tombstoned continuation memos", async () => {
+    const store = await openStore();
+    const [live, quarantinedPid] = store.transaction(() => {
+      const g = createPartition(store, "global");
+      setGlobalGenerationInTx(store, g.pid);
+      const q = createPartition(store, "project:quar");
+      store.prepare("UPDATE partition SET status='quarantined' WHERE id=?").run(q.pid);
+      return [g.pid, q.pid];
+    });
+
+    for (const sql of [
+      INVENTORY_INTERACTIONS_PAGE_SQL,
+      INVENTORY_SESSIONS_PAGE_SQL,
+      INVENTORY_TURNS_PAGE_SQL,
+    ]) {
+      const plan = queryPlan(store, sql).join("\n");
+      expect(plan).not.toContain("TEMP B-TREE");
+      expect(plan).not.toMatch(/^SCAN /m);
+    }
+
+    // Seed malformed quarantined thread (must add lane ID on worker without decoding body),
+    // >260 pending interactions, and a thread with >260 sessions and >260 turns!
+    const threadBody = Buffer.from(
+      JSON.stringify({
+        schema_version: 2,
+        id: "th-big",
+        created_at: "2026-01-01T00:00:00.000Z",
+        updated_at: "2026-01-01T00:00:00.000Z",
+        repo: null,
+        title: "Big",
+        folder: null,
+        mode: "ask",
+        state: "active",
+        trashed_at: null,
+        purge_after: null,
+        head_run_id: null,
+        run_ids: [],
+        workspace: { mode: "in_place" },
+      }),
+    );
+    store.transaction(() => {
+      store
+        .prepare(
+          "INSERT INTO thread(id,pid,state,updated_at,body) VALUES('th-quar',?,'active','2026',?)",
+        )
+        .run(quarantinedPid, Buffer.from("{malformed-quarantined-body"));
+      store
+        .prepare(
+          "INSERT INTO thread(id,pid,state,updated_at,body) VALUES('th-big',?,'active','2026',?)",
+        )
+        .run(live, threadBody);
+      store.prepare("INSERT INTO blob(sha256,size,inline) VALUES('p',2,x'7b7d')").run();
+      for (let i = 0; i < 270; i++) {
+        store
+          .prepare(
+            "INSERT INTO interaction(id,pid,run_id,state,request) VALUES(?,?,?,'pending',x'7b7d')",
+          )
+          .run(`ir-${i}\0q`, live, `ir-${i}`);
+        store
+          .prepare(
+            "INSERT INTO session(id,thread_id,harness_id,profile_id,pid,insertion_ordinal,body) VALUES(?,'th-big','codex','',?,?,?)",
+          )
+          .run(
+            `sess-${i}`,
+            live,
+            i,
+            Buffer.from(
+              JSON.stringify({
+                id: `sess-${i}`,
+                thread_id: "th-big",
+                harness_id: "codex",
+                native_session_id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+                created_at: "2026-01-01T00:00:00.000Z",
+                updated_at: "2026-01-01T00:00:00.000Z",
+              }),
+            ),
+          );
+        store
+          .prepare(
+            "INSERT INTO turn(id,pid,thread_id,ordinal,run_id,created_at,prompt_sha,body) VALUES(?,?,'th-big',?,?, '2026','p',?)",
+          )
+          .run(
+            `turn-${i}`,
+            live,
+            i,
+            `turn-run-${i}`,
+            Buffer.from(
+              JSON.stringify({
+                id: `turn-${i}`,
+                thread_id: "th-big",
+                ordinal: i,
+                created_at: "2026-01-01T00:00:00.000Z",
+                run_id: `turn-run-${i}`,
+              }),
+            ),
+          );
+      }
+    });
+
+    // Seed terminal continuation head with durable ancestor in `continuation.json`!
+    const headDir = join(root, "runs", "cont-head");
+    const ancDir = join(root, "runs", "cont-anc");
+    mkdirSync(headDir, { recursive: true });
+    mkdirSync(ancDir, { recursive: true });
+    writeContinuationSources(headDir, [{ runId: "cont-anc", runDir: ancDir, state: "succeeded" }]);
+    seed(store, [
+      {
+        id: "cmd-head",
+        pid: live,
+        kind: "product",
+        state: "succeeded",
+        runId: "cont-head",
+        runDir: headDir,
+      },
+    ]);
+
+    const workerEntry = resolve(import.meta.dirname, "../../dist/store/maintenance-worker.js");
+    const maintenance = new MaintenanceController(store, { workerEntry });
+    controllers.push(maintenance);
+
+    const pass1 = await diskRetentionReferences(store, new Set(), undefined, maintenance);
+    expect(pass1.laneThreadIds!("/unused").has("th-quar")).toBe(true);
+    expect(pass1.referencedRunIds.has("ir-269")).toBe(true);
+    expect(pass1.referencedRunIds.has("turn-run-269")).toBe(true);
+    expect(pass1.nativeSessions.get("codex")?.size).toBe(270);
+    expect(pass1.referencedRunIds.has("cont-anc")).toBe(true);
+    pass1.close?.();
+
+    // Tombstone `cont-head` on disk while its SQL command row remains within the 500 cap:
+    // Pass 2 must detect `tombstone.yaml` and drop the cached `cont-anc` reference!
+    writeFileSync(join(headDir, "tombstone.yaml"), "run_id: cont-head\n");
+    const pass2 = await diskRetentionReferences(store, new Set(), undefined, maintenance);
+    expect(pass2.referencedRunIds.has("cont-anc")).toBe(false);
+    pass2.close?.();
   });
 });

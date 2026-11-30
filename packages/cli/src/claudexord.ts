@@ -132,6 +132,7 @@ export async function main(): Promise<void> {
         onCommandTerminal: (record) => executors?.onCommandTerminal(record),
         onRunTerminal: (runId, threadId) => executors?.onRunTerminal(runId, threadId),
         onTurnEnqueueFailed: (turnId, problem) => executors?.onTurnEnqueueFailed(turnId, problem),
+        onMaintenanceError: (error) => log(`command prune: ${redactSecrets(String(error))}`),
         onShutdownRequested: (sender) => shutdown!.beginShutdown("socket-rpc stop", sender),
         onRuntimeReplacementRequested: () => shutdown!.beginRuntimeReplacement(),
         runner: (params, ctx) => {
@@ -231,9 +232,7 @@ export async function main(): Promise<void> {
         executors?.close();
         await Promise.all([server.stopForStoreRecovery(), setup?.shutdown()]);
         listening = false;
-        setup = null;
-        executors = null;
-        dutiesFor = null;
+        setup = executors = dutiesFor = null;
       },
     });
     Object.assign(services, recovery);

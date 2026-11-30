@@ -1,7 +1,7 @@
 import { Thread, type GcHold } from "@claudexor/schema";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { access } from "node:fs/promises";
-import { measureSync, measureWork, projectRuntimeDir } from "@claudexor/util";
+import { measureSync, measureWork, oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
 import type { EngineStore } from "./store.js";
 import type { MaintenanceController } from "./maintenance.js";
 import { decodeBody } from "./thread-rows.js";
@@ -44,6 +44,8 @@ export interface DiskRetentionReferences {
   /** Runtime namespaces whose registration (root, status, generation) changed during
    * the pass: their keep-last and ownership are unknown until a fresh pass (#503). */
   deferredRuntimes?: () => ReadonlySet<string>;
+  /** Runtime namespaces held from the start of the pass by unsettled non-message deliveries. */
+  heldRuntimes?: () => ReadonlySet<string>;
   /** Caller releases the observation after all deletions, including error paths. */
   close?: () => void;
   /** Recovery holds are receipt facts; completed quarantine is not a hold. */
@@ -133,16 +135,18 @@ export async function diskRetentionReferences(
     const isCurrent = () => (changes.get() as { n: number }).n === version;
     const generations = measureInventory(() => retentionGenerations(store));
     const deferred = new Set<string>();
+    const heldRuntimes = new Set<string>();
     const runtimeByRoot = new Map<string, string>();
-    const deferRoots = (changedRoots: ReadonlySet<string>) => {
-      for (const root of changedRoots) {
-        let runtime = runtimeByRoot.get(root);
-        if (!runtime) {
-          runtime = projectRuntimeDir(root);
-          runtimeByRoot.set(root, runtime);
-        }
-        deferred.add(runtime);
+    const runtimeOf = (root: string): string => {
+      let runtime = runtimeByRoot.get(root);
+      if (!runtime) {
+        runtime = projectRuntimeDir(root);
+        runtimeByRoot.set(root, runtime);
       }
+      return runtime;
+    };
+    const deferRoots = (changedRoots: ReadonlySet<string>) => {
+      for (const root of changedRoots) deferred.add(runtimeOf(root));
     };
     const { registeredProjectRoots, archivedProjectRoots, protectedProjectRoots, errors } =
       generations;
@@ -153,16 +157,33 @@ export async function diskRetentionReferences(
     const recordedDeliveryHolds = new Set<string>();
     let deliveryBlocked: string | undefined;
 
+    const resolveDeliveryScope = (
+      hold: UnsettledDeliveryHold,
+    ): { resolvedRoot: string | null; isGlobalPartition: boolean } => {
+      const partitionRow = store
+        .prepare(
+          "SELECT q.name, p.root FROM partition q LEFT JOIN project p ON p.id = q.project_id WHERE q.id = ?",
+        )
+        .get(hold.pid) as { name: string; root: string | null } | undefined;
+      return {
+        resolvedRoot: hold.scopeRoot ?? partitionRow?.root ?? null,
+        isGlobalPartition: partitionRow?.name === "global",
+      };
+    };
+
     const recordDeliveryHold = (hold: UnsettledDeliveryHold, afterInventory: boolean) => {
-      const key = `${hold.id}\0${hold.operation}\0${hold.scopeRoot ?? ""}`;
-      if (hold.scopeRoot !== null) {
-        deferRoots(new Set([hold.scopeRoot]));
+      const { resolvedRoot, isGlobalPartition } = resolveDeliveryScope(hold);
+      const key = `${hold.id}\0${hold.operation}\0${resolvedRoot ?? ""}\0${isGlobalPartition ? "1" : "0"}`;
+      if (resolvedRoot !== null) {
+        const targetSet = afterInventory ? deferred : heldRuntimes;
+        targetSet.add(runtimeOf(resolvedRoot));
+        if (isGlobalPartition) targetSet.add(oneShotRuntimeDir());
         if (!recordedDeliveryHolds.has(key)) {
           recordedDeliveryHolds.add(key);
           generations.holds.push({
             class: "cleanup_suppressed",
             count: 1,
-            example: `namespace ${hold.scopeRoot} kept: delivery command ${hold.id} (${hold.operation}) is unsettled`,
+            example: `namespace ${resolvedRoot} kept: delivery command ${hold.id} (${hold.operation}) is unsettled`,
           });
         }
         return;
@@ -176,18 +197,30 @@ export async function diskRetentionReferences(
       else deliveryBlocked ??= reason;
     };
 
-    const retainedPids = measureInventory(() => {
-      reader.addQuarantinedLaneThreadIds();
-      if (generations.blocked) return [];
+    const { retainedPids, quarantinedPids } = measureInventory(() => {
+      const quarantinedRows = store
+        .prepare(
+          `SELECT q.id FROM partition q
+           LEFT JOIN project p ON p.id=q.project_id LEFT JOIN partition g ON g.id=p.pid
+           WHERE q.status='quarantined' OR g.status='quarantined' ORDER BY q.id`,
+        )
+        .all() as Array<{ id: number }>;
+      const qPids = quarantinedRows.map((row) => row.id);
+      if (generations.blocked) return { retainedPids: [] as number[], quarantinedPids: qPids };
       const rows = store.prepare("SELECT id FROM partition ORDER BY id").all() as Array<{
         id: number;
       }>;
-      return rows.map((row) => row.id).filter((pid) => retained(pid));
+      return {
+        retainedPids: rows.map((row) => row.id).filter((pid) => retained(pid)),
+        quarantinedPids: qPids,
+      };
     });
 
     let cursor: RetentionInventoryCursor | null = {
-      phase: "threads",
-      afterThreadRowid: 0,
+      phase: "interactions",
+      afterPid: -1,
+      afterRunId: "",
+      afterRowid: -1,
     };
     const ignoredList = [...ignoreThreadIds];
     while (cursor !== null) {
@@ -196,6 +229,7 @@ export async function diskRetentionReferences(
         storeId: store.storeId ?? null,
         blobsDir: store.paths.blobs,
         retainedPids,
+        quarantinedPids,
         ignoreThreadIds: ignoredList,
         cursor,
       };
@@ -281,6 +315,7 @@ export async function diskRetentionReferences(
       nativeReferenceError: commands.nativeReferenceError,
       hasActiveCommands: commands.hasActiveCommands,
       deferredRuntimes: () => deferred,
+      heldRuntimes: () => heldRuntimes,
       close: changesObserved.close,
       get blocked() {
         return activeBlock();
