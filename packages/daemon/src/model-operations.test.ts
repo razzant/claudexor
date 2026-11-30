@@ -1091,21 +1091,22 @@ describe("model operations over the existing daemon command substrate", () => {
     const finishedAt = [acked, ready, torn].map((detail) => Date.parse(detail.finishedAt!));
     const firstAt = Math.min(...finishedAt);
     const terminalAt = Math.max(...finishedAt);
+    const HOURS_24 = 24 * 60 * 60 * 1000;
     const DAYS_30 = 30 * 24 * 60 * 60 * 1000;
 
     // The product cap (1) and age (0) never touch model receipts; one ms early keeps all.
-    f.setNow(new Date(firstAt + DAYS_30 - 1));
+    f.setNow(new Date(firstAt + HOURS_24 - 1));
     f.server.pruneHistory();
     expect(f.records()).toHaveLength(5);
     expect((await f.operations.create(ackRef, "acked")).id).toBe(acked.id);
     expect(posts).toHaveBeenCalledTimes(4);
 
-    f.setNow(new Date(terminalAt + DAYS_30));
+    // At 24h (1A), acknowledged and unknown-outcome receipts go, while unacknowledged `ready` keeps its 30d custody window!
+    f.setNow(new Date(terminalAt + HOURS_24));
     f.server.pruneHistory();
     const retained = f.records().map((record) => record.id);
-    // Acknowledged and unknown-outcome receipts go; the time-expired but unreconciled
-    // response, the running operation and the account reset stay.
     expect(retained.sort()).toEqual(["account-reset-aged", held.id, ready.id].sort());
+    expect(f.operations.inspect(ready.id).response.state).toBe("ready");
     for (const path of [`/${acked.id}`, `/${acked.id}/result`, `/${torn.id}`])
       expect(await http(path)).toMatchObject({
         status: 404,
@@ -1127,10 +1128,19 @@ describe("model operations over the existing daemon command substrate", () => {
       expect(replay.body.code).not.toBe("model_request_invalid");
     }
     expect(posts).toHaveBeenCalledTimes(4);
-    expect(f.operations.inspect(ready.id).response.state).toBe("expired");
 
-    // Custody settles first (recorded expiry, bytes released); the next pass removes it.
+    // At 30d, `ready` expires; unreconciled it stays, then 24h after recorded expiry it retires.
+    const readyExpiresAt = Date.parse(
+      (ready.response as { state: "ready"; expiresAt: string }).expiresAt,
+    );
+    f.setNow(new Date(terminalAt + DAYS_30));
+    f.server.pruneHistory();
+    expect(f.operations.inspect(ready.id).response.state).toBe("expired");
     expect(f.operations.reconcileResources().errors).toEqual([]);
+    f.setNow(new Date(readyExpiresAt + HOURS_24 - 1));
+    f.server.pruneHistory();
+    expect(f.records().map((record) => record.id)).toContain(ready.id);
+    f.setNow(new Date(readyExpiresAt + HOURS_24));
     f.server.pruneHistory();
     expect(
       f
@@ -1163,7 +1173,7 @@ describe("model operations over the existing daemon command substrate", () => {
       commands: sql.graph.commands,
       resourceQueries: sql.graph.commands.queries,
       resources: () => resources,
-      now: () => new Date(terminalAt + DAYS_30),
+      now: () => new Date(terminalAt + DAYS_30 + HOURS_24),
       enqueue: async () => {
         throw new Error("replay cannot enqueue");
       },

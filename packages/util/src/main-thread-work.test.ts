@@ -87,7 +87,15 @@ describe("main-thread work by class (timing.work)", () => {
       window: { count: 2, totalMs: 5, maxMs: 3 },
     });
     for (let i = 0; i < 70; i += 1) timing.recordWork("run.stream", 1, `harness-${i}`);
-    for (const kind of ["control.handler", "journal.append", "store.commit", "process.launch"])
+    for (const kind of [
+      "control.handler",
+      "journal.append",
+      "store.commit",
+      "process.launch",
+      "retention.inventory",
+      "retention.candidate",
+      "prune.terminal",
+    ])
       timing.recordWork(kind as WorkClass, 1);
     const work = timing.facts().work;
     expect(work.length).toBeLessThanOrEqual(64);

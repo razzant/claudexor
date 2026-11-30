@@ -10,6 +10,10 @@ import { runLegacyImport } from "./importer.js";
 import { discoverLegacyPartitions } from "./import-discovery.js";
 import type { LegacyImportWorkerData } from "./import-worker.js";
 import { readThreadClosure, type ThreadClosure } from "./thread-closure.js";
+import {
+  createRetentionInventoryMemo,
+  runRetentionInventorySlice,
+} from "./retention-inventory-slices.js";
 import type {
   ExportReport,
   IntegrityReport,
@@ -167,6 +171,7 @@ export async function runMaintenanceWorker(
     if (!statement) statements.set(sql, (statement = db.prepare(sql)));
     return statement;
   };
+  const inventoryMemo = createRetentionInventoryMemo();
   port.on("message", (request: MaintenanceRequest) => {
     let response: MaintenanceResponse;
     try {
@@ -185,6 +190,13 @@ export async function runMaintenanceWorker(
             id: request.id,
             ok: true,
             result: threadClosure(db, prepare, request, data.hooks?.closureBarrier),
+          };
+          break;
+        case "retention_inventory_step":
+          response = {
+            id: request.id,
+            ok: true,
+            result: runRetentionInventorySlice({ prepare }, request.input, inventoryMemo),
           };
           break;
       }

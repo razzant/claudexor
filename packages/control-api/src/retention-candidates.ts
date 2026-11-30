@@ -16,6 +16,8 @@ export function runKeepReason(
 ): Exclude<keyof GcKeepCounts, "recent"> | null {
   if (record && !isTerminalLifecycle(record.state)) return "active";
   if (referenced.has(runId)) return "referenced";
+  if (!record && !hasTerminalEvidence(root)) return "unknown_state";
+  if (ageStampOf(root, record) > cutoff) return "young";
   try {
     if (hasActionableWorkProduct(root) || holdsRetainedSources(root, runId, report))
       return "actionable";
@@ -23,8 +25,6 @@ export function runKeepReason(
     report(error);
     return "actionable";
   }
-  if (!record && !hasTerminalEvidence(root)) return "unknown_state";
-  if (ageStampOf(root, record) > cutoff) return "young";
   return null;
 }
 

@@ -25,13 +25,13 @@ it("reads thousands of global thread bodies once and absorbs late lane owners be
     const parse = vi.spyOn(Thread, "parse");
     const inventory = await sql.graph.threads.retentionReferences();
     try {
-      const count = parse.mock.calls.length;
-      expect(count).toBe(3000);
+      // Cold thread-body inventory ran off the main thread on `claudexor-store-maintenance`!
+      expect(parse.mock.calls.length).toBe(0);
       const start = performance.now();
       for (let i = 0; i < 150; i++)
         expect(inventory.laneThreadIds!(join(root, `repo-${i}`)).size).toBe(3000);
       console.log("LANE-COST 3000 threads / 150 roots ms:", performance.now() - start);
-      expect(parse.mock.calls.length).toBe(count);
+      expect(parse.mock.calls.length).toBe(0);
       parse.mockClear();
       const fullStart = performance.now();
       const receipt = await createRetentionRunner({
@@ -46,8 +46,8 @@ it("reads thousands of global thread bodies once and absorbs late lane owners be
         performance.now() - fullStart,
       );
       expect(receipt.errors).toEqual([]);
-      // One maintenance read and one shared reference read, independent of roots.
-      expect(parse.mock.calls.length).toBe(6000);
+      // Only `retentionThreads()` runs on main (3000); `retentionReferences()` ran on the worker (0 on main), independent of roots!
+      expect(parse.mock.calls.length).toBe(3000);
       const late = sql.graph.threads.createThread({ title: "late owner", workspace: "in_place" });
       const afterInsert = parse.mock.calls.length;
       expect(inventory.laneThreadIds!(noProjectRepoRoot()).has(late.id)).toBe(true);

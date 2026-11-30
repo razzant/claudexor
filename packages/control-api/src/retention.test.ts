@@ -140,6 +140,12 @@ describe("runRetentionPass", () => {
     );
     expect(receipt.deleted_runs.map((row) => row.run_id)).toEqual(["run-ordinary"]);
     expect(receipt.kept.actionable).toBe(1);
+    expect(receipt.holds).toContainEqual(
+      expect.objectContaining({
+        class: "cleanup_suppressed",
+        example: expect.stringMatching(/^runs\/run-unreadable: .*ENOTDIR/),
+      }),
+    );
     expect(receipt.errors).toEqual([expect.stringMatching(/^runs\/run-unreadable: .*ENOTDIR/)]);
     expect(readFileSync(join(unreadable, "attempts"), "utf8")).toBe("not a directory");
     expect(existsSync(join(project.runsDir, "run-ordinary", "final"))).toBe(false);
@@ -983,5 +989,66 @@ describe("runRetentionPass", () => {
       run_id: "run-x",
       deleted_at: new Date(NOW).toISOString(),
     });
+  });
+
+  it("skips YAML reads on young runs (E4), skips survivingAnchorIds when no old anchor exists, and caps cold git-store sweeps (E5)", async () => {
+    const { project, root } = sandbox();
+    const youngDir = seedRun(project.runsDir, "run-young-broken-yaml");
+    // Malformed YAML inside a YOUNG run: because young runs are classified before YAML reads,
+    // this file is never read and causes zero errors!
+    writeFileSync(join(youngDir, "final", "work_product.yaml"), "[malformed: yaml");
+    // Corrupt work_product.yaml in another project's run while NO due anchor object exists anywhere:
+    // survivingAnchorIds is skipped completely!
+    const other = sandbox();
+    const otherYoung = seedRun(other.project.runsDir, "other-young");
+    writeFileSync(join(otherYoung, "final", "work_product.yaml"), "meta: [unterminated");
+
+    const coldEntries = Array.from({ length: 4 }, (_, i) => {
+      const p = sandbox();
+      const gitStore = join(p.root, "git-store");
+      execFileSync("git", ["init", "--bare", "-q", gitStore]);
+      const oid = execFileSync("git", ["--git-dir", gitStore, "hash-object", "-w", "--stdin"], {
+        input: `unreferenced-cold-${i}\n`,
+        encoding: "utf8",
+      }).trim();
+      const loosePath = join(gitStore, "objects", oid.slice(0, 2), oid.slice(2));
+      const aged = new Date(Date.now() - 3 * 3_600_000);
+      utimesSync(loosePath, aged, aged);
+      return { project: p.project, loosePath };
+    });
+    const coldProjects = coldEntries.map((entry) => entry.project);
+    const presentCount = () => coldEntries.filter((entry) => existsSync(entry.loosePath)).length;
+
+    const batchTriggers: number[] = [];
+    const passDeps = {
+      projects: () => [project, other.project, ...coldProjects],
+      records: () => [
+        { runId: "run-young-broken-yaml", state: "succeeded", finishedAt: daysAgo(1) },
+        { runId: "other-young", state: "succeeded", finishedAt: daysAgo(1) },
+      ],
+      referencedRunIds: () => new Set<string>(),
+      now: () => NOW,
+      maxColdGitStoreSweepsPerPass: 2,
+      onBatchTruncated: () => batchTriggers.push(1),
+    };
+
+    // Dry-run touches nothing and does NOT advance coldGitStoreCursor!
+    await runRetentionPass(POLICY, { dry_run: true }, passDeps);
+    expect(presentCount()).toBe(4);
+
+    // Pass 1 sweeps exactly 2 of the 4 cold git-stores:
+    const receipt = await runRetentionPass(POLICY, { dry_run: false }, passDeps);
+    expect(receipt.kept.young).toBe(2);
+    expect(receipt.holds).toEqual([]);
+    expect(receipt.errors).toEqual([]);
+    expect(batchTriggers).toEqual([]);
+    expect(presentCount()).toBe(2);
+    const sweptFirstPass = coldEntries.map((entry) => !existsSync(entry.loosePath));
+    expect(sweptFirstPass.filter(Boolean)).toHaveLength(2);
+
+    // Pass 2 rotates round-robin onto the remaining 2 cold git-stores!
+    await runRetentionPass(POLICY, { dry_run: false }, passDeps);
+    expect(presentCount()).toBe(0);
+    void root;
   });
 });

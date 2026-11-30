@@ -118,11 +118,11 @@ export function sqlStartupRoots(store: EngineStore) {
   return {
     projects: () =>
       roots(
-        "SELECT scope_root AS root FROM command WHERE live=1 AND scope_root IS NOT NULL UNION SELECT root FROM pruned_root",
+        "SELECT scope_root AS root FROM command INDEXED BY command_list WHERE live=1 AND kind='product' AND scope_root IS NOT NULL UNION SELECT root FROM pruned_root",
       ),
     execution: () =>
       roots(`SELECT DISTINCT json_extract(CAST(summary AS TEXT),'$.params.execution.workspaceRoot') AS root
-      FROM command WHERE live=1 AND json_type(CAST(summary AS TEXT),'$.params.execution.workspaceRoot')='text'`),
+      FROM command INDEXED BY command_list WHERE live=1 AND kind='product' AND json_type(CAST(summary AS TEXT),'$.params.execution.workspaceRoot')='text'`),
   };
 }
 /** Live product commands for project removal and retention. A run's scope is

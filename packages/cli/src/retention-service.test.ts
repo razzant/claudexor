@@ -11,11 +11,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ProjectThreadPort, ProjectStorePort } from "@claudexor/daemon";
-import { sqlActivityRecords } from "./sql-daemon-queries.js";
+import { sqlActivityRecords, sqlStartupRoots } from "./sql-daemon-queries.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { noProjectRepoRoot, projectRuntimeDir } from "@claudexor/util";
 import { createRetentionRunner, scheduleStartupRetention } from "./retention-service.js";
+import { createNativeHomeRetention } from "./native-home-retention.js";
+import { createCodexAdapter } from "@claudexor/harness-codex";
+import { CredentialProfile } from "@claudexor/schema";
+import { utimesSync } from "node:fs";
 import { threadPurgeOwner } from "./thread-purge.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
@@ -29,7 +33,7 @@ beforeEach(() => {
   // not inside the repo — scope it so fixtures never touch the real one.
   previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
   previousHome = process.env.HOME;
-  const configDir = mkdtempSync(join(tmpdir(), "claudexor-retention-cfg-"));
+  const configDir = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-retention-cfg-")));
   roots.push(configDir);
   process.env.CLAUDEXOR_CONFIG_DIR = configDir;
   // keep_last_runs_per_project defaults to 20 — a single aged run would be
@@ -117,6 +121,7 @@ function deps(input: {
           .filter((row) => row.state !== "purged" && !ignored.has(row.id))
           .flatMap((row) => [...row.run_ids, ...(row.head_run_id ? [row.head_run_id] : [])]),
       ),
+      nativeSessions: new Map(),
       records: input.records.filter((row) => row.runId),
     }),
     // Like the store, a purged thread drops out of every listing; only the
@@ -548,4 +553,185 @@ it("rechecks current trash state after inventory before invoking the purge owner
   });
   expect(purged).toEqual([]);
   expect(receipt.purged_threads).toEqual([]);
+});
+
+it("requests 1s continuation (hasMore) ONLY on deletion batch cap, never on holds, invalidations, or native vetoes", async () => {
+  const root = projectWithAgedRun("run-held");
+  // 1. Held namespace -> hasMore is false (waits for hourly revisit, no 1s tight loop!)
+  const heldRunner = createRetentionRunner(
+    deps({
+      projectRoots: [root],
+      healthyRoots: [],
+      records: [{ runId: "run-held", state: "succeeded", finishedAt: ancient }],
+    }),
+  );
+  const heldReceipt = await heldRunner({ dry_run: false });
+  expect(heldRunner.hasMore!(heldReceipt)).toBe(false);
+
+  // 2. Native home error/veto -> hasMore is false!
+  const nativeVetoRunner = createRetentionRunner({
+    ...deps({ projectRoots: [], healthyRoots: [], records: [] }),
+    nativeHomes: async () => {
+      throw new Error("native home busy");
+    },
+  });
+  const vetoReceipt = await nativeVetoRunner({ dry_run: false });
+  expect(vetoReceipt.truncated).toBe(true);
+  expect(nativeVetoRunner.hasMore!(vetoReceipt)).toBe(false);
+
+  // 3. Batch cap hit with remaining candidates -> hasMore is true!
+  const capRoot = projectWithAgedRun("run-cap-1");
+  const secondRun = join(new ArtifactStore(capRoot).runsDir(), "run-cap-2");
+  mkdirSync(join(secondRun, "final"), { recursive: true });
+  writeFileSync(join(secondRun, "final", "summary.md"), "# done\n");
+  const cappedRunner = createRetentionRunner({
+    ...deps({
+      projectRoots: [capRoot],
+      healthyRoots: [capRoot],
+      records: [
+        { runId: "run-cap-1", state: "succeeded", finishedAt: ancient },
+        { runId: "run-cap-2", state: "succeeded", finishedAt: ancient },
+      ],
+    }),
+    maxDeletionsPerPass: 1,
+  });
+  const firstPass = await cappedRunner({ dry_run: false });
+  expect(firstPass.deleted_runs).toHaveLength(1);
+  expect(cappedRunner.hasMore!(firstPass)).toBe(true);
+  const secondPass = await cappedRunner({ dry_run: false });
+  expect(secondPass.deleted_runs).toHaveLength(1);
+  expect(cappedRunner.hasMore!(secondPass)).toBe(false);
+});
+
+it("scopes sqlStartupRoots to product commands via command_list without scanning model rows", async () => {
+  const sqlRoot = realpathSync(mkdtempSync(join(tmpdir(), "startup-roots-sql-")));
+  roots.push(sqlRoot);
+  const sql = await sqlFixture(sqlRoot);
+  sqlStores.push(sql);
+  const prepared: string[] = [];
+  const orig = sql.store.prepare.bind(sql.store);
+  const proxy = new Proxy(sql.store, {
+    get(target, key) {
+      if (key !== "prepare") {
+        const v = Reflect.get(target, key, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      }
+      return (query: string) => {
+        prepared.push(query);
+        return orig(query);
+      };
+    },
+  });
+  const startup = sqlStartupRoots(proxy);
+  expect(startup.projects()).toEqual([]);
+  expect(startup.execution()).toEqual([]);
+  expect(prepared).toHaveLength(2);
+  for (const query of prepared) {
+    const plan = (
+      sql.store.prepare(`EXPLAIN QUERY PLAN ${query}`).all() as Array<{ detail: string }>
+    )
+      .map((r) => r.detail)
+      .join("\n");
+    expect(plan).toContain("USING INDEX command_list");
+    expect(plan).not.toMatch(/^SCAN command$/m);
+  }
+});
+
+it("drives native-home 1s continuation from shared budgetExhausted rather than per-home lineage holds", async () => {
+  const defaultHome = join(process.env.CLAUDEXOR_CONFIG_DIR!, "native", "codex");
+  mkdirSync(defaultHome, { recursive: true });
+  const makeProfileHome = (name: string) => {
+    const dir = join(process.env.CLAUDEXOR_CONFIG_DIR!, "profiles", name);
+    mkdirSync(join(dir, "sessions", "2020", "01", "01"), { recursive: true });
+    return dir;
+  };
+  const writeRollout = (home: string, uuid: string, content: string) => {
+    const file = join(
+      home,
+      "sessions",
+      "2020",
+      "01",
+      "01",
+      `rollout-2020-01-01T00-00-00-${uuid}.jsonl`,
+    );
+    writeFileSync(file, content);
+    const oldDate = new Date("2020-01-01T00:00:00.000Z");
+    utimesSync(file, oldDate, oldDate);
+    return file;
+  };
+
+  // (a) Two profiles sharing maxDeletions = 1: profile 1 deletes 1 (truncated: false),
+  //     profile 2 sees 0 remaining budget (deleted: 0, truncated: true, budgetExhausted: true) -> hasMore === true!
+  const homeA = makeProfileHome("a");
+  const homeB = makeProfileHome("b");
+  writeRollout(
+    homeA,
+    "00000000-0000-4000-8000-000000000001",
+    '{"type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000001"}}\n',
+  );
+  writeRollout(
+    homeB,
+    "00000000-0000-4000-8000-000000000002",
+    '{"type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000002"}}\n',
+  );
+  const profiles = [
+    CredentialProfile.parse({
+      profile_id: "p-a",
+      harness_id: "codex",
+      display_name: "A",
+      credential_kind: "config_dir_login",
+      isolation_locator: homeA,
+    }),
+    CredentialProfile.parse({
+      profile_id: "p-b",
+      harness_id: "codex",
+      display_name: "B",
+      credential_kind: "config_dir_login",
+      isolation_locator: homeB,
+    }),
+  ];
+  const baseDeps = deps({ projectRoots: [], healthyRoots: [], records: [] });
+  const exhaustedRunner = createRetentionRunner({
+    ...baseDeps,
+    nativeHomes: createNativeHomeRetention({
+      threads: baseDeps.threads,
+      isBusy: () => false,
+      registry: () => new Map([["codex", createCodexAdapter()]]),
+      profiles: () => profiles,
+      maxDeletions: 1,
+    }),
+  });
+  const rA = await exhaustedRunner({ dry_run: false, native_home_report: true });
+  expect(exhaustedRunner.hasMore!(rA)).toBe(true);
+
+  // (b) 1 sole unreadable rollout deleted + 1 readable sibling deferred by lineage hold with 499 budget slots left ->
+  //     receipt.truncated === true, yet budgetExhausted === false so hasMore === false!
+  const homeHold = makeProfileHome("hold");
+  writeRollout(homeHold, "00000000-0000-4000-8000-000000000011", "{corrupt-header\n");
+  writeRollout(
+    homeHold,
+    "00000000-0000-4000-8000-000000000012",
+    '{"type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000012"}}\n',
+  );
+  const holdRunner = createRetentionRunner({
+    ...baseDeps,
+    nativeHomes: createNativeHomeRetention({
+      threads: baseDeps.threads,
+      isBusy: () => false,
+      registry: () => new Map([["codex", createCodexAdapter()]]),
+      profiles: () => [
+        CredentialProfile.parse({
+          profile_id: "p-hold",
+          harness_id: "codex",
+          display_name: "Hold",
+          credential_kind: "config_dir_login",
+          isolation_locator: homeHold,
+        }),
+      ],
+      maxDeletions: 500,
+    }),
+  });
+  const rHold = await holdRunner({ dry_run: false, native_home_report: true });
+  expect(rHold.truncated).toBe(true);
+  expect(holdRunner.hasMore!(rHold)).toBe(false);
 });

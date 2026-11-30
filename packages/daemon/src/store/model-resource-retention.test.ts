@@ -6,9 +6,10 @@ import { describe, expect, it, vi } from "vitest";
 import { ModelOperations } from "../model-operations.js";
 import { setGlobalGenerationInTx } from "./generations.js";
 import { createPartition } from "./partitions.js";
-import { readResourceRow } from "./resource-rows.js";
+import { payloadRef, readResourceRow } from "./resource-rows.js";
 import { createSqlDaemonServices } from "./sql-daemon-services.js";
 import { EngineStore } from "./store.js";
+import { chunks } from "./test-support/resource-fixture.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
 const READY = "2026-01-01T00:00:00.000Z";
@@ -95,20 +96,47 @@ async function fixture() {
       await close();
       await open();
     },
+    async callerModelUpload(key: string, bytes: Buffer): Promise<ModelPayloadRef> {
+      const created = graph.resources.create(
+        {
+          purpose: "model",
+          kind: "file",
+          mime: "application/json",
+          name: "payload.json",
+          sizeBytes: bytes.length,
+        },
+        `${key}:create`,
+      );
+      await graph.resources.write(created.uploadId, chunks(bytes));
+      return payloadRef(graph.resources.finalize(created.uploadId, undefined, `${key}:finalize`));
+    },
     async completed(key: string, response?: ModelPayloadRef, expiresAt = EXPIRES) {
-      const request = graph.resources.publishModel(
-        Buffer.from(
-          JSON.stringify(
-            ModelCallRequest.parse({
-              source: "codex",
-              model: "fixture",
-              account: { mode: "pin", profileId: "fixture" },
-              messages: [{ role: "user", content: key }],
-            }),
-          ),
+      const reqBytes = Buffer.from(
+        JSON.stringify(
+          ModelCallRequest.parse({
+            source: "codex",
+            model: "fixture",
+            account: { mode: "pin", profileId: "fixture" },
+            messages: [{ role: "user", content: key }],
+          }),
         ),
       );
+      const createdReq = graph.resources.create(
+        {
+          purpose: "model",
+          kind: "file",
+          mime: "application/json",
+          name: "request.json",
+          sizeBytes: reqBytes.length,
+        },
+        `${key}:req-create`,
+      );
+      await graph.resources.write(createdReq.uploadId, chunks(reqBytes));
+      const request = payloadRef(
+        graph.resources.finalize(createdReq.uploadId, undefined, `${key}:req-finalize`),
+      );
       const detail = await operations.create(request, key);
+      // Internal publishModel creates 0 unreachable idempotency rows!
       response ??= graph.resources.publishModel(Buffer.from('{"answer":"done"}'));
       const readyAt = new Date(Date.parse(expiresAt) - 30 * 24 * 60 * 60 * 1000).toISOString();
       graph.commands.current().update(detail.id, {
@@ -163,20 +191,37 @@ describe("model response expiry through the SQL composition", () => {
       releasedAt: LATE,
       expiresAt: null,
     });
+    expect(f.bindings(op.response)).toBe(0);
     expect(await f.graph.resources.pruneUploadBindings()).toEqual({
-      removed: 2,
+      removed: 0,
       interrupted: false,
     });
-    expect(f.bindings(op.response)).toBe(0);
     expect(f.bindings(op.request)).toBe(2);
     expect((await f.operations.create(op.request, op.key)).id).toBe(op.id);
     expect(f.enqueue).toHaveBeenCalledOnce();
     expect(f.resolveModel).not.toHaveBeenCalled();
+    // While `op` survives in `command`, its caller upload bindings stay protected as part of the INV-064 bundle;
+    // once `pruneHistory` retires `op` past 24h, its bindings retire with it!
+    f.setNow("2026-04-02T01:00:00.000Z");
+    expect(await f.graph.resources.pruneUploadBindings()).toEqual({
+      removed: 0,
+      interrupted: false,
+    });
+    expect(f.bindings(op.request)).toBe(2);
+    expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual([
+      op.id,
+    ]);
+    await f.store.flushed();
+    expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual(
+      [],
+    );
+    expect(f.bindings(op.request)).toBe(0);
   });
 
   it("retries failed expiry after reopen using the persisted receipt date", async () => {
-    const f = await fixture(),
-      op = await f.completed("retry-expiry");
+    const f = await fixture();
+    const callerResp = await f.callerModelUpload("retry-resp", Buffer.from('{"answer":"done"}'));
+    const op = await f.completed("retry-expiry", callerResp);
     f.setNow(LATE);
     vi.spyOn(f.graph.resources, "expireModel").mockImplementationOnce(() => {
       throw new Error("expiry metadata unavailable");
@@ -198,9 +243,19 @@ describe("model response expiry through the SQL composition", () => {
       expiresAt: EXPIRES,
     });
     expect(await f.graph.resources.pruneUploadBindings()).toEqual({
-      removed: 2,
+      removed: 0,
       interrupted: false,
     });
+    f.setNow("2026-04-02T01:00:00.000Z");
+    expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual([
+      op.id,
+    ]);
+    await f.store.flushed();
+    expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual(
+      [],
+    );
+    expect(f.bindings(op.request)).toBe(0);
+    expect(f.bindings(op.response)).toBe(0);
     expect(f.operations.reconcileResources().released).toEqual([]);
     expect(f.resolveModel).not.toHaveBeenCalled();
   });
@@ -208,8 +263,9 @@ describe("model response expiry through the SQL composition", () => {
   it.each(["2026-01-15T00:00:00.000Z", LATE])(
     "ACK at %s preserves ordinary release or known expiry",
     async (now) => {
-      const f = await fixture(),
-        op = await f.completed("ack");
+      const f = await fixture();
+      const callerResp = await f.callerModelUpload("ack-resp", Buffer.from('{"answer":"done"}'));
+      const op = await f.completed("ack", callerResp);
       f.setNow(now);
       const expired = now === LATE;
       expect(f.operations.acknowledge(op.id, op.response.sha256).response).toMatchObject({
@@ -221,8 +277,9 @@ describe("model response expiry through the SQL composition", () => {
         releasedAt: expired ? EXPIRES : now,
         expiresAt: expired ? EXPIRES : null,
       });
+      // Surviving command still holds caller upload bindings until command retirement.
       expect(await f.graph.resources.pruneUploadBindings()).toEqual({
-        removed: expired ? 2 : 0,
+        removed: 0,
         interrupted: false,
       });
       expect(f.operations.acknowledge(op.id, op.response.sha256).response.state).toBe(
@@ -232,8 +289,9 @@ describe("model response expiry through the SQL composition", () => {
   );
 
   it("keeps another live response owner and releases at the last known expiry", async () => {
-    const f = await fixture(),
-      first = await f.completed("first-owner");
+    const f = await fixture();
+    const sharedResp = await f.callerModelUpload("shared-resp", Buffer.from('{"answer":"done"}'));
+    const first = await f.completed("first-owner", sharedResp);
     const laterExpiry = "2026-05-01T00:00:00.000Z";
     f.setNow(LATE);
     const second = await f.completed("second-owner", first.response, laterExpiry);
@@ -253,10 +311,13 @@ describe("model response expiry through the SQL composition", () => {
       releasedAt: laterExpiry,
       expiresAt: laterExpiry,
     });
+    expect(
+      f.graph.commands.pruneHistory(500, 0, Date.parse("2026-07-02T01:00:00.000Z")).sort(),
+    ).toEqual([first.id, second.id].sort());
     expect(await f.graph.resources.pruneUploadBindings()).toEqual({
       removed: 6,
       interrupted: false,
-    }); // two requests plus the response
+    }); // two requests plus the shared response once both commands retired
     await f.graph.resources.drainCleanup();
     expect(f.graph.resources.readModel(sibling).toString()).toBe('{"answer":"done"}');
   });

@@ -520,14 +520,22 @@ invariant or operator decision before proceeding.
   response bytes after explicit digest-bound acknowledgement, or 30 days from
   readiness if unacknowledged. Existing maintenance reclaims crash residue;
   the caller retains conversation history.
-  CONCEPT-CHANGE(INV-064), #637: the compact command receipt and its
-  idempotency binding last 30 days after the terminal and never before the
-  response and both resources settle; until then a same-key create cannot turn
-  into another generation. A missing receipt proves neither non-dispatch nor
-  cost. Rationale: an uncapped receipt per model call grew without bound, and
-  its host retries only within a live call. verify:
+  CONCEPT-CHANGE(INV-064), #637: once a model operation is terminal and its
+  response custody and both resources have settled (acknowledged, expired, or
+  absent — never while `ready`, which keeps its 30-day pickup window), its
+  compact command receipt, command idempotency binding, stream event copies,
+  and settled model-purpose upload, resource, and upload-idempotency rows
+  retire 24 hours after the later of termination and acknowledgement/expiry;
+  until then a same-key create cannot turn into another generation. Internal
+  daemon-produced model result uploads bind no caller idempotency rows, and
+  ordinary attachments and account resets keep their existing rules. A missing
+  receipt proves neither non-dispatch nor cost. Rationale: retaining 30 days of
+  settled model-call transport exhaust grew SQLite tables without bound under
+  high-frequency host loops, while callers acknowledge custody within a live
+  exchange and unacknowledged ready results still hold 30 days. verify:
   `packages/daemon/src/model-operations.test.ts`,
-  `packages/daemon/src/store/model-receipt-retention.test.ts`.
+  `packages/daemon/src/store/model-receipt-retention.test.ts`,
+  `packages/daemon/src/store/upload-binding-retention.test.ts`.
 - **INV-065** Every selected lane must declare finite MIME, byte/count and
   transport support for every mandatory attachment. Mixed pools fail before
   enqueue when any selected lane cannot receive the same bytes; adapters verify

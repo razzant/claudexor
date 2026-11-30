@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { sqlFixture } from "./test-support/sql-fixture.js";
 import { currentGeneration } from "./partitions.js";
-it("parses each distinct params body once per pass, including changed-owner refreshes", async () => {
+import { diskRetentionReferences } from "../../dist/store/retention-references.js";
+
+it("parses each distinct params body once in the worker and zero times on main, reusing the memo across refreshes and passes", async () => {
   const root = mkdtempSync(join(tmpdir(), "retention-params-"));
   const sql = await sqlFixture(root);
   const body = JSON.stringify({ prompt: "Repeated immutable input", continueFrom: "predecessor" });
@@ -25,19 +27,49 @@ it("parses each distinct params body once per pass, including changed-owner refr
     const spy = vi.spyOn(JSON, "parse");
     restore = () => spy.mockRestore();
     const count = () => spy.mock.calls.filter(([text]) => text === body).length;
+
+    // 1. Worker-backed inventory parses off the main thread (0 parses on main),
+    //    hydrates the main-thread memo, and main-thread refresh reuses it without re-parsing!
     const proof = await sql.graph.threads.retentionReferences();
-    expect(count()).toBe(1);
+    expect(count()).toBe(0);
+    expect(proof.referencedRunIds.has("predecessor")).toBe(true);
     sql.store.transaction(() =>
       sql.store.prepare("UPDATE command SET state='running' WHERE id='job-1'").run(),
     );
     await proof.refresh!();
     expect(proof.recheck!()).toBe(true);
     expect(proof.referencedRunIds.has("predecessor")).toBe(true);
-    expect(count()).toBe(1);
+    expect(count()).toBe(0);
     proof.close!();
-    const next = await sql.graph.threads.retentionReferences();
-    expect(count()).toBe(2);
-    next.close!();
+
+    // 2. Direct in-process fallback also reuses the store-scoped memo across passes (0 new parses)!
+    const local = await diskRetentionReferences(sql.store);
+    expect(local.referencedRunIds.has("predecessor")).toBe(true);
+    expect(count()).toBe(0);
+    local.close!();
+
+    // 3. A brand-new distinct params_sha parses once on first sight and 0 times on the next pass.
+    const body2 = JSON.stringify({ prompt: "Second immutable input", continueFrom: "pred-2" });
+    const digest2 = createHash("sha256").update(body2).digest("hex");
+    const count2 = () => spy.mock.calls.filter(([text]) => text === body2).length;
+    sql.store.transaction(() => {
+      sql.store
+        .prepare("INSERT INTO blob(sha256,size,inline) VALUES(?,?,?)")
+        .run(digest2, Buffer.byteLength(body2), Buffer.from(body2));
+      for (let n = 0; n < 5; n++) {
+        sql.store
+          .prepare(
+            "INSERT INTO command(id,pid,operation,state,created_at,summary,continue_from,params_sha,kind) VALUES(?,?,'run.create','queued','2021',?,'pred-2',?,'product')",
+          )
+          .run(`job2-${n}`, pid, Buffer.from("{}"), digest2);
+      }
+    });
+    const local1 = await diskRetentionReferences(sql.store);
+    expect(count2()).toBe(1);
+    local1.close!();
+    const local2 = await diskRetentionReferences(sql.store);
+    expect(count2()).toBe(1);
+    local2.close!();
   } finally {
     restore();
     await sql.close();

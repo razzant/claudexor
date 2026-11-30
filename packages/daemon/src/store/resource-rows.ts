@@ -29,6 +29,10 @@ export interface UploadRow {
   finalization?: UploadFinalization;
   /** A keyed import's binding and declared digest; that import alone completes the upload. */
   import?: UploadImportBinding;
+  /** Adopted from a pre-SQL legacy idempotency file; kept so the file never resurrects. */
+  legacy?: boolean;
+  /** Created directly inside SQL (`SqlUploads.open`), never backed by a legacy JSON file. */
+  sql?: boolean;
 }
 export interface UploadImportBinding {
   keyDigest: string;

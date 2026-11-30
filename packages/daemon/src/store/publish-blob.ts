@@ -64,7 +64,7 @@ export class PublishBlob {
         );
       return this.complete(upload, undefined, true);
     }
-    return this.publish(upload, expectedSha256, keyDigest, requestDigest, true);
+    return this.publish(upload, expectedSha256, keyDigest, requestDigest, callerKey !== undefined);
   }
 
   /** A keyed import completes under its own binding, with the digest it declared up front. */

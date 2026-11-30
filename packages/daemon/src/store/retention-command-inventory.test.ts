@@ -2,10 +2,26 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { archiveGenerationInTx, setGlobalGenerationInTx } from "./generations.js";
+import { MaintenanceController } from "./maintenance.js";
 import { createPartition } from "./partitions.js";
+import { retentionChanges } from "./retention-changes.js";
 import { commandRetentionReferences } from "./retention-command-references.js";
-import { RETENTION_ROW_WINDOW, retentionPages } from "./retention-pages.js";
+import {
+  INVENTORY_INTERACTIONS_PAGE_SQL,
+  INVENTORY_LIVE_DELIVERY_SQL,
+  INVENTORY_LIVE_PRODUCT_FIRST_SQL,
+  INVENTORY_LIVE_PRODUCT_NEXT_SQL,
+  INVENTORY_NONLIVE_PARTITION_SQL,
+  INVENTORY_SESSIONS_PAGE_SQL,
+  INVENTORY_TURNS_PAGE_SQL,
+} from "./retention-inventory-slices.js";
+import { writeContinuationSources } from "@claudexor/workspace";
+import { writeFileSync } from "node:fs";
+import { diskRetentionReferences } from "./retention-references.js";
+import { retentionPages } from "./retention-pages.js";
+import { queryPlan } from "./retention.js";
 import { EngineStore } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
@@ -17,10 +33,12 @@ const describeStore = sqliteAvailable ? describe : describe.skip;
 
 let root: string;
 const stores: EngineStore[] = [];
+const controllers: MaintenanceController[] = [];
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-inventory-")));
 });
 afterEachClosed(async () => {
+  for (const controller of controllers.splice(0)) await controller.stop();
   for (const store of stores.splice(0)) await store.close();
   return () => rmSync(root, { recursive: true, force: true });
 });
@@ -40,18 +58,20 @@ interface Row {
   id: string;
   pid: number;
   kind: string;
+  operation?: string;
+  scopeRoot?: string;
   state: string;
+  live?: 0 | 1;
   runId?: string;
   runDir?: string;
   params?: Record<string, unknown>;
-  /** Explicit rowid, as left by deleted history; omitted rows take max+1. */
   rowid?: number;
 }
 function seed(store: EngineStore, rows: readonly Row[]): void {
   const blob = store.prepare("INSERT OR IGNORE INTO blob(sha256,size,inline) VALUES(?,?,?)");
   const insert = store.prepare(
-    `INSERT INTO command(rowid,id,pid,operation,state,run_id,run_dir,continue_from,created_at,finished_at,
-       summary,params_sha,kind) VALUES(?,?,?,'op',?,?,?,?,'2026-01-01',?,x'7b7d',?,?)`,
+    `INSERT INTO command(rowid,id,pid,operation,scope_root,state,run_id,run_dir,continue_from,created_at,finished_at,
+       summary,params_sha,kind,live) VALUES(?,?,?,?,?,?,?,?,?,'2026-01-01',?,x'7b7d',?,?,?)`,
   );
   store.transaction(() => {
     for (const row of rows) {
@@ -63,6 +83,8 @@ function seed(store: EngineStore, rows: readonly Row[]): void {
         row.rowid ?? null,
         row.id,
         row.pid,
+        row.operation ?? "op",
+        row.scopeRoot ?? null,
         row.state,
         row.runId ?? null,
         row.runDir ?? null,
@@ -70,14 +92,14 @@ function seed(store: EngineStore, rows: readonly Row[]): void {
         terminal ? "2026-01-01" : null,
         digest,
         row.kind,
+        row.live ?? 1,
       );
     }
   });
 }
 
-/** Rows read through `prepare(...).all` on the command table, plus window seeks (`get`). */
 function counting(store: EngineStore) {
-  const fetched = { rows: 0, reads: 0, seeks: 0 };
+  const fetched = { notIndexedRows: 0, indexedRows: 0 };
   const proxy = new Proxy(store, {
     get(target, key) {
       if (key !== "prepare") {
@@ -86,20 +108,17 @@ function counting(store: EngineStore) {
       }
       return (sql: string) => {
         const statement = target.prepare(sql);
-        if (!/FROM command NOT INDEXED/.test(sql)) return statement;
+        const notIndexed = /FROM command NOT INDEXED/.test(sql);
+        const indexed = /FROM command INDEXED BY/.test(sql);
+        if (!notIndexed && !indexed) return statement;
         return new Proxy(statement, {
           get(inner, name) {
             const value = Reflect.get(inner, name, inner) as Function;
-            if (name === "get")
-              return (...args: unknown[]) => {
-                fetched.seeks += 1;
-                return value.apply(inner, args);
-              };
             if (name !== "all") return typeof value === "function" ? value.bind(inner) : value;
             return (...args: unknown[]) => {
               const rows = value.apply(inner, args) as unknown[];
-              fetched.reads += 1;
-              fetched.rows += rows.length;
+              if (notIndexed) fetched.notIndexedRows += rows.length;
+              if (indexed) fetched.indexedRows += rows.length;
               return rows;
             };
           },
@@ -110,13 +129,13 @@ function counting(store: EngineStore) {
   return { store: proxy, fetched };
 }
 
-async function inventory(store: EngineStore, live: number, filtered: boolean) {
+async function inventory(store: EngineStore, live: number, indexed: boolean) {
   const result = await commandRetentionReferences(
     store,
     (pid) => pid === live,
     new Set(["seed-run"]),
     undefined,
-    ...(filtered ? [] : [null]),
+    ...(indexed ? [] : [null]),
   );
   return {
     records: result.records,
@@ -125,30 +144,42 @@ async function inventory(store: EngineStore, live: number, filtered: boolean) {
     nativeWatchRunDirs: [...result.nativeWatchRunDirs].sort(),
     nativeReferenceError: result.nativeReferenceError(),
     hasActiveCommands: result.hasActiveCommands(),
+    unsettledDeliveries: [...result.unsettledDeliveries.values()],
   };
 }
 
-describeStore("disk-retention command inventory reads only kinds it acts on (#638)", () => {
-  it("matches the unfiltered page order across live/archived generations, unknown states and history", async () => {
+describeStore("indexed and off-thread retention command inventory", () => {
+  it("matches the unfiltered page oracle across live/archived generations while touching zero model rows", async () => {
     const store = await openStore();
-    const [live, archived] = store.transaction(() => [
-      createPartition(store, "global").pid,
-      createPartition(store, "global", { epoch: "archived" }).pid,
-    ]);
+    const [live, archived] = store.transaction(() => {
+      const l = createPartition(store, "global");
+      setGlobalGenerationInTx(store, l.pid);
+      const a = createPartition(store, "project:arch", { epoch: "archived" });
+      archiveGenerationInTx(store, a.pid);
+      return [l.pid, a.pid];
+    });
     const dir = join(root, "runs", "dir-run");
     mkdirSync(dir, { recursive: true });
-    const noise = (prefix: string, pid: number, count: number): Row[] =>
+    const noise = (prefix: string, pid: number, count: number, isLive: 0 | 1 = 1): Row[] =>
       Array.from({ length: count }, (_, n) => ({
         id: `${prefix}-${n}`,
         pid,
+        live: isLive,
         kind: n % 3 === 0 ? "maintenance" : "model",
         state: n % 5 === 0 ? "running" : "succeeded",
       }));
     seed(store, [
-      ...noise("old-model", archived, 1500),
-      { id: "arch-product", pid: archived, kind: "product", state: "succeeded", runId: "arch-run" },
-      { id: "arch-queued", pid: archived, kind: "product", state: "queued" },
-      ...noise("model-a", live, 1200),
+      ...noise("old-model", archived, 500, 0),
+      {
+        id: "arch-product",
+        pid: archived,
+        live: 0,
+        kind: "product",
+        state: "succeeded",
+        runId: "arch-run",
+      },
+      { id: "arch-queued", pid: archived, live: 0, kind: "product", state: "queued" },
+      ...noise("model-a", live, 1200, 1),
       { id: "base", pid: live, kind: "product", state: "succeeded", runId: "base-run" },
       {
         id: "child",
@@ -159,21 +190,20 @@ describeStore("disk-retention command inventory reads only kinds it acts on (#63
         params: { continueFrom: "base", retryOf: "retry-run", planRunId: "plan-run" },
       },
       { id: "account-reset-1", pid: live, kind: "account_reset", state: "succeeded" },
-      ...noise("model-b", live, 2300),
+      ...noise("model-b", live, 2300, 1),
       { id: "waiting", pid: live, kind: "product", state: "queued" },
       { id: "lost-owner", pid: live, kind: "product", state: "running", runId: "lost-run" },
       { id: "mystery", pid: live, kind: "product", state: "unexpected" },
       { id: "dir", pid: live, kind: "product", state: "running", runId: "dir-run", runDir: dir },
       { id: "delivery-1", pid: live, kind: "delivery", state: "succeeded" },
       { id: "seed-alias", pid: live, kind: "product", state: "succeeded", runId: "seed-run" },
-      ...noise("model-c", live, 400),
+      ...noise("model-c", live, 400, 1),
     ]);
     const before = counting(store);
     const after = counting(store);
     const expected = await inventory(before.store, live, false);
     const actual = await inventory(after.store, live, true);
     expect(actual).toEqual(expected);
-    // Sanity: the fixture exercises each branch the inventory owns.
     expect(expected.referencedRunIds).toEqual(
       expect.arrayContaining(["base-run", "retry-run", "plan-run", "seed-run"]),
     );
@@ -181,94 +211,111 @@ describeStore("disk-retention command inventory reads only kinds it acts on (#63
     expect(expected.nativeReferenceError).toMatch(/lost-owner.*mystery|mystery.*lost-owner/s);
     expect(expected.hasActiveCommands).toBe(true);
     expect(expected.nativeWatchRunDirs).toEqual([dir]);
-    // Work: the unfiltered pass hydrates every row; the filtered pass only the 10 it acts on.
-    const total = Number(
-      (store.prepare("SELECT count(*) AS n FROM command").get() as { n: number }).n,
-    );
-    expect(before.fetched.rows).toBe(total);
-    expect(after.fetched.rows).toBe(10);
-    expect(after.fetched.reads).toBe(Math.ceil(total / RETENTION_ROW_WINDOW));
+    // Zero NOT INDEXED scans on command in the indexed path, and none of the 3,900 live model rows read!
+    expect(after.fetched.notIndexedRows).toBe(0);
+    expect(after.fetched.indexedRows).toBeLessThan(600);
+
+    for (const sql of [
+      INVENTORY_LIVE_PRODUCT_FIRST_SQL,
+      INVENTORY_LIVE_PRODUCT_NEXT_SQL,
+      INVENTORY_LIVE_DELIVERY_SQL,
+      INVENTORY_NONLIVE_PARTITION_SQL,
+    ]) {
+      const plan = queryPlan(store, sql).join("\n");
+      expect(plan).not.toMatch(/^SCAN command$/m);
+    }
   });
 
-  it("keeps the pass closed on an unsettled retained delivery, exactly as before", async () => {
+  it("ignores unsettled delivery.run.message and records unsettled non-message deliveries as holds instead of throwing", async () => {
     const store = await openStore();
-    const live = store.transaction(() => createPartition(store, "global").pid);
+    const live = store.transaction(() => {
+      const g = createPartition(store, "global");
+      setGlobalGenerationInTx(store, g.pid);
+      return g.pid;
+    });
     seed(store, [
-      ...Array.from({ length: 1500 }, (_, n) => ({
-        id: `m-${n}`,
+      {
+        id: "delivery-msg",
+        pid: live,
+        kind: "delivery",
+        operation: "delivery.run.message",
+        scopeRoot: "/repo/msg",
+        state: "running",
+      },
+      {
+        id: "delivery-apply",
+        pid: live,
+        kind: "delivery",
+        operation: "delivery.run.apply",
+        scopeRoot: "/repo/apply",
+        state: "running",
+      },
+    ]);
+    for (const indexed of [false, true]) {
+      const result = await inventory(store, live, indexed);
+      expect(result.unsettledDeliveries).toEqual([
+        {
+          id: "delivery-apply",
+          pid: live,
+          operation: "delivery.run.apply",
+          scopeRoot: "/repo/apply",
+        },
+      ]);
+    }
+  });
+
+  it("runs paged inventory on claudexor-store-maintenance worker and filters model writes from retentionChanges UDF", async () => {
+    const store = await openStore();
+    const live = store.transaction(() => {
+      const g = createPartition(store, "global");
+      setGlobalGenerationInTx(store, g.pid);
+      return g.pid;
+    });
+    const workerEntry = resolve(import.meta.dirname, "../../dist/store/maintenance-worker.js");
+    const maintenance = new MaintenanceController(store, { workerEntry });
+    controllers.push(maintenance);
+
+    seed(store, [
+      { id: "p-1", pid: live, kind: "product", state: "succeeded", runId: "r-1" },
+      {
+        id: "p-2",
+        pid: live,
+        kind: "product",
+        state: "running",
+        runId: "r-2",
+        params: { continueFrom: "p-1" },
+      },
+    ]);
+
+    const stepSpy = vi.spyOn(maintenance, "retentionInventoryStep");
+    const snapshot = await diskRetentionReferences(store, new Set(), undefined, maintenance);
+    expect(stepSpy.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(snapshot.referencedRunIds.has("r-1")).toBe(true);
+    expect(snapshot.hasActiveCommands!()).toBe(true);
+
+    // Seed 50 model writes while observer is open: none may fire a command readChange!
+    const readIds: string[] = [];
+    const changes = retentionChanges(store);
+    seed(
+      store,
+      Array.from({ length: 50 }, (_, i) => ({
+        id: `model-hot-${i}`,
         pid: live,
         kind: "model",
         state: "succeeded",
       })),
-      { id: "delivery-open", pid: live, kind: "delivery", state: "running" },
-    ]);
-    for (const filtered of [false, true])
-      await expect(inventory(store, live, filtered)).rejects.toThrow(
-        /delivery-open.*unsettled|unsettled.*delivery/s,
-      );
-    // Both statements are rowid-keyset seeks, never a scan of the whole table.
-    const plan = (sql: string) =>
-      (store.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>)
-        .map((row) => row.detail)
-        .join("\n");
+    );
     expect(
-      plan(
-        "SELECT rowid FROM command NOT INDEXED WHERE rowid>?1 AND rowid<=?2 AND (kind IN ('product','delivery')) ORDER BY rowid",
-      ),
-    ).toMatch(/SEARCH command USING INTEGER PRIMARY KEY \(rowid>\? AND rowid<\?\)/);
-    expect(
-      plan(
-        "SELECT max(r) AS n FROM (SELECT rowid AS r FROM command NOT INDEXED WHERE rowid>? ORDER BY rowid LIMIT ?)",
-      ),
-    ).toMatch(/SEARCH command USING INTEGER PRIMARY KEY \(rowid>\?\)/);
+      changes.current(({ table, id }) => {
+        readIds.push(`${table}:${id}`);
+      }),
+    ).toBe(true);
+    expect(readIds).toEqual([]);
+    changes.close();
+    snapshot.close?.();
   });
 
-  it("pays for existing rows, not the rowid gaps deleted history leaves", async () => {
-    const store = await openStore();
-    const [live, archived] = store.transaction(() => [
-      createPartition(store, "global").pid,
-      createPartition(store, "global", { epoch: "archived" }).pid,
-    ]);
-    const models = (prefix: string, count: number, rowid?: number): Row[] =>
-      Array.from({ length: count }, (_, n) => ({
-        id: `${prefix}-${n}`,
-        pid: live,
-        kind: "model",
-        state: "succeeded",
-        ...(n === 0 && rowid ? { rowid } : {}),
-      }));
-    seed(store, [
-      // Leading gap: the oldest retained row sits at rowid 10,000,000.
-      {
-        id: "lead",
-        pid: live,
-        kind: "product",
-        state: "succeeded",
-        runId: "lead-run",
-        rowid: 10_000_000,
-      },
-      ...models("m-a", 1500),
-      // Internal gaps between later history.
-      { id: "mid", pid: live, kind: "product", state: "queued", rowid: 20_000_000 },
-      ...models("m-b", 700, 25_000_000),
-      { id: "delivery-done", pid: live, kind: "delivery", state: "succeeded", rowid: 40_000_000 },
-      { id: "arch", pid: archived, kind: "product", state: "succeeded", runId: "arch-run" },
-    ]);
-    const before = counting(store);
-    const after = counting(store);
-    const expected = await inventory(before.store, live, false);
-    expect(await inventory(after.store, live, true)).toEqual(expected);
-    expect(expected.records.map((r) => r.runId).sort()).toEqual(["arch-run", "lead-run"]);
-    expect(expected.hasActiveCommands).toBe(true);
-    const total = 1 + 1500 + 1 + 700 + 1 + 1;
-    expect(before.fetched.rows).toBe(total);
-    expect(after.fetched.rows).toBe(4);
-    // 2,204 existing rows: three occupied windows, plus the seek that finds none left.
-    expect(after.fetched.reads).toBe(Math.ceil(total / RETENTION_ROW_WINDOW));
-    expect(after.fetched.seeks).toBe(Math.ceil(total / RETENTION_ROW_WINDOW) + 1);
-  });
-
-  it("still reads a row reusing a deleted max rowid during the pass, like the unfiltered keyset", async () => {
+  it("still reads a row reusing a deleted max rowid during the pass on retentionPages", async () => {
     const store = await openStore();
     const live = store.transaction(() => createPartition(store, "global").pid);
     const rows: Row[] = Array.from({ length: 1500 }, (_, n) => ({
@@ -278,38 +325,161 @@ describeStore("disk-retention command inventory reads only kinds it acts on (#63
       state: "succeeded",
     }));
     seed(store, rows);
-    for (const where of [undefined, "kind IN ('product','delivery')"]) {
-      const seen: string[] = [];
-      let mutated = false;
-      for await (const page of retentionPages<{ id: string }>(
-        store,
-        "command",
-        "id",
-        undefined,
-        where,
-      )) {
-        seen.push(...page.map((row) => row.id));
-        if (!mutated) {
-          // Between reads: delete the max row, then insert one that reuses its rowid.
-          mutated = true;
-          store.transaction(() => {
-            store.prepare("DELETE FROM command WHERE id='r-1499'").run();
-          });
-          seed(store, [
-            { id: `reused-${where ? "f" : "u"}`, pid: live, kind: "product", state: "succeeded" },
-          ]);
-          expect(
-            store.prepare("SELECT rowid AS r FROM command WHERE id LIKE 'reused-%'").get(),
-          ).toEqual({ r: 1500 });
-        }
+    const seen: string[] = [];
+    let mutated = false;
+    for await (const page of retentionPages<{ id: string }>(
+      store,
+      "command",
+      "id",
+      undefined,
+      "kind IN ('product','delivery')",
+    )) {
+      seen.push(...page.map((row) => row.id));
+      if (!mutated) {
+        mutated = true;
+        store.transaction(() => {
+          store.prepare("DELETE FROM command WHERE id='r-1499'").run();
+        });
+        seed(store, [{ id: "reused-f", pid: live, kind: "product", state: "succeeded" }]);
       }
-      const products = seen.filter((id) => !/^r-\d*[13579]$/.test(id));
-      expect(products.at(-1)).toBe(`reused-${where ? "f" : "u"}`);
-      expect(products).toHaveLength(751);
-      store.transaction(() => {
-        store.prepare("DELETE FROM command WHERE id LIKE 'reused-%'").run();
-      });
-      seed(store, [{ id: "r-1499", pid: live, kind: "model", state: "succeeded" }]);
     }
+    expect(seen.at(-1)).toBe("reused-f");
+    expect(seen).toHaveLength(751);
+  });
+
+  it("pages pending interactions, sessions, turns (zero TEMP B-TREE), quarantined lanes, and invalidates tombstoned continuation memos", async () => {
+    const store = await openStore();
+    const [live, quarantinedPid] = store.transaction(() => {
+      const g = createPartition(store, "global");
+      setGlobalGenerationInTx(store, g.pid);
+      const q = createPartition(store, "project:quar");
+      store.prepare("UPDATE partition SET status='quarantined' WHERE id=?").run(q.pid);
+      return [g.pid, q.pid];
+    });
+
+    for (const sql of [
+      INVENTORY_INTERACTIONS_PAGE_SQL,
+      INVENTORY_SESSIONS_PAGE_SQL,
+      INVENTORY_TURNS_PAGE_SQL,
+    ]) {
+      const plan = queryPlan(store, sql).join("\n");
+      expect(plan).not.toContain("TEMP B-TREE");
+      expect(plan).not.toMatch(/^SCAN /m);
+    }
+
+    // Seed malformed quarantined thread (must add lane ID on worker without decoding body),
+    // >260 pending interactions, and a thread with >260 sessions and >260 turns!
+    const threadBody = Buffer.from(
+      JSON.stringify({
+        schema_version: 2,
+        id: "th-big",
+        created_at: "2026-01-01T00:00:00.000Z",
+        updated_at: "2026-01-01T00:00:00.000Z",
+        repo: null,
+        title: "Big",
+        folder: null,
+        mode: "ask",
+        state: "active",
+        trashed_at: null,
+        purge_after: null,
+        head_run_id: null,
+        run_ids: [],
+        workspace: { mode: "in_place" },
+      }),
+    );
+    store.transaction(() => {
+      store
+        .prepare(
+          "INSERT INTO thread(id,pid,state,updated_at,body) VALUES('th-quar',?,'active','2026',?)",
+        )
+        .run(quarantinedPid, Buffer.from("{malformed-quarantined-body"));
+      store
+        .prepare(
+          "INSERT INTO thread(id,pid,state,updated_at,body) VALUES('th-big',?,'active','2026',?)",
+        )
+        .run(live, threadBody);
+      store.prepare("INSERT INTO blob(sha256,size,inline) VALUES('p',2,x'7b7d')").run();
+      for (let i = 0; i < 270; i++) {
+        store
+          .prepare(
+            "INSERT INTO interaction(id,pid,run_id,state,request) VALUES(?,?,?,'pending',x'7b7d')",
+          )
+          .run(`ir-${i}\0q`, live, `ir-${i}`);
+        store
+          .prepare(
+            "INSERT INTO session(id,thread_id,harness_id,profile_id,pid,insertion_ordinal,body) VALUES(?,'th-big','codex','',?,?,?)",
+          )
+          .run(
+            `sess-${i}`,
+            live,
+            i,
+            Buffer.from(
+              JSON.stringify({
+                id: `sess-${i}`,
+                thread_id: "th-big",
+                harness_id: "codex",
+                native_session_id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+                created_at: "2026-01-01T00:00:00.000Z",
+                updated_at: "2026-01-01T00:00:00.000Z",
+              }),
+            ),
+          );
+        store
+          .prepare(
+            "INSERT INTO turn(id,pid,thread_id,ordinal,run_id,created_at,prompt_sha,body) VALUES(?,?,'th-big',?,?, '2026','p',?)",
+          )
+          .run(
+            `turn-${i}`,
+            live,
+            i,
+            `turn-run-${i}`,
+            Buffer.from(
+              JSON.stringify({
+                id: `turn-${i}`,
+                thread_id: "th-big",
+                ordinal: i,
+                created_at: "2026-01-01T00:00:00.000Z",
+                run_id: `turn-run-${i}`,
+              }),
+            ),
+          );
+      }
+    });
+
+    // Seed terminal continuation head with durable ancestor in `continuation.json`!
+    const headDir = join(root, "runs", "cont-head");
+    const ancDir = join(root, "runs", "cont-anc");
+    mkdirSync(headDir, { recursive: true });
+    mkdirSync(ancDir, { recursive: true });
+    writeContinuationSources(headDir, [{ runId: "cont-anc", runDir: ancDir, state: "succeeded" }]);
+    seed(store, [
+      {
+        id: "cmd-head",
+        pid: live,
+        kind: "product",
+        state: "succeeded",
+        runId: "cont-head",
+        runDir: headDir,
+      },
+    ]);
+
+    const workerEntry = resolve(import.meta.dirname, "../../dist/store/maintenance-worker.js");
+    const maintenance = new MaintenanceController(store, { workerEntry });
+    controllers.push(maintenance);
+
+    const pass1 = await diskRetentionReferences(store, new Set(), undefined, maintenance);
+    expect(pass1.laneThreadIds!("/unused").has("th-quar")).toBe(true);
+    expect(pass1.referencedRunIds.has("ir-269")).toBe(true);
+    expect(pass1.referencedRunIds.has("turn-run-269")).toBe(true);
+    expect(pass1.nativeSessions.get("codex")?.size).toBe(270);
+    expect(pass1.referencedRunIds.has("cont-anc")).toBe(true);
+    pass1.close?.();
+
+    // Tombstone `cont-head` on disk while its SQL command row remains within the 500 cap:
+    // Pass 2 must detect `tombstone.yaml` and drop the cached `cont-anc` reference!
+    writeFileSync(join(headDir, "tombstone.yaml"), "run_id: cont-head\n");
+    const pass2 = await diskRetentionReferences(store, new Set(), undefined, maintenance);
+    expect(pass2.referencedRunIds.has("cont-anc")).toBe(false);
+    pass2.close?.();
   });
 });

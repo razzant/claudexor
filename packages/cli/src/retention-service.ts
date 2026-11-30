@@ -138,7 +138,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
   // tombstone writes on the same candidates, which would double-count
   // freed_bytes and cross-report deletions between receipts.
   let lastReceipt: ControlGcReceipt | null = null;
-  const truncatedReceipts = new WeakSet<ControlGcReceipt>();
+  const batchTruncatedReceipts = new WeakSet<ControlGcReceipt>();
   const runOnce = async (
     request: ControlGcRequest,
     signal: AbortSignal,
@@ -146,6 +146,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
     // Policy is read fresh per pass (configurable without restart); the
     // reference set spans EVERY non-purged thread's full run lineage.
     let morePending = false;
+    let batchTruncated = false;
     const retention = loadConfig(noProjectRoot).global.retention;
     let leftovers = { finished: [] as string[], errors: [] as string[] };
     let trash = { purged: [] as string[], errors: [] as string[] };
@@ -195,7 +196,12 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
             for (const project of gcProjects) {
               const { root } = project;
               const runtime = dirname(project.runsDir);
-              if (globalStores.has(project.runsDir) || heldRoots.has(root)) continue;
+              if (
+                globalStores.has(project.runsDir) ||
+                heldRoots.has(root) ||
+                references.heldRuntimes?.().has(runtime)
+              )
+                continue;
               if (!healthyRoots.has(root) && references.registeredProjectRoots.has(root)) continue;
               await yieldToAdmission();
               if (signal.aborted) break;
@@ -231,7 +237,10 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
           request,
           {
             signal,
-            anchorsHeld: !!references.blocked || heldRoots.size > 0,
+            anchorsHeld:
+              !!references.blocked ||
+              heldRoots.size > 0 ||
+              (references.heldRuntimes?.().size ?? 0) > 0,
             projects: () => gcProjects,
             records: () => references.records,
             referencedRunIds: () => references.referencedRunIds,
@@ -241,10 +250,14 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
             ...(references.deferredRuntimes
               ? { deferredRuntimes: references.deferredRuntimes }
               : {}),
+            ...(references.heldRuntimes ? { heldRuntimes: references.heldRuntimes } : {}),
             maxDeletionsPerPass: deps.maxDeletionsPerPass,
             ...(deps.preparationQuiet ? { preparationQuiet: deps.preparationQuiet } : {}),
             onTruncated: () => {
               morePending = true;
+            },
+            onBatchTruncated: () => {
+              batchTruncated = true;
             },
             // Advisory data-root disclosure: the ONE owned-root derivation
             // (claudexorOwnedRoot covers both the default ~/.claudexor tree and
@@ -297,6 +310,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
           receipt.freed_bytes += native.freedBytes;
           receipt.errors.push(...native.errors);
           morePending ||= native.truncated;
+          if (native.budgetExhausted) batchTruncated = true;
           receipt.holds.push(...(native.holds ?? []));
           receipt.held.native_homes = native.heldHomes ?? 0;
           if (request.native_home_report) receipt.native_homes = native.reports;
@@ -314,7 +328,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
         }
         receipt.truncated ||= morePending;
         receipt.finished_at = new Date().toISOString();
-        if (morePending) truncatedReceipts.add(receipt);
+        if (batchTruncated || signal.aborted) batchTruncatedReceipts.add(receipt);
         lastReceipt = receipt;
         return receipt;
       } finally {
@@ -338,14 +352,14 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
         receipt.purged_threads = trash.purged;
         receipt.purge_leftovers = leftovers.finished;
       }
-      truncatedReceipts.add(receipt);
+      batchTruncatedReceipts.add(receipt);
       lastReceipt = receipt;
       return withoutRetentionInventory(receipt);
     }
   };
   const run = serializeRetention(runOnce);
   run.hasMore = (receipt = lastReceipt ?? undefined) =>
-    receipt !== undefined && truncatedReceipts.has(receipt);
+    receipt !== undefined && batchTruncatedReceipts.has(receipt);
   return run;
 }
 

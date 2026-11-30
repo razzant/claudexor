@@ -3686,8 +3686,10 @@ not the released and expired rows the table keeps. A recorded response expiry st
 timestamp through delayed cleanup and restart, while an ordinary ACK uses its
 actual release time. Redundant uploads on an idempotent create are released
 without touching another live command's input. Outside the Agent history cap, a
-model receipt and its idempotency binding leave 30 days after the terminal once
-response and resources settle; until then a same-key create replays without
+settled model receipt, its command idempotency binding, its stream event copies,
+and its unreferenced model-purpose upload/resource rows leave 24 hours after the
+later of termination and response acknowledgement/expiry (while unacknowledged
+`ready` responses keep their 30-day custody window); until then a same-key create replays without
 another generation. Later reads answer `model_operation_not_found` (a released
 request `resource_not_found`), proving neither non-dispatch nor cost; new bytes
 under the old key are a new request. A provider
@@ -3916,7 +3918,8 @@ timestamp. Labels cover `store.begin_immediate`, `store.commit`, `store.external
 `scope.persist`; `control.run_detail` and `control.run_summary` remain accepted
 so clients can parse status from engines that report those synchronous spans.
 `process.identity_capture`, `run.telemetry_write`, `metrics.harness_write`,
-`file.write_text`, `file.capture_write` and `daemon.log_line` name the synchronous
+`file.write_text`, `file.capture_write`, `daemon.log_line`, `retention.inventory`,
+`retention.candidate` and `prune.terminal` name the synchronous
 work that stays on the main thread by design ([Main thread and disk waits](#main-thread-and-disk-waits)).
 Detail and summary report worker queue/projection wall time in `bulk`.
 The `work` array in `timing` records count, total milliseconds and the longest
@@ -3927,8 +3930,10 @@ and translation by harness, including ACP updates and raw API completion handlin
 `journal.append` covers synchronous event appends through the regular, landed
 and aside interfaces. A queued append counts a second section when the durable write
 lands and its persistence and live-reader callbacks run. `store.commit` measures store commits, `catalog.read`
-measures catalog parsing and `process.launch` measures child launch and identity
-capture, plus parsing the output of a Codex login probe. Each section subtracts
+measures catalog parsing, `process.launch` measures child launch and identity
+capture (plus parsing the output of a Codex login probe), and `retention.inventory`,
+`retention.candidate`, and `prune.terminal` measure main-thread retention
+reconciliation, candidate checks, and command pruning. Each section subtracts
 the time spent in nested sections. Work resuming after an `await` counts only
 when another measured section starts. Work outside the sections is unattributed.
 The counters live in memory.
@@ -5370,8 +5375,10 @@ import preserves original epochs and sparse sequences, including a folded-away
 last frame. A foreign partition/epoch or ahead sequence is rejected with 409 and
 `resnapshot`. The API claims no total order across partitions and has no separate
 live-only stream. `thread.entities_upserted` is state in tables, not a streamed
-event. Model/account-reset event copies expire after 30 days; their command
-receipts remain retained independently.
+event. Account-reset event copies expire after 30 days while their command
+receipts remain retained; model event copies leave with their settled command
+receipts 24 hours after post-settlement completion (after the 30-day pickup
+window if unacknowledged).
 
 Each connection replays and tails its partition in bounded keyset pages owned by
 the store: at most 256 rows and 1 MiB of stored payload per page, sized from the
@@ -5932,15 +5939,23 @@ no keep-last, like any unregistered namespace). Native-session references and
 `claudexor inspect` read the same list (`globalRunStores`). A private SQL reference read spans all retained
 generations (including archived threads and pending interactions); unreadable references
 fail closed, and unavailable project generations protect their namespaces. Unknown
-project roots are disclosed as their runtime namespace. Bulk inventory yields
-to admission; rowid-keyset pages hold no cursor or transaction across yields.
-Command SQL reads only product/delivery rows in windows of 1,000 existing rows.
+project roots are disclosed as their runtime namespace. Cold reference inventory
+runs off the main thread on the read-only `claudexor-store-maintenance` worker
+(`retention_inventory_step`) in bounded `<= 50 ms` autocommit slices over
+`interaction_partition_pending`, `thread`, `session_order`, `turn_thread`,
+`deferred_message`, `command_list`, `command_active`, and non-served
+`command_partition` windows, finishing every SQL statement before filesystem
+reads so WAL checkpoints are never pinned. Connection-local TEMP triggers on the
+writer observe row identities during the pass (`command` triggers filter to
+`kind IN ('product','delivery')`, ignoring raw `model` writes), adding no durable
+schema or writer. Immutable `params_sha` dependencies and terminal
+`continuation.json` sources are memoized for the process lifetime (`65,536` cap,
+checking `tombstone.yaml` before reusing non-empty ancestor links and hydrating
+parsed params back to main-thread refreshes). Deletion-capped passes (`onBatchTruncated`
+or native-home `budgetExhausted`) schedule a 1-second continuation, while held,
+invalidated, deferred, or native-vetoed passes wait for the hourly revisit.
 After its async byte walk and retirement preparation, each run deletion rereads
-changed SQL owners and mutable filesystem protections. Connection-local TEMP
-triggers observe row identities during the pass, adding no durable schema or
-writer. Initial inventory and refresh share typed reference reads; immutable
-command requests are parsed once per pass by digest, including refreshes.
-Combined run/native retention shares one SQL inventory and observer; standalone
+changed SQL owners and mutable filesystem protections. Combined run/native retention shares one SQL inventory and observer; standalone
 native retention owns and closes its own. Quota/event
 writes and unrelated metadata do not restart it. References accumulate during a pass
 and lifecycle records refresh before the synchronous last proof and expiration marker.
@@ -6040,8 +6055,12 @@ For a non-ephemeral run whose registration is retired, `taken` returns 404
 
 A `quarantined` generation and project generations owned by its replaced global registry are retired journal evidence: its rows do not own references or keep unsettled commands active, and completed quarantine does not stop retention. Terminal metadata may still date its old payloads. Archived projects in the current registry remain reference owners. Pending or unknown recovery states hold all run namespaces, with one named partition/status hold per pending generation in `errors[]`: scope roots do not bound cross-project dependencies. Partial file delivery retains that protection; explicit discard
 ends pending delivery but does not delete artifacts immediately or bypass other
-retention protections. Unsettled delivery commands keep the pass closed: their
-historical params do not reliably identify every source file used after an await. A
+retention protections. Live `delivery.run.message` steering targets active runs and holds
+nothing in retention. Other unsettled delivery commands (`apply`, `revert`, `decision`)
+hold their resolved project runtime namespace (plus `oneShotRuntimeDir` when running in
+the `global` partition for explicitly ephemeral runs) with a `cleanup_suppressed` hold
+while unrelated namespaces proceed; only a scope-less unsettled delivery in a
+non-project partition holds all namespaces fail-closed. A
 retired run leaves a tombstone projection behind. Tombstone-aware artifact and
 admission surfaces answer with typed 410 `run_expired_by_retention`; the HTTP Apply
 route's patch prerequisite is the existing exception described below. The
@@ -6059,13 +6078,17 @@ partition still holds its root and vetoes native pruning, disclosed as
 `missing_partition` or `unbound_active_registration` with root/home counts separate
 from run survivor counts.
 
-Private revert/exact-patch anchors are run-owned. After run retirement, a pass
-collects `meta.revert_anchor_id`, `meta.exact_patch_object` and delivery-state
-`revertAnchorId` from every surviving run across all runtime namespaces. Unreadable
+Private revert/exact-patch anchors are run-owned. After run retirement,
+`hasDueRunAnchors` first checks whether any anchor object predates
+`runs_max_age_days`; only when due anchor objects exist does the pass scan
+`meta.revert_anchor_id`, `meta.exact_patch_object` and delivery-state
+`revertAnchorId` across surviving runs in `survivingAnchorIds`. Unreadable
 metadata or any skipped/held namespace preserves every anchor for that pass:
 anchors are held install-wide by any held namespace. A deferred namespace absent
 from the opening inventory still reports a `references_changed` anchor hold and
-requests a fresh, truncated pass. An unnamed anchor is unlinked
+requests a truncated receipt. `pruneProjectObjectStore` runs immediately for
+projects that retired runs in this pass and sweeps at most 50 cold `git-store`
+repositories per pass round-robin (without advancing the cursor on dry runs). An unnamed anchor is unlinked
 only beyond `runs_max_age_days`, using a fresh mtime
 check immediately before synchronous unlink. Every anchor publication, create or
 reuse, touches its mtime; unlinking a sibling does not renew its age. Patch-cache
@@ -6766,9 +6789,12 @@ kept only for cold import and an independent frozen copy kept for tests.
   the latest transaction that changed a reference to the digest, by a
   single-flight per-digest handler that re-checks newer changes and every
   reverse index in one synchronous section before unlinking and deleting the
-  file-mode `blob` row. The maintenance worker — its own
+  file-mode `blob` row. The main writer connection configures a 64 MiB page
+  cache ceiling (`cache_size = -65536`). The maintenance worker — its own
   read-only connection, never the flusher's thread — runs the integrity check
-  after admission and on request, exports a consistent snapshot copy, and
+  after admission and on request, exports a consistent snapshot copy, serves
+  thread-closure snapshots and bounded `retention_inventory_step` retention
+  inventory slices, and
   enumerates orphan candidates (blob files, temp files and upload parts older
   than the process start that no row in its snapshot owns); every removal is
   decided on the request thread by one rule: the main thread records the
@@ -6785,16 +6811,22 @@ kept only for cold import and an independent frozen copy kept for tests.
   plans. Thread/turn/session/checkpoint state is kept in tables and is never
   age-pruned; thread-entity snapshots consume sequence but are not event rows.
   Resolved interactions remain resolved across restart until command pruning.
-  Model/account-reset stream copies have a 30-day lifetime independently of
-  their retained command receipts. Command rows carry a `kind` set once at accept
+  Account-reset stream copies have a 30-day lifetime independently of their
+  retained command receipts, while model stream copies leave with their settled
+  command receipts 24 hours after settlement. Command rows carry a `kind` set once at accept
   (`commandKind`) and a `live` flag for the served generations; the bounded
   prune uses one default global cap of 500 terminal product/delivery/maintenance
   commands and admits victims only after 30 days. Exempt and younger commands
   can keep the total above that cap. Each pass selects at most 100 oldest
   eligible victims through keyset pages over a partial
   index, with needs-decision rows outside the candidate index and continuation/
-  retained-envelope exemptions checked once per candidate. The prune runs after
-  every terminal, so a page is bounded on that index at both ends: below by its
+  retained-envelope exemptions checked once per candidate. Product completions
+  run the prune immediately while model completions coalesce onto a 2-second /
+  100-operation timer (`TerminalPruneCoalescer`), `SqlCommandPruner` parks its
+  disposable `productCursor` across an all-exempt aged prefix for one hour, and
+  settled model receipts and unreferenced model upload/resource rows are
+  reclaimed in bounded batches (100 receipts and 200 uploads per call). A page
+  is bounded on that index at both ends: below by its
   keyset position, above by the age cutoff on the creation time the index is
   ordered by. The engine stamps a finish after its creation, in one timestamp
   shape, so the bound removes no expired row; a row that breaks this waits until
@@ -6879,12 +6911,15 @@ read access; waiting does not heal it, and a client that cancels after a failure
 (the CLI cancels its upload when finalize fails) does not resume. A
 directory-level read failure refuses every caller-key SQL miss, including fresh keys; SQL
 hits are unaffected. New daemon-produced model/image results mint their create
-and finalize keys inside the resource owner, without historical replay lookup.
-They keep the same SQL receipts, byte validation, publication obligations and
-cleanup. Caller keys stay strict even with `purpose=model` or internal-looking
-names. The persisted presence flag disables the fallback when absent.
-Bindings expire 30 days after a resource's known release/expiry, never from a
-guessed file timestamp. An expired lookup deletes that target's SQL bindings
+and finalize keys inside the resource owner, without historical replay lookup or
+SQL idempotency bindings, while keeping SQL upload/resource receipts, byte
+validation, publication obligations and cleanup. Caller keys stay strict even
+with `purpose=model` or internal-looking names. The persisted presence flag
+disables the fallback when absent.
+Ordinary upload bindings expire 30 days after a resource's known release/expiry,
+while model-purpose upload bindings and settled native model upload/resource rows
+retire 24 hours after release/expiry once no command or resource holder
+references them, never from a guessed file timestamp. An expired lookup deletes that target's SQL bindings
 before the historical read, so a damaged copy still refuses afterwards.
 Retention reclaims the other expired bindings with a scan in key order. One
 synchronous step either reads a window of rows (the row window of the other

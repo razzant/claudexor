@@ -53,6 +53,7 @@ describeStore("EngineStore adapter", () => {
       journal_size_limit: 67108864,
       busy_timeout: 5000,
       temp_store: 2,
+      cache_size: -65536,
       page_size: 4096,
       auto_vacuum: 0,
     });

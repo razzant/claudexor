@@ -87,6 +87,7 @@ export function prepareImportResources(root: string): {
               ? "uploaded"
               : "open",
         finalizeSha: null,
+        legacy: true,
       };
       if (finalization && result) {
         const keyDigest = uploadKeyDigest("finalize", finalization.key);

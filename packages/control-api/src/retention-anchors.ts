@@ -8,7 +8,7 @@ import type { RetentionDeps, RetentionProject } from "./retention.js";
 
 /** Namespace deferral and its install-wide anchor consequence share one disclosure. */
 export function retentionDeferral(
-  deps: Pick<RetentionDeps, "deferredRuntimes" | "onTruncated">,
+  deps: Pick<RetentionDeps, "deferredRuntimes" | "heldRuntimes" | "onTruncated">,
   holds: GcHold[],
   proofCurrent: () => boolean,
 ) {
@@ -16,6 +16,7 @@ export function retentionDeferral(
   const heldNamespaces = new Set<string>();
   const deferred = (project: RetentionProject) => {
     const runtime = dirname(project.runsDir);
+    if (deps.heldRuntimes?.().has(runtime)) return true;
     if (!deps.deferredRuntimes?.().has(runtime)) return false;
     if (!heldNamespaces.has(runtime)) {
       heldNamespaces.add(runtime);
@@ -77,6 +78,42 @@ function document(path: string): Record<string, unknown> | null {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
+}
+
+/** Check whether any project namespace holds an anchor object file older than `cutoff`
+ * before reading every surviving run directory in `survivingAnchorIds`. */
+export async function hasDueRunAnchors(
+  projects: readonly RetentionProject[],
+  cutoff: number,
+  isDeferred: (project: RetentionProject) => boolean,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  for (const project of projects) {
+    if (project.namespaceMaintenance === false || isDeferred(project)) continue;
+    const runtime = dirname(project.runsDir);
+    const anchors = join(runtime, "anchors");
+    const objects = join(anchors, "objects");
+    let entries;
+    try {
+      if (![runtime, anchors, objects].every(plainDirectory)) continue;
+      entries = await readdir(objects, { withFileTypes: true });
+    } catch {
+      // Let the per-project cleanup loop classify any broken runtime path.
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !/^([0-9a-f]{64})\.(?:patch|pair)$/.test(entry.name)) continue;
+      await yieldToAdmission();
+      signal?.throwIfAborted();
+      try {
+        const stat = lstatSync(join(objects, entry.name));
+        if (stat.isFile() && stat.mtimeMs < cutoff) return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** References are install-wide: an exact object may live in a different namespace.

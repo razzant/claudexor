@@ -1,5 +1,16 @@
 # @claudexor/delivery
 
+## 6.6.1
+
+### Patch Changes
+
+- @claudexor/core@6.6.1
+- @claudexor/policy@6.6.1
+- @claudexor/review@6.6.1
+- @claudexor/schema@6.6.1
+- @claudexor/util@6.6.1
+- @claudexor/workspace@6.6.1
+
 ## 6.6.0
 
 ### Patch Changes

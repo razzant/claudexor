@@ -1,13 +1,20 @@
+import { measureSync, measureWork } from "@claudexor/util";
 import { holdsRetainedSources, retainedEnvelopeOfRun } from "@claudexor/workspace";
 import type { BlobFiles } from "./blob-files.js";
 import { deleteTargetIdempotencyInTx } from "./idempotency.js";
 import { requireTransaction, runMutation, type SqlWriteContext } from "./mutation.js";
 import {
+  COMMAND_RETENTION_BATCH,
+  INITIAL_MODEL_RECEIPT_CURSOR,
+  INITIAL_MODEL_UPLOAD_CURSOR,
   commandRetentionCandidates,
   deleteEventKeysInTx,
   modelReceiptCandidates,
-  COMMAND_RETENTION_BATCH,
+  pruneModelUploads,
+  type ModelReceiptCursor,
+  type ModelUploadCursor,
 } from "./retention.js";
+import { RETENTION_AGE_REVISIT_MS } from "./retention-pages.js";
 import type { EngineStore } from "./store.js";
 import { collectReleasedBodies } from "./event-store.js";
 import { dropResourceUsesInTx } from "./resource-uses.js";
@@ -81,10 +88,15 @@ export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly Prune
 
 /** At most one batch per admission/terminal, over the global live command set.
  * File GC is asynchronous and uses the existing shared C10 owner generations.
- * Model receipts have their own age-only batch (#637), outside the product cap. */
+ * Settled model receipts and payloads follow their 24h post-settlement rule (`1A`). */
 export class SqlCommandPruner {
   private eventCursor = { time: "", pid: 0, seq: 0 };
-  private modelCursor = 0;
+  private productCursor: [string, string] = ["", ""];
+  private productCursorSetAt: number | null = null;
+  private lastProductCap: number | null = null;
+  private lastProductRetentionMs: number | null = null;
+  private modelCursor: ModelReceiptCursor = INITIAL_MODEL_RECEIPT_CURSOR;
+  private modelUploadCursor: ModelUploadCursor = INITIAL_MODEL_UPLOAD_CURSOR;
   constructor(
     private readonly store: EngineStore,
     private readonly blobs: BlobFiles,
@@ -95,36 +107,69 @@ export class SqlCommandPruner {
   ) {}
 
   pruneHistory(cap: number, retentionMs: number, now: number): string[] {
-    const selection = commandRetentionCandidates(this.store, {
-      now: new Date(now),
-      retentionMs,
-      cap,
-      exempt: (candidate) =>
-        draftRetainsCommand(this.store, candidate.id) ||
-        !!(
-          candidate.runDir &&
-          candidate.runId &&
-          ((this.options.retainedEnvelope ?? retainedEnvelopeOfRun)(
-            candidate.runDir,
-            candidate.runId,
-          ) ||
-            holdsRetainedSources(candidate.runDir, candidate.runId, (error) =>
-              this.options.log?.(
-                `command retention kept ${candidate.id}: retained sources of run ${candidate.runId} are unreadable: ${error instanceof Error ? error.message : String(error)}`,
-              ),
-            ))
-        ),
-    });
-    this.prune(selection.victims.map((row) => row.id));
-    const models = modelReceiptCandidates(this.store, {
-      now: new Date(now),
-      after: this.modelCursor,
-    });
-    this.prune(models.ids);
-    // Scan progress, not authority: a failed prune above leaves it unchanged.
-    this.modelCursor = models.next;
-    this.pruneReceiptEvents(now);
-    return [...selection.victims.map((row) => row.id), ...models.ids];
+    return measureWork("prune.terminal", () =>
+      measureSync("prune.terminal", () => {
+        if (
+          this.productCursorSetAt === null ||
+          now < this.productCursorSetAt ||
+          now - this.productCursorSetAt >= RETENTION_AGE_REVISIT_MS ||
+          cap !== this.lastProductCap ||
+          retentionMs !== this.lastProductRetentionMs
+        ) {
+          this.productCursor = ["", ""];
+          this.productCursorSetAt = null;
+        }
+        this.lastProductCap = cap;
+        this.lastProductRetentionMs = retentionMs;
+        const selection = commandRetentionCandidates(this.store, {
+          now: new Date(now),
+          retentionMs,
+          cap,
+          after: this.productCursor,
+          exempt: (candidate) =>
+            draftRetainsCommand(this.store, candidate.id) ||
+            !!(
+              candidate.runDir &&
+              candidate.runId &&
+              ((this.options.retainedEnvelope ?? retainedEnvelopeOfRun)(
+                candidate.runDir,
+                candidate.runId,
+              ) ||
+                holdsRetainedSources(candidate.runDir, candidate.runId, (error) =>
+                  this.options.log?.(
+                    `command retention kept ${candidate.id}: retained sources of run ${candidate.runId} are unreadable: ${error instanceof Error ? error.message : String(error)}`,
+                  ),
+                ))
+            ),
+        });
+        if (selection.leadingExempt !== null && this.productCursorSetAt !== null) {
+          this.productCursor = selection.leadingExempt;
+        } else if (
+          selection.victims.length === 0 &&
+          selection.exhausted &&
+          selection.leadingExempt !== null
+        ) {
+          this.productCursor = selection.leadingExempt;
+          this.productCursorSetAt = now;
+        }
+        this.prune(selection.victims.map((row) => row.id));
+        const models = modelReceiptCandidates(this.store, {
+          now: new Date(now),
+          cursor: this.modelCursor,
+        });
+        this.prune(models.ids);
+        // Scan progress, not authority: a failed prune above leaves it unchanged.
+        this.modelCursor = models.next;
+        const uploads = pruneModelUploads(this.store, this.blobs, {
+          now,
+          cursor: this.modelUploadCursor,
+          log: this.options.log,
+        });
+        this.modelUploadCursor = uploads.next;
+        this.pruneReceiptEvents(now);
+        return [...selection.victims.map((row) => row.id), ...models.ids];
+      }),
+    );
   }
 
   prune(ids: readonly string[], pid?: number): void {
@@ -175,11 +220,14 @@ export class SqlCommandPruner {
       const digests: string[] = [];
       for (const row of rows) {
         const key = row.slot_key ?? row.group_key;
-        if (!key) continue;
+        if (!key || !key.startsWith("c:") || (!key.endsWith(":a") && !key.endsWith(":u"))) continue;
         const owner = tx
-          .prepare("SELECT kind FROM command WHERE id=? AND pid=? AND live=1")
-          .get(key.slice(2, -2), row.pid) as { kind: string } | undefined;
-        if (owner?.kind !== "model" && owner?.kind !== "account_reset") continue;
+          .prepare("SELECT kind, live FROM command WHERE id=? AND pid=?")
+          .get(key.slice(2, -2), row.pid) as { kind: string; live: number | bigint } | undefined;
+        // Account resets keep their command receipt and age stream copies at 30 days.
+        // Model events go with their command; only an orphan event with no command row goes here.
+        if (owner !== undefined && (owner.kind !== "account_reset" || Number(owner.live) !== 1))
+          continue;
         const deleted = tx
           .prepare("DELETE FROM event WHERE pid=? AND seq=? RETURNING payload_sha")
           .get(row.pid, row.seq) as { payload_sha: string | null } | undefined;

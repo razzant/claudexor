@@ -11,6 +11,8 @@ const columns = {
   command: [
     "id",
     "kind",
+    "operation",
+    "scope_root",
     "run_id",
     "run_dir",
     "state",
@@ -34,6 +36,7 @@ function observe(store: EngineStore, listener: Listener): () => void {
   if (!listeners) {
     const targets = new Set<Listener>();
     store.db.function("disk_retention_changed", (table, id, root) => {
+      if (targets.size === 0) return null;
       // Node 24.15 truncates TEXT at NUL; interaction keys must arrive as bytes.
       const decodedId = Buffer.from(id as Uint8Array).toString("utf8");
       for (const target of targets)
@@ -50,10 +53,20 @@ function observe(store: EngineStore, listener: Listener): () => void {
         // New immutable bodies precede their command owner, whose INSERT is
         // observed. Only mutation/loss of an existing body needs a recheck.
         if (table === "blob" && operation === "INSERT") continue;
-        const changed =
+        const kindFilter =
+          table !== "command"
+            ? ""
+            : operation === "INSERT"
+              ? "NEW.kind IN ('product','delivery')"
+              : operation === "DELETE"
+                ? "OLD.kind IN ('product','delivery')"
+                : "(OLD.kind IN ('product','delivery') OR NEW.kind IN ('product','delivery'))";
+        const fieldChanged =
           operation === "UPDATE"
-            ? `WHEN ${fields.map((field) => `OLD.${field} IS NOT NEW.${field}`).join(" OR ")}`
+            ? `(${fields.map((field) => `OLD.${field} IS NOT NEW.${field}`).join(" OR ")})`
             : "";
+        const condition = [kindFilter, fieldChanged].filter(Boolean).join(" AND ");
+        const changed = condition ? `WHEN ${condition}` : "";
         const rows =
           operation === "UPDATE" ? ["OLD", "NEW"] : [operation === "DELETE" ? "OLD" : "NEW"];
         store.exec(`CREATE TEMP TRIGGER disk_retention_${table}_${operation}

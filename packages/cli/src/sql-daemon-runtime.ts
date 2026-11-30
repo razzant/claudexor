@@ -9,6 +9,7 @@ import {
 } from "@claudexor/daemon";
 import type { AuthReadinessService } from "@claudexor/gateway";
 import type { RunScopeEntry } from "@claudexor/core";
+import { redactSecrets } from "@claudexor/util";
 import {
   isModelOperation,
   type JobAdmission,
@@ -78,12 +79,17 @@ export function createSqlDaemonRuntime(
   });
   const server = new DaemonServer({
     ...options.server,
+    now: options.server.now ?? graph.store.now,
     storeFacts: options.server.storeFacts ?? (() => graph.store.facts()),
     commands: graph.commands,
     delegationAuthority: authority,
     onCommandTerminal: executors.onCommandTerminal,
     onRunTerminal: executors.onRunTerminal,
     onTurnEnqueueFailed: executors.onTurnEnqueueFailed,
+    onMaintenanceError:
+      options.server.onMaintenanceError ??
+      ((error) =>
+        options.warn?.(`Command prune maintenance failed: ${redactSecrets(String(error))}`)),
     runner: executors.runner,
     deferredStart: options.server.deferredStart ?? (() => executors.deferredStart),
   });

@@ -1,5 +1,11 @@
 # @claudexor/artifact-store
 
+## 6.6.1
+
+### Patch Changes
+
+- @claudexor/util@6.6.1
+
 ## 6.6.0
 
 ### Patch Changes
