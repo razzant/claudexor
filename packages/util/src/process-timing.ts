@@ -44,7 +44,10 @@ export type SyncOperation =
   | "metrics.harness_write"
   | "file.write_text"
   | "file.capture_write"
-  | "daemon.log_line";
+  | "daemon.log_line"
+  | "retention.inventory"
+  | "retention.candidate"
+  | "prune.terminal";
 /** Classes of main-thread work the daemon attributes (`timing.work`). */
 export type WorkClass =
   | "control.handler"
@@ -52,7 +55,10 @@ export type WorkClass =
   | "journal.append"
   | "store.commit"
   | "catalog.read"
-  | "process.launch";
+  | "process.launch"
+  | "retention.inventory"
+  | "retention.candidate"
+  | "prune.terminal";
 type WorkTotals = { count: number; totalMs: number; maxMs: number };
 const noWork = (): WorkTotals => ({ count: 0, totalMs: 0, maxMs: 0 });
 const roundedWork = (totals: WorkTotals): WorkTotals => ({
@@ -101,11 +107,11 @@ export class ProcessTiming {
   private windowEndedAt: string | null = null;
 
   /** Main-thread time of one section of `kind`, by harness for run streams. Past
-   * 57 keys a new harness folds into `other`, so with the six classes the facts
+   * 54 keys a new harness folds into `other`, so with the nine classes the facts
    * never exceed 64 keys. In memory only. */
   recordWork(kind: WorkClass, durationMs: number, harness: string | null = null): void {
     if (!Number.isFinite(durationMs) || durationMs < 0) return;
-    if (harness !== null && this.work.size >= 57 && !this.work.has(`${kind}\0${harness}`))
+    if (harness !== null && this.work.size >= 54 && !this.work.has(`${kind}\0${harness}`))
       harness = "other";
     const key = `${kind}\0${harness ?? ""}`;
     let entry = this.work.get(key);

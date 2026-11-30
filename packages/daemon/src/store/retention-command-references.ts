@@ -1,170 +1,236 @@
-import {
-  isTerminalLifecycle,
-  RunLifecycle,
-  RecordedControlRunStartRequest,
-} from "@claudexor/schema";
-import { readContinuationSources } from "@claudexor/workspace";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
-import { BlobFiles } from "./blob-files.js";
+import {
+  createRetentionInventoryMemo,
+  evaluateInventoryCommandRow,
+  INVENTORY_COMMAND_COLUMNS,
+  runRetentionInventorySlice,
+  type InventoryCommandRecord,
+  type InventoryCommandRow,
+  type InventoryUncertainOwner,
+  type ParsedDependencies,
+  type RetentionInventoryCursor,
+  type RetentionInventoryMemo,
+  type UnsettledDeliveryHold,
+} from "./retention-inventory-slices.js";
 import { retentionPages } from "./retention-pages.js";
-import type { EngineStore } from "./store.js";
 import type { DiskRetentionReferences } from "./retention-references.js";
+import type { EngineStore } from "./store.js";
 
-// Read the immutable request, not the public summary (which omits retry/plan
-// sources). Historical requests need not satisfy today's full run contract.
-const Dependencies = RecordedControlRunStartRequest.pick({
-  continueFrom: true,
-  retryOf: true,
-  planRef: true,
-  planRunId: true,
-}).strip();
+const storeMemos = new WeakMap<EngineStore, RetentionInventoryMemo>();
 
-/** Every retained command owns its explicit file dependencies, even before it
- * has a run ID. Reading every direct edge also retains the complete ancestor
- * chain, including terminal intermediates and archived generations. */
-type CommandRow = {
-  id: string;
-  pid: number;
-  kind: string;
-  runId: string | null;
-  runDir: string | null;
-  state: string;
-  finishedAt: string | null;
-  continue_from: string | null;
-  params_sha: string;
-};
-const COLUMNS =
-  "id,pid,kind,run_id AS runId,run_dir AS runDir,state,finished_at AS finishedAt,continue_from,params_sha";
-/** The only kinds `readRow` acts on (#638): model, maintenance and reset rows
- * own no run files, so the pass reads them only as a changed-owner refresh. */
-const ACTED_COMMAND_KINDS = "kind IN ('product','delivery')";
+export function getStoreInventoryMemo(store: EngineStore): RetentionInventoryMemo {
+  let memo = storeMemos.get(store);
+  if (!memo) storeMemos.set(store, (memo = createRetentionInventoryMemo()));
+  return memo;
+}
 
-export async function commandRetentionReferences(
+interface StoredRunRecord {
+  firstRowid: number;
+  maxRowid: number;
+  retained: boolean;
+  entry: DiskRetentionReferences["records"][number];
+}
+
+export function createCommandReferenceAccumulator(
   store: EngineStore,
   retained: (pid: number) => boolean,
   referencedRunIds = new Set<string>(),
-  signal?: AbortSignal,
-  /** Equivalence tests pass `null` to replay the unfiltered page order. */
-  where: string | null = ACTED_COMMAND_KINDS,
 ) {
-  const blobs = new BlobFiles(store);
-  const paramsByDigest = new Map<string, ReturnType<typeof Dependencies.parse>>();
+  const memo = getStoreInventoryMemo(store);
   const aliases = new Map<string, string>();
   const records: DiskRetentionReferences["records"] = [];
-  const byRun = new Map<string, (typeof records)[number]>();
+  const byRun = new Map<string, StoredRunRecord>();
   const active = new Set<string>();
   const nativeRunDirs = new Set<string>();
   const nativeWatchRunDirs = new Set<string>();
-  const uncertainNativeOwners = new Map<string, string>();
+  const uncertainNativeOwners = new Map<string, InventoryUncertainOwner>();
+  const unsettledDeliveries = new Map<string, UnsettledDeliveryHold>();
+
   const add = (id: string | null | undefined) => {
     if (!id) return;
     referencedRunIds.add(id);
     const runId = aliases.get(id);
     if (runId) referencedRunIds.add(runId);
   };
-  const record = (row: CommandRow) => {
-    if (row.runId === null) return;
-    const next = { runId: row.runId, state: row.state, finishedAt: row.finishedAt ?? undefined };
-    const previous = byRun.get(row.runId);
-    if (previous) Object.assign(previous, next);
-    else {
+
+  const addRecord = (incoming: InventoryCommandRecord) => {
+    const next: DiskRetentionReferences["records"][number] = {
+      runId: incoming.runId,
+      state: incoming.state,
+      ...(incoming.finishedAt !== undefined ? { finishedAt: incoming.finishedAt } : {}),
+    };
+    const previous = byRun.get(incoming.runId);
+    if (!previous) {
       records.push(next);
-      byRun.set(row.runId, next);
-    }
-  };
-  const readRow = (row: CommandRow, changed: boolean) => {
-    if (!retained(row.pid)) {
-      // Terminal timestamps can date old payloads without reading retired
-      // requests or treating their abandoned work as an active owner.
-      if (
-        row.kind === "product" &&
-        isTerminalLifecycle(row.state) &&
-        row.runId &&
-        !byRun.has(row.runId)
-      )
-        record(row);
+      byRun.set(incoming.runId, {
+        firstRowid: incoming.rowid,
+        maxRowid: incoming.rowid,
+        retained: incoming.retained,
+        entry: next,
+      });
       return;
     }
-    // Delivery may read source files after awaits, including a repeated
-    // apply. Historical delivery params do not reliably name the source.
-    if (row.kind === "delivery" && !isTerminalLifecycle(row.state))
-      throw new Error("disk retention kept while a delivery command is unsettled");
-    if (row.kind !== "product") return;
-    const terminal = isTerminalLifecycle(row.state);
-    if (terminal) active.delete(row.id);
-    else active.add(row.id);
-    uncertainNativeOwners.delete(row.id);
-    if (
-      !RunLifecycle.safeParse(row.state).success ||
-      (!terminal && !row.runDir && (row.state !== "queued" || row.runId))
-    )
-      uncertainNativeOwners.set(
-        row.id,
-        `native ownership unknown for command ${row.id} in partition ${row.pid}: ${row.state}, run directory ${row.runDir ?? "unbound"}`,
-      );
-    if (row.runDir) {
-      nativeRunDirs.add(row.runDir);
-      // Active producers can publish a capsule without another SQL write.
-      // A changed producer may already have finished by the final recheck.
-      if (!terminal || changed) nativeWatchRunDirs.add(row.runDir);
-    }
-    if (row.runDir)
-      for (const source of readContinuationSources(row.runDir, { strict: true })) add(source.runId);
-    let params = paramsByDigest.get(row.params_sha);
-    if (!params) {
-      params = Dependencies.parse(JSON.parse(blobs.read(row.params_sha).toString("utf8")));
-      paramsByDigest.set(row.params_sha, params);
-    }
-    if ((params.continueFrom ?? null) !== row.continue_from)
-      throw new Error(`command ${row.id} retention predecessor disagrees`);
-    [row.continue_from, params.retryOf, params.planRef?.runId, params.planRunId].forEach(add);
-    if (row.runId !== null) {
-      aliases.set(row.id, row.runId);
-      if (referencedRunIds.has(row.id)) add(row.runId);
-      // The pass's lookup retains these objects, so final lifecycle/age checks
-      // observe changes without rebuilding a map of the entire command store.
-      record(row);
+    previous.firstRowid = Math.min(previous.firstRowid, incoming.rowid);
+    const wins =
+      (incoming.retained && !previous.retained) ||
+      (incoming.retained === previous.retained && incoming.rowid >= previous.maxRowid);
+    if (wins) {
+      previous.retained = incoming.retained;
+      previous.maxRowid = Math.max(previous.maxRowid, incoming.rowid);
+      previous.entry.state = incoming.state;
+      if (incoming.finishedAt !== undefined) previous.entry.finishedAt = incoming.finishedAt;
+      else delete previous.entry.finishedAt;
     }
   };
-  const read = (row: CommandRow, changed = false) => {
-    try {
-      readRow(row, changed);
-    } catch (error) {
-      throw new Error(
-        `retention command ${row.id} in partition ${row.pid}, params ${row.params_sha}: ${String(error)}`,
-        { cause: error },
-      );
-    }
+
+  const sink = {
+    addReference: add,
+    addAlias: (id: string, runId: string) => {
+      aliases.set(id, runId);
+      if (referencedRunIds.has(id)) add(runId);
+    },
+    addRecord,
+    setActive: (id: string, isActive: boolean) => {
+      if (isActive) active.add(id);
+      else active.delete(id);
+    },
+    setUncertain: (id: string, entry: InventoryUncertainOwner | null) => {
+      if (entry) uncertainNativeOwners.set(id, entry);
+      else uncertainNativeOwners.delete(id);
+    },
+    addNativeRunDir: (dir: string, watch: boolean) => {
+      nativeRunDirs.add(dir);
+      if (watch) nativeWatchRunDirs.add(dir);
+    },
+    addUnsettledDelivery: (hold: UnsettledDeliveryHold) => {
+      unsettledDeliveries.set(hold.id, hold);
+    },
   };
-  for await (const rows of retentionPages<CommandRow>(
-    store,
-    "command",
-    COLUMNS,
-    signal,
-    where ?? undefined,
-  )) {
-    for (const row of rows) {
-      await yieldToAdmission();
-      signal?.throwIfAborted();
-      read(row);
-    }
-  }
-  for (const id of referencedRunIds) add(id);
+
   return {
     records,
     referencedRunIds,
     nativeRunDirs,
     nativeWatchRunDirs,
-    nativeReferenceError: () => [...uncertainNativeOwners.values()].join("; ") || null,
+    unsettledDeliveries,
+    evictParamsMemo(sha: string) {
+      memo.paramsBySha.delete(sha);
+    },
+    ingestRow(row: InventoryCommandRow, changed = false) {
+      evaluateInventoryCommandRow(
+        row,
+        { retained, sql: store, blobsDir: store.paths.blobs, memo, changed },
+        sink,
+      );
+    },
+    ingestSlice(slice: {
+      aliases: ReadonlyArray<[string, string]>;
+      referencedRunIds: readonly string[];
+      records: readonly InventoryCommandRecord[];
+      activeCommandIds: readonly string[];
+      nativeRunDirs: readonly string[];
+      nativeWatchRunDirs: readonly string[];
+      uncertainOwners: readonly InventoryUncertainOwner[];
+      unsettledDeliveries: readonly UnsettledDeliveryHold[];
+      parsedParams?: ReadonlyArray<[string, ParsedDependencies]>;
+    }) {
+      for (const [sha, parsed] of slice.parsedParams ?? []) {
+        if (!memo.paramsBySha.has(sha) && memo.paramsBySha.size < 65_536) {
+          memo.paramsBySha.set(sha, parsed);
+        }
+      }
+      for (const [id, runId] of slice.aliases) aliases.set(id, runId);
+      for (const ref of slice.referencedRunIds) add(ref);
+      for (const entry of slice.records) addRecord(entry);
+      for (const id of slice.activeCommandIds) active.add(id);
+      for (const dir of slice.nativeRunDirs) nativeRunDirs.add(dir);
+      for (const dir of slice.nativeWatchRunDirs) nativeWatchRunDirs.add(dir);
+      for (const owner of slice.uncertainOwners) uncertainNativeOwners.set(owner.id, owner);
+      for (const hold of slice.unsettledDeliveries) unsettledDeliveries.set(hold.id, hold);
+    },
+    finalizeOrder() {
+      records.sort((a, b) => byRun.get(a.runId)!.firstRowid - byRun.get(b.runId)!.firstRowid);
+      for (const id of [...referencedRunIds]) add(id);
+    },
+    nativeReferenceError: () =>
+      [...uncertainNativeOwners.values()]
+        .sort((a, b) => a.rowid - b.rowid)
+        .map((entry) => entry.message)
+        .join("; ") || null,
     hasActiveCommands: () => active.size > 0,
-    refresh(id: string) {
-      const row = store.prepare(`SELECT ${COLUMNS} FROM command WHERE id=?`).get(id) as
-        CommandRow | undefined;
-      if (!row) return; // Releases are recognized on the next pass.
-      // A newly bound run was absent from the pass's original lifecycle map.
-      if (retained(row.pid) && row.kind === "product" && row.runId && !byRun.has(row.runId))
+    refresh(id: string): UnsettledDeliveryHold | undefined {
+      active.delete(id);
+      uncertainNativeOwners.delete(id);
+      unsettledDeliveries.delete(id);
+      const row = store
+        .prepare(
+          `SELECT rowid AS retention_rowid,${INVENTORY_COMMAND_COLUMNS} FROM command WHERE id=?`,
+        )
+        .get(id) as InventoryCommandRow | undefined;
+      if (!row) return undefined;
+      if (retained(row.pid) && row.kind === "product" && row.runId && !byRun.has(row.runId)) {
         add(row.runId);
-      read(row, true);
+      }
+      evaluateInventoryCommandRow(
+        row,
+        { retained, sql: store, blobsDir: store.paths.blobs, memo, changed: true },
+        sink,
+      );
+      return unsettledDeliveries.get(id);
     },
   };
+}
+
+/** Indexed command reference inventory; `where === null` runs the unfiltered page oracle for equivalence tests. */
+export async function commandRetentionReferences(
+  store: EngineStore,
+  retained: (pid: number) => boolean,
+  referencedRunIds = new Set<string>(),
+  signal?: AbortSignal,
+  where: string | null = "indexed",
+) {
+  const accumulator = createCommandReferenceAccumulator(store, retained, referencedRunIds);
+  if (where === null) {
+    for await (const rows of retentionPages<InventoryCommandRow>(
+      store,
+      "command",
+      INVENTORY_COMMAND_COLUMNS,
+      signal,
+    )) {
+      for (const row of rows) {
+        await yieldToAdmission();
+        signal?.throwIfAborted();
+        accumulator.ingestRow(row, false);
+      }
+    }
+  } else {
+    const memo = getStoreInventoryMemo(store);
+    const allPids = (
+      store.prepare("SELECT id FROM partition ORDER BY id").all() as Array<{ id: number }>
+    ).map((row) => row.id);
+    const retainedPids = allPids.filter((pid) => retained(pid));
+    let cursor: RetentionInventoryCursor | null = {
+      phase: "commands_live_product",
+      before: null,
+    };
+    while (cursor !== null) {
+      signal?.throwIfAborted();
+      const slice = runRetentionInventorySlice(
+        store,
+        {
+          storeId: store.storeId ?? null,
+          blobsDir: store.paths.blobs,
+          retainedPids,
+          ignoreThreadIds: [],
+          cursor,
+        },
+        memo,
+      );
+      accumulator.ingestSlice(slice);
+      cursor = slice.nextCursor;
+      await yieldToAdmission();
+    }
+  }
+  accumulator.finalizeOrder();
+  return accumulator;
 }

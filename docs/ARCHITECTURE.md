@@ -3686,8 +3686,10 @@ not the released and expired rows the table keeps. A recorded response expiry st
 timestamp through delayed cleanup and restart, while an ordinary ACK uses its
 actual release time. Redundant uploads on an idempotent create are released
 without touching another live command's input. Outside the Agent history cap, a
-model receipt and its idempotency binding leave 30 days after the terminal once
-response and resources settle; until then a same-key create replays without
+settled model receipt, its command idempotency binding, its stream event copies,
+and its unreferenced model-purpose upload/resource rows leave 24 hours after the
+later of termination and response acknowledgement/expiry (while unacknowledged
+`ready` responses keep their 30-day custody window); until then a same-key create replays without
 another generation. Later reads answer `model_operation_not_found` (a released
 request `resource_not_found`), proving neither non-dispatch nor cost; new bytes
 under the old key are a new request. A provider
@@ -5370,8 +5372,10 @@ import preserves original epochs and sparse sequences, including a folded-away
 last frame. A foreign partition/epoch or ahead sequence is rejected with 409 and
 `resnapshot`. The API claims no total order across partitions and has no separate
 live-only stream. `thread.entities_upserted` is state in tables, not a streamed
-event. Model/account-reset event copies expire after 30 days; their command
-receipts remain retained independently.
+event. Account-reset event copies expire after 30 days while their command
+receipts remain retained; model event copies leave with their settled command
+receipts 24 hours after post-settlement completion (after the 30-day pickup
+window if unacknowledged).
 
 Each connection replays and tails its partition in bounded keyset pages owned by
 the store: at most 256 rows and 1 MiB of stored payload per page, sized from the
@@ -6785,8 +6789,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   plans. Thread/turn/session/checkpoint state is kept in tables and is never
   age-pruned; thread-entity snapshots consume sequence but are not event rows.
   Resolved interactions remain resolved across restart until command pruning.
-  Model/account-reset stream copies have a 30-day lifetime independently of
-  their retained command receipts. Command rows carry a `kind` set once at accept
+  Account-reset stream copies have a 30-day lifetime independently of their
+  retained command receipts, while model stream copies leave with their settled
+  command receipts 24 hours after settlement. Command rows carry a `kind` set once at accept
   (`commandKind`) and a `live` flag for the served generations; the bounded
   prune uses one default global cap of 500 terminal product/delivery/maintenance
   commands and admits victims only after 30 days. Exempt and younger commands
@@ -6879,12 +6884,15 @@ read access; waiting does not heal it, and a client that cancels after a failure
 (the CLI cancels its upload when finalize fails) does not resume. A
 directory-level read failure refuses every caller-key SQL miss, including fresh keys; SQL
 hits are unaffected. New daemon-produced model/image results mint their create
-and finalize keys inside the resource owner, without historical replay lookup.
-They keep the same SQL receipts, byte validation, publication obligations and
-cleanup. Caller keys stay strict even with `purpose=model` or internal-looking
-names. The persisted presence flag disables the fallback when absent.
-Bindings expire 30 days after a resource's known release/expiry, never from a
-guessed file timestamp. An expired lookup deletes that target's SQL bindings
+and finalize keys inside the resource owner, without historical replay lookup or
+SQL idempotency bindings, while keeping SQL upload/resource receipts, byte
+validation, publication obligations and cleanup. Caller keys stay strict even
+with `purpose=model` or internal-looking names. The persisted presence flag
+disables the fallback when absent.
+Ordinary upload bindings expire 30 days after a resource's known release/expiry,
+while model-purpose upload bindings and settled native model upload/resource rows
+retire 24 hours after release/expiry once no command or resource holder
+references them, never from a guessed file timestamp. An expired lookup deletes that target's SQL bindings
 before the historical read, so a damaged copy still refuses afterwards.
 Retention reclaims the other expired bindings with a scan in key order. One
 synchronous step either reads a window of rows (the row window of the other

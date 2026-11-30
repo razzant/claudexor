@@ -18,7 +18,8 @@ import { runMutation } from "./mutation.js";
 import { createPartition } from "./partitions.js";
 import { RetentionReferenceReader } from "./retention-reference-reader.js";
 import { diskRetentionReferences } from "./retention-references.js";
-import { commandRetentionCandidates } from "./retention.js";
+import { RETENTION_AGE_REVISIT_MS } from "./retention-pages.js";
+import { commandRetentionCandidates, MODEL_SETTLED_RECEIPT_RETENTION_MS } from "./retention.js";
 import { EngineStore } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
@@ -590,13 +591,18 @@ describe("SQL command retention contract", () => {
       }
     });
     const models = rows.filter((_, i) => i % 2 === 0).map(({ prepared }) => prepared.row.id);
-    // Product cap/age are 0 here: model receipts follow only their own 30 days.
-    expect(f.pruner.pruneHistory(0, 0, Date.parse(OLD) + MONTH - 1)).toEqual([]);
+    // Product cap/age are 0 here: settled model receipts follow only their own 24h rule (1A).
+    expect(
+      f.pruner.pruneHistory(0, 0, Date.parse(OLD) + MODEL_SETTLED_RECEIPT_RETENTION_MS - 1),
+    ).toEqual([]);
     expect(f.store.prepare("SELECT count(*) AS n FROM command").get()).toEqual({ n: 120 });
-    expect(f.pruner.pruneHistory(0, 0, NOW)).toEqual(models);
-    // One batch removed each model receipt's own event keys; reset copies age separately.
-    expect(f.store.prepare("SELECT count(*) AS n FROM event").get()).toEqual({ n: 0 });
+    expect(
+      f.pruner.pruneHistory(0, 0, Date.parse(OLD) + MODEL_SETTLED_RECEIPT_RETENTION_MS),
+    ).toEqual(models);
+    // Account-reset stream copies stay until their own 30-day window (NOW).
+    expect(f.store.prepare("SELECT count(*) AS n FROM event").get()).toEqual({ n: 60 });
     expect(f.pruner.pruneHistory(0, 0, NOW)).toEqual([]);
+    expect(f.store.prepare("SELECT count(*) AS n FROM event").get()).toEqual({ n: 0 });
     expect(f.store.prepare("SELECT DISTINCT kind FROM command").all()).toEqual([
       { kind: "account_reset" },
     ]);
@@ -605,5 +611,62 @@ describe("SQL command retention contract", () => {
     expect(
       f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE target_id LIKE 'model-%'").get(),
     ).toEqual({ n: 0 });
+  });
+
+  it("parks productCursor across an all-exempt aged prefix and revisits hourly", async () => {
+    const f = await fixture();
+    const pid = f.generations[0]!.pid;
+    let envelopeProbes = 0;
+    const pruner = new SqlCommandPruner(f.store, f.blobs, {
+      retainedEnvelope: () => {
+        envelopeProbes += 1;
+        return {} as never;
+      },
+    });
+    const rows = [
+      ...Array.from({ length: 15 }, (_, i) =>
+        prepareCommandRow(
+          {
+            id: `exempt-${String(i).padStart(3, "0")}`,
+            state: "succeeded",
+            params: {},
+            runId: `run-exempt-${i}`,
+            runDir: join(f.root, `run-${i}`),
+            createdAt: new Date(Date.parse(OLD) + i).toISOString(),
+            finishedAt: OLD,
+          },
+          { pid, live: true, operation: "run.create", clientId: null },
+          (bytes) => f.blobs.prepareBody(bytes),
+        ),
+      ),
+      ...Array.from({ length: 500 }, (_, i) =>
+        prepareCommandRow(
+          {
+            id: `young-${String(i).padStart(3, "0")}`,
+            state: "succeeded",
+            params: {},
+            createdAt: new Date(NOW - 1_000 + i).toISOString(),
+            finishedAt: new Date(NOW - 1_000 + i).toISOString(),
+          },
+          { pid, live: true, operation: "run.create", clientId: null },
+          (bytes) => f.blobs.prepareBody(bytes),
+        ),
+      ),
+    ];
+    runMutation(f.store, (tx) => {
+      for (const row of rows) applyCommandInTx(tx, row, "accept");
+    });
+
+    expect(pruner.pruneHistory(500, MONTH, NOW)).toEqual([]);
+    expect(envelopeProbes).toBe(15);
+
+    // Subsequent calls inside the hour skip the 15 exempt rows completely!
+    envelopeProbes = 0;
+    expect(pruner.pruneHistory(500, MONTH, NOW + 5_000)).toEqual([]);
+    expect(envelopeProbes).toBe(0);
+
+    // At the hourly revisit, the exempt prefix is re-probed once.
+    expect(pruner.pruneHistory(500, MONTH, NOW + RETENTION_AGE_REVISIT_MS)).toEqual([]);
+    expect(envelopeProbes).toBe(15);
   });
 });

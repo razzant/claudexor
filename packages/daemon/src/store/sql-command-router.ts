@@ -41,11 +41,18 @@ export class SqlCommandRouter
       pruner: SqlCommandPruner;
       validateRefs?: ConstructorParameters<typeof SqlDeferredMessages>[4];
     },
-    /** The store's maintenance worker: its read-only snapshot answers closure observations. */
-    private readonly snapshots: Pick<MaintenanceController, "threadClosure">,
+    /** The store's maintenance worker: its read-only snapshot answers closure and inventory observations. */
+    private readonly snapshots: Pick<
+      MaintenanceController,
+      "threadClosure" | "retentionInventoryStep"
+    >,
   ) {
     super(projects);
     this.queries = new SqlCommandQueries(this.store, projects.blobs);
+  }
+
+  override retentionReferences(ignoreThreadIds?: ReadonlySet<string>, signal?: AbortSignal) {
+    return super.retentionReferences(ignoreThreadIds, signal, this.snapshots);
   }
 
   /** An observation, read in that snapshot off the writer's thread. Retirement never

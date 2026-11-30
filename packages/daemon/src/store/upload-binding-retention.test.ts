@@ -8,6 +8,7 @@ import { payloadRef, putResourceInTx, readResourceRow } from "./resource-rows.js
 import { queryPlan } from "./retention.js";
 import { RETENTION_AGE_REVISIT_MS } from "./retention-pages.js";
 import {
+  MODEL_UPLOAD_BINDING_RETENTION_MS,
   parseLegacyUploadBinding,
   UPLOAD_BINDING_RETENTION_MS,
   UPLOAD_BINDING_WINDOW_END_SQL,
@@ -15,6 +16,10 @@ import {
   UploadBindings,
   uploadKeyDigest,
 } from "./upload-binding-retention.js";
+import { SqlCommandPruner } from "./command-prune.js";
+import { SqlUploads } from "./uploads.js";
+import { runMutation } from "./mutation.js";
+import { putUploadInTx, readUploadRow } from "./resource-rows.js";
 import { ResourceStore as FrozenResourceStore } from "./test-support/fixtures/legacy/daemon/resource-store.js";
 import {
   chunks,
@@ -130,26 +135,57 @@ describe("upload binding retention and legacy point replay", () => {
     ).toBeUndefined();
   });
 
-  it("expires both keys at 30 days after release, keeps shared-byte and other upload lifetimes separate", async () => {
+  it("expires model keys at 24h after release while keeping ordinary managed upload bindings for 30 days", async () => {
     const f = await open();
     const first = await uploaded(f);
     const a = f.resources.finalize(first.uploadId, undefined, "finalize");
     const second = await uploaded(f, "second");
     const b = f.resources.finalize(second.uploadId, undefined, "second-finalize");
+    const managedImport = f.resources.importUpload(
+      {
+        expectedStoreId: f.store.storeId!,
+        kind: "file",
+        mime: "text/plain",
+        name: "doc.txt",
+        lifetime: "managed",
+        content: {
+          sizeBytes: 4,
+          sha256: `sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08`,
+        },
+      },
+      "managed-import",
+    );
+    await f.resources.write(managedImport.uploadId, chunks("test"));
+    const managedReady = f.resources.importUpload(
+      {
+        expectedStoreId: f.store.storeId!,
+        kind: "file",
+        mime: "text/plain",
+        name: "doc.txt",
+        lifetime: "managed",
+      },
+      "managed-import",
+    );
+    expect(managedReady.state).toBe("ready");
     clock += 90 * 24 * 60 * 60 * 1_000;
     expect(await f.resources.pruneUploadBindings()).toEqual(finished(0));
     f.resources.releaseModel(payloadRef(a));
+    f.resources.releaseResource(managedReady.resource!.resourceId, {
+      expectedStoreId: f.store.storeId!,
+      sha256: managedReady.resource!.sha256,
+    });
     const released = clock;
-    clock = released + UPLOAD_BINDING_RETENTION_MS - 1;
+    clock = released + MODEL_UPLOAD_BINDING_RETENTION_MS - 1;
     expect(f.resources.create(uploadRequest, "create")).toEqual(first);
     expect(f.resources.finalize(first.uploadId, undefined, "finalize")).toEqual(a);
     expect(await f.resources.pruneUploadBindings()).toEqual(finished(0));
     clock += 1;
     // The finished scan is not due again a millisecond later; a new scanner (a
-    // restarted daemon's) is, and finds the lifetime over at exactly 30 days.
+    // restarted daemon's) is, and finds the model lifetime over at exactly 24 hours,
+    // while the ordinary managed import binding stays for its full 30 days.
     expect(await f.resources.pruneUploadBindings()).toEqual(finished(0));
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(2));
-    expect(bindings(f)).toBe(2);
+    expect(bindings(f)).toBe(3); // second (2) + managed-import (1)
     expect(f.resources.readModel(payloadRef(b)).toString()).toBe("test");
     expect(f.resources.create(uploadRequest, "create").uploadId).not.toBe(first.uploadId);
     expect(() => f.resources.finalize(first.uploadId, undefined, "finalize")).toThrow(
@@ -158,6 +194,8 @@ describe("upload binding retention and legacy point replay", () => {
     expect(readResourceRow(f.store, a.resourceId)?.releasedAt).toBe(
       new Date(released).toISOString(),
     );
+    clock = released + UPLOAD_BINDING_RETENTION_MS;
+    expect(await new UploadBindings(f.store).prune()).toEqual(finished(1)); // managed-import now expires at 30d
   });
 
   it("honors known expiry timestamps, leaves unknown legacy release and cancelled uploads unexpired", async () => {
@@ -216,8 +254,10 @@ describe("upload binding retention and legacy point replay", () => {
       join(legacyRoot, "idempotency", `${uploadKeyDigest("finalize", "old-finalize")}.json`),
     ]);
     f.resources.releaseModel(payloadRef(resource));
-    clock += UPLOAD_BINDING_RETENTION_MS;
+    clock += MODEL_UPLOAD_BINDING_RETENTION_MS;
     expect(await f.resources.pruneUploadBindings()).toEqual(finished(2));
+    // Even after SqlCommandPruner sweeps model uploads, legacy files never resurrect!
+    new SqlCommandPruner(f.store, f.blobs).pruneHistory(500, 30 * 86_400_000, clock);
     expect(() => f.resources.finalize(initial.uploadId, undefined, "old-finalize")).toThrow(
       /no such upload/,
     );
@@ -228,6 +268,44 @@ describe("upload binding retention and legacy point replay", () => {
       ),
     ).toEqual(originalCreate);
     expect(scan).not.toHaveBeenCalled();
+  });
+
+  it("never resurrects an unadopted pre-SQL model finalize JSON whose resource row was pruned, and avoids SCAN upload on SqlUploads boot", async () => {
+    const path = root();
+    const legacyRoot = join(path, "daemon", "resource-store");
+    const old = new FrozenResourceStore(legacyRoot);
+    const initial = old.create(uploadRequest, "unadopted-create");
+    await old.write(initial.uploadId, chunks("test"));
+    const resource = old.finalize(initial.uploadId, undefined, "unadopted-finalize");
+    const f = await open(path);
+    legacyMarker(f, "present");
+    // Simulate a pruned SQL `resource` row (absent from `resource` and `upload` tables) past 24h:
+    clock = Date.parse(resource.createdAt) + MODEL_UPLOAD_BINDING_RETENTION_MS;
+    expect(() => f.resources.finalize(initial.uploadId, undefined, "unadopted-finalize")).toThrow(
+      /no such upload/,
+    );
+    expect(bindings(f)).toBe(0);
+
+    // Seed an interrupted `uploading` row and verify `new SqlUploads` runs zero `upload` queries at boot,
+    // then lazily normalizes `uploading -> open` on addressed access without touching an active stream.
+    const crashed = f.resources.create(uploadRequest, "crashed-stream");
+    const crashedRow = readUploadRow(f.store, crashed.uploadId)!;
+    runMutation(f.store, (tx) =>
+      putUploadInTx(tx, {
+        ...crashedRow,
+        status: { ...crashedRow.status, state: "uploading", receivedBytes: 3 },
+      }),
+    );
+    const preparedSql: string[] = [];
+    const origPrepare = f.store.prepare.bind(f.store);
+    const spy = vi.spyOn(f.store, "prepare").mockImplementation((sql: string) => {
+      preparedSql.push(sql);
+      return origPrepare(sql);
+    });
+    const booted = new SqlUploads(f.store, () => {});
+    expect(preparedSql.filter((sql) => /\bupload\b/i.test(sql))).toEqual([]);
+    spy.mockRestore();
+    expect(booted.status(crashed.uploadId)).toMatchObject({ state: "open", receivedBytes: 0 });
   });
 
   it("keeps pid0 bindings across global quarantine and disables legacy reads when marked absent", async () => {
@@ -612,7 +690,7 @@ describe("upload binding scan", () => {
         expiresAt: new Date(clock).toISOString(),
       }),
     );
-    clock += UPLOAD_BINDING_RETENTION_MS - 1;
+    clock += MODEL_UPLOAD_BINDING_RETENTION_MS - 1;
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(0));
     clock += 1;
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(2));
@@ -637,11 +715,11 @@ describe("upload binding scan", () => {
       }),
     );
     legacyMarker(f, "present");
-    // The historical receipt is adopted a day before its resource's lifetime ends.
-    clock = released + UPLOAD_BINDING_RETENTION_MS - 24 * 60 * 60 * 1_000;
+    // The historical receipt is adopted an hour before its resource's 24h lifetime ends.
+    clock = released + MODEL_UPLOAD_BINDING_RETENTION_MS - 60 * 60 * 1_000;
     expect(f.resources.finalize(initial.uploadId, undefined, "old-finalize")).toEqual(resource);
     expect(bindings(f)).toBe(1);
-    clock = released + UPLOAD_BINDING_RETENTION_MS;
+    clock = released + MODEL_UPLOAD_BINDING_RETENTION_MS;
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(0));
     expect(bindings(f)).toBe(1);
     // The read applies the exact lifetime and frees the row itself.

@@ -1,5 +1,12 @@
 # claudexor
 
+## 6.6.1
+
+### Patch Changes
+
+- Move cold SQL/blob/continuation retention inventory onto the read-only maintenance worker in bounded slices, eliminate 1-second continuation loops on holds/invalidations, exempt live `delivery.run.message` steering from holding retention, isolate single-run unreadable evidence holds, skip redundant YAML and anchor/git-store scans, set a 64 MiB main-connection SQLite page cache, coalesce model-completion prunes, lazily recover interrupted uploads without boot scans, and retire settled model receipts and model-purpose upload/resource rows 24 hours after post-settlement/ACK while keeping the 30-day unacknowledged response custody window and SQLite schema v8 (`CONCEPT-CHANGE(INV-064)`).
+  - @claudexor/cli@6.6.1
+
 ## 6.6.0
 
 ### Patch Changes

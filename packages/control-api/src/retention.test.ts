@@ -140,6 +140,12 @@ describe("runRetentionPass", () => {
     );
     expect(receipt.deleted_runs.map((row) => row.run_id)).toEqual(["run-ordinary"]);
     expect(receipt.kept.actionable).toBe(1);
+    expect(receipt.holds).toContainEqual(
+      expect.objectContaining({
+        class: "cleanup_suppressed",
+        example: expect.stringMatching(/^runs\/run-unreadable: .*ENOTDIR/),
+      }),
+    );
     expect(receipt.errors).toEqual([expect.stringMatching(/^runs\/run-unreadable: .*ENOTDIR/)]);
     expect(readFileSync(join(unreadable, "attempts"), "utf8")).toBe("not a directory");
     expect(existsSync(join(project.runsDir, "run-ordinary", "final"))).toBe(false);
@@ -983,5 +989,47 @@ describe("runRetentionPass", () => {
       run_id: "run-x",
       deleted_at: new Date(NOW).toISOString(),
     });
+  });
+
+  it("skips YAML reads on young runs (E4), skips survivingAnchorIds when no old anchor exists, and caps cold git-store sweeps (E5)", async () => {
+    const { project, root } = sandbox();
+    const youngDir = seedRun(project.runsDir, "run-young-broken-yaml");
+    // Malformed YAML inside a YOUNG run: because young runs are classified before YAML reads,
+    // this file is never read and causes zero errors!
+    writeFileSync(join(youngDir, "final", "work_product.yaml"), "[malformed: yaml");
+    // Corrupt work_product.yaml in another project's run while NO due anchor object exists anywhere:
+    // survivingAnchorIds is skipped completely!
+    const other = sandbox();
+    const otherYoung = seedRun(other.project.runsDir, "other-young");
+    writeFileSync(join(otherYoung, "final", "work_product.yaml"), "meta: [unterminated");
+
+    const coldProjects = Array.from({ length: 4 }, (_, i) => {
+      const p = sandbox();
+      execFileSync("git", ["init", "--bare", "-q", join(p.root, "git-store")]);
+      void i;
+      return p.project;
+    });
+
+    const batchTriggers: number[] = [];
+    const receipt = await runRetentionPass(
+      POLICY,
+      { dry_run: false },
+      {
+        projects: () => [project, other.project, ...coldProjects],
+        records: () => [
+          { runId: "run-young-broken-yaml", state: "succeeded", finishedAt: daysAgo(1) },
+          { runId: "other-young", state: "succeeded", finishedAt: daysAgo(1) },
+        ],
+        referencedRunIds: () => new Set(),
+        now: () => NOW,
+        maxColdGitStoreSweepsPerPass: 2,
+        onBatchTruncated: () => batchTriggers.push(1),
+      },
+    );
+    expect(receipt.kept.young).toBe(2);
+    expect(receipt.holds).toEqual([]);
+    expect(receipt.errors).toEqual([]);
+    expect(batchTriggers).toEqual([]);
+    void root;
   });
 });

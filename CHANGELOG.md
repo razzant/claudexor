@@ -4,6 +4,30 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.6.1** (2026-11-30): Retention inventory now reads cold thread, turn,
+  session, and command dependencies in bounded autocommit slices on the
+  read-only maintenance worker over `command_list`, `command_active`, and
+  `command_partition`, keeping `retentionChanges` triggers off raw `model`
+  writes and scheduling 1-second continuations only when a pass hits its
+  deletion batch cap rather than on holds or invalidations. Live
+  `delivery.run.message` steering no longer holds or aborts retention,
+  unsettled non-message deliveries hold only their scope without throwing, a
+  single run with unreadable retained-source evidence holds only itself, and
+  candidate/anchor/object-store passes skip redundant YAML reads, absent old
+  anchors, and cold `git-store` sweeps beyond 50 per pass. Settled `model`
+  receipts, stream copies, and model-purpose `upload`/`resource`/binding rows
+  now retire 24 hours after the later of termination and acknowledgement or
+  expiry (while unacknowledged `ready` results keep their 30-day pickup window
+  and ordinary attachments keep 30-day binding retention; `CONCEPT-CHANGE(INV-064)`),
+  internal `publishModel` uploads create zero unreachable idempotency rows,
+  interrupted uploads recover lazily without a boot-time table scan, startup
+  root discovery uses `command_list`, model-completion prunes coalesce with an
+  hourly exempt-prefix cursor, the main SQLite writer connection uses a 64 MiB
+  page cache (`cache_size = -65536`), and `GET /v2/daemon/status` attributes
+  `retention.inventory`, `retention.candidate`, and `prune.terminal` timing.
+  The SQLite engine store schema remains v8 (`ENGINE_SCHEMA_VERSION = 8`) with
+  no migration step.
+
 - **v6.6.0** (2026-11-28) — In successful Cursor Ask/Agent runs, readers can see the
   report written after a command moves to the background and the sole final
   reply to its completion notice. Directory runs preserve holes and share

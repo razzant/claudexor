@@ -78,6 +78,7 @@ export function createSqlDaemonRuntime(
   });
   const server = new DaemonServer({
     ...options.server,
+    now: options.server.now ?? graph.store.now,
     storeFacts: options.server.storeFacts ?? (() => graph.store.facts()),
     commands: graph.commands,
     delegationAuthority: authority,

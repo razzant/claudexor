@@ -1,5 +1,12 @@
 # @claudexor/gateway
 
+## 6.6.1
+
+### Patch Changes
+
+- @claudexor/core@6.6.1
+- @claudexor/schema@6.6.1
+
 ## 6.6.0
 
 ### Patch Changes

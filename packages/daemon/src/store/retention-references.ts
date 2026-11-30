@@ -1,16 +1,29 @@
 import { Thread, type GcHold } from "@claudexor/schema";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { access } from "node:fs/promises";
-import { projectRuntimeDir } from "@claudexor/util";
+import { measureSync, measureWork, projectRuntimeDir } from "@claudexor/util";
 import type { EngineStore } from "./store.js";
+import type { MaintenanceController } from "./maintenance.js";
 import { decodeBody } from "./thread-rows.js";
 import { isServedPid } from "./generations.js";
 import { retentionPages } from "./retention-pages.js";
 import { retentionChanges } from "./retention-changes.js";
 import { RetentionReferenceReader } from "./retention-reference-reader.js";
-import { commandRetentionReferences } from "./retention-command-references.js";
+import {
+  createCommandReferenceAccumulator,
+  getStoreInventoryMemo,
+} from "./retention-command-references.js";
 import { retentionGenerations } from "./retention-generations.js";
-import { deferredRetentionReferences } from "./deferred-retention.js";
+import { refreshDeferredRetentionRow } from "./deferred-retention.js";
+import {
+  runRetentionInventorySlice,
+  type RetentionInventoryCursor,
+  type RetentionInventorySliceInput,
+  type RetentionInventorySliceResult,
+  type UnsettledDeliveryHold,
+} from "./retention-inventory-slices.js";
+
+export type RetentionInventoryWorker = Pick<MaintenanceController, "retentionInventoryStep">;
 
 export interface DiskRetentionReferences {
   /** Legacy exact inventory witness; current retirement rechecks changed owners. */
@@ -46,6 +59,10 @@ export interface DiskRetentionReferences {
   referencedRunIds: Set<string>;
   nativeSessions: Map<string, Set<string>>;
   records: Array<{ runId: string; state: string; finishedAt?: string }>;
+}
+
+function measureInventory<T>(body: () => T): T {
+  return measureWork("retention.inventory", () => measureSync("retention.inventory", body));
 }
 
 /** Maintenance's served thread listing, including unfinished purges. Unlike
@@ -107,17 +124,14 @@ export async function diskRetentionReferences(
   store: EngineStore,
   ignoreThreadIds: ReadonlySet<string> = new Set(),
   signal?: AbortSignal,
+  worker?: RetentionInventoryWorker,
 ): Promise<DiskRetentionReferences> {
   const changesObserved = retentionChanges(store);
   try {
-    // Keep the legacy exact witness for callers without incremental rechecks.
-    // Run/native proofs reread changed owners; lane sweeping reads live IDs.
-    // No cursor survives a yield.
     const changes = store.prepare("SELECT total_changes() AS n");
     const version = (changes.get() as { n: number }).n;
     const isCurrent = () => (changes.get() as { n: number }).n === version;
-    const generations = retentionGenerations(store);
-    // The observer retains every spelling through queued relinks and deletion.
+    const generations = measureInventory(() => retentionGenerations(store));
     const deferred = new Set<string>();
     const runtimeByRoot = new Map<string, string>();
     const deferRoots = (changedRoots: ReadonlySet<string>) => {
@@ -130,85 +144,124 @@ export async function diskRetentionReferences(
         deferred.add(runtime);
       }
     };
-    const { registeredProjectRoots, archivedProjectRoots, protectedProjectRoots, errors, blocked } =
+    const { registeredProjectRoots, archivedProjectRoots, protectedProjectRoots, errors } =
       generations;
     const roots = new Set([...registeredProjectRoots, ...protectedProjectRoots]);
-    const retained = blocked ? () => false : generations.retained;
+    const retained = generations.blocked ? () => false : generations.retained;
     const reader = new RetentionReferenceReader(store, ignoreThreadIds, retained);
-    reader.addQuarantinedLaneThreadIds();
-    for await (const rows of retentionPages<{
-      id: string;
-      pid: number;
-      state: string;
-      body: Uint8Array;
-    }>(store, "thread", "id,pid,state,body", signal)) {
-      for (const row of rows) {
-        await yieldToAdmission();
-        signal?.throwIfAborted();
-        const thread = reader.thread(row);
-        if (!thread) continue;
-        for (const sessionRow of store
-          .prepare("SELECT id,pid,thread_id,harness_id,body FROM session WHERE thread_id=?")
-          .all(thread.id) as Array<{
-          id: string;
-          pid: number;
-          thread_id: string;
-          harness_id: string;
-          body: Uint8Array;
-        }>)
-          reader.session(sessionRow, thread);
-        for (const turnRow of store
-          .prepare("SELECT id,pid,thread_id,body FROM turn WHERE thread_id=?")
-          .all(thread.id) as Array<{
-          id: string;
-          pid: number;
-          thread_id: string;
-          body: Uint8Array;
-        }>) {
-          await yieldToAdmission();
-          signal?.throwIfAborted();
-          reader.turn(turnRow, thread);
+    const commands = createCommandReferenceAccumulator(store, retained, reader.runs);
+    const recordedDeliveryHolds = new Set<string>();
+    let deliveryBlocked: string | undefined;
+
+    const recordDeliveryHold = (hold: UnsettledDeliveryHold, afterInventory: boolean) => {
+      const key = `${hold.id}\0${hold.operation}\0${hold.scopeRoot ?? ""}`;
+      if (hold.scopeRoot !== null) {
+        deferRoots(new Set([hold.scopeRoot]));
+        if (!recordedDeliveryHolds.has(key)) {
+          recordedDeliveryHolds.add(key);
+          generations.holds.push({
+            class: "cleanup_suppressed",
+            count: 1,
+            example: `namespace ${hold.scopeRoot} kept: delivery command ${hold.id} (${hold.operation}) is unsettled`,
+          });
         }
+        return;
       }
+      const reason = `delivery command ${hold.id} (${hold.operation}) in partition ${hold.pid} is unsettled`;
+      if (!recordedDeliveryHolds.has(key)) {
+        recordedDeliveryHolds.add(key);
+        generations.holds.push({ class: "cleanup_suppressed", count: 1, example: reason });
+      }
+      if (afterInventory) changesObserved.hold(reason);
+      else deliveryBlocked ??= reason;
+    };
+
+    const retainedPids = measureInventory(() => {
+      reader.addQuarantinedLaneThreadIds();
+      if (generations.blocked) return [];
+      const rows = store.prepare("SELECT id FROM partition ORDER BY id").all() as Array<{
+        id: number;
+      }>;
+      return rows.map((row) => row.id).filter((pid) => retained(pid));
+    });
+
+    let cursor: RetentionInventoryCursor | null = {
+      phase: "threads",
+      afterThreadRowid: 0,
+    };
+    const ignoredList = [...ignoreThreadIds];
+    while (cursor !== null) {
+      signal?.throwIfAborted();
+      const input: RetentionInventorySliceInput = {
+        storeId: store.storeId ?? null,
+        blobsDir: store.paths.blobs,
+        retainedPids,
+        ignoreThreadIds: ignoredList,
+        cursor,
+      };
+      const slice: RetentionInventorySliceResult = worker
+        ? await worker.retentionInventoryStep(input, signal)
+        : measureInventory(() =>
+            runRetentionInventorySlice(store, input, getStoreInventoryMemo(store)),
+          );
+      measureInventory(() => {
+        for (const id of slice.laneThreadIds) reader.laneThreadIds.add(id);
+        for (const root of slice.roots) reader.roots.add(root);
+        for (const runId of slice.referencedRunIds) reader.add(runId);
+        for (const [harness, ids] of slice.nativeSessions) {
+          let existing = reader.sessions.get(harness);
+          if (!existing) reader.sessions.set(harness, (existing = new Set()));
+          for (const id of ids) existing.add(id);
+        }
+        commands.ingestSlice(slice);
+      });
+      cursor = slice.nextCursor;
+      if (!worker) await yieldToAdmission();
     }
-    for (const row of store
-      .prepare("SELECT pid,run_id FROM interaction WHERE state='pending'")
-      .all() as Array<{ pid: number; run_id: string }>)
-      if (retained(row.pid)) reader.add(row.run_id);
-    const refreshDraft = await deferredRetentionReferences(
-      store,
-      retained,
-      (id) => reader.add(id),
-      signal,
-    );
-    const commands = await commandRetentionReferences(store, retained, reader.runs, signal);
+
+    measureInventory(() => {
+      commands.finalizeOrder();
+      for (const hold of commands.unsettledDeliveries.values()) {
+        recordDeliveryHold(hold, false);
+      }
+    });
+
+    const refreshDraft = (id: string) =>
+      refreshDeferredRetentionRow(store, retained, reader.add, id);
+
     const readChange = ({
       table,
       id,
       roots: changedRoots,
-    }: Parameters<Parameters<typeof changesObserved.current>[0]>[0]) => {
-      if (table === "command") commands.refresh(id);
-      else if (table === "deferred_message") refreshDraft(id);
-      else if (table === "blob") {
-        const owner = store
-          .prepare(
-            "SELECT c.id,c.pid FROM command c JOIN partition q ON q.id=c.pid WHERE params_sha=? AND q.status IN ('ready','archived') LIMIT 1",
-          )
-          .get(id) as { id: string; pid: number } | undefined;
-        if (owner)
-          throw new Error(
-            `immutable retention command ${owner.id} in partition ${owner.pid}: params blob ${id} changed during inventory`,
-          );
-      } else if (table === "project") {
-        deferRoots(changedRoots);
-        generations.refreshProject(id);
-      } else if (table === "partition") {
-        const reason = generations.changed(Number(id));
-        if (reason) changesObserved.hold(reason);
-        reader.addQuarantinedLaneThreadIds(Number(id));
-      } else reader.refresh(table, id);
-    };
-    const recheck = () => changesObserved.current(readChange) && !generations.blocked;
+    }: Parameters<Parameters<typeof changesObserved.current>[0]>[0]) =>
+      measureInventory(() => {
+        if (table === "command") {
+          const hold = commands.refresh(id);
+          if (hold) recordDeliveryHold(hold, true);
+        } else if (table === "deferred_message") refreshDraft(id);
+        else if (table === "blob") {
+          commands.evictParamsMemo(id);
+          const owner = store
+            .prepare(
+              "SELECT c.id,c.pid FROM command c JOIN partition q ON q.id=c.pid WHERE params_sha=? AND q.status IN ('ready','archived') LIMIT 1",
+            )
+            .get(id) as { id: string; pid: number } | undefined;
+          if (owner)
+            throw new Error(
+              `immutable retention command ${owner.id} in partition ${owner.pid}: params blob ${id} changed during inventory`,
+            );
+        } else if (table === "project") {
+          deferRoots(changedRoots);
+          generations.refreshProject(id);
+        } else if (table === "partition") {
+          const reason = generations.changed(Number(id));
+          if (reason) changesObserved.hold(reason);
+          reader.addQuarantinedLaneThreadIds(Number(id));
+        } else reader.refresh(table, id);
+      });
+
+    const activeBlock = () => generations.blocked ?? deliveryBlocked;
+    const recheck = () => changesObserved.current(readChange) && !activeBlock();
     const refresh = () => changesObserved.refresh(readChange, signal);
     await refresh();
     for (const root of reader.roots) roots.add(root);
@@ -230,7 +283,7 @@ export async function diskRetentionReferences(
       deferredRuntimes: () => deferred,
       close: changesObserved.close,
       get blocked() {
-        return generations.blocked;
+        return activeBlock();
       },
       errors,
       holds: generations.holds,

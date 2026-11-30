@@ -79,6 +79,42 @@ function document(path: string): Record<string, unknown> | null {
   }
 }
 
+/** Check whether any project namespace holds an anchor object file older than `cutoff`
+ * before reading every surviving run directory in `survivingAnchorIds`. */
+export async function hasDueRunAnchors(
+  projects: readonly RetentionProject[],
+  cutoff: number,
+  isDeferred: (project: RetentionProject) => boolean,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  for (const project of projects) {
+    if (project.namespaceMaintenance === false || isDeferred(project)) continue;
+    const runtime = dirname(project.runsDir);
+    const anchors = join(runtime, "anchors");
+    const objects = join(anchors, "objects");
+    let entries;
+    try {
+      if (![runtime, anchors, objects].every(plainDirectory)) continue;
+      entries = await readdir(objects, { withFileTypes: true });
+    } catch {
+      // Let the per-project cleanup loop classify any broken runtime path.
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !/^([0-9a-f]{64})\.(?:patch|pair)$/.test(entry.name)) continue;
+      await yieldToAdmission();
+      signal?.throwIfAborted();
+      try {
+        const stat = lstatSync(join(objects, entry.name));
+        if (stat.isFile() && stat.mtimeMs < cutoff) return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** References are install-wide: an exact object may live in a different namespace.
  * Absence is ordinary for answer-only/unfinished runs; unreadable evidence is not. */
 export async function survivingAnchorIds(

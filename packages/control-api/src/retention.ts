@@ -11,7 +11,7 @@
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { stringify as yamlStringify } from "yaml";
 import {
   ControlGcReceipt,
@@ -19,13 +19,13 @@ import {
   type GcKeepCounts,
   type GcRunDeletion,
 } from "@claudexor/schema";
-import { prunePatchObjects, redactSecrets } from "@claudexor/util";
-import { pruneProjectObjectStore, type PreparationQuietRead } from "@claudexor/workspace";
+import { measureSync, measureWork } from "@claudexor/util";
+import type { PreparationQuietRead } from "@claudexor/workspace";
 export { readRunTombstone } from "./run-tombstone.js";
 import { treeReclaimableBytes } from "./retention-bytes.js";
 import { ageStampOf, runKeepReason } from "./retention-candidates.js";
-import { survivingAnchorIds, pruneRunAnchors, retentionDeferral } from "./retention-anchors.js";
-import { pruneEmptyRuntimeDirectories } from "./retention-directories.js";
+import { retentionDeferral } from "./retention-anchors.js";
+import { sweepProjectRuntimeArtifacts } from "./retention-runtime-cleanup.js";
 import { scanDataRootUnrecognized, type DataRootMode } from "./retention-data-root.js";
 import {
   pendingRetirements,
@@ -81,8 +81,12 @@ export interface RetentionDeps {
   now?: () => number;
   /** Bounded batches: one pass deletes at most this many trees (disclosed). */
   maxDeletionsPerPass?: number;
-  /** Signals a real skipped candidate to the lifecycle scheduler. */
+  /** Maximum cold (no runs deleted in this pass) git-store sweeps per pass. */
+  maxColdGitStoreSweepsPerPass?: number;
+  /** Signals a real skipped candidate or incomplete pass. */
   onTruncated?: () => void;
+  /** Signals that `maxDeletionsPerPass` stopped positive deletion progress. */
+  onBatchTruncated?: () => void;
   /** The held-staging release criterion; the daemon's reads the scope index row too
    * (#694). Absent: a staging scope is read by its marker census alone. */
   preparationQuiet?: PreparationQuietRead;
@@ -108,6 +112,11 @@ export interface RetentionDeps {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const TOMBSTONE = "tombstone.yaml";
+
+function measureCandidate<T>(body: () => T): T {
+  return measureWork("retention.candidate", () => measureSync("retention.candidate", body));
+}
+
 export async function runRetentionPass(
   policy: RetentionPolicy,
   request: ControlGcRequest,
@@ -135,6 +144,19 @@ export async function runRetentionPass(
   const deletedReviews: { path: string; freed_bytes: number }[] = [];
   const errors: string[] = [];
   const holds: ControlGcReceipt["holds"] = [];
+  const unreadableRunHolds = new Set<string>();
+  const reportUnreadableRun = (runId: string, error: unknown) => {
+    const message = `runs/${runId}: kept; its retained sources are unreadable: ${String(error)}`;
+    errors.push(message);
+    if (!unreadableRunHolds.has(runId)) {
+      unreadableRunHolds.add(runId);
+      holds.push({
+        class: "cleanup_suppressed",
+        count: 1,
+        example: message,
+      });
+    }
+  };
   let examined = 0;
   let freedBytes = 0;
   const plannedUnlinks = new Map<string, number>();
@@ -231,18 +253,21 @@ export async function runRetentionPass(
       await refreshProof();
       if (!proofCurrent()) break runProjects;
       examined += 1;
-      const record = recordsById.get(runId);
-      const reason = runKeepReason(root, runId, record, referenced, runCutoff, (error) =>
-        errors.push(`runs/${runId}: kept; its retained sources are unreadable: ${String(error)}`),
-      );
-      if (reason) {
-        kept[reason] += 1;
-        continue;
-      }
-      const ageStamp = ageStampOf(root, record);
-      const identity = lstatSync(root);
-      if (!identity.isDirectory()) continue;
-      candidates.push({ runId, root, ageStamp, dev: identity.dev, ino: identity.ino });
+      const candidate = measureCandidate(() => {
+        const record = recordsById.get(runId);
+        const reason = runKeepReason(root, runId, record, referenced, runCutoff, (error) =>
+          reportUnreadableRun(runId, error),
+        );
+        if (reason) {
+          kept[reason] += 1;
+          return null;
+        }
+        const ageStamp = ageStampOf(root, record);
+        const identity = lstatSync(root);
+        if (!identity.isDirectory()) return null;
+        return { runId, root, ageStamp, dev: identity.dev, ino: identity.ino };
+      });
+      if (candidate) candidates.push(candidate);
     }
     // Recent history belongs to a still-owned project, not an orphan namespace.
     candidates.sort((a, b) => b.ageStamp - a.ageStamp);
@@ -277,38 +302,36 @@ export async function runRetentionPass(
         if (!proofCurrent()) break runProjects;
         if (deferred(project)) continue runProjects;
         // No await from here to commit: the proof just checked is the one that holds.
-        // Re-read every mutable filesystem guard after the asynchronous walk.
-        // SQL-backed callers reread changed owners; older embedders
-        // without that proof supply fresh references/records here instead.
-        const record = deps.referencesCurrent
-          ? recordsById.get(candidate.runId)
-          : deps.records().find((row) => row.runId === candidate.runId);
-        const liveReferences = deps.referencesCurrent ? referenced : deps.referencedRunIds();
-        const identity = lstatSync(candidate.root);
-        if (
-          !identity.isDirectory() ||
-          identity.dev !== candidate.dev ||
-          identity.ino !== candidate.ino ||
-          existsSync(join(candidate.root, TOMBSTONE))
-        )
-          continue;
-        const reason = runKeepReason(
-          candidate.root,
-          candidate.runId,
-          record,
-          liveReferences,
-          runCutoff,
-          (error) =>
-            errors.push(
-              `runs/${candidate.runId}: kept; its retained sources are unreadable: ${String(error)}`,
-            ),
-        );
-        if (reason) {
-          kept[reason] += 1;
-          continue;
-        }
+        const committed = measureCandidate(() => {
+          const record = deps.referencesCurrent
+            ? recordsById.get(candidate.runId)
+            : deps.records().find((row) => row.runId === candidate.runId);
+          const liveReferences = deps.referencesCurrent ? referenced : deps.referencedRunIds();
+          const identity = lstatSync(candidate.root);
+          if (
+            !identity.isDirectory() ||
+            identity.dev !== candidate.dev ||
+            identity.ino !== candidate.ino ||
+            existsSync(join(candidate.root, TOMBSTONE))
+          )
+            return false;
+          const reason = runKeepReason(
+            candidate.root,
+            candidate.runId,
+            record,
+            liveReferences,
+            runCutoff,
+            (error) => reportUnreadableRun(candidate.runId, error),
+          );
+          if (reason) {
+            kept[reason] += 1;
+            return false;
+          }
+          retirement?.commit();
+          return true;
+        });
+        if (!committed) continue;
         if (retirement) {
-          retirement.commit();
           errors.push(...(await finish(retirement)));
         }
         if (dryRun) for (const [key, value] of planned) plannedUnlinks.set(key, value);
@@ -416,82 +439,32 @@ export async function runRetentionPass(
       }
     }
   }
-  let namedAnchors: Set<string> | undefined;
-  if (!deps.anchorsHeld && proofCurrent()) {
-    try {
-      namedAnchors = await survivingAnchorIds(
-        projects,
-        new Set(
-          deletedRuns.flatMap((run) =>
-            projects
-              .filter((project) => project.root === run.project_root)
-              .map((project) => join(project.runsDir, run.run_id)),
-          ),
-        ),
-        deps.signal,
-      );
-    } catch (error) {
-      const example = `anchors kept: ${redactSecrets(String(error))}`;
-      holds.push({ class: "anchor_references_unreadable", count: 1, example });
-      errors.push(example);
-    }
-  }
-  for (const project of projects) {
-    try {
-      if (invalidated || deps.signal?.aborted) break;
-      await refreshProof();
-      if (!proofCurrent()) break;
-      if (project.namespaceMaintenance === false || deferred(project)) continue;
-      if (namedAnchors)
-        freedBytes += await pruneRunAnchors({
-          runtime: dirname(project.runsDir),
-          named: namedAnchors,
-          cutoff: runCutoff,
-          dryRun,
-          planned: plannedUnlinks,
-          current: anchorsCurrent,
-          signal: deps.signal,
-        });
-      freedBytes += await prunePatchObjects(
-        dirname(project.runsDir),
-        dryRun,
-        plannedUnlinks,
-        deps.signal,
-      );
-      // #535: objects live while a run, thread, envelope or anchor owning them
-      // exists; a run retired here (in a dry run too) owns nothing any more.
-      const retiredOwners = new Set(
-        deletedRuns
-          .filter((run) => run.project_root === project.root)
-          .map((run) => join(project.runsDir, run.run_id)),
-      );
-      freedBytes += (
-        await pruneProjectObjectStore(dirname(project.runsDir), {
-          dryRun,
-          retiredOwners,
-          retireEmpty: true,
-          ...(deps.preparationQuiet ? { quiet: deps.preparationQuiet } : {}),
-        })
-      ).freedBytes;
-      if (!dryRun && proofCurrent())
-        pruneEmptyRuntimeDirectories(
-          dirname(project.runsDir),
-          Date.parse(startedAt),
-          (path, error) =>
-            errors.push(
-              `runtime cleanup ${path}: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-        );
-    } catch (error) {
-      // Its anchor, patch-object and object-store steps may already have deleted bytes.
-      if (!dryRun) effectsUnknown = true;
-      errors.push(`runtime cleanup: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    await yieldToAdmission();
-  }
+  const runtimeCleanup = await sweepProjectRuntimeArtifacts({
+    projects,
+    deletedRuns,
+    runCutoff,
+    startedAt,
+    dryRun,
+    plannedUnlinks,
+    anchorsHeld: Boolean(deps.anchorsHeld),
+    maxColdGitStoreSweepsPerPass: deps.maxColdGitStoreSweepsPerPass,
+    preparationQuiet: deps.preparationQuiet,
+    signal: deps.signal,
+    deferredRuntimes: deps.deferredRuntimes,
+    deferred,
+    anchorsCurrent,
+    proofCurrent,
+    refreshProof,
+    isInvalidated: () => invalidated,
+    holds,
+    errors,
+  });
+  freedBytes += runtimeCleanup.freedBytes;
+  effectsUnknown ||= runtimeCleanup.effectsUnknown;
 
   if (truncated) {
     deps.onTruncated?.();
+    deps.onBatchTruncated?.();
     errors.push(
       `pass truncated at ${maxDeletions} deletions (bounded batch); run gc again to continue`,
     );

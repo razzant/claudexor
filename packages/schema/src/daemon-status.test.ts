@@ -24,7 +24,15 @@ describe("daemon timing contract", () => {
       work: [
         { kind: "control.handler", lifetime: totals, window: null },
         { kind: "run.stream", harness: "codex", lifetime: totals, window: totals },
-        ...["journal.append", "store.commit", "catalog.read", "process.launch"].map((kind) => ({
+        ...[
+          "journal.append",
+          "store.commit",
+          "catalog.read",
+          "process.launch",
+          "retention.inventory",
+          "retention.candidate",
+          "prune.terminal",
+        ].map((kind) => ({
           kind,
           lifetime: totals,
           window: totals,
@@ -64,6 +72,9 @@ describe("daemon timing contract", () => {
         "file.write_text",
         "file.capture_write",
         "daemon.log_line",
+        "retention.inventory",
+        "retention.candidate",
+        "prune.terminal",
       ].map(sample),
     };
     expect(DaemonTimingFacts.parse(facts)).toEqual(facts);

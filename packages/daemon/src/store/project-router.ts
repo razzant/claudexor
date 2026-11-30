@@ -31,7 +31,11 @@ import {
 } from "./thread-retirement.js";
 import { decodeBody } from "./thread-rows.js";
 import { SqlThreadStore } from "./threads.js";
-import { diskRetentionReferences, diskRetentionThreads } from "./retention-references.js";
+import {
+  diskRetentionReferences,
+  diskRetentionThreads,
+  type RetentionInventoryWorker,
+} from "./retention-references.js";
 
 /** SQL routing returns one generation, never an array of recovered stores.
  * Command/interaction/decision owners use these same addressed routes. */
@@ -346,8 +350,12 @@ export class SqlProjectRouter {
     }
     return { clearedThreads, invalidatedSessions };
   }
-  retentionReferences(ignoreThreadIds?: ReadonlySet<string>, signal?: AbortSignal) {
-    return diskRetentionReferences(this.store, ignoreThreadIds, signal);
+  retentionReferences(
+    ignoreThreadIds?: ReadonlySet<string>,
+    signal?: AbortSignal,
+    worker?: RetentionInventoryWorker,
+  ) {
+    return diskRetentionReferences(this.store, ignoreThreadIds, signal, worker);
   }
   retentionThreads(signal?: AbortSignal) {
     return diskRetentionThreads(this.store, signal);

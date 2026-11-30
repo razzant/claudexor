@@ -5,6 +5,10 @@ import { StoreCorruptError, StoreError } from "./errors.js";
 import { STORE_WORKER_DATA_KEY, resolveStoreWorkerEntry } from "./flusher-protocol.js";
 import type { EngineStore } from "./store.js";
 import type { ThreadClosure } from "./thread-closure.js";
+import type {
+  RetentionInventorySliceInput,
+  RetentionInventorySliceResult,
+} from "./retention-inventory-slices.js";
 import { cleanupUploadPart } from "./uploads.js";
 // Static import: the worker module must be part of this module graph so the
 // single-file daemon bundle embeds it (its self-start is inert on the main thread).
@@ -43,6 +47,11 @@ export type MaintenanceRequest =
       threadId: string;
       /** The store the snapshot must prove it reads. */
       storeId: string | null;
+    }
+  | {
+      id: number;
+      kind: "retention_inventory_step";
+      input: RetentionInventorySliceInput;
     };
 
 export interface IntegrityReport {
@@ -84,7 +93,13 @@ export type MaintenanceResponse =
   | {
       id: number;
       ok: true;
-      result: IntegrityReport | ExportReport | SweepCandidates | ThreadClosure | null;
+      result:
+        | IntegrityReport
+        | ExportReport
+        | SweepCandidates
+        | ThreadClosure
+        | RetentionInventorySliceResult
+        | null;
     }
   | { id: number; ok: false; error: string; code?: "store_corrupt" };
 
@@ -158,6 +173,17 @@ export class MaintenanceController {
   threadClosure(threadId: string, signal?: AbortSignal): Promise<ThreadClosure | null> {
     return this.run<ThreadClosure | null>(
       { id: 0, kind: "thread_closure", threadId, storeId: this.store.storeId ?? null },
+      signal,
+    );
+  }
+
+  /** One bounded autocommit page of cold retention inventory on the read-only worker. */
+  retentionInventoryStep(
+    input: RetentionInventorySliceInput,
+    signal?: AbortSignal,
+  ): Promise<RetentionInventorySliceResult> {
+    return this.run<RetentionInventorySliceResult>(
+      { id: 0, kind: "retention_inventory_step", input },
       signal,
     );
   }

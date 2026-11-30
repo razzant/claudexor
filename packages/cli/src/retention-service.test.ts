@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ProjectThreadPort, ProjectStorePort } from "@claudexor/daemon";
-import { sqlActivityRecords } from "./sql-daemon-queries.js";
+import { sqlActivityRecords, sqlStartupRoots } from "./sql-daemon-queries.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { noProjectRepoRoot, projectRuntimeDir } from "@claudexor/util";
@@ -548,4 +548,86 @@ it("rechecks current trash state after inventory before invoking the purge owner
   });
   expect(purged).toEqual([]);
   expect(receipt.purged_threads).toEqual([]);
+});
+
+it("requests 1s continuation (hasMore) ONLY on deletion batch cap, never on holds, invalidations, or native vetoes", async () => {
+  const root = projectWithAgedRun("run-held");
+  // 1. Held namespace -> hasMore is false (waits for hourly revisit, no 1s tight loop!)
+  const heldRunner = createRetentionRunner(
+    deps({
+      projectRoots: [root],
+      healthyRoots: [],
+      records: [{ runId: "run-held", state: "succeeded", finishedAt: ancient }],
+    }),
+  );
+  const heldReceipt = await heldRunner({ dry_run: false });
+  expect(heldRunner.hasMore!(heldReceipt)).toBe(false);
+
+  // 2. Native home error/veto -> hasMore is false!
+  const nativeVetoRunner = createRetentionRunner({
+    ...deps({ projectRoots: [], healthyRoots: [], records: [] }),
+    nativeHomes: async () => {
+      throw new Error("native home busy");
+    },
+  });
+  const vetoReceipt = await nativeVetoRunner({ dry_run: false });
+  expect(vetoReceipt.truncated).toBe(true);
+  expect(nativeVetoRunner.hasMore!(vetoReceipt)).toBe(false);
+
+  // 3. Batch cap hit with remaining candidates -> hasMore is true!
+  const capRoot = projectWithAgedRun("run-cap-1");
+  const secondRun = join(new ArtifactStore(capRoot).runsDir(), "run-cap-2");
+  mkdirSync(join(secondRun, "final"), { recursive: true });
+  writeFileSync(join(secondRun, "final", "summary.md"), "# done\n");
+  const cappedRunner = createRetentionRunner({
+    ...deps({
+      projectRoots: [capRoot],
+      healthyRoots: [capRoot],
+      records: [
+        { runId: "run-cap-1", state: "succeeded", finishedAt: ancient },
+        { runId: "run-cap-2", state: "succeeded", finishedAt: ancient },
+      ],
+    }),
+    maxDeletionsPerPass: 1,
+  });
+  const firstPass = await cappedRunner({ dry_run: false });
+  expect(firstPass.deleted_runs).toHaveLength(1);
+  expect(cappedRunner.hasMore!(firstPass)).toBe(true);
+  const secondPass = await cappedRunner({ dry_run: false });
+  expect(secondPass.deleted_runs).toHaveLength(1);
+  expect(cappedRunner.hasMore!(secondPass)).toBe(false);
+});
+
+it("scopes sqlStartupRoots to product commands via command_list without scanning model rows", async () => {
+  const sqlRoot = realpathSync(mkdtempSync(join(tmpdir(), "startup-roots-sql-")));
+  roots.push(sqlRoot);
+  const sql = await sqlFixture(sqlRoot);
+  sqlStores.push(sql);
+  const prepared: string[] = [];
+  const orig = sql.store.prepare.bind(sql.store);
+  const proxy = new Proxy(sql.store, {
+    get(target, key) {
+      if (key !== "prepare") {
+        const v = Reflect.get(target, key, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      }
+      return (query: string) => {
+        prepared.push(query);
+        return orig(query);
+      };
+    },
+  });
+  const startup = sqlStartupRoots(proxy);
+  expect(startup.projects()).toEqual([]);
+  expect(startup.execution()).toEqual([]);
+  expect(prepared).toHaveLength(2);
+  for (const query of prepared) {
+    const plan = (
+      sql.store.prepare(`EXPLAIN QUERY PLAN ${query}`).all() as Array<{ detail: string }>
+    )
+      .map((r) => r.detail)
+      .join("\n");
+    expect(plan).toContain("USING INDEX command_list");
+    expect(plan).not.toMatch(/^SCAN command$/m);
+  }
 });

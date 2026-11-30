@@ -5,7 +5,7 @@ import {
 } from "@claudexor/schema";
 import { hashJson } from "@claudexor/util";
 import type { PublishBlob } from "./publish-blob.js";
-import { readResourceRow, readUploadRow, resourceError, type UploadRow } from "./resource-rows.js";
+import { readResourceRow, resourceError, type UploadRow } from "./resource-rows.js";
 import type { EngineStore } from "./store.js";
 import { uploadKeyDigest } from "./upload-binding-retention.js";
 import type { SqlUploads } from "./uploads.js";
@@ -121,7 +121,7 @@ export class SqlUploadImports {
   }
 
   private row(uploadId: string): UploadRow {
-    const row = readUploadRow(this.store, uploadId);
+    const row = this.uploads.readNormalized(uploadId);
     // A retained import binding always keeps its upload row; anything else is store damage.
     if (!row?.import)
       throw resourceError(

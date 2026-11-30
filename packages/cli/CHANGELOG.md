@@ -1,5 +1,34 @@
 # @claudexor/cli
 
+## 6.6.1
+
+### Patch Changes
+
+- @claudexor/acp-server@6.6.1
+- @claudexor/artifact-store@6.6.1
+- @claudexor/config@6.6.1
+- @claudexor/control-api@6.6.1
+- @claudexor/core@6.6.1
+- @claudexor/daemon@6.6.1
+- @claudexor/delivery@6.6.1
+- @claudexor/gateway@6.6.1
+- @claudexor/harness-acp@6.6.1
+- @claudexor/harness-agy@6.6.1
+- @claudexor/harness-claude@6.6.1
+- @claudexor/harness-codex@6.6.1
+- @claudexor/harness-cursor@6.6.1
+- @claudexor/harness-fake@6.6.1
+- @claudexor/harness-grok@6.6.1
+- @claudexor/harness-opencode@6.6.1
+- @claudexor/harness-raw-api@6.6.1
+- @claudexor/mcp-server@6.6.1
+- @claudexor/orchestrator@6.6.1
+- @claudexor/review@6.6.1
+- @claudexor/schema@6.6.1
+- @claudexor/secrets@6.6.1
+- @claudexor/util@6.6.1
+- @claudexor/workspace@6.6.1
+
 ## 6.6.0
 
 ### Patch Changes

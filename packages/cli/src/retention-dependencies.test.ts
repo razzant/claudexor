@@ -220,8 +220,41 @@ it("fails closed on unreadable durable continuation sources", async () => {
   expect(existsSync(join(neighbor.finalDir, "answer.md"))).toBe(true);
 });
 
-it("keeps delivery source files while unsettled and retires the old unreferenced run after settlement", async () => {
+it("holds only the unsettled delivery scope without throwing, ignores delivery.run.message, and retires after settlement", async () => {
   const source = oldRun("source");
+  const otherRepo = join(root, "other-ephemeral");
+  mkdirSync(otherRepo);
+  const otherPaths = new ArtifactStore(otherRepo).createRun("other-old");
+  writeFileSync(join(otherPaths.finalDir, "answer.md"), "Other");
+  writeFileSync(
+    join(otherPaths.finalDir, "work_product.yaml"),
+    JSON.stringify(
+      WorkProduct.parse({
+        id: "wp-other",
+        kind: "report",
+        source_task_id: "task-other",
+        files: { answer: "final/answer.md" },
+        meta: { result_kind: "report", lifecycle: "succeeded" },
+      }),
+    ),
+  );
+  accept("job-other", { scope: { kind: "project", root: otherRepo, ephemeral: true } });
+  sql.graph.commands.current().update("job-other", {
+    state: "succeeded",
+    runId: "other-old",
+    runDir: otherPaths.root,
+    finishedAt: "2020-01-01T00:00:00.000Z",
+  });
+
+  // Live steering `delivery.run.message` never holds or aborts retention!
+  const msgCmd = sql.graph.commands.beginDelivery(params(), {
+    key: "live-msg",
+    client: "fixture",
+    operation: "run.message",
+    request: { runId: "active-target", body: { text: "steer" } },
+  });
+  expect(msgCmd.state).toBe("running");
+
   const input = {
     key: "delivery",
     client: "fixture",
@@ -229,12 +262,18 @@ it("keeps delivery source files while unsettled and retires the old unreferenced
     request: { runId: "source" },
   };
   const command = sql.graph.commands.beginDelivery(params(), input);
-  await expect(runner()({ dry_run: false })).rejects.toThrow("delivery command is unsettled");
+  const gc = runner();
+  const heldReceipt = await gc({ dry_run: false });
+  expect(heldReceipt.deleted_runs.map((r) => r.run_id)).toEqual(["other-old"]);
+  expect(heldReceipt.holds).toContainEqual(
+    expect.objectContaining({ class: "cleanup_suppressed" }),
+  );
+  expect(gc.hasMore!(heldReceipt)).toBe(false);
   expect(existsSync(join(source.finalDir, "answer.md"))).toBe(true);
+
   completeDeliveryCommand(sql.graph.commands.current(), command.id, { applied: true });
-  expect((await runner()({ dry_run: false })).deleted_runs.map((r) => r.run_id)).toEqual([
-    "source",
-  ]);
+  // Note `msgCmd` (`delivery.run.message`) is STILL running, proving it never blocks `source`!
+  expect((await gc({ dry_run: false })).deleted_runs.map((r) => r.run_id)).toEqual(["source"]);
   expect(sql.graph.commands.beginDelivery(params(), input).reused).toBe(true);
   expect(() =>
     sql.graph.commands.beginDelivery(params(), { ...input, key: "new-delivery" }),

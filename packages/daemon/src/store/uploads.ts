@@ -91,19 +91,9 @@ export class SqlUploads {
     private readonly defer: (work: Promise<unknown>) => void,
   ) {
     this.bindings = new UploadBindings(store);
-    // As in the legacy restart path, an interrupted stream is retryable from byte zero.
-    const rows = store.prepare("SELECT id FROM upload WHERE state='open'").all() as Array<{
-      id: string;
-    }>;
-    for (const { id } of rows) {
-      const row = readUploadRow(store, id)!;
-      if (row.status.state !== "uploading") continue;
-      row.status = { ...row.status, state: "open", receivedBytes: 0 };
-      this.save(row);
-    }
   }
 
-  /** Omitting a caller key mints a new internal upload, with no historical replay to resolve. */
+  /** Omitting a caller key mints a new internal upload, with no historical replay or SQL idempotency row. */
   create(raw: unknown, callerKey?: string): ControlUploadStatus {
     const request = ControlUploadCreateRequest.parse(raw);
     const requestDigest = hashJson(request);
@@ -111,7 +101,14 @@ export class SqlUploads {
     const prior =
       callerKey === undefined ? undefined : this.bindings.lookup("create", key, requestDigest);
     if (prior) return ControlUploadStatus.parse(prior.result);
-    return this.open(request, "create", uploadKeyDigest("create", key), requestDigest);
+    return this.open(
+      request,
+      "create",
+      uploadKeyDigest("create", key),
+      requestDigest,
+      undefined,
+      callerKey !== undefined,
+    );
   }
 
   /** The import's key binds this upload in the same transaction that creates it. */
@@ -120,7 +117,7 @@ export class SqlUploads {
     binding: UploadImportBinding,
     requestDigest: string,
   ): ControlUploadStatus {
-    return this.open(request, "import", binding.keyDigest, requestDigest, binding);
+    return this.open(request, "import", binding.keyDigest, requestDigest, binding, true);
   }
 
   private open(
@@ -129,6 +126,7 @@ export class SqlUploads {
     keyDigest: string,
     requestDigest: string,
     importBinding?: UploadImportBinding,
+    bindKey = true,
   ): ControlUploadStatus {
     const uploadId = newId("upl");
     ensureDirectory(this.store, this.store.paths.uploads);
@@ -157,27 +155,38 @@ export class SqlUploads {
         finalizeSha: null,
         ...(importBinding ? { import: importBinding } : {}),
       });
-      bindIdempotencyInTx(tx, {
-        owner: "upload",
-        pid: 0,
-        keyDigest,
-        operation,
-        requestDigest,
-        targetId: uploadId,
-        // The import projection is derived from its upload; only create stores a reply.
-        ...(operation === "create" ? { result: status } : {}),
-        createdAt: tx.now().toISOString(),
-      });
+      if (bindKey)
+        bindIdempotencyInTx(tx, {
+          owner: "upload",
+          pid: 0,
+          keyDigest,
+          operation,
+          requestDigest,
+          targetId: uploadId,
+          // The import projection is derived from its upload; only create stores a reply.
+          ...(operation === "create" ? { result: status } : {}),
+          createdAt: tx.now().toISOString(),
+        });
       tx.changes.uploadChanged(uploadId);
     });
     return status;
+  }
+
+  /** Lazily normalize an interrupted stream on addressed access, never touching an active PUT. */
+  readNormalized(id: string): UploadRow | undefined {
+    const row = readUploadRow(this.store, id);
+    if (row?.state === "open" && row.status.state === "uploading" && !this.writing.has(id)) {
+      row.status = { ...row.status, state: "open", receivedBytes: 0 };
+      this.save(row);
+    }
+    return row;
   }
 
   status(id: string): ControlUploadStatus {
     return ControlUploadStatus.parse(this.get(id).status);
   }
   get(id: string): UploadRow {
-    const row = readUploadRow(this.store, id);
+    const row = this.readNormalized(id);
     if (!row || row.state === "published")
       throw resourceError(`no such upload: ${id}`, 404, "upload_not_found");
     return row;

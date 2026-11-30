@@ -4,7 +4,7 @@ import type { RunTimeLimit } from "./run-time-limit.js";
 import * as rd from "./run-deadline-scheduler.js";
 import { outsideRunScope } from "@claudexor/core";
 import { type Server, type Socket, createServer } from "node:net";
-
+import { TerminalPruneCoalescer } from "./prune-coalescer.js";
 import {
   type TurnEnqueueProblem as TurnEnqueueProblemValue,
   delegatedParentOf,
@@ -117,6 +117,10 @@ export class DaemonServer {
   private readonly activeTasks = new Set<Promise<void>>();
   private readonly taskFailures: unknown[] = [];
   private readonly commands: CommandBackend;
+  private readonly pruneCoalescer = new TerminalPruneCoalescer(
+    () => this.pruneHistory(),
+    () => this.stopping,
+  );
   readonly deferred: DeferredMessages;
   private get active(): number {
     return this.activeJobs.size;
@@ -262,6 +266,7 @@ export class DaemonServer {
       }
     });
 
+    this.pruneCoalescer.clear();
     this.holds.dispose();
     await this.deadlines.dispose();
     // Existing local RPC sockets can otherwise keep server.close() pending
@@ -454,8 +459,9 @@ export class DaemonServer {
     if (!this.stopping) void this.drain();
   }
 
-  /** Age/cap and params-byte command retention: at normal admission and after every terminal. */
+  /** Age/cap and params-byte command retention: at normal admission and coalesced on terminals. */
   pruneHistory(): void {
+    this.pruneCoalescer.clear();
     const removed = this.commands.pruneHistory(
       this.opts.maxHistory ?? 500,
       this.opts.idempotencyRetentionMs ?? 30 * 24 * 60 * 60 * 1_000,
@@ -550,14 +556,9 @@ export class DaemonServer {
       this.timeLimits.close(id);
       this.controllers.delete(id);
       this.activeJobs.delete(id);
-      // An admitted child can fail before the orchestrator attaches its
-      // task-scoped ledger (contract/preflight/artifact setup). Clear that
-      // pending admission at the daemon-owned job boundary; after attachment
-      // this is intentionally a no-op and the orchestrator releases by runId.
+      // Clear pending child admission if the job failed before orchestrator attachment.
       const delegatedFrom = delegatedParentOf(rec.params);
-      if (delegatedFrom) {
-        this.opts.delegationAuthority?.cancelAcceptedChild(delegatedFrom, id);
-      }
+      if (delegatedFrom) this.opts.delegationAuthority?.cancelAcceptedChild(delegatedFrom, id);
       if (rec.runId) {
         try {
           this.opts.onRunTerminal?.(rec.runId, threadIdOf(rec));
@@ -566,11 +567,9 @@ export class DaemonServer {
         }
       } else reportPreRunRefusal(rec, this.opts.onTurnEnqueueFailed);
       try {
-        this.pruneHistory();
+        this.pruneCoalescer.onJobSettled(rec.params);
         if (!this.stopping) this.drain();
       } finally {
-        // The freed slot is reused before the next message's asynchronous
-        // dispatch validation; an accepted successor joins the same queue.
         await this.deferred.settled(id);
       }
     }

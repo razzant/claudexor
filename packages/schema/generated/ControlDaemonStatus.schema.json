@@ -788,7 +788,10 @@
                       "metrics.harness_write",
                       "file.write_text",
                       "file.capture_write",
-                      "daemon.log_line"
+                      "daemon.log_line",
+                      "retention.inventory",
+                      "retention.candidate",
+                      "prune.terminal"
                     ]
                   },
                   "durationMs": {
@@ -821,7 +824,10 @@
                       "journal.append",
                       "store.commit",
                       "catalog.read",
-                      "process.launch"
+                      "process.launch",
+                      "retention.inventory",
+                      "retention.candidate",
+                      "prune.terminal"
                     ]
                   },
                   "harness": {

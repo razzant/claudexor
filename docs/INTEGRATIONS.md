@@ -34,7 +34,8 @@ metadata, request and result shapes, status, cancellation and ACK. Discover
 `typedRefusals` on the create operation before requesting
 [typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals).
 
-Keep the operation id to recover a lost reply within 30 days of settlement.
+Keep the operation id to recover an unacknowledged reply within 30 days of
+readiness, or a settled receipt within 24 hours of acknowledgement or expiry.
 A later miss leaves dispatch unknown. Accept the digest-bound result into
 local history before acknowledging custody. See [lifecycle and
 capacity](ARCHITECTURE.md#caller-owned-model-operations) and [transport
@@ -1294,8 +1295,8 @@ the key and the daemon never reads, resolves or stores it. The key binds `kind`,
 bound key, so a client can replay before it touches its source; an unbound key
 then answers `404 upload_import_not_found`. That 404 means this store retains no
 binding for the key now. It does not prove the key was never accepted: upload
-bindings are pruned 30 days after their resource was released or expired
-(model-purpose resources and released managed imports), and another `storeId` is
+bindings are pruned after their resource was released or expired (24 hours for
+model-purpose resources, 30 days for released managed imports), and another `storeId` is
 another store. After an unknown outcome a client replays its saved request and never
 silently mints a new key.
 
