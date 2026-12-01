@@ -77,6 +77,18 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
       if (sub === "message" && detail?.["buffered"] === true) return null;
       if (
         sub === "status" &&
+        p["source"] === "claudexor" &&
+        p["phase"] === "workspace.release_started"
+      )
+        // The engine's own stage marker (#794): structural top-level fields,
+        // never a harness message. The bracket id is the released envelope's
+        // slot — a candidate attempt, or the synthesis/convergence slot — so
+        // the line never claims a harness attempt history row. A dated fact
+        // only — with maxEvents=1 this can be the sole page line while a
+        // separate snapshot went terminal.
+        return `[${String(p["released_attempt_id"] ?? "?")}] claudexor: cleanup of this slot's temporary environment started`;
+      if (
+        sub === "status" &&
         detail?.["auth_status_stale"] === true &&
         typeof p["title"] === "string"
       )

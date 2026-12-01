@@ -118,7 +118,7 @@ export function forRun(
       runs: readonly (CandidateRun | undefined)[],
     ) => {
       if (pending.has(env.id)) pending.set(env.id, { wsm, env, runs });
-      else await wsm.dispose(env);
+      else await releaseEnvelope(wsm, env, log);
     },
     finish,
   };
@@ -178,6 +178,46 @@ async function worthKeeping(
   return (await envelopeTreeChanged(env)) === true;
 }
 
+/**
+ * Dispose an envelope, disclosing as a dated fact that its release began
+ * (#794). The disclosure is the engine's own status line — a `harness.event`
+ * whose structural top-level marker is `source: "claudexor"` and
+ * `phase: "workspace.release_started"`, never a harness message — so a stream
+ * reader on the established event vocabulary parses the envelope like any
+ * other journal event. The released envelope's slot is named by the separate
+ * `released_attempt_id` field, because `attempt_id` belongs to the adapter
+ * attempt history this line must not join. It is emitted from inside the
+ * release: `dispose` calls it back after its own kept/no-op choice, so the
+ * line is emitted only when the release will act — a kept envelope's no-op
+ * disposal is not announced. Best effort: a journal that refuses the line
+ * never delays, fails or changes the release.
+ */
+export async function releaseEnvelope(
+  wsm: WorkspaceManager,
+  env: WorkspaceEnvelope,
+  log: EventLog | undefined,
+): Promise<void> {
+  const onReleaseStarted = log
+    ? () => {
+        // Best effort: the release proceeds exactly as without the line.
+        try {
+          emitBestEffort(log, "harness.event", {
+            type: "status",
+            source: "claudexor",
+            phase: "workspace.release_started",
+            released_attempt_id: env.attempt_id,
+            envelope_id: env.id,
+            title: "workspace release started",
+            text: "cleanup of this slot's temporary environment started",
+          });
+        } catch {
+          // Best effort: the release proceeds exactly as without the line.
+        }
+      }
+    : undefined;
+  await wsm.dispose(env, onReleaseStarted);
+}
+
 type SettlementStage = "custody" | "dispose" | "retain" | "resumable";
 
 /**
@@ -231,14 +271,14 @@ async function settleCandidateEnvelope(
     const custody = readEnvelopeCustody(envelopeBaseOf(env));
     if (custody?.state !== "live" || custody.envelope.id !== env.id) {
       stage = "dispose";
-      return await wsm.dispose(env);
+      return await releaseEnvelope(wsm, env, ctx.log);
     }
     const run = ctx.runs.find((candidate) => candidate?.reviewCwd === env.worktree_path);
     const cause = unfinishedCause(run, ctx.signal, ctx.facts);
     stage = "retain";
     if (cause === undefined || !(await worthKeeping(env, run, ctx.attemptsDir, ctx.adopted))) {
       stage = "dispose";
-      return await wsm.dispose(env);
+      return await releaseEnvelope(wsm, env, ctx.log);
     }
     const holder = { runId: custody.holder_run_id, runDir: custody.holder_run_dir };
     // Awaited: the disk-use walk of the kept tree never holds the main thread (#704).

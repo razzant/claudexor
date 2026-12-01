@@ -306,6 +306,91 @@ describe("candidate envelope custody (A9)", () => {
     },
   );
 
+  it("announces the deferred release from the deferred terminal's settle, before the terminal commits (#794)", async () => {
+    const repo = initRepo();
+    const store = new ArtifactStore(repo);
+    const paths = store.createRun("run-deferred-release");
+    const log = new EventLog(paths.eventsPath, "run-deferred-release", "task-custody");
+    const context: AnnouncedRunContext = {
+      store,
+      paths,
+      log,
+      runId: "run-deferred-release",
+      taskId: "task-custody",
+      mode: "agent",
+      phase: "settle",
+    };
+    const kept = forRun({ continuation: { retain: true } }, true, context.runId, paths, log);
+    const wsm = new WorkspaceManager(repo);
+    const env = await kept.envelope(wsm, {
+      taskId: "task-custody",
+      attemptId: "a01",
+      baseRef: "HEAD",
+    });
+    // A daemon-owned keepable run stages its settle: the keep-or-dispose decision,
+    // and any release announcement, belong to the deferred terminal's flush.
+    await kept.settle(wsm, env, [candidate(env, { errored: true })]);
+    expect(log.terminalCommitted()).toBe(false);
+    const realDispose = wsm.dispose.bind(wsm);
+    const atTheLine: Record<string, unknown> = {};
+    const dispose = vi
+      .spyOn(wsm, "dispose")
+      .mockImplementation(async (released: WorkspaceEnvelope, onReleaseStarted?: () => void) => {
+        onReleaseStarted?.();
+        Object.assign(atTheLine, {
+          baseExists: existsSync(envelopeBaseOf(released)), // cleanup started, not finished
+          // The test's journal is synchronous, so the marker is already durable
+          // in the real file at the moment the release announces its start.
+          releaseLinesLanded: readRunEvents(paths.eventsPath).events.filter(
+            (event) =>
+              event.type === "harness.event" &&
+              event.payload["source"] === "claudexor" &&
+              event.payload["phase"] === "workspace.release_started",
+          ).length,
+          terminalCommitted: log.terminalCommitted(),
+        });
+        await realDispose(released);
+      });
+    const facts = makeOutcomeFacts("failed");
+    try {
+      log.emit("run.created", { prompt: "Test deferred release settlement" });
+      log.emit("run.failed", { facts });
+      await flushContinuationTerminal(context, facts);
+      // The marker was already durable in the real journal while the base
+      // still existed and no terminal had committed; a bare dispose (no
+      // release callback) leaves this object empty.
+      expect(atTheLine).toEqual({
+        baseExists: true,
+        releaseLinesLanded: 1,
+        terminalCommitted: false,
+      });
+      const written = readRunEvents(paths.eventsPath).events;
+      // The marker is the settle's own line, on the journal before the terminal:
+      // settleCandidateEnvelope disposes through releaseEnvelope, and the attempt
+      // is named only by released_attempt_id so the line joins no attempt history.
+      const marker = written.findIndex(
+        (event) =>
+          event.type === "harness.event" &&
+          event.payload["source"] === "claudexor" &&
+          event.payload["phase"] === "workspace.release_started",
+      );
+      expect(marker).toBeGreaterThanOrEqual(0);
+      expect(written[marker]?.payload).toMatchObject({
+        released_attempt_id: "a01",
+        envelope_id: env.id,
+      });
+      expect(written[marker]?.payload["attempt_id"]).toBeUndefined();
+      expect(written[marker + 1]?.type).toBe("run.failed");
+      expect(written.filter((event) => event.type === "run.failed")).toHaveLength(1);
+      expect(log.terminalCommitted()).toBe(true);
+      expect(existsSync(envelopeBaseOf(env))).toBe(false);
+      expect(dispose).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose.mockRestore();
+      log.dispose();
+    }
+  });
+
   it("a journal failure after the envelope was kept is not reported as a failed settlement", async () => {
     const { kept, wsm, create, events, refused, runDir } = setup(true);
     const env = await create();

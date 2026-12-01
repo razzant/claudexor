@@ -1137,6 +1137,104 @@ test("battery evidence rejects malformed and alien telemetry", () => {
   ).toMatchObject({ valid: false, reason: "artifact_identity_mismatch" });
 });
 
+test("engine status frames carry no harness identity; adapter frames still must (#794)", () => {
+  const common = {
+    job: { runId: "run-1", taskId: "task-1" },
+    task: FrozenTaskContractArtifact.parse(batteryTask()),
+    telemetry: null,
+    telemetryPresent: false,
+    ...artifactSchemas,
+  };
+  const engineStatusFrame = {
+    seq: 2,
+    ts: "2026-08-06T00:00:00Z",
+    run_id: "run-1",
+    task_id: "task-1",
+    type: "harness.event",
+    payload: {
+      type: "status",
+      source: "claudexor",
+      phase: "workspace.release_started",
+      released_attempt_id: "a01",
+      envelope_id: "env-1",
+      title: "workspace release started",
+      text: "cleanup of this slot's temporary environment started",
+    },
+  };
+  expect(
+    validateBatteryRunArtifacts({
+      ...common,
+      eventText: `${JSON.stringify(batteryHarnessEvent())}\n${JSON.stringify(engineStatusFrame)}\n`,
+    }),
+  ).toMatchObject({ valid: true, reason: null });
+
+  const adapterFrame = {
+    ...batteryHarnessEvent(),
+    payload: (() => {
+      const { harness_id: _omitted, ...payload } = batteryHarnessEvent().payload;
+      return payload;
+    })(),
+  };
+  expect(
+    validateBatteryRunArtifacts({ ...common, eventText: `${JSON.stringify(adapterFrame)}\n` }),
+  ).toMatchObject({ valid: false, reason: "run_events_missing_or_malformed" });
+
+  // A status frame without a phase is not engine bookkeeping: strictness returns.
+  expect(
+    validateBatteryRunArtifacts({
+      ...common,
+      eventText: `${JSON.stringify({
+        ...engineStatusFrame,
+        payload: { ...engineStatusFrame.payload, phase: "" },
+      })}\n`,
+    }),
+  ).toMatchObject({ valid: false, reason: "run_events_missing_or_malformed" });
+
+  // The bypass is the engine's exact marker shape only — an exact seven-key
+  // payload set. A foreign phase, adapter identity or adapter fields mixed
+  // into the marker, a missing identifier, or a missing or non-string
+  // title/text is adapter evidence again and fails the full validation.
+  // JSON.stringify drops the undefined patches, so those rows really lack
+  // the field.
+  const nearMisses = [
+    { phase: "workspace.retained" },
+    { harness_id: "codex" },
+    { attempt_id: "a01" },
+    { session_id: "session-1" },
+    { released_attempt_id: undefined },
+    { envelope_id: undefined },
+    { title: undefined },
+    { text: undefined },
+    { text: null },
+    { title: {} },
+    { tool: { name: "shell", kind: "command" } },
+    { usage: { input_tokens: 1 } },
+    { credential_route: "vendor_native" },
+  ];
+  for (const patch of nearMisses) {
+    expect(
+      validateBatteryRunArtifacts({
+        ...common,
+        eventText: `${JSON.stringify({
+          ...engineStatusFrame,
+          payload: { ...engineStatusFrame.payload, ...patch },
+        })}\n`,
+      }),
+    ).toMatchObject({ valid: false, reason: "run_events_missing_or_malformed" });
+  }
+
+  // The shared run/task identity check still binds the engine marker itself.
+  expect(
+    validateBatteryRunArtifacts({
+      ...common,
+      eventText: `${JSON.stringify(batteryHarnessEvent())}\n${JSON.stringify({
+        ...engineStatusFrame,
+        run_id: "run-foreign",
+      })}\n`,
+    }),
+  ).toMatchObject({ valid: false, reason: "artifact_identity_mismatch" });
+});
+
 test("valid no-attempt preflight journal stays neutral without telemetry", () => {
   const event = {
     seq: 1,

@@ -446,9 +446,11 @@ extension AppModel {
                 t.harnesses.append(h)
                 taskChanged = true
             }
-            // Typed transient status (W-C2/sol #6): project the retry detail
-            // onto the run so the LIVE status line can render it; any OTHER
-            // harness event = progress, so the retry note clears.
+            // Typed transient status (W-C2/sol #6): any other harness event clears the
+            // retry note as adapter progress; the engine's workspace-release marker (#794) is bookkeeping and keeps it.
+            let isEngineWorkspaceReleaseMarker =
+                payload["source"]?.stringValue == "claudexor"
+                && payload["phase"]?.stringValue == "workspace.release_started"
             if detail == "status", let s = payload["status"], s["kind"]?.stringValue == "api_retry" {
                 t.retryStatus = RetryStatusNote(
                     kind: "api_retry",
@@ -458,7 +460,7 @@ extension AppModel {
                     errorCategory: s["error_category"]?.stringValue
                 )
                 taskChanged = true
-            } else if t.retryStatus != nil {
+            } else if !isEngineWorkspaceReleaseMarker, t.retryStatus != nil {
                 t.retryStatus = nil
                 taskChanged = true
             }
