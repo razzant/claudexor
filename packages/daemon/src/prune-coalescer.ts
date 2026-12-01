@@ -15,7 +15,6 @@ export class TerminalPruneCoalescer {
   ) {}
 
   onJobSettled(params: unknown): void {
-    if (this.suppressed()) return;
     if (!isModelOperation(params)) {
       this.clear();
       this.runPrune();
@@ -27,7 +26,7 @@ export class TerminalPruneCoalescer {
       this.runPrune();
       return;
     }
-    if (this.timer) return;
+    if (this.suppressed() || this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.pending = 0;
