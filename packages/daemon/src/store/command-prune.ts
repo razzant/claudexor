@@ -13,7 +13,6 @@ import {
   deleteEventKeysInTx,
   modelReceiptCandidates,
   pruneModelUploads,
-  pruneRetiredDescriptorFreeUploadBindingsInTx,
   terminalCommandCount,
   type ModelReceiptCursor,
   type ModelUploadCursor,
@@ -37,8 +36,6 @@ type PruneRow = {
   scope_root: string | null;
   params_sha: string;
   result_sha: string | null;
-  request_resource_id?: string | null;
-  response_resource_id?: string | null;
 };
 
 /** Remove decisions and their bindings/events atomically; conversation turns
@@ -47,7 +44,6 @@ type PruneRow = {
 export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly PruneRow[]): string[] {
   requireTransaction(sql);
   const released: string[] = [];
-  const retiredResources: string[] = [];
   for (const row of rows) {
     if (draftRetainsCommand(sql, row.id)) continue;
     const keys = [`c:${row.id}:a`, `c:${row.id}:u`];
@@ -94,13 +90,8 @@ export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly Prune
     released.push(...dropResourceUsesInTx(sql, { owner: "command", id: row.id }));
     deleteTargetIdempotencyInTx(sql, "command", row.pid, row.id);
     sql.prepare("DELETE FROM command WHERE id=? AND pid=?").run(row.id, row.pid);
-    if (row.request_resource_id) retiredResources.push(row.request_resource_id);
-    if (row.response_resource_id) retiredResources.push(row.response_resource_id);
     if (row.scope_root)
       sql.prepare("INSERT OR IGNORE INTO pruned_root(root) VALUES(?)").run(row.scope_root);
-  }
-  if (retiredResources.length > 0) {
-    pruneRetiredDescriptorFreeUploadBindingsInTx(sql, retiredResources);
   }
   return released;
 }
@@ -309,7 +300,7 @@ export class SqlCommandPruner {
     if (ids.length === 0) return;
     const rows = this.store
       .prepare(
-        `SELECT id,pid,run_id,scope_root,params_sha,result_sha,request_resource_id,response_resource_id FROM command
+        `SELECT id,pid,run_id,scope_root,params_sha,result_sha FROM command
       WHERE id IN (SELECT value FROM json_each(?))${pid === undefined ? "" : " AND pid=?"}`,
       )
       .all(JSON.stringify(ids), ...(pid === undefined ? [] : [pid])) as PruneRow[];

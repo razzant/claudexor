@@ -517,19 +517,29 @@ describe("upload binding retention and legacy point replay", () => {
       sqlCtx.prepare("UPDATE command SET live = 1 WHERE pid = ?").run(pid);
     });
 
-    // Five minutes after ACK: Pair A replays cleanly during command custody!
-    clock = day5 + 5 * 60_000;
+    // Same-day post-migration custody: Pair A adopts both create and finalize cleanly during custody!
+    clock = day1 + 5 * 60_000;
     expect(f.resources.create(uploadRequest, "custody-create")).toEqual(custCreate);
     expect(f.resources.finalize(custCreate.uploadId, undefined, "custody-finalize")).toEqual(
       custRes,
     );
     expect(bindings(f)).toBe(2);
 
-    // At ACK + 24h + 1ms: both historical commands retire AND Pair A's adopted SQL bindings disappear!
+    // Even 4 days later (day5 + 5m), while cmd-custody is still under custody, Pair A replays cleanly!
+    clock = day5 + 5 * 60_000;
+    expect(f.resources.create(uploadRequest, "custody-create")).toEqual(custCreate);
+    expect(f.resources.finalize(custCreate.uploadId, undefined, "custody-finalize")).toEqual(
+      custRes,
+    );
+
+    // At ACK + 24h + 1ms: both historical commands retire AND pruneModelUploads sweeps Pair A's synthetic row + bindings!
     const pruner = new SqlCommandPruner(f.store, f.blobs);
     clock = day5 + MODEL_UPLOAD_BINDING_RETENTION_MS + 1;
     expect(pruner.pruneHistory(500, 0, clock).sort()).toEqual(["cmd-custody", "cmd-post"]);
+    // Ensure the upload sweep runs after command deletion (one more pass if upload ran before receipt slice).
+    pruner.pruneHistory(500, 0, clock);
     expect(bindings(f)).toBe(0);
+    expect(readUploadRow(f.store, custCreate.uploadId)).toBeUndefined();
 
     // Even 32 days later: finalize on BOTH pairs throws 404 upload_not_found, and create on BOTH pairs
     // mints a fresh, open, writable upload!
@@ -556,6 +566,419 @@ describe("upload binding retention and legacy point replay", () => {
         state: "uploaded",
       });
     }
+  });
+
+  it("never leaks unrelated staggered-command custody on descriptor-free creates and retires v6.6.0-adopted synthetic finalize rows (Astra C1-1b & C1-2)", async () => {
+    const path = root();
+    const legacyRoot = join(path, "daemon", "resource-store");
+    const old = new FrozenResourceStore(legacyRoot);
+    // Staggered owners:
+    // - A1 (untouched create) & A2 (create-only adopted before retirement): ACKed day 5 -> retired at day 6 + 1ms
+    // - B (still LIVE at day 6 + 1ms): ACKed day 6 -> retires at day 7 + 1ms
+    // - V1, V2, V3: adopted using exact v6.6.0 synthetic published row shape (no legacy, no legacyResourceCreatedAt)
+    const mkLegacy = async (tag: string) => {
+      const created = old.create(uploadRequest, `${tag}-create`);
+      await old.write(created.uploadId, chunks("test"));
+      const res = old.finalize(created.uploadId, undefined, `${tag}-finalize`);
+      old.releaseModel(payloadRef(res));
+      return { created, res };
+    };
+    const a1 = await mkLegacy("stagger-a1");
+    const a2 = await mkLegacy("stagger-a2");
+    const b = await mkLegacy("stagger-b");
+    const v1 = await mkLegacy("v660-v1");
+    const v2 = await mkLegacy("v660-v2");
+    const v3 = await mkLegacy("v660-v3");
+
+    const day1 =
+      Math.max(...[a1, a2, b, v1, v2, v3].map((x) => Date.parse(x.res.createdAt))) + 1_000;
+    const day5 = day1 + 4 * 86_400_000;
+    const day6 = day5 + 86_400_000;
+    const day31 = day1 + 30 * 86_400_000;
+    clock = day1;
+
+    const f = await open(path);
+    const sqlCtx = new ImportContext(f.store.db, f.store.paths.blobs);
+    const preparedRes = prepareImportResources(legacyRoot);
+    const importReceipt = sqlCtx.transaction(() => preparedRes.apply(sqlCtx));
+    expect(importReceipt).toMatchObject({ uploads: 0, resources: 0, legacyIdempotency: "present" });
+
+    const pid = f.store.transaction(() => {
+      const g = createPartition(f.store, "global");
+      setGlobalGenerationInTx(f.store, g.pid);
+      return g.pid;
+    });
+    const day1Iso = new Date(day1).toISOString();
+    const day31Iso = new Date(day31).toISOString();
+    const frameBase = {
+      partition: "global",
+      epoch: "e",
+      previousFrameHash: "0",
+      frameHash: "1",
+      byteOffset: 0,
+    };
+    const respRef = {
+      resourceId: "res-resp-stagger",
+      sha256: `sha256:${"c".repeat(64)}`,
+      sizeBytes: 12,
+    };
+    const mkFrames = (seqStart: number, cmdId: string, reqRes: typeof a1.res, ackMs: number) => [
+      {
+        ...frameBase,
+        seq: seqStart,
+        time: day1Iso,
+        type: "command.accepted" as const,
+        payload: {
+          keyDigest: `kd-${cmdId}`,
+          requestDigest: `rd-${cmdId}`,
+          record: {
+            id: cmdId,
+            state: "queued" as const,
+            createdAt: day1Iso,
+            params: { kind: "model", request: payloadRef(reqRes) },
+          },
+        },
+      },
+      {
+        ...frameBase,
+        seq: seqStart + 1,
+        time: day1Iso,
+        type: "command.updated" as const,
+        payload: {
+          record: {
+            id: cmdId,
+            state: "succeeded" as const,
+            createdAt: day1Iso,
+            finishedAt: day1Iso,
+            result: {
+              lifecycle: "succeeded",
+              dispatch: { state: "response_received", startedAt: day1Iso, route: null },
+              response: { state: "ready", ref: respRef, readyAt: day1Iso, expiresAt: day31Iso },
+              usage: {},
+              cost: null,
+              problem: null,
+            },
+          },
+        },
+      },
+      {
+        ...frameBase,
+        seq: seqStart + 2,
+        time: new Date(ackMs).toISOString(),
+        type: "command.updated" as const,
+        payload: {
+          record: {
+            id: cmdId,
+            state: "succeeded" as const,
+            createdAt: day1Iso,
+            finishedAt: day1Iso,
+            result: {
+              lifecycle: "succeeded",
+              dispatch: { state: "response_received", startedAt: day1Iso, route: null },
+              response: {
+                state: "acknowledged",
+                ref: respRef,
+                releasedAt: new Date(ackMs).toISOString(),
+              },
+              usage: {},
+              cost: null,
+              problem: null,
+            },
+          },
+        },
+      },
+    ];
+    const applyBatch = prepareImportRecords(sqlCtx, [
+      ...mkFrames(1, "cmd-a1", a1.res, day5),
+      ...mkFrames(4, "cmd-a2", a2.res, day5),
+      ...mkFrames(7, "cmd-b", b.res, day6),
+      ...mkFrames(10, "cmd-v1", v1.res, day5),
+      ...mkFrames(13, "cmd-v2", v2.res, day5),
+      ...mkFrames(16, "cmd-v3", v3.res, day5),
+    ]);
+    sqlCtx.transaction(() => {
+      applyBatch(pid);
+      sqlCtx.prepare("UPDATE command SET live = 1 WHERE pid = ?").run(pid);
+    });
+
+    // Adopt A2 create-only at day 1 (finalize never called!)
+    expect(f.resources.create(uploadRequest, "stagger-a2-create")).toEqual(a2.created);
+
+    // Seed exact v6.6.0-adopted synthetic published upload rows + SQL create/finalize bindings for V1, V2, V3
+    // (no `legacy`, no `legacyResourceCreatedAt`, no `finalization`).
+    const seedV660Adopted = (pair: typeof v1, tag: string) => {
+      runMutation(f.store, (tx) => {
+        putUploadInTx(tx, {
+          request: {
+            kind: pair.res.kind,
+            mime: pair.res.mime,
+            name: pair.res.name,
+            sizeBytes: pair.res.sizeBytes,
+            purpose: pair.res.purpose,
+          },
+          status: {
+            uploadId: pair.created.uploadId,
+            state: "uploaded",
+            receivedBytes: pair.res.sizeBytes,
+            expectedBytes: pair.res.sizeBytes,
+          },
+          state: "published",
+          finalizeSha: null,
+          resourceId: pair.res.resourceId,
+        });
+        const ins = tx.prepare(
+          `INSERT INTO idempotency(owner,pid,key_digest,operation,request_digest,target_id,result,created_at)
+           VALUES('upload',0,?,?,?,?,?,?)`,
+        );
+        ins.run(
+          uploadKeyDigest("create", `${tag}-create`),
+          "create",
+          hashJson(uploadRequest),
+          pair.created.uploadId,
+          Buffer.from(JSON.stringify(pair.created)),
+          day1Iso,
+        );
+        ins.run(
+          uploadKeyDigest("finalize", `${tag}-finalize`),
+          "finalize",
+          hashJson({ uploadId: pair.created.uploadId, expectedSha256: null }),
+          pair.created.uploadId,
+          Buffer.from(JSON.stringify(pair.res)),
+          day1Iso,
+        );
+      });
+    };
+    seedV660Adopted(v1, "v660-v1");
+    seedV660Adopted(v2, "v660-v2");
+    seedV660Adopted(v3, "v660-v3");
+
+    // During custody (day 5 + 1h): v6.6.0-adopted rows replay cleanly.
+    clock = day5 + 60 * 60_000;
+    expect(f.resources.create(uploadRequest, "v660-v1-create")).toEqual(v1.created);
+    expect(f.resources.finalize(v1.created.uploadId, undefined, "v660-v1-finalize")).toEqual(
+      v1.res,
+    );
+
+    // At day 6 + 1ms: A1, A2, V1 retire via pruner while Command B stays LIVE!
+    // Remove cmd-v2 and cmd-v3 directly so we can separately test point lookup (V3) and 30d prune (V2).
+    clock = day6 + 1;
+    f.store.transaction(() => {
+      f.store.prepare("DELETE FROM command WHERE id IN ('cmd-v2','cmd-v3')").run();
+    });
+    const pruner = new SqlCommandPruner(f.store, f.blobs);
+    expect(pruner.pruneHistory(500, 0, clock).sort()).toEqual(["cmd-a1", "cmd-a2", "cmd-v1"]);
+    // Command B is still alive!
+    expect(f.store.prepare("SELECT id FROM command WHERE id='cmd-b'").get()).toEqual({
+      id: "cmd-b",
+    });
+
+    // 1. Live Command B's finalize STILL proves exact per-resource custody and replays cleanly!
+    expect(f.resources.finalize(b.created.uploadId, undefined, "stagger-b-finalize")).toEqual(
+      b.res,
+    );
+    expect(f.resources.create(uploadRequest, "stagger-b-create")).toEqual(b.created);
+
+    // 2. Retired A1 (untouched) & A2 (create-only adopted) MUST mint fresh writable uploads even while B is LIVE!
+    for (const [key, oldId] of [
+      ["stagger-a1-create", a1.created.uploadId],
+      ["stagger-a2-create", a2.created.uploadId],
+    ] as const) {
+      const fresh = f.resources.create(uploadRequest, key);
+      expect(fresh.uploadId).not.toBe(oldId);
+      expect(f.resources.status(fresh.uploadId)).toMatchObject({
+        uploadId: fresh.uploadId,
+        state: "open",
+      });
+      await expect(f.resources.write(fresh.uploadId, chunks("test"))).resolves.toMatchObject({
+        uploadId: fresh.uploadId,
+        state: "uploaded",
+      });
+      expect(
+        f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?").get(oldId),
+      ).toEqual({ n: 0 });
+    }
+
+    // 3. v6.6.0-adopted V1 (pruned by SqlCommandPruner) and V3 (direct point lookup without any sweep) expire cleanly!
+    pruner.pruneHistory(500, 0, clock);
+    expect(readUploadRow(f.store, v1.created.uploadId)).toBeUndefined();
+    for (const [pair, tag] of [
+      [v1, "v660-v1"],
+      [v3, "v660-v3"],
+    ] as const) {
+      expect(() =>
+        f.resources.finalize(pair.created.uploadId, undefined, `${tag}-finalize`),
+      ).toThrow(/no such upload/);
+      const fresh = f.resources.create(uploadRequest, `${tag}-create`);
+      expect(fresh.uploadId).not.toBe(pair.created.uploadId);
+      expect(f.resources.status(fresh.uploadId)).toMatchObject({
+        uploadId: fresh.uploadId,
+        state: "open",
+      });
+      await expect(f.resources.write(fresh.uploadId, chunks("test"))).resolves.toMatchObject({
+        uploadId: fresh.uploadId,
+        state: "uploaded",
+      });
+      expect(
+        f.store
+          .prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?")
+          .get(pair.created.uploadId),
+      ).toEqual({ n: 0 });
+    }
+
+    // 4. v6.6.0-adopted V2: even if never swept by pruneModelUploads, UploadBindings.prune() at day 40 sweeps it!
+    // Re-seed V2 (since pruner above swept V2 too) and test UploadBindings.prune() in isolation at day 40.
+    seedV660Adopted(v2, "v660-v2-sweep");
+    clock = day1 + 40 * 86_400_000;
+    const sweepScan = await new UploadBindings(f.store).prune();
+    expect(sweepScan.removed).toBeGreaterThanOrEqual(2);
+    expect(readUploadRow(f.store, v2.created.uploadId)).toBeUndefined();
+    expect(() => f.resources.finalize(v2.created.uploadId, undefined, "v660-v2-finalize")).toThrow(
+      /no such upload/,
+    );
+    const freshV2 = f.resources.create(uploadRequest, "v660-v2-create");
+    expect(freshV2.uploadId).not.toBe(v2.created.uploadId);
+    expect(f.resources.status(freshV2.uploadId)).toMatchObject({
+      uploadId: freshV2.uploadId,
+      state: "open",
+    });
+
+    // 5. After Command B retires at day 7 + 1ms, B expires cleanly too!
+    expect(pruner.pruneHistory(500, 0, clock)).toEqual(["cmd-b"]);
+    pruner.pruneHistory(500, 0, clock);
+    expect(() => f.resources.finalize(b.created.uploadId, undefined, "stagger-b-finalize")).toThrow(
+      /no such upload/,
+    );
+  });
+
+  it("runs zero table scans on legacy create lookup and never floods retired_legacy_uploads when pruning v4.0-v6.6.0 SQL uploads (Opus P1)", async () => {
+    const path = root();
+    const legacyRoot = join(path, "daemon", "resource-store");
+    const old = new FrozenResourceStore(legacyRoot);
+    const hitReq = { ...uploadRequest, sizeBytes: 4242 };
+    const staleHit = old.create(hitReq, "stale-p1-hit");
+    await old.write(staleHit.uploadId, chunks("x".repeat(4242)));
+    const staleHitRes = old.finalize(staleHit.uploadId, undefined, "stale-p1-hit-fin");
+    old.releaseModel(payloadRef(staleHitRes));
+
+    // Store created 3 days before `clock` (simulating upgraded v4.0-v6.6.0 store).
+    const createdAt = Date.parse(staleHitRes.createdAt) + 1_000;
+    clock = createdAt;
+    const f = await open(path);
+    legacyMarker(f, "present");
+
+    // Seed 1 pre-existing real retired legacy ID + 600 v4.0-v6.6.0-shaped SQL uploads (no `$.sql`, no uploads/*.json)
+    // + 1 unrelated live `ready` model resource of size 4242.
+    const releasedAt = new Date(createdAt + 1_000).toISOString();
+    f.store.transaction(() => {
+      f.store
+        .prepare(
+          "INSERT INTO meta(key,value) VALUES('retired_legacy_uploads',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        )
+        .run(JSON.stringify({ pinned: ["upl-pinned-real"], recent: ["upl-recent-real"] }));
+      // Unrelated live ready resource matching sizeBytes=4242:
+      putResourceInTx(f.store, {
+        resource: {
+          resourceId: "res-unrelated-4242",
+          purpose: "model",
+          kind: "file",
+          mime: "application/json",
+          name: "other.json",
+          sha256: `sha256:${"a".repeat(64)}`,
+          sizeBytes: 4242,
+          createdAt: releasedAt,
+          deduplicated: false,
+        },
+        state: "ready",
+        releasedAt: null,
+        expiresAt: null,
+      });
+      const insUpload = f.store.prepare(
+        "INSERT INTO upload(id,state,received_bytes,expected_bytes,finalize_sha,body) VALUES(?,'published',4,4,NULL,?)",
+      );
+      const insRes = f.store.prepare(
+        "INSERT INTO resource(id,purpose,kind,sha256,size_bytes,state,created_at,released_at,body) VALUES(?,'model','file',?,4,'released',?,?,?)",
+      );
+      for (let i = 0; i < 600; i++) {
+        const uid = `upl-v660-sql-${i}`;
+        const rid = `res-v660-sql-${i}`;
+        const sha = `${String(i).padStart(8, "0")}${"e".repeat(56)}`;
+        const resObj = {
+          resourceId: rid,
+          purpose: "model",
+          kind: "file",
+          mime: "application/json",
+          name: "request.json",
+          sha256: `sha256:${sha}`,
+          sizeBytes: 4,
+          createdAt: releasedAt,
+          deduplicated: false,
+        };
+        insRes.run(rid, sha, releasedAt, releasedAt, Buffer.from(JSON.stringify(resObj)));
+        insUpload.run(
+          uid,
+          Buffer.from(
+            JSON.stringify({
+              request: uploadRequest,
+              status: { uploadId: uid, state: "uploaded", receivedBytes: 4, expectedBytes: 4 },
+              resourceId: rid,
+              finalization: {
+                keyDigest: `kd-${i}`,
+                requestDigest: "req",
+                result: resObj,
+              },
+            }),
+          ),
+        );
+      }
+    });
+
+    clock = createdAt + 3 * 86_400_000;
+
+    // 1. Replaying stale-p1-hit must run ZERO upload/resource/command scans and mint a fresh writable upload
+    // despite the unrelated live ready resource of size 4242!
+    const preparedSql: string[] = [];
+    const origPrepare = f.store.prepare.bind(f.store);
+    const spy = vi.spyOn(f.store, "prepare").mockImplementation((sql: string) => {
+      preparedSql.push(sql);
+      return origPrepare(sql);
+    });
+    const fresh = f.resources.create(hitReq, "stale-p1-hit");
+    spy.mockRestore();
+    expect(fresh.uploadId).not.toBe(staleHit.uploadId);
+    expect(f.resources.status(fresh.uploadId)).toMatchObject({
+      uploadId: fresh.uploadId,
+      state: "open",
+    });
+    await expect(
+      f.resources.write(fresh.uploadId, chunks("x".repeat(4242))),
+    ).resolves.toMatchObject({ uploadId: fresh.uploadId, state: "uploaded" });
+    expect(
+      preparedSql.filter((sql) =>
+        /\bFROM\s+(?:upload|resource|command)\b.*\bORDER BY\b/i.test(sql),
+      ),
+    ).toEqual([]);
+
+    // 2. Pruning all 600 v4.0-v6.6.0-shaped SQL uploads must NOT flood or evict retired_legacy_uploads!
+    const pruner = new SqlCommandPruner(f.store, f.blobs, { maxCallMs: 10_000 });
+    for (let pass = 0; pass < 5; pass++) {
+      pruner.pruneHistory(500, 30 * 86_400_000, clock);
+    }
+    expect(
+      Number(
+        (
+          f.store
+            .prepare("SELECT count(*) AS n FROM upload WHERE id LIKE 'upl-v660-sql-%'")
+            .get() as { n: number }
+        ).n,
+      ),
+    ).toBe(0);
+    const retiredRow = f.store
+      .prepare("SELECT value FROM meta WHERE key='retired_legacy_uploads'")
+      .get() as { value: string };
+    expect(JSON.parse(retiredRow.value)).toEqual({
+      pinned: ["upl-pinned-real"],
+      recent: ["upl-recent-real"],
+    });
   });
 
   it("keeps pid0 bindings across global quarantine and disables legacy reads when marked absent", async () => {
@@ -733,8 +1156,8 @@ describe("upload binding scan", () => {
     expect(plan).toEqual(
       expect.arrayContaining([
         "SEARCH i USING PRIMARY KEY (owner=? AND pid=? AND key_digest>? AND key_digest<?)",
-        expect.stringMatching(/^SEARCH u USING INDEX \S+ \(id=\?\)$/),
-        expect.stringMatching(/^SEARCH r USING INDEX \S+ \(id=\?\)$/),
+        expect.stringMatching(/^SEARCH u USING INDEX \S+ \(id=\?\)(?: LEFT-JOIN)?$/),
+        expect.stringMatching(/^SEARCH r USING INDEX \S+ \(id=\?\)(?: LEFT-JOIN)?$/),
       ]),
     );
     expect(plan.filter((line) => line.startsWith("SCAN"))).toEqual([]);

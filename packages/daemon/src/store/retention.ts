@@ -14,7 +14,6 @@ export {
   MODEL_UPLOAD_PAGE_SQL,
   modelReceiptCandidates,
   pruneModelUploads,
-  pruneRetiredDescriptorFreeUploadBindingsInTx,
   type ModelReceiptCursor,
   type ModelUploadCursor,
 } from "./model-transport-retention.js";
