@@ -41,9 +41,10 @@ on GitHub Releases.
      uploads), bounds unadopted descriptor-free pre-SQL `model` `create`
      receipts in O(1) to 24 hours after SQL store creation (`meta['created_at']`)
      while `finalize` keeps exact per-resource command custody and permits key
-     reuse on new uploads once expired, and sweeps `v6.6.0`- and `v6.6.2`-adopted
-     synthetic `published` `model` upload rows across `pruneModelUploads`,
-     `UploadBindings.lookup`, and the 30-day `LEFT JOIN` binding window.
+     reuse on new uploads once expired, and sweeps descriptor-free synthetic
+     `published` `model` upload rows (and `v6.6.0`-adopted resource-backed
+     synthetic rows) across `pruneModelUploads`, `UploadBindings.lookup`, and
+     the 30-day `LEFT JOIN` binding window.
   Control protocol major 3 and engine store schema 8 (`ENGINE_SCHEMA_VERSION = 8`)
   are unchanged, with no data migration; as after every release, older engines
   (`6.6.0` and the unpublished `6.6.1` included) refuse a data root served by

@@ -234,8 +234,10 @@ export class UploadBindings {
       legacy.requestDigest === requestDigest &&
       createRequest?.purpose === "model" &&
       this.unlinkedLegacyCreateExpired(now)
-    )
+    ) {
+      runMutation(this.store, (tx) => recordRetiredLegacyUploadsInTx(tx, { recent: [targetId] }));
       return undefined;
+    }
     // Metadata or model age guards SQL cleanup, so a legacy JSON file cannot resurrect a retired binding.
     if (
       (existingUpload !== undefined && this.targetExpired(targetId)) ||

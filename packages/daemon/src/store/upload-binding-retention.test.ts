@@ -828,6 +828,28 @@ describe("upload binding retention and legacy point replay", () => {
           .get(pair.created.uploadId),
       ).toEqual({ n: 0 });
     }
+    // Astra W2-1 3rd-generation reuse: after the replacement SQL upload for stagger-a1 releases and
+    // expires at +24h+1ms, reusing stagger-a1-create with a DIFFERENT request (changed name) mints
+    // a new upload instead of hitting 409 against the superseded pre-SQL JSON receipt!
+    const a1ReplBinding = f.store
+      .prepare("SELECT target_id FROM idempotency WHERE owner='upload' AND pid=0 AND key_digest=?")
+      .get(uploadKeyDigest("create", "stagger-a1-create")) as { target_id: string };
+    const a1ReplUpload = readUploadRow(f.store, a1ReplBinding.target_id)!;
+    const a1ReplRes = readResourceRow(f.store, a1ReplUpload.resourceId!)!.resource;
+    f.resources.releaseModel(payloadRef(a1ReplRes));
+    const savedClock = clock;
+    clock += MODEL_UPLOAD_BINDING_RETENTION_MS + 1;
+    const thirdGen = f.resources.create(
+      { ...uploadRequest, name: "renamed-third-gen.json" },
+      "stagger-a1-create",
+    );
+    expect(thirdGen.uploadId).not.toBe(a1.created.uploadId);
+    expect(thirdGen.uploadId).not.toBe(a1ReplBinding.target_id);
+    expect(f.resources.status(thirdGen.uploadId)).toMatchObject({
+      uploadId: thirdGen.uploadId,
+      state: "open",
+    });
+    clock = savedClock;
 
     // 3. v6.6.0-adopted V1 (pruned by SqlCommandPruner) expires cleanly and allows full create->write->finalize reuse!
     pruner.pruneHistory(500, 0, clock);
@@ -1126,7 +1148,7 @@ describe("upload binding retention and legacy point replay", () => {
       .get() as { value: string };
     expect(JSON.parse(retiredRow.value)).toEqual({
       pinned: ["upl-pinned-real"],
-      recent: ["upl-recent-real"],
+      recent: ["upl-recent-real", staleHit.uploadId],
     });
   });
 

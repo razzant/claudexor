@@ -6931,8 +6931,9 @@ cohort, an unadopted descriptor-free `model` `create` receipt carries no
 `resourceId` and is bounded in O(1) to 24 hours after SQL store creation
 (`meta['created_at']`, only on matching request digests so a mismatched retry
 cannot disturb a live ordinary attachment key), while `finalize` continues to
-prove exact per-resource command custody and synthetic `published` `model` rows
-(whether adopted by `v6.6.0` or later) retire once unreferenced and past 24 hours.
+prove exact per-resource command custody and descriptor-free synthetic
+`published` `model` rows (plus `v6.6.0`-adopted resource-backed synthetic rows)
+retire once unreferenced and past 24 hours.
 An expired lookup deletes that target's SQL bindings
 before the historical read, so a damaged copy still refuses afterwards.
 Retention reclaims the other expired bindings with a scan in key order. One

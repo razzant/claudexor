@@ -53,7 +53,7 @@ async function fixture() {
     createPartition(store, "project:p"),
   ]);
   const blobs = new BlobFiles(store),
-    pruner = new SqlCommandPruner(store, blobs);
+    pruner = new SqlCommandPruner(store, blobs, { maxCallMs: 10_000 });
   return { root, store, generations, blobs, pruner };
 }
 
