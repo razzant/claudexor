@@ -288,7 +288,7 @@ export const MODEL_UPLOAD_PAGE_SQL = `SELECT u.retention_rowid,
   CASE WHEN (
       r.id IS NOT NULL
       AND u.is_legacy = 0
-      AND u.has_finalization = 1
+      AND (u.has_finalization = 1 OR u.is_synthetic_model = 1)
       AND r.purpose = 'model'
       AND r.state IN ('released','expired')
       AND coalesce(r.released_at, CASE WHEN r.state = 'expired' THEN r.expires_at END) <= ?4
@@ -340,6 +340,7 @@ LEFT JOIN resource r ON r.id = u.target_resource_id`;
 
 const CONFIRM_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha,
   coalesce(json_extract(CAST(u.body AS TEXT), '$.sql'), 0) AS is_sql_native,
+  CASE WHEN json_type(CAST(u.body AS TEXT), '$.finalization') IS NULL THEN 1 ELSE 0 END AS is_synthetic,
   r.sha256 AS resource_sha
   FROM upload u
   JOIN resource r ON r.id = ?2
@@ -347,7 +348,9 @@ const CONFIRM_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha,
     AND u.state IN ('published','discarded')
     AND json_valid(CAST(u.body AS TEXT))
     AND coalesce(json_extract(CAST(u.body AS TEXT), '$.legacy'), 0) != 1
-    AND json_type(CAST(u.body AS TEXT), '$.finalization') = 'object'
+    AND (json_type(CAST(u.body AS TEXT), '$.finalization') = 'object'
+      OR (u.state = 'published' AND json_type(CAST(u.body AS TEXT), '$.finalization') IS NULL
+        AND json_extract(CAST(u.body AS TEXT), '$.request.purpose') = 'model'))
     AND json_extract(CAST(u.body AS TEXT), '$.resourceId') = r.id
     AND r.purpose = 'model'
     AND r.state IN ('released','expired')
@@ -529,18 +532,23 @@ export function pruneModelUploads(
       }
 
       const confirmed = confirm.get(uploadId, resourceId, cutoff) as
-        | { finalize_sha: string | null; is_sql_native: number | bigint; resource_sha: string }
+        | {
+            finalize_sha: string | null;
+            is_sql_native: number | bigint;
+            is_synthetic: number | bigint;
+            resource_sha: string;
+          }
         | undefined;
       if (!confirmed) continue;
-      // Only pre-SQL imported uploads have a descriptor in resource-store/uploads/<id>.json.
-      // Ordinary v4.0-v6.6.0 SQL uploads lack $.sql=1 but have no descriptor and must never
-      // flood retired_legacy_uploads.recent.
-      if (
-        legacyDirPresent &&
-        Number(confirmed.is_sql_native) !== 1 &&
-        existsSync(join(store.paths.resourceStore, "uploads", `${uploadId}.json`))
-      ) {
-        retiredPinned.push(uploadId);
+      // Only pre-SQL imported uploads have a descriptor in resource-store/uploads/<id>.json,
+      // and synthetic v6.6.0-adopted published uploads lack `finalization`. Ordinary v4.0-v6.6.0
+      // SQL uploads have `finalization` and no descriptor and must never flood `retiredRecent`.
+      if (legacyDirPresent && Number(confirmed.is_sql_native) !== 1) {
+        if (existsSync(join(store.paths.resourceStore, "uploads", `${uploadId}.json`))) {
+          retiredPinned.push(uploadId);
+        } else if (Number(confirmed.is_synthetic) === 1) {
+          retiredRecent.push(uploadId);
+        }
       }
       deleteTargetIdempotencyInTx(tx, "upload", 0, uploadId);
       deleteUpload.run(uploadId);

@@ -192,16 +192,17 @@ export class UploadBindings {
     // Expired bindings are free even for a different request. Check their target before conflict.
     const target = this.store
       .prepare(
-        "SELECT target_id, operation, created_at FROM idempotency WHERE owner='upload' AND pid=0 AND key_digest=?",
+        "SELECT target_id, operation, request_digest, created_at FROM idempotency WHERE owner='upload' AND pid=0 AND key_digest=?",
       )
       .get(address.keyDigest) as
-      { target_id: string; operation: string; created_at: string } | undefined;
+      | { target_id: string; operation: string; request_digest: string; created_at: string }
+      | undefined;
     if (
       target &&
       this.targetExpired(target.target_id, {
         operation: target.operation,
         createdAt: target.created_at,
-        createRequest,
+        createRequest: target.request_digest === requestDigest ? createRequest : undefined,
       })
     ) {
       runMutation(this.store, (tx) => this.retireExpiredTargetInTx(tx, target.target_id));
@@ -225,10 +226,12 @@ export class UploadBindings {
     // SQL store creation (`meta['created_at']`) and carries no `resourceId`. Without a linked
     // upload row, `status()`/`write()` always 404, and unrelated commands or resources cannot
     // prove custody for this key. Bound unadopted pre-migration `model` create replay in O(1)
-    // to 24h after SQL store creation; `finalize` still proves exact per-resource custody.
+    // to 24h after SQL store creation (only when request digests match so a mismatched model
+    // retry cannot take over a live ordinary attachment key); `finalize` proves exact custody.
     if (
       operation === "create" &&
       !existingUpload &&
+      legacy.requestDigest === requestDigest &&
       createRequest?.purpose === "model" &&
       this.unlinkedLegacyCreateExpired(now)
     )
@@ -238,11 +241,7 @@ export class UploadBindings {
       (existingUpload !== undefined && this.targetExpired(targetId)) ||
       (resource &&
         !(resource.purpose === "model" && this.commandReferencesResource(resource.resourceId)) &&
-        expired(
-          readResourceRow(this.store, resource.resourceId),
-          now,
-          existingUpload ? undefined : resource,
-        ))
+        expired(readResourceRow(this.store, resource.resourceId), now, resource))
     )
       return undefined;
     const binding: IdempotencyBinding = {

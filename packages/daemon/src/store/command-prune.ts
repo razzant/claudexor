@@ -112,6 +112,11 @@ export class SqlCommandPruner {
   private uploadSweepCleanSinceStart = false;
   private preferUploadsFirst = false;
   private pendingEventsCheck = false;
+  /** Per-drain-cycle completion latches: a phase that wrapped to initial does not restart
+   * within the same multi-call drain cycle while sibling cursors finish (avoids LCM loops). */
+  private cycleReceiptDone = false;
+  private cycleUploadDone = false;
+  private cycleEventsDone = false;
   constructor(
     private readonly store: EngineStore,
     private readonly blobs: BlobFiles,
@@ -134,6 +139,12 @@ export class SqlCommandPruner {
         const budgetMs = this.options.maxCallMs ?? PRUNE_HISTORY_BUDGET_MS;
         const callStartMs = nowPerf();
         const overBudget = () => nowPerf() - callStartMs >= budgetMs;
+
+        if (!this.moreBacklogPending) {
+          this.cycleReceiptDone = false;
+          this.cycleUploadDone = false;
+          this.cycleEventsDone = false;
+        }
 
         if (
           cap !== this.lastProductCap ||
@@ -185,21 +196,21 @@ export class SqlCommandPruner {
         const modelIds: string[] = [];
         let receiptsExamined = 0;
         let receiptsPruned = 0;
-        let receiptsWrapped = false;
         let uploadsExamined = 0;
-        let uploadsWrapped = false;
         let hitBudget = false;
         let didSlice = productIds.length > 0 || selection.visited > 0;
-        let moreEventsPending = false;
-        if (this.pendingEventsCheck && (!didSlice || !overBudget())) {
+        let ranEventsThisCall = false;
+        if (this.pendingEventsCheck && !this.cycleEventsDone && (!didSlice || !overBudget())) {
           this.pendingEventsCheck = false;
-          moreEventsPending = this.pruneReceiptEvents(now);
-          if (moreEventsPending) didSlice = true;
+          ranEventsThisCall = true;
+          const moreEvents = this.pruneReceiptEvents(now);
+          if (!moreEvents) this.cycleEventsDone = true;
+          if (moreEvents) didSlice = true;
         }
 
         const runReceiptSlice = () => {
           if (
-            receiptsWrapped ||
+            this.cycleReceiptDone ||
             receiptsExamined >= MODEL_RECEIPT_MAX ||
             receiptsPruned >= MODEL_RECEIPT_MAX
           )
@@ -218,8 +229,9 @@ export class SqlCommandPruner {
           this.prune(step.ids);
           if (step.ids.length > 0) {
             this.uploadSweepCleanSinceStart = false;
-            if (!isInitialModelUploadCursor(this.modelUploadCursor) || uploadsWrapped) {
+            if (!isInitialModelUploadCursor(this.modelUploadCursor) || this.cycleUploadDone) {
               this.uploadsNeedResweep = true;
+              this.cycleUploadDone = false;
             }
           }
           // Scan progress, not authority: a failed prune above leaves it unchanged.
@@ -227,11 +239,11 @@ export class SqlCommandPruner {
           modelIds.push(...step.ids);
           receiptsExamined += step.examined;
           receiptsPruned += step.ids.length;
-          if (isInitialModelReceiptCursor(step.next)) receiptsWrapped = true;
+          if (isInitialModelReceiptCursor(step.next)) this.cycleReceiptDone = true;
         };
 
         const runUploadSlice = () => {
-          if (uploadsWrapped || uploadsExamined >= MODEL_UPLOAD_MAX) return;
+          if (this.cycleUploadDone || uploadsExamined >= MODEL_UPLOAD_MAX) return;
           if (didSlice && overBudget()) {
             hitBudget = true;
             return;
@@ -250,7 +262,7 @@ export class SqlCommandPruner {
           if (isInitialModelUploadCursor(up.next)) {
             if (this.uploadSweepCleanSinceStart) this.uploadsNeedResweep = false;
             this.uploadSweepCleanSinceStart = false;
-            uploadsWrapped = true;
+            if (!this.uploadsNeedResweep) this.cycleUploadDone = true;
           }
         };
 
@@ -263,33 +275,32 @@ export class SqlCommandPruner {
             if (!hitBudget) runUploadSlice();
           }
           if (
-            (receiptsWrapped ||
+            (this.cycleReceiptDone ||
               receiptsExamined >= MODEL_RECEIPT_MAX ||
               receiptsPruned >= MODEL_RECEIPT_MAX) &&
-            (uploadsWrapped || uploadsExamined >= MODEL_UPLOAD_MAX)
+            (this.cycleUploadDone || uploadsExamined >= MODEL_UPLOAD_MAX)
           ) {
             break;
           }
         }
         if (hitBudget) this.preferUploadsFirst = !this.preferUploadsFirst;
 
-        if (!this.pendingEventsCheck && !moreEventsPending) {
+        if (!this.cycleEventsDone && !ranEventsThisCall) {
           if (didSlice && overBudget()) {
             hitBudget = true;
             this.pendingEventsCheck = true;
           } else {
-            moreEventsPending = this.pruneReceiptEvents(now);
+            const moreEvents = this.pruneReceiptEvents(now);
+            if (!moreEvents) this.cycleEventsDone = true;
           }
         }
 
         this.moreBacklogPending =
           productMorePending ||
-          hitBudget ||
-          this.pendingEventsCheck ||
-          !isInitialModelReceiptCursor(this.modelCursor) ||
-          !isInitialModelUploadCursor(this.modelUploadCursor) ||
-          this.uploadsNeedResweep ||
-          moreEventsPending;
+          !this.cycleReceiptDone ||
+          !this.cycleUploadDone ||
+          !this.cycleEventsDone ||
+          this.uploadsNeedResweep;
 
         return [...productIds, ...modelIds];
       }),

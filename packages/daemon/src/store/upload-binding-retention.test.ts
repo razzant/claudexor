@@ -759,12 +759,38 @@ describe("upload binding retention and legacy point replay", () => {
       v1.res,
     );
 
-    // At day 6 + 1ms: A1, A2, V1 retire via pruner while Command B stays LIVE!
-    // Remove cmd-v2 and cmd-v3 directly so we can separately test point lookup (V3) and 30d prune (V2).
+    // 0. Isolate V3 point lookup BEFORE any sweep runs (Astra Low): V3 upload + 2 SQL bindings exist before,
+    //    and direct point lookup alone deletes the synthetic row + both bindings!
     clock = day6 + 1;
     f.store.transaction(() => {
       f.store.prepare("DELETE FROM command WHERE id IN ('cmd-v2','cmd-v3')").run();
     });
+    expect(readUploadRow(f.store, v3.created.uploadId)).toBeDefined();
+    expect(
+      f.store
+        .prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?")
+        .get(v3.created.uploadId),
+    ).toEqual({ n: 2 });
+    expect(() => f.resources.finalize(v3.created.uploadId, undefined, "v660-v3-finalize")).toThrow(
+      /no such upload/,
+    );
+    expect(readUploadRow(f.store, v3.created.uploadId)).toBeUndefined();
+    expect(
+      f.store
+        .prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?")
+        .get(v3.created.uploadId),
+    ).toEqual({ n: 0 });
+    const freshV3 = f.resources.create(uploadRequest, "v660-v3-create");
+    expect(freshV3.uploadId).not.toBe(v3.created.uploadId);
+    await expect(f.resources.write(freshV3.uploadId, chunks("test"))).resolves.toMatchObject({
+      uploadId: freshV3.uploadId,
+      state: "uploaded",
+    });
+    // Astra Major #2: reusing the expired legacy finalize key on the NEW written upload succeeds!
+    const republishedV3 = f.resources.finalize(freshV3.uploadId, undefined, "v660-v3-finalize");
+    expect(republishedV3.resourceId).not.toBe(v3.res.resourceId);
+
+    // At day 6 + 1ms: A1, A2, V1 retire via pruner while Command B stays LIVE!
     const pruner = new SqlCommandPruner(f.store, f.blobs);
     expect(pruner.pruneHistory(500, 0, clock).sort()).toEqual(["cmd-a1", "cmd-a2", "cmd-v1"]);
     // Command B is still alive!
@@ -778,36 +804,12 @@ describe("upload binding retention and legacy point replay", () => {
     );
     expect(f.resources.create(uploadRequest, "stagger-b-create")).toEqual(b.created);
 
-    // 2. Retired A1 (untouched) & A2 (create-only adopted) MUST mint fresh writable uploads even while B is LIVE!
-    for (const [key, oldId] of [
-      ["stagger-a1-create", a1.created.uploadId],
-      ["stagger-a2-create", a2.created.uploadId],
+    // 2. Retired A1 (untouched) & A2 (create-only adopted) MUST mint fresh writable uploads even while B is LIVE,
+    //    and reusing their expired finalize keys on those fresh uploads must publish cleanly (Astra Major #2)!
+    for (const [tag, pair] of [
+      ["stagger-a1", a1],
+      ["stagger-a2", a2],
     ] as const) {
-      const fresh = f.resources.create(uploadRequest, key);
-      expect(fresh.uploadId).not.toBe(oldId);
-      expect(f.resources.status(fresh.uploadId)).toMatchObject({
-        uploadId: fresh.uploadId,
-        state: "open",
-      });
-      await expect(f.resources.write(fresh.uploadId, chunks("test"))).resolves.toMatchObject({
-        uploadId: fresh.uploadId,
-        state: "uploaded",
-      });
-      expect(
-        f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?").get(oldId),
-      ).toEqual({ n: 0 });
-    }
-
-    // 3. v6.6.0-adopted V1 (pruned by SqlCommandPruner) and V3 (direct point lookup without any sweep) expire cleanly!
-    pruner.pruneHistory(500, 0, clock);
-    expect(readUploadRow(f.store, v1.created.uploadId)).toBeUndefined();
-    for (const [pair, tag] of [
-      [v1, "v660-v1"],
-      [v3, "v660-v3"],
-    ] as const) {
-      expect(() =>
-        f.resources.finalize(pair.created.uploadId, undefined, `${tag}-finalize`),
-      ).toThrow(/no such upload/);
       const fresh = f.resources.create(uploadRequest, `${tag}-create`);
       expect(fresh.uploadId).not.toBe(pair.created.uploadId);
       expect(f.resources.status(fresh.uploadId)).toMatchObject({
@@ -818,12 +820,35 @@ describe("upload binding retention and legacy point replay", () => {
         uploadId: fresh.uploadId,
         state: "uploaded",
       });
+      const republished = f.resources.finalize(fresh.uploadId, undefined, `${tag}-finalize`);
+      expect(republished.resourceId).not.toBe(pair.res.resourceId);
       expect(
         f.store
           .prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?")
           .get(pair.created.uploadId),
       ).toEqual({ n: 0 });
     }
+
+    // 3. v6.6.0-adopted V1 (pruned by SqlCommandPruner) expires cleanly and allows full create->write->finalize reuse!
+    pruner.pruneHistory(500, 0, clock);
+    expect(readUploadRow(f.store, v1.created.uploadId)).toBeUndefined();
+    expect(() => f.resources.finalize(v1.created.uploadId, undefined, "v660-v1-finalize")).toThrow(
+      /no such upload/,
+    );
+    const freshV1 = f.resources.create(uploadRequest, "v660-v1-create");
+    expect(freshV1.uploadId).not.toBe(v1.created.uploadId);
+    await expect(f.resources.write(freshV1.uploadId, chunks("test"))).resolves.toMatchObject({
+      uploadId: freshV1.uploadId,
+      state: "uploaded",
+    });
+    expect(
+      f.resources.finalize(freshV1.uploadId, undefined, "v660-v1-finalize").resourceId,
+    ).not.toBe(v1.res.resourceId);
+    expect(
+      f.store
+        .prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?")
+        .get(v1.created.uploadId),
+    ).toEqual({ n: 0 });
 
     // 4. v6.6.0-adopted V2: even if never swept by pruneModelUploads, UploadBindings.prune() at day 40 sweeps it!
     // Re-seed V2 (since pruner above swept V2 too) and test UploadBindings.prune() in isolation at day 40.
@@ -848,6 +873,130 @@ describe("upload binding retention and legacy point replay", () => {
     expect(() => f.resources.finalize(b.created.uploadId, undefined, "stagger-b-finalize")).toThrow(
       /no such upload/,
     );
+  });
+
+  it("refuses cross-purpose model takeover of live ordinary attachment keys and sweeps v6.6.0 resource-backed synthetic model rows (Opus L-1, Astra Critical #2 & Major #1)", async () => {
+    const path = root();
+    const legacyRoot = join(path, "daemon", "resource-store");
+    const old = new FrozenResourceStore(legacyRoot);
+    const ordReq = {
+      kind: "file" as const,
+      mime: "text/plain",
+      name: "ordinary.txt",
+      sizeBytes: 4,
+    };
+    const ordModelMismatch = { ...ordReq, purpose: "model" as const };
+
+    // 1. Two ordinary attachments finalized pre-SQL (resources still ready; no upload rows in SQL).
+    const ordUntouched = old.create(ordReq, "ord-untouched");
+    await old.write(ordUntouched.uploadId, chunks("test"));
+    const ordUntouchedRes = old.finalize(ordUntouched.uploadId, undefined, "ord-untouched-fin");
+
+    const ordAdopted = old.create(ordReq, "ord-adopted");
+    await old.write(ordAdopted.uploadId, chunks("test"));
+    const ordAdoptedRes = old.finalize(ordAdopted.uploadId, undefined, "ord-adopted-fin");
+
+    // 2. One model resource finalized pre-SQL (resource still ready -> imported into SQL), adopted by v6.6.0!
+    const modCreate = old.create(uploadRequest, "v660-res-backed-create");
+    await old.write(modCreate.uploadId, chunks("test"));
+    const modRes = old.finalize(modCreate.uploadId, undefined, "v660-res-backed-fin");
+
+    const day1 =
+      Math.max(
+        Date.parse(ordUntouchedRes.createdAt),
+        Date.parse(ordAdoptedRes.createdAt),
+        Date.parse(modRes.createdAt),
+      ) + 1_000;
+    clock = day1;
+    const f = await open(path);
+    const sqlCtx = new ImportContext(f.store.db, f.store.paths.blobs);
+    const preparedRes = prepareImportResources(legacyRoot);
+    sqlCtx.transaction(() => preparedRes.apply(sqlCtx));
+
+    // Simulate v6.6.0 SQL adoption of `ord-adopted` (create-only, no upload row) and `v660-res-backed` (synthetic published row, no `legacy`, no `finalization`, WITH imported resource row).
+    const day1Iso = new Date(day1).toISOString();
+    f.store.transaction(() => {
+      const ins = f.store.prepare(
+        `INSERT INTO idempotency(owner,pid,key_digest,operation,request_digest,target_id,result,created_at)
+         VALUES('upload',0,?,?,?,?,?,?)`,
+      );
+      ins.run(
+        uploadKeyDigest("create", "ord-adopted"),
+        "create",
+        hashJson(ordReq),
+        ordAdopted.uploadId,
+        Buffer.from(JSON.stringify(ordAdopted)),
+        day1Iso,
+      );
+      putUploadInTx(f.store, {
+        request: uploadRequest,
+        status: {
+          uploadId: modCreate.uploadId,
+          state: "uploaded",
+          receivedBytes: modRes.sizeBytes,
+          expectedBytes: modRes.sizeBytes,
+        },
+        state: "published",
+        finalizeSha: null,
+        resourceId: modRes.resourceId,
+      });
+      ins.run(
+        uploadKeyDigest("create", "v660-res-backed-create"),
+        "create",
+        hashJson(uploadRequest),
+        modCreate.uploadId,
+        Buffer.from(JSON.stringify(modCreate)),
+        day1Iso,
+      );
+      ins.run(
+        uploadKeyDigest("finalize", "v660-res-backed-fin"),
+        "finalize",
+        hashJson({ uploadId: modCreate.uploadId, expectedSha256: null }),
+        modCreate.uploadId,
+        Buffer.from(JSON.stringify(modRes)),
+        day1Iso,
+      );
+    });
+
+    // At SQL age 2 days: mismatched `purpose: "model"` retry MUST throw 409 idempotency_conflict on BOTH ordinary keys,
+    // and the original ordinary create request MUST continue replaying its original upload!
+    clock = day1 + 2 * 86_400_000;
+    for (const [key, expected] of [
+      ["ord-untouched", ordUntouched],
+      ["ord-adopted", ordAdopted],
+    ] as const) {
+      expect(() => f.resources.create(ordModelMismatch, key)).toThrow(/idempotency key/);
+      expect(f.resources.create(ordReq, key)).toEqual(expected);
+    }
+
+    // Release the v6.6.0 resource-backed synthetic model upload and advance 24h + 1ms:
+    // pruneModelUploads MUST sweep upload, resource, and bindings cleanly!
+    f.resources.releaseModel(payloadRef(modRes));
+    clock += MODEL_UPLOAD_BINDING_RETENTION_MS + 1;
+    new SqlCommandPruner(f.store, f.blobs, { maxCallMs: 10_000 }).pruneHistory(
+      500,
+      30 * 86_400_000,
+      clock,
+    );
+    expect(readUploadRow(f.store, modCreate.uploadId)).toBeUndefined();
+    expect(readResourceRow(f.store, modRes.resourceId)).toBeUndefined();
+    expect(
+      f.store
+        .prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?")
+        .get(modCreate.uploadId),
+    ).toEqual({ n: 0 });
+    expect(() =>
+      f.resources.finalize(modCreate.uploadId, undefined, "v660-res-backed-fin"),
+    ).toThrow(/no such upload/);
+    const freshMod = f.resources.create(uploadRequest, "v660-res-backed-create");
+    expect(freshMod.uploadId).not.toBe(modCreate.uploadId);
+    await expect(f.resources.write(freshMod.uploadId, chunks("test"))).resolves.toMatchObject({
+      uploadId: freshMod.uploadId,
+      state: "uploaded",
+    });
+    expect(
+      f.resources.finalize(freshMod.uploadId, undefined, "v660-res-backed-fin").resourceId,
+    ).not.toBe(modRes.resourceId);
   });
 
   it("runs zero table scans on legacy create lookup and never floods retired_legacy_uploads when pruning v4.0-v6.6.0 SQL uploads (Opus P1)", async () => {

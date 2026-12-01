@@ -876,4 +876,93 @@ describe("SQL command retention contract", () => {
     expect(f.store.prepare("SELECT count(*) AS n FROM upload").get()).toEqual({ n: 0 });
     expect(f.store.prepare("SELECT count(*) AS n FROM resource").get()).toEqual({ n: 0 });
   });
+
+  it("stops each phase once per drain cycle without LCM restarts or slow-upload event-check loops (Astra Major #3)", async () => {
+    const f = await fixture();
+    const pid = f.generations[0]!.pid;
+    const young = new Date(NOW - 60_000).toISOString();
+
+    // Part 1: 401 young failed model receipts (5 calls) + 1,201 cancelled uploads (7 calls)
+    // + 201 aged product events under the 500 cap (3 calls) -> must settle idle in 7 calls, NOT LCM(5,7,3)=105!
+    f.store.transaction(() => {
+      const sha = "d".repeat(64);
+      f.store
+        .prepare("INSERT OR IGNORE INTO blob(sha256,size,inline) VALUES(?,2,x'7b7d')")
+        .run(sha);
+      const insCmd = f.store.prepare(
+        `INSERT INTO command(id,pid,operation,state,created_at,finished_at,summary,params_sha,kind,live,response_state)
+         VALUES(?,?,'model.operation.create','failed',?,?,x'7b7d',?,'model',1,'absent')`,
+      );
+      for (let i = 0; i < 401; i++) {
+        insCmd.run(`young-m-${i}`, pid, young, young, sha);
+      }
+      const insUpl = f.store.prepare(
+        "INSERT INTO upload(id,state,received_bytes,expected_bytes,finalize_sha,body) VALUES(?,'discarded',0,0,NULL,?)",
+      );
+      const uplBody = Buffer.from(JSON.stringify({ sql: true, request: { purpose: "model" } }));
+      for (let i = 0; i < 1_201; i++) {
+        insUpl.run(`canc-u-${i}`, uplBody);
+      }
+      const insProd = f.store.prepare(
+        `INSERT INTO command(id,pid,operation,state,created_at,finished_at,summary,params_sha,kind,live)
+         VALUES(?,?,'run.start','succeeded',?,?,x'7b7d',?,'product',1)`,
+      );
+      const insEv = f.store.prepare(
+        `INSERT INTO event(pid,seq,type,time,slot_key,payload_sha,payload)
+         VALUES(?,?,'command.accepted',?,?,?,x'7b7d')`,
+      );
+      for (let i = 0; i < 201; i++) {
+        insProd.run(`kept-p-${i}`, pid, OLD, OLD, sha);
+        insEv.run(pid, 10_000 + i, OLD, `c:kept-p-${i}:a`, sha);
+      }
+    });
+
+    const pruner = new SqlCommandPruner(f.store, f.blobs, { maxCallMs: 10_000 });
+    let calls = 0;
+    do {
+      calls += 1;
+      expect(pruner.pruneHistory(500, MONTH, NOW)).toEqual([]);
+    } while (pruner.moreBacklogPending && calls < 20);
+    expect(pruner.moreBacklogPending).toBe(false);
+    expect(calls).toBe(7);
+
+    // Part 2: Controlled slow-upload clock (31ms per upload read > 25ms budget) must NOT loop
+    // indefinitely on deferred pendingEventsCheck: settles idle in 2 calls!
+    const f2 = await fixture();
+    f2.store.transaction(() => {
+      f2.store
+        .prepare(
+          "INSERT INTO upload(id,state,received_bytes,expected_bytes,finalize_sha,body) VALUES('slow-u','discarded',0,0,NULL,?)",
+        )
+        .run(Buffer.from(JSON.stringify({ sql: true, request: { purpose: "model" } })));
+    });
+    let slowClock = 0;
+    const origPrep = f2.store.prepare.bind(f2.store);
+    vi.spyOn(f2.store, "prepare").mockImplementation((sql: string) => {
+      const stmt = origPrep(sql);
+      if (!sql.includes("FROM upload")) return stmt;
+      return new Proxy(stmt, {
+        get(target, key) {
+          const val = Reflect.get(target, key, target) as unknown;
+          if (typeof val !== "function") return val;
+          return (...args: unknown[]) => {
+            const out = (val as (...a: unknown[]) => unknown).apply(target, args);
+            if (key === "all" && Array.isArray(out) && out.length > 0) slowClock += 31;
+            return out;
+          };
+        },
+      });
+    });
+    const slowPruner = new SqlCommandPruner(f2.store, f2.blobs, {
+      maxCallMs: 25,
+      nowPerf: () => slowClock,
+    });
+    let slowCalls = 0;
+    do {
+      slowCalls += 1;
+      slowPruner.pruneHistory(500, MONTH, NOW);
+    } while (slowPruner.moreBacklogPending && slowCalls < 8);
+    expect(slowPruner.moreBacklogPending).toBe(false);
+    expect(slowCalls).toBe(2);
+  });
 });
