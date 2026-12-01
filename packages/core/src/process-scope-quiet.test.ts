@@ -288,7 +288,8 @@ describe("preparationQuiet (#694 r10 B)", () => {
         env: { PATH: "/usr/bin:/bin", LANG: "C", LC_ALL: "C" },
       })
         .toString()
-        .trim();
+        .trim()
+        .replace(/\s+/g, " ");
       const marker = mintRunScopeMarker();
       const sources = {
         // Captured under an earlier group id; it now leads its own group.
