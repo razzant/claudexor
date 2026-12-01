@@ -1,5 +1,11 @@
 # claudexor-benchmark-runner
 
+## 6.6.2
+
+### Patch Changes
+
+- @claudexor/util@6.6.2
+
 ## 6.6.1
 
 ### Patch Changes

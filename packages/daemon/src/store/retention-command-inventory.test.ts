@@ -6,6 +6,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { archiveGenerationInTx, setGlobalGenerationInTx } from "./generations.js";
 import { MaintenanceController } from "./maintenance.js";
 import { createPartition } from "./partitions.js";
+import { BlobFiles } from "./blob-files.js";
+import { SqlCommandPruner } from "./command-prune.js";
 import { retentionChanges } from "./retention-changes.js";
 import { commandRetentionReferences } from "./retention-command-references.js";
 import {
@@ -481,5 +483,73 @@ describeStore("indexed and off-thread retention command inventory", () => {
     const pass2 = await diskRetentionReferences(store, new Set(), undefined, maintenance);
     expect(pass2.referencedRunIds.has("cont-anc")).toBe(false);
     pass2.close?.();
+  });
+
+  it("pruning 150 model receipts (300+ blobs) mid-pass does NOT invalidate retentionChanges or laneThreadIds, while still catching owned params_sha corruption (Opus M-3)", async () => {
+    const store = await openStore();
+    const live = store.transaction(() => {
+      const g = createPartition(store, "global");
+      setGlobalGenerationInTx(store, g.pid);
+      return g.pid;
+    });
+    const blobs = new BlobFiles(store);
+    const oldIso = "2026-01-01T00:00:00.000Z";
+    const nowMs = Date.parse("2026-10-10T00:00:00.000Z");
+
+    // Seed 1 surviving product command + 150 settled model receipts with 300 inline blobs (params + result)!
+    const productParamsBody = Buffer.from(JSON.stringify({ prompt: "surviving-product" }));
+    const productParamsSha = createHash("sha256").update(productParamsBody).digest("hex");
+    store.transaction(() => {
+      const insBlob = store.prepare("INSERT OR IGNORE INTO blob(sha256,size,inline) VALUES(?,?,?)");
+      insBlob.run(productParamsSha, productParamsBody.length, productParamsBody);
+      store
+        .prepare(
+          `INSERT INTO command(id,pid,operation,state,run_id,created_at,finished_at,summary,params_sha,kind,live)
+           VALUES('prod-keep',?,'run.create','succeeded','run-keep',?,?,x'7b7d',?,'product',1)`,
+        )
+        .run(live, oldIso, oldIso, productParamsSha);
+
+      const insModelCmd = store.prepare(
+        `INSERT INTO command(id,pid,operation,state,created_at,finished_at,summary,params_sha,result_sha,kind,live,response_state)
+         VALUES(?,?,'model.operation.create','succeeded',?,?,x'7b7d',?,?,'model',1,'acknowledged')`,
+      );
+      for (let i = 0; i < 150; i++) {
+        const pBytes = Buffer.from(JSON.stringify({ modelReq: i }));
+        const rBytes = Buffer.from(JSON.stringify({ response: { releasedAt: oldIso }, idx: i }));
+        const pSha = createHash("sha256").update(pBytes).digest("hex");
+        const rSha = createHash("sha256").update(rBytes).digest("hex");
+        insBlob.run(pSha, pBytes.length, pBytes);
+        insBlob.run(rSha, rBytes.length, rBytes);
+        insModelCmd.run(`m-mid-${i}`, live, oldIso, oldIso, pSha, rSha);
+      }
+    });
+
+    const workerEntry = resolve(import.meta.dirname, "../../dist/store/maintenance-worker.js");
+    const maintenance = new MaintenanceController(store, { workerEntry });
+    controllers.push(maintenance);
+
+    const snapshot = await diskRetentionReferences(store, new Set(), undefined, maintenance);
+    expect(snapshot.recheck!()).toBe(true);
+
+    // Mid-pass: prune all 150 model receipts (deleting 150 commands + 300 inline blobs across 2 calls)!
+    const pruner = new SqlCommandPruner(store, blobs, { maxCallMs: 10_000 });
+    const pruned1 = pruner.pruneHistory(500, 30 * 86_400_000, nowMs);
+    const pruned2 = pruner.pruneHistory(500, 30 * 86_400_000, nowMs);
+    expect(pruned1.length + pruned2.length).toBe(150);
+    expect(store.prepare("SELECT count(*) AS n FROM blob").get()).toEqual({ n: 1 }); // only productParamsSha remains!
+
+    // Because unreferenced blob deletes bypass `pending` (evicting paramsMemo in O(1)),
+    // `recheck()` and `laneThreadIds()` stay 100% valid without invalidating the pass!
+    expect(snapshot.recheck!()).toBe(true);
+    expect(() => snapshot.laneThreadIds!("/unused")).not.toThrow();
+
+    // Positive guard direction: illegally deleting the `blob` row still owned by `prod-keep`
+    // MUST enter `pending` and fail closed!
+    store.transaction(() => {
+      store.prepare("DELETE FROM blob WHERE sha256 = ?").run(productParamsSha);
+    });
+    expect(() => snapshot.recheck!()).toThrow(/immutable retention command prod-keep/);
+    expect(snapshot.recheck!()).toBe(false);
+    snapshot.close?.();
   });
 });

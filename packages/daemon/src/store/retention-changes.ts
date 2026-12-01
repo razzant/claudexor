@@ -1,4 +1,5 @@
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
+import { evictStoreParamsMemo } from "./retention-command-references.js";
 import type { EngineStore } from "./store.js";
 
 // Connection-local observation, not a durable index or a second writer. TEMP
@@ -47,12 +48,31 @@ function observe(store: EngineStore, listener: Listener): () => void {
         });
       return null;
     });
+    store.db.function("disk_retention_blob_deleted", (id) => {
+      if (targets.size === 0) return null;
+      evictStoreParamsMemo(store, Buffer.from(id as Uint8Array).toString("utf8"));
+      return null;
+    });
     for (const [table, fields] of Object.entries(columns)) {
       const key = fields[0];
       for (const operation of ["INSERT", "UPDATE", "DELETE"] as const) {
         // New immutable bodies precede their command owner, whose INSERT is
         // observed. Only mutation/loss of an existing body needs a recheck.
         if (table === "blob" && operation === "INSERT") continue;
+        if (table === "blob" && operation === "DELETE") {
+          // Unreferenced blob deletes (e.g. settled model receipts/uploads) evict any
+          // cached params_sha memo entry in O(1) without counting toward pending's 100 cap;
+          // only a blob deleted while a command still references params_sha enters pending.
+          store.exec(`CREATE TEMP TRIGGER disk_retention_blob_DELETE
+            AFTER DELETE ON main.blob BEGIN
+            SELECT CASE
+              WHEN EXISTS(SELECT 1 FROM main.command c INDEXED BY command_params WHERE c.params_sha=OLD.sha256)
+                THEN disk_retention_changed('blob',CAST(OLD.sha256 AS BLOB),NULL)
+              ELSE disk_retention_blob_deleted(CAST(OLD.sha256 AS BLOB))
+            END;
+            END`);
+          continue;
+        }
         const kindFilter =
           table !== "command"
             ? ""

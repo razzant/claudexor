@@ -31,6 +31,8 @@ export interface UploadRow {
   import?: UploadImportBinding;
   /** Adopted from a pre-SQL legacy idempotency file; kept so the file never resurrects. */
   legacy?: boolean;
+  /** Pre-SQL resource creation timestamp preserved on synthetic finalize adoption when no SQL resource row exists. */
+  legacyResourceCreatedAt?: string;
   /** Created directly inside SQL (`SqlUploads.open`), never backed by a legacy JSON file. */
   sql?: boolean;
 }

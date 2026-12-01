@@ -1044,11 +1044,77 @@ describe("runRetentionPass", () => {
     expect(batchTriggers).toEqual([]);
     expect(presentCount()).toBe(2);
     const sweptFirstPass = coldEntries.map((entry) => !existsSync(entry.loosePath));
-    expect(sweptFirstPass.filter(Boolean)).toHaveLength(2);
+    // Astra R2 Finding 4: dry-run did NOT advance coldGitStoreCursor, so Pass 1 sweeps exact pair [0, 1]!
+    expect(sweptFirstPass).toEqual([true, true, false, false]);
 
-    // Pass 2 rotates round-robin onto the remaining 2 cold git-stores!
+    // Pass 2 rotates round-robin onto the remaining 2 cold git-stores ([2, 3])!
     await runRetentionPass(POLICY, { dry_run: false }, passDeps);
     expect(presentCount()).toBe(0);
     void root;
+  });
+
+  it("yields every 50 cold git-store probes and stops probing once maxColdGitStoreSweepsPerPass is filled (Opus m-1 & Astra M2)", async () => {
+    const emptyProjects = Array.from({ length: 110 }, () => sandbox().project);
+    const coldEntries = Array.from({ length: 4 }, (_, i) => {
+      const p = sandbox();
+      const gitStore = join(p.root, "git-store");
+      execFileSync("git", ["init", "--bare", "-q", gitStore]);
+      const oid = execFileSync("git", ["--git-dir", gitStore, "hash-object", "-w", "--stdin"], {
+        input: `bounded-cold-${i}\n`,
+        encoding: "utf8",
+      }).trim();
+      const loosePath = join(gitStore, "objects", oid.slice(0, 2), oid.slice(2));
+      const aged = new Date(Date.now() - 3 * 3_600_000);
+      utimesSync(loosePath, aged, aged);
+      return { project: p.project, loosePath };
+    });
+    const allProjects = [...emptyProjects, ...coldEntries.map((c) => c.project)];
+
+    // Interleave a setImmediate ticker to prove the cold git-store probe loop yields across 110+ directories!
+    let interleavedTicks = 0;
+    let keepTicking = true;
+    const pump = () => {
+      if (!keepTicking) return;
+      interleavedTicks += 1;
+      setImmediate(pump);
+    };
+    setImmediate(pump);
+    try {
+      await runRetentionPass(
+        POLICY,
+        { dry_run: false },
+        {
+          projects: () => allProjects,
+          records: () => [],
+          referencedRunIds: () => new Set<string>(),
+          now: () => NOW,
+          maxColdGitStoreSweepsPerPass: 2,
+        },
+      );
+    } finally {
+      keepTicking = false;
+    }
+
+    expect(interleavedTicks).toBeGreaterThanOrEqual(2);
+    expect(coldEntries.map((entry) => !existsSync(entry.loosePath))).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+
+    // Sweep the remaining 2 cold git-stores so coldGitStoreCursor wraps cleanly back to 0!
+    await runRetentionPass(
+      POLICY,
+      { dry_run: false },
+      {
+        projects: () => allProjects,
+        records: () => [],
+        referencedRunIds: () => new Set<string>(),
+        now: () => NOW,
+        maxColdGitStoreSweepsPerPass: 2,
+      },
+    );
+    expect(coldEntries.every((entry) => !existsSync(entry.loosePath))).toBe(true);
   });
 });

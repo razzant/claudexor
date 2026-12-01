@@ -312,12 +312,18 @@ describe("model response expiry through the SQL composition", () => {
       expiresAt: laterExpiry,
     });
     expect(
+      f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE owner='upload'").get(),
+    ).toEqual({ n: 6 });
+    expect(
       f.graph.commands.pruneHistory(500, 0, Date.parse("2026-07-02T01:00:00.000Z")).sort(),
     ).toEqual([first.id, second.id].sort());
-    expect(await f.graph.resources.pruneUploadBindings()).toEqual({
-      removed: 6,
-      interrupted: false,
-    }); // two requests plus the shared response once both commands retired
+    // Flushed model uploads had their bindings reclaimed by pruneHistory at 24h;
+    // any still-unflushed ones past 30d are reclaimed by pruneUploadBindings, leaving 0 bindings!
+    const scan = await f.graph.resources.pruneUploadBindings();
+    expect(scan.interrupted).toBe(false);
+    expect(
+      f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE owner='upload'").get(),
+    ).toEqual({ n: 0 });
     await f.graph.resources.drainCleanup();
     expect(f.graph.resources.readModel(sibling).toString()).toBe('{"answer":"done"}');
   });

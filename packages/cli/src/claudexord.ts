@@ -349,9 +349,7 @@ export async function main(): Promise<void> {
           if (shutdown!.requested()) return;
           for (const sweep of sweepRetiredConfigKeysAtStartup())
             log(`swept retired config keys from ${sweep.path}: ${sweep.removed.join(", ")}`);
-          runStartupAccountsMigration(value.threads, value.quota, (message) =>
-            log(redactSecrets(message)),
-          );
+          runStartupAccountsMigration(value.threads, value.quota, (msg) => log(redactSecrets(msg)));
           server.pruneHistory();
           await setup!.start();
           quarantineGhostProjectsAtStartup(value.threads, log);
@@ -359,6 +357,7 @@ export async function main(): Promise<void> {
           dutiesFor = value;
         }
         admission.openNormal();
+        server.scheduleBacklogPrune();
         recordAdmissionMemory();
         quotaPoller.arm();
         lifecycle!.beginPidSnapshots();

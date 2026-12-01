@@ -85,8 +85,17 @@ const MODEL_SETTLED_PREFIXES: readonly SettledPrefix[] = Object.freeze([
 
 export interface ModelReceiptSelection {
   ids: string[];
+  examined: number;
   /** Disposable scan progress across `command_expiry` prefixes; wraps after high-water. */
   next: ModelReceiptCursor;
+}
+
+export function isInitialModelReceiptCursor(cursor: ModelReceiptCursor): boolean {
+  return cursor.prefixIndex === 0 && cursor.afterRowid === 0 && !cursor.afterExpiresAt;
+}
+
+export function isInitialModelUploadCursor(cursor: ModelUploadCursor): boolean {
+  return cursor.afterRowid === 0;
 }
 
 function maxTableRowid(store: EngineStore, table: "command" | "upload"): number | null {
@@ -139,7 +148,8 @@ export function modelReceiptCandidates(
   },
 ): ModelReceiptSelection {
   const batch = input.batch ?? MODEL_RETENTION_BATCH;
-  let remaining = input.window ?? batch;
+  const initialWindow = input.window ?? batch;
+  let remaining = initialWindow;
   const current = input.cursor ?? INITIAL_MODEL_RECEIPT_CURSOR;
   let prefixIndex =
     current.prefixIndex >= 0 && current.prefixIndex < MODEL_SETTLED_PREFIXES.length
@@ -150,7 +160,7 @@ export function modelReceiptCandidates(
   let highWater =
     prefixIndex === 0 && afterRowid === 0 && !afterExpiresAt ? undefined : current.highWater;
   highWater ??= maxTableRowid(store, "command") ?? undefined;
-  if (highWater === undefined) return { ids: [], next: INITIAL_MODEL_RECEIPT_CURSOR };
+  if (highWater === undefined) return { ids: [], examined: 0, next: INITIAL_MODEL_RECEIPT_CURSOR };
 
   const cutoffMs = input.now.getTime() - MODEL_SETTLED_RECEIPT_RETENTION_MS;
   const cutoff = new Date(cutoffMs).toISOString();
@@ -201,7 +211,12 @@ export function modelReceiptCandidates(
         prefixIndex = (prefixIndex + 1) % MODEL_SETTLED_PREFIXES.length;
         afterRowid = 0;
         afterExpiresAt = "";
-        if (prefixIndex === 0) return { ids, next: INITIAL_MODEL_RECEIPT_CURSOR };
+        if (prefixIndex === 0)
+          return {
+            ids,
+            examined: initialWindow - remaining,
+            next: INITIAL_MODEL_RECEIPT_CURSOR,
+          };
       } else {
         break;
       }
@@ -243,7 +258,12 @@ export function modelReceiptCandidates(
         prefixIndex = (prefixIndex + 1) % MODEL_SETTLED_PREFIXES.length;
         afterRowid = 0;
         afterExpiresAt = "";
-        if (prefixIndex === 0) return { ids, next: INITIAL_MODEL_RECEIPT_CURSOR };
+        if (prefixIndex === 0)
+          return {
+            ids,
+            examined: initialWindow - remaining,
+            next: INITIAL_MODEL_RECEIPT_CURSOR,
+          };
       } else {
         break;
       }
@@ -252,6 +272,7 @@ export function modelReceiptCandidates(
 
   return {
     ids,
+    examined: initialWindow - remaining,
     next: {
       prefixIndex,
       afterRowid,
@@ -261,26 +282,56 @@ export function modelReceiptCandidates(
   };
 }
 
-/** Bounded creation-ordered `upload` + `resource` sweep for settled model payloads. */
+/** Bounded creation-ordered `upload` + `resource` sweep for settled model payloads,
+ * including synthetic descriptor-free published model uploads adopted by v6.6.0 or later. */
 export const MODEL_UPLOAD_PAGE_SQL = `SELECT u.retention_rowid,
-  CASE WHEN r.id IS NOT NULL
-    AND r.purpose = 'model'
-    AND r.state IN ('released','expired')
-    AND coalesce(r.released_at, CASE WHEN r.state = 'expired' THEN r.expires_at END) <= ?4
-    AND NOT EXISTS(SELECT 1 FROM effect_obligation eo WHERE eo.kind = 'publish_blob' AND eo.key = u.id)
-    AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_request_resource
-      WHERE c.request_resource_id = r.id AND c.request_resource_id IS NOT NULL)
-    AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_response_resource
-      WHERE c.response_resource_id = r.id AND c.response_resource_id IS NOT NULL)
-    AND NOT EXISTS(SELECT 1 FROM resource_use ru WHERE ru.resource_id = r.id)
+  CASE WHEN (
+      r.id IS NOT NULL
+      AND u.is_legacy = 0
+      AND (u.has_finalization = 1 OR u.is_synthetic_model = 1)
+      AND r.purpose = 'model'
+      AND r.state IN ('released','expired')
+      AND coalesce(r.released_at, CASE WHEN r.state = 'expired' THEN r.expires_at END) <= ?4
+      AND NOT EXISTS(SELECT 1 FROM effect_obligation eo WHERE eo.kind = 'publish_blob' AND eo.key = u.id)
+      AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_request_resource
+        WHERE c.request_resource_id = r.id AND c.request_resource_id IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_response_resource
+        WHERE c.response_resource_id = r.id AND c.response_resource_id IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM resource_use ru WHERE ru.resource_id = r.id)
+    ) OR (
+      r.id IS NULL
+      AND u.is_synthetic_model = 1
+      AND u.target_resource_id IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM effect_obligation eo WHERE eo.kind = 'publish_blob' AND eo.key = u.id)
+      AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_request_resource
+        WHERE c.request_resource_id = u.target_resource_id AND c.request_resource_id IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_response_resource
+        WHERE c.response_resource_id = u.target_resource_id AND c.response_resource_id IS NOT NULL)
+      AND coalesce(
+        u.legacy_created_at,
+        (SELECT min(coalesce(json_extract(CAST(i.result AS TEXT), '$.createdAt'), i.created_at))
+          FROM idempotency i
+          WHERE i.target_id = u.id AND i.owner = 'upload' AND i.pid = 0 AND i.operation = 'finalize'),
+        ''
+      ) <= ?4
+    )
   THEN u.id END AS eligible_upload_id,
-  r.id AS resource_id
+  r.id AS resource_id,
+  CASE WHEN r.id IS NULL AND u.is_synthetic_model = 1 THEN u.target_resource_id END AS synthetic_resource_id
 FROM (
   SELECT rowid AS retention_rowid, id,
     CASE WHEN state IN ('published','discarded') AND json_valid(CAST(body AS TEXT))
-      AND coalesce(json_extract(CAST(body AS TEXT), '$.legacy'), 0) != 1
-      AND json_type(CAST(body AS TEXT), '$.finalization') = 'object'
-    THEN json_extract(CAST(body AS TEXT), '$.resourceId') END AS target_resource_id
+      THEN json_extract(CAST(body AS TEXT), '$.resourceId') END AS target_resource_id,
+    CASE WHEN json_valid(CAST(body AS TEXT)) AND coalesce(json_extract(CAST(body AS TEXT), '$.legacy'), 0) = 1
+      THEN 1 ELSE 0 END AS is_legacy,
+    CASE WHEN json_valid(CAST(body AS TEXT)) AND json_type(CAST(body AS TEXT), '$.finalization') = 'object'
+      THEN 1 ELSE 0 END AS has_finalization,
+    CASE WHEN state = 'published' AND json_valid(CAST(body AS TEXT))
+      AND json_type(CAST(body AS TEXT), '$.finalization') IS NULL
+      AND json_extract(CAST(body AS TEXT), '$.request.purpose') = 'model'
+      THEN 1 ELSE 0 END AS is_synthetic_model,
+    CASE WHEN json_valid(CAST(body AS TEXT))
+      THEN json_extract(CAST(body AS TEXT), '$.legacyResourceCreatedAt') END AS legacy_created_at
   FROM upload
   WHERE rowid > ?1 AND rowid <= ?2
   ORDER BY rowid LIMIT ?3
@@ -289,6 +340,7 @@ LEFT JOIN resource r ON r.id = u.target_resource_id`;
 
 const CONFIRM_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha,
   coalesce(json_extract(CAST(u.body AS TEXT), '$.sql'), 0) AS is_sql_native,
+  CASE WHEN json_type(CAST(u.body AS TEXT), '$.finalization') IS NULL THEN 1 ELSE 0 END AS is_synthetic,
   r.sha256 AS resource_sha
   FROM upload u
   JOIN resource r ON r.id = ?2
@@ -296,7 +348,9 @@ const CONFIRM_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha,
     AND u.state IN ('published','discarded')
     AND json_valid(CAST(u.body AS TEXT))
     AND coalesce(json_extract(CAST(u.body AS TEXT), '$.legacy'), 0) != 1
-    AND json_type(CAST(u.body AS TEXT), '$.finalization') = 'object'
+    AND (json_type(CAST(u.body AS TEXT), '$.finalization') = 'object'
+      OR (u.state = 'published' AND json_type(CAST(u.body AS TEXT), '$.finalization') IS NULL
+        AND json_extract(CAST(u.body AS TEXT), '$.request.purpose') = 'model'))
     AND json_extract(CAST(u.body AS TEXT), '$.resourceId') = r.id
     AND r.purpose = 'model'
     AND r.state IN ('released','expired')
@@ -307,6 +361,28 @@ const CONFIRM_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha,
     AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_response_resource
       WHERE c.response_resource_id = r.id AND c.response_resource_id IS NOT NULL)
     AND NOT EXISTS(SELECT 1 FROM resource_use ru WHERE ru.resource_id = r.id)`;
+
+const CONFIRM_SYNTHETIC_MODEL_UPLOAD_SQL = `SELECT u.finalize_sha
+  FROM upload u
+  WHERE u.id = ?1
+    AND u.state = 'published'
+    AND json_valid(CAST(u.body AS TEXT))
+    AND json_type(CAST(u.body AS TEXT), '$.finalization') IS NULL
+    AND json_extract(CAST(u.body AS TEXT), '$.request.purpose') = 'model'
+    AND json_extract(CAST(u.body AS TEXT), '$.resourceId') = ?2
+    AND NOT EXISTS(SELECT 1 FROM resource r WHERE r.id = ?2)
+    AND NOT EXISTS(SELECT 1 FROM effect_obligation eo WHERE eo.kind = 'publish_blob' AND eo.key = u.id)
+    AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_request_resource
+      WHERE c.request_resource_id = ?2 AND c.request_resource_id IS NOT NULL)
+    AND NOT EXISTS(SELECT 1 FROM command c INDEXED BY command_response_resource
+      WHERE c.response_resource_id = ?2 AND c.response_resource_id IS NOT NULL)
+    AND coalesce(
+      json_extract(CAST(u.body AS TEXT), '$.legacyResourceCreatedAt'),
+      (SELECT min(coalesce(json_extract(CAST(i.result AS TEXT), '$.createdAt'), i.created_at))
+        FROM idempotency i
+        WHERE i.target_id = u.id AND i.owner = 'upload' AND i.pid = 0 AND i.operation = 'finalize'),
+      ''
+    ) <= ?3`;
 
 interface RetiredLegacyUploadsRecord {
   pinned: string[];
@@ -343,6 +419,25 @@ export function isRetiredLegacyUpload(
   return record.pinned.includes(uploadId) || record.recent.includes(uploadId);
 }
 
+export function recordRetiredLegacyUploadsInTx(
+  sql: SqlWriteContext,
+  entries: { pinned?: readonly string[]; recent?: readonly string[] },
+): void {
+  const addPinned = entries.pinned ?? [];
+  const addRecent = entries.recent ?? [];
+  if (addPinned.length === 0 && addRecent.length === 0) return;
+  const current = readRetiredLegacyUploads(sql);
+  const pinned = [...new Set([...current.pinned, ...addPinned])];
+  const recent = [...new Set([...current.recent, ...addRecent])].slice(
+    -MAX_SYNTHETIC_RETIRED_LEGACY_UPLOADS,
+  );
+  sql
+    .prepare(
+      "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .run(RETIRED_LEGACY_UPLOADS_META_KEY, JSON.stringify({ pinned, recent }));
+}
+
 export function pruneModelUploads(
   store: EngineStore,
   blobs: BlobFiles,
@@ -352,12 +447,13 @@ export function pruneModelUploads(
     batch?: number;
     log?: (message: string) => void;
   },
-): { removed: number; next: ModelUploadCursor } {
+): { removed: number; examined: number; next: ModelUploadCursor } {
   const batch = input.batch ?? MODEL_UPLOAD_PRUNE_BATCH;
   let afterRowid = input.cursor.afterRowid;
   let highWater = afterRowid === 0 ? undefined : input.cursor.highWater;
   highWater ??= maxTableRowid(store, "upload") ?? undefined;
-  if (highWater === undefined) return { removed: 0, next: INITIAL_MODEL_UPLOAD_CURSOR };
+  if (highWater === undefined)
+    return { removed: 0, examined: 0, next: INITIAL_MODEL_UPLOAD_CURSOR };
 
   const cutoff = new Date(input.now - MODEL_SETTLED_RECEIPT_RETENTION_MS).toISOString();
   const rows = store
@@ -366,20 +462,36 @@ export function pruneModelUploads(
     retention_rowid: number | bigint;
     eligible_upload_id: string | null;
     resource_id: string | null;
+    synthetic_resource_id: string | null;
   }>;
-  if (rows.length === 0) return { removed: 0, next: INITIAL_MODEL_UPLOAD_CURSOR };
+  if (rows.length === 0) return { removed: 0, examined: 0, next: INITIAL_MODEL_UPLOAD_CURSOR };
 
-  const candidates = rows.flatMap((row) =>
-    row.eligible_upload_id !== null && row.resource_id !== null
-      ? [{ uploadId: row.eligible_upload_id, resourceId: row.resource_id }]
-      : [],
-  );
+  const candidates: Array<{
+    kind: "resource" | "synthetic";
+    uploadId: string;
+    resourceId: string;
+  }> = [];
+  for (const row of rows) {
+    if (row.eligible_upload_id !== null && row.resource_id !== null) {
+      candidates.push({
+        kind: "resource",
+        uploadId: row.eligible_upload_id,
+        resourceId: row.resource_id,
+      });
+    } else if (row.eligible_upload_id !== null && row.synthetic_resource_id !== null) {
+      candidates.push({
+        kind: "synthetic",
+        uploadId: row.eligible_upload_id,
+        resourceId: row.synthetic_resource_id,
+      });
+    }
+  }
   const next: ModelUploadCursor =
     rows.length < batch
       ? INITIAL_MODEL_UPLOAD_CURSOR
       : { afterRowid: Number(rows[rows.length - 1]!.retention_rowid), highWater };
 
-  if (candidates.length === 0) return { removed: 0, next };
+  if (candidates.length === 0) return { removed: 0, examined: rows.length, next };
 
   const legacyDirPresent =
     (
@@ -390,30 +502,51 @@ export function pruneModelUploads(
   let removed = 0;
   const released = runMutation(store, (tx) => {
     const confirm = tx.prepare(CONFIRM_MODEL_UPLOAD_SQL);
-    const hasSqlCreateKey = legacyDirPresent
-      ? tx.prepare(
-          "SELECT 1 FROM idempotency INDEXED BY idempotency_target WHERE target_id = ? AND owner = 'upload' AND pid = 0 AND operation = 'create' LIMIT 1",
-        )
-      : null;
+    const confirmSynthetic = tx.prepare(CONFIRM_SYNTHETIC_MODEL_UPLOAD_SQL);
     const deleteUpload = tx.prepare("DELETE FROM upload WHERE id = ?");
     const deleteResource = tx.prepare("DELETE FROM resource WHERE id = ?");
     const digests: string[] = [];
     const retiredPinned: string[] = [];
     const retiredRecent: string[] = [];
 
-    for (const { uploadId, resourceId } of candidates) {
-      const confirmed = confirm.get(uploadId, resourceId, cutoff) as
-        | { finalize_sha: string | null; is_sql_native: number | bigint; resource_sha: string }
-        | undefined;
-      if (!confirmed) continue;
-      if (
-        legacyDirPresent &&
-        Number(confirmed.is_sql_native) !== 1 &&
-        !hasSqlCreateKey!.get(uploadId)
-      ) {
+    for (const candidate of candidates) {
+      const { uploadId, resourceId } = candidate;
+      if (candidate.kind === "synthetic") {
+        const confirmed = confirmSynthetic.get(uploadId, resourceId, cutoff) as
+          { finalize_sha: string | null } | undefined;
+        if (!confirmed) continue;
         if (existsSync(join(store.paths.resourceStore, "uploads", `${uploadId}.json`))) {
           retiredPinned.push(uploadId);
         } else {
+          retiredRecent.push(uploadId);
+        }
+        deleteTargetIdempotencyInTx(tx, "upload", 0, uploadId);
+        deleteUpload.run(uploadId);
+        if (confirmed.finalize_sha !== null) {
+          deleteUnownedInlineInTx(tx, confirmed.finalize_sha);
+          digests.push(confirmed.finalize_sha);
+        }
+        tx.changes.uploadChanged(uploadId);
+        removed += 1;
+        continue;
+      }
+
+      const confirmed = confirm.get(uploadId, resourceId, cutoff) as
+        | {
+            finalize_sha: string | null;
+            is_sql_native: number | bigint;
+            is_synthetic: number | bigint;
+            resource_sha: string;
+          }
+        | undefined;
+      if (!confirmed) continue;
+      // Only pre-SQL imported uploads have a descriptor in resource-store/uploads/<id>.json,
+      // and synthetic v6.6.0-adopted published uploads lack `finalization`. Ordinary v4.0-v6.6.0
+      // SQL uploads have `finalization` and no descriptor and must never flood `retiredRecent`.
+      if (legacyDirPresent && Number(confirmed.is_sql_native) !== 1) {
+        if (existsSync(join(store.paths.resourceStore, "uploads", `${uploadId}.json`))) {
+          retiredPinned.push(uploadId);
+        } else if (Number(confirmed.is_synthetic) === 1) {
           retiredRecent.push(uploadId);
         }
       }
@@ -430,20 +563,10 @@ export function pruneModelUploads(
       removed += 1;
     }
 
-    if (retiredPinned.length > 0 || retiredRecent.length > 0) {
-      const current = readRetiredLegacyUploads(tx);
-      const pinned = [...new Set([...current.pinned, ...retiredPinned])];
-      const recent = [...new Set([...current.recent, ...retiredRecent])].slice(
-        -MAX_SYNTHETIC_RETIRED_LEGACY_UPLOADS,
-      );
-      tx.prepare(
-        "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      ).run(RETIRED_LEGACY_UPLOADS_META_KEY, JSON.stringify({ pinned, recent }));
-    }
-
+    recordRetiredLegacyUploadsInTx(tx, { pinned: retiredPinned, recent: retiredRecent });
     tx.changes.blobChanged(...digests);
     return digests;
   });
   collectReleasedBodies(store, blobs, released, input.log);
-  return { removed, next };
+  return { removed, examined: rows.length, next };
 }

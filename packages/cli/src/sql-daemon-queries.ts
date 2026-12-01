@@ -100,6 +100,7 @@ export function deferredCommands(current: () => CommandBackend): CommandBackend 
     findById: (id) => current().findById!(id),
     deferredFor: (id) => current().deferredFor?.(id),
     pruneHistory: (...args) => current().pruneHistory(...args),
+    hasMoreBacklog: () => current().hasMoreBacklog?.() === true,
     // Observation reads use the attached graph directly (sqlControlReadSources).
     queries: {
       getByRunId: (id) => current().queries.getByRunId(id),

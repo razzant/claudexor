@@ -4,7 +4,53 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
-- **v6.6.1** (2026-11-30): Retention inventory now reads cold pending
+- **v6.6.2** (2026-12-01) — **The first published release of the 6.6.1–6.6.2
+  retention line.** Off-thread retention inventory, 24-hour settled `model`
+  cleanup (`INV-064`), ~25 ms self-pacing `pruneHistory` slices, the fast
+  30-day upload-binding pre-join guard (`#683`), yielding cold `git-store`
+  probes, unreferenced `blob` delete filtering, `recovery_only` prune fencing,
+  and historical upload replay retirement all ship here.
+
+  `v6.6.1` was tagged on 2026-12-01, and its publish workflow was stopped while
+  queued before any asset or npm package was published so the audit fixes could
+  ship together in `v6.6.2`; everything listed under `v6.6.1` ships here with
+  these refinements:
+  1. `UPLOAD_BINDING_WINDOW_SQL` restores the `i.created_at <= ?3` pre-join age
+     filter (`#683`) and attributes synchronous steps under `prune.terminal` in
+     `GET /v2/daemon/status`, while `pruneModelUploads` reclaims settled native
+     `model` upload/resource/binding rows at 24 hours and `UploadBindings.lookup`
+     enforces exact 24-hour (`model`) and 30-day (ordinary) expiry on read.
+  2. `SqlCommandPruner.pruneHistory` targets ~25 ms cooperative budgets between
+     sub-slices (25-receipt / 50-upload sub-steps up to 100 / 200 per call) with
+     per-cycle completion latches so completed phases do not restart while
+     sibling cursors drain, re-arming the 2-second `.unref()`
+     `TerminalPruneCoalescer` timer while backlog remains, and caps returned
+     product candidate examination at 100 per call while advancing
+     `productCursor` across contiguous leading exempt prefixes.
+  3. Cold `git-store` selection yields every 50 probes and stops once 50 due
+     stores are selected without advancing its round-robin cursor on dry runs.
+  4. `retentionChanges` evicts `params_sha` memo entries in O(1) on unreferenced
+     `blob` deletes without counting toward the 100-change pass invalidation cap,
+     while still failing closed if an owned `params_sha` blob is deleted.
+  5. `TerminalPruneCoalescer` separates `isRecoveryOnly` (suppressing all
+     terminal and timer prunes immediately) from `isStopping` (preserving
+     synchronous shutdown flushes inside `runJob` while suppressing timers).
+  6. Pre-SQL historical upload retirement pins descriptor-backed migrated
+     uploads even when `v6.6.0` had adopted their SQL `create` key (without
+     flooding `retired_legacy_uploads.recent` on ordinary `v4.0`–`v6.6.0` SQL
+     uploads), bounds unadopted descriptor-free pre-SQL `model` `create`
+     receipts in O(1) to 24 hours after SQL store creation (`meta['created_at']`)
+     while `finalize` keeps exact per-resource command custody and permits key
+     reuse on new uploads once expired, and sweeps descriptor-free synthetic
+     `published` `model` upload rows (and `v6.6.0`-adopted resource-backed
+     synthetic rows) across `pruneModelUploads`, `UploadBindings.lookup`, and
+     the 30-day `LEFT JOIN` binding window.
+  Control protocol major 3 and engine store schema 8 (`ENGINE_SCHEMA_VERSION = 8`)
+  are unchanged, with no data migration; as after every release, older engines
+  (`6.6.0` and the unpublished `6.6.1` included) refuse a data root served by
+  `6.6.2` (`root_authority_floor_regression`).
+
+- **v6.6.1** (2026-11-30, tagged but not published; shipped as v6.6.2): Retention inventory now reads cold pending
   interactions, threads, sessions, turns, drafts, and command dependencies in
   bounded autocommit slices on the read-only maintenance worker over
   `interaction_partition_pending`, `session_order`, `turn_thread`,

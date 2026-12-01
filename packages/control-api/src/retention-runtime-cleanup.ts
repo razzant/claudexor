@@ -9,6 +9,7 @@ import { pruneEmptyRuntimeDirectories } from "./retention-directories.js";
 import type { RetentionProject } from "./retention.js";
 
 const DEFAULT_MAX_COLD_GIT_STORE_SWEEPS = 50;
+const COLD_GIT_STORE_PROBES_PER_TURN = 50;
 let coldGitStoreCursor = 0;
 
 export async function sweepProjectRuntimeArtifacts(input: {
@@ -68,31 +69,55 @@ export async function sweepProjectRuntimeArtifacts(input: {
   }
 
   const deletedProjectRoots = new Set(input.deletedRuns.map((run) => run.project_root));
-  const coldStoreRuntimes = input.projects
-    .filter(
-      (project) =>
-        project.namespaceMaintenance !== false &&
-        !deletedProjectRoots.has(project.root) &&
-        !isSkippedRuntime(dirname(project.runsDir)) &&
-        existsSync(join(dirname(project.runsDir), "git-store", "objects")),
-    )
-    .map((project) => dirname(project.runsDir));
   const maxColdSweeps = input.maxColdGitStoreSweepsPerPass ?? DEFAULT_MAX_COLD_GIT_STORE_SWEEPS;
   const selectedColdStores = new Set<string>();
-  if (coldStoreRuntimes.length > 0 && maxColdSweeps > 0) {
-    const count = Math.min(coldStoreRuntimes.length, maxColdSweeps);
-    const start = coldGitStoreCursor % coldStoreRuntimes.length;
-    for (let i = 0; i < count; i++) {
-      selectedColdStores.add(coldStoreRuntimes[(start + i) % coldStoreRuntimes.length]!);
+  const totalProjects = input.projects.length;
+  let nextColdCursor = coldGitStoreCursor;
+  if (totalProjects > 0 && maxColdSweeps > 0) {
+    const start = coldGitStoreCursor % totalProjects;
+    let inspected = 0;
+    let probes = 0;
+    while (inspected < totalProjects && selectedColdStores.size < maxColdSweeps) {
+      if (input.isInvalidated() || input.signal?.aborted) break;
+      const project = input.projects[(start + inspected) % totalProjects]!;
+      inspected += 1;
+      const runtime = dirname(project.runsDir);
+      if (
+        selectedColdStores.has(runtime) ||
+        project.namespaceMaintenance === false ||
+        deletedProjectRoots.has(project.root) ||
+        isSkippedRuntime(runtime) ||
+        input.deferred(project)
+      ) {
+        continue;
+      }
+      if (probes > 0 && probes % COLD_GIT_STORE_PROBES_PER_TURN === 0) {
+        await yieldToAdmission();
+        if (input.isInvalidated() || input.signal?.aborted) {
+          inspected -= 1;
+          break;
+        }
+      }
+      probes += 1;
+      if (existsSync(join(runtime, "git-store", "objects"))) {
+        selectedColdStores.add(runtime);
+      }
     }
-    if (!input.dryRun) coldGitStoreCursor = (start + count) % coldStoreRuntimes.length;
+    nextColdCursor = (start + inspected) % totalProjects;
   }
 
+  let abortedEarly = false;
   for (const project of input.projects) {
     try {
-      if (input.isInvalidated() || input.signal?.aborted) break;
+      if (input.isInvalidated() || input.signal?.aborted) {
+        abortedEarly = true;
+        break;
+      }
       await input.refreshProof();
-      if (!input.proofCurrent()) break;
+      if (!input.proofCurrent()) {
+        abortedEarly = true;
+        break;
+      }
       if (project.namespaceMaintenance === false || input.deferred(project)) continue;
       const runtime = dirname(project.runsDir);
       if (namedAnchors) {
@@ -141,6 +166,17 @@ export async function sweepProjectRuntimeArtifacts(input: {
       );
     }
     await yieldToAdmission();
+  }
+
+  if (
+    !input.dryRun &&
+    !abortedEarly &&
+    !input.isInvalidated() &&
+    !input.signal?.aborted &&
+    totalProjects > 0 &&
+    maxColdSweeps > 0
+  ) {
+    coldGitStoreCursor = nextColdCursor;
   }
 
   return { freedBytes, effectsUnknown };

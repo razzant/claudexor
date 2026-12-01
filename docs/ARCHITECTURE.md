@@ -5947,7 +5947,9 @@ runs off the main thread on the read-only `claudexor-store-maintenance` worker
 `command_partition` windows, finishing every SQL statement before filesystem
 reads so WAL checkpoints are never pinned. Connection-local TEMP triggers on the
 writer observe row identities during the pass (`command` triggers filter to
-`kind IN ('product','delivery')`, ignoring raw `model` writes), adding no durable
+`kind IN ('product','delivery')`, ignoring raw `model` writes, and unreferenced
+`blob` deletes evict `params_sha` memo entries without counting toward the
+100-change pass invalidation cap), adding no durable
 schema or writer. Immutable `params_sha` dependencies and terminal
 `continuation.json` sources are memoized for the process lifetime (`65,536` cap,
 checking `tombstone.yaml` before reusing non-empty ancestor links and hydrating
@@ -6822,10 +6824,15 @@ kept only for cold import and an independent frozen copy kept for tests.
   index, with needs-decision rows outside the candidate index and continuation/
   retained-envelope exemptions checked once per candidate. Product completions
   run the prune immediately while model completions coalesce onto a 2-second /
-  100-operation timer (`TerminalPruneCoalescer`), `SqlCommandPruner` parks its
-  disposable `productCursor` across an all-exempt aged prefix for one hour, and
-  settled model receipts and unreferenced model upload/resource rows are
-  reclaimed in bounded batches (100 receipts and 200 uploads per call). A page
+  100-operation timer (`TerminalPruneCoalescer`, which suppresses all prunes in
+  `recovery_only` while preserving synchronous shutdown flushes in `stopping`),
+  `SqlCommandPruner` caps returned product candidate examination at 100 per call
+  and advances `productCursor` across contiguous leading exempt prefixes
+  (revisiting hourly), and settled model receipts and unreferenced model
+  upload/resource rows are reclaimed in cooperative ~25 ms target slices
+  (25-receipt / 50-upload sub-steps up to 100 receipts and 200 uploads per call)
+  with per-cycle completion latches so completed phases do not restart before
+  sibling cursors wrap. A page
   is bounded on that index at both ends: below by its
   keyset position, above by the age cutoff on the creation time the index is
   ordered by. The engine stamps a finish after its creation, in one timestamp
@@ -6919,7 +6926,15 @@ disables the fallback when absent.
 Ordinary upload bindings expire 30 days after a resource's known release/expiry,
 while model-purpose upload bindings and settled native model upload/resource rows
 retire 24 hours after release/expiry once no command or resource holder
-references them, never from a guessed file timestamp. An expired lookup deletes that target's SQL bindings
+references them, never from a guessed file timestamp; for the pre-SQL migration
+cohort, an unadopted descriptor-free `model` `create` receipt carries no
+`resourceId` and is bounded in O(1) to 24 hours after SQL store creation
+(`meta['created_at']`, only on matching request digests so a mismatched retry
+cannot disturb a live ordinary attachment key), while `finalize` continues to
+prove exact per-resource command custody and descriptor-free synthetic
+`published` `model` rows (plus `v6.6.0`-adopted resource-backed synthetic rows)
+retire once unreferenced and past 24 hours.
+An expired lookup deletes that target's SQL bindings
 before the historical read, so a damaged copy still refuses afterwards.
 Retention reclaims the other expired bindings with a scan in key order. One
 synchronous step either reads a window of rows (the row window of the other

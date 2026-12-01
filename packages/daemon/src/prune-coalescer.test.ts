@@ -14,12 +14,12 @@ describe("TerminalPruneCoalescer", () => {
   it("runs product prunes immediately, coalesces model completions, flushes at batch cap, and clears on stop", async () => {
     vi.useFakeTimers();
     let prunes = 0;
-    let suppressed = false;
+    let stopping = false;
     const coalescer = new TerminalPruneCoalescer(
       () => {
         prunes += 1;
       },
-      () => suppressed,
+      { isStopping: () => stopping },
     );
 
     for (let i = 0; i < 10; i++) coalescer.onJobSettled(modelParams);
@@ -39,17 +39,77 @@ describe("TerminalPruneCoalescer", () => {
     for (let i = 0; i < 100; i++) coalescer.onJobSettled(modelParams);
     expect(prunes).toBe(3);
 
-    // Suppressed (stopping or recovery_only) skips timer execution, and clear() cancels on shutdown.
+    // Stopping skips timer execution, and clear() cancels on shutdown.
     coalescer.onJobSettled(modelParams);
-    suppressed = true;
+    stopping = true;
     await vi.advanceTimersByTimeAsync(2_000);
     expect(prunes).toBe(3);
 
-    suppressed = false;
+    stopping = false;
     coalescer.onJobSettled(modelParams);
     coalescer.clear();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(prunes).toBe(3);
+  });
+
+  it("separates isRecoveryOnly from isStopping across product, 100-cap model, and timer paths, and self-paces backlog", async () => {
+    vi.useFakeTimers();
+    let prunes = 0;
+    let recoveryOnly = false;
+    let stopping = false;
+    let backlogSlices = 0;
+    const coalescer = new TerminalPruneCoalescer(
+      () => {
+        prunes += 1;
+        if (backlogSlices > 0) backlogSlices -= 1;
+      },
+      {
+        isRecoveryOnly: () => recoveryOnly,
+        isStopping: () => stopping,
+        hasMoreBacklog: () => backlogSlices > 0,
+      },
+    );
+
+    // 1. (stopping=true, recoveryOnly=false): product & 100-cap model still flush synchronously inside runJob (#603),
+    //    while 2s background timers and backlog re-arming stay suppressed!
+    stopping = true;
+    recoveryOnly = false;
+    backlogSlices = 3;
+    coalescer.onJobSettled({ mode: "ask", prompt: "shutdown-drain" });
+    expect(prunes).toBe(1);
+    expect(backlogSlices).toBe(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(prunes).toBe(1); // No background timer fired while stopping!
+
+    for (let i = 0; i < 99; i++) coalescer.onJobSettled(modelParams);
+    expect(prunes).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(prunes).toBe(1);
+    coalescer.onJobSettled(modelParams); // 100th model completion
+    expect(prunes).toBe(2);
+
+    // 2. (stopping=false, recoveryOnly=true): ALL prunes (product, 100th model, pending timer, scheduleBacklog) are suppressed!
+    stopping = false;
+    recoveryOnly = false;
+    coalescer.onJobSettled(modelParams); // arm a 2s timer before entering recovery_only
+    recoveryOnly = true;
+    coalescer.onJobSettled({ mode: "ask", prompt: "after-recovery-fence" });
+    for (let i = 0; i < 100; i++) coalescer.onJobSettled(modelParams);
+    coalescer.scheduleBacklog();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(prunes).toBe(2); // Zero prunes after recovery_only!
+
+    // 3. Normal idle self-pacing: scheduleBacklog() drains remaining slices every 2s until backlogSlices === 0, then stops!
+    recoveryOnly = false;
+    backlogSlices = 3;
+    coalescer.scheduleBacklog();
+    for (let tick = 1; tick <= 3; tick++) {
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(prunes).toBe(2 + tick);
+    }
+    expect(backlogSlices).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(prunes).toBe(5); // Completely idle once backlog is drained!
   });
 
   it("catches synchronous ERR_SQLITE_ERROR throws on the delayed timer without uncaughtException and continues coalescing", async () => {
@@ -71,8 +131,10 @@ describe("TerminalPruneCoalescer", () => {
           }
           okPrunes += 1;
         },
-        () => false,
-        (err) => errors.push(err),
+        {
+          isStopping: () => false,
+          onError: (err) => errors.push(err),
+        },
       );
 
       coalescer.onJobSettled(modelParams);

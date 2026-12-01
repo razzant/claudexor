@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
-import { ControlResource, ControlUploadStatus } from "@claudexor/schema";
+import {
+  ControlResource,
+  ControlUploadStatus,
+  type ControlUploadCreateRequest,
+} from "@claudexor/schema";
+import { measureSync, measureWork } from "@claudexor/util";
 import { StoreError } from "./errors.js";
 import {
   bindIdempotencyInTx,
@@ -10,7 +15,7 @@ import {
   lookupIdempotency,
   type IdempotencyBinding,
 } from "./idempotency.js";
-import { runMutation } from "./mutation.js";
+import { runMutation, type MutationContext } from "./mutation.js";
 import {
   putUploadInTx,
   readResourceRow,
@@ -20,6 +25,7 @@ import {
 import {
   isRetiredLegacyUpload,
   MODEL_SETTLED_RECEIPT_RETENTION_MS,
+  recordRetiredLegacyUploadsInTx,
 } from "./model-transport-retention.js";
 import { RETENTION_AGE_REVISIT_MS, RETENTION_ROW_WINDOW } from "./retention-pages.js";
 import type { EngineStore } from "./store.js";
@@ -33,16 +39,28 @@ export const UPLOAD_BINDING_PRUNE_BATCH = 100;
 /** Key of the last of the next `?2` upload bindings after `?1`; null when none follow. */
 export const UPLOAD_BINDING_WINDOW_END_SQL = `SELECT max(k) AS k FROM (SELECT key_digest AS k FROM idempotency
   WHERE owner='upload' AND pid=0 AND key_digest>?1 ORDER BY key_digest LIMIT ?2)`;
-/** Targets of one window (`?1`, `?2`] whose binding and resource are both past
- * their purpose's cutoff (`?3` ordinary, `?4` model). Both tests only narrow:
- * `expired()` decides. */
+/** Targets of one window (`?1`, `?2`] whose binding is past the 30-day sweep cutoff `?3`
+ * and whose resource is released/expired past `?3` (or whose upload is a synthetic
+ * descriptor-free published model row / missing row). The binding's own age is tested
+ * first on `idempotency i` (`#683`), so a binding inside the 30-day window costs no
+ * `upload` or `resource` read (settled `model` uploads are already swept at 24 hours by
+ * `pruneModelUploads`, and `lookup()` enforces exact 24-hour/30-day expiry on every
+ * point read). Both tests only narrow: `targetExpired()` decides. */
 export const UPLOAD_BINDING_WINDOW_SQL = `SELECT DISTINCT i.target_id FROM idempotency i
-  JOIN upload u ON u.id=i.target_id
-  JOIN resource r ON r.id=json_extract(CAST(u.body AS TEXT), '$.resourceId')
+  LEFT JOIN upload u ON u.id=i.target_id
+  LEFT JOIN resource r ON r.id=json_extract(CAST(u.body AS TEXT), '$.resourceId')
   WHERE i.owner='upload' AND i.pid=0 AND i.key_digest>?1 AND i.key_digest<=?2
-    AND r.state IN ('released','expired')
-    AND i.created_at<=CASE WHEN r.purpose='model' THEN ?4 ELSE ?3 END
-    AND coalesce(r.released_at, CASE WHEN r.state='expired' THEN r.expires_at END)<=CASE WHEN r.purpose='model' THEN ?4 ELSE ?3 END`;
+    AND i.created_at<=?3
+    AND (
+      (r.state IN ('released','expired')
+        AND coalesce(r.released_at, CASE WHEN r.state='expired' THEN r.expires_at END)<=?3)
+      OR (r.id IS NULL AND u.state='published'
+        AND json_valid(CAST(u.body AS TEXT))
+        AND json_extract(CAST(u.body AS TEXT), '$.request.purpose')='model'
+        AND json_extract(CAST(u.body AS TEXT), '$.resourceId') IS NOT NULL
+        AND json_type(CAST(u.body AS TEXT), '$.finalization') IS NULL)
+      OR u.id IS NULL
+    )`;
 export interface UploadBindingPrune {
   /** Stop, restart and storage recovery: the scan ends after its current step. */
   signal?: AbortSignal;
@@ -138,7 +156,7 @@ function uploadBindingRetentionMs(purpose: string | undefined | null): number {
 function expired(
   row: ResourceRow | undefined,
   now: number,
-  legacyResource?: ControlResource,
+  legacyResource?: Pick<ControlResource, "purpose" | "createdAt">,
 ): boolean {
   if (!row) {
     if (legacyResource?.purpose !== "model") return false;
@@ -164,6 +182,7 @@ export class UploadBindings {
     key: string,
     requestDigest: string,
     uploadId?: string,
+    createRequest?: ControlUploadCreateRequest,
   ): IdempotencyBinding | undefined {
     const address = {
       owner: "upload" as const,
@@ -172,12 +191,21 @@ export class UploadBindings {
     };
     // Expired bindings are free even for a different request. Check their target before conflict.
     const target = this.store
-      .prepare("SELECT target_id FROM idempotency WHERE owner='upload' AND pid=0 AND key_digest=?")
-      .get(address.keyDigest) as { target_id: string } | undefined;
-    if (target && this.targetExpired(target.target_id)) {
-      runMutation(this.store, (tx) =>
-        deleteTargetIdempotencyInTx(tx, "upload", 0, target.target_id),
-      );
+      .prepare(
+        "SELECT target_id, operation, request_digest, created_at FROM idempotency WHERE owner='upload' AND pid=0 AND key_digest=?",
+      )
+      .get(address.keyDigest) as
+      | { target_id: string; operation: string; request_digest: string; created_at: string }
+      | undefined;
+    if (
+      target &&
+      this.targetExpired(target.target_id, {
+        operation: target.operation,
+        createdAt: target.created_at,
+        createRequest: target.request_digest === requestDigest ? createRequest : undefined,
+      })
+    ) {
+      runMutation(this.store, (tx) => this.retireExpiredTargetInTx(tx, target.target_id));
     }
     const saved = lookupIdempotency(this.store, address, requestDigest);
     // Keyed imports postdate the legacy file store; SQL is their only authority.
@@ -193,19 +221,29 @@ export class UploadBindings {
     const resource = operation === "finalize" ? (legacy.result as ControlResource) : undefined;
     const now = this.store.now().getTime();
     const existingUpload = readUploadRow(this.store, targetId);
-    // An unflagged imported pre-SQL upload whose SQL row was pruned must never resurrect as open.
-    if (operation === "create" && !existingUpload && isRetiredLegacyUpload(this.store, targetId))
+    if (!existingUpload && isRetiredLegacyUpload(this.store, targetId)) return undefined;
+    // A pre-SQL `create` receipt whose `upload` row is absent was already finalized before
+    // SQL store creation (`meta['created_at']`) and carries no `resourceId`. Without a linked
+    // upload row, `status()`/`write()` always 404, and unrelated commands or resources cannot
+    // prove custody for this key. Bound unadopted pre-migration `model` create replay in O(1)
+    // to 24h after SQL store creation (only when request digests match so a mismatched model
+    // retry cannot take over a live ordinary attachment key); `finalize` proves exact custody.
+    if (
+      operation === "create" &&
+      !existingUpload &&
+      legacy.requestDigest === requestDigest &&
+      createRequest?.purpose === "model" &&
+      this.unlinkedLegacyCreateExpired(now)
+    ) {
+      runMutation(this.store, (tx) => recordRetiredLegacyUploadsInTx(tx, { recent: [targetId] }));
       return undefined;
+    }
     // Metadata or model age guards SQL cleanup, so a legacy JSON file cannot resurrect a retired binding.
     if (
-      this.targetExpired(targetId) ||
+      (existingUpload !== undefined && this.targetExpired(targetId)) ||
       (resource &&
         !(resource.purpose === "model" && this.commandReferencesResource(resource.resourceId)) &&
-        expired(
-          readResourceRow(this.store, resource.resourceId),
-          now,
-          existingUpload ? undefined : resource,
-        ))
+        expired(readResourceRow(this.store, resource.resourceId), now, resource))
     )
       return undefined;
     const binding: IdempotencyBinding = {
@@ -244,6 +282,7 @@ export class UploadBindings {
           finalizeSha: null,
           resourceId: resource.resourceId,
           legacy: true,
+          legacyResourceCreatedAt: resource.createdAt,
         });
         tx.changes.uploadChanged(targetId);
       } else if (currentUpload && !currentUpload.legacy) {
@@ -256,21 +295,18 @@ export class UploadBindings {
   }
 
   /**
-   * Delete the bindings of expired targets. Metadata rows remain so the point
-   * fallback applies this same lifetime forever.
+   * Sweep upload bindings past the 30-day window. Native SQL `purpose='model'`
+   * upload, resource and binding rows are already reclaimed at 24 hours by
+   * `pruneModelUploads`, and `lookup()` enforces the exact 24-hour (`model`) or
+   * 30-day (ordinary) post-settlement lifetime on every point read; this scan
+   * reclaims ordinary bindings and any adopted historical bindings past 30 days
+   * without touching `upload` or `resource` for younger bindings (`#683`).
    *
-   * One scan walks every upload binding in key order. A synchronous step reads
-   * one window of rows or settles one batch of targets, then yields to
-   * admission, so the scan's longest hold of the event loop is one such step
-   * whatever the store holds. A target is confirmed by the test `lookup()`
-   * applies, in the same step that deletes it. The signal ends the scan after
-   * its current step; what it had not settled is found again by the next scan,
-   * which starts from the first key. A scan that reached the last key is not
-   * repeated before the regular age revisit: expiry depends on age alone, so
-   * the pass that follows a truncated one a second later has nothing new to
-   * find. `lookup()` applies the exact lifetime on every read; the scan only
-   * reclaims rows, and a binding created inside the lifetime (a legacy receipt
-   * adopted after its resource's release) waits for a later scan.
+   * One scan walks every upload binding in key order. Each synchronous step
+   * (measured under `prune.terminal`) reads one window of rows or settles one
+   * batch of targets, then yields to admission, so the scan's longest hold of
+   * the event loop is one such step whatever the store holds. A scan that
+   * reached the last key is not repeated before `RETENTION_AGE_REVISIT_MS`.
    */
   async prune(input: UploadBindingPrune = {}): Promise<UploadBindingScan> {
     const interrupted = () => input.signal?.aborted === true;
@@ -283,32 +319,37 @@ export class UploadBindings {
     if (interrupted()) return { removed: 0, interrupted: true };
     const window = input.window ?? RETENTION_ROW_WINDOW;
     const batch = input.batch ?? UPLOAD_BINDING_PRUNE_BATCH;
-    const ordinaryCutoff = new Date(now - UPLOAD_BINDING_RETENTION_MS).toISOString();
-    const modelCutoff = new Date(now - MODEL_UPLOAD_BINDING_RETENTION_MS).toISOString();
+    const cutoff = new Date(now - UPLOAD_BINDING_RETENTION_MS).toISOString();
     const windowEnd = this.store.prepare(UPLOAD_BINDING_WINDOW_END_SQL);
     const candidates = this.store.prepare(UPLOAD_BINDING_WINDOW_SQL);
     // Targets SQL selected that no transaction has settled yet.
     const pending = new Set<string>();
     let removed = 0;
-    const settle = () => {
-      const targets = [...pending].slice(0, batch);
-      const confirmed = targets.filter((id) => this.targetExpired(id));
-      if (confirmed.length)
-        removed += runMutation(this.store, (tx) =>
-          confirmed.reduce((n, id) => n + deleteTargetIdempotencyInTx(tx, "upload", 0, id), 0),
-        );
-      for (const id of targets) pending.delete(id);
-    };
+    const measureStep = <T>(body: () => T): T =>
+      measureWork("prune.terminal", () => measureSync("prune.terminal", body));
+    const settle = () =>
+      measureStep(() => {
+        const targets = [...pending].slice(0, batch);
+        const confirmed = targets.filter((id) => this.targetExpired(id));
+        if (confirmed.length)
+          removed += runMutation(this.store, (tx) =>
+            confirmed.reduce((n, id) => n + this.retireExpiredTargetInTx(tx, id), 0),
+          );
+        for (const id of targets) pending.delete(id);
+      });
     let cursor = "";
     while (!interrupted()) {
-      const end = (windowEnd.get(cursor, window) as { k: string | null }).k;
-      if (end !== null) {
-        for (const row of candidates.all(cursor, end, ordinaryCutoff, modelCutoff) as Array<{
-          target_id: string;
-        }>)
-          pending.add(row.target_id);
-        cursor = end;
-      }
+      const end = measureStep(() => {
+        const nextEnd = (windowEnd.get(cursor, window) as { k: string | null }).k;
+        if (nextEnd !== null) {
+          for (const row of candidates.all(cursor, nextEnd, cutoff) as Array<{
+            target_id: string;
+          }>)
+            pending.add(row.target_id);
+          cursor = nextEnd;
+        }
+        return nextEnd;
+      });
       // A full batch settles before the next read; the rest settles after the last key.
       while (pending.size >= batch || (end === null && pending.size > 0)) {
         await yieldToAdmission();
@@ -331,13 +372,86 @@ export class UploadBindings {
     return Number(row.referenced) === 1;
   }
 
-  private targetExpired(id: string): boolean {
+  private retireExpiredTargetInTx(tx: MutationContext, targetId: string): number {
+    const deleted = deleteTargetIdempotencyInTx(tx, "upload", 0, targetId);
+    const upload = readUploadRow(tx, targetId);
+    if (
+      upload &&
+      upload.state === "published" &&
+      !upload.finalization &&
+      upload.resourceId &&
+      upload.request.purpose === "model" &&
+      !readResourceRow(tx, upload.resourceId)
+    ) {
+      tx.prepare("DELETE FROM upload WHERE id = ?").run(targetId);
+      tx.changes.uploadChanged(targetId);
+      const hasDescriptor = existsSync(
+        join(this.store.paths.resourceStore, "uploads", `${targetId}.json`),
+      );
+      recordRetiredLegacyUploadsInTx(
+        tx,
+        hasDescriptor ? { pinned: [targetId] } : { recent: [targetId] },
+      );
+    }
+    return deleted;
+  }
+
+  private unlinkedLegacyCreateExpired(now: number, bindingCreatedAt?: string): boolean {
+    const storeCreated = (
+      this.store.prepare("SELECT value FROM meta WHERE key='created_at'").get() as
+        { value: string } | undefined
+    )?.value;
+    const stamps = [storeCreated, bindingCreatedAt]
+      .map((s) => (s ? Date.parse(s) : Number.NaN))
+      .filter(Number.isFinite);
+    if (stamps.length === 0) return false;
+    return now - Math.min(...stamps) >= MODEL_UPLOAD_BINDING_RETENTION_MS;
+  }
+
+  private syntheticFinalizeCreatedAt(uploadId: string): string | undefined {
+    const row = this.store
+      .prepare(
+        `SELECT min(coalesce(json_extract(CAST(result AS TEXT), '$.createdAt'), created_at)) AS ts
+           FROM idempotency
+           WHERE target_id = ? AND owner = 'upload' AND pid = 0 AND operation = 'finalize'`,
+      )
+      .get(uploadId) as { ts: string | null } | undefined;
+    return row?.ts ?? undefined;
+  }
+
+  private targetExpired(
+    id: string,
+    ctx?: { operation: string; createdAt: string; createRequest?: ControlUploadCreateRequest },
+  ): boolean {
+    const now = this.store.now().getTime();
     const upload = readUploadRow(this.store, id);
-    if (!upload?.resourceId) return false;
+    if (!upload) {
+      if (isRetiredLegacyUpload(this.store, id)) return true;
+      if (ctx?.operation === "create" && ctx.createRequest?.purpose === "model")
+        return this.unlinkedLegacyCreateExpired(now, ctx.createdAt);
+      if (ctx === undefined) {
+        const oldest = this.store
+          .prepare(
+            "SELECT min(created_at) AS ts FROM idempotency WHERE target_id = ? AND owner = 'upload' AND pid = 0",
+          )
+          .get(id) as { ts: string | null } | undefined;
+        const stamp = oldest?.ts ? Date.parse(oldest.ts) : Number.NaN;
+        return Number.isFinite(stamp) && now - stamp >= UPLOAD_BINDING_RETENTION_MS;
+      }
+      return false;
+    }
+    if (!upload.resourceId) return false;
     const resourceRow = readResourceRow(this.store, upload.resourceId);
     const isModel = upload.request.purpose === "model" || resourceRow?.resource.purpose === "model";
     if (isModel && this.commandReferencesResource(upload.resourceId)) return false;
-    return expired(resourceRow, this.store.now().getTime());
+    if (!resourceRow && upload.state === "published" && !upload.finalization) {
+      if (!isModel) return false;
+      const createdAt = upload.legacyResourceCreatedAt ?? this.syntheticFinalizeCreatedAt(id);
+      if (!createdAt) return true;
+      const stamp = Date.parse(createdAt);
+      return !Number.isFinite(stamp) || now - stamp >= MODEL_UPLOAD_BINDING_RETENTION_MS;
+    }
+    return expired(resourceRow, now);
   }
   private readLegacy(
     operation: LegacyUploadBinding["operation"],

@@ -79,9 +79,7 @@ export interface DaemonOptions extends RuntimeReplacementAuthority {
   maxHistory?: number;
   idempotencyRetentionMs?: number;
   now?: () => Date;
-  /** Called when a job reaches a terminal state (any path) with its runId —
-   * used to drop pending interactions so a dead run never advertises
-   * waiting_on_user. */
+  /** Drop pending interactions on any terminal state so dead runs never advertise waiting_on_user. */
   onRunTerminal?: (runId: string, threadId?: string) => void;
   /** Best-effort observer after a durable terminal; it must not throw. */
   onCommandTerminal?: (record: JobRecord) => void;
@@ -116,11 +114,12 @@ export class DaemonServer {
   private readonly activeTasks = new Set<Promise<void>>();
   private readonly taskFailures: unknown[] = [];
   private readonly commands: CommandBackend;
-  private readonly pruneCoalescer = new TerminalPruneCoalescer(
-    () => this.pruneHistory(),
-    () => this.stopping || servingModeOf(this.opts.servingMode) !== "normal",
-    (error) => this.opts.onMaintenanceError?.(error),
-  );
+  private readonly pruneCoalescer = new TerminalPruneCoalescer(() => this.pruneHistory(), {
+    isRecoveryOnly: () => servingModeOf(this.opts.servingMode) !== "normal",
+    isStopping: () => this.stopping,
+    hasMoreBacklog: () => this.commands.hasMoreBacklog?.() === true,
+    onError: (error) => this.opts.onMaintenanceError?.(error),
+  });
   readonly deferred: DeferredMessages;
   private get active(): number {
     return this.activeJobs.size;
@@ -178,9 +177,7 @@ export class DaemonServer {
   }
 
   private async startOnce(): Promise<void> {
-    // A named pipe is not a filesystem entry: existence IS liveness (it
-    // vanishes with its owning server), so the alive probe alone decides, and
-    // the stale-file unlink/chmod below has nothing to act on.
+    // Named pipes exist iff live; only Unix socket files need stale-path cleanup.
     const pipeEndpoint = isWindowsPipePath(this.opts.socketPath);
     if (
       (pipeEndpoint || pathExists(this.opts.socketPath)) &&
@@ -469,6 +466,10 @@ export class DaemonServer {
     );
     for (const id of removed) this.cancelled.delete(id);
     this.deadlines.forgetAll(removed);
+    this.pruneCoalescer.scheduleBacklog();
+  }
+  scheduleBacklogPrune(): void {
+    this.pruneCoalescer.scheduleBacklog();
   }
 
   private getRecord(id: string): JobRecord | undefined {

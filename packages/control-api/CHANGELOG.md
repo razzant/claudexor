@@ -1,5 +1,17 @@
 # @claudexor/control-api
 
+## 6.6.2
+
+### Patch Changes
+
+- Restore the `#683` pre-join age guard in `UPLOAD_BINDING_WINDOW_SQL`, time-bound `pruneHistory` to ~25 ms self-pacing slices with examined-bounded `productCursor` and yielding cold `git-store` selection, prevent unreferenced `blob` deletes from invalidating concurrent retention passes, separate `isRecoveryOnly` from `isStopping` in `TerminalPruneCoalescer`, and complete historical pre-SQL upload replay retirement.
+  - @claudexor/delivery@6.6.2
+  - @claudexor/event-log@6.6.2
+  - @claudexor/schema@6.6.2
+  - @claudexor/secrets@6.6.2
+  - @claudexor/util@6.6.2
+  - @claudexor/workspace@6.6.2
+
 ## 6.6.1
 
 ### Patch Changes
