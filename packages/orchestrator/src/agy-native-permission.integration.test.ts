@@ -239,6 +239,9 @@ describe("AGY native permission at the actual consumer boundary", () => {
         new Set(
           out.events
             .filter((event) => event.type === "harness.event")
+            // Engine-authored status markers (e.g. workspace.release_started)
+            // carry released_attempt_id instead of adapter identity fields.
+            .filter((event) => event.payload["source"] !== "claudexor")
             .map((event) => event.payload["attempt_id"]),
         ),
       ).toEqual(new Set(["a01"]));
