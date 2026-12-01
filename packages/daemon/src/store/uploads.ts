@@ -90,6 +90,8 @@ export class SqlUploads {
     private readonly store: EngineStore,
     private readonly defer: (work: Promise<unknown>) => void,
   ) {
+    // Touch the upload table B-tree rootpage in O(1) without scanning rows so corrupt stores fail open().
+    this.store.prepare("SELECT state FROM upload NOT INDEXED LIMIT 1").get();
     this.bindings = new UploadBindings(store);
   }
 

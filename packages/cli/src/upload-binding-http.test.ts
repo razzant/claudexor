@@ -406,10 +406,11 @@ describe("legacy upload bindings through the daemon HTTP resource owner", () => 
       originalFinalize = fs.readFileSync(finalizeFile);
     fs.writeFileSync(createFile, "{sentinel");
     fs.writeFileSync(finalizeFile, "{sentinel");
-    clock = released + 30 * DAY - 1;
+    // Standalone model-purpose upload bindings expire 24 hours after release (INV-064).
+    clock = released + DAY - 1;
     expect(await s.create("life-create")).toMatchObject({ status: 201, body: created });
     expect(await s.finalize(id, "life-finalize")).toMatchObject({ status: 201, body: resource });
-    clock = released + 30 * DAY;
+    clock = released + DAY;
     const base = s.facts();
     expectRefusal(await s.create("life-create"), root, "create", "life-create", "invalid");
     // Not zero writes: the expired target's SQL bindings were already removed.

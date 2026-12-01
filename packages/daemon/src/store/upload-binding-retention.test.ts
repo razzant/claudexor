@@ -286,8 +286,8 @@ describe("upload binding retention and legacy point replay", () => {
     );
     expect(bindings(f)).toBe(0);
 
-    // Seed an interrupted `uploading` row and verify `new SqlUploads` runs zero `upload` queries at boot,
-    // then lazily normalizes `uploading -> open` on addressed access without touching an active stream.
+    // Seed an interrupted `uploading` row and verify `new SqlUploads` runs only the O(1) LIMIT 1 rootpage probe
+    // (leaving open/uploading rows unmutated at boot), then lazily normalizes `uploading -> open` on addressed access.
     const crashed = f.resources.create(uploadRequest, "crashed-stream");
     const crashedRow = readUploadRow(f.store, crashed.uploadId)!;
     runMutation(f.store, (tx) =>
@@ -303,8 +303,14 @@ describe("upload binding retention and legacy point replay", () => {
       return origPrepare(sql);
     });
     const booted = new SqlUploads(f.store, () => {});
-    expect(preparedSql.filter((sql) => /\bupload\b/i.test(sql))).toEqual([]);
+    expect(preparedSql.filter((sql) => /\bupload\b/i.test(sql))).toEqual([
+      "SELECT state FROM upload NOT INDEXED LIMIT 1",
+    ]);
     spy.mockRestore();
+    expect(readUploadRow(f.store, crashed.uploadId)?.status).toMatchObject({
+      state: "uploading",
+      receivedBytes: 3,
+    });
     expect(booted.status(crashed.uploadId)).toMatchObject({ state: "open", receivedBytes: 0 });
   });
 
