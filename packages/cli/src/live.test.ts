@@ -131,6 +131,30 @@ describe("claudexor follow", () => {
     );
   });
 
+  it("renders the release-started engine status as a dated fact about the released slot (#794)", () => {
+    const frame = (releasedAttemptId: string) => ({
+      type: "harness.event",
+      payload: {
+        type: "status",
+        source: "claudexor",
+        phase: "workspace.release_started",
+        released_attempt_id: releasedAttemptId,
+        envelope_id: "env-1",
+        title: "workspace release started",
+        text: "cleanup of this slot's temporary environment started",
+      },
+    });
+    // The bracket id is the released envelope's slot, never a harness attempt
+    // history row — the same shape covers a candidate attempt and the
+    // synthesis/convergence slot.
+    expect(formatRunEventLine(frame("a01"))).toBe(
+      "[a01] claudexor: cleanup of this slot's temporary environment started",
+    );
+    expect(formatRunEventLine(frame("synth"))).toBe(
+      "[synth] claudexor: cleanup of this slot's temporary environment started",
+    );
+  });
+
   it("renders deadline and operator cancellation from canonical terminal facts", () => {
     expect(
       formatRunEventLine({

@@ -31,6 +31,28 @@ export function validateBatteryTaskIdentity({ job, task, taskSchema }) {
   return { valid: true, reason: null, task: parsed.data };
 }
 
+/** The exact payload key set the engine's releaseEnvelope emits for the
+ * workspace release marker (#794). A frame carrying precisely these keys —
+ * and nothing else — is daemon bookkeeping; any other key set is adapter
+ * evidence and faces the full harness validation. */
+const ENGINE_STATUS_FRAME_KEYS = [
+  "type",
+  "source",
+  "phase",
+  "released_attempt_id",
+  "envelope_id",
+  "title",
+  "text",
+];
+
+function isEngineStatusFramePayload(payload) {
+  const keys = Object.keys(payload);
+  return (
+    keys.length === ENGINE_STATUS_FRAME_KEYS.length &&
+    ENGINE_STATUS_FRAME_KEYS.every((key) => key in payload)
+  );
+}
+
 export function validateBatteryRunArtifacts({
   job,
   task,
@@ -64,7 +86,30 @@ export function validateBatteryRunArtifacts({
     if (event.run_id !== job.runId || event.task_id !== task.task_id) {
       return { valid: false, reason: "artifact_identity_mismatch" };
     }
-    if (event.type === "harness.started" || event.type === "harness.event") {
+    // Exactly one engine status frame is daemon bookkeeping, not adapter
+    // evidence: the workspace release marker (#794) in the shape releaseEnvelope
+    // emits — the fixed phase, the slot named only by released_attempt_id
+    // with its envelope, and NO adapter field. The marker's payload carries
+    // exactly the seven keys the engine emits; any extra key (tool, usage,
+    // credential_route, an adapter identity…) or any missing one makes the
+    // frame adapter evidence again, passing the full validation below. The
+    // shared run/task identity checks above still apply to every frame.
+    const engineStatusFrame =
+      event.type === "harness.event" &&
+      event.payload.type === "status" &&
+      event.payload.source === "claudexor" &&
+      event.payload.phase === "workspace.release_started" &&
+      typeof event.payload.released_attempt_id === "string" &&
+      event.payload.released_attempt_id.length > 0 &&
+      typeof event.payload.envelope_id === "string" &&
+      event.payload.envelope_id.length > 0 &&
+      typeof event.payload.title === "string" &&
+      typeof event.payload.text === "string" &&
+      isEngineStatusFramePayload(event.payload);
+    if (
+      event.type === "harness.started" ||
+      (event.type === "harness.event" && !engineStatusFrame)
+    ) {
       if (
         typeof event.payload.harness_id !== "string" ||
         event.payload.harness_id.length === 0 ||
@@ -74,7 +119,11 @@ export function validateBatteryRunArtifacts({
         return { valid: false, reason: "run_events_missing_or_malformed" };
       }
     }
-    if (event.type === "harness.event" && !harnessEventSchema.safeParse(event.payload).success) {
+    if (
+      event.type === "harness.event" &&
+      !engineStatusFrame &&
+      !harnessEventSchema.safeParse(event.payload).success
+    ) {
       return { valid: false, reason: "run_events_missing_or_malformed" };
     }
     events.push(event);

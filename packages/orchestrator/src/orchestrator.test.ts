@@ -1139,6 +1139,12 @@ describe("Orchestrator", () => {
     });
 
     expectBudgetSplit(res.runDir, 0.75, 2.25);
+    // The failed synth candidate's envelope went through the engine's release
+    // disclosure (#794): the marker names the synth slot, so a bare dispose
+    // (no marker) would fail here.
+    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
+    expect(events).toContain('"phase":"workspace.release_started"');
+    expect(events).toContain('"released_attempt_id":"synth"');
   }, 30_000);
 
   it("preserves mixed-route settlement when continuation persistence fails", async () => {
@@ -12490,6 +12496,12 @@ describe("Orchestrator", () => {
       expect(existsSync(join(dir, "task.txt"))).toBe(true);
       // No scoped envelope leaks after dispose.
       expect(existsSync(join(dir, ".claudexor", "workspaces", res.taskId, "converge"))).toBe(false);
+      // The converge envelope was released through the engine's disclosure
+      // (#794): the marker names the converge slot, so a bare dispose (no
+      // marker) would fail here.
+      const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
+      expect(events).toContain('"phase":"workspace.release_started"');
+      expect(events).toContain('"released_attempt_id":"converge"');
     } finally {
       delete process.env.CLAUDEXOR_CONFIG_DIR;
     }

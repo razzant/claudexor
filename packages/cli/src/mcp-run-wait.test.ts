@@ -509,6 +509,41 @@ describe("bounded durable run observation", () => {
     });
   });
 
+  it("delivers the engine's release-started status to a waiting client; the envelope parses on the established vocabulary (#794)", async () => {
+    const status = {
+      ...event(11),
+      type: "harness.event",
+      payload: {
+        type: "status",
+        source: "claudexor",
+        phase: "workspace.release_started",
+        released_attempt_id: "a01",
+        envelope_id: "env-1",
+        title: "workspace release started",
+        text: "cleanup of this slot's temporary environment started",
+      },
+    };
+    fixture([`id: 11\r\nevent: harness.event\r\ndata: ${JSON.stringify(status)}\r\n\r\n`]);
+    const result = await runWaitQuery({ runId: "run-1", afterSeq: 10, wake: "event" });
+    // The start fact reaches the waiting client like any other event: the run is
+    // still running, and the line claims a start, never a completion.
+    expect(result).toMatchObject({
+      wakeReason: "events",
+      nextSeq: 11,
+      status: "running",
+      events: [
+        {
+          seq: 11,
+          event: {
+            type: "harness.event",
+            payload: { type: "status", source: "claudexor", phase: "workspace.release_started" },
+          },
+        },
+      ],
+    });
+    expect(McpRunWaitResult.safeParse(result).success).toBe(true);
+  });
+
   it("resumes a bounded prefix without skipping the unreturned tail", async () => {
     fixture([frame(7) + frame(10) + frame(20)]);
     const first = await runWaitQuery({ runId: "run-1", maxEvents: 1 });

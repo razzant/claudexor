@@ -6228,8 +6228,26 @@ the run timeline and a CLI follow line, while the run outcome stands, nothing is
 retried and the tree may remain. A diagnostic that cannot be written changes
 nothing, and a journal failure after the envelope was kept is the run's own, never a
 failed settlement. Settlement starts once the run directory's lines have settled; a
-line lost before it leaves custody to the failure net. MCP run detail carries no
-timeline, so it does not show this event.
+line lost before it leaves custody to the failure net.
+A disposal that acts first discloses a best-effort `harness.event` status line
+— the engine's own marker, `source: claudexor` and
+`phase: workspace.release_started`, the slot named only by
+`released_attempt_id` with its `envelope_id` — emitted from inside the release
+after the kept/no-op choice, so a kept envelope's no-op disposal announces
+nothing. The settle's moment decides what a Stop can still do. A non-custodial
+settle (`kept.settle`) publishes the marker while the run still owns
+arbitration and `output.ready`, where a Stop still cancels the run; the
+synthesis and convergence `finally` blocks publish it the same way for their
+own envelope slots, where `released_attempt_id` names the slot (`synth` or
+`converge`), never an adapter attempt history row; the
+custodial settle (`settleCandidateEnvelope`) publishes it after the verdict is
+frozen, right before `commitDeferredTerminal`, where a cancel may still be
+accepted but no longer changes the run's recorded outcome — the marker is a
+dated fact about the cleanup's start, never a promise of what a Stop would
+do. MCP `claudexor_run_wait` and CLI `follow` deliver it to a waiting client
+like any other journal event, as recorded and without guaranteed delay; run
+detail (MCP `claudexor_run_result`) carries no timeline, so it does not
+appear there.
 Route-scoped auth that Claudexor
 itself seeds in that home (the Codex API-key `auth.json`, the Claude Keychain
 bridge link) is removed when it is kept; the adapters re-create it on the next

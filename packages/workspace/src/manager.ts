@@ -299,8 +299,12 @@ export class WorkspaceManager {
     this.keptArtifactDirectories.add(env.id);
   }
 
-  async dispose(env: WorkspaceEnvelope): Promise<void> {
+  async dispose(env: WorkspaceEnvelope, onReleaseStarted?: () => void): Promise<void> {
+    // The release's own kept/no-op choice: an envelope kept past disposal (for
+    // continuation or as the only copy of candidate bytes) is left on disk, its
+    // release does nothing, and nothing is announced (#794).
     if (this.retainedEnvelopes.has(env.id) || isRetainedEnvelope(env)) return;
+    onReleaseStarted?.();
     // Drop the created-this-run bridge fact so a long-lived manager doesn't
     // accumulate envelope ids (a disposed envelope is never diffed again).
     this.bridgeCreatedEnvelopes.delete(env.id);

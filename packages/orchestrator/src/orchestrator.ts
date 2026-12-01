@@ -4003,7 +4003,7 @@ export class Orchestrator {
             }
           } finally {
             await disposeSaved?.();
-            if (envelope) await wsm.dispose(envelope);
+            if (envelope) await custody.releaseEnvelope(wsm, envelope, log);
           }
         }
       }
@@ -5264,7 +5264,7 @@ export class Orchestrator {
     } catch (error) {
       if (!AC.preparationStopped(error)) throw error; // a stop ends via the cancelled terminal below
     } finally {
-      if (envelope) await wsm.dispose(envelope);
+      if (envelope) await custody.releaseEnvelope(wsm, envelope, log);
     }
 
     // Base terminal AXES (D8) from the convergence loop outcome. Attempts-cap
