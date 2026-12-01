@@ -1,5 +1,13 @@
 # @claudexor/harness-agy
 
+## 6.6.2
+
+### Patch Changes
+
+- @claudexor/core@6.6.2
+- @claudexor/schema@6.6.2
+- @claudexor/util@6.6.2
+
 ## 6.6.1
 
 ### Patch Changes

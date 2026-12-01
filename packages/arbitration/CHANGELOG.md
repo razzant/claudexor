@@ -1,5 +1,11 @@
 # @claudexor/arbitration
 
+## 6.6.2
+
+### Patch Changes
+
+- @claudexor/schema@6.6.2
+
 ## 6.6.1
 
 ### Patch Changes

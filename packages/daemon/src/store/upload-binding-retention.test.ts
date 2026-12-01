@@ -3,8 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as timers from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
-import { hashJson } from "@claudexor/util";
+import { hashJson, processTiming } from "@claudexor/util";
 import { payloadRef, putResourceInTx, readResourceRow } from "./resource-rows.js";
+import { ImportContext } from "./import-context.js";
+import { prepareImportRecords } from "./import-records.js";
+import { prepareImportResources } from "./import-resources.js";
+import { createPartition } from "./partitions.js";
+import { setGlobalGenerationInTx } from "./generations.js";
 import { queryPlan } from "./retention.js";
 import { RETENTION_AGE_REVISIT_MS } from "./retention-pages.js";
 import {
@@ -180,20 +185,22 @@ describe("upload binding retention and legacy point replay", () => {
     expect(f.resources.finalize(first.uploadId, undefined, "finalize")).toEqual(a);
     expect(await f.resources.pruneUploadBindings()).toEqual(finished(0));
     clock += 1;
-    // The finished scan is not due again a millisecond later; a new scanner (a
-    // restarted daemon's) is, and finds the model lifetime over at exactly 24 hours,
-    // while the ordinary managed import binding stays for its full 30 days.
-    expect(await f.resources.pruneUploadBindings()).toEqual(finished(0));
-    expect(await new UploadBindings(f.store).prune()).toEqual(finished(2));
-    expect(bindings(f)).toBe(3); // second (2) + managed-import (1)
+    // UploadBindings.prune() keeps its fast 30-day pre-join guard (#683), while
+    // lookup() enforces exact 24h model expiry on read and pruneModelUploads
+    // sweeps settled model uploads/resources/bindings at 24h.
+    expect(await new UploadBindings(f.store).prune()).toEqual(finished(0));
     expect(f.resources.readModel(payloadRef(b)).toString()).toBe("test");
     expect(f.resources.create(uploadRequest, "create").uploadId).not.toBe(first.uploadId);
     expect(() => f.resources.finalize(first.uploadId, undefined, "finalize")).toThrow(
       /no such upload/,
     );
+    expect(bindings(f)).toBe(4); // newly minted create (1) + second (2) + managed-import (1)
     expect(readResourceRow(f.store, a.resourceId)?.releasedAt).toBe(
       new Date(released).toISOString(),
     );
+    await f.tick();
+    new SqlCommandPruner(f.store, f.blobs).pruneHistory(500, UPLOAD_BINDING_RETENTION_MS, clock);
+    expect(readResourceRow(f.store, a.resourceId)).toBeUndefined();
     clock = released + UPLOAD_BINDING_RETENTION_MS;
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(1)); // managed-import now expires at 30d
   });
@@ -254,7 +261,7 @@ describe("upload binding retention and legacy point replay", () => {
       join(legacyRoot, "idempotency", `${uploadKeyDigest("finalize", "old-finalize")}.json`),
     ]);
     f.resources.releaseModel(payloadRef(resource));
-    clock += MODEL_UPLOAD_BINDING_RETENTION_MS;
+    clock += UPLOAD_BINDING_RETENTION_MS;
     expect(await f.resources.pruneUploadBindings()).toEqual(finished(2));
     // Even after SqlCommandPruner sweeps model uploads, legacy files never resurrect!
     new SqlCommandPruner(f.store, f.blobs).pruneHistory(500, 30 * 86_400_000, clock);
@@ -314,46 +321,241 @@ describe("upload binding retention and legacy point replay", () => {
     expect(booted.status(crashed.uploadId)).toMatchObject({ state: "open", receivedBytes: 0 });
   });
 
-  it("mints a fresh writable upload instead of resurrecting a deleted v6.6.0-imported upload on legacy create replay", async () => {
+  it("mints a fresh writable upload even when v6.6.0 had already adopted the SQL create key before retirement (Astra C1-1a)", async () => {
     const path = root();
     const legacyRoot = join(path, "daemon", "resource-store");
     const old = new FrozenResourceStore(legacyRoot);
-    const legacyOpen = old.create(uploadRequest, "migrated-create-key");
+    const legacyAdopted = old.create(uploadRequest, "v660-adopted-create-key");
+    const legacyUnadopted = old.create(uploadRequest, "migrated-create-key");
     const f = await open(path);
     legacyMarker(f, "present");
 
-    // Simulate a v6.6.0-imported open upload (`legacy` and `sql` both omitted!) finalized under SQL without create replay:
-    runMutation(f.store, (tx) =>
-      putUploadInTx(tx, {
-        request: uploadRequest,
-        status: legacyOpen,
-        state: "open",
-        finalizeSha: null,
-      }),
-    );
-    await f.resources.write(legacyOpen.uploadId, chunks("test"));
-    const resource = f.resources.finalize(legacyOpen.uploadId, undefined, "migrated-finalize-key");
-    await f.tick();
-    f.resources.releaseModel(payloadRef(resource));
+    // Simulate v6.6.0-imported open uploads (`legacy` and `sql` both omitted!), where v6.6.0 ALSO
+    // replayed and adopted `v660-adopted-create-key` into SQL `idempotency` without setting `legacy: true`!
+    for (const st of [legacyAdopted, legacyUnadopted]) {
+      runMutation(f.store, (tx) =>
+        putUploadInTx(tx, {
+          request: uploadRequest,
+          status: st,
+          state: "open",
+          finalizeSha: null,
+        }),
+      );
+    }
+    // Simulate v6.6.0's legacy create lookup: inserts SQL idempotency binding while leaving upload unflagged!
+    f.store.transaction(() => {
+      f.store
+        .prepare(
+          `INSERT INTO idempotency(owner,pid,key_digest,operation,request_digest,target_id,result,created_at)
+           VALUES('upload',0,?,'create',?,?,?,?)`,
+        )
+        .run(
+          uploadKeyDigest("create", "v660-adopted-create-key"),
+          hashJson(uploadRequest),
+          legacyAdopted.uploadId,
+          Buffer.from(JSON.stringify(legacyAdopted)),
+          new Date(clock).toISOString(),
+        );
+    });
+
+    for (const [st, finKey] of [
+      [legacyAdopted, "v660-adopted-finalize-key"],
+      [legacyUnadopted, "migrated-finalize-key"],
+    ] as const) {
+      await f.resources.write(st.uploadId, chunks("test"));
+      const resource = f.resources.finalize(st.uploadId, undefined, finKey);
+      await f.tick();
+      f.resources.releaseModel(payloadRef(resource));
+    }
 
     clock += MODEL_UPLOAD_BINDING_RETENTION_MS + 1;
     new SqlCommandPruner(f.store, f.blobs).pruneHistory(500, 30 * 86_400_000, clock);
-    expect(readUploadRow(f.store, legacyOpen.uploadId)).toBeUndefined();
-    expect(readResourceRow(f.store, resource.resourceId)).toBeUndefined();
+    expect(readUploadRow(f.store, legacyAdopted.uploadId)).toBeUndefined();
+    expect(readUploadRow(f.store, legacyUnadopted.uploadId)).toBeUndefined();
 
-    // Replay the original pre-SQL `create` Idempotency-Key: must mint a NEW open, writable upload!
-    const fresh = f.resources.create(uploadRequest, "migrated-create-key");
-    expect(fresh.uploadId).not.toBe(legacyOpen.uploadId);
-    expect(fresh.state).toBe("open");
-    await expect(f.resources.write(fresh.uploadId, chunks("test"))).resolves.toMatchObject({
-      uploadId: fresh.uploadId,
-      state: "uploaded",
+    // Replay BOTH original pre-SQL `create` keys: BOTH must mint NEW open, writable uploads!
+    for (const [key, oldId] of [
+      ["v660-adopted-create-key", legacyAdopted.uploadId],
+      ["migrated-create-key", legacyUnadopted.uploadId],
+    ] as const) {
+      const fresh = f.resources.create(uploadRequest, key);
+      expect(fresh.uploadId).not.toBe(oldId);
+      expect(fresh.state).toBe("open");
+      expect(f.resources.status(fresh.uploadId)).toMatchObject({
+        uploadId: fresh.uploadId,
+        state: "open",
+      });
+      await expect(f.resources.write(fresh.uploadId, chunks("test"))).resolves.toMatchObject({
+        uploadId: fresh.uploadId,
+        state: "uploaded",
+      });
+      expect(
+        f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?").get(oldId),
+      ).toEqual({ n: 0 });
+    }
+  });
+
+  it("replays descriptor-free pre-SQL create/finalize during command custody and expires both cleanly when the command retires (Astra C1-1b & C1-2)", async () => {
+    const path = root();
+    const legacyRoot = join(path, "daemon", "resource-store");
+    const old = new FrozenResourceStore(legacyRoot);
+    // Pair A: replayed DURING command custody, then retired.
+    const custCreate = old.create(uploadRequest, "custody-create");
+    await old.write(custCreate.uploadId, chunks("test"));
+    const custRes = old.finalize(custCreate.uploadId, undefined, "custody-finalize");
+    old.releaseModel(payloadRef(custRes));
+    // Pair B: first replayed ONLY AFTER command retirement.
+    const postCreate = old.create(uploadRequest, "post-retire-create");
+    await old.write(postCreate.uploadId, chunks("test"));
+    const postRes = old.finalize(postCreate.uploadId, undefined, "post-retire-finalize");
+    old.releaseModel(payloadRef(postRes));
+
+    // Align simulated clock after FrozenResourceStore's real-wall-clock resource.createdAt!
+    const day1 = Math.max(Date.parse(custRes.createdAt), Date.parse(postRes.createdAt)) + 1_000;
+    const day5 = day1 + 4 * 86_400_000;
+    const day31 = day1 + 30 * 86_400_000;
+    clock = day1;
+
+    const f = await open(path);
+    const sqlCtx = new ImportContext(f.store.db, f.store.paths.blobs);
+    const preparedRes = prepareImportResources(legacyRoot);
+    const importReceipt = sqlCtx.transaction(() => preparedRes.apply(sqlCtx));
+    expect(importReceipt).toMatchObject({
+      uploads: 0,
+      resources: 0,
+      legacyIdempotency: "present",
     });
-    expect(
-      f.store
-        .prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?")
-        .get(legacyOpen.uploadId),
-    ).toEqual({ n: 0 });
+
+    const pid = f.store.transaction(() => {
+      const g = createPartition(f.store, "global");
+      setGlobalGenerationInTx(f.store, g.pid);
+      return g.pid;
+    });
+    const day1Iso = new Date(day1).toISOString();
+    const day5Iso = new Date(day5).toISOString();
+    const day31Iso = new Date(day31).toISOString();
+    const frameBase = {
+      partition: "global",
+      epoch: "e",
+      previousFrameHash: "0",
+      frameHash: "1",
+      byteOffset: 0,
+    };
+    const respRef = {
+      resourceId: "res-resp-gone",
+      sha256: `sha256:${"b".repeat(64)}`,
+      sizeBytes: 12,
+    };
+    const mkFrames = (seqStart: number, cmdId: string, reqRes: typeof custRes) => [
+      {
+        ...frameBase,
+        seq: seqStart,
+        time: day1Iso,
+        type: "command.accepted" as const,
+        payload: {
+          keyDigest: `kd-${cmdId}`,
+          requestDigest: `rd-${cmdId}`,
+          record: {
+            id: cmdId,
+            state: "queued" as const,
+            createdAt: day1Iso,
+            params: { kind: "model", request: payloadRef(reqRes) },
+          },
+        },
+      },
+      {
+        ...frameBase,
+        seq: seqStart + 1,
+        time: day1Iso,
+        type: "command.updated" as const,
+        payload: {
+          record: {
+            id: cmdId,
+            state: "succeeded" as const,
+            createdAt: day1Iso,
+            finishedAt: day1Iso,
+            result: {
+              lifecycle: "succeeded",
+              dispatch: { state: "response_received", startedAt: day1Iso, route: null },
+              response: { state: "ready", ref: respRef, readyAt: day1Iso, expiresAt: day31Iso },
+              usage: {},
+              cost: null,
+              problem: null,
+            },
+          },
+        },
+      },
+      {
+        ...frameBase,
+        seq: seqStart + 2,
+        time: day5Iso,
+        type: "command.updated" as const,
+        payload: {
+          record: {
+            id: cmdId,
+            state: "succeeded" as const,
+            createdAt: day1Iso,
+            finishedAt: day1Iso,
+            result: {
+              lifecycle: "succeeded",
+              dispatch: { state: "response_received", startedAt: day1Iso, route: null },
+              response: { state: "acknowledged", ref: respRef, releasedAt: day5Iso },
+              usage: {},
+              cost: null,
+              problem: null,
+            },
+          },
+        },
+      },
+    ];
+    const applyBatch = prepareImportRecords(sqlCtx, [
+      ...mkFrames(1, "cmd-custody", custRes),
+      ...mkFrames(4, "cmd-post", postRes),
+    ]);
+    sqlCtx.transaction(() => {
+      applyBatch(pid);
+      sqlCtx.prepare("UPDATE command SET live = 1 WHERE pid = ?").run(pid);
+    });
+
+    // Five minutes after ACK: Pair A replays cleanly during command custody!
+    clock = day5 + 5 * 60_000;
+    expect(f.resources.create(uploadRequest, "custody-create")).toEqual(custCreate);
+    expect(f.resources.finalize(custCreate.uploadId, undefined, "custody-finalize")).toEqual(
+      custRes,
+    );
+    expect(bindings(f)).toBe(2);
+
+    // At ACK + 24h + 1ms: both historical commands retire AND Pair A's adopted SQL bindings disappear!
+    const pruner = new SqlCommandPruner(f.store, f.blobs);
+    clock = day5 + MODEL_UPLOAD_BINDING_RETENTION_MS + 1;
+    expect(pruner.pruneHistory(500, 0, clock).sort()).toEqual(["cmd-custody", "cmd-post"]);
+    expect(bindings(f)).toBe(0);
+
+    // Even 32 days later: finalize on BOTH pairs throws 404 upload_not_found, and create on BOTH pairs
+    // mints a fresh, open, writable upload!
+    clock += 32 * 86_400_000;
+    expect(() => f.resources.finalize(custCreate.uploadId, undefined, "custody-finalize")).toThrow(
+      /no such upload/,
+    );
+    expect(() =>
+      f.resources.finalize(postCreate.uploadId, undefined, "post-retire-finalize"),
+    ).toThrow(/no such upload/);
+
+    for (const [key, oldId] of [
+      ["custody-create", custCreate.uploadId],
+      ["post-retire-create", postCreate.uploadId],
+    ] as const) {
+      const fresh = f.resources.create(uploadRequest, key);
+      expect(fresh.uploadId).not.toBe(oldId);
+      expect(f.resources.status(fresh.uploadId)).toMatchObject({
+        uploadId: fresh.uploadId,
+        state: "open",
+      });
+      await expect(f.resources.write(fresh.uploadId, chunks("test"))).resolves.toMatchObject({
+        uploadId: fresh.uploadId,
+        state: "uploaded",
+      });
+    }
   });
 
   it("keeps pid0 bindings across global quarantine and disables legacy reads when marked absent", async () => {
@@ -415,8 +617,23 @@ describe("upload binding retention and legacy point replay", () => {
       expect(bindings(f)).toBe(before);
       expect(f.store.prepare("SELECT count(*) AS n FROM upload").get()).toEqual({ n: 0 });
     }
+    fs.mkdirSync(f.store.paths.uploads, { recursive: true });
+    fs.writeFileSync(join(f.store.paths.uploads, "upl-legacy.part"), "");
+    runMutation(f.store, (tx) =>
+      putUploadInTx(tx, {
+        request: uploadRequest,
+        status: record.result as any,
+        state: "open",
+        finalizeSha: null,
+        legacy: true,
+      }),
+    );
     fs.writeFileSync(path, JSON.stringify(record));
     expect(f.resources.create(uploadRequest, key).uploadId).toBe("upl-legacy");
+    expect(f.resources.status("upl-legacy")).toMatchObject({
+      uploadId: "upl-legacy",
+      state: "open",
+    });
     expect(bindings(f)).toBe(before + 1);
     // SQL is now authoritative; a corrupt legacy copy cannot overwrite the adopted receipt.
     fs.writeFileSync(path, "{invalid");
@@ -738,11 +955,112 @@ describe("upload binding scan", () => {
         expiresAt: new Date(clock).toISOString(),
       }),
     );
-    clock += MODEL_UPLOAD_BINDING_RETENTION_MS - 1;
+    clock += UPLOAD_BINDING_RETENTION_MS - 1;
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(0));
     clock += 1;
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(2));
     expect(bindings(f)).toBe(0);
+  });
+
+  it("short-circuits >= 5,000 bindings younger than 30 days on i.created_at <= ?3 with zero upload/resource reads in < 50ms (#683, Opus C-1 & m-10)", async () => {
+    const f = await open();
+    // Prove at the VDBE opcode level that `i.created_at > ?3` jumps BEFORE any SeekRowid on upload/resource!
+    const opcodes = f.store.prepare(`EXPLAIN ${UPLOAD_BINDING_WINDOW_SQL}`).all() as Array<{
+      addr: number;
+      opcode: string;
+      p1: number;
+      p2: number;
+      p3: number;
+      comment?: string;
+    }>;
+    const openCursors = new Map<number, number>();
+    for (const op of opcodes) {
+      if (op.opcode === "OpenRead") openCursors.set(op.p1, op.p2);
+    }
+    const idempotencyRoot = Number(
+      (
+        f.store
+          .prepare("SELECT rootpage FROM sqlite_master WHERE type='table' AND name='idempotency'")
+          .get() as { rootpage: number }
+      ).rootpage,
+    );
+    const uploadRoots = new Set(
+      (
+        f.store
+          .prepare("SELECT rootpage FROM sqlite_master WHERE tbl_name='upload' AND rootpage > 0")
+          .all() as Array<{ rootpage: number }>
+      ).map((r) => Number(r.rootpage)),
+    );
+    const cursorI = [...openCursors.entries()].find(([, root]) => root === idempotencyRoot)?.[0];
+    const uploadCursors = new Set(
+      [...openCursors.entries()].filter(([, root]) => uploadRoots.has(root)).map(([c]) => c),
+    );
+    expect(cursorI).toBeDefined();
+    expect(uploadCursors.size).toBeGreaterThan(0);
+    // Column 7 of `idempotency` is `created_at`: it must be read and compared BEFORE any seek on `upload`!
+    const ageCheckAddr = opcodes.find(
+      (op) => op.opcode === "Column" && op.p1 === cursorI && op.p2 === 7,
+    )?.addr;
+    const firstUploadSeekAddr = opcodes.find(
+      (op) =>
+        (op.opcode === "SeekRowid" || op.opcode === "SeekGE" || op.opcode === "IdxRowid") &&
+        uploadCursors.has(op.p1),
+    )?.addr;
+    expect(ageCheckAddr).toBeDefined();
+    expect(firstUploadSeekAddr).toBeDefined();
+    expect(ageCheckAddr!).toBeLessThan(firstUploadSeekAddr!);
+
+    // Seed 5,200 bindings (2,600 model at -2d, 2,600 ordinary at -29d) whose `upload.body` is malformed JSON:
+    // if SQLite touched even ONE `upload` row's `json_extract(CAST(u.body AS TEXT), '$.resourceId')`,
+    // the query would immediately throw `malformed JSON`!
+    const modelCreatedAt = new Date(clock - 2 * 86_400_000).toISOString();
+    const ordCreatedAt = new Date(clock - 29 * 86_400_000).toISOString();
+    f.store.transaction(() => {
+      const insUpload = f.store.prepare(
+        "INSERT INTO upload(id,state,received_bytes,expected_bytes,finalize_sha,body) VALUES(?,'published',4,4,NULL,?)",
+      );
+      const insBinding = f.store.prepare(
+        "INSERT INTO idempotency(owner,pid,key_digest,operation,request_digest,target_id,result,created_at) VALUES('upload',0,?,'create','req',?,NULL,?)",
+      );
+      // Seed at least 1 row in `resource` so SQLite does not short-circuit on an empty `resource` B-tree!
+      f.store
+        .prepare(
+          "INSERT INTO resource(id,purpose,kind,sha256,size_bytes,state,created_at,released_at,body) VALUES('res-anchor','model','file','sha',4,'released',?,?,x'7b7d')",
+        )
+        .run(ordCreatedAt, ordCreatedAt);
+      const poisonBody = Buffer.from("{poison-unreadable-upload-body");
+      for (let i = 0; i < 5_200; i++) {
+        const uplId = `upl-scale-${i}`;
+        insUpload.run(uplId, poisonBody);
+        insBinding.run(
+          `${String(i).padStart(8, "0")}${"a".repeat(56)}`,
+          uplId,
+          i % 2 === 0 ? modelCreatedAt : ordCreatedAt,
+        );
+      }
+    });
+
+    const workBefore =
+      processTiming.facts().work.find((entry) => entry.kind === "prune.terminal")?.lifetime.count ??
+      0;
+    const actual =
+      await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+    vi.mocked(timers.setImmediate).mockImplementation(actual.setImmediate);
+
+    const startMs = performance.now();
+    const scan = await new UploadBindings(f.store).prune();
+    const elapsedMs = performance.now() - startMs;
+
+    expect(scan).toEqual(finished(0));
+    expect(elapsedMs).toBeLessThan(50);
+    const workAfter =
+      processTiming.facts().work.find((entry) => entry.kind === "prune.terminal")?.lifetime.count ??
+      0;
+    expect(workAfter).toBeGreaterThan(workBefore); // Opus m-10: synchronous steps attributed to `prune.terminal`!
+
+    // Positive direction of the poison guard: once bindings pass 30 days, SQLite DOES join `upload` and hits the poison body!
+    clock += UPLOAD_BINDING_RETENTION_MS;
+    await expect(new UploadBindings(f.store).prune()).rejects.toThrow(/malformed JSON/i);
   });
 
   it("leaves a binding younger than the lifetime to a later scan while lookup applies the lifetime", async () => {

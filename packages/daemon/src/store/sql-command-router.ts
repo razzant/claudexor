@@ -112,6 +112,9 @@ export class SqlCommandRouter
   pruneHistory(cap: number, retentionMs: number, now: number): string[] {
     return this.persistence.pruner.pruneHistory(cap, retentionMs, now);
   }
+  hasMoreBacklog(): boolean {
+    return this.persistence.pruner.moreBacklogPending;
+  }
   ledger(generation: Pick<PartitionGeneration, "pid" | "name" | "epoch">): SqlEventLedger {
     return new SqlEventLedger(this.store, this.projects.blobs, generation);
   }

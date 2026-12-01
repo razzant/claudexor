@@ -85,8 +85,17 @@ const MODEL_SETTLED_PREFIXES: readonly SettledPrefix[] = Object.freeze([
 
 export interface ModelReceiptSelection {
   ids: string[];
+  examined: number;
   /** Disposable scan progress across `command_expiry` prefixes; wraps after high-water. */
   next: ModelReceiptCursor;
+}
+
+export function isInitialModelReceiptCursor(cursor: ModelReceiptCursor): boolean {
+  return cursor.prefixIndex === 0 && cursor.afterRowid === 0 && !cursor.afterExpiresAt;
+}
+
+export function isInitialModelUploadCursor(cursor: ModelUploadCursor): boolean {
+  return cursor.afterRowid === 0;
 }
 
 function maxTableRowid(store: EngineStore, table: "command" | "upload"): number | null {
@@ -139,7 +148,8 @@ export function modelReceiptCandidates(
   },
 ): ModelReceiptSelection {
   const batch = input.batch ?? MODEL_RETENTION_BATCH;
-  let remaining = input.window ?? batch;
+  const initialWindow = input.window ?? batch;
+  let remaining = initialWindow;
   const current = input.cursor ?? INITIAL_MODEL_RECEIPT_CURSOR;
   let prefixIndex =
     current.prefixIndex >= 0 && current.prefixIndex < MODEL_SETTLED_PREFIXES.length
@@ -150,7 +160,7 @@ export function modelReceiptCandidates(
   let highWater =
     prefixIndex === 0 && afterRowid === 0 && !afterExpiresAt ? undefined : current.highWater;
   highWater ??= maxTableRowid(store, "command") ?? undefined;
-  if (highWater === undefined) return { ids: [], next: INITIAL_MODEL_RECEIPT_CURSOR };
+  if (highWater === undefined) return { ids: [], examined: 0, next: INITIAL_MODEL_RECEIPT_CURSOR };
 
   const cutoffMs = input.now.getTime() - MODEL_SETTLED_RECEIPT_RETENTION_MS;
   const cutoff = new Date(cutoffMs).toISOString();
@@ -201,7 +211,12 @@ export function modelReceiptCandidates(
         prefixIndex = (prefixIndex + 1) % MODEL_SETTLED_PREFIXES.length;
         afterRowid = 0;
         afterExpiresAt = "";
-        if (prefixIndex === 0) return { ids, next: INITIAL_MODEL_RECEIPT_CURSOR };
+        if (prefixIndex === 0)
+          return {
+            ids,
+            examined: initialWindow - remaining,
+            next: INITIAL_MODEL_RECEIPT_CURSOR,
+          };
       } else {
         break;
       }
@@ -243,7 +258,12 @@ export function modelReceiptCandidates(
         prefixIndex = (prefixIndex + 1) % MODEL_SETTLED_PREFIXES.length;
         afterRowid = 0;
         afterExpiresAt = "";
-        if (prefixIndex === 0) return { ids, next: INITIAL_MODEL_RECEIPT_CURSOR };
+        if (prefixIndex === 0)
+          return {
+            ids,
+            examined: initialWindow - remaining,
+            next: INITIAL_MODEL_RECEIPT_CURSOR,
+          };
       } else {
         break;
       }
@@ -252,6 +272,7 @@ export function modelReceiptCandidates(
 
   return {
     ids,
+    examined: initialWindow - remaining,
     next: {
       prefixIndex,
       afterRowid,
@@ -343,6 +364,139 @@ export function isRetiredLegacyUpload(
   return record.pinned.includes(uploadId) || record.recent.includes(uploadId);
 }
 
+const ADOPTED_DESCRIPTOR_FREE_META_KEY = "adopted_descriptor_free_uploads";
+
+interface AdoptedDescriptorFreeRecord {
+  byResource: Record<string, string>;
+  unlinkedCreates: string[];
+}
+
+function readAdoptedDescriptorFree(
+  sql: Pick<SqlWriteContext, "prepare">,
+): AdoptedDescriptorFreeRecord | undefined {
+  const row = sql
+    .prepare("SELECT value FROM meta WHERE key = ?")
+    .get(ADOPTED_DESCRIPTOR_FREE_META_KEY) as { value: string } | undefined;
+  if (!row) return undefined;
+  try {
+    const parsed = JSON.parse(row.value) as Partial<AdoptedDescriptorFreeRecord>;
+    const byResource: Record<string, string> = {};
+    if (parsed.byResource && typeof parsed.byResource === "object") {
+      for (const [k, v] of Object.entries(parsed.byResource)) {
+        if (typeof v === "string") byResource[k] = v;
+      }
+    }
+    const unlinkedCreates = Array.isArray(parsed.unlinkedCreates)
+      ? parsed.unlinkedCreates.filter((x): x is string => typeof x === "string")
+      : [];
+    return { byResource, unlinkedCreates };
+  } catch {
+    return undefined;
+  }
+}
+
+export function recordAdoptedDescriptorFreeInTx(
+  sql: SqlWriteContext,
+  entry: { uploadId: string; resourceId?: string },
+): void {
+  const current = readAdoptedDescriptorFree(sql) ?? { byResource: {}, unlinkedCreates: [] };
+  if (entry.resourceId) {
+    current.byResource[entry.resourceId] = entry.uploadId;
+    current.unlinkedCreates = current.unlinkedCreates.filter((id) => id !== entry.uploadId);
+  } else if (
+    !Object.values(current.byResource).includes(entry.uploadId) &&
+    !current.unlinkedCreates.includes(entry.uploadId)
+  ) {
+    current.unlinkedCreates = [...current.unlinkedCreates, entry.uploadId].slice(
+      -MAX_SYNTHETIC_RETIRED_LEGACY_UPLOADS,
+    );
+  }
+  sql
+    .prepare(
+      "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .run(ADOPTED_DESCRIPTOR_FREE_META_KEY, JSON.stringify(current));
+}
+
+export function pruneRetiredDescriptorFreeUploadBindingsInTx(
+  sql: SqlWriteContext,
+  retiredResourceIds: readonly string[],
+): void {
+  if (retiredResourceIds.length === 0) return;
+  const current = readAdoptedDescriptorFree(sql);
+  if (!current) return;
+  let dirty = false;
+  const stillReferenced = sql.prepare(`SELECT (
+    EXISTS(SELECT 1 FROM command INDEXED BY command_request_resource
+      WHERE request_resource_id = ?1 AND request_resource_id IS NOT NULL)
+    OR EXISTS(SELECT 1 FROM command INDEXED BY command_response_resource
+      WHERE response_resource_id = ?1 AND response_resource_id IS NOT NULL)
+  ) AS referenced`);
+  const hasResource = sql.prepare("SELECT 1 FROM resource WHERE id = ?");
+
+  const retiredSyntheticIds: string[] = [];
+  for (const resId of new Set(retiredResourceIds)) {
+    const uploadId = current.byResource[resId];
+    if (!uploadId) continue;
+    if (hasResource.get(resId)) continue;
+    const ref = stillReferenced.get(resId) as { referenced: number | bigint };
+    if (Number(ref.referenced) === 1) continue;
+    deleteTargetIdempotencyInTx(sql, "upload", 0, uploadId);
+    sql.prepare("DELETE FROM upload WHERE id = ?").run(uploadId);
+    retiredSyntheticIds.push(uploadId);
+    delete current.byResource[resId];
+    dirty = true;
+  }
+
+  if (current.unlinkedCreates.length > 0) {
+    const anyDescriptorFreeLegacyCmd = sql
+      .prepare(
+        `SELECT 1 FROM command c WHERE c.operation = 'legacy' AND c.live = 1 AND c.kind = 'model'
+           AND ((c.request_resource_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM resource r WHERE r.id = c.request_resource_id))
+             OR (c.response_resource_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM resource r WHERE r.id = c.response_resource_id)))
+           LIMIT 1`,
+      )
+      .get();
+    if (!anyDescriptorFreeLegacyCmd) {
+      const hasUpload = sql.prepare("SELECT 1 FROM upload WHERE id = ?");
+      const surviving: string[] = [];
+      for (const uploadId of current.unlinkedCreates) {
+        if (hasUpload.get(uploadId)) surviving.push(uploadId);
+        else {
+          deleteTargetIdempotencyInTx(sql, "upload", 0, uploadId);
+          retiredSyntheticIds.push(uploadId);
+        }
+      }
+      if (surviving.length !== current.unlinkedCreates.length) {
+        current.unlinkedCreates = surviving;
+        dirty = true;
+      }
+    }
+  }
+
+  if (retiredSyntheticIds.length > 0) {
+    const retired = readRetiredLegacyUploads(sql);
+    const recent = [...new Set([...retired.recent, ...retiredSyntheticIds])].slice(
+      -MAX_SYNTHETIC_RETIRED_LEGACY_UPLOADS,
+    );
+    sql
+      .prepare(
+        "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(RETIRED_LEGACY_UPLOADS_META_KEY, JSON.stringify({ pinned: retired.pinned, recent }));
+  }
+
+  if (dirty) {
+    if (Object.keys(current.byResource).length === 0 && current.unlinkedCreates.length === 0) {
+      sql.prepare("DELETE FROM meta WHERE key = ?").run(ADOPTED_DESCRIPTOR_FREE_META_KEY);
+    } else {
+      sql
+        .prepare("UPDATE meta SET value = ? WHERE key = ?")
+        .run(JSON.stringify(current), ADOPTED_DESCRIPTOR_FREE_META_KEY);
+    }
+  }
+}
+
 export function pruneModelUploads(
   store: EngineStore,
   blobs: BlobFiles,
@@ -352,12 +506,13 @@ export function pruneModelUploads(
     batch?: number;
     log?: (message: string) => void;
   },
-): { removed: number; next: ModelUploadCursor } {
+): { removed: number; examined: number; next: ModelUploadCursor } {
   const batch = input.batch ?? MODEL_UPLOAD_PRUNE_BATCH;
   let afterRowid = input.cursor.afterRowid;
   let highWater = afterRowid === 0 ? undefined : input.cursor.highWater;
   highWater ??= maxTableRowid(store, "upload") ?? undefined;
-  if (highWater === undefined) return { removed: 0, next: INITIAL_MODEL_UPLOAD_CURSOR };
+  if (highWater === undefined)
+    return { removed: 0, examined: 0, next: INITIAL_MODEL_UPLOAD_CURSOR };
 
   const cutoff = new Date(input.now - MODEL_SETTLED_RECEIPT_RETENTION_MS).toISOString();
   const rows = store
@@ -367,7 +522,7 @@ export function pruneModelUploads(
     eligible_upload_id: string | null;
     resource_id: string | null;
   }>;
-  if (rows.length === 0) return { removed: 0, next: INITIAL_MODEL_UPLOAD_CURSOR };
+  if (rows.length === 0) return { removed: 0, examined: 0, next: INITIAL_MODEL_UPLOAD_CURSOR };
 
   const candidates = rows.flatMap((row) =>
     row.eligible_upload_id !== null && row.resource_id !== null
@@ -379,7 +534,7 @@ export function pruneModelUploads(
       ? INITIAL_MODEL_UPLOAD_CURSOR
       : { afterRowid: Number(rows[rows.length - 1]!.retention_rowid), highWater };
 
-  if (candidates.length === 0) return { removed: 0, next };
+  if (candidates.length === 0) return { removed: 0, examined: rows.length, next };
 
   const legacyDirPresent =
     (
@@ -390,11 +545,6 @@ export function pruneModelUploads(
   let removed = 0;
   const released = runMutation(store, (tx) => {
     const confirm = tx.prepare(CONFIRM_MODEL_UPLOAD_SQL);
-    const hasSqlCreateKey = legacyDirPresent
-      ? tx.prepare(
-          "SELECT 1 FROM idempotency INDEXED BY idempotency_target WHERE target_id = ? AND owner = 'upload' AND pid = 0 AND operation = 'create' LIMIT 1",
-        )
-      : null;
     const deleteUpload = tx.prepare("DELETE FROM upload WHERE id = ?");
     const deleteResource = tx.prepare("DELETE FROM resource WHERE id = ?");
     const digests: string[] = [];
@@ -406,11 +556,7 @@ export function pruneModelUploads(
         | { finalize_sha: string | null; is_sql_native: number | bigint; resource_sha: string }
         | undefined;
       if (!confirmed) continue;
-      if (
-        legacyDirPresent &&
-        Number(confirmed.is_sql_native) !== 1 &&
-        !hasSqlCreateKey!.get(uploadId)
-      ) {
+      if (legacyDirPresent && Number(confirmed.is_sql_native) !== 1) {
         if (existsSync(join(store.paths.resourceStore, "uploads", `${uploadId}.json`))) {
           retiredPinned.push(uploadId);
         } else {
@@ -445,5 +591,5 @@ export function pruneModelUploads(
     return digests;
   });
   collectReleasedBodies(store, blobs, released, input.log);
-  return { removed, next };
+  return { removed, examined: rows.length, next };
 }

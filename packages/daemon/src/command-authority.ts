@@ -12,6 +12,7 @@ export interface CommandBackend extends CommandAuthority {
   deferredFor?(id: string): DeferredMessageOwner | undefined;
   readonly queries: CommandQueries;
   pruneHistory(cap: number, retentionMs: number, now: number): string[];
+  hasMoreBacklog?(): boolean;
 }
 
 export function commandStoreForRequest(

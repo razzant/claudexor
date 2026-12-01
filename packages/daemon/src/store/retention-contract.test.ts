@@ -669,4 +669,211 @@ describe("SQL command retention contract", () => {
     expect(pruner.pruneHistory(500, MONTH, NOW + RETENTION_AGE_REVISIT_MS)).toEqual([]);
     expect(envelopeProbes).toBe(15);
   });
+
+  it("bounds examined product rows to <= 100 per call across a 251-exempt prefix + 3 victims without re-reading the prefix (Astra M2)", async () => {
+    const f = await fixture();
+    const pid = f.generations[0]!.pid;
+    const probedIds: string[] = [];
+    const pruner = new SqlCommandPruner(f.store, f.blobs, {
+      retainedEnvelope: (_runDir, runId) => {
+        probedIds.push(runId);
+        return (runId.startsWith("run-exempt-") ? {} : null) as never;
+      },
+    });
+    const makeYoung = (i: number) =>
+      prepareCommandRow(
+        {
+          id: `young-${String(i).padStart(4, "0")}`,
+          state: "succeeded",
+          params: {},
+          createdAt: new Date(NOW - 1_000 + i).toISOString(),
+          finishedAt: new Date(NOW - 1_000 + i).toISOString(),
+        },
+        { pid, live: true, operation: "run.create", clientId: null },
+        (bytes) => f.blobs.prepareBody(bytes),
+      );
+    const rows = [
+      ...Array.from({ length: 251 }, (_, i) =>
+        prepareCommandRow(
+          {
+            id: `exempt-${String(i).padStart(3, "0")}`,
+            state: "succeeded",
+            params: {},
+            runId: `run-exempt-${i}`,
+            runDir: join(f.root, `run-exempt-${i}`),
+            createdAt: new Date(Date.parse(OLD) + i).toISOString(),
+            finishedAt: OLD,
+          },
+          { pid, live: true, operation: "run.create", clientId: null },
+          (bytes) => f.blobs.prepareBody(bytes),
+        ),
+      ),
+      ...Array.from({ length: 3 }, (_, i) =>
+        prepareCommandRow(
+          {
+            id: `victim-${i}`,
+            state: "succeeded",
+            params: {},
+            runId: `run-victim-${i}`,
+            runDir: join(f.root, `run-victim-${i}`),
+            createdAt: new Date(Date.parse(OLD) + 1_000 + i).toISOString(),
+            finishedAt: OLD,
+          },
+          { pid, live: true, operation: "run.create", clientId: null },
+          (bytes) => f.blobs.prepareBody(bytes),
+        ),
+      ),
+      // 247 young rows -> total = 501, so cap = 500 yields excess = 1 (Astra's 1-victim budget!).
+      ...Array.from({ length: 247 }, (_, i) => makeYoung(i)),
+    ];
+    runMutation(f.store, (tx) => {
+      for (const row of rows) applyCommandInTx(tx, row, "accept");
+    });
+
+    // Slice 1: examines 100 exempt rows (0..99), advances productCursor, flags moreBacklogPending!
+    expect(pruner.pruneHistory(500, MONTH, NOW)).toEqual([]);
+    expect(probedIds).toHaveLength(100);
+    expect(pruner.moreBacklogPending).toBe(true);
+
+    // Slice 2: examines 100 exempt rows (100..199), zero re-reads of 0..99!
+    probedIds.length = 0;
+    expect(pruner.pruneHistory(500, MONTH + 0, NOW + 2_000)).toEqual([]);
+    expect(probedIds).toHaveLength(100);
+    expect(probedIds[0]).toBe("run-exempt-100");
+    expect(pruner.moreBacklogPending).toBe(true);
+
+    // Slice 3: examines 51 exempt rows (200..250) + victim-0 (52 <= 100!), removes victim-0!
+    probedIds.length = 0;
+    expect(pruner.pruneHistory(500, MONTH, NOW + 4_000)).toEqual(["victim-0"]);
+    expect(probedIds).toHaveLength(52);
+    expect(probedIds[0]).toBe("run-exempt-200");
+    expect(probedIds[51]).toBe("run-victim-0");
+
+    // Admit 1 new young completion -> excess = 1 again: next call starts right at exempt-250 and visits ONLY victim-1 (1 probe, 0 exempt re-reads)!
+    runMutation(f.store, (tx) => applyCommandInTx(tx, makeYoung(300), "accept"));
+    probedIds.length = 0;
+    expect(pruner.pruneHistory(500, MONTH, NOW + 6_000)).toEqual(["victim-1"]);
+    expect(probedIds).toEqual(["run-victim-1"]);
+
+    // Admit 1 more young completion -> visits ONLY victim-2 (1 probe, 0 exempt re-reads)!
+    runMutation(f.store, (tx) => applyCommandInTx(tx, makeYoung(301), "accept"));
+    probedIds.length = 0;
+    expect(pruner.pruneHistory(500, MONTH, NOW + 8_000)).toEqual(["victim-2"]);
+    expect(probedIds).toEqual(["run-victim-2"]);
+
+    // Admit 1 more young completion -> all aged victims gone, 0 probes until hourly revisit!
+    runMutation(f.store, (tx) => applyCommandInTx(tx, makeYoung(302), "accept"));
+    probedIds.length = 0;
+    expect(pruner.pruneHistory(500, MONTH, NOW + 10_000)).toEqual([]);
+    expect(probedIds).toEqual([]);
+    expect(pruner.moreBacklogPending).toBe(false);
+  });
+
+  it("time-bounds pruneHistory slices to ~25ms and sets moreBacklogPending until model receipts and uploads wrap (Opus M-2)", async () => {
+    const f = await fixture();
+    const pid = f.generations[0]!.pid;
+    let fakePerfMs = 0;
+    const pruner = new SqlCommandPruner(f.store, f.blobs, {
+      maxCallMs: 25,
+      nowPerf: () => {
+        const current = fakePerfMs;
+        fakePerfMs += 15; // Each budget check advances 15ms -> stops after 2 sub-steps (>= 25ms)!
+        return current;
+      },
+    });
+
+    f.store.transaction(() => {
+      const insBlob = f.store.prepare(
+        "INSERT OR IGNORE INTO blob(sha256,size,inline) VALUES(?,2,x'7b7d')",
+      );
+      const insCmd = f.store.prepare(
+        `INSERT INTO command(id,pid,operation,state,created_at,finished_at,summary,params_sha,kind,live,
+           response_state,request_resource_id,response_resource_id)
+         VALUES(?,?,'model.operation.create','succeeded',?,?,x'7b7d',?,'model',1,'acknowledged',?,?)`,
+      );
+      const insRes = f.store.prepare(
+        `INSERT INTO resource(id,purpose,kind,sha256,size_bytes,state,created_at,released_at,body)
+         VALUES(?,'model','file',?,2,'released',?,?,x'7b7d')`,
+      );
+      const insUpl = f.store.prepare(
+        "INSERT INTO upload(id,state,received_bytes,expected_bytes,finalize_sha,body) VALUES(?,'published',2,2,NULL,?)",
+      );
+      for (let i = 0; i < 160; i++) {
+        const reqRes = `req-res-${i}`;
+        const respRes = `resp-res-${i}`;
+        const pSha = `${String(i).padStart(8, "0")}${"1".repeat(56)}`;
+        const rqSha = `${String(i).padStart(8, "0")}${"2".repeat(56)}`;
+        const rsSha = `${String(i).padStart(8, "0")}${"3".repeat(56)}`;
+        insBlob.run(pSha);
+        insBlob.run(rqSha);
+        insBlob.run(rsSha);
+        insRes.run(reqRes, rqSha, OLD, OLD);
+        insRes.run(respRes, rsSha, OLD, OLD);
+        insUpl.run(
+          `upl-rq-${i}`,
+          Buffer.from(
+            JSON.stringify({
+              sql: true,
+              resourceId: reqRes,
+              finalization: {},
+              request: {
+                purpose: "model",
+                kind: "file",
+                mime: "text/plain",
+                name: "a",
+                sizeBytes: 2,
+              },
+              status: {
+                uploadId: `upl-rq-${i}`,
+                state: "uploaded",
+                receivedBytes: 2,
+                expectedBytes: 2,
+              },
+            }),
+          ),
+        );
+        insUpl.run(
+          `upl-rs-${i}`,
+          Buffer.from(
+            JSON.stringify({
+              sql: true,
+              resourceId: respRes,
+              finalization: {},
+              request: {
+                purpose: "model",
+                kind: "file",
+                mime: "text/plain",
+                name: "b",
+                sizeBytes: 2,
+              },
+              status: {
+                uploadId: `upl-rs-${i}`,
+                state: "uploaded",
+                receivedBytes: 2,
+                expectedBytes: 2,
+              },
+            }),
+          ),
+        );
+        insCmd.run(`m-${i}`, pid, OLD, OLD, pSha, reqRes, respRes);
+      }
+    });
+
+    const firstBatch = pruner.pruneHistory(500, MONTH, NOW);
+    // Stopped at the 25ms budget after 1 receipt slice (25 receipts < 100)!
+    expect(firstBatch.length).toBe(25);
+    expect(pruner.moreBacklogPending).toBe(true);
+
+    const allRemoved = [...firstBatch];
+    let guard = 0;
+    while (pruner.moreBacklogPending && guard < 30) {
+      guard += 1;
+      allRemoved.push(...pruner.pruneHistory(500, MONTH, NOW));
+    }
+    expect(pruner.moreBacklogPending).toBe(false);
+    expect(allRemoved).toHaveLength(160);
+    expect(f.store.prepare("SELECT count(*) AS n FROM command").get()).toEqual({ n: 0 });
+    expect(f.store.prepare("SELECT count(*) AS n FROM upload").get()).toEqual({ n: 0 });
+    expect(f.store.prepare("SELECT count(*) AS n FROM resource").get()).toEqual({ n: 0 });
+  });
 });

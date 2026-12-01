@@ -6,12 +6,15 @@ import type { EngineStore } from "./store.js";
 export {
   INITIAL_MODEL_RECEIPT_CURSOR,
   INITIAL_MODEL_UPLOAD_CURSOR,
+  isInitialModelReceiptCursor,
+  isInitialModelUploadCursor,
   MODEL_RECEIPT_EXPIRED_EXPIRY_PAGE_SQL,
   MODEL_RECEIPT_PAGE_SQL,
   MODEL_SETTLED_RECEIPT_RETENTION_MS,
   MODEL_UPLOAD_PAGE_SQL,
   modelReceiptCandidates,
   pruneModelUploads,
+  pruneRetiredDescriptorFreeUploadBindingsInTx,
   type ModelReceiptCursor,
   type ModelUploadCursor,
 } from "./model-transport-retention.js";
@@ -224,6 +227,8 @@ export interface CommandRetentionInput {
   retentionMs: number;
   cap?: number;
   batch?: number;
+  /** Maximum candidate rows examined in one synchronous call (omitted = unlimited). */
+  maxExamined?: number;
   /** Disposable keyset cursor past an already-probed exempt prefix. */
   after?: readonly [string, string];
   /** Extra exemption probed per candidate at most once (the retained-envelope file probe, PR-C). */
@@ -279,8 +284,11 @@ export function commandRetentionCandidates(
   const page = store.prepare(COMMAND_PRUNABLE_PAGE_SQL);
   const retained = store.prepare(RETAINED_PREDECESSOR_SQL);
   let after: [string, string] = input.after ? [input.after[0], input.after[1]] : ["", ""];
-  while (selection.victims.length < target) {
-    const rows = page.all(cutoff, after[0], after[1], batch) as Array<{
+  const remainingExamined = () =>
+    input.maxExamined === undefined ? Infinity : Math.max(0, input.maxExamined - selection.visited);
+  while (selection.victims.length < target && remainingExamined() > 0) {
+    const pageLimit = Math.min(batch, remainingExamined());
+    const rows = page.all(cutoff, after[0], after[1], pageLimit) as Array<{
       id: string;
       run_id: string | null;
       run_dir: string | null;
@@ -312,7 +320,7 @@ export function commandRetentionCandidates(
       selection.victims.push(candidate);
       if (selection.victims.length >= target) break;
     }
-    if (selection.victims.length < target && rows.length < batch) {
+    if (selection.victims.length < target && rows.length < pageLimit) {
       selection.exhausted = true;
       break;
     }

@@ -7,10 +7,14 @@ import {
   COMMAND_RETENTION_BATCH,
   INITIAL_MODEL_RECEIPT_CURSOR,
   INITIAL_MODEL_UPLOAD_CURSOR,
+  isInitialModelReceiptCursor,
+  isInitialModelUploadCursor,
   commandRetentionCandidates,
   deleteEventKeysInTx,
   modelReceiptCandidates,
   pruneModelUploads,
+  pruneRetiredDescriptorFreeUploadBindingsInTx,
+  terminalCommandCount,
   type ModelReceiptCursor,
   type ModelUploadCursor,
 } from "./retention.js";
@@ -19,6 +23,13 @@ import type { EngineStore } from "./store.js";
 import { collectReleasedBodies } from "./event-store.js";
 import { dropResourceUsesInTx } from "./resource-uses.js";
 
+export const PRUNE_HISTORY_BUDGET_MS = 25;
+const MODEL_RECEIPT_SLICE = 25;
+const MODEL_RECEIPT_MAX = 100;
+const MODEL_UPLOAD_SLICE = 50;
+const MODEL_UPLOAD_MAX = 200;
+const MODEL_SLICE_ROUNDS = 4;
+
 type PruneRow = {
   id: string;
   pid: number;
@@ -26,6 +37,8 @@ type PruneRow = {
   scope_root: string | null;
   params_sha: string;
   result_sha: string | null;
+  request_resource_id?: string | null;
+  response_resource_id?: string | null;
 };
 
 /** Remove decisions and their bindings/events atomically; conversation turns
@@ -34,6 +47,7 @@ type PruneRow = {
 export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly PruneRow[]): string[] {
   requireTransaction(sql);
   const released: string[] = [];
+  const retiredResources: string[] = [];
   for (const row of rows) {
     if (draftRetainsCommand(sql, row.id)) continue;
     const keys = [`c:${row.id}:a`, `c:${row.id}:u`];
@@ -80,8 +94,13 @@ export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly Prune
     released.push(...dropResourceUsesInTx(sql, { owner: "command", id: row.id }));
     deleteTargetIdempotencyInTx(sql, "command", row.pid, row.id);
     sql.prepare("DELETE FROM command WHERE id=? AND pid=?").run(row.id, row.pid);
+    if (row.request_resource_id) retiredResources.push(row.request_resource_id);
+    if (row.response_resource_id) retiredResources.push(row.response_resource_id);
     if (row.scope_root)
       sql.prepare("INSERT OR IGNORE INTO pruned_root(root) VALUES(?)").run(row.scope_root);
+  }
+  if (retiredResources.length > 0) {
+    pruneRetiredDescriptorFreeUploadBindingsInTx(sql, retiredResources);
   }
   return released;
 }
@@ -90,6 +109,7 @@ export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly Prune
  * File GC is asynchronous and uses the existing shared C10 owner generations.
  * Settled model receipts and payloads follow their 24h post-settlement rule (`1A`). */
 export class SqlCommandPruner {
+  moreBacklogPending = false;
   private eventCursor = { time: "", pid: 0, seq: 0 };
   private productCursor: [string, string] = ["", ""];
   private productCursorSetAt: number | null = null;
@@ -97,24 +117,39 @@ export class SqlCommandPruner {
   private lastProductRetentionMs: number | null = null;
   private modelCursor: ModelReceiptCursor = INITIAL_MODEL_RECEIPT_CURSOR;
   private modelUploadCursor: ModelUploadCursor = INITIAL_MODEL_UPLOAD_CURSOR;
+  private uploadsNeedResweep = false;
+  private uploadSweepCleanSinceStart = false;
+  private preferUploadsFirst = false;
+  private pendingEventsCheck = false;
   constructor(
     private readonly store: EngineStore,
     private readonly blobs: BlobFiles,
     private readonly options: {
       log?: (message: string) => void;
       retainedEnvelope?: typeof retainedEnvelopeOfRun;
+      maxCallMs?: number;
+      nowPerf?: () => number;
     } = {},
   ) {}
+
+  hasMoreBacklog(): boolean {
+    return this.moreBacklogPending;
+  }
 
   pruneHistory(cap: number, retentionMs: number, now: number): string[] {
     return measureWork("prune.terminal", () =>
       measureSync("prune.terminal", () => {
+        const nowPerf = this.options.nowPerf ?? (() => performance.now());
+        const budgetMs = this.options.maxCallMs ?? PRUNE_HISTORY_BUDGET_MS;
+        const callStartMs = nowPerf();
+        const overBudget = () => nowPerf() - callStartMs >= budgetMs;
+
         if (
-          this.productCursorSetAt === null ||
-          now < this.productCursorSetAt ||
-          now - this.productCursorSetAt >= RETENTION_AGE_REVISIT_MS ||
           cap !== this.lastProductCap ||
-          retentionMs !== this.lastProductRetentionMs
+          retentionMs !== this.lastProductRetentionMs ||
+          (this.productCursorSetAt !== null &&
+            (now < this.productCursorSetAt ||
+              now - this.productCursorSetAt >= RETENTION_AGE_REVISIT_MS))
         ) {
           this.productCursor = ["", ""];
           this.productCursorSetAt = null;
@@ -125,6 +160,7 @@ export class SqlCommandPruner {
           now: new Date(now),
           retentionMs,
           cap,
+          maxExamined: COMMAND_RETENTION_BATCH,
           after: this.productCursor,
           exempt: (candidate) =>
             draftRetainsCommand(this.store, candidate.id) ||
@@ -142,32 +178,129 @@ export class SqlCommandPruner {
                 ))
             ),
         });
-        if (selection.leadingExempt !== null && this.productCursorSetAt !== null) {
+        const productIds = selection.victims.map((row) => row.id);
+        this.prune(productIds);
+        if (selection.leadingExempt !== null) {
           this.productCursor = selection.leadingExempt;
-        } else if (
-          selection.victims.length === 0 &&
-          selection.exhausted &&
-          selection.leadingExempt !== null
-        ) {
-          this.productCursor = selection.leadingExempt;
-          this.productCursorSetAt = now;
+          this.productCursorSetAt ??= now;
         }
-        this.prune(selection.victims.map((row) => row.id));
-        const models = modelReceiptCandidates(this.store, {
-          now: new Date(now),
-          cursor: this.modelCursor,
-        });
-        this.prune(models.ids);
-        // Scan progress, not authority: a failed prune above leaves it unchanged.
-        this.modelCursor = models.next;
-        const uploads = pruneModelUploads(this.store, this.blobs, {
-          now,
-          cursor: this.modelUploadCursor,
-          log: this.options.log,
-        });
-        this.modelUploadCursor = uploads.next;
-        this.pruneReceiptEvents(now);
-        return [...selection.victims.map((row) => row.id), ...models.ids];
+        const productTarget = Math.min(selection.excess, COMMAND_RETENTION_BATCH);
+        const productMorePending =
+          selection.excess > 0 &&
+          !selection.exhausted &&
+          (selection.victims.length < productTarget ||
+            terminalCommandCount(this.store, cap, 1) > cap);
+
+        const modelIds: string[] = [];
+        let receiptsExamined = 0;
+        let receiptsPruned = 0;
+        let receiptsWrapped = false;
+        let uploadsExamined = 0;
+        let uploadsWrapped = false;
+        let hitBudget = false;
+        let didSlice = productIds.length > 0 || selection.visited > 0;
+        let moreEventsPending = false;
+        if (this.pendingEventsCheck && (!didSlice || !overBudget())) {
+          this.pendingEventsCheck = false;
+          moreEventsPending = this.pruneReceiptEvents(now);
+          if (moreEventsPending) didSlice = true;
+        }
+
+        const runReceiptSlice = () => {
+          if (
+            receiptsWrapped ||
+            receiptsExamined >= MODEL_RECEIPT_MAX ||
+            receiptsPruned >= MODEL_RECEIPT_MAX
+          )
+            return;
+          if (didSlice && overBudget()) {
+            hitBudget = true;
+            return;
+          }
+          const step = modelReceiptCandidates(this.store, {
+            now: new Date(now),
+            cursor: this.modelCursor,
+            batch: Math.min(MODEL_RECEIPT_SLICE, MODEL_RECEIPT_MAX - receiptsPruned),
+            window: Math.min(MODEL_RECEIPT_SLICE, MODEL_RECEIPT_MAX - receiptsExamined),
+          });
+          if (step.examined > 0 || step.ids.length > 0) didSlice = true;
+          this.prune(step.ids);
+          if (step.ids.length > 0) {
+            this.uploadSweepCleanSinceStart = false;
+            if (!isInitialModelUploadCursor(this.modelUploadCursor) || uploadsWrapped) {
+              this.uploadsNeedResweep = true;
+            }
+          }
+          // Scan progress, not authority: a failed prune above leaves it unchanged.
+          this.modelCursor = step.next;
+          modelIds.push(...step.ids);
+          receiptsExamined += step.examined;
+          receiptsPruned += step.ids.length;
+          if (isInitialModelReceiptCursor(step.next)) receiptsWrapped = true;
+        };
+
+        const runUploadSlice = () => {
+          if (uploadsWrapped || uploadsExamined >= MODEL_UPLOAD_MAX) return;
+          if (didSlice && overBudget()) {
+            hitBudget = true;
+            return;
+          }
+          const startedAtZero = isInitialModelUploadCursor(this.modelUploadCursor);
+          const up = pruneModelUploads(this.store, this.blobs, {
+            now,
+            cursor: this.modelUploadCursor,
+            batch: Math.min(MODEL_UPLOAD_SLICE, MODEL_UPLOAD_MAX - uploadsExamined),
+            log: this.options.log,
+          });
+          if (up.examined > 0 || up.removed > 0) didSlice = true;
+          this.modelUploadCursor = up.next;
+          uploadsExamined += up.examined;
+          if (startedAtZero) this.uploadSweepCleanSinceStart = true;
+          if (isInitialModelUploadCursor(up.next)) {
+            if (this.uploadSweepCleanSinceStart) this.uploadsNeedResweep = false;
+            this.uploadSweepCleanSinceStart = false;
+            uploadsWrapped = true;
+          }
+        };
+
+        for (let round = 0; round < MODEL_SLICE_ROUNDS && !hitBudget; round++) {
+          if (this.preferUploadsFirst) {
+            runUploadSlice();
+            if (!hitBudget) runReceiptSlice();
+          } else {
+            runReceiptSlice();
+            if (!hitBudget) runUploadSlice();
+          }
+          if (
+            (receiptsWrapped ||
+              receiptsExamined >= MODEL_RECEIPT_MAX ||
+              receiptsPruned >= MODEL_RECEIPT_MAX) &&
+            (uploadsWrapped || uploadsExamined >= MODEL_UPLOAD_MAX)
+          ) {
+            break;
+          }
+        }
+        if (hitBudget) this.preferUploadsFirst = !this.preferUploadsFirst;
+
+        if (!this.pendingEventsCheck && !moreEventsPending) {
+          if (didSlice && overBudget()) {
+            hitBudget = true;
+            this.pendingEventsCheck = true;
+          } else {
+            moreEventsPending = this.pruneReceiptEvents(now);
+          }
+        }
+
+        this.moreBacklogPending =
+          productMorePending ||
+          hitBudget ||
+          this.pendingEventsCheck ||
+          !isInitialModelReceiptCursor(this.modelCursor) ||
+          !isInitialModelUploadCursor(this.modelUploadCursor) ||
+          this.uploadsNeedResweep ||
+          moreEventsPending;
+
+        return [...productIds, ...modelIds];
       }),
     );
   }
@@ -176,7 +309,7 @@ export class SqlCommandPruner {
     if (ids.length === 0) return;
     const rows = this.store
       .prepare(
-        `SELECT id,pid,run_id,scope_root,params_sha,result_sha FROM command
+        `SELECT id,pid,run_id,scope_root,params_sha,result_sha,request_resource_id,response_resource_id FROM command
       WHERE id IN (SELECT value FROM json_each(?))${pid === undefined ? "" : " AND pid=?"}`,
       )
       .all(JSON.stringify(ids), ...(pid === undefined ? [] : [pid])) as PruneRow[];
@@ -191,7 +324,7 @@ export class SqlCommandPruner {
   /** A bounded keyset scan of aged command copies. The cursor is disposable
    * scan progress, not retention authority; every decision rechecks the command
    * kind. This avoids rescanning exempt product history on every pass. */
-  private pruneReceiptEvents(now: number): void {
+  private pruneReceiptEvents(now: number): boolean {
     const cursor = this.eventCursor;
     const rows = this.store
       .prepare(
@@ -214,8 +347,13 @@ export class SqlCommandPruner {
     }>;
     if (rows.length === 0) {
       this.eventCursor = { time: "", pid: 0, seq: 0 };
-      return;
+      return false;
     }
+    const moreRemaining = rows.length >= COMMAND_RETENTION_BATCH;
+    const last = rows[rows.length - 1]!;
+    const nextCursor = moreRemaining
+      ? { time: last.time, pid: last.pid, seq: last.seq }
+      : { time: "", pid: 0, seq: 0 };
     const released = runMutation(this.store, (tx) => {
       const digests: string[] = [];
       for (const row of rows) {
@@ -234,13 +372,13 @@ export class SqlCommandPruner {
         if (deleted?.payload_sha) digests.push(deleted.payload_sha);
       }
       tx.changes.blobChanged(...digests);
-      const last = rows[rows.length - 1]!;
       tx.changes.afterCommit(() => {
-        this.eventCursor = { time: last.time, pid: last.pid, seq: last.seq };
+        this.eventCursor = nextCursor;
       });
       return digests;
     });
     this.collect(released);
+    return moreRemaining;
   }
 
   private collect(digests: readonly string[]): void {

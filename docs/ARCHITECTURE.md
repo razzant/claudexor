@@ -5947,7 +5947,9 @@ runs off the main thread on the read-only `claudexor-store-maintenance` worker
 `command_partition` windows, finishing every SQL statement before filesystem
 reads so WAL checkpoints are never pinned. Connection-local TEMP triggers on the
 writer observe row identities during the pass (`command` triggers filter to
-`kind IN ('product','delivery')`, ignoring raw `model` writes), adding no durable
+`kind IN ('product','delivery')`, ignoring raw `model` writes, and unreferenced
+`blob` deletes evict `params_sha` memo entries without counting toward the
+100-change pass invalidation cap), adding no durable
 schema or writer. Immutable `params_sha` dependencies and terminal
 `continuation.json` sources are memoized for the process lifetime (`65,536` cap,
 checking `tombstone.yaml` before reusing non-empty ancestor links and hydrating
@@ -6822,10 +6824,13 @@ kept only for cold import and an independent frozen copy kept for tests.
   index, with needs-decision rows outside the candidate index and continuation/
   retained-envelope exemptions checked once per candidate. Product completions
   run the prune immediately while model completions coalesce onto a 2-second /
-  100-operation timer (`TerminalPruneCoalescer`), `SqlCommandPruner` parks its
-  disposable `productCursor` across an all-exempt aged prefix for one hour, and
-  settled model receipts and unreferenced model upload/resource rows are
-  reclaimed in bounded batches (100 receipts and 200 uploads per call). A page
+  100-operation timer (`TerminalPruneCoalescer`, which suppresses all prunes in
+  `recovery_only` while preserving synchronous shutdown flushes in `stopping`),
+  `SqlCommandPruner` bounds examined product rows to 100 per call and advances
+  `productCursor` across contiguous leading exempt prefixes (revisiting hourly),
+  and settled model receipts and unreferenced model upload/resource rows are
+  reclaimed in ~25 ms self-pacing slices (25-receipt / 50-upload sub-steps up to
+  100 receipts and 200 uploads per call). A page
   is bounded on that index at both ends: below by its
   keyset position, above by the age cutoff on the creation time the index is
   ordered by. The engine stamps a finish after its creation, in one timestamp

@@ -24,6 +24,10 @@ export function getStoreInventoryMemo(store: EngineStore): RetentionInventoryMem
   return memo;
 }
 
+export function evictStoreParamsMemo(store: EngineStore, sha: string): void {
+  storeMemos.get(store)?.paramsBySha.delete(sha);
+}
+
 interface StoredRunRecord {
   firstRowid: number;
   maxRowid: number;

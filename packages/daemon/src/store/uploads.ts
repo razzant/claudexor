@@ -101,7 +101,9 @@ export class SqlUploads {
     const requestDigest = hashJson(request);
     const key = callerKey ?? newId("model-create");
     const prior =
-      callerKey === undefined ? undefined : this.bindings.lookup("create", key, requestDigest);
+      callerKey === undefined
+        ? undefined
+        : this.bindings.lookup("create", key, requestDigest, undefined, request);
     if (prior) return ControlUploadStatus.parse(prior.result);
     return this.open(
       request,
