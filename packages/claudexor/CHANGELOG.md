@@ -1,5 +1,12 @@
 # claudexor
 
+## 6.6.3
+
+### Patch Changes
+
+- Updated dependencies [5e911e1]
+  - @claudexor/cli@6.6.3
+
 ## 6.6.2
 
 ### Patch Changes
