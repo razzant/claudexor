@@ -1,5 +1,14 @@
 # @claudexor/harness-acp
 
+## 6.6.3
+
+### Patch Changes
+
+- @claudexor/core@6.6.3
+- @claudexor/schema@6.6.3
+- @claudexor/secrets@6.6.3
+- @claudexor/util@6.6.3
+
 ## 6.6.2
 
 ### Patch Changes

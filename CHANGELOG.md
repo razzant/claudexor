@@ -4,7 +4,29 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
-- **v6.6.2** (2026-12-01) — **The first published release of the 6.6.1–6.6.2
+- **v6.6.3** (2026-12-02) — **First published release of the 6.6.1–6.6.3
+  line.** Ships off-thread retention inventory, 24-hour settled `model` cleanup
+  (`INV-064`), ~25 ms self-pacing `pruneHistory` slices, fast `#683` pre-join
+  upload-binding sweeps, yielding cold `git-store` probes, unreferenced `blob`
+  delete filtering, `recovery_only` prune fencing, historical upload retirement,
+  and run workspace release start disclosures.
+
+  `v6.6.2` was tagged on 2026-12-01, and its publish workflow was blocked when
+  the `Publish npm packages with provenance` job was not acquired by a hosted
+  runner before PR `#799` landed on `main` (zero assets or npm packages were
+  published for `v6.6.1` or `v6.6.2`). Everything listed under `v6.6.2` and
+  `v6.6.1` ships here, plus:
+  1. **Workspace release start disclosure (`#799`, `#794`):** `claudexor follow`
+     and `claudexor_run_wait` now emit a dated journal notice when the engine
+     starts cleaning up a finished run slot's temporary environment (candidate
+     attempt, or synthesis/convergence slot; retained environments emit no start
+     line), without changing Stop or final-result semantics.
+  Control protocol major 3 and engine store schema 8 (`ENGINE_SCHEMA_VERSION = 8`)
+  are unchanged, with no data migration; as after every release, older engines
+  (`6.6.0` and the unpublished `6.6.1`/`6.6.2` tags included) refuse a data root
+  served by `6.6.3` (`root_authority_floor_regression`).
+
+- **v6.6.2** (2026-12-01, tagged but not published; shipped as v6.6.3) — **The first published release of the 6.6.1–6.6.2
   retention line.** Off-thread retention inventory, 24-hour settled `model`
   cleanup (`INV-064`), ~25 ms self-pacing `pruneHistory` slices, the fast
   30-day upload-binding pre-join guard (`#683`), yielding cold `git-store`

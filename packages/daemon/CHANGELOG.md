@@ -1,5 +1,15 @@
 # @claudexor/daemon
 
+## 6.6.3
+
+### Patch Changes
+
+- Updated dependencies [5e911e1]
+  - @claudexor/workspace@6.6.3
+  - @claudexor/core@6.6.3
+  - @claudexor/schema@6.6.3
+  - @claudexor/util@6.6.3
+
 ## 6.6.2
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @claudexor/event-log
 
+## 6.6.3
+
+### Patch Changes
+
+- @claudexor/schema@6.6.3
+- @claudexor/util@6.6.3
+
 ## 6.6.2
 
 ### Patch Changes

@@ -1,5 +1,36 @@
 # @claudexor/cli
 
+## 6.6.3
+
+### Patch Changes
+
+- 5e911e1: `claudexor follow` and `claudexor_run_wait` report when the engine starts cleaning up a run slot's temporary environment (a candidate attempt, or the synthesis/convergence slot — the bracket id names the released envelope's slot, never an adapter attempt history row); a retained environment emits no start line. The line is the engine's own dated fact about the cleanup's start — not a completion claim, and not a promise of what a Stop would now do: the Stop and final-result boundaries keep their previous behaviour. It is a best-effort journal row delivered as recorded, so a client may briefly keep seeing the prior state (on an in-place run with browser artifacts, the synchronous artifact-ownership removal precedes the frame) and no delay is guaranteed. The cleanup algorithm and terminal timing are unchanged.
+- Updated dependencies [5e911e1]
+  - @claudexor/workspace@6.6.3
+  - @claudexor/orchestrator@6.6.3
+  - @claudexor/control-api@6.6.3
+  - @claudexor/daemon@6.6.3
+  - @claudexor/delivery@6.6.3
+  - @claudexor/review@6.6.3
+  - @claudexor/acp-server@6.6.3
+  - @claudexor/artifact-store@6.6.3
+  - @claudexor/config@6.6.3
+  - @claudexor/core@6.6.3
+  - @claudexor/gateway@6.6.3
+  - @claudexor/harness-acp@6.6.3
+  - @claudexor/harness-agy@6.6.3
+  - @claudexor/harness-claude@6.6.3
+  - @claudexor/harness-codex@6.6.3
+  - @claudexor/harness-cursor@6.6.3
+  - @claudexor/harness-fake@6.6.3
+  - @claudexor/harness-grok@6.6.3
+  - @claudexor/harness-opencode@6.6.3
+  - @claudexor/harness-raw-api@6.6.3
+  - @claudexor/mcp-server@6.6.3
+  - @claudexor/schema@6.6.3
+  - @claudexor/secrets@6.6.3
+  - @claudexor/util@6.6.3
+
 ## 6.6.2
 
 ### Patch Changes

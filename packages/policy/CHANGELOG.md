@@ -1,5 +1,13 @@
 # @claudexor/policy
 
+## 6.6.3
+
+### Patch Changes
+
+- @claudexor/context@6.6.3
+- @claudexor/schema@6.6.3
+- @claudexor/util@6.6.3
+
 ## 6.6.2
 
 ### Patch Changes
