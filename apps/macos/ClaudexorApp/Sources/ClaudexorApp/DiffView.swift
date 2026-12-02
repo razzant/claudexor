@@ -78,8 +78,11 @@ private struct FileDiff: View {
     }
 }
 
-private struct DiffLineRow: View {
+/// One diff line on the code surface; shared by the workspace diff and the turn
+/// changes preview so both draw the same row.
+struct DiffLineRow: View {
     let line: DiffLine
+    var maxTextLines: Int? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -89,11 +92,23 @@ private struct DiffLineRow: View {
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(markerColor)
                 .frame(width: 16)
-            Text(line.text.isEmpty ? " " : line.text)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(textColor)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(line.text.isEmpty ? " " : line.text)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(textColor)
+                    // The annotation takes one of the row's visual lines, so a
+                    // clamped row never exceeds its limit and never hides it.
+                    .lineLimit(maxTextLines.map { line.noNewlineAtEnd ? max(1, $0 - 1) : $0 })
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                if line.noNewlineAtEnd {
+                    Text("No newline at end of file")
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 0)
         }
         .padding(.vertical, 1)

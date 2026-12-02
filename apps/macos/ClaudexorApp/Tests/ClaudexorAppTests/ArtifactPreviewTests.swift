@@ -53,7 +53,7 @@ struct ArtifactPreviewTests {
         for produced in [false, true] {
             for (status, data, transport, expected) in [
                 (409, Data(#"{"code":"sensitive_file_refused","context":{"sensitiveClass":"dotenv"}}"#.utf8), false, "dotenv"),
-                (413, Data(), false, "Too large"),
+                (413, Data(), false, "is too large to preview here"),
                 (200, Data(), true, "offline"),
                 (200, Data([0xFF, 0xFE, 0x41]), false, "not valid UTF-8"),
             ] {

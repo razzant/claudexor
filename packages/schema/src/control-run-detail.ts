@@ -53,7 +53,9 @@ export const ControlPrimaryOutput = z
     truncated: z
       .boolean()
       .default(false)
-      .describe("True when text is a bounded inline preview of the full artifact."),
+      .describe(
+        "True when text is a bounded inline preview of the full artifact, or when text is null because a patch was read reference-only.",
+      ),
     earlierAssistantOutput: EarlierAssistantOutput.optional(),
     earlierAssistantOutputUnavailable: z
       .enum(["source_gap", "publication_failed", "artifact_unavailable"])

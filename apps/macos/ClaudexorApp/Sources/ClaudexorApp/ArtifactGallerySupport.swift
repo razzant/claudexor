@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ClaudexorKit
+import Observation
 import SwiftUI
 
 // Support types for the artifacts gallery, split out of ArtifactGalleryView.swift
@@ -84,22 +85,84 @@ func stagedArtifactPreview(
     runId: String,
     path: String,
     produced: Bool,
-    mime: String? = nil
+    mime: String? = nil,
+    handoff: ExternalArtifactHandoff = .standard()
 ) async throws -> SafeFilePreviewRequest {
     let bytes = try await model.artifactDataOutcome(
         runId: runId, path: path, produced: produced, locationID: locationID).get()
+    return try makeStagedArtifactPreview(bytes, task: model.task(runId, at: locationID),
+        path: path, mime: mime, handoff: handoff)
+}
+
+@MainActor
+func makeStagedArtifactPreview(_ bytes: Data, task: TaskRun?, path: String, mime: String?,
+    handoff: ExternalArtifactHandoff = .standard()) throws -> SafeFilePreviewRequest {
     let kind = ArtifactCategory.previewKind(mime: mime, path: path)
     if kind == .source || kind == .markdown,
        String(data: bytes, encoding: .utf8) == nil {
         throw ArtifactFetchError.payloadError(from: GatewayError.decoding("Invalid UTF-8"), path: path)
     }
-    let url = try ExternalArtifactHandoff.standard()
-        .stage(data: bytes, suggestedName: (path as NSString).lastPathComponent)
-    let task = model.task(runId, at: locationID)
+    let url = try handoff.stage(data: bytes, suggestedName: (path as NSString).lastPathComponent)
     var request = SafeFilePreviewRequest.localFile(
         url: url, kind: kind, fileScopeRoots: task?.fileScopeRoots ?? [])
     request.remoteFileScope = task?.remoteFileScope
     return request
+}
+
+/// Both the row's button and its mounted one-line preview use this state. Only
+/// the activation action presents the sheet. Patch rows do not prefetch.
+@MainActor @Observable final class ArtifactRowPreview {
+    struct Request {
+        let locationID: ExecutionLocationID
+        let runID: String
+        let path: String
+        let mime: String?
+        let produced: Bool
+
+        var identity: PayloadIdentity {
+            PayloadIdentity(runId: "\(locationID.rawValue)|\(runID)",
+                plane: produced ? .produced : .run, path: path)
+        }
+
+        var prefetchesText: Bool {
+            ArtifactCategory.of(mime: mime, path: path) == .text
+                && (produced || !ArtifactPatchCopy.isRunPatch(path))
+        }
+    }
+
+    var isPresented = false
+    private(set) var slot = PayloadSlot<SafeFilePreviewRequest>()
+
+    func buttonAction(for request: Request, in model: AppModel,
+        handoff: ExternalArtifactHandoff = .standard()) -> () -> Void {
+        { [self] in
+            isPresented = true
+            Task { await load(request, in: model, handoff: handoff) }
+        }
+    }
+
+    func prefetch(_ request: Request, in model: AppModel,
+        handoff: ExternalArtifactHandoff = .standard()) async {
+        if request.prefetchesText { await load(request, in: model, handoff: handoff) }
+    }
+
+    func load(_ request: Request, in model: AppModel, force: Bool = false,
+        handoff: ExternalArtifactHandoff = .standard()) async {
+        let id = request.identity
+        if force { slot = PayloadSlot() }
+        guard slot.identity != id || slot.state == .idle else { return }
+        slot.begin(id)
+        do {
+            let staged = try await stagedArtifactPreview(model: model, locationID: request.locationID,
+                runId: request.runID, path: request.path, produced: request.produced,
+                mime: request.mime, handoff: handoff)
+            slot.commit(.loaded(staged), for: id)
+        } catch {
+            let reason = error as? PayloadError
+                ?? .notRenderable("\(request.path): The file could not be staged for preview. Try again.")
+            slot.commit(.failed(reason), for: id)
+        }
+    }
 }
 
 /// The gallery presents its existing payload state immediately, before a fetch

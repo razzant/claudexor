@@ -8950,7 +8950,13 @@ same receipt. Retention truth wins that projection: `tombstone.yaml` yields a
 diagnostic primary output, and a declared primary file that is missing or blank
 yields an explicit diagnostic at the declared path rather than a false empty
 success. Only legacy runs whose RunFacts predates `presentation` fall back
-to artifact/failure inference. Terminal run detail also carries `runFacts`, read
+to artifact/failure inference. When the caller opts in with `patchReferenceOnly=true`,
+the detail handler uses the primary-output projection of paged history: it omits inline
+patch text without changing readiness or other outputs; the default detail is unchanged.
+Readiness still checks the declared artifact on disk. The macOS detail
+readers use this metadata path; Evidence lists the patch and its reviewer `DIFF.patch`
+copies without text prefetch and both its preview and Changes fetch them only by explicit action.
+Terminal run detail also carries `runFacts`, read
 as the exact validated value from `final/run_facts.yaml`; it is null while the
 run is active and for legacy runs without the receipt. Terminal CLI JSON and
 JSON-stream output project that same run-detail value, while artifact-only

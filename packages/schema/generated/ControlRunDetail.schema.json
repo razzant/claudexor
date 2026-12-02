@@ -3837,7 +3837,7 @@
                 "truncated": {
                   "type": "boolean",
                   "default": false,
-                  "description": "True when text is a bounded inline preview of the full artifact."
+                  "description": "True when text is a bounded inline preview of the full artifact, or when text is null because a patch was read reference-only."
                 },
                 "earlierAssistantOutput": {
                   "type": "object",

@@ -154,14 +154,14 @@ export function primaryOutput(
     if (usable(output, primary.kind)) {
       const answer = project(primary.kind, primary.path, output!);
       // Only the ordinary addressed detail carries the extra view, never a
-      // history-page/pointer read or a historical/diagnostic primary.
+      // bounded history-page read or a historical/diagnostic primary. A patch
+      // reference changes only a patch primary, so it never drops this answer view.
       if (
         options.includeEarlierAssistantOutput &&
         rec.state === "succeeded" &&
         runFacts.presentation.state === "ready" &&
         primary.kind === "answer" &&
         options.maxBytes === undefined &&
-        !options.patchReferenceOnly &&
         rec.runDir
       ) {
         const earlier = readRunEarlierAssistantOutput(rec.runDir);
@@ -243,6 +243,7 @@ export function outputReadyState(
   mode: string | null | undefined,
   failure: RunFailure | null,
   runFacts: RunFacts | null = null,
+  options: { patchReferenceOnly?: boolean } = {},
 ): "pending" | "finalizing" | "ready" | "diagnostic" {
   if (rec.state === "interrupted" && !runFacts) return "diagnostic";
   if (runFacts?.presentation && !runFacts.presentation.primary) return runFacts.presentation.state;
@@ -250,7 +251,7 @@ export function outputReadyState(
     rec,
     failure,
     runFacts,
-    primaryOutput(rec, mode, failure, runFacts),
+    primaryOutput(rec, mode, failure, runFacts, options),
   );
 }
 

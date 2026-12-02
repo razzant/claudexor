@@ -2609,6 +2609,71 @@ import Testing
         #expect(artifacts.isEmpty)
     }
 
+    /// The artifact/produced/text readers must percent-encode a path exactly ONCE
+    /// (via `request`/`appendingPathComponent`). A space-named file and a file whose
+    /// name literally contains `%20` are DIFFERENT files: the wire carries `%20` for
+    /// the former and `%2520` for the latter, and the server resolves each to its own
+    /// bytes. The old manual pre-encode double-encoded both (`%20`→`%2520`,
+    /// `%20`→`%252520`), misrouting them. Direct and SSH share this one mechanism.
+    @Test func artifactAndProducedPathsEncodeOnceSoSpaceAndLiteralPercentNamesResolveDistinctly() async throws {
+        defer { RequestStubURLProtocol.handler = nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RequestStubURLProtocol.self]
+        let client = GatewayClient(
+            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
+            session: URLSession(configuration: config)
+        )
+        RequestStubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""          // decoded path the server resolves
+            let wire = request.url?.absoluteString ?? "" // exact on-wire encoding
+            let space = path.hasSuffix("my chart.png")
+            let literal = path.hasSuffix("my%20chart.png")
+            if space {
+                guard wire.contains("my%20chart.png"), !wire.contains("my%2520") else {
+                    throw TestTransportError.badRequest("space name not single-encoded: \(wire)")
+                }
+            } else if literal {
+                guard wire.contains("my%2520chart.png"), !wire.contains("my%252520") else {
+                    throw TestTransportError.badRequest("literal-percent name not single-encoded: \(wire)")
+                }
+            } else {
+                throw TestTransportError.badRequest(path)
+            }
+            let data: Data
+            switch path {
+            case "/v2/runs/r/artifacts/shots/my chart.png": data = Data("SPACE-ART".utf8)
+            case "/v2/runs/r/artifacts/shots/my%20chart.png": data = Data("PERCENT-ART".utf8)
+            case "/v2/runs/r/produced/shots/my chart.png": data = Data("SPACE-PROD".utf8)
+            case "/v2/runs/r/produced/shots/my%20chart.png": data = Data("PERCENT-PROD".utf8)
+            default: throw TestTransportError.badRequest(path)
+            }
+            return (Self.response(for: request), data)
+        }
+        #expect(try await client.artifactData(runId: "r", path: "shots/my chart.png") == Data("SPACE-ART".utf8))
+        #expect(try await client.artifactData(runId: "r", path: "shots/my%20chart.png") == Data("PERCENT-ART".utf8))
+        #expect(try await client.producedData(runId: "r", path: "shots/my chart.png") == Data("SPACE-PROD".utf8))
+        #expect(try await client.producedData(runId: "r", path: "shots/my%20chart.png") == Data("PERCENT-PROD".utf8))
+        #expect(try await client.artifactText(runId: "r", path: "shots/my chart.png") == "SPACE-ART")
+        #expect(try await client.artifactText(runId: "r", path: "shots/my%20chart.png") == "PERCENT-ART")
+    }
+
+    /// Cold retention DTO seam: `RunChangesDetail` flags ONLY the exact diagnostic
+    /// tombstone the control API emits after retention (`primaryOutput
+    /// {kind:"diagnostic", path:"tombstone.yaml"}`). It decodes no raw text; any
+    /// other/absent primary output reads false. Pure decode — no network.
+    @Test func runChangesDetailFlagsOnlyTheExactDiagnosticRetentionTombstone() throws {
+        func detail(_ primaryOutput: String?) throws -> GatewayClient.RunChangesDetail {
+            let po = primaryOutput.map { ",\"primaryOutput\":\($0)" } ?? ""
+            let json = "{\"summary\":{\"runId\":\"r\",\"state\":\"succeeded\"},\"artifacts\":[]\(po)}"
+            return try JSONDecoder().decode(GatewayClient.RunChangesDetail.self, from: Data(json.utf8))
+        }
+        #expect(try detail(#"{"kind":"diagnostic","path":"tombstone.yaml"}"#).artifactsExpiredByRetention)
+        #expect(try !detail(#"{"kind":"answer","path":"final/answer.md"}"#).artifactsExpiredByRetention)
+        #expect(try !detail(#"{"kind":"diagnostic","path":"final/other.yaml"}"#).artifactsExpiredByRetention)
+        #expect(try !detail("null").artifactsExpiredByRetention)
+        #expect(try !detail(nil).artifactsExpiredByRetention)
+    }
+
     @Test func authReadinessRejectsMismatchedAndUnknownResponseFields() throws {
         let mismatch = """
         {"harnessId":"claude","authRequest":"subscription","requestedSource":"native_session",

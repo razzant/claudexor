@@ -85,7 +85,7 @@ struct ThreadHistoryIntegrationTests {
         #expect(workspaceGets == 0 && runGets == 0)
         await model.refreshOpenThread(locationID: .local, id: source.detail.thread.id)
         #expect(historyGets == 2 && workspaceGets == 0)
-        model.workspaceHistoryVisible = true
+        model.inspectorPresented = true
         await model.loadWorkspaceHistory()
         #expect(workspaceGets == 1 && model.selectedThreadDetail?.turns.count == 30)
         await model.selectedHistory?.refresh()

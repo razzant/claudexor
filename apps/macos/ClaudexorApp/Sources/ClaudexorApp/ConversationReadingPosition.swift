@@ -39,6 +39,7 @@ import SwiftUI
                 guard abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX), let self, let scroll = self.scrollView,
                       event.window === scroll.window,
                       scroll.bounds.contains(scroll.convert(event.locationInWindow, from: nil)) else { return }
+                self.state?.cancelChangesReveal()
                 if event.scrollingDeltaY > 0 { self.readerMovedUp() } else { self.readerMovedUpAt = nil }
             }
             return event
@@ -49,6 +50,7 @@ import SwiftUI
                 MainActor.assumeIsolated {
                     guard let self, let scroll = self.scrollView, sender == ObjectIdentifier(scroll) else { return }
                     self.liveScrolling = live
+                    if live { self.state?.cancelChangesReveal() }
                 }
             })
         }
@@ -58,6 +60,7 @@ import SwiftUI
         inputMonitor.map(NSEvent.removeMonitor)
         liveScrollObservers.forEach(NotificationCenter.default.removeObserver)
         inputMonitor = nil
+        state?.cancelChangesReveal()
         liveScrollObservers = []
         liveScrolling = false
         readerMovedUpAt = nil
@@ -66,9 +69,18 @@ import SwiftUI
     /// The reader asked for earlier content: an upward wheel, trackpad or key scroll. A feed
     /// already at its top, as when the whole chat fits, does not move, so the request is not
     /// recorded: growth that outruns the bottom anchor would otherwise end following.
-    func readerMovedUp() { if canShowEarlier { readerMovedUpAt = .now } }
+    func readerMovedUp() {
+        state?.cancelChangesReveal()
+        if canShowEarlier { readerMovedUpAt = .now }
+    }
     /// The tail or an explicit navigation took over; earlier input no longer applies.
     func readerIntentEnded() { readerMovedUpAt = nil }
+    func readerScrolledByKeyboard() { state?.cancelChangesReveal() }
+    func requestChangesReveal(_ id: String) -> UUID? { state?.requestChangesReveal(id) }
+    func cancelChangesReveal(_ token: UUID) { state?.cancelChangesReveal(token) }
+    func changesLaidOut(_ token: UUID, frame: CGRect, contentY: CGFloat) {
+        state?.changesLaidOut(token, frame: frame, contentY: contentY)
+    }
     var readerIsMovingUp: Bool { readerMovedUpAt.map { .now - $0 < readerIntentWindow } ?? false }
     func register(_ view: ProseTextView) { hosts.add(view) }
     func unregister(_ view: ProseTextView) { hosts.remove(view) }
@@ -77,7 +89,7 @@ import SwiftUI
         captureTask = nil; restoreTask = nil; passage = nil; isResizing = false; isFollowingResize = false
     }
 
-    func gestureBegan() { stop() }
+    func gestureBegan() { state?.cancelChangesReveal(); stop() }
 
     func navigated() {
         readerIntentEnded()

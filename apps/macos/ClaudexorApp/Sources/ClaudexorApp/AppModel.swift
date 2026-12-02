@@ -49,16 +49,16 @@ final class AppModel {
         didSet { if oldValue != route { evictBackgroundRunData() } }
     }
     /// THE inspector visibility (W4.6 sol #17): explicit open/close, no auto-open.
-    var inspectorPresented = false
+    var inspectorPresented = false {
+        didSet {
+            guard oldValue, !inspectorPresented else { return }
+            workspaceDidClose()
+        }
+    }
     /// Native full-screen (item 7) — drives the opaque backdrop (BackdropPresentation).
     var isFullScreen = false
 
-    /// Open a run in the inspector — the ONE owner of the reveal semantics
-    /// (a direct assignment re-presents on same-route clicks; no counter).
-    func openRun(_ id: String) {
-        route = .task(id)
-        inspectorPresented = true
-    }
+    var workspaceChangesRequest: WorkspaceChangesRequest?
     /// Where this session's state persists (AppPersistence.swift), fixed
     /// before launch restore so the writers below save what it restores.
     let persistence: AppPersistence
@@ -98,23 +98,23 @@ final class AppModel {
     var remoteDeviceLogin: RemoteDeviceLoginRequest?
     var remotePreview: RemotePreviewRequest?
 
-    var liveTasks: [TaskRun] = []
-    var remoteTasks: [ExecutionLocationID: [TaskRun]] = [:]
+    let workspaceColdRunDetails = WorkspaceRunDetailReads.ColdAttempts()
+    var liveTasks: [TaskRun] = [] {
+        didSet { workspaceColdRunDetails.observeRestored { $0 == .local ? liveTasks : nil } }
+    }
+    var remoteTasks: [ExecutionLocationID: [TaskRun]] = [:] {
+        didSet { workspaceColdRunDetails.observeRestored { remoteTasks[$0] } }
+    }
     /// Composer receipts for accepted Stop requests, scoped to their engine and run.
     var cancelledRunIds: Set<String> = []
-    /// A turn POST is in flight (composerSend: from the click until the thread detail
-    /// reflects the accepted turn). The head-turn busy-gate is detail-derived and
-    /// can't see this window, so without it the composer would still show Send and a
-    /// user could DOUBLE-SUBMIT (or, on a draft, create two threads). Folded into
-    /// `selectedThreadBusy`/`selectedThreadStarting` and re-entry-guarded in
-    /// composerSend so no turn-start path can bypass it.
+    /// In-flight turn POST until thread detail reflects acceptance. Composer busy,
+    /// starting and re-entry also use this fence to prevent double-submit on drafts.
     var turnSubmitting = false
     // Threads (chat/session-first): the conversation list + selected detail.
     var threads: [ThreadSummary] = []
     var selectedThreadId: String?
     var selectedThreadDetail: ThreadDetailResponse? // workspace-only, on demand
     var selectedHistory: ThreadHistoryStore?
-    var workspaceHistoryVisible = false
     var workspaceHistoryError: String?
     @ObservationIgnored let workspaceHistoryLoader = WorkspaceHistoryLoader()
     var threadStatus: String?
@@ -336,7 +336,7 @@ final class AppModel {
     @ObservationIgnored var remoteGlobalEventCursors: [ExecutionLocationID: String] = [:]
     @ObservationIgnored var remoteRunStreamTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var remoteRunStreamTokens: [String: UUID] = [:]
-    @ObservationIgnored var remoteRunDetailLoadTokens: [RunDetailLoadKey: UUID] = [:]
+    @ObservationIgnored var remoteRunDetailLoads: [RunDetailLoadKey: RemoteDetailLoad] = [:] // newest read per run
     @ObservationIgnored var remoteConnectTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var remoteConnectionGenerations: [UUID: Int] = [:]
     @ObservationIgnored var pendingRemoteThreadSelection:

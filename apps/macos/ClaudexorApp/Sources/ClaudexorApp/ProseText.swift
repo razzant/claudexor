@@ -463,7 +463,15 @@ final class ProseTextView: NSTextView {
             }
             cancelSelectionRestore()
             relinquishSiblingSelections()
-            verticalScrollView?.keyDown(with: event)
+            if let scroll = verticalScrollView {
+                let previousY = scroll.contentView.bounds.minY
+                scroll.keyDown(with: event)
+                // Forwarded Page Down/End/Space may really scroll the feed.
+                // Do not cancel a reveal for typing, focus, or a no-op at the edge.
+                if abs(scroll.contentView.bounds.minY - previousY) > 0.5 {
+                    readingPosition?.readerScrolledByKeyboard()
+                }
+            }
         } else if !event.modifierFlags.contains(.control),
                   let characters = event.characters?.isEmpty == false ? event.characters
                     : event.charactersIgnoringModifiers,

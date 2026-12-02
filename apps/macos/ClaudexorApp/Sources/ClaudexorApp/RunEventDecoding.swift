@@ -192,64 +192,318 @@ extension AppModel {
         }
     }
 
-    /// Minimal unified-diff parser for the Diff tab (paths, +/- counts, hunks).
-    static func parseUnifiedDiff(_ patch: String) -> [DiffFile] {
+    /// Quote-aware unified-diff parser for the Changes surfaces (paths, +/-
+    /// counts, hunks). ONE grammar, mirrored from `packages/core/src/diff.ts`
+    /// (the engine's header parser):
+    /// git C-quoted headers (octal utf8 + single-char escapes), unquoted paths
+    /// that contain spaces (the ` b/` boundary), header-position metadata only
+    /// (content `---`/`+++` lines stay content), and plain GNU `diff -ruN`
+    /// documents opened on the full `--- `/`+++ `/`@@` triple. The full renderer
+    /// and the bounded quick look share this single read; the preview projection
+    /// alone decides what is drawn.
+    nonisolated static func parseUnifiedDiff(_ patch: String) -> [DiffFile] {
         var files: [DiffFile] = []
-        var currentPath: String?
-        var currentHunks: [DiffHunk] = []
-        var currentLines: [DiffLine] = []
-        var currentHeader: String?
+        var oldPath: String?
+        var newPath: String?
+        var hunks: [DiffHunk] = []
+        var lines: [DiffLine] = []
+        var header: String?
         var added = 0
         var removed = 0
+        var inHunk = false
+        var hasCurrent = false
+        /// Document mode decided by the FIRST structural anchor: nil undecided,
+        /// false git-anchored, true plain GNU. Never mixed per document.
+        var plainDoc: Bool?
 
         func closeHunk() {
-            if let header = currentHeader {
-                currentHunks.append(DiffHunk(header: header, lines: currentLines))
-            }
-            currentHeader = nil
-            currentLines = []
+            if let header { hunks.append(DiffHunk(header: header, lines: lines)) }
+            header = nil
+            lines = []
         }
-        func closeFile() {
+        func flush() {
+            guard hasCurrent else { return }
             closeHunk()
-            if let path = currentPath {
-                files.append(DiffFile(path: path, added: added, removed: removed, hunks: currentHunks))
-            }
-            currentPath = nil
-            currentHunks = []
+            files.append(DiffFile(path: newPath ?? oldPath ?? "", added: added, removed: removed, hunks: hunks))
+            hasCurrent = false
+            oldPath = nil
+            newPath = nil
+            hunks = []
             added = 0
             removed = 0
+            inHunk = false
+        }
+        func openFile(old: String?, new: String?) {
+            flush()
+            hasCurrent = true
+            oldPath = old
+            newPath = new
+            inHunk = false
+        }
+        func headerWitness(_ line: String?) -> Bool {
+            guard let line else { return false }
+            return line.contains("\t") || tail(line, 4).trimmingCharacters(in: .whitespaces) == "/dev/null"
         }
 
-        for line in patch.components(separatedBy: "\n") {
+        let all = patch.components(separatedBy: "\n")
+        func plainTriple(at i: Int, midHunk: Bool) -> Bool {
+            guard i + 2 < all.count, hasBytes(all[i], "--- "), hasBytes(all[i + 1], "+++ "), all[i + 2].hasPrefix("@@") else { return false }
+            return midHunk ? (headerWitness(all[i]) && headerWitness(all[i + 1])) : true
+        }
+
+        var idx = 0
+        while idx < all.count {
+            let line = all[idx]
             if line.hasPrefix("diff --git ") {
-                closeFile()
-                // "diff --git a/path b/path" -> take the b/ path
-                let parts = line.split(separator: " ")
-                if let bPart = parts.last, bPart.hasPrefix("b/") {
-                    currentPath = String(bPart.dropFirst(2))
-                } else {
-                    currentPath = parts.count > 2 ? String(parts[2].dropFirst(2)) : line
-                }
+                if plainDoc == nil { plainDoc = false }
+                let paths = splitGitHeaderPaths(String(line.dropFirst("diff --git ".count)))
+                openFile(old: paths.map { stripDiffPrefix($0.0, "a/") },
+                         new: paths.map { stripDiffPrefix($0.1, "b/") })
+                idx += 1
                 continue
             }
-            guard currentPath != nil else { continue }
+            if plainDoc == nil && !hasCurrent
+                && (line.hasPrefix("diff ") || (line.hasPrefix("Binary files ") && line.hasSuffix(" differ"))) {
+                plainDoc = true
+            }
+            if plainDoc != false && (!hasCurrent || (plainDoc == true && inHunk))
+                && plainTriple(at: idx, midHunk: plainDoc == true && inHunk) {
+                plainDoc = true
+                let oldRaw = plainHeaderPath(tail(all[idx], 4))
+                let newRaw = plainHeaderPath(tail(all[idx + 1], 4))
+                openFile(old: oldRaw == "/dev/null" ? nil : stripDiffPrefix(oldRaw, "a/"),
+                         new: newRaw == "/dev/null" ? nil : stripDiffPrefix(newRaw, "b/"))
+                idx += 2 // consume --- and +++; the @@ line is handled next pass
+                continue
+            }
+            if plainDoc == true && line.hasPrefix("Binary files ") && line.hasSuffix(" differ") {
+                let body = String(line.dropFirst("Binary files ".count).dropLast(" differ".count))
+                if let sep = body.range(of: " and ") {
+                    openFile(old: stripDiffPrefix(String(body[..<sep.lowerBound]), "a/"),
+                             new: stripDiffPrefix(String(body[sep.upperBound...]), "b/"))
+                    flush() // a bare binary stub carries no hunks
+                }
+                idx += 1
+                continue
+            }
+            if plainDoc == true && line.hasPrefix("diff ") {
+                flush() // GNU `diff -ruN old new` command echo between files
+                idx += 1
+                continue
+            }
             if line.hasPrefix("@@") {
                 closeHunk()
-                currentHeader = line
+                header = line
+                inHunk = true
+                idx += 1
                 continue
             }
-            guard currentHeader != nil else { continue }
-            if line.hasPrefix("+") && !line.hasPrefix("+++") {
-                added += 1
-                currentLines.append(DiffLine(kind: .add, text: String(line.dropFirst())))
-            } else if line.hasPrefix("-") && !line.hasPrefix("---") {
-                removed += 1
-                currentLines.append(DiffLine(kind: .remove, text: String(line.dropFirst())))
-            } else if line.hasPrefix(" ") {
-                currentLines.append(DiffLine(kind: .context, text: String(line.dropFirst())))
+            if hasCurrent && !inHunk {
+                // HEADER position only: hunk content can never reach these.
+                // Byte prefixes: a name may start with a combining scalar that
+                // would otherwise cluster with the ASCII delimiter before it.
+                if hasBytes(line, "--- ") {
+                    let raw = plainHeaderPath(tail(line, 4))
+                    oldPath = raw == "/dev/null" ? nil : stripDiffPrefix(raw, "a/")
+                } else if hasBytes(line, "+++ ") {
+                    let raw = plainHeaderPath(tail(line, 4))
+                    newPath = raw == "/dev/null" ? nil : stripDiffPrefix(raw, "b/")
+                } else if hasBytes(line, "rename from ") {
+                    oldPath = cUnquoteGitPath(tail(line, "rename from ".utf8.count))
+                } else if hasBytes(line, "rename to ") {
+                    newPath = cUnquoteGitPath(tail(line, "rename to ".utf8.count))
+                } else if hasBytes(line, "copy from ") {
+                    oldPath = cUnquoteGitPath(tail(line, "copy from ".utf8.count))
+                } else if hasBytes(line, "copy to ") {
+                    newPath = cUnquoteGitPath(tail(line, "copy to ".utf8.count))
+                }
+                idx += 1
+                continue
+            }
+            if inHunk {
+                // A combining scalar can join the ASCII marker in one Character.
+                let bytes = line.utf8
+                let marker = bytes.first
+                if marker == UInt8(ascii: "+") {
+                    added += 1
+                    lines.append(DiffLine(kind: .add, text: String(decoding: bytes.dropFirst(), as: UTF8.self)))
+                } else if marker == UInt8(ascii: "-") {
+                    removed += 1
+                    lines.append(DiffLine(kind: .remove, text: String(decoding: bytes.dropFirst(), as: UTF8.self)))
+                } else if marker == UInt8(ascii: " ") {
+                    lines.append(DiffLine(kind: .context, text: String(decoding: bytes.dropFirst(), as: UTF8.self)))
+                } else if marker == UInt8(ascii: "\\"), !lines.isEmpty {
+                    // `\ No newline at end of file` annotates the line just
+                    // above it (a context line: both sides); it is not a row.
+                    lines[lines.count - 1].noNewlineAtEnd = true
+                }
+            }
+            idx += 1
+        }
+        flush()
+        return files
+    }
+
+    /// Strip a leading `a/`/`b/` prefix only when present (plain GNU paths are
+    /// absolute and keep their bytes). Exactly the prefix's ASCII bytes go: a
+    /// name starting with a combining scalar clusters with the `/` into one
+    /// Character, which a Character-level prefix test would miss.
+    private nonisolated static func stripDiffPrefix(_ value: String, _ prefix: String) -> String {
+        hasBytes(value, prefix) ? tail(value, prefix.utf8.count) : value
+    }
+
+    private nonisolated static func hasBytes(_ value: String, _ prefix: String) -> Bool {
+        value.utf8.starts(with: prefix.utf8)
+    }
+
+    private nonisolated static func tail(_ value: String, _ bytes: Int) -> String {
+        String(decoding: value.utf8.dropFirst(bytes), as: UTF8.self)
+    }
+
+    /// Remove line-ending bytes, not a filename's significant trailing spaces.
+    private nonisolated static func stripLineEnds(_ value: String) -> String {
+        var bytes = value.utf8[...]
+        while bytes.last == 0x0D || bytes.last == 0x0A { bytes = bytes.dropLast() }
+        return bytes.endIndex == value.utf8.endIndex ? value : String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// Decode one git C-quoted path token (octal byte escapes + the standard
+    /// single-char escapes) to the real UTF-8 path. The token is parsed as
+    /// UTF-8 BYTES and never as Characters: with `core.quotePath=false` Git
+    /// leaves non-ASCII bytes raw inside the quotes, so the `\t` of a name that
+    /// holds TAB + U+0301 sits in ONE Character with the combining scalar and a
+    /// Character walk drops both the backslash and the TAB. Escaped tabs
+    /// (`"a/\t\314\201"`) and raw ones decode to the same bytes. Unlike core's
+    /// summary the app keeps spaces for display; callers split off header tabs
+    /// first.
+    private nonisolated static func cUnquoteGitPath(_ raw: String) -> String {
+        let bytes = Array(stripLineEnds(raw).utf8)
+        let quote = UInt8(ascii: "\"")
+        guard bytes.count >= 2, bytes.first == quote, bytes.last == quote else {
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        let inner = bytes[1..<(bytes.count - 1)]
+        var out: [UInt8] = []
+        out.reserveCapacity(inner.count)
+        var i = inner.startIndex
+        while i < inner.endIndex {
+            let byte = inner[i]
+            i += 1
+            guard byte == UInt8(ascii: "\\") else { out.append(byte); continue }
+            // A lone trailing backslash is not an escape: keep it as bytes.
+            guard i < inner.endIndex else { out.append(byte); break }
+            let next = inner[i]
+            if next >= UInt8(ascii: "0"), next <= UInt8(ascii: "7") {
+                var value = 0
+                var digits = 0
+                while i < inner.endIndex, digits < 3,
+                      inner[i] >= UInt8(ascii: "0"), inner[i] <= UInt8(ascii: "7") {
+                    value = value * 8 + Int(inner[i] - UInt8(ascii: "0"))
+                    i += 1
+                    digits += 1
+                }
+                out.append(UInt8(truncatingIfNeeded: value))
+                continue
+            }
+            if let escaped = simpleEscapeByte(next) {
+                out.append(escaped)
+                i += 1
+                continue
+            }
+            // Git emits no other escape; an unknown one keeps its byte instead
+            // of swallowing the character after the backslash.
+            out.append(next)
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// The standard single-character escapes Git prints inside a C-quoted
+    /// token, as the byte each one stands for.
+    private nonisolated static func simpleEscapeByte(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case UInt8(ascii: "n"): return 0x0A
+        case UInt8(ascii: "t"): return 0x09
+        case UInt8(ascii: "r"): return 0x0D
+        case UInt8(ascii: "\""): return 0x22
+        case UInt8(ascii: "\\"): return 0x5C
+        case UInt8(ascii: "a"): return 0x07
+        case UInt8(ascii: "b"): return 0x08
+        case UInt8(ascii: "f"): return 0x0C
+        case UInt8(ascii: "v"): return 0x0B
+        default: return nil
+        }
+    }
+
+    /// Split a `diff --git a/x b/x` remainder into its two quote-aware path
+    /// tokens, on UTF-8 bytes so a combining scalar after the `/` cannot hide the
+    /// ` b/` boundary. A header that names ONE path (mode change, binary, empty
+    /// file) repeats it byte for byte, so that equal split is preferred; a
+    /// rename/copy header is never distinguished here and is overridden by its
+    /// `rename`/`copy` lines. Otherwise an unquoted a-path may contain spaces and
+    /// the boundary is the first ` b/`. Mirrors core `splitHeaderPaths`.
+    private nonisolated static func splitGitHeaderPaths(_ rest: String) -> (String, String)? {
+        let c = Array(stripLineEnds(rest).utf8)
+        let sp = UInt8(ascii: " "), quote = UInt8(ascii: "\""), slash = UInt8(ascii: "/")
+        func text(_ s: ArraySlice<UInt8>) -> String { String(decoding: s, as: UTF8.self) }
+        // `a/X b/X`: 2 + n + 3 + n bytes, the second half equal to the first.
+        if c.count >= 7, c[0] == UInt8(ascii: "a"), c[1] == slash, (c.count - 5) % 2 == 0 {
+            let n = (c.count - 5) / 2
+            if c[(2 + n)..<(5 + n)].elementsEqual([sp, UInt8(ascii: "b"), slash]), c[2..<(2 + n)].elementsEqual(c[(5 + n)...]) {
+                return (text(c[..<(2 + n)]), text(c[(3 + n)...]))
             }
         }
-        closeFile()
-        return files
+        var tokens: [String] = []
+        var i = 0
+        func findBSplitter(_ from: Int) -> Int? {
+            var k = from
+            while k + 2 < c.count {
+                if c[k] == sp && c[k + 1] == UInt8(ascii: "b") && c[k + 2] == slash { return k }
+                k += 1
+            }
+            return nil
+        }
+        while i < c.count && tokens.count < 2 {
+            while i < c.count && c[i] == sp { i += 1 }
+            if i >= c.count { break }
+            if c[i] == quote {
+                var j = i + 1
+                while j < c.count {
+                    if c[j] == UInt8(ascii: "\\") { j += 2; continue }
+                    if c[j] == quote { break }
+                    j += 1
+                }
+                let end = min(j + 1, c.count)
+                tokens.append(cUnquoteGitPath(text(c[i..<end])))
+                i = end
+            } else if tokens.isEmpty {
+                if let b = findBSplitter(i) {
+                    tokens.append(text(c[i..<b]))
+                    i = b + 1
+                } else {
+                    let start = i
+                    while i < c.count && c[i] != sp { i += 1 }
+                    tokens.append(text(c[start..<i]))
+                }
+            } else {
+                tokens.append(text(c[i...]))
+                i = c.count
+            }
+        }
+        guard tokens.count == 2, !tokens[0].isEmpty, !tokens[1].isEmpty else { return nil }
+        return (tokens[0], tokens[1])
+    }
+
+    /// Cut the tab delimiter (and any timestamp) in a `---`/`+++` header, then
+    /// unquote the path without trimming spaces. The separator is a raw TAB
+    /// BYTE: an escaped tab inside a C-quoted name is not a delimiter, and a
+    /// raw one clusters with a following combining scalar in String terms, so
+    /// a `firstIndex(of: "\t")` search would miss it.
+    private nonisolated static func plainHeaderPath(_ raw: String) -> String {
+        let bytes = raw.utf8
+        if let tab = bytes.firstIndex(of: 0x09) {
+            return cUnquoteGitPath(String(decoding: bytes[..<tab], as: UTF8.self))
+        }
+        return cUnquoteGitPath(raw)
     }
 }

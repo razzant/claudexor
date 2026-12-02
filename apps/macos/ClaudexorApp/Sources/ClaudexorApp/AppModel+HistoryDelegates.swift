@@ -40,7 +40,7 @@ extension AppModel {
     }
 
     func invalidateWorkspaceHistory() {
-        guard workspaceHistoryVisible else { return }
+        guard inspectorPresented else { return }
         Task { await loadWorkspaceHistory() }
     }
 }

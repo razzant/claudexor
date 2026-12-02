@@ -77,24 +77,24 @@ extension AppModel {
     /// The full legacy aggregate belongs exclusively to the visible workspace.
     /// A feed replay never invalidates or reissues this request.
     func loadWorkspaceHistory() async {
-        guard workspaceHistoryVisible, let id = selectedThreadId,
+        guard !Task.isCancelled, inspectorPresented, let id = selectedThreadId,
               let client = gateway(for: selectedExecutionLocation) else { return }
         let key = "\(selectedExecutionLocation.rawValue)|\(id)|\(ObjectIdentifier(client))"
         await workspaceHistoryLoader.load(key: key) { [weak self] in await self?.readWorkspaceHistory() }
     }
 
     private func readWorkspaceHistory() async {
-        guard workspaceHistoryVisible, let id = selectedThreadId,
+        guard !Task.isCancelled, inspectorPresented, let id = selectedThreadId,
               let client = gateway(for: selectedExecutionLocation) else { return }
         let location = selectedExecutionLocation
         workspaceHistoryError = nil
         do {
             let detail = try await client.threadDetail(id: id)
-            guard !Task.isCancelled, workspaceHistoryVisible, selectedThreadId == id,
+            guard !Task.isCancelled, inspectorPresented, selectedThreadId == id,
                   selectedExecutionLocation == location, isCurrentGateway(client, at: location) else { return }
             selectedThreadDetail = detail
         } catch {
-            guard !Task.isCancelled, workspaceHistoryVisible, selectedThreadId == id,
+            guard !Task.isCancelled, inspectorPresented, selectedThreadId == id,
                   selectedExecutionLocation == location else { return }
             workspaceHistoryError = "Could not load workspace: \(error.localizedDescription)"
         }

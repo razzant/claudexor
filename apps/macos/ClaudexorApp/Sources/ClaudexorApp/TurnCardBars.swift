@@ -23,6 +23,9 @@ struct TurnReceiptRow: View {
     let onToggle: () -> Void
     let onOpenWorkspace: () -> Void
     var historyRun: ThreadHistoryRun? = nil
+    /// The turn's Changes quick look: nil when the run offers none.
+    var changesExpanded: Bool? = nil
+    var onToggleChanges: () -> Void = {}
 
     private var line: TurnPresentation.StatusLine { TurnPresentation.statusLine(for: run) }
 
@@ -43,6 +46,17 @@ struct TurnReceiptRow: View {
         HStack(spacing: Theme.Spacing.sm) {
             Button(action: onToggle) { receipt }
                 .buttonStyle(.plain)
+            // Changes opens THIS run's patch under its answer;
+            // the workspace affordance beside it stays the full view.
+            if let changesExpanded {
+                Button(action: onToggleChanges) {
+                    Label("Changes", systemImage: changesExpanded ? "chevron.up" : "plusminus")
+                        .font(.caption).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(changesExpanded ? "Hide changes" : "Show changes")
+                .help(changesExpanded ? "Hide this run's changes" : "Show this run's changes under the answer")
+            }
             // The "workspace" affordance (replaces ⧉): open this run's changes /
             // artifacts / evidence in the thread workspace.
             Button(action: onOpenWorkspace) {

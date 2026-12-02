@@ -800,6 +800,15 @@ participant, gate, review and required actions. Active and legacy runs have
 null `runFacts`. Older receipts lacking presentation use the artifact/failure
 fallback.
 
+Use `?patchReferenceOnly=true` when run detail is needed without displaying
+patch text. A patch primary keeps its `kind`, `path` and `bytes`, with `text: null`
+and `truncated: true`; answers (with any opted-in earlier view) and other outputs are unchanged.
+Omit the parameter or pass `false` for the original detail response. Pre-option
+daemons ignore the parameter and can still return their bounded inline patch;
+treat either patch form as metadata, not an answer, and do not show or keep that
+text (CLAUDEXOR_BIBLE.md INV-136). Read
+`GET /v2/runs/:id/artifacts/<path>` separately on demand, with `final/patch.diff` as `<path>` for the patch.
+
 For opted-in reads, cache the serving daemon's valid `GET /v2/operations` catalog.
 Add `?includeFinalMessages=true` only if `get:runs.id` advertises it. If catalog
 discovery fails, use the plain GET and retry discovery on the next opt-in.

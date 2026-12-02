@@ -467,14 +467,41 @@ frequency and volume are. The contracts:
   facts, a bounded primary diagnostic preview, and path+byte metadata; complete
   evidence opens from the run folder on demand. A multi-megabyte monospaced
   `Text` is forbidden.
-- **Tab-demand payloads.** Multi-megabyte `final/patch.diff` is fetched and
-  parsed only when Diff opens, with an explicit loading state — never during
-  generic thread/run hydration. Control API primary-output text is a bounded
+- **Demand reads.** Thread/run hydration never reads `final/patch.diff`. The
+  workspace Changes tab owns the full diff. Opening the inline Changes quick look
+  reads only the bound run: sparse facts use the existing run-detail endpoint
+  without fetching legacy answer/plan/report files. The text artifact reader
+  caps transport at 4 MiB; the quick look retains only display rows and totals.
+  See CLAUDEXOR_BIBLE.md, INV-136, for the patch-read boundary.
+  The app parses the patch with ONE quote-aware grammar mirrored from
+  `packages/core/src/diff.ts` (git C-quoted octal/escape headers, unquoted paths
+  containing spaces via the ` b/` boundary, header-position metadata only so
+  content `---`/`+++` lines stay content, and plain GNU `diff -ruN` documents
+  opened on the full `--- `/`+++ `/`@@` triple); the full renderer and the quick look
+  share that grammar, not an implicit fetch: a cold quick look and the full tab are
+  two separately explicit reads, while full → quick may reuse the parsed result
+  already opened for the same run, location and client. Read failures are typed and
+  honest: the daemon's
+  `patch_view_unavailable` 413 carries its reason/inventory in nested `context`
+  (legacy top-level shape stays a fallback), and that typed absence, the ordinary
+  4 MiB text-cap 413, malformed UTF-8 and a non-diff body are permanent
+  not-renderable reasons with NO Retry and no raw host path; only a transient
+  500/offline/listed-404 offers Retry. The footer discloses exact omitted counts
+  and at most the first three named omitted paths; the complete file list and
+  unclipped text open only through the explicit "Open full changes" transition.
+  Each drawn row clamps to two visual lines, independent of the disclosed
+  400-byte bound; the preview never promises full visible content.
+  Control API primary-output text is a bounded
   256 KiB inline preview with `truncated=true` + full artifact path/byte size;
   complete output opens on demand. Patch availability comes from result/artifact
   metadata, not the loaded `[DiffFile]`; a pre-metadata tab open retriggers when
-  metadata lands, while 413/network/non-text failures show the reason, artifact
-  path, and Retry instead of a perpetual spinner.
+  metadata lands. The full tab uses the same Retry rules. Apply, Apply as branch
+  and Revert follow the server's eligibility without a prior patch read.
+  If retention has reclaimed the artifacts, the read returns a typed
+  `run_expired_by_retention` (HTTP 410). Changes names the unavailable artifact
+  and explains why without offering Retry.
+  Evidence reads `final/patch.diff` and reviewer `reviews/*/evidence/DIFF.patch`
+  copies only on a row press.
 - **Bounded eager history; no lazy nesting (D-13 A).** Reopening long selectable
   chat text can still trigger a SwiftUI lazy-geometry layout/allocation loop on
   macOS 26 even without expanding a receipt. `ConversationHistoryStack` uses a
@@ -911,7 +938,7 @@ frequency and volume are. The contracts:
     "run: <id> ×" chip clears back to whole-thread) and renders that run's
     Outcome facts at the top; run detail is DEMOTED, not deleted — it is the
     run-filtered state of this panel. Changes = the thread-cumulative diff
-    (isolated-thread apply-thread action + per-run diffs beneath); Artifacts = a
+    (isolated-thread apply-thread action + per-run "Show changes" opens); Artifacts = a
     gallery across the thread's runs (images grid + compact file rows) with
     bounded in-app previews; HTML/SVG render as literal source and every preview
     offers Reveal in Finder. Evidence = per-run
@@ -982,9 +1009,17 @@ views in the shared design-system files; screens compose them.
      spells from its code. The WHOLE receipt row is the
      click target → it toggles the inline activity transcript (auto-expanded
      while the run is active, collapsed after unless the user pins it: progress
-     never disappears, it becomes the log). A trailing "workspace" affordance
-     (replacing the old ⧉ inspector button) opens the thread workspace filtered
-     to this run. Owner mapper: `TurnPresentation` (`TurnReceiptRow`).
+     never disappears, it becomes the log). A finished writing run (or finished
+     run with a patch) adds a Changes toggle. It reads that run and location only
+     after opening, draws the first text change and at most 24 rows (up to 400
+     UTF-8 bytes each before the ellipsis, and each row clamped to two visual
+     lines), and discloses exact omitted counts plus at most the first three
+     named omitted paths; the complete file list and unclipped text open only
+     through "Open full changes". A missing patch, confirmed no-change, finalizing
+     result and failed read stay distinct; a typed oversize/unrenderable/malformed
+     absence offers no Retry. “Open full changes” opens the
+     workspace on the Changes tab for the same run. A trailing workspace button
+     keeps its ordinary behaviour. Owner mapper: `TurnPresentation` (`TurnReceiptRow`).
   4. the inline activity transcript (reasoning segments, DIMMED mid-run
      narration, humane tool rows) when expanded;
   5. plan question cards (interactive) and the "Implement plan" affordance stay
@@ -992,15 +1027,21 @@ views in the shared design-system files; screens compose them.
   6. decision + apply render ONCE (never duplicated with the workspace): the
      receipt carries the DecisionBar + apply ONLY when the run needs a decision;
      a clean run applies from the workspace Changes tab. Then the silent-failure
-     card when honest. Detailed changes/artifacts/evidence live in the thread
-     workspace, not on the card.
+     card when honest. The quick look immediately follows its receipt and adds
+     no Apply/Revert. After an explicit opening, the feed brings the laid-out
+     first changed line into view if it is clipped, including at the tail;
+     ordinary growth keeps following. Closing or scrolling cancels that reveal.
+     Complete changes, artifacts and evidence live in the thread workspace.
   The workspace opens via the "workspace" affordance / the toolbar toggle /
   clicking a receipt with no activity to expand — a manual close stays closed
   (one `inspectorPresented` binding).
 - **Run-filtered workspace (demoted run detail).** Selecting a receipt filters
-  the thread workspace to that run: its Outcome facts render at the top
-  (server-owned banner verbatim, answer, plan readiness, review verdict +
-  findings — read-only; decisions live on the receipt), then the Changes /
+  the thread workspace to that run: its Outcome facts open from a collapsed
+  "Run details" strip at the top (server-owned banner verbatim, answer and
+  earlier text, plan readiness, review verdict + findings — read-only;
+  decisions live on the receipt). The opening reads one reference-only detail,
+  joined by scoped Evidence/Changes; until it lands the strip shows loading or
+  Retry, never list-only facts. Then the Changes /
   Artifacts / Evidence tabs scope to that one run. Apply follows the server
   eligibility ONLY (batch-6 item f): the Apply / Apply-as-branch buttons are
   HIDDEN, not disabled, unless the gate says the run is eligible.
@@ -1585,18 +1626,24 @@ views in the shared design-system files; screens compose them.
   and renders the run's Outcome facts at the top (server banner verbatim, answer,
   plan readiness, review verdict + findings, material facts via
   `RunFacts.headerPrimary`, best-of candidate cards). Default tab: `changes`;
-  a filtered run that failed with no output opens on `evidence` (`WorkspaceTabPolicy`,
-  no-auto-jump-after-manual-selection guard).
+  a filtered run that failed with no output opens on `evidence` (`WorkspaceTabPolicy`;
+  a manual tab holds while the panel stays on that run or thread).
   - **Changes** — the thread-cumulative diff: the isolated-thread apply-thread
-    action (`ApplyThreadBar`) plus per-run diff sections beneath. Apply / Apply-
+    action (`ApplyThreadBar`) plus a section per run whose patch loads only on
+    its "Show changes", a Changes click or "Open full changes". Apply / Apply-
     as-branch are HIDDEN unless the server eligibility says the run is eligible
     (never disabled); a decision-flow run applies from its chat receipt instead.
   - **Artifacts** — a gallery across the thread's runs (`ArtifactGalleryView`
     over a run list, `GET /runs/:id/produced`): images grid + compact file rows,
     plus an "Open preview" affordance (`WKWebView`, `loadFileURL` for the
-    project's `index.html`) on SOLID surfaces — web content is never glass-backed.
+    project's `index.html`) on SOLID surfaces — web content is never glass-backed. For one filtered
+    completed run the gallery also lists the images that run kept under its own directory
+    (`GET /v2/runs/:id/artifacts`): a retained snapshot of that run, disclosed as such, NOT a proven set
+    of files the run changed. The produced view above and the paths of an already-opened full diff
+    stay as they are.
   - **Evidence** — per-run diagnostics/receipts (`RunEvidenceView`): a single
-    filtered run inline, the whole thread as lazy disclosure sections. Bounded
+    filtered run inline, the whole thread (even one run) as collapsed disclosures;
+    a cold run shows loading or Retry, not "no longer available". Bounded
     typed error/context summaries + raw-evidence paths; full `events.jsonl` and
     logs stay one click away in the run folder, never eagerly laid out.
   An empty / no-output thread reads an honest "No project output in this thread."

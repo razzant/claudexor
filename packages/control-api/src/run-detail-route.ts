@@ -30,6 +30,12 @@ export const RUN_DETAIL_OPERATION = jsonOperation(
         description:
           "Include the earlier assistant text preview and exact artifact path beside an eligible primary answer. Omission or false keeps the original primary output shape.",
       }),
+      queryParam({
+        name: "patchReferenceOnly",
+        enum: ["true", "false"],
+        description:
+          "Return a reference instead of inline text for a patch primary output. Omission or false keeps the original run detail.",
+      }),
       RUN_DEADLINE_FACTS_HEADER,
     ],
   },
@@ -39,6 +45,7 @@ export function parseRunDetailQuery(url: URL) {
   return {
     includeFinalMessages: optionalBooleanQuery(url, "includeFinalMessages"),
     includeEarlierAssistantOutput: optionalBooleanQuery(url, "includeEarlierAssistantOutput"),
+    patchReferenceOnly: optionalBooleanQuery(url, "patchReferenceOnly"),
   };
 }
 
