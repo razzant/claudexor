@@ -608,6 +608,42 @@ describe("Ultrafast on a live Codex model turn", () => {
     });
   });
 
+  it.each([
+    [["ultrafast", "priority"], "ultrafast"],
+    [["priority"], "fast"],
+    [["default"], null],
+  ] as const)(
+    "keeps the accelerated floor for the selected catalog %j",
+    async (tiers, expected) => {
+      const fixture = setup((init) => {
+        expect(JSON.parse(String(init?.body)).service_tier).toBe(
+          expected === "fast" ? "priority" : expected,
+        );
+        return answered("default", "token");
+      });
+      fixture.fetcher.mockResolvedValueOnce(tiered(...tiers));
+      fixture.request.options.processingPreference = "ultrafast";
+      fixture.request.options.processingFallback = "fast_or_refuse";
+      const result = await fixture.adapter.invoke(fixture.request, fixture.context);
+      const sends = fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
+      expect(sends).toHaveLength(expected === null ? 0 : 1);
+      expect(fixture.onDispatch).toHaveBeenCalledTimes(expected === null ? 0 : 1);
+      if (expected === null) {
+        expect(result.problem).toMatchObject({
+          code: "processing_unavailable",
+          context: { generationStarted: false },
+        });
+        expect(result.problem?.context).not.toHaveProperty("processingFallback");
+      } else {
+        expect(result.processing).toMatchObject({
+          requested: "ultrafast",
+          submitted: expected,
+          observed: "standard",
+        });
+      }
+    },
+  );
+
   it("classifies only a confirmed pre-generation Ultrafast refusal as advisory", async () => {
     const refused = (status: number, code: string) => {
       const fixture = setup((init) => {

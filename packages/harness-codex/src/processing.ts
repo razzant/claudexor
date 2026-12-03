@@ -90,6 +90,27 @@ export function prepareCodexProcessing(
   );
 }
 
+export function selectCodexAcceleratedProcessing(
+  preference: "ultrafast" | "fast",
+  capability: ProcessingCapability | undefined,
+  allowPaid = true,
+  subscription: boolean | null = null,
+): ProcessingReceipt | undefined {
+  const allowed =
+    preference === "ultrafast" ? (["ultrafast", "fast"] as const) : (["fast"] as const);
+  for (const mode of allowed) {
+    const receipt = prepareCodexProcessing(mode, capability, undefined, allowPaid, subscription);
+    if (receipt?.submitted === mode) {
+      return {
+        ...receipt,
+        requested: preference,
+        reason: mode === preference ? receipt.reason : "ultrafast_unavailable; fast_selected",
+      };
+    }
+  }
+  return undefined;
+}
+
 /** Only a mode-qualified included allowance can retain nonstandard service
  * under a no-paid policy. Account authentication is still checked by the route. */
 export function codexProcessingForPaidPolicy(

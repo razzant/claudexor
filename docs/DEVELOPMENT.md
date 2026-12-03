@@ -734,6 +734,15 @@ precedence and is disclosed. Keep the captured preference and canonical request
 unchanged on exact replay. A confirmed no-generation processing refusal may
 produce a new Standard request and reservation; an unknown outcome may not.
 
+For Codex HTTP model operations, `options.processingFallback: "fast_or_refuse"`
+opts into an accelerated floor for Fast or Ultrafast (incompatible with a native
+`serviceTier` override). The selected account's model advertisement is checked
+before dispatch: Ultrafast may select ordinary Fast, but neither request may
+select Standard. Missing eligible tiers produce `processing_unavailable` with
+`generationStarted: false` and no Standard fallback hint. This does not guarantee
+that the provider applies the submitted tier. Keep any observed tier separate
+and do not regenerate after a successful response at a different tier.
+
 Choosing Fast or Ultrafast permits that service within existing monetary limits. It
 does not enable paid account settings, change credentials, buy credits, or raise
 limits. An explicit no-paid policy selects ordinary fallback before dispatch

@@ -32,7 +32,7 @@ export function processingAdmissionProblem(
     context: {
       ...problem.context,
       generationStarted: false,
-      processingFallback: "standard",
+      ...(options.processingFallback === undefined ? { processingFallback: "standard" } : {}),
       processingRefusal: refusal,
     },
   };
