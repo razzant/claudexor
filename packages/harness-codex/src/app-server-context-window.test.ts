@@ -48,8 +48,14 @@ async function runFixture(
     catalogFails?: boolean;
     catalogLines?: string[];
     stopAt?: "config" | "catalog" | "usage";
-    catalogCleanup?: "survivor-event" | "survivor-callback" | "proof-event" | "proof-callback";
+    catalogCleanup?:
+      | "survivor-event"
+      | "survivor-callback"
+      | "proof-event"
+      | "proof-callback"
+      | "permission-denied";
     serverProofLimitation?: boolean;
+    serverSurvivors?: readonly number[];
     approval?: boolean;
     written?: boolean;
     disconnect?: boolean;
@@ -74,11 +80,19 @@ async function runFixture(
   const spawn: typeof spawnProcess = async function* (bin, args, opts = {}) {
     launches.push({ bin, args, cwd: opts.cwd, env: opts.env, inheritEnv: opts.inheritEnv });
     if (args.includes("debug")) {
+      expect(opts.allowUnconfirmedReadEnd).toBe(true);
       if (options.stopAt === "catalog") stop.abort();
       const report = options.catalogCleanup;
       const evidence = report?.startsWith("survivor")
         ? { rootPid: 314, survivors: [314], unresolved: [] }
-        : { rootPid: 313, survivors: [], unresolved: [PROOF_LIMIT] };
+        : {
+            rootPid: 313,
+            survivors: [],
+            unresolved:
+              report === "permission-denied"
+                ? [{ pgid: 313, reason: "permission_denied" }]
+                : [PROOF_LIMIT],
+          };
       if (report?.endsWith("callback")) {
         opts.onTerminationUnconfirmed?.(evidence);
         throw new Error("synthetic catalog stdout frame exceeded its size limit");
@@ -89,19 +103,20 @@ async function runFixture(
         yield { type: "stdout", line };
       // A clean exit is still possible after the reader crosses its own aggregate limit.
       catalogAborted = opts.abortSignal?.aborted;
-      if (report !== "survivor-event")
+      if (report !== "survivor-event" && report !== "permission-denied")
         yield { type: "exit", code: options.catalogFails || report ? 1 : 0, signal: null };
       if (report) yield { type: "termination_unconfirmed", ...evidence };
       return;
     }
+    expect(opts.allowUnconfirmedReadEnd).toBeUndefined();
     const queue: string[] = [];
     let wake: (() => void) | undefined;
     let ended = false;
     let closedNormally = false;
     const serverEvidence = {
       rootPid: 211,
-      survivors: [],
-      unresolved: [{ ...PROOF_LIMIT, pgid: 211 }],
+      survivors: [...(options.serverSurvivors ?? [])],
+      unresolved: options.serverProofLimitation ? [{ ...PROOF_LIMIT, pgid: 211 }] : [],
     };
     const push = (value: JsonObject) => {
       queue.push(JSON.stringify(value));
@@ -260,11 +275,11 @@ async function runFixture(
       }
       closedNormally = true;
       yield { type: "exit", code: 0, signal: null };
-      if (options.serverProofLimitation)
+      if (options.serverProofLimitation || options.serverSurvivors)
         yield { type: "termination_unconfirmed", ...serverEvidence };
     } finally {
       clearTimeout(bound);
-      if (!closedNormally && options.serverProofLimitation)
+      if (!closedNormally && (options.serverProofLimitation || options.serverSurvivors))
         opts.onTerminationUnconfirmed?.(serverEvidence);
     }
   };
@@ -573,6 +588,23 @@ describe("managed native Codex context window", () => {
     },
   );
 
+  it("does not start a turn when the catalog's direct group is unreadable and has not closed", async () => {
+    const { calls, thread, completed, events } = await runFixture({
+      catalogCleanup: "permission-denied",
+    });
+    expect(thread).toBeUndefined();
+    expect(calls.some(({ method }) => method === "turn/start")).toBe(false);
+    for (const event of [events.find(({ type }) => type === "error"), completed]) {
+      expect(event?.payload).toMatchObject({
+        code: "codex_control_loss",
+        termination_unconfirmed: {
+          survivors: [],
+          unresolved: [{ pgid: 313, reason: "permission_denied" }],
+        },
+      });
+    }
+  });
+
   it.each(["proof-event", "survivor-callback"] as const)(
     "preserves both process reports and does not claim a confirmed Stop (%s)",
     async (catalogCleanup) => {
@@ -594,25 +626,32 @@ describe("managed native Codex context window", () => {
     },
   );
 
-  it.each([false, true])(
-    "distinguishes an approval refusal from loss of server control (server evidence=%s)",
-    async (serverProofLimitation) => {
-      const { calls, completed, events } = await runFixture({
-        approval: true,
-        catalogCleanup: "proof-event",
-        serverProofLimitation,
-      });
+  it.each([
+    { name: "catalog proof limit only", catalogCleanup: "proof-event", unresolved: [PROOF_LIMIT] },
+    {
+      name: "server proof limit only",
+      managed: false,
+      serverProofLimitation: true,
+      unresolved: [{ ...PROOF_LIMIT, pgid: 211 }],
+    },
+    {
+      name: "both proof limits",
+      catalogCleanup: "proof-event",
+      serverProofLimitation: true,
+      unresolved: [{ ...PROOF_LIMIT, pgid: 211 }, PROOF_LIMIT],
+    },
+    { name: "server survivor", managed: false, serverSurvivors: [211], unresolved: [] },
+  ] as const)(
+    "distinguishes an approval refusal from loss of server control ($name)",
+    async ({ unresolved, ...fixture }) => {
+      const survivors = "serverSurvivors" in fixture ? (fixture.serverSurvivors ?? []) : [];
+      const { calls, completed, events } = await runFixture({ ...fixture, approval: true });
       expect(calls).toContainEqual({ id: "approval-1", result: { decision: "decline" } });
-      const code = serverProofLimitation ? "codex_control_loss" : "codex_approval_required";
+      const code = survivors.length ? "codex_control_loss" : "codex_approval_required";
       for (const event of [events.find(({ type }) => type === "error"), completed]) {
         expect(event?.payload).toMatchObject({
           code,
-          termination_unconfirmed: {
-            survivors: [],
-            unresolved: serverProofLimitation
-              ? [{ ...PROOF_LIMIT, pgid: 211 }, PROOF_LIMIT]
-              : [PROOF_LIMIT],
-          },
+          termination_unconfirmed: { survivors, unresolved },
         });
       }
     },

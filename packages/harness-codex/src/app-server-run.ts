@@ -201,7 +201,7 @@ export async function* runCodexAppServer(
         inheritEnv: input.spec.env_inheritance,
         keepStdinOpen: true,
         abortSignal: abort.signal,
-        onTerminationUnconfirmed: cleanup.recordServer,
+        onTerminationUnconfirmed: cleanup.recordServerAfterReadFailure,
         onSpawn(childIo) {
           io = childIo;
           void childIo.closed.then(() => closeOwners());
@@ -571,7 +571,7 @@ export async function* runCodexAppServer(
     if (serverRefusal) harnessReportedError = true;
     const requestRefusal = codexRequestRefusal(failure);
     const code =
-      cancellation.failure || (aborted ? cleanup.unconfirmed : cleanup.blocksStart)
+      cancellation.failure || (aborted ? cleanup.unconfirmed : cleanup.controlLost)
         ? "codex_control_loss"
         : (serverRefusal?.code ?? "codex_app_server_failure");
     const nativeError =

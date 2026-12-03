@@ -1388,9 +1388,10 @@ for a new console is outside it. The Windows tree kill is
 needs no process group; the child also joins libuv's kill-on-close Job, so it
 normally ends with the daemon process. Its descendants never join that Job: they
 end through the harness itself or the tree kill.
-If the bounded reap still observes the direct child alive, the streaming helper
-closes its own pipes and reports unconfirmed termination without an exit event.
-Any registration the launch owns remains until the child's actual close.
+Ordinary capture, including deterministic gates, still waits for `close`.
+Only the optional Codex catalog can end its I/O when the bounded reap reaches
+an unconfirmed direct child. This reports uncertainty without an exit event;
+the launch's registration and close handle still belong to the actual `close`.
 A consumer passes `windowsConsole: "none"` to keep `DETACHED_PROCESS` and no
 console at all: agy does so for its runs and `--version` probe, because its
 print mode treats an openable `CONIN$` as interactive, and console programs an

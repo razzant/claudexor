@@ -59,6 +59,7 @@ async function readNativeCatalog(
       inheritEnv: input.spec.env_inheritance,
       abortSignal: AbortSignal.any([signal, oversized.signal]),
       timeoutMs: CATALOG_READ_MS,
+      allowUnconfirmedReadEnd: true,
       stdoutFraming: "lf",
       streamLimits: { stdoutFrameBytes: CATALOG_BYTES, queuedFrames: 1, stderrBytes: 8_192 },
       onTerminationUnconfirmed: reportCleanup,

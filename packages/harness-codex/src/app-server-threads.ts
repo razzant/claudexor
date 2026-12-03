@@ -38,17 +38,28 @@ export function codexCleanupIsProofLimitation(event: CodexCleanupEvidence): bool
 /** The optional catalog and the app-server each own one child and its reap result. */
 export class CodexRunCleanup {
   private catalog?: CodexCleanupEvidence;
-  private server?: CodexCleanupEvidence;
+  private server?: { evidence: CodexCleanupEvidence; yielded: boolean };
 
   readonly recordCatalog = (evidence: CodexCleanupEvidence): void => {
     this.catalog = evidence;
   };
-  readonly recordServer = (evidence: CodexCleanupEvidence): void => {
-    this.server = evidence;
+  recordServer(evidence: CodexCleanupEvidence): void {
+    this.server = { evidence, yielded: true };
+  }
+  readonly recordServerAfterReadFailure = (evidence: CodexCleanupEvidence): void => {
+    this.server = { evidence, yielded: false };
   };
 
   get blocksStart(): boolean {
     return !!this.server || (!!this.catalog && !codexCleanupIsProofLimitation(this.catalog));
+  }
+
+  get controlLost(): boolean {
+    // A proof limitation reported while unwinding a failed read describes the
+    // cleanup only; an independent termination event can itself fail the run.
+    const server = this.server;
+    if (server && (server.yielded || !codexCleanupIsProofLimitation(server.evidence))) return true;
+    return !!this.catalog && !codexCleanupIsProofLimitation(this.catalog);
   }
 
   get unconfirmed(): boolean {
@@ -57,12 +68,11 @@ export class CodexRunCleanup {
 
   payload(): JsonObject {
     if (!this.unconfirmed) return {};
-    const survivors = new Set([
-      ...(this.server?.survivors ?? []),
-      ...(this.catalog?.survivors ?? []),
-    ]);
+    const server = this.server?.evidence;
+    const catalog = this.catalog;
+    const survivors = new Set([...(server?.survivors ?? []), ...(catalog?.survivors ?? [])]);
     const unresolved = new Map(
-      [...(this.server?.unresolved ?? []), ...(this.catalog?.unresolved ?? [])].map((group) => [
+      [...(server?.unresolved ?? []), ...(catalog?.unresolved ?? [])].map((group) => [
         `${group.pgid}:${group.reason}`,
         group,
       ]),

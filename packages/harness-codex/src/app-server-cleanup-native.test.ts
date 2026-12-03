@@ -239,6 +239,12 @@ describe("native process Codex cleanup (no vendor credentials)", () => {
     const error = events.find((e) => e.type === "error");
     expect(error?.payload?.["code"]).toBe("codex_app_server_failure");
     expect(error?.error).toMatch(/Invalid Codex app-server frame/);
+    const proof = { survivors: [], unresolved: [{ reason: WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE }] };
+    expect(error?.payload?.["termination_unconfirmed"]).toMatchObject(proof);
+    expect(events.at(-1)?.payload).toMatchObject({
+      code: "codex_app_server_failure",
+      termination_unconfirmed: proof,
+    });
   }, 30000);
   it("drops a partial frame an inheriting descendant holds past the post-exit drain", async () => {
     // The same kind of unterminated bytes as above, but the pipe never reaches

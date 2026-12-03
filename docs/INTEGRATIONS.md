@@ -1892,10 +1892,12 @@ the provider check does not fetch turns. Unsupported or ambiguous discovery
 (including a legacy config reply with a separately selected profile) leaves
 native defaults in place, as do custom providers and catalog overrides. A
 `model_providers.openai.model_catalog_url` override counts even when the provider
-is still named `openai`. If the optional catalog stops on Windows and only
+is still named `openai`. If the optional catalog closes on Windows and only
 whole-tree proof is unavailable, the run keeps the native default and records
-that limitation. An observed survivor prevents a new thread from starting; Stop
-is not reported as clean if teardown is unconfirmed.
+that limitation. An observed survivor or an unconfirmed catalog that returned
+before the direct child closed prevents thread dispatch. Stop is not reported as
+clean if teardown is unconfirmed; a Windows proof limitation during cleanup
+does not replace an already-reported approval refusal or malformed frame.
 Claudexor does not set an auto-compaction threshold. Codex can derive one from
 its window when no explicit limit applies; the window receipt does not measure it.
 
