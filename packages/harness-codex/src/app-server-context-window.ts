@@ -2,6 +2,7 @@ import { spawnProcess } from "@claudexor/core";
 import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { asObject, type CodexAppServerRunInput, type JsonObject } from "./app-server-protocol.js";
+import type { CodexCleanupEvidence } from "./app-server-threads.js";
 
 const CONFIG_READ_MS = 1_500;
 const CATALOG_READ_MS = 5_000;
@@ -36,13 +37,18 @@ async function probe(
 async function readNativeCatalog(
   input: CodexAppServerRunInput,
   signal: AbortSignal,
-  unconfirmed: (event: { survivors: number[]; unresolved: JsonObject[] }) => void,
+  unconfirmed: (event: CodexCleanupEvidence) => void,
 ): Promise<unknown> {
   // Let Codex own authenticated freshness/identity and native defaults. No browser,
   // model turn, direct HTTP, copied personal configuration, or printed vendor output.
   const lines: string[] = [];
   let bytes = 0;
   let complete = false;
+  let cleanupUnconfirmed = false;
+  const reportCleanup = (evidence: CodexCleanupEvidence) => {
+    cleanupUnconfirmed = true;
+    unconfirmed(evidence);
+  };
   const oversized = new AbortController();
   for await (const ev of (input.spawn ?? spawnProcess)(
     input.bin,
@@ -55,9 +61,10 @@ async function readNativeCatalog(
       timeoutMs: CATALOG_READ_MS,
       stdoutFraming: "lf",
       streamLimits: { stdoutFrameBytes: CATALOG_BYTES, queuedFrames: 1, stderrBytes: 8_192 },
+      onTerminationUnconfirmed: reportCleanup,
     },
   )) {
-    if (ev.type === "termination_unconfirmed") unconfirmed(ev);
+    if (ev.type === "termination_unconfirmed") reportCleanup(ev);
     if (ev.type === "stdout" && !oversized.signal.aborted) {
       bytes += Buffer.byteLength(ev.line) + 1;
       if (bytes > CATALOG_BYTES) oversized.abort();
@@ -66,7 +73,7 @@ async function readNativeCatalog(
     if (ev.type === "exit")
       complete = ev.code === 0 && ev.signal === null && ev.drain !== "truncated";
   }
-  return complete && !signal.aborted && !oversized.signal.aborted
+  return complete && !cleanupUnconfirmed && !signal.aborted && !oversized.signal.aborted
     ? JSON.parse(lines.join("\n"))
     : null;
 }
@@ -77,7 +84,7 @@ export async function codexDefaultContextWindow(
   request: Request,
   signal: AbortSignal,
   live: () => boolean,
-  unconfirmed: (event: { survivors: number[]; unresolved: JsonObject[] }) => void,
+  unconfirmed: (event: CodexCleanupEvidence) => void,
 ): Promise<number | null> {
   const { spec, env } = input;
   if (!input.managedSubscription || !env["CODEX_HOME"] || !live()) return null;
@@ -131,12 +138,15 @@ export async function codexDefaultContextWindow(
   }
 }
 
-/** State local to one app-server stream. Only explicit native root ownership qualifies. */
+/** Window evidence for the root turn selected by the run loop. */
 export class CodexContextWindow {
   requested: number | null = null;
   private observed: number | null = null;
-  private turn: string | null = null;
-  private readonly updates = new WeakMap<JsonObject, HarnessEvent["native_context_window"]>();
+  // The arrival reader can advance past several turns before the stream drains.
+  private readonly updates = new WeakMap<
+    JsonObject,
+    NonNullable<HarnessEvent["native_context_window"]>
+  >();
 
   start(event: HarnessEvent): HarnessEvent {
     return {
@@ -145,11 +155,23 @@ export class CodexContextWindow {
     };
   }
 
-  record(notification: JsonObject, root: string | null, stopped: boolean): void {
-    const method = notification["method"];
-    if (stopped && method === "turn/started") return;
-    if (this.observe(method, asObject(notification["params"]), root))
-      this.updates.set(notification, this.receipt());
+  reset(notification: JsonObject): void {
+    if (this.observed === null) return;
+    this.observed = null;
+    this.updates.set(notification, this.receipt());
+  }
+
+  recordUsage(
+    notification: JsonObject,
+    params: JsonObject | null,
+    root: string | null,
+    turn: string,
+  ): void {
+    if (!root || !turn || params?.["threadId"] !== root || params["turnId"] !== turn) return;
+    const value = contextWindowTokens(asObject(params["tokenUsage"])?.["modelContextWindow"]);
+    if (value === null || value === this.observed) return;
+    this.observed = value;
+    this.updates.set(notification, this.receipt());
   }
 
   status(notification: JsonObject, session_id: string): HarnessEvent | undefined {
@@ -159,30 +181,13 @@ export class CodexContextWindow {
         type: "status",
         session_id,
         ts: nowIso(),
+        payload: { buffered: true },
         native_context_window: receipt,
       }
     );
   }
 
-  private observe(method: unknown, params: JsonObject | null, root: string | null): boolean {
-    if (!root || params?.["threadId"] !== root) return false;
-    if (method === "turn/started") {
-      const id = asObject(params["turn"])?.["id"];
-      if (typeof id !== "string" || !id || id === this.turn) return false;
-      this.turn = id;
-      const changed = this.observed !== null;
-      this.observed = null;
-      return changed;
-    }
-    if (method !== "thread/tokenUsage/updated" || !this.turn || params["turnId"] !== this.turn)
-      return false;
-    const value = contextWindowTokens(asObject(params["tokenUsage"])?.["modelContextWindow"]);
-    if (value === null || value === this.observed) return false;
-    this.observed = value;
-    return true;
-  }
-
-  receipt(): HarnessEvent["native_context_window"] {
+  receipt(): NonNullable<HarnessEvent["native_context_window"]> {
     return {
       requested_tokens: this.requested,
       observed_tokens: this.observed,

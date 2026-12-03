@@ -792,7 +792,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Raw context-window override sent to the native client, or null if none was sent."
+                    "description": "Raw context-window override confirmed by a local write or matching native RPC reply; null if no override dispatch was confirmed."
                   },
                   "observed_tokens": {
                     "anyOf": [

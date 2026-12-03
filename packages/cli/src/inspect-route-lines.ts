@@ -11,7 +11,7 @@ function nativeContextWindowLines(telemetry: RunTelemetry | null): string[] {
   return (telemetry?.attempts ?? []).flatMap(({ attempt_id, native_context_window }) =>
     native_context_window
       ? [
-          `context window: attempt=${attempt_id} requested_raw=${native_context_window.requested_tokens ?? "not_sent"} observed_usable=${native_context_window.observed_tokens ?? "unknown"}`,
+          `context window: attempt=${attempt_id} requested_raw=${native_context_window.requested_tokens ?? "unconfirmed"} observed_usable=${native_context_window.observed_tokens ?? "unknown"}`,
         ]
       : [],
   );

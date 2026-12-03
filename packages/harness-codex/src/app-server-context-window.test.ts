@@ -1,4 +1,8 @@
-import type { spawnProcess } from "@claudexor/core";
+import {
+  CONTINUITY_IDENTITY_MISMATCH_CODE,
+  WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE,
+  type spawnProcess,
+} from "@claudexor/core";
 import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { describe, expect, it } from "vitest";
 import { CodexContextWindow } from "./app-server-context-window.js";
@@ -8,6 +12,7 @@ import { runCodexAppServer } from "./app-server-run.js";
 const BASE = { model: "current", model_provider: null, model_context_window: null };
 const ROW = { slug: "current", context_window: 272_000, max_context_window: 872_000 };
 const WIN = { requested_tokens: 872_000, observed_tokens: 828_400 };
+const PROOF_LIMIT = { pgid: 313, reason: WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE };
 
 function usage(
   threadId: string | undefined,
@@ -31,16 +36,20 @@ async function runFixture(
     catalogFails?: boolean;
     catalogLine?: string;
     stopAt?: "config" | "catalog" | "usage";
-    catalogSurvivor?: boolean;
+    catalogCleanup?: "survivor-event" | "survivor-callback" | "proof-event" | "proof-callback";
+    serverProofLimitation?: boolean;
     written?: boolean;
     disconnect?: boolean;
     omitTurnReplyId?: boolean;
     nextTurn?: "known" | "unknown";
+    implicitStartThread?: boolean;
     savedProvider?: string;
     defaultModels?: JsonObject[];
     modelCursor?: string;
     model?: string;
     resume?: boolean;
+    wrongResumeId?: boolean;
+    legacyDisconnect?: boolean;
     managed?: false | "default";
     observed?: unknown;
   } = {},
@@ -52,13 +61,20 @@ async function runFixture(
     launches.push({ bin, args, cwd: opts.cwd, env: opts.env, inheritEnv: opts.inheritEnv });
     if (args.includes("debug")) {
       if (options.stopAt === "catalog") stop.abort();
+      const report = options.catalogCleanup;
+      const evidence = report?.startsWith("survivor")
+        ? { rootPid: 313, survivors: [314], unresolved: [] }
+        : { rootPid: 313, survivors: [], unresolved: [PROOF_LIMIT] };
+      if (report?.endsWith("callback")) {
+        opts.onTerminationUnconfirmed?.(evidence);
+        throw new Error("synthetic catalog stdout frame exceeded its size limit");
+      }
       yield {
         type: "stdout",
         line: options.catalogLine ?? JSON.stringify({ models: options.models ?? [ROW] }),
       };
-      yield { type: "exit", code: options.catalogFails ? 1 : 0, signal: null };
-      if (options.catalogSurvivor)
-        yield { type: "termination_unconfirmed", rootPid: 313, survivors: [314], unresolved: [] };
+      yield { type: "exit", code: options.catalogFails || report ? 1 : 0, signal: null };
+      if (report) yield { type: "termination_unconfirmed", ...evidence };
       return;
     }
     const queue: string[] = [];
@@ -67,6 +83,26 @@ async function runFixture(
     const push = (value: JsonObject) => {
       queue.push(JSON.stringify(value));
       wake?.();
+    };
+    const startSuccessor = () => {
+      push({
+        method: "turn/started",
+        params: {
+          ...(options.implicitStartThread ? {} : { threadId: "root" }),
+          turn: { id: "goal" },
+        },
+      });
+      push(usage("root", "turn", 999_999));
+      push(usage("child", "goal", 999_999));
+      push(usage(undefined, "goal", 999_999));
+      if (options.nextTurn === "known") push(usage("root", "goal", 812_000));
+      push({
+        method: "turn/completed",
+        params: {
+          threadId: "root",
+          turn: { id: "goal", status: options.stopAt === "usage" ? "interrupted" : "completed" },
+        },
+      });
     };
     const bound = setTimeout(() => {
       ended = true;
@@ -91,7 +127,16 @@ async function runFixture(
           break;
         case "thread/start":
         case "thread/resume":
-          respond({ thread: { id: "root" } });
+          if (options.legacyDisconnect) {
+            ended = true;
+            wake?.();
+          } else respond({ thread: { id: options.wrongResumeId ? "wrong-thread" : "root" } });
+          if (options.wrongResumeId) push(usage("wrong-thread", "turn", 999_999));
+          if (options.resume && !options.wrongResumeId)
+            push({
+              method: "turn/started",
+              params: { threadId: "root", turn: { id: "previous" } },
+            });
           break;
         case "turn/start": {
           // A child, old or unattributed update cannot establish the receipt.
@@ -122,16 +167,7 @@ async function runFixture(
             method: "turn/completed",
             params: { threadId: "root", turn: { id: "turn", status: "completed" } },
           });
-          if (options.nextTurn) {
-            push({ method: "turn/started", params: { threadId: "root", turn: { id: "goal" } } });
-            push(usage("root", "turn", 999_999));
-            push(usage("child", "goal", 999_999));
-            if (options.nextTurn === "known") push(usage("root", "goal", 812_000));
-            push({
-              method: "turn/completed",
-              params: { threadId: "root", turn: { id: "goal", status: "completed" } },
-            });
-          }
+          if (options.nextTurn) startSuccessor();
           break;
         }
         case "thread/read":
@@ -145,6 +181,12 @@ async function runFixture(
           break;
         case "turn/interrupt":
           respond({});
+          if (
+            options.stopAt === "usage" &&
+            options.nextTurn &&
+            (call["params"] as JsonObject)["turnId"] === "turn"
+          )
+            startSuccessor();
           break;
         case "thread/goal/get":
           respond({ goal: null });
@@ -186,6 +228,13 @@ async function runFixture(
           });
       }
       yield { type: "exit", code: 0, signal: null };
+      if (options.serverProofLimitation)
+        yield {
+          type: "termination_unconfirmed",
+          rootPid: 211,
+          survivors: [],
+          unresolved: [{ ...PROOF_LIMIT, pgid: 211 }],
+        };
     } finally {
       clearTimeout(bound);
     }
@@ -270,7 +319,7 @@ describe("managed native Codex context window", () => {
   });
 
   it("supports an explicit-model resume without changing its thread identity or auto-compact choice", async () => {
-    const { thread, completed } = await runFixture({
+    const { thread, completed, events } = await runFixture({
       resume: true,
       model: "current",
       config: { model_auto_compact_token_limit: 99_000 },
@@ -283,6 +332,11 @@ describe("managed native Codex context window", () => {
       "model_auto_compact_token_limit",
     );
     expect(completed.native_context_window).toEqual(WIN);
+    expect(
+      events
+        .filter(({ type, native_context_window }) => type === "status" && native_context_window)
+        .map(({ native_context_window }) => native_context_window?.observed_tokens),
+    ).toEqual([828_400]);
   });
 
   it.each([
@@ -371,31 +425,126 @@ describe("managed native Codex context window", () => {
     },
   );
 
-  it("does not claim a confirmed Stop while catalog termination is unconfirmed", async () => {
-    const { thread, completed } = await runFixture({ stopAt: "catalog", catalogSurvivor: true });
-    expect(thread).toBeUndefined();
-    expect(completed.payload).toMatchObject({
-      code: "codex_control_loss",
-      termination_unconfirmed: { survivors: [314] },
-    });
-  });
+  it.each(["survivor-event", "survivor-callback"] as const)(
+    "does not dispatch while catalog termination is unconfirmed (%s)",
+    async (catalogCleanup) => {
+      const { thread, completed } = await runFixture({ catalogCleanup });
+      expect(thread).toBeUndefined();
+      expect(completed.payload).toMatchObject({
+        code: "codex_control_loss",
+        termination_unconfirmed: { survivors: [314] },
+      });
+    },
+  );
 
-  it.each(["known", "unknown"] as const)(
-    "tracks the next native goal turn (%s) without a turn/start RPC",
-    async (nextTurn) => {
-      const { completed, events } = await runFixture({ nextTurn });
+  it.each(["proof-event", "proof-callback"] as const)(
+    "discloses catalog-only proof limitation and continues on defaults (%s)",
+    async (catalogCleanup) => {
+      const { calls, thread, completed, events } = await runFixture({ catalogCleanup });
+      expect((thread?.["params"] as JsonObject)["config"]).not.toHaveProperty(
+        "model_context_window",
+      );
+      expect(calls.filter(({ method }) => method === "turn/start")).toHaveLength(1);
+      expect(events.some(({ type, final }) => type === "message" && final)).toBe(true);
+      expect(events.some(({ type }) => type === "error")).toBe(false);
+      expect(completed.native_context_window).toEqual({
+        requested_tokens: null,
+        observed_tokens: 828_400,
+      });
+      expect(completed.payload?.["termination_unconfirmed"]).toEqual({
+        survivors: [],
+        unresolved: [PROOF_LIMIT],
+      });
+    },
+  );
+
+  it.each(["proof-event", "survivor-callback"] as const)(
+    "preserves both process reports and does not claim a confirmed Stop (%s)",
+    async (catalogCleanup) => {
+      const { thread, completed, events } = await runFixture({
+        stopAt: "catalog",
+        catalogCleanup,
+        serverProofLimitation: true,
+      });
+      expect(thread).toBeUndefined();
+      expect(events.some(({ type }) => type === "error")).toBe(true);
+      expect(completed).toMatchObject({ aborted: true, payload: { code: "codex_control_loss" } });
+      expect(completed.payload?.["termination_unconfirmed"]).toEqual({
+        survivors: catalogCleanup === "proof-event" ? [] : [314],
+        unresolved: [
+          { ...PROOF_LIMIT, pgid: 211 },
+          ...(catalogCleanup === "proof-event" ? [PROOF_LIMIT] : []),
+        ],
+      });
+    },
+  );
+
+  it.each([
+    ["known", false],
+    ["unknown", false],
+    ["known", true],
+    ["unknown", true],
+  ] as const)(
+    "tracks the next native goal turn (%s, implicit thread=%s) without a turn/start RPC",
+    async (nextTurn, implicitStartThread) => {
+      const { completed, events } = await runFixture({ nextTurn, implicitStartThread });
       expect(completed.payload?.["native_turn_id"]).toBe("goal");
+      const receipts = events.filter(
+        ({ type, native_context_window }) => type === "status" && native_context_window,
+      );
       expect(
-        events
-          .filter(({ type, native_context_window }) => type === "status" && native_context_window)
-          .map(({ native_context_window }) => native_context_window!.observed_tokens),
+        receipts.map(({ native_context_window }) => native_context_window!.observed_tokens),
       ).toEqual(nextTurn === "known" ? [828_400, null, 812_000] : [828_400, null]);
+      expect(receipts.every(({ payload }) => payload?.["buffered"] === true)).toBe(true);
       expect(completed.native_context_window).toEqual({
         requested_tokens: 872_000,
         observed_tokens: nextTurn === "known" ? 812_000 : null,
       });
     },
   );
+
+  it.each(["known", "unknown"] as const)(
+    "keeps only the successor's own window (%s) when it starts during Stop",
+    async (nextTurn) => {
+      const { completed, calls } = await runFixture({
+        stopAt: "usage",
+        nextTurn,
+        implicitStartThread: true,
+      });
+      expect(calls.some(({ method }) => method === "turn/interrupt")).toBe(true);
+      expect(completed.aborted).toBe(true);
+      expect(completed.native_context_window).toEqual({
+        requested_tokens: 872_000,
+        observed_tokens: nextTurn === "known" ? 812_000 : null,
+      });
+    },
+  );
+
+  it("retains the confirmed request on both the resume mismatch error and completion, without starting a turn", async () => {
+    const { events, calls, completed } = await runFixture({
+      resume: true,
+      model: "current",
+      wrongResumeId: true,
+    });
+    expect(calls.some(({ method }) => method === "turn/start")).toBe(false);
+    for (const event of [events.find(({ type }) => type === "error"), completed]) {
+      expect(event?.payload?.["code"]).toBe(CONTINUITY_IDENTITY_MISMATCH_CODE);
+      expect(event?.native_context_window).toEqual({
+        requested_tokens: 872_000,
+        observed_tokens: null,
+      });
+    }
+  });
+
+  it("keeps the request unknown when the legacy writer hands off bytes but receives no reply", async () => {
+    const { thread, completed, events } = await runFixture({ legacyDisconnect: true });
+    expect(thread?.["params"]).toMatchObject({ config: { model_context_window: 872_000 } });
+    expect(events.some(({ type }) => type === "error")).toBe(true);
+    expect(completed.native_context_window).toEqual({
+      requested_tokens: null,
+      observed_tokens: null,
+    });
+  });
 
   it.each(["Stop", "disconnect"])(
     "retains the current root observation in the terminal after %s",

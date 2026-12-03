@@ -7,7 +7,7 @@ export const NativeContextWindowFields = {
   native_context_window: z
     .object({
       requested_tokens: Tokens.nullable().describe(
-        "Raw context-window override sent to the native client, or null if none was sent.",
+        "Raw context-window override confirmed by a local write or matching native RPC reply; null if no override dispatch was confirmed.",
       ),
       observed_tokens: Tokens.nullable().describe(
         "Usable model window reported by the native client on the current root turn, or null if unknown.",

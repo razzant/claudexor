@@ -2578,7 +2578,7 @@ export class Orchestrator {
             },
             // The user and journal can wait silently until resolution, deadline or shutdown.
             ...laneSuspension(pacing, interaction),
-            stopSignal: signal, // after Stop: drained events are recorded, never used
+            stopSignal: signal, // after Stop: retain window telemetry; do not use the drain as work
           });
           for await (const ev of pacedByAppends(watched, [paths.eventsPath], pacing)) {
             const stopped = signal?.aborted === true;
@@ -6769,7 +6769,7 @@ export class Orchestrator {
                 void adapter.cancel?.(activeSessionId)?.catch(() => {});
               },
               ...laneSuspension(pacing, reportInteraction),
-              stopSignal: input.signal, // after Stop: drained events are recorded, never used
+              stopSignal: input.signal, // after Stop: retain window telemetry, not work
             });
             const files = [paths.eventsPath, attemptEventsPath];
             for await (const ev of pacedByAppends(watchedReport, files, pacing)) {

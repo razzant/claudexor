@@ -66,7 +66,7 @@ it("reads persisted Codex window receipts while keeping legacy attempts readable
   ).toEqual([undefined, known, noWitness]);
   expect(nativeRouteLines(result).slice(-2)).toEqual([
     "context window: attempt=a02 requested_raw=872000 observed_usable=828400",
-    "context window: attempt=a03 requested_raw=not_sent observed_usable=unknown",
+    "context window: attempt=a03 requested_raw=unconfirmed observed_usable=unknown",
   ]);
   expect(nativeRouteLines(telemetry([cursor, codex]))).toEqual(
     accessRouteLines(telemetry([cursor, codex])),

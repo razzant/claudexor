@@ -1069,8 +1069,9 @@ item ids were observed in that run, verifies quiescence, then reaps app-server.
 The managed Codex app-server preamble uses an optional `config/read` for the
 effective window override, followed by a bounded, same-environment native catalog
 read for the selected model (`app-server-context-window.ts`). The thread RPC
-owns the raw override, with a write or reply as evidence. The adapter carries
-the current root turn's positive `modelContextWindow` observation into the
+owns the raw override, with a write or reply as evidence. The root lifecycle
+owns the turn; numeric `modelContextWindow` requires both explicit IDs. The
+adapter carries that receipt into the
 attempt's `final/telemetry.yaml` and CLI inspect. Native retries clear the prior
 receipt; API/MCP result shapes do not change. See [Codex native context
 window](INTEGRATIONS.md#codex-native-context-window).
@@ -8926,8 +8927,8 @@ whole window remains indistinguishable from a hang and is killed. An explicit
 Stop reuses the timeout's bounded drain: from the attempt's next read after
 Stop, Ask, Agent and Plan read what the cancelled stream still reports and then
 close the source, both within one cleanup deadline, not one each. What they read
-then is stored as evidence only and is not published to live observers, even
-when the observer callback for the same message is what pressed Stop. Directory
+then stays as evidence, including `attempts[].native_context_window`; it is not
+published to live observers, even when their callback pressed Stop. Directory
 attempts still collect the typed file paths those late events name, so files
 written before Stop remain in the captured result; a Git attempt needs no such
 list, because its capture reads the whole tree into the usual object result
