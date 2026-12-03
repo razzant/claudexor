@@ -788,6 +788,7 @@ async function* runCodex(
         args,
         spec,
         env,
+        managedSubscription: authRoute === "subscription",
         controller,
         effort: effort.resolution.submitted,
       });

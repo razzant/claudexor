@@ -1879,21 +1879,27 @@ controller and worker model.
 
 #### Codex native context window
 
-For a managed Codex app-server login, Claudexor requests the longer window when
+For a managed Codex app-server login (named or in the engine's default store),
+Claudexor requests the longer window when
 the effective configuration has no explicit `model_context_window` and the
 same native CLI announces a larger maximum for the exact model. One bounded
 `codex debug models` uses the run's binary, scoped login home, environment and
 working directory. That catalog is a capability signal, not account entitlement.
-An unsupported probe, ambiguous entry, custom provider/catalog or model-less
-resume leaves the native configuration unchanged. Claudexor does not set or
-infer the separate auto-compaction limit.
+A fresh start with no configured model uses a unique default from a complete
+native `model/list` reply, without changing which model the CLI chooses. On
+resume, both the explicit model and a matching saved OpenAI provider are needed;
+the provider check does not fetch turns. Unsupported or ambiguous discovery and
+custom providers/catalogs leave the native defaults in place. The separate
+auto-compaction limit is unchanged.
 
 `claudexor inspect <run-id>` displays the raw override sent and the usable
 window observed in the current root turn separately. `inspect --json` and the
 `final/telemetry.yaml` run artifact expose `attempts[].native_context_window`
 (under `telemetry` in the JSON command): `requested_tokens: null` means no
-override was sent, `observed_tokens: null` means no usable window was observed,
-and a missing receipt is not a window of zero. Read the artifact or CLI output
+override write or matching RPC reply was confirmed. `observed_tokens: null`
+means the current root turn did not report a usable window. A new root turn
+starts with no observation; Stop and failure preserve one already reported.
+Read the artifact or CLI output
 for these facts; the Control API/MCP typed terminal reply and model answer did
 not gain fields.
 

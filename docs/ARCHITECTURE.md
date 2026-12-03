@@ -1069,8 +1069,8 @@ item ids were observed in that run, verifies quiescence, then reaps app-server.
 The managed Codex app-server preamble uses an optional `config/read` for the
 effective window override, followed by a bounded, same-environment native catalog
 read for the selected model (`app-server-context-window.ts`). The thread RPC
-owns the raw override. The adapter's completed event owns the current root
-turn's positive `modelContextWindow` observation, carried separately into the
+owns the raw override, with a write or reply as evidence. The adapter carries
+the current root turn's positive `modelContextWindow` observation into the
 attempt's `final/telemetry.yaml` and CLI inspect. Native retries clear the prior
 receipt; API/MCP result shapes do not change. See [Codex native context
 window](INTEGRATIONS.md#codex-native-context-window).

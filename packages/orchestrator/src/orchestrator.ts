@@ -2599,10 +2599,10 @@ export class Orchestrator {
               harnessEventPayload(adapter.id, attemptId, ev, stopped),
               display,
             );
-            if (signal?.aborted) continue; // a live observer may itself have pressed Stop
-            if (display) safeInvoke(onHarnessEvent, ev);
+            if (display && !signal?.aborted) safeInvoke(onHarnessEvent, ev);
+            observeAttemptTelemetry(telemetry, ev, signal?.aborted);
+            if (signal?.aborted) continue;
             observeAuthSwitch(log, adapter.id, attemptId, ev);
-            observeAttemptTelemetry(telemetry, ev);
             const mismatch = continuity.observe(ev, runSpec, telemetry.outputMarkers);
             if (mismatch) {
               harnessErrored = true;
@@ -6783,8 +6783,8 @@ export class Orchestrator {
                 shown && !input.signal?.aborted,
               );
               appendHarnessEvent(attemptEventsPath, ev);
+              observeAttemptTelemetry(telemetry, ev, input.signal?.aborted);
               if (input.signal?.aborted) continue;
-              observeAttemptTelemetry(telemetry, ev);
               const mismatch = continuity.observe(ev, runSpec, telemetry.outputMarkers);
               if (mismatch) {
                 harnessError = mismatch;

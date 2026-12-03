@@ -30,7 +30,7 @@ import { CodexApprovals } from "./app-server-approvals.js";
 import { CodexAsyncQuestions } from "./app-server-async-questions.js";
 import { CodexAutoReview } from "./app-server-auto-review.js";
 import { codexNotificationReaders, startCodexThread, startCodexTurn } from "./app-server-start.js";
-import { CodexContextWindow } from "./app-server-context-window.js";
+import { CodexContextWindow, contextWindowTokens } from "./app-server-context-window.js";
 import { codexTurnSandboxPolicy } from "./app-server-session.js";
 import {
   CodexSubagentThreads,
@@ -44,7 +44,7 @@ import {
   ownsNotification,
 } from "./app-server-threads.js";
 import { parseCodexStderrFailure, type CodexParseState } from "./parse.js";
-import { parseCodexRpcError } from "./rpc-error.js";
+import { CodexRpcRequests } from "./app-server-rpc.js";
 import { codexResumeIdentityMismatch } from "./resume-identity.js";
 export { CodexAppServerController } from "./app-server-protocol.js";
 export { codexAppServerEvents, codexAppServerThreadParams } from "./app-server-protocol.js";
@@ -57,10 +57,7 @@ export async function* runCodexAppServer(
   verifyCodexAttachments(input.spec.attachments);
   const run = input.spawn ?? spawnProcess;
   const abort = new AbortController();
-  const pending = new Map<
-    number,
-    { resolve: (value: JsonObject) => void; reject: (error: Error) => void; taint: boolean }
-  >();
+  const rpc = new CodexRpcRequests();
   const notifications: JsonObject[] = [];
   const notificationWaiter: { wake?: () => void } = {};
   let io: ChildStdin | null = null;
@@ -68,18 +65,20 @@ export async function* runCodexAppServer(
   const spawned = new Promise<void>((resolve) => {
     resolveSpawn = resolve;
   });
-  let nextId = 1;
   let processFailure: Error | null = null;
   let processStopped = false;
   let completedAnswer = false;
   let nativeThreadId: string | null = input.spec.resume_session_id ?? null;
   // Ownership binds a resumed root up front; cancellation RPCs wait for the reply.
   let threadConfirmed = false;
+  let threadDispatched = false;
+  let turnDispatched = false;
   let activeTurnId: string | null = null;
   const ownedCommandItemIds = new Set<string>();
   const subagents = new CodexSubagentThreads();
   const cancellation = new CodexCancellation({
     spawned,
+    threadMayHaveStarted: () => threadDispatched,
     threadId: () => (threadConfirmed ? nativeThreadId : null),
     activeTurnId: () => activeTurnId,
     request: (method, params) => request(method, params),
@@ -107,10 +106,6 @@ export async function* runCodexAppServer(
       .map((server) => server.name),
     startedEmitted: true,
   };
-  const rejectPending = (error: Error): void => {
-    for (const request of pending.values()) request.reject(error);
-    pending.clear();
-  };
   const enqueue = (notification: JsonObject): void => {
     notifications.push(notification);
     notificationWaiter.wake?.();
@@ -121,11 +116,15 @@ export async function* runCodexAppServer(
     io: () => io!,
     threadId: () => nativeThreadId,
     turnId: () => activeTurnId,
-    live: () => !cancellation.requested && !processStopped && !abort.signal.aborted,
+    live: () =>
+      !cancellation.requested &&
+      !processStopped &&
+      !abort.signal.aborted &&
+      !terminationUnconfirmed,
     enqueue,
     failed: (error: Error) => {
       processFailure = error;
-      rejectPending(error);
+      rpc.rejectAll(error);
       notificationWaiter.wake?.();
     },
   };
@@ -147,6 +146,7 @@ export async function* runCodexAppServer(
     const method = notification["method"];
     const params = asObject(notification["params"]);
     if (!ownsNotification(params, nativeThreadId)) return;
+    if (turnDispatched) contextWindow.record(notification, nativeThreadId, cancellation.requested);
     observeCodexRootError(parseState, method, params);
     asyncQuestions.observe(method, params);
     if (method === "turn/started") {
@@ -176,21 +176,7 @@ export async function* runCodexAppServer(
     autoReview.observe(object);
     if (approvals.observe(object)) return;
     if (typeof object["id"] === "number") {
-      const request = pending.get(object["id"]);
-      if (!request) return;
-      pending.delete(object["id"]);
-      const rpcError = asObject(object["error"]);
-      if (rpcError) {
-        if (request.taint) harnessReportedError = true;
-        request.reject(parseCodexRpcError(rpcError));
-        return;
-      }
-      const result = asObject(object["result"]);
-      if (!result) {
-        request.reject(new Error("Codex app-server returned a malformed JSON-RPC result"));
-        return;
-      }
-      request.resolve(result);
+      if (rpc.receive(object["id"], object)) harnessReportedError = true;
       return;
     }
     if (typeof object["method"] === "string") {
@@ -244,13 +230,13 @@ export async function* runCodexAppServer(
       }
     } catch (error) {
       processFailure = error instanceof Error ? error : new Error(String(error));
-      rejectPending(processFailure);
+      rpc.rejectAll(processFailure);
       throw processFailure;
     } finally {
       closeOwners();
       processStopped = true;
       if (abort.signal.aborted)
-        rejectPending(cancellation.failure ?? new Error("Codex app-server stopped"));
+        rpc.rejectAll(cancellation.failure ?? new Error("Codex app-server stopped"));
       notificationWaiter.wake?.();
       notificationWaiter.wake = undefined;
     }
@@ -266,23 +252,28 @@ export async function* runCodexAppServer(
           throw processFailure ?? new Error("Codex app-server exited before accepting requests");
         }),
       ]);
+    const threadRequest = method === "thread/start" || method === "thread/resume";
     if (
-      ["config/read", "thread/start", "thread/resume", "turn/start"].includes(method) &&
+      (threadRequest || ["config/read", "model/list", "turn/start"].includes(method)) &&
       !owned.live()
     )
       throw new Error("Codex app-server stopped before dispatch");
-    const id = nextId++;
-    const response = new Promise<JsonObject>((resolve, reject) => {
-      pending.set(id, { resolve, reject, taint });
-    });
-    io!.write(`${JSON.stringify({ id, method, params })}\n`);
-    contextWindow.sent(method, params);
-    if (method === "turn/start") {
-      const result = await response;
-      contextWindow.acceptedTurn(asObject(result["turn"])?.["id"]);
-      return result;
-    }
-    return response;
+    const window = threadRequest
+      ? contextWindowTokens(asObject(params["config"])?.["model_context_window"])
+      : null;
+    if (threadRequest) threadDispatched = true;
+    if (method === "turn/start") turnDispatched = true;
+    return rpc.request(
+      io!,
+      method,
+      params,
+      taint,
+      window === null
+        ? undefined
+        : () => {
+            contextWindow.requested = window;
+          },
+    );
   };
   const notify = async (method: string, params: JsonObject | null): Promise<void> => {
     await spawned;
@@ -339,7 +330,7 @@ export async function* runCodexAppServer(
   const completed = (payload: JsonObject, interrupted = false) =>
     program.event({
       ...codexCompletedEvent(input.spec.session_id, payload, interrupted),
-      native_context_window: contextWindow.receipt(payload["native_turn_id"]),
+      native_context_window: contextWindow.receipt(),
     });
   const readLifecycle = (): Promise<CodexThreadLifecycle> =>
     readCodexLifecycle(request, nativeThreadId, ownedCommandItemIds);
@@ -363,6 +354,9 @@ export async function* runCodexAppServer(
       program.observeVersion,
       abort.signal,
       owned.live,
+      ({ survivors, unresolved }) => {
+        terminationUnconfirmed = { survivors, unresolved };
+      },
     );
     const identityMismatch = codexResumeIdentityMismatch(input.spec, threadId);
     if (identityMismatch) {
@@ -388,16 +382,15 @@ export async function* runCodexAppServer(
     });
     // Explicit auxiliary roots ride only the turn policy (app-server-session.ts).
     const sandboxPolicy = codexTurnSandboxPolicy(input.spec, threadResult["sandbox"]);
-    yield program.event(
-      await startCodexTurn({
-        spec: input.spec,
-        threadId,
-        sandboxPolicy,
-        requiredMcpServers: parseState.requiredMcpServers ?? [],
-        request,
-        nextNotification,
-      }),
-    );
+    const started = await startCodexTurn({
+      spec: input.spec,
+      threadId,
+      sandboxPolicy,
+      requiredMcpServers: parseState.requiredMcpServers ?? [],
+      request,
+      nextNotification,
+    });
+    yield program.event(contextWindow.start(started));
     yield* browserStartup.takeEvents(input.spec.session_id);
     if (launchAdvisory) {
       yield {
@@ -421,7 +414,8 @@ export async function* runCodexAppServer(
       if (notification) {
         const method = notification["method"];
         const params = asObject(notification["params"]);
-        contextWindow.observe(method, params, nativeThreadId);
+        const windowEvent = contextWindow.status(notification, input.spec.session_id);
+        if (windowEvent) yield windowEvent;
         if (!ownsNotification(params, nativeThreadId)) {
           // A sub-agent thread: timeline and usage only, never finality.
           const mapped = subagents.events(notification, input.spec.session_id);
@@ -556,7 +550,8 @@ export async function* runCodexAppServer(
       cancellation.requested &&
       cancellation.quiescent &&
       !cancellation.failure &&
-      !processFailure
+      !processFailure &&
+      !terminationUnconfirmed
     ) {
       yield completed(
         terminalPayload({ code: "user_cancelled", native_session_id: nativeThreadId }),

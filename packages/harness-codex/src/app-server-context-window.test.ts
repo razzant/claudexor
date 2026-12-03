@@ -29,19 +29,36 @@ async function runFixture(
     config?: JsonObject | null;
     models?: JsonObject[];
     catalogFails?: boolean;
+    catalogLine?: string;
+    stopAt?: "config" | "catalog" | "usage";
+    catalogSurvivor?: boolean;
+    written?: boolean;
+    disconnect?: boolean;
+    omitTurnReplyId?: boolean;
+    nextTurn?: "known" | "unknown";
+    savedProvider?: string;
+    defaultModels?: JsonObject[];
+    modelCursor?: string;
     model?: string;
     resume?: boolean;
-    managed?: boolean;
+    managed?: false | "default";
     observed?: unknown;
   } = {},
 ) {
   const calls: JsonObject[] = [];
   const launches: JsonObject[] = [];
+  const stop = new AbortController();
   const spawn: typeof spawnProcess = async function* (bin, args, opts = {}) {
     launches.push({ bin, args, cwd: opts.cwd, env: opts.env, inheritEnv: opts.inheritEnv });
     if (args.includes("debug")) {
-      yield { type: "stdout", line: JSON.stringify({ models: options.models ?? [ROW] }) };
-      yield { type: "exit", code: options.catalogFails ? 1 : 0, signal: null, durationMs: 0 };
+      if (options.stopAt === "catalog") stop.abort();
+      yield {
+        type: "stdout",
+        line: options.catalogLine ?? JSON.stringify({ models: options.models ?? [ROW] }),
+      };
+      yield { type: "exit", code: options.catalogFails ? 1 : 0, signal: null };
+      if (options.catalogSurvivor)
+        yield { type: "termination_unconfirmed", rootPid: 313, survivors: [314], unresolved: [] };
       return;
     }
     const queue: string[] = [];
@@ -55,64 +72,105 @@ async function runFixture(
       ended = true;
       wake?.();
     }, 2_000);
-    opts.onSpawn?.({
-      closed: Promise.resolve(),
-      write(line) {
-        const call = JSON.parse(line) as JsonObject;
-        calls.push(call);
-        const respond = (result: JsonObject) => push({ id: call["id"], result });
-        switch (call["method"]) {
-          case "initialize":
-            respond({ userAgent: "codex/0.169.0" });
-            break;
-          case "config/read":
-            if (options.config === null)
-              push({ id: call["id"], error: { code: -32601, message: "unknown method" } });
-            else respond({ config: { ...BASE, ...options.config } });
-            break;
-          case "thread/start":
-          case "thread/resume":
-            respond({ thread: { id: "root" } });
-            break;
-          case "turn/start": {
-            // A child, old or unattributed update cannot establish the receipt.
-            push(usage("child", "turn", 876_000));
-            push(usage("root", "previous", 877_000));
-            push(usage(undefined, "turn", 878_000));
-            push(usage("root", undefined, 879_000));
-            push(usage("root", "turn", "880000"));
-            respond({ turn: { id: "turn" } });
-            push({ method: "turn/started", params: { threadId: "root", turn: { id: "turn" } } });
-            push(
-              usage("root", "turn", options.observed === undefined ? 828_400 : options.observed),
-            );
-            push(usage("root", "previous", 881_000));
-            push(usage("root", "turn", 0));
-            push({
-              method: "item/completed",
-              params: {
-                threadId: "root",
-                turnId: "turn",
-                item: { type: "agentMessage", id: "message", text: "answer" },
-              },
-            });
-            push({
-              method: "turn/completed",
-              params: { threadId: "root", turn: { id: "turn", status: "completed" } },
-            });
+    const write = (line: string) => {
+      const call = JSON.parse(line) as JsonObject;
+      calls.push(call);
+      const respond = (result: JsonObject) => push({ id: call["id"], result });
+      switch (call["method"]) {
+        case "initialize":
+          respond({ userAgent: "codex/0.169.0" });
+          break;
+        case "config/read":
+          if (options.stopAt === "config") stop.abort();
+          else if (options.config === null)
+            push({ id: call["id"], error: { code: -32601, message: "unknown method" } });
+          else respond({ config: { ...BASE, ...options.config } });
+          break;
+        case "model/list":
+          respond({ data: options.defaultModels ?? [], nextCursor: options.modelCursor ?? null });
+          break;
+        case "thread/start":
+        case "thread/resume":
+          respond({ thread: { id: "root" } });
+          break;
+        case "turn/start": {
+          // A child, old or unattributed update cannot establish the receipt.
+          push(usage("child", "turn", 876_000));
+          push(usage("root", "previous", 877_000));
+          push(usage(undefined, "turn", 878_000));
+          push(usage("root", undefined, 879_000));
+          push(usage("root", "turn", "880000"));
+          respond({ turn: options.omitTurnReplyId ? {} : { id: "turn" } });
+          push({ method: "turn/started", params: { threadId: "root", turn: { id: "turn" } } });
+          push(usage("root", "turn", options.observed === undefined ? 828_400 : options.observed));
+          push(usage("root", "previous", 881_000));
+          push(usage("root", "turn", 0));
+          if (options.disconnect) {
+            ended = true;
             break;
           }
-          case "thread/read":
-            respond({ thread: { status: { type: "idle" } } });
-            break;
-          case "thread/goal/get":
-            respond({ goal: null });
-            break;
-          case "thread/backgroundTerminals/list":
-            respond({ terminals: [] });
-            break;
+          if (options.stopAt === "usage") break;
+          push({
+            method: "item/completed",
+            params: {
+              threadId: "root",
+              turnId: "turn",
+              item: { type: "agentMessage", id: "message", text: "answer" },
+            },
+          });
+          push({
+            method: "turn/completed",
+            params: { threadId: "root", turn: { id: "turn", status: "completed" } },
+          });
+          if (options.nextTurn) {
+            push({ method: "turn/started", params: { threadId: "root", turn: { id: "goal" } } });
+            push(usage("root", "turn", 999_999));
+            push(usage("child", "goal", 999_999));
+            if (options.nextTurn === "known") push(usage("root", "goal", 812_000));
+            push({
+              method: "turn/completed",
+              params: { threadId: "root", turn: { id: "goal", status: "completed" } },
+            });
+          }
+          break;
         }
-      },
+        case "thread/read":
+          respond({
+            thread: {
+              id: "root",
+              modelProvider: options.savedProvider ?? "openai",
+              status: { type: "idle" },
+            },
+          });
+          break;
+        case "turn/interrupt":
+          respond({});
+          break;
+        case "thread/goal/get":
+          respond({ goal: null });
+          break;
+        case "thread/backgroundTerminals/list":
+          respond({ terminals: [] });
+          break;
+      }
+    };
+    opts.onSpawn?.({
+      closed: Promise.resolve(),
+      write,
+      ...(options.written === undefined
+        ? {}
+        : {
+            async send(line: string) {
+              const call = JSON.parse(line) as JsonObject;
+              if (call["method"] === "thread/start" || call["method"] === "thread/resume") {
+                calls.push(call);
+                ended = true;
+                wake?.();
+                if (!options.written) return { outcome: "not_written", reason: "failed" } as const;
+              } else write(line);
+              return { outcome: "written" } as const;
+            },
+          }),
       end() {
         ended = true;
         wake?.();
@@ -127,7 +185,7 @@ async function runFixture(
             wake = resolve;
           });
       }
-      yield { type: "exit", code: 0, signal: null, durationMs: 0 };
+      yield { type: "exit", code: 0, signal: null };
     } finally {
       clearTimeout(bound);
     }
@@ -142,7 +200,7 @@ async function runFixture(
     resume_session_id: options.resume ? "root" : undefined,
     env_inheritance: "clean",
     credential_profile:
-      options.managed === false
+      options.managed !== undefined
         ? undefined
         : {
             profile_id: "fake-native",
@@ -152,21 +210,35 @@ async function runFixture(
             isolation_locator: "/synthetic-native",
           },
   });
+  spec.extra["abortSignal"] = stop.signal;
   const events: HarnessEvent[] = [];
   for await (const event of runCodexAppServer({
     bin: process.execPath,
     args: ["-c", "cli_auth_credentials_store=file"],
     spec,
     env: { CODEX_HOME: "/synthetic-native" },
+    managedSubscription: options.managed !== false,
     spawn,
     effort: "high",
-  }))
+  })) {
     events.push(HarnessEvent.parse(event));
+    if (
+      options.stopAt === "usage" &&
+      event.type === "status" &&
+      event.native_context_window?.observed_tokens
+    )
+      stop.abort();
+  }
   const thread = calls.find(
     ({ method }) => method === "thread/start" || method === "thread/resume",
   );
-  expect(events.filter(({ type }) => type === "error")).toEqual([]);
-  return { launches, calls, thread, completed: events.find(({ type }) => type === "completed")! };
+  return {
+    launches,
+    calls,
+    thread,
+    events,
+    completed: events.find(({ type }) => type === "completed")!,
+  };
 }
 
 describe("managed native Codex context window", () => {
@@ -221,6 +293,30 @@ describe("managed native Codex context window", () => {
     ["unsupported config RPC", { config: null }, false],
     ["model-less resume", { resume: true }, false],
     ["unmanaged home", { managed: false }, false],
+    ["saved custom provider", { resume: true, model: "current", savedProvider: "custom" }, false],
+    ["saved unknown provider", { resume: true, model: "current", savedProvider: "" }, false],
+    [
+      "paged default",
+      {
+        config: { model: null },
+        defaultModels: [{ model: "current", isDefault: true }],
+        modelCursor: "next",
+      },
+      false,
+    ],
+    [
+      "two defaults",
+      {
+        config: { model: null },
+        defaultModels: [
+          { model: "current", isDefault: true },
+          { model: "other", isDefault: true },
+        ],
+      },
+      false,
+    ],
+    ["bad catalog JSON", { catalogLine: "[broken" }, true],
+    ["oversized catalog", { catalogLine: " ".repeat(4 * 1024 * 1024) }, true],
     ["catalog from other model", { models: [{ ...ROW, slug: "different" }] }, true],
     ["ambiguous model", { models: [ROW, ROW] }, true],
     ["missing maximum", { models: [{ ...ROW, max_context_window: null }] }, true],
@@ -251,20 +347,78 @@ describe("managed native Codex context window", () => {
     expect(completed.native_context_window).toEqual(WIN);
   });
 
-  it("does not borrow a superseded root turn's observation on a later turn or process", () => {
-    const tracker = new CodexContextWindow();
-    tracker.sent("thread/resume", { config: { model_context_window: 872_000 } });
-    tracker.sent("turn/start", {});
-    tracker.acceptedTurn("first");
-    tracker.observe("thread/tokenUsage/updated", usage("root", "first", 828_400).params, "root");
-    expect(tracker.receipt("first")).toEqual(WIN);
-    tracker.sent("turn/start", {});
-    tracker.acceptedTurn("second");
-    tracker.observe("thread/tokenUsage/updated", usage("root", "first", 828_400).params, "root");
-    expect(tracker.receipt("second")).toEqual({ requested_tokens: 872_000, observed_tokens: null });
-    expect(new CodexContextWindow().receipt("second")).toEqual({
-      requested_tokens: null,
-      observed_tokens: null,
+  it("uses the engine-owned default store and a single native default without changing the model parameter", async () => {
+    const { calls, thread, completed } = await runFixture({
+      managed: "default",
+      config: { model: null },
+      defaultModels: [{ id: "not-the-slug", model: "current", isDefault: true }],
+      omitTurnReplyId: true,
+    });
+    expect(calls.some(({ method }) => method === "model/list")).toBe(true);
+    expect(thread?.["params"]).toMatchObject({ model: null });
+    expect(completed.native_context_window).toEqual(WIN);
+  });
+
+  it.each(["config", "catalog"] as const)(
+    "cancels without thread or turn dispatch during %s discovery",
+    async (stopAt) => {
+      const { calls, completed, events } = await runFixture({ stopAt });
+      expect(calls.map(({ method }) => method)).not.toContain("thread/start");
+      expect(calls.map(({ method }) => method)).not.toContain("turn/start");
+      expect(completed.payload?.["code"]).toBe("user_cancelled");
+      expect(events.some(({ type }) => type === "error")).toBe(false);
+      expect(completed.native_context_window).toEqual(new CodexContextWindow().receipt());
+    },
+  );
+
+  it("does not claim a confirmed Stop while catalog termination is unconfirmed", async () => {
+    const { thread, completed } = await runFixture({ stopAt: "catalog", catalogSurvivor: true });
+    expect(thread).toBeUndefined();
+    expect(completed.payload).toMatchObject({
+      code: "codex_control_loss",
+      termination_unconfirmed: { survivors: [314] },
     });
   });
+
+  it.each(["known", "unknown"] as const)(
+    "tracks the next native goal turn (%s) without a turn/start RPC",
+    async (nextTurn) => {
+      const { completed, events } = await runFixture({ nextTurn });
+      expect(completed.payload?.["native_turn_id"]).toBe("goal");
+      expect(
+        events
+          .filter(({ type, native_context_window }) => type === "status" && native_context_window)
+          .map(({ native_context_window }) => native_context_window!.observed_tokens),
+      ).toEqual(nextTurn === "known" ? [828_400, null, 812_000] : [828_400, null]);
+      expect(completed.native_context_window).toEqual({
+        requested_tokens: 872_000,
+        observed_tokens: nextTurn === "known" ? 812_000 : null,
+      });
+    },
+  );
+
+  it.each(["Stop", "disconnect"])(
+    "retains the current root observation in the terminal after %s",
+    async (why) => {
+      const { completed } = await runFixture(
+        why === "Stop" ? { stopAt: "usage" } : { disconnect: true },
+      );
+      expect(completed.payload?.["code"]).toBe(
+        why === "Stop" ? "user_cancelled" : "codex_app_server_failure",
+      );
+      expect(completed.native_context_window).toEqual(WIN);
+    },
+  );
+
+  it.each([true, false])(
+    "requires write proof without an RPC reply (written=%s)",
+    async (written) => {
+      const { completed, events } = await runFixture({ written, disconnect: true });
+      expect(events.some(({ type }) => type === "error")).toBe(true);
+      expect(completed.native_context_window).toEqual({
+        requested_tokens: written ? 872_000 : null,
+        observed_tokens: null,
+      });
+    },
+  );
 });

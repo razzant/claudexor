@@ -27,6 +27,8 @@ export interface CodexAppServerRunInput {
   args: string[];
   spec: HarnessRunSpec;
   env: Record<string, string | null | undefined>;
+  /** Set only by the adapter's verified managed subscription route. */
+  managedSubscription?: boolean;
   spawn?: typeof spawnProcess;
   controller?: CodexAppServerController;
   /** The run's ONE effort receipt (`submitted`); resolved from the snapshot when absent. */

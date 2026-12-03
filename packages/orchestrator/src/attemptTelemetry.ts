@@ -253,8 +253,10 @@ export function browserUnused(t: AttemptTelemetry): boolean {
   return t.browser.requested && !t.browser.attempted && t.web.satisfied;
 }
 
-/** Observe typed adapter evidence, never payload strings or tool-name heuristics. */
-export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): void {
+/** Observe typed evidence; on Stop drain only the adapter's context receipt. */
+export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, stopped = false) {
+  if (ev.native_context_window) t.nativeContextWindow = ev.native_context_window;
+  if (stopped) return;
   if (ev.type === "error" && ev.request_refusal) t.requestRefusal = ev.request_refusal;
   observeProcessing(t, ev);
   observePromptCacheTtl(t, ev);
@@ -263,14 +265,12 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): 
   routes.observeRouteControls(t, ev);
   evidence.observeBrowserStartup(t.browser, ev);
   if (ev.raw_context) t.rawContext = ev.raw_context;
-  if (ev.native_context_window) t.nativeContextWindow = ev.native_context_window;
   marks.observeAttemptOutputMarkers(t.outputMarkers, ev);
   // Delegation belt readiness (QA-024): normalized startup/error events carry
   // typed MCP server statuses. Read THAT server's status as first-class truth;
   // a failed belt must never launder into a native-subagent success.
-  if (t.delegationBelt.requested && Array.isArray(ev.payload?.["mcp_servers"])) {
+  if (t.delegationBelt.requested && Array.isArray(ev.payload?.["mcp_servers"]))
     belt.observeBeltStartup(t, ev);
-  }
   // Exact adapter-neutral evidence distinguishes the belt from a native subagent;
   // recovery uses matching ids when both exist, else legacy tool+kind+target.
   const beltToolEvent =

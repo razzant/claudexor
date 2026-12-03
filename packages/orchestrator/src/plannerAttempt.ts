@@ -312,10 +312,9 @@ export async function runPlannerAttempt(
         );
         appendHarnessEvent(attemptEventsPath, ev);
         // After Stop the watchdog drains the cancelled source within its
-        // cleanup bound: what it still reports is recorded, never used.
-        // Rechecked after the callback, which can itself press Stop.
+        // cleanup bound; keep only its physical context receipt in final telemetry.
+        observeAttemptTelemetry(telemetry, ev, input.signal?.aborted);
         if (input.signal?.aborted) continue;
-        observeAttemptTelemetry(telemetry, ev);
         if (ev.rate_limit)
           lastLimit = {
             resetsAt: ev.rate_limit.resets_at ?? null,

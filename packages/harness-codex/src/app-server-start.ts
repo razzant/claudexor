@@ -67,6 +67,7 @@ export async function startCodexThread(
   observeVersion: (version: unknown) => void,
   signal: AbortSignal,
   live: () => boolean,
+  unconfirmed: Parameters<typeof codexDefaultContextWindow>[4],
 ): Promise<{ threadResult: JsonObject; threadId: string }> {
   const initialized = await request("initialize", {
     clientInfo: { name: "claudexor", version: CLAUDEXOR_VERSION },
@@ -78,7 +79,8 @@ export async function startCodexThread(
   await notify("initialized", null);
   const [method, params] = codexAppServerThreadRequest(input.spec, input.effort);
   const config = asObject(params["config"]);
-  const window = await codexDefaultContextWindow(input, request, signal, live);
+  const window = await codexDefaultContextWindow(input, request, signal, live, unconfirmed);
+  if (!live()) throw new Error("Codex app-server stopped before thread dispatch");
   if (window !== null && config) config["model_context_window"] = window;
   const threadResult = await request(method, params);
   const threadId = asObject(threadResult["thread"])?.["id"];
