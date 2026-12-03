@@ -148,7 +148,7 @@ export function correctableRefusal(run: CandidateRun): RawPatchRefusalCode | nul
 export function endsConvergence(run: CandidateRun): boolean {
   const rawRefusal = RawPatchRefusalCode.safeParse(run.declaredFailure?.code);
   return (
-    Boolean(run.telemetry.requestRefusal) ||
+    Boolean(run.telemetry.requestRefusal || run.telemetry.billingRefused) ||
     run.telemetry.effortResolution?.resolution === "rejected" ||
     (rawRefusal.success && !rawPatchRefusalIsModelCorrectable(rawRefusal.data))
   );

@@ -8,6 +8,7 @@ import {
   asObject,
   CodexServerRequestRefusal,
   codexAppServerEvents,
+  codexAppServerReply,
   codexRequestRefusal,
   createCodexSteer,
   errorText,
@@ -43,7 +44,6 @@ import {
   ownsNotification,
 } from "./app-server-threads.js";
 import { parseCodexStderrFailure, type CodexParseState } from "./parse.js";
-import { parseCodexRpcError } from "./rpc-error.js";
 import { codexResumeIdentityMismatch } from "./resume-identity.js";
 export { CodexAppServerController } from "./app-server-protocol.js";
 export { codexAppServerEvents, codexAppServerThreadParams } from "./app-server-protocol.js";
@@ -58,7 +58,12 @@ export async function* runCodexAppServer(
   const abort = new AbortController();
   const pending = new Map<
     number,
-    { resolve: (value: JsonObject) => void; reject: (error: Error) => void; taint: boolean }
+    {
+      resolve: (value: JsonObject) => void;
+      reject: (error: Error) => void;
+      taint: boolean;
+      method: string;
+    }
   >();
   const notifications: JsonObject[] = [];
   const notificationWaiter: { wake?: () => void } = {};
@@ -178,18 +183,12 @@ export async function* runCodexAppServer(
       const request = pending.get(object["id"]);
       if (!request) return;
       pending.delete(object["id"]);
-      const rpcError = asObject(object["error"]);
-      if (rpcError) {
-        if (request.taint) harnessReportedError = true;
-        request.reject(parseCodexRpcError(rpcError));
-        return;
+      const reply = codexAppServerReply(object, request.method, program);
+      if (reply.kind === "result") request.resolve(reply.result);
+      else {
+        if (reply.kind === "rpc_error" && request.taint) harnessReportedError = true;
+        request.reject(reply.error);
       }
-      const result = asObject(object["result"]);
-      if (!result) {
-        request.reject(new Error("Codex app-server returned a malformed JSON-RPC result"));
-        return;
-      }
-      request.resolve(result);
       return;
     }
     if (typeof object["method"] === "string") {
@@ -267,7 +266,7 @@ export async function* runCodexAppServer(
       ]);
     const id = nextId++;
     const response = new Promise<JsonObject>((resolve, reject) => {
-      pending.set(id, { resolve, reject, taint });
+      pending.set(id, { resolve, reject, taint, method });
     });
     io!.write(`${JSON.stringify({ id, method, params })}\n`);
     return response;

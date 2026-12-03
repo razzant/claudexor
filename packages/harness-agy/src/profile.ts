@@ -1,13 +1,18 @@
 import { selectProgramLauncher } from "@claudexor/core";
 import { AGY_PROGRAM } from "./program.js";
 import { join } from "node:path";
+import { lstat } from "node:fs/promises";
 import { canonicalIsolationLocator, providerScrubEnv } from "@claudexor/core";
 import type { CredentialProfile, CredentialProfileStatus, HarnessRunSpec } from "@claudexor/schema";
 import { CredentialProfileStatus as CredentialProfileStatusSchema } from "@claudexor/schema";
 import { nowIso, redactSecrets } from "@claudexor/util";
-import { isAgyProfileKeychainUnsafe } from "./keychain.js";
+import { agyProfileKeychainPath, isAgyProfileKeychainUnsafe } from "./keychain.js";
 import { AGY_KNOWN_MODELS } from "./known-models.js";
-import { classifyAgyPrintResult, runAgyPrintCommand } from "./print-command.js";
+import {
+  classifyAgyPrintResult,
+  runAgyPrintCommand,
+  type AgyPrintCommandResult,
+} from "./print-command.js";
 
 type EnvMap = Record<string, string | null | undefined>;
 
@@ -23,6 +28,37 @@ export function canonicalAgyProfileHome(locator: string): string {
  * transport is platform/version dependent and only the vendor probe proves it. */
 export function agyTokenPath(profileHome: string): string {
   return join(profileHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+}
+
+/** Versions of the named store, never credential bytes or proof of login.
+ * A platform-owned store cannot be versioned by this named HOME. */
+export async function agyProfileLoginIdentity(profile: CredentialProfile): Promise<string | null> {
+  if (process.platform === "win32" || profile.credential_kind !== "config_dir_login") return null;
+  try {
+    const home = canonicalAgyProfileHome(profile.isolation_locator ?? "");
+    const paths = [agyTokenPath(home)];
+    if (process.platform === "darwin") paths.push(agyProfileKeychainPath(home));
+    const versions = await Promise.all(
+      paths.map(async (path) => {
+        try {
+          if (canonicalIsolationLocator(path, "Antigravity profile login store") !== path)
+            return null;
+          const file = await lstat(path, { bigint: true });
+          if (!file.isFile()) return null;
+          return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+          return null;
+        }
+      }),
+    );
+    return versions.every((version) => version !== null) &&
+      versions.some((version) => version?.length)
+      ? JSON.stringify([home, versions])
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -94,11 +130,13 @@ export interface AgyProfileProbeDeps {
   runModelProbe: (env: EnvMap, abortSignal?: AbortSignal) => Promise<AgyModelProbe>;
   /** Production adapter seam: prepare the profile before the vendor probe. */
   prepareProfileKeychain?: (home: string) => void;
+  onLocalTimeout?: () => void;
 }
 
 export type AgyModelProbe =
   | { kind: "authenticated"; modelId: string | null }
   | { kind: "unauthenticated"; detail: string }
+  | { kind: "local_timeout"; detail: string }
   | { kind: "probe_failed"; detail: string };
 
 /**
@@ -113,30 +151,38 @@ export async function defaultAgyModelProbe(
   abortSignal?: AbortSignal,
 ): Promise<AgyModelProbe> {
   try {
-    const classified = classifyAgyPrintResult(
-      await runAgyPrintCommand(AGY_BIN(), "/model", env, { abortSignal }),
-    );
-    if (classified.kind === "unauthenticated") return classified;
-    if (classified.kind === "probe_failed") return classified;
-    const command = classified.envelope["command"];
-    const data =
-      command && typeof command === "object" && !Array.isArray(command)
-        ? (command as Record<string, unknown>)["data"]
-        : null;
-    const id =
-      data && typeof data === "object" && !Array.isArray(data)
-        ? (data as Record<string, unknown>)["id"]
-        : null;
-    if (typeof id !== "string" || !id.trim()) {
-      return { kind: "probe_failed", detail: "agy model envelope carried no model id" };
-    }
-    return { kind: "authenticated", modelId: id };
+    const result = await runAgyPrintCommand(AGY_BIN(), "/model", env, { abortSignal });
+    return classifyAgyModelProbeResult(result);
   } catch (err) {
     return {
       kind: "probe_failed",
       detail: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300),
     };
   }
+}
+
+/** Only the runner owns the typed quiet-timeout fact; empty output or a
+ * diagnostic string cannot substitute for it. */
+export function classifyAgyModelProbeResult(result: AgyPrintCommandResult): AgyModelProbe {
+  const classified = classifyAgyPrintResult(result);
+  if (classified.kind === "unauthenticated") return classified;
+  if (classified.kind === "probe_failed") {
+    return result.kind === "failed" && result.reason === "timed_out" && result.quietLocalTimeout
+      ? { kind: "local_timeout", detail: classified.detail }
+      : classified;
+  }
+  const command = classified.envelope["command"];
+  const data =
+    command && typeof command === "object" && !Array.isArray(command)
+      ? (command as Record<string, unknown>)["data"]
+      : null;
+  const id =
+    data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)["id"]
+      : null;
+  return typeof id === "string" && id.trim()
+    ? { kind: "authenticated", modelId: id }
+    : { kind: "probe_failed", detail: "agy model envelope carried no model id" };
 }
 
 /**
@@ -207,6 +253,7 @@ export async function probeAgyCredentialProfile(
       verification_source: "vendor",
       detail: `Antigravity rejected the named binding credential: ${probe.detail}`,
     });
+  if (probe.kind === "local_timeout" && !keychainSetupWarning) deps.onLocalTimeout?.();
   return CredentialProfileStatusSchema.parse({
     ...base,
     availability: "unknown",

@@ -149,6 +149,19 @@ describe("codex device-login transport core (D-17)", () => {
     expect(start.detail).toContain("method not found");
   });
 
+  it.each([-32601, -32000])(
+    "handles an initialize refusal (%i) without trying login",
+    async (code) => {
+      const server = new FakeAppServer();
+      server.autoRespond = (frame) => ({ id: frame.id, error: { code, message: "refused" } });
+      const start = startCodexDeviceLogin(server);
+      if (code === -32601)
+        await expect(start).resolves.toMatchObject({ kind: "not_supported", method: "initialize" });
+      else await expect(start).rejects.toThrow("refused initialize");
+      expect(server.lastRequest("account/login/start")).toBeUndefined();
+    },
+  );
+
   it("throws (not a capability fallback) on a non-method-not-found start error", async () => {
     const server = new FakeAppServer();
     server.autoRespond = (frame) => {

@@ -1,4 +1,5 @@
 import type { EffortHint, ResolvedConfig, RoutingGoal } from "@claudexor/schema";
+import { strictModelViolation } from "@claudexor/schema";
 import { HarnessUnavailableError, chosenModel, type AdapterRegistry } from "@claudexor/core";
 import { noProjectRepoRoot } from "@claudexor/util";
 import type { RunInput } from "./orchestrator.js";
@@ -28,6 +29,8 @@ export function effectiveHarnessPool(
 
 /** Resolve stable pool, primary, model, web, and routing defaults once per run. */
 export function resolveRunInputDefaults(input: RunInput, deps: RunInputResolutionDeps): RunInput {
+  const strictViolation = strictModelViolation(input);
+  if (strictViolation) throw new Error(strictViolation);
   if (
     input.contextMode === "off" &&
     !(input.mode === "ask" && input.repoRoot === noProjectRepoRoot())

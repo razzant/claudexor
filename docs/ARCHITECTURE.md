@@ -515,7 +515,9 @@ omission is disclosed once via a `route.pool.degraded` event carrying the
 requested-vs-effective harnesses/width and every dropped lane's typed stage. A
 profile id shared across harnesses creates an implicit AUTO pool: a typed quota
 refusal removes only that lane while a sibling survives, whereas an explicit
-pool remains strict and an exhausted primary keeps its original typed terminal
+pool (request, sticky thread or Settings) remains strict even if an account check
+fails at the last gate before adapter handoff. A named harness is not an
+account pin: the ordinary Auto Ask rule below may still admit its one dated try. An exhausted primary keeps its original typed terminal
 if no fallback survives admission and ordering. A
 pool smaller than `N` with NO drops is still a legitimate best-of-N on the
 available harness(es); deep-scan likewise repeats a surviving harness for scout
@@ -895,7 +897,20 @@ frozen values, so a run made on a settings default stays reproducible after
 the default changes (QA-035); an inherited native speed is kept the same way
 from the source run's frozen routing-time intent (Processing and account catalogs); the resolved map is what route-spec building
 reads; per-attempt overrides
-(budget downgrade to `fallback_model`, fallback retry) sit on top. A route whose
+(budget downgrade to `fallback_model`, fallback retry) sit on top unless the
+caller opts into `strictModel: true`. For a strict `POST /v2/runs` or
+`POST /v2/threads/:id/turns`, send `harnesses: [H], primaryHarness: H, model: M`.
+The engine keeps that task route on retry, without selecting another harness
+or applying a local fallback model. Existing account rotation within `H`,
+credential pins, native aliases and budget admission still apply. Before
+requiring strict routing, check `GET /v2/agent-capabilities` for `strictModel`
+in `runControlKeys`; absent support is not permission to retry without it.
+The run receipt separates the request, deciding adapter handoff, and reported
+model. Selection is not handoff; handoff is not vendor acceptance. The engine
+binds a harness change to the dispatched attempt and names its actual predecessor.
+A race winner is not a fallback; missing evidence (including old records) is
+unknown. Auth mismatch compares the named auth attempt's own last send and report.
+A model alias or missing report does not prove engine substitution. A route whose
 request must name a model (raw API, `modelRequirement`) has no default of its own:
 below the run and the saved default only the operator's instance choice applies (an
 instance argument, else that instance's own variable, frozen the same way and judged
@@ -1614,9 +1629,19 @@ the run as `threadAccountBindings`; a binding whose row became
 disabled/deleted/revoked/exhausted moves to a pool sibling with a typed
 `route.account.lane_switch` disclosure, never silently.
 (3) Otherwise the quota-aware POOL of enabled+ready subscription rows selects
-the account (`route.account.pool_selected`); "ready" is fresh readiness except
-a Cursor row's bounded last positive status answer after a timed-out probe
-(see [Auth And Secrets](#5-auth-and-secrets)): fresh model-applicable headroom
+the account (`route.account.pool_selected`). Ready means fresh except the bounded
+Cursor rule above and Antigravity's ordinary unbound Auto Ask (#785). For the
+latter, the pool reads each eligible named profile once in the same pass,
+prefers a fresh eligible row, and considers a dated row only after the local
+probe's confirmed quiet timeout. Its last vendor-confirmed sign-in must be less
+than 90 seconds old at handoff on the same profile, owned store and executable.
+That one handoff supplies the requested Ask; continuity can use a cached or
+mechanical summary but cannot generate a second turn on that basis. Existing
+pins, durable bindings, non-Ask paths and withheld $0 entitlement keep their own
+readiness rules. A logout, unconfirmed process stop, partial output, owner
+reserve, provider cooldown or usage refusal is not timeout permission. An
+inconclusive probe is named as such, without a quota reset promise. Candidates
+rank by fresh model-applicable headroom
 descending, unknown/stale quota after known-positive headroom but before
 exhausted (stale quota never authorizes routing), deterministic profile-id
 tie-break; a row under an observed live block (a reactive vendor-limit
@@ -1890,6 +1915,10 @@ nothing about the account. Unlike the generic refusal, no quota read retires or
 moves it (#318): an empty, unknown or measured read does not show that the
 refused usage or credits returned. Its own recheck alone admits the next demanded
 attempt; nothing probes the vendor, and demand at that instant is not serialized.
+Cursor's vendor `ActionRequiredError: You have an unpaid invoice` refusal also
+uses this account-wide block, labelled as billing. A mere invoice mention is
+not a billing verdict. The refused operation ends without retry, rotation or model fallback;
+the recheck for future requests names no payment or reopening date.
 No transport retry replays the refused account,
 a reviewer seat's included, even when the refusal's words also read as a broken
 stream. A vendor-dated window with no such refusal
@@ -3415,21 +3444,20 @@ continuation reuse.
 Raw model selection and run start (the admission pass, the account preflight,
 billing verification and reviewer seats; mid-run rotation still probes
 physically) share one admission-grade positive login observation per store
-graph (`model-login-readiness.ts`), keyed by the whole profile and locator, the stat
-versions of its owned `auth.json` and `config.toml` (including missing settings),
-known credential generation, and `observeHarnessProgram` identity/version.
-Unknown identity never authorizes reuse. Positive, dated, non-stale probes
-expire from their physical start/date under the shared doctor positive policy
-(`CLAUDEXOR_DOCTOR_TTL_MS`, default 90 seconds); hits never extend that date.
-Display projections, negative/unknown results, eligible sets and winners are
-never reused for admission. A physical login probe, including one acquired by the
-Accounts view, drops the remembered positive if it refuses, cannot confirm the login,
-or fails. A success from a probe that started before that evidence cannot restore it. Live quota and unusable-credential evidence can
-exclude a locally ready account without launching another probe. A hit runs no
-CLI: a program replaced behind an unchanged wrapper, or a `config.toml` the CLI
-can no longer load while its file identity is unchanged, is seen only when the
-positive expires. A probe whose file or program identity changed while it ran
-still answers its callers, but that answer is not retained.
+graph (`model-login-readiness.ts`), keyed by the exact profile and locator, the
+adapter's non-secret store versions, credential generation, and
+`observeHarnessProgram` identity/version. Unknown identity never authorizes reuse.
+Positive hits under the shared doctor TTL (`CLAUDEXOR_DOCTOR_TTL_MS`, default
+90 seconds) never renew the physical date. The Antigravity adapter instead
+always probes physically. Only the confirmed quiet probe timeout preserves
+its prior dated proof without republishing it; Accounts refresh still reports
+unknown and never treats that date as a fresh success. A definitive refusal or
+another inconclusive result retires it. A result across a store/program change
+cannot renew the old proof. The [INV-135 pool rule](#credential-profiles-inv-135-unified-account-model)
+rechecks the exact dated binding, current eligibility, usable credential and
+quota just before the one Ask handoff; it does not re-run the login or prove
+subscription entitlement. Display projections, eligible sets and winners are
+not reusable admission evidence.
 
 Only identical in-flight raw I/O is shared. Catalog keys additionally include
 account/capability fingerprints, an opaque digest of current authorization,
@@ -3764,7 +3792,16 @@ and a mixed, unknown, empty or disabled pool stays unavailable with compact
 exhaustion. A selection in which every account it tried failed to connect to the
 provider is a network outage, not an exhausted pool: retryable
 `catalog_unavailable` with `poolCause: network`, the connection `errorCode`, and the
-causes of the accounts it could not try in `poolCauses`. Legacy selected-account catalog reads obey the same current quota admission
+causes of the accounts it could not try in `poolCauses`. A DNS failure that names
+that endpoint's own host proves the outage for this source: the refusal carries
+`networkScope: "shared_endpoint"`. The selection stops catalog reads and account
+picks for that operation. An already-read fallback keeps its priority and live
+recheck; generation additionally needs a bound account and an available probe.
+The adapter still verifies the account before using that catalog. Neither a
+blocked handoff nor a later generation refusal starts another catalog sweep;
+the shared refusal reports only observed causes.
+A failure scoped to one account (its own route, proxy or credential) leaves the
+remaining accounts eligible. Legacy selected-account catalog reads obey the same current quota admission
 without starting a generation. The opt-in account view enumerates enabled
 inventories separately, as described [above](#processing-and-account-catalogs).
 
@@ -3956,7 +3993,7 @@ or interrupted) and other, plus for every route its three most frequent
 failure groups, keyed by the typed failure category, sub-code and the first
 line of the display-safe message (redacted, at most 160 characters). The
 harness is the run's settled route harness from telemetry, else its failure's
-harness, else its primary harness, else `unknown`; the access profile is the
+harness, else its sole attempted harness, else its primary harness, else `unknown`; the access profile is the
 one the engine passed to its routes (telemetry, else the task contract), else `unknown`,
 and the retired `external_sandbox_full` counts as `full`. Routes are sorted by
 harness, then access. The answer is computed on demand from the retained run
@@ -4199,7 +4236,8 @@ not retry automatically.
   that held a run-deadline/1 deadline is refused instead), so for a
   successor that ran they answer the same `continuation_superseded`: the
   caller continues the head instead. Omitted `mode`, `scope`, `execution`, `harnesses`, `primaryHarness`, `model`,
-  `models` and `promptCacheTtl` come from the predecessor before request defaults. Setting either
+  `models`, `strictModel` and `promptCacheTtl` come from the predecessor before request defaults; an explicit
+  `strictModel: false` opts the successor out of the predecessor's strict routing. Setting either
   `harnesses` or `primaryHarness` inherits neither; setting either `model` or
   `models` inherits neither. With no caller model choice, the first try pins the
   predecessor's attested model only when the target route lists that id, ahead
@@ -7158,12 +7196,13 @@ shape but declares terminal stdin because the vendor rejects a plain pipe.
 
 **Typed capability probe, no stdout regex:** if the installed app-server lacks
 the auth methods it answers a JSON-RPC method-not-found; the runner maps that to
-the typed `device_auth_unsupported` result, so the daemon offers the legacy
-Terminal `browser_redirect` fallback (never an opaque argv error). The legacy
-Terminal flow is DEMOTED to this fallback: it still probes `codex login --help`,
-tees output so the operator sees the URL/one-time code, and persists a bounded
-ANSI-stripped tail so the daemon can disclose the real failure cause (e.g. the
-ChatGPT "Allow device code login" toggle being off).
+the typed `device_auth_unsupported` result. Inspect the selected program on the
+engine host and use Update when offered. The daemon offers the legacy Terminal
+`browser_redirect` handoff only on a confirmed Darwin engine. The handoff still
+probes `codex login --help`, shows the URL/one-time code, and records a bounded
+ANSI-stripped failure tail. The platform restriction is on the daemon opening
+Terminal; direct CLI and `client_pty` logins remain governed by their own
+platform/command support.
 
 **Transient login disclosure (event-store authority, INV-146 engine credentials):** the one-time
 `userCode` and every captured sign-in URL ride ONLY a transient

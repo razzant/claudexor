@@ -96,6 +96,7 @@ export interface AttemptTelemetry
     CommandTelemetry,
     routes.RouteControlsTelemetry {
   requestRefusal?: HarnessRequestRefusal;
+  billingRefused?: true; // An invoice refusal ends this operation; its cooldown is for future work.
   effortResolution?: EffortResolution;
   /** #147: the size of the last raw-api request a try prepared, receipted just
    * before its POST (one per try; the last wins). */
@@ -238,13 +239,6 @@ function foldInputTokenUsage(
   };
 }
 
-/** QA-040: generic MCP kind is insufficient; match the engine-armed namespace. */
-function matchesBrowser(t: AttemptTelemetry, tool: { name: string; target?: string }): boolean {
-  const server = t.browser.serverName;
-  if (!t.browser.requested || !server) return false;
-  return tool.name.startsWith(`mcp__${server}__`) || (tool.target ?? "").startsWith(`${server}:`);
-}
-
 /**
  * QA-040: the browser was armed but never called while generic web evidence
  * satisfied the run — a legitimately policy-satisfied run (e.g. web_search
@@ -296,11 +290,16 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): 
   // native tries of ONE attempt, and the receipt must name the try that
   // produced the deliverable.
   if (ev.credential_profile_id) t.profileId = ev.credential_profile_id;
-  // Typed transient/auth/capability evidence owns retry and remediation;
-  // rate limits also stay available to credential rotation.
-  if (ev.transient) t.transientFailures.push(classifyTransientSignal(ev.transient));
+  // The account observer owns the invoice hold; it is not a retryable rate limit.
+  if (
+    ev.status?.error_category === "billing_error" &&
+    ev.payload?.["cursor_billing_refusal"] === true
+  )
+    t.billingRefused = true;
+  if (ev.transient && !t.billingRefused)
+    t.transientFailures.push(classifyTransientSignal(ev.transient));
   if (ev.permission_denial) t.transientFailures.push(classifyPermissionDenial());
-  if (ev.rate_limit) {
+  if (ev.rate_limit && !t.billingRefused) {
     t.rateLimits.push({
       retryDelayMs: ev.rate_limit.retry_delay_ms ?? null,
       resetsAt: ev.rate_limit.resets_at ?? null,
@@ -357,7 +356,7 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): 
     // QA-040: an armed browser MCP call is trusted live-web ACTIVITY even though
     // its kind is "mcp" — mark the browser attempted and count it as web
     // attempted (a successful result below records satisfied web activity).
-    if (matchesBrowser(t, tool)) {
+    if (evidence.matchesBrowser(t.browser, tool)) {
       t.browser.attempted = true;
       t.web.attempted = true;
       t.web.tool = t.web.tool ?? tool.name;
@@ -403,7 +402,7 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): 
       t.web.target = tool.target ?? t.web.target;
       t.web.errorSummary = summary;
     }
-    if (matchesBrowser(t, tool)) {
+    if (evidence.matchesBrowser(t.browser, tool)) {
       t.browser.attempted = true;
       t.web.attempted = true;
     }
@@ -433,7 +432,7 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): 
     // satisfy. It contributes web `attempted` (a call was made) and, since the
     // browser is a live-egress channel, a web failure — but a later successful
     // web/browser call still records satisfied activity (the ok branch below).
-    if (matchesBrowser(t, tool)) {
+    if (evidence.matchesBrowser(t.browser, tool)) {
       t.browser.attempted = true;
       t.browser.failed = true;
       t.web.attempted = true;
@@ -483,7 +482,7 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): 
   // QA-040: a successful engine-injected browser call is satisfied web activity;
   // user MCP servers cannot match this namespace. #118: only the adapter's own
   // stamp says it retrieved a page; one that read no web page retrieved nothing.
-  if (matchesBrowser(t, tool)) {
+  if (evidence.matchesBrowser(t.browser, tool)) {
     t.browser.attempted = true;
     t.browser.satisfied = true;
     t.web.attempted = true;
@@ -494,7 +493,7 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): 
     t.browser.failed = t.toolErrors.some(
       (e) =>
         e.kind === "mcp" &&
-        matchesBrowser(t, { name: e.tool, target: e.target ?? undefined }) &&
+        evidence.matchesBrowser(t.browser, { name: e.tool, target: e.target ?? undefined }) &&
         !e.recovered,
     );
     t.web.failed = t.toolErrors.some((e) => e.kind === "web" && !e.recovered) || t.browser.failed;
@@ -656,6 +655,7 @@ export function attemptTelemetryRecord(
     auth_source: t.authSource,
     profile_id: t.profileId,
     requested_model: t.requestedModel,
+    last_native_model: t.lastNativeModel ?? null,
     request_requirements: t.requestRequirements,
     web: evidence.webEvidenceRecord(t.web),
     ...routes.routeControlsRecord(t, applied),

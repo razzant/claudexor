@@ -30,6 +30,7 @@ import {
   isModelOperation,
   type CredentialProfileStatus,
   type ModelCatalogEntry,
+  type ControlModelCatalogResponse,
   type ModelInventoryAbsence,
 } from "@claudexor/schema";
 import {
@@ -1229,14 +1230,18 @@ describe("production model service composition", () => {
     },
   );
 
-  const unreachable = () =>
+  const unreachable = (sharedEndpoint = false) =>
     // The live adapter's refusal when the catalog fetch never reached the provider.
     Object.assign(new Error("fetch failed"), {
       problem: ControlProblem.parse({
         code: "catalog_unavailable",
         message: "The model provider could not be reached from this machine (ENOTFOUND).",
         retryable: true,
-        context: { cause: "network", errorCode: "ENOTFOUND" },
+        context: {
+          cause: "network",
+          errorCode: "ENOTFOUND",
+          ...(sharedEndpoint ? { networkScope: "shared_endpoint" } : {}),
+        },
       }),
     });
   it("names a network outage as an unreachable provider, never as an exhausted pool", async () => {
@@ -1253,21 +1258,207 @@ describe("production model service composition", () => {
     expect(f.invoke).not.toHaveBeenCalled();
   });
 
-  it("keeps the network as the reason when the accounts it could not try are quota-blocked", async () => {
+  it("stops before probing a sibling when the preferred catalog proves the shared endpoint unreachable", async () => {
     const f = await fixture();
-    f.failures.b = "subscription_window_exhausted";
-    await f.run({ mode: "pin", profileId: "b" });
-    f.invoke.mockClear();
-    f.catalog.mockReset();
-    f.catalog.mockRejectedValue(unreachable());
-    const done = await f.run();
+    f.catalog.mockRejectedValue(
+      Object.assign(new Error("fetch failed"), {
+        problem: ControlProblem.parse({
+          code: "catalog_unavailable",
+          message: "The model provider could not be reached from this machine (ENOTFOUND).",
+          retryable: true,
+          context: {
+            cause: "network",
+            errorCode: "ENOTFOUND",
+            networkScope: "shared_endpoint",
+          },
+        }),
+      }),
+    );
+    const done = await f.run({ mode: "auto", preferredProfileId: "a" });
+    expect(f.catalog).toHaveBeenCalledTimes(1);
+    expect(f.probe.mock.calls.map(([profile]) => profile.profile_id)).toEqual(["a"]);
     expect(done.problem).toMatchObject({
       code: "catalog_unavailable",
-      context: { poolCause: "network", poolCauses: ["quota"] },
+      retryable: true,
+      context: { poolCause: "network", cause: "network", errorCode: "ENOTFOUND", poolCauses: [] },
     });
-    expect(f.catalog).toHaveBeenCalledTimes(1);
     expect(f.invoke).not.toHaveBeenCalled();
   });
+
+  async function sharedOutageWithFallback(accountFingerprint: string | null) {
+    const f = await fixture({ inventoryAbsence: "advisory" });
+    const read = f.catalog.getMockImplementation()!;
+    f.catalogModels.a = []; // Valid advisory fallback; do not finish selection at A.
+    const first = {
+      ...(await read({ profile: f.profiles[0]!, signal: new AbortController().signal })),
+      accountFingerprint,
+    };
+    const duringOutage: { occupy?: () => void } = {};
+    f.catalog.mockImplementation(async ({ profile }) => {
+      if (profile.profile_id === "a") return first;
+      duringOutage.occupy?.();
+      throw unreachable(true);
+    });
+    const run = async () => {
+      const done = await f.run({ mode: "auto", preferredProfileId: "a" });
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b"]);
+      return done;
+    };
+    return { ...f, first, duringOutage, run };
+  }
+
+  const sharedOutageProblem = {
+    code: "catalog_unavailable",
+    retryable: true,
+    context: {
+      poolCause: "network",
+      cause: "network",
+      errorCode: "ENOTFOUND",
+      networkScope: "shared_endpoint",
+    },
+  };
+
+  function occupyFirst(f: Awaited<ReturnType<typeof fixture>>, first: ControlModelCatalogResponse) {
+    const bound = f.capabilities.bind("codex", first, "test-model");
+    expect(f.capabilities.current(bound)).toBe(true);
+    f.capabilities.refuse(
+      bound,
+      "fixture-refusal",
+      ControlProblem.parse({
+        code: "model_capability_refused",
+        message: "fixture model refused",
+        retryable: false,
+      }),
+      ModelCallRequest.parse({
+        source: "codex",
+        model: "test-model",
+        account: { mode: "auto" },
+        messages: [{ role: "system", content: "fixture earlier request" }],
+      }),
+    );
+    expect(f.capabilities.state("codex", "a", "test-model")).toBe("provisional");
+    f.clock.now += 4 * 60 * 60_000;
+    expect(f.capabilities.state("codex", "a", "test-model")).toBe("probe_due");
+    expect(f.capabilities.reserve(bound, "another-operation")).toBe(true);
+    expect(f.capabilities.state("codex", "a", "test-model")).toBe("probing");
+  }
+
+  it("does not pick again when the only bound fallback's probe belongs to another operation", async () => {
+    const f = await sharedOutageWithFallback("a");
+    f.duringOutage.occupy = () => occupyFirst(f, f.first);
+    const done = await f.run();
+    expect(f.capabilities.state("codex", "a", "test-model")).toBe("probing");
+    expect(done.problem).toMatchObject(sharedOutageProblem);
+    expect(done.dispatch.state).toBe("not_started");
+    expect(f.invoke).not.toHaveBeenCalled();
+  });
+
+  it("uses the next already-read bound catalog when the first cannot be reserved", async () => {
+    const f = await fixture({ inventoryAbsence: "advisory" });
+    const third = { ...f.profiles[0]!, profile_id: "c", isolation_locator: join(f.root, "c") };
+    f.cfg.credential_profiles.push(third);
+    f.catalogModels.a = f.catalogModels.b = [];
+    const read = f.catalog.getMockImplementation()!;
+    let first: ControlModelCatalogResponse | undefined;
+    f.catalog.mockImplementation(async (ctx) => {
+      if (ctx.profile.profile_id === "c") {
+        occupyFirst(f, first!);
+        throw unreachable(true);
+      }
+      const catalog = await read(ctx);
+      if (ctx.profile.profile_id === "a") first = catalog;
+      return catalog;
+    });
+    const done = await f.run({ mode: "auto", preferredProfileId: "a" });
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b", "c"]);
+    expect(f.capabilities.state("codex", "a", "test-model")).toBe("probing");
+    expect(done.dispatch.route).toMatchObject({
+      credentialProfileId: "b",
+      accountFingerprint: "b",
+    });
+    expect(done.state).toBe("succeeded");
+    expect(f.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses before invoke when the fallback cannot bind its already-read catalog", async () => {
+    const f = await sharedOutageWithFallback(null);
+    const done = await f.run();
+    expect(done.problem).toMatchObject(sharedOutageProblem);
+    expect(done.dispatch.state).toBe("not_started");
+    expect(f.invoke).not.toHaveBeenCalled();
+  });
+
+  it("dispatches once with the eligible fallback's known account and original catalog", async () => {
+    const f = await sharedOutageWithFallback("a");
+    const done = await f.run();
+    expect(done.state).toBe("succeeded");
+    expect(done.problem).toBeNull();
+    expect(done.dispatch.route).toMatchObject({
+      credentialProfileId: "a",
+      accountFingerprint: "a",
+    });
+    expect(f.invoke).toHaveBeenCalledTimes(1);
+    expect(f.invoke).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "test-model" }),
+      expect.objectContaining({ catalog: f.first }),
+    );
+  });
+
+  it("does not reopen catalog discovery when the dispatched fallback refuses the model", async () => {
+    const f = await sharedOutageWithFallback("a");
+    f.failures.a = "model_capability_refused";
+    f.failureContext.a = { generationStarted: false, capabilityKind: "fixture" };
+    const done = await f.run();
+    expect(done.dispatch.route?.credentialProfileId).toBe("a");
+    expect(f.invoke).toHaveBeenCalledTimes(1);
+    expect(done.problem).toMatchObject({
+      code: "model_capability_refused",
+      context: { retryOnOtherAccount: false, alternativeRemains: false },
+    });
+  });
+
+  it.each([
+    [false, "quota"],
+    [true, "quota"],
+    [false, "auth"],
+    [true, "auth"],
+  ] as const)(
+    "keeps observed pool causes with shared DNS marker %s and sibling %s",
+    async (shared, cause) => {
+      const f = await fixture();
+      f.failures.b = cause === "quota" ? "subscription_window_exhausted" : "auth_required";
+      if (cause === "auth") f.failureContext.b = { httpStatus: 401 };
+      await f.run({ mode: "pin", profileId: "b" });
+      f.invoke.mockClear();
+      f.catalog.mockReset();
+      const admissions = vi.spyOn(f.quota, "readAdmission");
+      const readiness = vi.spyOn(f.services.loginReadiness, "probe");
+      let admissionsAtCatalog = -1;
+      let readinessAtCatalog = -1;
+      f.catalog.mockImplementation(async () => {
+        admissionsAtCatalog = admissions.mock.calls.length;
+        readinessAtCatalog = readiness.mock.calls.length;
+        throw unreachable(shared);
+      });
+      const done = await f.run();
+      expect(done.problem).toMatchObject({
+        code: "catalog_unavailable",
+        retryable: true,
+        context: {
+          cause: "network",
+          errorCode: "ENOTFOUND",
+          poolCause: "network",
+          poolCauses: [cause],
+        },
+      });
+      expect(done.problem?.context.resetsAt).toBeUndefined();
+      expect(done.dispatch.state).toBe("not_started");
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
+      expect(admissions.mock.calls.length - admissionsAtCatalog).toBe(shared ? 0 : 1);
+      if (shared) expect(readiness.mock.calls.length).toBe(readinessAtCatalog);
+      expect(f.invoke).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps an unproven catalog failure as an unavailable pool, without a reset", async () => {
     const f = await fixture();

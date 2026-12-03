@@ -16,7 +16,12 @@ import {
 import { describeCodexClientVersion } from "@claudexor/harness-codex";
 import { redactSecrets } from "@claudexor/util";
 import { bindModelAccountEvidence } from "./model-account-evidence.js";
-import { modelError, modelRefusal, refusalProblem } from "./model-service-refusals.js";
+import {
+  modelError,
+  modelRefusal,
+  refusalProblem,
+  sharedCatalogOutage,
+} from "./model-service-refusals.js";
 
 type SoftObservation = Pick<
   PreProgressRefusalObservation,
@@ -27,6 +32,12 @@ export interface ModelCatalogSelection {
   profile: CredentialProfile;
   catalog: ControlModelCatalogResponse;
   reason: ModelRoutingEvidence["selectionReason"];
+  /** A shared-endpoint outage PROVEN while selecting. The operation carries
+   * it, so no later catalog read may follow a proven shared outage. */
+  catalogOutage?: Error;
+  /** For generation only: bound at the original read, not rebuilt after an outage. */
+  binding?: ReturnType<ModelCapabilityLedger["bind"]>;
+  nextAfterOutage?: () => Promise<ModelCatalogSelection>;
 }
 
 /** Live per-operation discovery. Listed beats advisory misses; marks beat
@@ -44,6 +55,8 @@ export async function selectModelCatalog(args: {
   warn?: (message: string) => void;
   excluded?: Set<string>;
   excludedFingerprint?: string | null;
+  /** Generation can reuse a fallback after a shared outage only with an account binding. */
+  requireBoundFallbackOnOutage?: boolean;
   /** A differential needs a comparator with no known model deficiency first. */
   correlatedRetry?: boolean;
   /** Only a clean alternative can authorize the host's one differential retry. */
@@ -59,6 +72,7 @@ export async function selectModelCatalog(args: {
   /** Set when the clean-alternative scan passes an account with no capability row:
    * a soft observation may belong to one request, so that account may still serve. */
   seen?: { capable: boolean };
+  admissionCauses?: ReadonlySet<"auth" | "quota">;
   pick: (
     excluded: Set<string>,
     refusals: Map<string, ControlProblem>,
@@ -67,6 +81,7 @@ export async function selectModelCatalog(args: {
   const excluded = new Set(args.excluded);
   const refusals = new Map<string, ControlProblem>();
   const fallback: Array<{ selection: ModelCatalogSelection; priority: number }> = [];
+  const nextFallback = () => fallback.sort((a, b) => a.priority - b.priority).shift();
   // This selection's reads and exclusions stand. After a wait only the account
   // it was for is judged again; unrelated facts never restart or re-read.
   const refusedNow = async (profile: CredentialProfile) => {
@@ -85,14 +100,45 @@ export async function selectModelCatalog(args: {
         error && typeof error === "object" && "problem" in error ? error.problem : null,
       );
       if (!pool.success || !pool.data.context.poolCause) throw error;
-      const candidate = fallback.sort((a, b) => a.priority - b.priority).shift();
+      const candidate = nextFallback();
       if (!candidate) throw error;
       if (!(await refusedNow(candidate.selection.profile))) return candidate.selection;
       continue;
     }
     excluded.add(profile.profile_id);
-    const catalog = await readCatalog(args, profile, refusals);
-    if (!catalog || (await refusedNow(profile))) continue;
+    const read = await readCatalog(args, profile, refusals);
+    if (!read) {
+      const outage = refusals.get(profile.profile_id);
+      if (
+        outage?.code !== "catalog_unavailable" ||
+        outage.context.cause !== "network" ||
+        outage.context.networkScope !== "shared_endpoint" ||
+        typeof outage.context.errorCode !== "string"
+      )
+        continue;
+      // No untried profile can supply a new catalog on this source. Keep only
+      // the already-read candidates, in their ordinary priority order.
+      // The outage rides with the kept candidate: the operation must not
+      // pick and read again after the shared endpoint is proven down.
+      const shared = () => sharedCatalogOutage(outage, refusals, args.admissionCauses);
+      const nextAfterOutage = async (): Promise<ModelCatalogSelection> => {
+        for (let candidate = nextFallback(); candidate; candidate = nextFallback()) {
+          args.signal.throwIfAborted();
+          const { selection } = candidate;
+          if (args.requireBoundFallbackOnOutage && !selection.binding) continue;
+          const refused = await refusedNow(selection.profile);
+          args.signal.throwIfAborted();
+          if (refused || (selection.binding && !args.capabilities.current(selection.binding)))
+            continue;
+          return { ...selection, catalogOutage: shared(), nextAfterOutage };
+        }
+        args.signal.throwIfAborted();
+        throw shared();
+      };
+      return nextAfterOutage();
+    }
+    const { catalog, binding } = read;
+    if (await refusedNow(profile)) continue;
     if (args.excludedFingerprint && catalog.accountFingerprint === args.excludedFingerprint)
       continue;
     const listed = args.model === null || catalog.models.some((m) => m.id === args.model);
@@ -164,7 +210,7 @@ export async function selectModelCatalog(args: {
     // account's own. A probe already in flight is still usable when nothing
     // else remains.
     fallback.push({
-      selection: selected,
+      selection: binding ? { ...selected, binding } : selected,
       priority: state === "probing" ? 3 : marked && state !== null ? 2 : marked ? 1 : 0,
     });
   }
@@ -174,7 +220,7 @@ async function readCatalog(
   args: Parameters<typeof selectModelCatalog>[0],
   profile: CredentialProfile,
   refusals: Map<string, ControlProblem>,
-): Promise<ControlModelCatalogResponse | null> {
+): Promise<Pick<ModelCatalogSelection, "catalog" | "binding"> | null> {
   args.signal.throwIfAborted();
   const bind = () =>
     bindModelAccountEvidence({
@@ -213,8 +259,12 @@ async function readCatalog(
       );
     if (catalog.provenance === "provider_http" && catalog.observedAt)
       evidence.honorCatalog(catalog.observedAt);
-    args.capabilities.observeCatalog(args.harnessId, catalog, generation);
-    return catalog;
+    const recorded = args.capabilities.observeCatalog(args.harnessId, catalog, generation);
+    const binding =
+      recorded && args.requireBoundFallbackOnOutage && catalog.accountFingerprint && args.model
+        ? args.capabilities.bind(args.harnessId, catalog, args.model)
+        : undefined;
+    return binding ? { catalog, binding } : { catalog };
   } catch (error) {
     const parsed = ControlProblem.safeParse(
       error && typeof error === "object" && "problem" in error ? error.problem : null,

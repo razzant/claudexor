@@ -15,6 +15,27 @@ describe("parseChatCompletion", () => {
   });
 
   it.each([
+    [0, 7, { input_tokens: 0, output_tokens: 7 }],
+    [-1, 0, { output_tokens: 0 }],
+    [0, 0.5, { input_tokens: 0 }],
+    [Number.NaN, 3, { output_tokens: 3 }],
+    [3, Number.POSITIVE_INFINITY, { input_tokens: 3 }],
+    [2 ** 53, 2, { output_tokens: 2 }],
+    ["0", Number.NEGATIVE_INFINITY, {}],
+  ] as const)(
+    "validates Raw API token counts %s and %s independently",
+    (input, output, expected) => {
+      const result = parseChatCompletion({
+        model: "fixture/model",
+        choices: [{ message: { content: "done" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: input, completion_tokens: output, cost: 0 },
+      });
+
+      expect(result.usage).toStrictEqual({ ...expected, provider_cost: 0 });
+    },
+  );
+
+  it.each([
     ["a positive fractional receipt", 0.000_123, 0.000_123],
     ["an exact zero receipt", 0, 0],
   ])("preserves %s as a neutral provider cost", (_label, cost, expected) => {

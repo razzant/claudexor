@@ -1,6 +1,7 @@
 import { z } from "zod/v3";
 import { NonBlankString } from "./primitives.js";
 import { ProcessingCapability } from "./processing.js";
+import { AttemptNativeModel } from "./route-model.js";
 
 /**
  * One enumerable model offered by a harness. Deliberately small: only the
@@ -202,8 +203,13 @@ export const ObservedModelEventFields = {
   ),
 };
 
-/** Attempt model identity: the first disclosed string and the proof of that same event. */
+/** Attempt model identity: historical first-wins observation and the separate last-try receipt. */
 export const AttemptObservedModelFields = {
+  last_native_model: AttemptNativeModel.nullable()
+    .optional()
+    .describe(
+      "The last physical try's adapter handoff and stream observation; null if the adapter was not reached, absent on older telemetry.",
+    ),
   observed_model: z
     .string()
     .nullable()

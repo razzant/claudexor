@@ -2345,6 +2345,28 @@ describe("a catalog read that never reached the provider", () => {
     );
   });
 
+  it.each([
+    ["ENOTFOUND", "chatgpt.com", "shared_endpoint"],
+    ["EAI_AGAIN", "chatgpt.com", "shared_endpoint"],
+    ["ENOTFOUND", "proxy.internal", undefined],
+    ["ECONNREFUSED", "chatgpt.com", undefined],
+    ["UND_ERR_CONNECT_TIMEOUT", "chatgpt.com", undefined],
+  ])(
+    "marks only a DNS failure of the catalog host as the shared endpoint (%s at %s)",
+    async (code, hostname, scope) => {
+      const f = setup();
+      f.fetcher.mockRejectedValueOnce(
+        failed(Object.assign(new Error("getaddrinfo"), { code, hostname })),
+      );
+      const refusal = await f.adapter.catalog(f.context).catch((error) => error);
+      expect(refusal.problem.context).toEqual(
+        scope
+          ? { cause: "network", errorCode: code, networkScope: scope }
+          : { cause: "network", errorCode: code },
+      );
+    },
+  );
+
   it.each(["ENOTFOUND", "UND_ERR_CONNECT_TIMEOUT", undefined])(
     "keeps the transport's typed cause when the deadline aborts (%s)",
     async (code) => {

@@ -510,7 +510,20 @@ none — never a fake 0), the optional normalized `inputTokenUsage` object
 (complete input total, cache reads, cache writes; each null when unknown, absent
 on older runs), `outputConformance`, and `authRoute`
 ({requested, effective, source, reason, modelMismatch}) so embedders act on
-typed truth instead of parsing prose.
+typed facts. `summary.route` (`route` in CLI terminal and `inspect --json`)
+separates the requested harness/model from `adapterHandoff`, `submittedModel`
+(and `submittedNativeModel` when an effort carrier sent another id) and
+`observedModel` on the deciding try. `harnessFallback`/`fallbackFromHarness`
+record whether the deciding handoff replaced another harness and, when it did,
+name that immediate predecessor. It need not be the original request; a race
+winner is no substitution. `modelFallback` is null when the catalog cannot prove
+an override's model differs, while `fallbackFromModel` still names it. Neither
+is a vendor alias or `modelMismatch` on `authRoute`. A handoff says the adapter was
+called, not that a vendor accepted the request; `verified` means the stream
+reported a model. Unknown facts stay null or absent.
+If `runControlKeys` from `GET /v2/agent-capabilities` includes `strictModel`,
+use `strictModel: true` on a run or thread turn with one explicit harness and
+model to prohibit engine substitutions. Do not retry without it when required.
 
 ## Daemon And Control API
 
@@ -755,12 +768,13 @@ explicit cancel or the deadline timeout signals it. Codex login defaults to
 typed device-code over the official codex app-server with NO Terminal (D-17): a
 one-time code plus verification URL are surfaced on the job snapshot (and the
 CLI/AuthSheet render them inline), and the daemon waits for the app-server's
-completion. The request `loginFlow` selects the secondary app-server
-browser-callback flow or the legacy Terminal localhost-callback
-(`--browser-redirect` on the CLI, codex only). If the installed app-server lacks
-the typed auth methods the daemon returns a typed `not_supported` outcome
-(offer the Terminal `--browser-redirect` fallback) — never a silent fallback,
-never stdout parsing. The one-time code is a transient disclosure: it rides the
+completion. The request `loginFlow` selects the secondary app-server browser
+callback or the legacy localhost callback (`--browser-redirect` on the CLI,
+Codex only). Missing auth methods return typed `not_supported` with Inspect/Update
+guidance for the selected engine binary. Offer the daemon's legacy Terminal
+handoff only when the engine host is confirmed Darwin; that limitation does not
+forbid an otherwise supported direct CLI or `client_pty` login. There is no
+silent fallback or stdout parsing of a capability miss. The one-time code rides the
 job snapshot/SSE overlay only and is never journaled, logged, or persisted. The
 isolation instruction still applies — complete the link in a private window or a
 profile signed into no other OpenAI account, because an in-browser account
@@ -826,6 +840,18 @@ likewise promises no time, and one such member leaves the whole pool undated.
 A vendor-dated window with no such refusal beside it keeps
 `subscription_window_exhausted` and its `resetsAt`. No quota read retires the
 refusal (#318): only the engine's own bounded recheck lets a later run try the account.
+
+For an ordinary unbound Antigravity Ask in Auto, `credentialReadiness: {state:
+"unknown", retryable: true}` on the failure means there was no usable current
+sign-in result for an otherwise eligible account. The failure has no quota
+reset to wait for. A new Ask can check again. When selection used a recent
+sign-in confirmation after a local timeout, `route.account.pool_selected`
+records `readiness_basis: last_positive_after_timeout`, `last_verified_at`
+and `stale_age_ms`. They describe selection, not a fresh sign-in, a quota
+entitlement or proof that a request was sent. If a newer vendor sign-out retires that
+confirmation before dispatch, the refusal names the account and advises signing in.
+Only an implicit harness pool may pass over that lane before handoff; an explicit
+list from the request, thread or Settings keeps the refusal.
 
 When Claude reports `verification_required` on an attempt, admission of that
 pinned profile shows the code alongside `capability_refused`. Other ledger
@@ -1729,8 +1755,9 @@ attempt needs a new key. Host cancellation stops the HTTP request, not the run.
 **Successors.** `claudexor_run_continue` starts one successor of a terminal
 single-candidate Agent or Ask run through the existing `continueFrom` admission
 and returns the launch handle. The engine inherits only the mode, scope,
-execution, harness and model groups and the prompt-cache lifetime, which this
-tool cannot change: another lifetime, Default included, needs a new run. Every other control takes its ordinary
+execution, harness and model groups, `strictModel` and the prompt-cache lifetime. MCP cannot
+change `strictModel` or the lifetime; an explicit `strictModel: false` on a raw Control API
+successor opts out. Another lifetime, Default included, needs a new run. Every other control takes its ordinary
 new-run default, not the predecessor's value, unless restated: `access`, `web`
 or `externalContextPolicy`, `credentialProfileId`, `effort` and `efforts` (an
 `efforts` entry wins for its harness), `paidBudget`, `maxSeconds` and

@@ -8,12 +8,32 @@ import {
   type CredentialProfileProbeOptions,
   type HarnessAdapter,
   type ProgramObservation,
+  type RecentAskReadinessCheck,
 } from "@claudexor/core";
 import type { CredentialGeneration } from "@claudexor/daemon";
 import { CredentialProfileStatus, type CredentialProfile } from "@claudexor/schema";
 import { startModelPreparation } from "@claudexor/util";
 
 const scopeOf = (harnessId: string, profileId: string) => `${harnessId}\0${profileId}`;
+type SignOut = { profile: string; status: CredentialProfileStatus };
+function confirmedSignOut(
+  profile: CredentialProfile,
+  status: CredentialProfileStatus,
+): SignOut | undefined {
+  return status.harness_id === profile.harness_id &&
+    status.profile_id === profile.profile_id &&
+    !status.stale &&
+    status.verification_source === "vendor" &&
+    status.availability === "unavailable" &&
+    status.verification === "failed"
+    ? { profile: JSON.stringify(profile), status }
+    : undefined;
+}
+
+type LoginRead = {
+  status: CredentialProfileStatus;
+  stillCurrent?: RecentAskReadinessCheck;
+};
 
 function positiveLoginTime(status: CredentialProfileStatus): number | undefined {
   const at = Date.parse(status.last_verified_at ?? "");
@@ -25,12 +45,16 @@ function positiveLoginTime(status: CredentialProfileStatus): number | undefined 
     : undefined;
 }
 
+function isQuietTimeout(status: CredentialProfileStatus, timedOut: boolean): boolean {
+  return timedOut && status.availability === "unknown" && status.verification === "not_run";
+}
+
 /** Admission-grade raw observations, separate from accountObservations display
  * projections, shared by raw-model selection and run start. Quota, revocation,
  * policy and selection never enter this owner. */
 export class ModelLoginReadiness {
-  private readonly reads = new SharedRead<CredentialProfileStatus>();
-  private readonly positives = new DatedPositives<CredentialProfileStatus>();
+  private readonly reads = new SharedRead<LoginRead>();
+  private readonly positives = new DatedPositives<CredentialProfileStatus, SignOut>();
   private readonly unsubscribe: () => void;
   private readonly programUnsubscribe: () => void;
   private closed = false;
@@ -65,14 +89,25 @@ export class ModelLoginReadiness {
     if (!adapter.credentialProfileIdentity) return adapter.probeCredentialProfile!.bind(adapter);
     const unbounded = new AbortController().signal;
     return (profile, signal = unbounded, options) =>
-      this.probe(profile, adapter, signal, { options });
+      this.probe(profile, adapter, signal, {
+        options,
+        // A change during this Ask's physical check ends that observation. Do
+        // not start another one on the newly changed identity for this decision.
+        retry: !options?.allowRecentAfterTimeout,
+      });
   }
 
   /** Order a physical Accounts probe with admission probes. Its refusal can retire a login. */
-  observeDisplayProbe(profile: CredentialProfile) {
+  observeDisplayProbe(profile: CredentialProfile, recentAsk = false) {
     const publish = this.positives.observe(scopeOf(profile.harness_id, profile.profile_id));
-    return (status: CredentialProfileStatus) => {
-      if (positiveLoginTime(status) === undefined) publish();
+    return (status: CredentialProfileStatus, localTimeout = false) => {
+      // Refresh itself still shows unknown on timeout. An inconclusive local
+      // timeout neither renews a dated fact nor erases it like a refusal would.
+      if (!isQuietTimeout(status, localTimeout)) {
+        if (positiveLoginTime(status) === undefined)
+          publish(undefined, recentAsk ? confirmedSignOut(profile, status) : undefined);
+        else if (recentAsk) publish("preserve");
+      }
     };
   }
 
@@ -120,19 +155,37 @@ export class ModelLoginReadiness {
         : null;
     };
     const key = await waitForRead(identity(observed), signal);
-    const hit = this.positives.get(scope, key, reuse);
+    const maxAge = adapter.recentAskReadinessMaxAgeMs;
+    // A timed-probe adapter always checks live; its dated fact is never a hit.
+    const hit = maxAge === undefined ? this.positives.get(scope, key, reuse) : undefined;
     if (hit) {
       finish("loginReady");
       return hit;
     }
-    const joinKey = key !== null && options?.pinned ? `${key}\0pinned` : key;
+    const recentAsk =
+      maxAge !== undefined && options?.allowRecentAfterTimeout === true && !options.pinned;
+    const joinKey =
+      key === null ? null : options?.pinned ? `${key}\0pinned` : recentAsk ? `${key}\0recent` : key;
     const result = await this.reads
       .read(scope, joinKey, signal, async (physicalSignal) => {
         const publish = this.positives.observe(scope);
         const startedAt = Date.now();
+        const prior = recentAsk ? this.positives.witness(scope, key, maxAge!) : undefined;
         try {
+          let timedOut = false;
           const status = CredentialProfileStatus.parse(
-            await adapter.probeCredentialProfile!(profile, physicalSignal, options),
+            await adapter.probeCredentialProfile!(
+              profile,
+              physicalSignal,
+              maxAge !== undefined
+                ? {
+                    pinned: options?.pinned,
+                    onLocalTimeout: () => {
+                      timedOut = true;
+                    },
+                  }
+                : options,
+            ),
           );
           physicalSignal.throwIfAborted();
           if (status.profile_id !== profile.profile_id || status.harness_id !== profile.harness_id)
@@ -142,11 +195,45 @@ export class ModelLoginReadiness {
           const unchanged = key !== null && (await identity()) === key;
           physicalSignal.throwIfAborted();
           const observedAt = positiveLoginTime(status);
-          // A refused, unknown or stale answer is evidence against the remembered
-          // login; an older success answering later cannot restore it.
-          if (observedAt === undefined) publish();
-          else if (unchanged) publish({ key, at: Math.min(startedAt, observedAt), value: status });
-          return status;
+          if (unchanged && isQuietTimeout(status, timedOut)) {
+            const signOut = () => {
+              const newer = prior?.retirementReason();
+              return newer?.profile === JSON.stringify(profile) ? newer.status : undefined;
+            };
+            if (!prior?.isCurrent()) return { status: signOut() ?? status };
+            const verifiedAt = prior.value.last_verified_at;
+            return {
+              status: {
+                ...status,
+                stale: true,
+                stale_age_ms: Date.now() - Date.parse(verifiedAt ?? ""),
+                stale_basis: "last_positive_after_timeout" as const,
+                last_verified_at: verifiedAt,
+              },
+              stillCurrent: async (dispatchSignal) => {
+                // Bind only the previous fact. Dispatch supplies its own
+                // signal, never the signal of a waiter that joined the probe.
+                if (this.closed) return false;
+                dispatchSignal?.throwIfAborted();
+                const read = identity();
+                if ((await (dispatchSignal ? waitForRead(read, dispatchSignal) : read)) !== key)
+                  return false;
+                if (prior.isCurrent()) return true;
+                const refusal = signOut();
+                return refusal ? { signedOut: refusal.detail ?? "vendor rejected sign-in" } : false;
+              },
+            } satisfies LoginRead;
+          }
+          // A refusal (or a non-timeout unknown) retires the old fact. A
+          // success under a different epoch never restores it.
+          if (observedAt === undefined)
+            publish(
+              undefined,
+              unchanged && maxAge !== undefined ? confirmedSignOut(profile, status) : undefined,
+            );
+          else if (unchanged && (maxAge === undefined || status.verification_source === "vendor"))
+            publish({ key, at: Math.min(startedAt, observedAt), value: status });
+          return { status };
         } catch (error) {
           // A probe that failed, not one its waiters left or a change ended, is too.
           if (!physicalSignal.aborted) publish();
@@ -154,14 +241,18 @@ export class ModelLoginReadiness {
         }
       })
       .finally(() => finish("loginProbe"))
-      .catch((error: unknown) => {
+      .catch(async (error: unknown) => {
         // A credential or program change, not this caller leaving, ended the
         // probe: ask once more under the new identity. Nothing aborted is kept.
         if (!retry || signal.aborted || this.closed || !(error instanceof ReadInvalidated))
           throw error;
-        return this.probe(profile, adapter, signal, { options, reuse, retry: false });
+        return {
+          status: await this.probe(profile, adapter, signal, { options, reuse, retry: false }),
+        };
       });
     signal.throwIfAborted();
-    return structuredClone(result);
+    if ("stillCurrent" in result && result.stillCurrent)
+      options?.onRecentAfterTimeout?.(result.stillCurrent);
+    return structuredClone(result.status);
   }
 }

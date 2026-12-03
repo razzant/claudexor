@@ -13,11 +13,16 @@ export function setupRunnerFailureOutcome(
   harness: ControlHarnessSetupHarness,
   result: SetupLoginRunnerResult,
   platform: NodeJS.Platform,
+  selectedBinary: string | null = null,
 ): SetupRunnerFailureOutcome | null {
   if (result.commandStarted && result.errorCode !== "terminal_transport_failed") return null;
   switch (result.errorCode) {
     case "device_auth_unsupported":
-      return ["not_supported", "not_supported", deviceAuthUnsupportedMessage(harness, platform)];
+      return [
+        "not_supported",
+        "not_supported",
+        deviceAuthUnsupportedMessage(harness, platform, selectedBinary, result.codexCapabilityMiss),
+      ];
     case "terminal_transport_unavailable":
       return [
         "not_supported",

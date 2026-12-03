@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { repoHash } from "@claudexor/config";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { BudgetLedger } from "@claudexor/budget";
 import { EventLog } from "@claudexor/event-log";
@@ -37,14 +37,23 @@ import type {
   HarnessRunSpec,
   ProviderFamily,
   QuotaSnapshot,
+  RunFailure,
 } from "@claudexor/schema";
-import { ConformanceReport, HarnessManifest, RunFacts, makeOutcomeFacts } from "@claudexor/schema";
+import {
+  ConformanceReport,
+  HarnessManifest,
+  RunFacts,
+  RouteFallbackPayload,
+  RunTelemetry,
+  makeOutcomeFacts,
+} from "@claudexor/schema";
+import { controlRoute } from "../../control-api/src/run-card-facts.js";
 import { hashJson, noProjectRepoRoot, projectRuntimeDir, sha256 } from "@claudexor/util";
 import { readRevertAnchor } from "@claudexor/workspace";
 import { writeEvidencePacket } from "@claudexor/context";
 import type { ReviewerSpec } from "@claudexor/review";
 import { Orchestrator } from "./orchestrator.js";
-import type { OrchestratorResult } from "./orchestrator.js";
+import type { OrchestratorResult, RunInput } from "./orchestrator.js";
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { withPlanBrief } from "./planBrief.js";
 import { buildRevisePrompt } from "./revisePrompt.js";
@@ -985,6 +994,51 @@ describe("Orchestrator", () => {
     expect(res.winner && res.candidates.some((c) => c.attemptId === res.winner)).toBeTruthy();
     expect(res.decisionPath && existsSync(res.decisionPath)).toBe(true);
     expect(existsSync(join(res.runDir, "final", "work_product.yaml"))).toBe(true);
+  });
+
+  it("does not call a different parallel winner a fallback", async () => {
+    const repo = await initRepo();
+    const starts: string[] = [];
+    const primary: HarnessAdapter = {
+      ...diffImplementer("race-primary"),
+      async *run(spec) {
+        starts.push("race-primary");
+        yield {
+          type: "error",
+          session_id: spec.session_id,
+          ts: new Date().toISOString(),
+          error: "fixture candidate did not finish",
+        };
+      },
+    };
+    const sibling = createFakeHarness("fake-success");
+    const runSibling = sibling.run.bind(sibling);
+    sibling.run = (spec) => {
+      starts.push(sibling.id);
+      return runSibling(spec);
+    };
+    const routes = { harnesses: [primary.id, sibling.id], primaryHarness: primary.id, n: 2 };
+    const result = await new Orchestrator({
+      registry: new Map([
+        [primary.id, primary],
+        [sibling.id, sibling],
+      ]),
+      reviewers: reviewers(),
+    }).run({ repoRoot: repo, prompt: "Test only", mode: "agent", ...routes });
+    expect(starts.sort()).toEqual([sibling.id, primary.id].sort());
+    const t = RunTelemetry.parse(
+      new ArtifactStore(repo).readYaml(join(result.runDir, "final", "telemetry.yaml")),
+    );
+    expect(t.attempts.find((a) => a.attempt_id === t.final_attempt_id)).toMatchObject({
+      harness_id: sibling.id,
+      fallback_from_harness: null,
+    });
+    expect(controlRoute(t, routes)).toMatchObject({
+      harnessId: sibling.id,
+      adapterHandoff: true,
+      harnessFallback: false,
+      fallbackFromHarness: null,
+    });
   });
 
   it("allows a live-policy Agent run to finish without web activity", async () => {
@@ -5241,6 +5295,365 @@ describe("Orchestrator", () => {
     }
   });
 
+  it("dispatches an ordinary Auto Ask once on a bound dated fact and keeps typed refusals (#785)", async () => {
+    const repo = await initRepo();
+    const configDir = reapMk(join(tmpdir(), "claudexor-agy-ask-readiness-"));
+    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
+    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
+    writeFileSync(
+      join(configDir, "config.yaml"),
+      [
+        "credential_profiles:",
+        ...["a", "b"].flatMap((id) => [
+          `  - profile_id: ${id}`,
+          "    harness_id: agy",
+          `    display_name: Fixture ${id}`,
+          "    credential_kind: config_dir_login",
+          `    isolation_locator: '${join(configDir, `profile-${id}`)}'`,
+        ]),
+        "harnesses:",
+        "  agy:",
+        "    fallback_model: fixture-fallback",
+        "",
+      ].join("\n"),
+    );
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const starts: Array<{ profile: string | null; prompt: string }> = [];
+      const probes: string[] = [];
+      const calls: Array<{ type: string; payload: Record<string, unknown> }> = [];
+      let priorAt = now - 1_000;
+      let freshB = true;
+      let rejected = new Set<string>();
+      let produceWitness = true;
+      let typedLimit = false;
+      let late: "expired" | "revoked" | "quota" | "signed_out" | null = null;
+      let lateObserved = false;
+      let witnessChecks = 0;
+      const ts = new Date(now).toISOString();
+      const adapter = askAdapter("agy", function* (sessionId) {
+        yield { type: "started", session_id: sessionId, ts };
+        if (!typedLimit) yield { type: "message", session_id: sessionId, ts, text: "4" };
+        else {
+          yield {
+            type: "status",
+            session_id: sessionId,
+            ts,
+            text: "fixture vendor limit",
+            status: { kind: "api_retry", error_category: "rate_limit" },
+            rate_limit: { resets_at: null, retry_delay_ms: 1 },
+          };
+          yield { type: "error", session_id: sessionId, ts, error: "fixture limit" };
+        }
+        yield { type: "completed", session_id: sessionId, ts };
+      });
+      const nativeDoctor = adapter.doctor.bind(adapter);
+      adapter.doctor = async (spec) => ({ ...(await nativeDoctor(spec)), status: "unavailable" });
+      adapter.credentialProfileIdentity = async () => "synthetic store version";
+      adapter.recentAskReadinessMaxAgeMs = 90_000;
+      adapter.probeCredentialProfile = async (profile, _signal, options) => {
+        probes.push(profile.profile_id);
+        const checkStarted = now;
+        const fresh = profile.profile_id === "b" && freshB;
+        const refused = rejected.has(profile.profile_id);
+        // A fake 30 s physical check per profile. One concurrent pass advances
+        // the shared clock only once; serial probes consume more of the window.
+        if (!fresh && !refused) {
+          await Promise.resolve();
+          now = Math.max(now, checkStarted + 30_000);
+        }
+        const prior =
+          profile.profile_id === "a" &&
+          !refused &&
+          options?.allowRecentAfterTimeout &&
+          now - priorAt < 90_000;
+        if (prior && produceWitness)
+          options?.onRecentAfterTimeout?.(async () => {
+            witnessChecks++;
+            lateObserved = true;
+            if (late === "signed_out") return { signedOut: "fixture login required" };
+            if (late === "expired") now = priorAt + 90_000;
+            return now - priorAt < 90_000;
+          });
+        return {
+          profile_id: profile.profile_id,
+          harness_id: "agy",
+          availability: fresh ? "available" : refused ? "unavailable" : "unknown",
+          verification: fresh ? "passed" : refused ? "failed" : "not_run",
+          verification_source: fresh || refused ? "vendor" : "local_store",
+          last_verified_at: fresh ? ts : prior ? new Date(priorAt).toISOString() : null,
+          detail: refused
+            ? "fixture login required"
+            : fresh
+              ? "fixture verified"
+              : "fixture sign-in check timed out",
+          ...(prior
+            ? {
+                stale: true,
+                stale_age_ms: now - priorAt,
+                stale_basis: "last_positive_after_timeout" as const,
+              }
+            : {}),
+        };
+      };
+      const underlying = adapter.run.bind(adapter);
+      adapter.run = (spec) => {
+        starts.push({ profile: spec.credential_profile?.profile_id ?? null, prompt: spec.prompt });
+        return underlying(spec);
+      };
+      const siblingLaunches: string[] = [];
+      const sibling = askAdapter("sibling", function* (sessionId) {
+        siblingLaunches.push(sessionId);
+        yield { type: "started", session_id: sessionId, ts };
+        yield { type: "message", session_id: sessionId, ts, text: "fixture alternate" };
+        yield { type: "completed", session_id: sessionId, ts };
+      });
+      const resetsAt = new Date(now + 18_000_000).toISOString();
+      const closedWindow = spentProfileSnapshot("codex", "a", resetsAt);
+      const orchestrator = new Orchestrator({
+        registry: new Map([
+          ["agy", adapter],
+          ["sibling", sibling],
+        ]),
+        reviewers: [],
+        credentialUnusable: () =>
+          late === "revoked" && lateObserved
+            ? [
+                {
+                  harness_id: "agy",
+                  profile_id: "a",
+                  model: null,
+                  code: "auth_revoked",
+                  source: "attempt_stream",
+                  detail: "fixture account was revoked",
+                  observed_at: new Date(now).toISOString(),
+                  expires_at: resetsAt,
+                },
+              ]
+            : [],
+        quotaSnapshots: () =>
+          late === "quota" && lateObserved
+            ? [
+                {
+                  ...closedWindow,
+                  subject: { ...closedWindow.subject, harness: "agy" },
+                  source: "agy_command_usage",
+                  observed_at: new Date(now).toISOString(),
+                },
+              ]
+            : [],
+      });
+      const run = (extra: Partial<RunInput> = {}) => {
+        starts.length = probes.length = calls.length = siblingLaunches.length = 0;
+        lateObserved = false;
+        witnessChecks = 0;
+        priorAt = now - 1_000;
+        return orchestrator.run({
+          repoRoot: repo,
+          prompt: "2+2?",
+          mode: "ask",
+          harnesses: ["agy"],
+          onEvent: (event) => calls.push({ type: event.type, payload: event.payload ?? {} }),
+          ...extra,
+        });
+      };
+      // YAML may fold a long safeMessage across lines. Check the decoded fields.
+      const failure = (result: OrchestratorResult) =>
+        new ArtifactStore(repo).readYaml<RunFailure>(join(result.runDir, "final", "failure.yaml"));
+      const selected = () =>
+        calls.find((event) => event.type === "route.account.pool_selected")?.payload;
+      expect(legacyOutcome(await run())).toBe("success");
+      expect(starts.map((start) => start.profile)).toEqual(["b"]);
+      expect(selected()).toMatchObject({ profile_id: "b" });
+      expect(selected()).not.toHaveProperty("readiness_basis");
+      expect(witnessChecks).toBe(0);
+
+      freshB = false;
+      typedLimit = true;
+      const nativeLimited = await run();
+      expect(legacyOutcome(nativeLimited)).toBe("failed");
+      expect(starts.map((start) => start.profile)).toEqual(["a"]);
+      expect([...probes].sort()).toEqual(["a", "b"]);
+      expect(witnessChecks).toBe(1);
+      expect(selected()).toMatchObject({
+        profile_id: "a",
+        readiness_basis: "last_positive_after_timeout",
+        stale_age_ms: 31_000,
+        last_verified_at: new Date(priorAt).toISOString(),
+      });
+
+      typedLimit = false;
+      const threaded = await run({
+        threadId: "th-785-fixture",
+        threadContinuity: {
+          turnId: "last",
+          profileId: null,
+          priorTurns: Array.from({ length: 12 }, (_, i) => ({
+            id: `prior-${i}`,
+            prompt: `prior request ${i}: ${"synthetic long context ".repeat(430)}`,
+            runId: null,
+          })),
+          laneCheckpoints: [{ harness: "sibling", profileId: null, turnId: "prior-7" }],
+        },
+      });
+      expect(legacyOutcome(threaded)).toBe("success");
+      expect(starts).toHaveLength(1);
+      expect(starts[0]?.prompt).not.toContain("successor agent");
+      expect(readFileSync(join(threaded.runDir, "context", "THREAD.md"), "utf8")).toContain(
+        "The older turns are condensed to one-line entries",
+      );
+      expect([...probes].sort()).toEqual(["a", "b"]);
+
+      produceWitness = false;
+      const unknown = await run();
+      expect(legacyOutcome(unknown)).toBe("failed");
+      expect(starts).toEqual([]);
+      expect(failure(unknown)?.credentialReadiness).toEqual({ state: "unknown", retryable: true });
+      expect(failure(unknown)?.resetsAt).toBeNull();
+      expect(failure(unknown)?.quotaRefusal).toBeUndefined();
+      produceWitness = true;
+
+      rejected = new Set(["a", "b"]);
+      const signedOut = await run();
+      expect(legacyOutcome(signedOut)).toBe("failed");
+      expect(starts).toEqual([]);
+      expect(failure(signedOut)?.safeMessage).toContain(
+        "a: fixture login required; b: fixture login required",
+      );
+      expect(failure(signedOut)?.code).not.toBe("credential_pool_exhausted");
+      const askRoutes = { harnesses: ["agy", "sibling"], primaryHarness: "agy" };
+      const named = await run(askRoutes);
+      expect(failure(named)?.safeMessage).toContain("fixture login required");
+      expect([starts.length, siblingLaunches.length]).toEqual([0, 0]);
+      // No requested or configured member list: the preferred harness may be omitted.
+      const autoRoutes = { harnesses: undefined, primaryHarness: "agy" };
+      const replacedBeforeAttempt = await run(autoRoutes);
+      expect(calls.find((event) => event.type === "route.primary.diverged")?.payload).toMatchObject(
+        {
+          reason: "account_readiness_unavailable",
+          detail: expect.stringContaining("fixture login required"),
+        },
+      );
+      expect(legacyOutcome(replacedBeforeAttempt)).toBe("success");
+      expect(starts).toEqual([]);
+      expect(siblingLaunches).toHaveLength(1);
+      const readReceipt = (result: OrchestratorResult) =>
+        RunTelemetry.parse(
+          new ArtifactStore(repo).readYaml(join(result.runDir, "final", "telemetry.yaml")),
+        );
+      const preflightReceipt = readReceipt(replacedBeforeAttempt);
+      expect(preflightReceipt.attempts).toMatchObject([
+        { harness_id: "sibling", fallback_from_harness: "agy" },
+      ]);
+      expect(controlRoute(preflightReceipt, autoRoutes)).toMatchObject({
+        harnessId: "sibling",
+        adapterHandoff: true,
+        harnessFallback: true,
+        fallbackFromHarness: "agy",
+      });
+      rejected.clear();
+
+      late = "expired";
+      const expired = await run();
+      expect(legacyOutcome(expired)).toBe("failed");
+      expect(starts).toEqual([]);
+      expect(witnessChecks).toBe(1);
+      expect(failure(expired)?.category).toBe("harness_unavailable");
+      expect(failure(expired)?.credentialReadiness).toEqual({ state: "unknown", retryable: true });
+      expect(failure(expired)?.nextActions).toContain(
+        "Retry when the local sign-in check can respond.",
+      );
+      late = "signed_out";
+      const loggedOutAtHandoff = await run();
+      expect(starts).toEqual([]);
+      expect(failure(loggedOutAtHandoff)).toMatchObject({
+        safeMessage: expect.stringContaining("fixture login required"),
+        nextActions: expect.arrayContaining([
+          "Sign in to the named account in Accounts, then retry.",
+        ]),
+      });
+      expect(failure(loggedOutAtHandoff)?.credentialReadiness).toBeUndefined();
+      late = "expired";
+      const namedAtGate = await run(askRoutes);
+      expect(failure(namedAtGate)?.credentialReadiness).toEqual({
+        state: "unknown",
+        retryable: true,
+      });
+      expect([starts.length, siblingLaunches.length]).toEqual([0, 0]);
+      const replacedAtDispatchGate = await run(autoRoutes);
+      expect(legacyOutcome(replacedAtDispatchGate)).toBe("success");
+      expect(starts).toEqual([]);
+      expect(siblingLaunches).toHaveLength(1);
+      const lateReceipt = readReceipt(replacedAtDispatchGate);
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          type: "route.fallback.started",
+          payload: expect.objectContaining({
+            reason: "account_readiness_unavailable",
+            from_harness: "agy",
+            to_harness: "sibling",
+          }),
+        }),
+      );
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          type: "route.fallback.completed",
+          payload: expect.objectContaining({
+            attempt_id: lateReceipt.final_attempt_id,
+            harness_id: "sibling",
+          }),
+        }),
+      );
+      const fallbackStarted = () =>
+        RouteFallbackPayload.parse(
+          calls.find((event) => event.type === "route.fallback.started")?.payload,
+        );
+      expect(fallbackStarted().reason).toBe("account_readiness_unavailable");
+      const refused = lateReceipt.attempts.find((attempt) => attempt.harness_id === "agy");
+      const answered = lateReceipt.attempts.find(
+        (attempt) => attempt.attempt_id === lateReceipt.final_attempt_id,
+      );
+      expect(refused).toMatchObject({ harness_id: "agy", last_native_model: null });
+      expect(refused).not.toHaveProperty("fallback_from_harness");
+      expect(answered).toMatchObject({ harness_id: "sibling", fallback_from_harness: "agy" });
+      expect(controlRoute(lateReceipt, autoRoutes)).toMatchObject({
+        harnessId: "sibling",
+        adapterHandoff: true,
+        harnessFallback: true,
+        fallbackFromHarness: "agy",
+      });
+
+      late = "revoked";
+      const revoked = await run();
+      expect(legacyOutcome(revoked)).toBe("failed");
+      expect(starts).toEqual([]);
+      expect(failure(revoked)?.safeMessage).toContain("fixture account was revoked");
+      expect(
+        failure(revoked)?.nextActions?.some((action) =>
+          action.includes("Check the account's reported refusal in Accounts"),
+        ),
+      ).toBe(true);
+      expect(failure(revoked)?.credentialReadiness).toBeUndefined();
+
+      late = "quota";
+      const quota = await run();
+      expect(legacyOutcome(quota)).toBe("failed");
+      expect(starts).toEqual([]);
+      expect(failure(quota)?.code).toBe("subscription_window_exhausted");
+      expect(failure(quota)?.quotaRefusal?.basis).toBe("provider_window");
+      expect(failure(quota)?.resetsAt).toBe(resetsAt);
+      const quotaAuto = await run(autoRoutes);
+      expect(legacyOutcome(quotaAuto)).toBe("success");
+      expect([starts.length, siblingLaunches.length]).toEqual([0, 1]);
+      expect(fallbackStarted().reason).toBe("quota_exhausted");
+    } finally {
+      clock.mockRestore();
+      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
+      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
+    }
+  });
+
   it("mid-turn rotation re-keys the LANE home to the rotated row and the next turn resumes its session (INV-137)", async () => {
     const repo = await initRepo();
     const configDir = reapMk(join(tmpdir(), "claudexor-rot-lane-config-"));
@@ -6978,241 +7391,265 @@ describe("Orchestrator", () => {
     }
   }, 30000);
 
-  it("checks a read-only fallback model against that model's scoped quota before spawn", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-fallback-model-quota-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: work",
-        "    harness_id: asker",
-        "    display_name: Work",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:work'",
-        "harnesses:",
-        "  asker:",
-        "    default_model: claude-opus-5",
-        "    fallback_model: claude-fable-5",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const seenModels: Array<string | null> = [];
-      const asker = askAdapter("asker", function* () {});
-      asker.discover = async () =>
-        HarnessManifest.parse({
-          id: "asker",
-          display_name: "asker",
-          kind: "local_cli",
-          provider_family: "anthropic",
-          capabilities: {
-            plan: true,
-            review: true,
-            read_files: true,
-            web_policy: "tools",
-            known_models: ["claude-opus-5", "claude-fable-5"],
-          },
-          access_profiles_supported: ["readonly"],
-        });
-      asker.run = (spec) => {
-        seenModels.push(spec.model_hint ?? null);
-        return (async function* () {
-          const ts = new Date().toISOString();
-          yield {
-            type: "started" as const,
-            session_id: spec.session_id,
-            ts,
-            credential_route: "managed_api_key" as const,
-          };
-          if (spec.model_hint === "claude-opus-5") {
-            yield {
-              type: "error" as const,
-              session_id: spec.session_id,
-              ts,
-              error: "primary model failed",
-            };
-          } else {
-            yield {
-              type: "message" as const,
-              session_id: spec.session_id,
-              ts,
-              text: "fallback should not run",
-            };
-          }
-          yield { type: "completed" as const, session_id: spec.session_id, ts };
-        })();
-      };
-      const eventTypes: string[] = [];
-      const result = await new Orchestrator({
-        registry: new Map([["asker", asker]]),
-        reviewers: [],
-        quotaSnapshots: () => [
-          {
-            subject: {
-              harness: "asker",
-              credential_route: "managed_api_key",
-              plan_label: null,
-              subject_id: "work",
-            },
-            constraints: [
-              {
-                id: "weekly_scoped:Fable",
-                label: "7 day (Fable)",
-                applies_to_models: ["fable", "claude-fable-5", "best"],
-                used_ratio: 1,
-                window_seconds: 7 * 24 * 60 * 60,
-                resets_at: new Date(Date.now() + 3_600_000).toISOString(),
-                cooldown_until: null,
-              },
-            ],
-            source: "claude_oauth_usage",
-            observed_at: new Date().toISOString(),
-            freshness: "fresh",
-          },
-        ],
-      }).run({
-        repoRoot: repo,
-        prompt: "2+2?",
-        mode: "ask",
-        harnesses: ["asker"],
-        credentialProfileId: "work",
-        onEvent: (event) => eventTypes.push(event.type),
-      });
-      expect(result.lifecycle).toBe("failed");
-      expect(seenModels, JSON.stringify({ summary: result.summary, facts: result.facts })).toEqual([
-        "claude-opus-5",
-      ]);
-      expect(eventTypes).toContain("route.profile.headroom_exceeded");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
-
-  it("checks a budget downgrade model against that model's scoped quota before spawn", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-downgrade-model-quota-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: work",
-        "    harness_id: worker",
-        "    display_name: Work",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:work'",
-        "harnesses:",
-        "  worker:",
-        "    default_model: claude-opus-5",
-        "    fallback_model: claude-fable-5",
-        "",
-      ].join("\n"),
-    );
-    const authority = new DelegationBudgetAuthority();
-    const parentRunId = "run-parent-model-downgrade";
-    const admissionId = "job-child-model-downgrade";
-    const parentLedger = new BudgetLedger({ kind: "finite", maxUsd: 0.0555 });
-    authority.registerParent(parentRunId, parentLedger);
-    authority.noteChildAccepted(parentRunId, admissionId);
-    try {
-      const seenModels: Array<string | null> = [];
-      const worker: HarnessAdapter = {
-        id: "worker",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "worker",
-            display_name: "worker",
+  it.each([
+    { strictModel: undefined, blockFallback: true },
+    { strictModel: undefined, blockFallback: false },
+    { strictModel: true, blockFallback: false },
+  ])(
+    "Ask honors model routing with $strictModel and scoped refusal $blockFallback",
+    async ({ strictModel, blockFallback }) => {
+      const repo = await initRepo();
+      const configDir = reapMk(join(tmpdir(), "claudexor-fallback-model-quota-"));
+      const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
+      process.env.CLAUDEXOR_CONFIG_DIR = configDir;
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        [
+          "credential_profiles:",
+          "  - profile_id: work",
+          "    harness_id: asker",
+          "    display_name: Work",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:work'",
+          "harnesses:",
+          "  asker:",
+          "    default_model: claude-opus-5",
+          "    fallback_model: claude-fable-5",
+          "",
+        ].join("\n"),
+      );
+      try {
+        const seenModels: Array<string | null> = [];
+        const asker = askAdapter("asker", function* () {});
+        asker.discover = async () =>
+          HarnessManifest.parse({
+            id: "asker",
+            display_name: "asker",
             kind: "local_cli",
             provider_family: "anthropic",
             capabilities: {
-              implement: true,
+              plan: true,
+              review: true,
+              read_files: true,
+              web_policy: "tools",
               known_models: ["claude-opus-5", "claude-fable-5"],
             },
-            access_profiles_supported: ["workspace_write"],
+            access_profiles_supported: ["readonly"],
           });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "worker",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
-        async probeCredentialProfile(profile) {
-          return {
-            profile_id: profile.profile_id,
-            harness_id: "worker",
-            availability: "available",
-            verification: "passed",
-            verification_source: "local_store",
-            detail: "fixture profile verified",
-            last_verified_at: new Date().toISOString(),
-          };
-        },
-        async *run(spec) {
+        asker.run = (spec) => {
           seenModels.push(spec.model_hint ?? null);
-          const ts = new Date().toISOString();
-          yield { type: "started", session_id: spec.session_id, ts };
-          writeFileSync(join(spec.cwd, "UNEXPECTED.txt"), "fallback should not run\n");
-          yield { type: "completed", session_id: spec.session_id, ts };
-        },
-      };
-      const eventTypes: string[] = [];
-      const result = await new Orchestrator({
-        registry: new Map([["worker", worker]]),
-        reviewers: [],
-        delegationBudgetAuthority: authority,
-        quotaSnapshots: () => [
-          {
-            subject: {
-              harness: "worker",
-              credential_route: "managed_api_key",
-              plan_label: null,
-              subject_id: "work",
-            },
-            constraints: [
-              {
-                id: "weekly_scoped:Fable",
-                label: "7 day (Fable)",
-                applies_to_models: ["fable", "claude-fable-5", "best"],
-                used_ratio: 1,
-                window_seconds: 7 * 24 * 60 * 60,
-                resets_at: new Date(Date.now() + 3_600_000).toISOString(),
-                cooldown_until: null,
+          return (async function* () {
+            const ts = new Date().toISOString();
+            yield {
+              type: "started" as const,
+              session_id: spec.session_id,
+              ts,
+              credential_route: "managed_api_key" as const,
+            };
+            if (spec.model_hint === "claude-opus-5") {
+              yield {
+                type: "error" as const,
+                session_id: spec.session_id,
+                ts,
+                error: "primary model failed",
+              };
+            } else {
+              yield {
+                type: "message" as const,
+                session_id: spec.session_id,
+                ts,
+                text: "fallback should not run",
+              };
+            }
+            yield { type: "completed" as const, session_id: spec.session_id, ts };
+          })();
+        };
+        const eventTypes: string[] = [];
+        const result = await new Orchestrator({
+          registry: new Map([["asker", asker]]),
+          reviewers: [],
+          quotaSnapshots: () =>
+            blockFallback
+              ? [
+                  {
+                    subject: {
+                      harness: "asker",
+                      credential_route: "managed_api_key",
+                      plan_label: null,
+                      subject_id: "work",
+                    },
+                    constraints: [
+                      {
+                        id: "weekly_scoped:Fable",
+                        label: "7 day (Fable)",
+                        applies_to_models: ["fable", "claude-fable-5", "best"],
+                        used_ratio: 1,
+                        window_seconds: 7 * 24 * 60 * 60,
+                        resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+                        cooldown_until: null,
+                      },
+                    ],
+                    source: "claude_oauth_usage",
+                    observed_at: new Date().toISOString(),
+                    freshness: "fresh",
+                  },
+                ]
+              : [],
+        }).run({
+          repoRoot: repo,
+          prompt: "2+2?",
+          mode: "ask",
+          harnesses: ["asker"],
+          model: "claude-opus-5",
+          strictModel,
+          credentialProfileId: "work",
+          onEvent: (event) => eventTypes.push(event.type),
+        });
+        const didFallback = !strictModel && !blockFallback;
+        expect(result.lifecycle).toBe(didFallback ? "succeeded" : "failed");
+        expect(
+          seenModels,
+          JSON.stringify({ summary: result.summary, facts: result.facts }),
+        ).toEqual(["claude-opus-5", ...(didFallback ? ["claude-fable-5"] : [])]);
+        if (blockFallback) expect(eventTypes).toContain("route.profile.headroom_exceeded");
+        if (strictModel) expect(eventTypes).not.toContain("route.fallback.started");
+      } finally {
+        if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
+        else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
+      }
+    },
+  );
+
+  it.each([undefined, true])(
+    "Agent uses budget downgrade only without strict routing (%s)",
+    async (strictModel) => {
+      const repo = await initRepo();
+      const configDir = reapMk(join(tmpdir(), "claudexor-downgrade-model-quota-"));
+      const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
+      process.env.CLAUDEXOR_CONFIG_DIR = configDir;
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        [
+          "credential_profiles:",
+          "  - profile_id: work",
+          "    harness_id: worker",
+          "    display_name: Work",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:work'",
+          "harnesses:",
+          "  worker:",
+          "    default_model: claude-opus-5",
+          "    fallback_model: claude-fable-5",
+          "",
+        ].join("\n"),
+      );
+      const authority = new DelegationBudgetAuthority();
+      const parentRunId = "run-parent-model-downgrade";
+      const admissionId = "job-child-model-downgrade";
+      const parentLedger = new BudgetLedger({ kind: "finite", maxUsd: 0.0555 });
+      authority.registerParent(parentRunId, parentLedger);
+      authority.noteChildAccepted(parentRunId, admissionId);
+      try {
+        const seenModels: Array<string | null> = [];
+        const worker: HarnessAdapter = {
+          id: "worker",
+          async discover() {
+            return HarnessManifest.parse({
+              id: "worker",
+              display_name: "worker",
+              kind: "local_cli",
+              provider_family: "anthropic",
+              capabilities: {
+                implement: true,
+                known_models: ["claude-opus-5", "claude-fable-5"],
               },
-            ],
-            source: "claude_oauth_usage",
-            observed_at: new Date().toISOString(),
-            freshness: "fresh",
+              access_profiles_supported: ["workspace_write"],
+            });
           },
-        ],
-      }).run({
-        repoRoot: repo,
-        prompt: "make one change",
-        mode: "agent",
-        harnesses: ["worker"],
-        models: { worker: "claude-opus-5" },
-        credentialProfileId: "work",
-        runId: "run-child-model-downgrade",
-        delegatedFromRunId: parentRunId,
-        delegationAdmissionId: admissionId,
-        onEvent: (event) => eventTypes.push(event.type),
-      });
-      expect(result.lifecycle).toBe("failed");
-      expect(seenModels).toEqual([]);
-      expect(eventTypes).toContain("route.profile.headroom_exceeded");
-    } finally {
-      authority.beginParentClose(parentRunId);
-      await authority.waitForChildren(parentRunId, 100);
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
+          async doctor() {
+            return ConformanceReport.parse({
+              harness_id: "worker",
+              status: "ok",
+              enabled_intents: ["implement"],
+            });
+          },
+          async probeCredentialProfile(profile) {
+            return {
+              profile_id: profile.profile_id,
+              harness_id: "worker",
+              availability: "available",
+              verification: "passed",
+              verification_source: "local_store",
+              detail: "fixture profile verified",
+              last_verified_at: new Date().toISOString(),
+            };
+          },
+          async *run(spec) {
+            seenModels.push(spec.model_hint ?? null);
+            const ts = new Date().toISOString();
+            yield { type: "started", session_id: spec.session_id, ts };
+            writeFileSync(join(spec.cwd, "UNEXPECTED.txt"), "fallback should not run\n");
+            yield { type: "completed", session_id: spec.session_id, ts };
+          },
+        };
+        const eventTypes: string[] = [];
+        const result = await new Orchestrator({
+          registry: new Map([["worker", worker]]),
+          reviewers: [],
+          delegationBudgetAuthority: authority,
+          quotaSnapshots: () => [
+            {
+              subject: {
+                harness: "worker",
+                credential_route: "managed_api_key",
+                plan_label: null,
+                subject_id: "work",
+              },
+              constraints: [
+                {
+                  id: "weekly_scoped:Fable",
+                  label: "7 day (Fable)",
+                  applies_to_models: ["fable", "claude-fable-5", "best"],
+                  used_ratio: 1,
+                  window_seconds: 7 * 24 * 60 * 60,
+                  resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+                  cooldown_until: null,
+                },
+              ],
+              source: "claude_oauth_usage",
+              observed_at: new Date().toISOString(),
+              freshness: "fresh",
+            },
+          ],
+        }).run({
+          repoRoot: repo,
+          prompt: "make one change",
+          mode: "agent",
+          harnesses: ["worker"],
+          models: { worker: "claude-opus-5" },
+          strictModel,
+          credentialProfileId: "work",
+          runId: "run-child-model-downgrade",
+          delegatedFromRunId: parentRunId,
+          delegationAdmissionId: admissionId,
+          onEvent: (event) => eventTypes.push(event.type),
+        });
+        if (strictModel) {
+          expect(seenModels).toEqual(["claude-opus-5"]);
+          expect(eventTypes).not.toContain("route.profile.headroom_exceeded");
+        } else {
+          expect(result.lifecycle).toBe("failed");
+          expect(seenModels).toEqual([]);
+          expect(eventTypes).toContain("route.profile.headroom_exceeded");
+        }
+      } finally {
+        authority.beginParentClose(parentRunId);
+        await authority.waitForChildren(parentRunId, 100);
+        if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
+        else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
+      }
+    },
+  );
 
   it("an agent run's spent subscription window reaches failure.yaml as a typed code + reset time", async () => {
     // The mutating (agent) path never reaches the run terminal by throwing: the
@@ -8800,6 +9237,12 @@ describe("Orchestrator", () => {
     const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
     expect(telemetry).toContain("status: failed");
     expect(telemetry).toContain("reducer model crashed");
+    // The bundle has multiple authors, not the first scout as its sole producer.
+    expect(readRunFacts(repo, res).deliverable.producer_attempt_id).toBeNull();
+    const workProduct = new ArtifactStore(repo).readYaml<{ meta: { scout_attempt_ids: string[] } }>(
+      join(res.runDir, "final", "work_product.yaml"),
+    );
+    expect(workProduct?.meta.scout_attempt_ids.slice().sort()).toEqual(["a01", "a02"]);
     // The reducer attempt is still on the roster (its cost/route are visible).
     expect(telemetry).toMatch(/attempt_id: synth/);
   });
@@ -8859,6 +9302,7 @@ describe("Orchestrator", () => {
     const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
     expect(telemetry).toContain("status: skipped");
     expect(telemetry).not.toMatch(/attempt_id: synth/);
+    expect(readRunFacts(repo, res).deliverable.producer_attempt_id).toBe("a01");
   });
 
   it("runs deterministic gates from the tests input (test-driven, not vacuous)", async () => {
@@ -10311,6 +10755,7 @@ describe("Orchestrator", () => {
         },
         {
           attempt_id: "p02",
+          fallback_from_harness: "planner-a",
           outcome: { deliverable_present: true, harness_errored: false, status: "success" },
         },
       ],

@@ -26,6 +26,7 @@ import { newAttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { createAttemptTelemetry, observeAttemptTelemetry } from "./attemptTelemetry.js";
 import { runModelGovernedRoute, type ModelGovernedRoute } from "./modelGovernance.js";
 import { beginNativeRetry } from "./native-retry-telemetry.js";
+import { modelHandoff } from "./observed-model-telemetry.js";
 import { writeRunTelemetryArtifact } from "./runTelemetryWriter.js";
 
 const row = (id: string, label: string | null) => HarnessModel.parse({ id, label });
@@ -61,6 +62,8 @@ function persistTries(tries: HarnessEvent[][], requestedModel: string | null) {
     const telemetry = createAttemptTelemetry("off", false, "off", [], requestedModel);
     tries.forEach((events, index) => {
       if (index > 0) beginNativeRetry(telemetry);
+      // Each try reaches the adapter with the requested hint, as the lanes record it.
+      modelHandoff(telemetry)({ submitted: requestedModel, native: null, modelFallback: false });
       for (const event of events) observeAttemptTelemetry(telemetry, event);
     });
     writeRunTelemetryArtifact({
@@ -440,3 +443,77 @@ describe("attempt pairing, proof lifetime and historical telemetry", () => {
     expect(reread.attempts[0]?.observed_model_catalog_match).toBeNull();
   });
 });
+
+it.each([null, "early-reported"])(
+  "keeps auth and model mismatch bound to the named attempt (observed %s)",
+  (earlyObserved) => {
+    const root = mkdtempSync(join(tmpdir(), "auth-route-attempt-"));
+    try {
+      const store = new ArtifactStore(root, { claudexorDir: root });
+      const paths = store.createRun("run");
+      const earlier = createAttemptTelemetry("off", false, "off", [], "early-sent");
+      const final = createAttemptTelemetry("off", false, "off", [], "final-sent");
+      const ts = new Date(0).toISOString();
+      modelHandoff(earlier)({ submitted: "early-sent", native: null, modelFallback: false });
+      observeAttemptTelemetry(earlier, {
+        type: "started",
+        session_id: "early-try-1",
+        ts,
+        credential_route: "vendor_native",
+        observed_model: "earlier-try-only",
+      });
+      beginNativeRetry(earlier);
+      modelHandoff(earlier)({ submitted: "early-sent", native: null, modelFallback: false });
+      observeAttemptTelemetry(earlier, {
+        type: "started",
+        session_id: "early-try-2",
+        ts,
+        credential_route: "vendor_native",
+        ...(earlyObserved ? { observed_model: earlyObserved } : {}),
+      });
+      modelHandoff(final)({ submitted: "final-sent", native: null, modelFallback: false });
+      observeAttemptTelemetry(final, {
+        type: "started",
+        session_id: "final-try",
+        ts,
+        observed_model: "final-reported",
+      });
+      writeRunTelemetryArtifact({
+        store,
+        finalDir: paths.finalDir,
+        contract: TaskContract.parse({
+          schema_version: SCHEMA_VERSION,
+          task_id: "task",
+          created_at: ts,
+          repo: { root, base_ref: "main" },
+          mode: { kind: "ask" },
+          user_intent: { raw: "fixture" },
+        }),
+        runId: "run",
+        taskId: "task",
+        mode: "ask",
+        finalAttemptId: "final",
+        attempts: [
+          { attemptId: "earlier", harnessId: "early-harness", telemetry: earlier },
+          { attemptId: "final", harnessId: "final-harness", telemetry: final },
+        ],
+        resolveAuthPreference: () => "auto",
+      });
+      expect(
+        RunTelemetry.parse(store.readYaml(join(paths.finalDir, "telemetry.yaml"))),
+      ).toMatchObject({
+        final_attempt_id: "final",
+        auth_route: {
+          attempt_id: "earlier",
+          harness_id: "early-harness",
+          effective: "local_session",
+          model_mismatch: earlyObserved
+            ? { requested: "early-sent", observed: earlyObserved }
+            : null,
+        },
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

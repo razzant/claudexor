@@ -33,6 +33,65 @@ struct WebAccessFactsTests {
         return try #require(facts.first { $0.id == id })
     }
 
+    @Test func labelsAnEngineFallbackButNotADifferentDisplayName() throws {
+        func routeFacts(
+            submitted: String?, observed: String?, handoff: Bool, fallback: Bool?
+        ) throws -> [RunFacts.Fact] {
+            let original = try JSONSerialization.jsonObject(with: Self.wire("codexSearch"))
+            var summary = try #require(original as? [String: Any])
+            var receipt: [String: Any] = [
+                "requestedHarness": "codex", "requestedModel": "chosen", "harnessId": "codex",
+                "adapterHandoff": handoff, "verified": observed != nil,
+            ]
+            receipt["submittedModel"] = submitted
+            receipt["observedModel"] = observed
+            receipt["modelFallback"] = fallback
+            summary["route"] = receipt
+            let bytes = try JSONSerialization.data(withJSONObject: summary)
+            let decoded = try JSONDecoder().decode(RunSummary.self, from: bytes)
+            return RunFacts.headerDetails(AppModel.liveTask(from: decoded))
+        }
+        let swapped = try routeFacts(submitted: "alternate", observed: nil, handoff: true, fallback: true)
+        let fact = try #require(swapped.first { $0.id == "engine_route_fallback" })
+        #expect(fact.text == "Fallback model · codex/alternate")
+        #expect(fact.help?.contains("Reported model: unknown") == true)
+        let alias = try routeFacts(submitted: "chosen", observed: "Chosen Display Name", handoff: true, fallback: false)
+        let refused = try routeFacts(submitted: nil, observed: nil, handoff: false, fallback: nil)
+        #expect(!alias.contains { $0.id == "engine_route_fallback" })
+        #expect(!refused.contains { $0.id == "engine_route_fallback" })
+    }
+
+    @Test func compoundRouteNamesBothChangesOnOneFact() throws {
+        var summary = try #require(JSONSerialization.jsonObject(with: Self.wire("codexSearch")) as? [String: Any])
+        for proven in [true, false] {
+            var route: [String: Any] = ["requestedHarness": "original", "requestedModel": "first",
+                "harnessId": "codex", "harnessFallback": true, "fallbackFromHarness": "middle",
+                "fallbackFromModel": "third", "adapterHandoff": true, "verified": false]
+            if proven { route["modelFallback"] = true } else { route["modelFallback"] = NSNull() }
+            route["submittedModel"] = "fourth"
+            summary["route"] = route
+            let decoded = try JSONDecoder().decode(RunSummary.self, from: JSONSerialization.data(withJSONObject: summary))
+            let facts = RunFacts.headerDetails(AppModel.liveTask(from: decoded))
+            let fact = try #require(facts.first { $0.id == "engine_route_fallback" })
+            let label = proven ? "Fallback harness + model" : "Fallback harness + model override?"
+            #expect(fact.text == "\(label) · codex/fourth")
+            let help = try #require(fact.help)
+            #expect(help.contains("Requested: original/first."))
+            #expect(help.contains("Replaced harness: middle."))
+            #expect(help.contains("Model before override: third."))
+            #expect(help.contains("Reported model: unknown."))
+            if !proven {
+                route["modelFallback"] = false
+                route.removeValue(forKey: "fallbackFromModel")
+                route["submittedModel"] = NSNull()
+                summary["route"] = route
+                let defaultRun = try JSONDecoder().decode(RunSummary.self, from: JSONSerialization.data(withJSONObject: summary))
+                let defaultFacts = RunFacts.headerDetails(AppModel.liveTask(from: defaultRun))
+                #expect(defaultFacts.first { $0.id == "engine_route_fallback" }?.text == "Fallback harness · codex/default")
+            }
+        }
+    }
+
     // MARK: Web evidence strength
 
     @Test func aCompletedSearchWithoutRetrievalProofIsReachedNotVerified() throws {

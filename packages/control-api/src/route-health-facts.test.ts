@@ -136,13 +136,17 @@ describe("route health facts", () => {
       "spawn ENOENT",
     );
     expect(await routeFacts(contractOnly)).toMatchObject({
-      route: null,
+      route: { requestedHarness: "agy", harnessId: null, adapterHandoff: null },
       effectiveAccess: "readonly",
       failure: { category: "unknown", safeMessage: "spawn ENOENT" },
       error: "spawn ENOENT",
     });
     const bare = await routeFacts(runWith({}));
-    expect(bare).toMatchObject({ route: null, failure: null, primaryHarness: "agy" });
+    expect(bare).toMatchObject({
+      route: { requestedHarness: "agy", harnessId: null, adapterHandoff: null },
+      failure: null,
+      primaryHarness: "agy",
+    });
     expect(bare.effectiveAccess).toBeUndefined();
   });
 
@@ -157,7 +161,7 @@ describe("route health facts", () => {
     );
     const degraded = await routeFacts(over);
     expect(degraded).toMatchObject({
-      route: null,
+      route: { requestedHarness: "agy", harnessId: null, adapterHandoff: null },
       failure: { category: "unknown", safeMessage: "spawn ENOENT" },
     });
     expect(degraded.effectiveAccess).toBeUndefined();

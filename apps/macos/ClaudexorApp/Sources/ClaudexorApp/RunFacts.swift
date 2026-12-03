@@ -285,6 +285,40 @@ enum RunFacts {
         return facts
     }
 
+    /// One compact detail on live and reopened runs, with the original request
+    /// separate from any intermediate lane or model replaced by the engine.
+    private static func modelRouteFact(_ route: RouteInfo) -> Fact? {
+        let requested = [route.requestedHarness, route.requestedModel].compactMap { $0 }.joined(separator: "/")
+        let target = "\(route.harnessId ?? "unknown")/\(route.submittedModel ?? "default")"
+        let handoff = route.adapterHandoff
+        let adapter = handoff == true ? target
+            : handoff == false ? "not reached" : "handoff unknown"
+        let unprovenOverride = route.unprovenOverride
+        let warning = route.harnessFallback == true || route.modelFallback == true || unprovenOverride
+        var help = ["Requested: \(requested.isEmpty ? "unspecified" : requested).",
+                    "Adapter: \(adapter)\(route.submittedNativeModel.map { " (sent \($0))" } ?? "").",
+                    "Reported model: \(route.observedModel ?? "unknown")."]
+        if let from = route.fallbackFromHarness { help.append("Replaced harness: \(from).") }
+        if let from = route.fallbackFromModel { help.append("Model before override: \(from).") }
+        if unprovenOverride { help.append("The catalog did not prove a different model.") }
+        let text: String
+        if route.harnessFallback == true {
+            let suffix = route.modelFallback == true ? " + model" : (unprovenOverride ? " + model override?" : "")
+            text = "Fallback harness\(suffix) · \(adapter)"
+        }
+        else if route.modelFallback == true { text = "Fallback model · \(adapter)" }
+        else if unprovenOverride { text = "Model override · \(adapter)" }
+        else if handoff == true { text = "Adapter · \(adapter)" }
+        else if handoff == false { text = "Adapter not reached" }
+        else if let observed = route.observedModel { text = "Reported · \(observed)" }
+        else if let sole = route.soleHarness { text = "Attempts · \(sole)"; help.append("No deciding try.") }
+        else if !requested.isEmpty { text = "Requested · \(requested)" }
+        else { return nil }
+        return Fact(id: warning ? "engine_route_fallback" : "engine_route", text: text,
+                    glyph: warning ? "arrow.triangle.2.circlepath" : "arrow.right",
+                    tone: warning ? .warning : .neutral, help: help.joined(separator: " "))
+    }
+
     /// The DETAILS facts: real evidence that does not belong in the primary
     /// row — provenance, mode, model mismatch, access, output state,
     /// web evidence, browser requirement. Rendered in the run-filtered
@@ -318,13 +352,14 @@ enum RunFacts {
                 help: "Claudexor child run delegated by \(child.parentRunId)."
             ))
         }
+        if let route = task.modelRoute, let fact = modelRouteFact(route) { facts.append(fact) }
         if let mismatch = task.authRoute?.modelMismatch {
             facts.append(Fact(
                 id: "model_mismatch",
                 text: "\(mismatch.observed) ≠ \(mismatch.requested)",
                 glyph: "arrow.triangle.2.circlepath",
                 tone: .warning,
-                help: "The vendor served \(mismatch.observed) instead of the requested \(mismatch.requested) on the deciding attempt."
+                help: "The vendor served \(mismatch.observed) instead of the requested \(mismatch.requested) on the named authorization attempt."
             ))
         }
         if let access = task.accessLabel {

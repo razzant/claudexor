@@ -1,5 +1,8 @@
 import {
   ControlPrimaryOutput,
+  type ControlRouteInfo,
+  readDecidingRoute,
+  ControlRouteControl,
   CouncilProjection,
   FinalMessagesOutcome,
   RunFailure,
@@ -8,6 +11,18 @@ import {
   type RunFailure as RunFailureType,
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
+
+/** Use the server's run-level receipt, not an independently selected attempt. */
+export function projectRunRoute(detail: Record<string, unknown> | null): ControlRouteInfo | null {
+  const summary = detail?.["summary"] as Record<string, unknown> | undefined;
+  return readDecidingRoute(summary?.["route"]);
+}
+
+/** Carry the already projected attempt access receipts, not a second access policy. */
+export function projectRunRouteControls(detail: Record<string, unknown> | null) {
+  const summary = detail?.["summary"] as Record<string, unknown> | undefined;
+  return ControlRouteControl.array().safeParse(summary?.["routeControls"]).data;
+}
 
 export type PrimaryOutputPresentation = Pick<ControlPrimaryOutputType, "kind" | "path" | "text"> & {
   truncated?: boolean;

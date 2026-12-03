@@ -9,11 +9,73 @@ public struct RunProjectInfo: Codable, Sendable, Equatable {
 
 /// Run-level route evidence: requested vs STREAM-OBSERVED model. `verified`
 /// is true only when the harness stream itself disclosed a model identity.
-public struct RouteInfo: Codable, Sendable, Equatable {
+public struct RouteInfo: Codable, Sendable, Hashable {
+    public let requestedHarness: String?
     public let requestedModel: String?
+    public let submittedModel: String?
+    /// Id a model-id effort carrier actually sent instead of `submittedModel`.
+    public let submittedNativeModel: String?
     public let observedModel: String?
     public let harnessId: String?
+    public let harnessFallback: Bool?
+    /// The immediately preceding harness that this handoff replaced.
+    public let fallbackFromHarness: String?
+    /// See unprovenOverride for explicit null versus an absent field.
+    public let modelFallback: Bool?
+    public let fallbackFromModel: String?
+    public let adapterHandoff: Bool?
+    /// With no deciding try, the one harness every try used; never a model claim.
+    public let soleHarness: String?
     public let verified: Bool?
+
+    // An explicit null on a reached adapter means that an override could not
+    // be resolved through the catalog. A missing field promises nothing.
+    public let unprovenOverride: Bool
+    private enum CodingKeys: String, CodingKey {
+        case requestedHarness, requestedModel, submittedModel, submittedNativeModel, observedModel
+        case harnessId, harnessFallback, fallbackFromHarness, modelFallback, fallbackFromModel
+        case adapterHandoff, soleHarness, verified
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // A previous daemon could project the first observed try even if it lost.
+        let bound = c.contains(.adapterHandoff)
+        requestedHarness = bound ? try c.decodeIfPresent(String.self, forKey: .requestedHarness) : nil
+        requestedModel = try c.decodeIfPresent(String.self, forKey: .requestedModel)
+        submittedModel = bound ? try c.decodeIfPresent(String.self, forKey: .submittedModel) : nil
+        submittedNativeModel = bound ? try c.decodeIfPresent(String.self, forKey: .submittedNativeModel) : nil
+        observedModel = bound ? try c.decodeIfPresent(String.self, forKey: .observedModel) : nil
+        harnessId = bound ? try c.decodeIfPresent(String.self, forKey: .harnessId) : nil
+        harnessFallback = bound ? try c.decodeIfPresent(Bool.self, forKey: .harnessFallback) : nil
+        fallbackFromHarness = bound ? try c.decodeIfPresent(String.self, forKey: .fallbackFromHarness) : nil
+        let fallback = bound ? try c.decodeIfPresent(Bool.self, forKey: .modelFallback) : nil
+        modelFallback = fallback
+        fallbackFromModel = bound ? try c.decodeIfPresent(String.self, forKey: .fallbackFromModel) : nil
+        let handoff = try c.decodeIfPresent(Bool.self, forKey: .adapterHandoff)
+        adapterHandoff = handoff
+        soleHarness = bound ? try c.decodeIfPresent(String.self, forKey: .soleHarness) : nil
+        verified = bound ? try c.decodeIfPresent(Bool.self, forKey: .verified) : false
+        unprovenOverride = handoff == true && c.contains(.modelFallback) && fallback == nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(requestedHarness, forKey: .requestedHarness)
+        try c.encodeIfPresent(requestedModel, forKey: .requestedModel)
+        try c.encodeIfPresent(submittedModel, forKey: .submittedModel)
+        try c.encodeIfPresent(submittedNativeModel, forKey: .submittedNativeModel)
+        try c.encodeIfPresent(observedModel, forKey: .observedModel)
+        try c.encodeIfPresent(harnessId, forKey: .harnessId)
+        try c.encodeIfPresent(harnessFallback, forKey: .harnessFallback)
+        try c.encodeIfPresent(fallbackFromHarness, forKey: .fallbackFromHarness)
+        if unprovenOverride { try c.encodeNil(forKey: .modelFallback) }
+        else { try c.encodeIfPresent(modelFallback, forKey: .modelFallback) }
+        try c.encodeIfPresent(fallbackFromModel, forKey: .fallbackFromModel)
+        try c.encode(adapterHandoff, forKey: .adapterHandoff)
+        try c.encodeIfPresent(soleHarness, forKey: .soleHarness)
+        try c.encodeIfPresent(verified, forKey: .verified)
+    }
 }
 
 /// Engine-owned Delegate outcome facts. `requested` records the user's

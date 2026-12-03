@@ -16,6 +16,7 @@ import { newAttemptOutputMarkers } from "./attemptOutputMarkers.js";
 export function beginNativeRetry(t: AttemptTelemetry): void {
   t.outputMarkers = newAttemptOutputMarkers();
   t.observedModelCatalogMatch = null;
+  t.lastNativeModel = null;
   t.vendorFailure = null;
   t.browser.startup = null;
 }

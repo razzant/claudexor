@@ -1,3 +1,4 @@
+import { projectOutcomeBanner } from "./daemon-run.js";
 import {
   isTerminalLifecycle,
   acceptedReceiptMetadata,
@@ -7,8 +8,13 @@ import {
 } from "@claudexor/schema";
 import { daemonOutcomeProblemFields } from "./daemon-outcome.js";
 import type { DaemonRunOutcome } from "./daemon-run.js";
-import { terminalDetailFields } from "./delegation-output.js";
+import {
+  projectDelegation,
+  terminalDelegationLines,
+  terminalDetailFields,
+} from "./delegation-output.js";
 import { projectTerminalDetailFields } from "./run-facts-projection.js";
+import { projectRunRoute, projectRunRouteControls } from "./run-detail-projections.js";
 
 type TerminalRunOutputOptions = {
   frame?: "run.terminal";
@@ -20,6 +26,61 @@ export function terminalRunRequiredActionLines(out: DaemonRunOutcome): string[] 
   return (out.errorRequiredActions ?? []).map((action) => `  next: ${action}`);
 }
 
+/** The ordinary run's server-owned headline, route and delegation lines. */
+export function terminalRunDetailLines(detail: Record<string, unknown> | null): string[] {
+  const banner = projectOutcomeBanner(detail);
+  return [
+    ...(banner ? [`  ${banner}`] : []),
+    ...terminalRunRouteLines(detail),
+    ...terminalDelegationLines(projectDelegation(detail)),
+  ];
+}
+
+/** Disclose engine substitutions and declared access limits in the ordinary CLI result. */
+export function terminalRunRouteLines(detail: Record<string, unknown> | null): string[] {
+  const lines: string[] = [];
+  const route = projectRunRoute(detail);
+  // An engine override the live catalog could not prove a different model is
+  // still disclosed with the id it sent (modelFallback null on a reached adapter).
+  const unprovenOverride =
+    route !== null && route.modelFallback === null && route.adapterHandoff === true;
+  if (
+    route &&
+    (route.harnessFallback === true || route.modelFallback === true || unprovenOverride)
+  ) {
+    const requested = `${route.requestedHarness ?? "auto"}/${route.requestedModel ?? "default"}`;
+    const replacedHarness = route.fallbackFromHarness
+      ? `; replaced harness ${route.fallbackFromHarness}`
+      : "";
+    const replacedModel = route.fallbackFromModel
+      ? `; model before override ${route.fallbackFromModel}`
+      : "";
+    const submitted = `${route.harnessId ?? "unknown"}/${route.submittedModel ?? "default"}`;
+    const modelLabel =
+      route.modelFallback === true
+        ? "fallback model"
+        : unprovenOverride
+          ? "engine model override (same model not proven)"
+          : null;
+    const label = [route.harnessFallback === true ? "fallback harness" : null, modelLabel]
+      .filter(Boolean)
+      .join("; ");
+    lines.push(
+      `  ${label}: requested ${requested}${replacedHarness}${replacedModel}; adapter ${submitted}${route.submittedNativeModel ? ` (sent ${route.submittedNativeModel})` : ""}; reported ${route.observedModel ?? "unknown"}`,
+    );
+  }
+  for (const route of projectRunRouteControls(detail) ?? []) {
+    if (route.access !== "readonly" || route.accessMechanism === "fs_sandbox") continue;
+    const boundary =
+      route.accessMechanism === "native_settings"
+        ? "OS file boundary unknown (native settings)"
+        : "no OS file boundary declared";
+    const start = route.nativeSessionStarted ? "" : " (prepared; no native start reported)";
+    lines.push(`  access: ${route.harnessId} readonly — ${boundary}${start}`);
+  }
+  return [...new Set(lines)];
+}
+
 /** One owner for the identical terminal envelope emitted by JSON and NDJSON runs. */
 export function projectTerminalRunOutput(
   out: DaemonRunOutcome,
@@ -27,6 +88,8 @@ export function projectTerminalRunOutput(
   detail: Record<string, unknown> | null,
   options: TerminalRunOutputOptions = {},
 ): Record<string, unknown> {
+  const route = projectRunRoute(detail);
+  const routeControls = projectRunRouteControls(detail);
   return {
     ...(out.runId ? {} : taskGroupReceiptMetadata(out.errorContext)),
     ...acceptedReceiptMetadata(out),
@@ -39,6 +102,8 @@ export function projectTerminalRunOutput(
     ...(out.error ? { error: out.error } : {}),
     ...daemonOutcomeProblemFields(out),
     ...(options.summary ? { summary: options.summary } : {}),
+    ...(route ? { route } : {}),
+    ...(routeControls ? { routeControls } : {}),
     ...terminalDetailFields(detail),
     // Unified identity binding (S2): like the control-api projection, the CLI
     // asserts the receipt's lifecycle against the settled daemon job state —

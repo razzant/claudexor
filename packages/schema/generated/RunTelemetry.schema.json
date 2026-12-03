@@ -908,6 +908,65 @@
                 "minLength": 1,
                 "description": "Harness that ran the attempt."
               },
+              "fallback_from_harness": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/RunTelemetry/properties/final_attempt_id/anyOf/0"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Harness this slot actually replaced, bound to an adapter handoff. Null means no change; absence means unknown."
+              },
+              "last_native_model": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "submitted": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "observed": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "model_fallback": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ],
+                        "description": "Engine substitution on this handoff: true when the engine's own override sent a model the live catalog proves different, false when it sent none or a proven alias of the replaced model, null when the catalog explains neither spelling. Absence identifies older receipts without confirmed handoff."
+                      },
+                      "fallback_from": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Model the engine's own override replaced on this handoff (null = the harness default); absent when the engine sent no override."
+                      },
+                      "native": {
+                        "type": "string",
+                        "description": "Model id actually passed to the vendor when a model-id effort carrier rewrote the hint (`submitted`); absent when the hint itself was sent."
+                      }
+                    },
+                    "required": [
+                      "submitted",
+                      "observed"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The last physical try's adapter handoff and stream observation; null if the adapter was not reached, absent on older telemetry."
+              },
               "observed_model": {
                 "type": [
                   "string",
@@ -1980,7 +2039,7 @@
                     }
                   ],
                   "default": null,
-                  "description": "Requested-vs-observed model mismatch on the deciding attempt; null when they match or either side is unknown."
+                  "description": "Requested-vs-observed model mismatch on the named auth attempt; null when they match or either side is unknown."
                 }
               },
               "required": [

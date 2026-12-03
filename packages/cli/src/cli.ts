@@ -5,6 +5,7 @@ import { join, relative, sep } from "node:path";
 import { CLAUDEXOR_VERSION, readTextSafe } from "@claudexor/util";
 import { resolveInstructions, taskGroupOptions } from "./run-options.js";
 import { releaseCommand } from "./release-command.js";
+import { inspectRouteLines, inspectRunRoute } from "./inspect-run-route.js";
 import { serveBeltBridge, serveMcpBridge } from "./bridge-serve.js";
 import { dispatchAcpCommand } from "./acp-auth-command.js";
 import { initProjectConfig } from "@claudexor/config";
@@ -95,20 +96,19 @@ import {
   fetchCouncil,
   fetchRunDetail,
   fetchRunOutcomeFacts,
-  projectOutcomeBanner,
   projectRunOutcomeFacts,
   mergeDaemonRunOutcome,
   type DaemonRunOutcome,
 } from "./daemon-run.js";
-import {
-  inspectDelegationLines,
-  projectDelegation,
-  terminalDelegationLines,
-} from "./delegation-output.js";
+import { inspectDelegationLines } from "./delegation-output.js";
 import { inspectBudgetLine, presentRunPrimaryOutput } from "./run-detail-projections.js";
 import { readRunFactsArtifact } from "./run-facts-projection.js";
 import { resolveRunStore, type ResolvedRunStore } from "./run-store-lookup.js";
-import { projectTerminalRunOutput, terminalRunRequiredActionLines } from "./terminal-run-output.js";
+import {
+  projectTerminalRunOutput,
+  terminalRunRequiredActionLines,
+  terminalRunDetailLines,
+} from "./terminal-run-output.js";
 import { runPlanQuestionLoop } from "./plan-question-loop.js";
 import { decisionAnswerLines, resolveDecisionBody } from "./decision.js";
 import { primaryOutputForCli } from "./primary-output.js";
@@ -724,9 +724,7 @@ async function daemonRun(
     print(`run ${started.runId} [${publicStatus}]`);
     // Server-owned outcome headline (D18), printed verbatim above any output.
     const terminalDetail = await fetchRunDetail(addr, started.runId);
-    const terminalBanner = projectOutcomeBanner(terminalDetail);
-    if (terminalBanner) print(`  ${terminalBanner}`);
-    for (const line of terminalDelegationLines(projectDelegation(terminalDetail))) print(line);
+    for (const line of terminalRunDetailLines(terminalDetail)) print(line);
     print(`  artifacts: ${out.runDir}`);
     if (out.error) print(`  error: ${out.error}`);
     for (const line of terminalRunRequiredActionLines(out)) print(line);
@@ -1050,6 +1048,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
         store.readYaml(join(paths.finalDir, "telemetry.yaml")),
       );
       const telemetry = parsedTelemetry.success ? parsedTelemetry.data : null;
+      const inspected = await inspectRunRoute({ runId, runDir: paths.root, telemetry, failure });
       // GH #29: inspect reads the same immutable receipt as GET and terminal JSON.
       const runFacts = readRunFactsArtifact(store, paths.finalDir, {
         runId,
@@ -1120,6 +1119,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
           outputReadyState,
           contract: contract.success ? contract.data : null,
           telemetry,
+          ...inspected,
           runFacts,
           failure,
           toolErrors,
@@ -1145,6 +1145,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
           `access: requested=${contract.data.access.requested_profile} effective=${contract.data.access.effective_profile}`,
         );
       }
+      for (const line of inspectRouteLines(inspected)) print(line);
       for (const line of accessRouteLines(telemetry)) print(line);
       for (const line of inspectDelegationLines(telemetry?.delegation ?? null)) print(line);
       if (telemetry) {

@@ -30,10 +30,24 @@ async function runGitOrThrow(label: string, cwd: string, args: string[]): Promis
     env: reviewerWorkspaceGitEnv(),
     timeoutMs: 60_000,
     windowsConsole: "none",
+  }).catch((error: unknown) => {
+    throw reviewerGitError(label, error instanceof Error ? error.message : String(error));
   });
   if (result.code === 0) return;
-  const detail = redactSecrets((result.stderr || result.stdout || `exit ${result.code}`).trim());
-  throw new Error(`failed to prepare reviewer workspace (${label}): ${detail}`);
+
+  const output = result.stderr.trim() || result.stdout.trim();
+  if (result.signal || result.code === null) {
+    // A signal is observable; the capture does not say who sent it or why.
+    const termination = result.signal
+      ? `terminated by signal ${result.signal}`
+      : "termination reason unknown (no exit code or signal observed)";
+    throw reviewerGitError(label, output ? `${termination}: ${output}` : termination);
+  }
+  throw reviewerGitError(label, output || `exit ${result.code}`);
+}
+
+function reviewerGitError(label: string, detail: string): Error {
+  return new Error(`failed to prepare reviewer workspace (${label}): ${redactSecrets(detail)}`);
 }
 
 /** No Git setting a caller's environment injects and no system configuration. The

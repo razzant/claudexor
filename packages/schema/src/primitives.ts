@@ -157,6 +157,10 @@ export const FallbackReason = z
     "harness_error",
     "stall",
     "web_evidence_unsatisfied",
+    /** A pre-dispatch account check refused the lane; no exhaustion is inferred. */
+    "account_readiness_unavailable",
+    /** Remaining provider quota is reserved by the owner. */
+    "owner_reserve",
     "fallback_model",
     /** A native vendor session could not be carried into an isolated envelope
      * turn (write/race candidate runs fresh; continuity rides on the tree). */

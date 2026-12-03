@@ -37,6 +37,11 @@ enum HistoryRunPresentation {
         task.failureRecord = run.failure
         task.runDir = run.runDir ?? run.failure?.runDir
         task.authRoute = run.authRoute
+        // Carry the deciding-try route receipt into the historical turn, exactly
+        // as the live card does: the fallback disclosure and reported model must
+        // not disappear when a thread turn is reopened from history.
+        task.modelRoute = run.route
+        task.observedModel = run.route?.observedModel
         task.outcomeFacts = run.outcomeFacts
         task.outcomeBanner = run.outcomeBanner
         task.operatorDecisionAction = run.operatorDecision?.action

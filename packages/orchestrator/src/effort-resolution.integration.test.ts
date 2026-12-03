@@ -21,6 +21,7 @@ import {
 import { prepareClaudeProcessing } from "../../harness-claude/src/processing.js";
 import { prepareCursorProcessing } from "../../harness-cursor/src/processing.js";
 import { createAttemptTelemetry, observeAttemptTelemetry } from "./attemptTelemetry.js";
+import { modelHandoff } from "./observed-model-telemetry.js";
 import { writeRunTelemetryArtifact } from "./runTelemetryWriter.js";
 import effortFixture from "../../schema/fixtures/effort-resolution.json" with { type: "json" };
 
@@ -30,6 +31,15 @@ function persist(events: HarnessEvent[], harnessId: string, requestedModel: stri
     const store = new ArtifactStore(root, { claudexorDir: root });
     const paths = store.createRun("run");
     const telemetry = createAttemptTelemetry("off", false, "off", [], requestedModel);
+    // The lane records its adapter handoff before the stream, as the model gate
+    // does: a model-id effort carrier sends the prepared id beside the hint.
+    const carrier = events.find((e) => e.effort_resolution)?.effort_resolution?.parameter;
+    const prepared = events.find((e) => e.processing)?.processing?.submittedNative ?? null;
+    modelHandoff(telemetry)({
+      submitted: requestedModel,
+      native: carrier === "--model" ? prepared : null,
+      modelFallback: false,
+    });
     for (const event of events) observeAttemptTelemetry(telemetry, event);
     writeRunTelemetryArtifact({
       store,

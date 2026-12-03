@@ -8,6 +8,7 @@ extension TaskRun {
         webVerifiedContent = summary.webEvidence?.verifiedContent
         webObservation = summary.webEvidence?.observation
         routeControls = summary.routeControls ?? []
+        if let route = summary.route { modelRoute = route }
     }
 }
 

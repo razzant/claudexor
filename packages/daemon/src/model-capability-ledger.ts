@@ -92,11 +92,12 @@ export class ModelCapabilityLedger {
     harnessId: string,
     catalog: ControlModelCatalogResponse,
     generation: number,
-  ): void {
-    if (this.credentials.generation(harnessId, catalog.credentialProfileId) !== generation) return;
+  ): boolean {
+    if (this.credentials.generation(harnessId, catalog.credentialProfileId) !== generation)
+      return false;
     const id = subject(harnessId, catalog.credentialProfileId);
     const old = this.catalogs.get(id);
-    if (old && old.generation === generation && old.observedAt > catalog.observedAt) return;
+    if (old && old.generation === generation && old.observedAt > catalog.observedAt) return false;
     const signature = hash([
       catalog.accountFingerprint,
       catalog.capabilityFingerprint,
@@ -106,7 +107,7 @@ export class ModelCapabilityLedger {
     ]);
     if (old?.signature === signature && old.generation === generation) {
       old.observedAt = catalog.observedAt;
-      return;
+      return true;
     }
     this.catalogs.set(id, {
       signature,
@@ -116,6 +117,7 @@ export class ModelCapabilityLedger {
     });
     this.prune();
     this.bound(this.catalogs);
+    return true;
   }
 
   bind(harnessId: string, catalog: ControlModelCatalogResponse, model: string): CapabilityBinding {

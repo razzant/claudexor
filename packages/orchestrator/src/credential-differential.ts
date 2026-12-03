@@ -268,6 +268,7 @@ export async function readyProfilesForRotation(args: {
   /** Receives each probed row's composed status, the one judged below, so a caller can
    * read that same evidence without probing the row again. */
   observed?: Map<string, CredentialProfileStatus>;
+  noteAuthRevoked?: () => void;
 }): Promise<ReadonlySet<string>> {
   const profiles = staticRotationCandidates({
     registry: args.registry,
@@ -289,6 +290,7 @@ export async function readyProfilesForRotation(args: {
           model: args.model,
           route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
         },
+        args.noteAuthRevoked,
       ),
     })),
   );

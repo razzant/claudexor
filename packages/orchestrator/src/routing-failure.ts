@@ -1,7 +1,12 @@
 import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import type { EventLog } from "@claudexor/event-log";
-import { makeOutcomeFacts, type QuotaRefusal, type RunFailureCode } from "@claudexor/schema";
+import {
+  makeOutcomeFacts,
+  type RunFailure,
+  type QuotaRefusal,
+  type RunFailureCode,
+} from "@claudexor/schema";
 import { harnessFailureNextActions } from "./harnessFailure.js";
 import { declaredFailure, writeFailure } from "./runTerminalResults.js";
 
@@ -23,6 +28,7 @@ export function routingFailureClassification(err: unknown): {
   code: RunFailureCode | null;
   resetsAt: string | null;
   quotaRefusal?: QuotaRefusal;
+  credentialReadiness?: RunFailure["credentialReadiness"];
   nextActions?: string[];
 } {
   const isPreflightRefusal =
@@ -49,6 +55,8 @@ export function routingFailureClassification(err: unknown): {
     code: declared.code,
     resetsAt: declared.resetsAt,
     ...(declared.quotaRefusal ? { quotaRefusal: declared.quotaRefusal } : {}),
+    ...(declared.credentialReadiness ? { credentialReadiness: declared.credentialReadiness } : {}),
+    ...(declared.nextActions ? { nextActions: declared.nextActions } : {}),
   };
 }
 
@@ -77,14 +85,10 @@ export function writeRoutingFailureTerminal(
   // (A-1/#22): classify identically across every strategy's routing catch.
   const routingFailure = routingFailureClassification(run.err);
   writeFailure(store, paths, {
+    ...routingFailure,
     phase: "routing",
-    category: routingFailure.category,
-    code: routingFailure.code,
-    resetsAt: routingFailure.resetsAt,
-    quotaRefusal: routingFailure.quotaRefusal,
     safeMessage: run.message,
     runDir: paths.root,
-    ...(routingFailure.nextActions ? { nextActions: routingFailure.nextActions } : {}),
   });
   store.writeText(
     join(paths.finalDir, "summary.md"),

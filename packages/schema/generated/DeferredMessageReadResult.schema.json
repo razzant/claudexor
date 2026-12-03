@@ -260,7 +260,7 @@
                 "inherited": {
                   "type": "object",
                   "additionalProperties": {},
-                  "description": "Continuation-inherited groups from the predecessor's accepted request (mode, scope, execution, harness and model groups, promptCacheTtl); omitted per-harness models were completed from Settings at creation."
+                  "description": "Continuation-inherited groups from the predecessor's accepted request (mode, scope, execution, harness and model groups, strictModel, promptCacheTtl); omitted per-harness models were completed from Settings at creation. An explicit strictModel:false opts out of the predecessor's strict routing."
                 },
                 "resolved": {
                   "type": "object",

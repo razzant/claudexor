@@ -27,6 +27,7 @@ import {
   strategyFromParams,
   legacyRunOutcomeFacts,
   planProjectionFor,
+  controlRoute,
 } from "./run-card-facts.js";
 import { budgetSnapshot } from "./run-budget-snapshot.js";
 import { readRunEventsWithIntegrity, eventPayload } from "./run-timeline.js";
@@ -173,7 +174,6 @@ export function projectHistoryRun(
     if (tool?.kind === "file") files++;
   }
   const plan = planProjectionFor(record, mode, THREAD_HISTORY_FACT_BYTES);
-  const finalAttempt = telemetry?.attempts.find((a) => a.attempt_id === telemetry.final_attempt_id);
   const failureMessage = failure
     ? truncateUtf8(failure.safeMessage, THREAD_HISTORY_FAILURE_BYTES)
     : null;
@@ -219,14 +219,10 @@ export function projectHistoryRun(
     operatorDecisionCoverage,
     unverifiedOperatorDecision:
       operatorDecisionCoverage === "unavailable" ? summarizeOperator(input.operator) : null,
-    route: finalAttempt
-      ? {
-          harnessId: finalAttempt.harness_id,
-          observedModel: finalAttempt.observed_model,
-          requestedModel: typeof p.model === "string" ? p.model : null,
-          verified: finalAttempt.observed_model !== null,
-        }
-      : null,
+    // The same deciding-try receipt the run detail projects (controlRoute): a
+    // first-wins observation is never evidence for the answer, and the handoff
+    // and fallback facts travel with it. Unknown stays unknown.
+    route: controlRoute(telemetry, p, failure?.attemptId),
     ...(includeClaudeReplies
       ? { claudeTurnReplies: { rows: replies, partial: partialReplies } }
       : {}),

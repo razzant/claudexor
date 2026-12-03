@@ -45,6 +45,8 @@
             "harness_error",
             "stall",
             "web_evidence_unsatisfied",
+            "account_readiness_unavailable",
+            "owner_reserve",
             "fallback_model",
             "not_portable",
             "auth_unavailable",

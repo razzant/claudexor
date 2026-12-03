@@ -1322,7 +1322,21 @@ invariant or operator decision before proceeding.
   report "no ready account". The exception widens only unpinned
   availability, where a wrong guess meets the pool's ordinary failover,
   and leaves the pin contract
-  unchanged. The per-harness `limit_action` stored default is the kind-aware
+  unchanged.
+  **CONCEPT-CHANGE(INV-135), #785:** a regular unbound Antigravity Ask in
+  Auto still probes the named account and prefers any fresh eligible row.
+  Only an inconclusive local timeout with a confirmed probe stop may admit
+  one native attempt on that same named row, on unchanged store, credential
+  generation and program versions, using its own vendor-positive verification
+  younger than 90 seconds. The selection discloses the old verification;
+  it remains unknown readiness, not a fresh pass or billing entitlement.
+  Changed stores, explicit denials and existing quota and access gates take
+  precedence. No implicit paid route, retry, rotation or continuation is
+  justified by the old answer. This does not extend to pins, older bindings,
+  review, raw model calls or a platform-owned store that cannot be versioned.
+  When a potentially eligible account has unknown readiness and none can be
+  selected, the Ask can be retried; the failure promises no pool reset.
+  The per-harness `limit_action` stored default is the kind-aware
   `auto` — it RESOLVES at decision time to `rotate` for subscription
   (`local_session`) subjects and `fail` for metered API-key or unknown
   routes, while explicitly persisted `fail`/`ask`/`rotate` keep their exact

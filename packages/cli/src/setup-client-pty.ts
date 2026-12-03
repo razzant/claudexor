@@ -1,3 +1,4 @@
+import { missingCodexCapability } from "@claudexor/harness-codex";
 import { rmSync } from "node:fs";
 import type {
   ControlSetupJob,
@@ -56,14 +57,23 @@ export function awaitingSetupUserMessage(job: ControlSetupJob): string {
  * elsewhere), so only macOS may be told to use it — every other platform
  * reaches these messages through the daemon-hosted device-code flow.
  */
-export function deviceAuthUnsupportedMessage(harness: string, platform: string): string {
+export function deviceAuthUnsupportedMessage(
+  harness: string,
+  platform: NodeJS.Platform,
+  selectedBinary: string | null,
+  capability?: { method: string; version?: string },
+): string {
   if (harness !== "codex")
     return `${harness} login does not support device-code sign-in in the installed CLI.`;
-  const terminal =
-    platform === "darwin"
-      ? ", or retry the legacy Terminal flow with `claudexor auth login codex --browser-redirect`"
-      : "";
-  return `${harness} does not expose typed device-code auth over its app-server (upgrade the codex CLI)${terminal}.`;
+  const remedy = missingCodexCapability(
+    capability?.method ?? "the device-code sign-in capability checked by this job",
+    selectedBinary,
+    capability?.version,
+    platform,
+  );
+  return platform === "darwin"
+    ? `${remedy} For sign-in only, the legacy Terminal browser-redirect can run on the engine host.`
+    : remedy;
 }
 
 /** Keyed on the authorized codex flow (`--device-auth` Terminal or app-server

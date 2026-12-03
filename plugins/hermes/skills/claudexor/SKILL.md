@@ -342,9 +342,9 @@ a pending blocking question refuses the message (an async one does not; no
 message answers a question). Keep the same key and body after an unknown
 outcome.
 Use `claudexor_run_continue` for an authorized successor of a terminal run. Its
-optional prompt may be empty. Only mode, scope, execution, harness, model and
-prompt-cache lifetime carry over (another lifetime, Default included, needs a
-new run): restate access, web, account, effort, budget, time limit and review
+optional prompt may be empty. Only mode, scope, execution, harness, model, strictModel and
+prompt-cache lifetime carry over (this tool cannot change strictModel or the
+lifetime; another lifetime, Default included, needs a new run): restate access, web, account, effort, budget, time limit and review
 settings the successor must keep. Retain its handle and use the same key and
 arguments to recover an unknown response. These controllers do not restart a
 daemon or expand Delegate access.

@@ -1,6 +1,6 @@
 import { z } from "zod/v3";
 import { ApplyEligibility } from "./apply-eligibility.js";
-import { ControlBudgetSnapshot } from "./control.js";
+import { ControlBudgetSnapshot, ControlRouteControl, ControlRouteInfo } from "./control.js";
 import { ControlThreadTurnResponse } from "./control-operation-responses.js";
 import { RunFailure } from "./control-run-failure.js";
 import { RunOutcomeFacts } from "./decision.js";
@@ -115,6 +115,8 @@ export const McpRunToolResult = z
     ...TaskGroupReceipt.partial().shape,
     deferredMessage: DeferredMessageProjection.nullable().optional(),
     attemptExecution: z.array(AttemptExecutionEvidence).optional(),
+    route: ControlRouteInfo.optional(),
+    routeControls: z.array(ControlRouteControl).optional(),
     summary: z
       .string()
       .describe("Human-readable outcome summary (same text as the tool's text content)."),
@@ -207,6 +209,8 @@ export const McpRunHandleResult = z
   .object({
     deferredMessage: DeferredMessageProjection.nullable().optional(),
     attemptExecution: z.array(AttemptExecutionEvidence).optional(),
+    route: ControlRouteInfo.optional(),
+    routeControls: z.array(ControlRouteControl).optional(),
     summary: z
       .string()
       .describe("Human-readable outcome/status text (same as the tool's text content)."),

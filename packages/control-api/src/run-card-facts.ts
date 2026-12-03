@@ -163,32 +163,110 @@ export function projectAuthRoute(telemetry: RunTelemetry | null) {
 }
 
 /**
- * Run-level route evidence: observed model comes ONLY from telemetry (the
- * harness stream's own disclosure); the requested model from run params.
- * `verified` is never inferred from the request alone.
+ * Bind the request separately from one deciding physical try. An earlier
+ * attempt/try is never evidence for a final answer it did not produce, and a
+ * model is never borrowed from another run.
+ *
+ * The deciding try is the recorded final answer. A recorded final id the
+ * journal does not hold binds nothing. A run that left no final answer binds
+ * only a producer the record identifies: a successful reducer, the single
+ * delivered scout of a skipped synthesis, or the named failure. Anything else stays
+ * unknown; when every recorded try used one harness, that lineage is reported
+ * as `soleHarness`, never as the deciding route or its model.
  */
 export function controlRoute(
   telemetry: RunTelemetry | null,
   p: Record<string, unknown>,
+  failureAttemptId?: string | null,
 ): ControlRouteInfo | null {
-  if (!telemetry) return null;
-  const finalAttempt = telemetry.final_attempt_id
-    ? telemetry.attempts.find((a) => a.attempt_id === telemetry.final_attempt_id)
-    : undefined;
+  const attempts = telemetry?.attempts ?? [];
+  const byId = (id: string) => attempts.findLast((a) => a.attempt_id === id);
+  const synthesis = telemetry?.deep_scan_synthesis;
+  // The reducer writer skips synthesis only for one delivered scout. The
+  // telemetry intentionally aggregates web use across all scouts in that mode.
+  const deliveredScouts =
+    synthesis?.status === "skipped"
+      ? attempts.filter(
+          (a) =>
+            a.outcome.deliverable_present &&
+            (a.outcome.status === "success" || a.outcome.status === "success_with_warnings"),
+        )
+      : [];
+  const finalAttempt = telemetry?.final_attempt_id
+    ? byId(telemetry.final_attempt_id)
+    : synthesis?.status === "succeeded" && synthesis.reducer_attempt_id
+      ? byId(synthesis.reducer_attempt_id)
+      : synthesis?.status === "skipped" && deliveredScouts.length === 1
+        ? deliveredScouts[0]
+        : failureAttemptId
+          ? byId(failureAttemptId)
+          : undefined;
+  const lanes = new Set(attempts.map((a) => a.harness_id));
+  const soleHarness = !finalAttempt && lanes.size === 1 ? (attempts[0]?.harness_id ?? null) : null;
+  const pool = p["harnesses"];
+  const primary = p["primaryHarness"];
+  const poolMembers = Array.isArray(pool)
+    ? pool.filter((x): x is string => typeof x === "string")
+    : [];
+  const requestedHarness =
+    typeof primary === "string"
+      ? primary
+      : poolMembers.length === 1
+        ? (poolMembers[0] ?? null)
+        : null;
+  const models = p["models"];
+  // Auto can carry a harness-scoped model map without an explicit pool. The
+  // deciding lane selects an entry; it does not become a requested primary.
+  const mapLane = requestedHarness ?? finalAttempt?.harness_id;
+  const mapped =
+    models && typeof models === "object" && mapLane && Object.hasOwn(models, mapLane)
+      ? (models as Record<string, unknown>)[mapLane]
+      : undefined;
+  const requestedModel =
+    typeof mapped === "string" && mapped.trim()
+      ? mapped
+      : typeof p["model"] === "string" && p["model"].trim()
+        ? p["model"]
+        : null;
+  if (!telemetry && !requestedHarness && !requestedModel) return null;
+  const last = finalAttempt?.last_native_model;
+  // Receipts written before the per-try handoff (field absent) kept only the
+  // attempt's FIRST observation across its native retries. A catalog proof was
+  // retained only while no later native try started, so it vouches for its label.
+  // Plan planners and the successful deep-scan reducer make one governed
+  // adapter call each (no native retry loop), so their observation is bound. Any other legacy
+  // label may belong to an earlier try and stays unknown. An explicit null is a
+  // current receipt whose deciding try never reached the adapter.
+  const singleCallWriter =
+    (telemetry?.mode === "plan" && /^p\d{2,}$/.test(finalAttempt?.attempt_id ?? "")) ||
+    (synthesis?.status === "succeeded" &&
+      synthesis.reducer_attempt_id === "synth" &&
+      finalAttempt?.attempt_id === synthesis.reducer_attempt_id);
   const observed =
-    finalAttempt?.observed_model ??
-    telemetry.attempts.find((a) => a.observed_model)?.observed_model ??
-    null;
-  const harnessId =
-    finalAttempt?.harness_id ??
-    telemetry.attempts.find((a) => a.observed_model)?.harness_id ??
-    null;
+    last === undefined
+      ? (finalAttempt?.observed_model_catalog_match?.label ??
+        (singleCallWriter ? (finalAttempt?.observed_model ?? null) : null))
+      : (last?.observed ?? null);
+  const harnessId = finalAttempt?.harness_id ?? null;
+  // Earlier receipt objects included a prepared hint before model admission.
+  // The substitution key (true, false or null) is written only at invocation.
+  const adapterHandoff =
+    last === null ? false : last !== undefined && last.model_fallback !== undefined ? true : null;
+  const from = adapterHandoff === true ? finalAttempt?.fallback_from_harness : undefined;
+  const harnessFallback = from === undefined || from === harnessId ? null : from !== null;
   return {
-    // Scalar-only by design until per-candidate route evidence lands:
-    // map-only pool members show requestedModel null here, honestly.
-    requestedModel: typeof p["model"] === "string" ? p["model"] : null,
+    requestedHarness,
+    requestedModel,
+    adapterHandoff,
+    submittedModel: adapterHandoff === true ? (last?.submitted ?? null) : null,
+    submittedNativeModel: adapterHandoff === true ? (last?.native ?? null) : null,
+    harnessFallback,
+    fallbackFromHarness: harnessFallback === true ? (from ?? null) : null,
+    modelFallback: adapterHandoff === true ? (last?.model_fallback ?? null) : null,
+    fallbackFromModel: adapterHandoff === true ? (last?.fallback_from ?? null) : null,
     observedModel: observed,
     harnessId,
+    soleHarness,
     verified: observed !== null,
   };
 }

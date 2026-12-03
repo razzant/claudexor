@@ -54,6 +54,7 @@ interface TaskContractBuildInput {
   efforts?: Record<string, EffortHint>;
   processingPreference?: ProcessingPreference;
   promptCacheTtl?: PromptCacheTtl;
+  strictModel?: boolean;
 }
 
 export interface TaskContractDefaults {
@@ -216,5 +217,6 @@ export function buildTaskContract(
     routing_efforts: input.efforts ?? {},
     processing_preference: input.processingPreference,
     prompt_cache_ttl: input.promptCacheTtl,
+    ...(input.strictModel === true ? { strict_model: true } : {}),
   });
 }

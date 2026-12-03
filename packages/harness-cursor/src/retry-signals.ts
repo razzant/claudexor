@@ -46,6 +46,47 @@ export function cursorVendorResetDay(message: string): string | null {
 }
 
 /**
+ * Cursor billing refusal (#318): the vendor's `ActionRequiredError: You have
+ * an unpaid invoice …` fatal arrives on the same channels as the usage limit
+ * (stderr fatal, stream error frame, non-success result) but is a DIFFERENT
+ * restriction — an account-level billing block, not a usage window and not a
+ * per-model quota. Same wrapper discipline as the limit classifier: the bare
+ * `ActionRequiredError` wrapper covers other required actions (e.g. re-login)
+ * and never classifies. Require the vendor's opening verdict, optionally
+ * wrapped in the observed exit diagnostic, even on a failure channel.
+ *
+ * The typed signal reuses the existing reopening-unknown vendor limit (#558):
+ * the vendor named no reopening time — paying the invoice is the remedy, not a
+ * timer — so the reactive cooldown is the engine's own bounded recheck on this
+ * one profile (no quota read retires or moves it), and the block is
+ * account-wide (billing), never model-scoped. `resets_at` stays null: no vendor
+ * reset or debit is invented. `error_category: billing_error` carries the typed
+ * failure class; `cursor_billing_refusal` lets the cooldown record name billing
+ * in the readiness display during the bounded recheck interval.
+ */
+const CURSOR_UNPAID_INVOICE_RE =
+  /^\s*(?:cursor-agent exited with code 1:[ \t]*)?ActionRequiredError:[ \t]*You have an unpaid invoice\b/i;
+
+// SGR is presentation. It cannot establish a failure channel or give a
+// quoted verdict later in the supplied diagnostic its own start of message.
+const ANSI_SGR_RE = /\u001b\[[0-9;:]*m/g;
+
+export function applyCursorBillingRefusal(event: HarnessEvent, message: string): boolean {
+  if (!CURSOR_UNPAID_INVOICE_RE.test(message.replace(ANSI_SGR_RE, ""))) return false;
+  event.rate_limit = {
+    resets_at: null,
+    retry_delay_ms: null,
+    reopening: "unknown",
+  };
+  event.status = { kind: "api_retry", error_category: "billing_error" };
+  event.payload = {
+    ...(event.payload ?? {}),
+    cursor_billing_refusal: true,
+  };
+  return true;
+}
+
+/**
  * Classify cursor vendor-limit prose onto the typed `rate_limit` signal.
  * Returns true when the message matched (the event was enriched).
  *

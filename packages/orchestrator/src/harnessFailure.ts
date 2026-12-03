@@ -22,6 +22,8 @@ export function dominantHarnessFailureCategory(
   transientFailures: TransientFailureObservation[],
 ): HarnessFailureCategory | null {
   if (transientFailures.length === 0) return null;
+  // A later exit-code report does not explain away an explicit billing refusal.
+  if (transientFailures.some((f) => f.adapterCode === "billing_error")) return "config_error";
   const refusal = transientFailures.find(
     (f) => f.category === "auth_failed" || f.category === "capability_refused",
   );

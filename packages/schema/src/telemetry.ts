@@ -13,7 +13,8 @@ import {
 } from "./primitives.js";
 import { OutputSchemaDialect } from "./output-schema-dialect.js";
 import { DeepScanSynthesis } from "./deep-scan.js";
-import { ReportedCommandOutcomes, ToolKind } from "./tool-ref.js";
+import { ReportedCommandOutcomes } from "./tool-ref.js";
+import { ToolErrorRecord } from "./tool-error-record.js";
 import { AuthMode, RouteRankingRationale, UsageCostSummary } from "./budget.js";
 import { AuthRouteReason, AuthSourceKind } from "./auth.js";
 import { RequestRequirementResolution } from "./request-requirements.js";
@@ -32,29 +33,7 @@ import { BrowserEvidenceRecord } from "./browser-evidence.js";
 /** Engine-owned final/telemetry.yaml: surfaces project, never re-derive evidence.
  * Legacy runs without this artifact disclose unavailable telemetry. */
 
-export const ToolErrorRecord = z
-  .object({
-    tool: z.string().describe("Native tool name that errored."),
-    kind: ToolKind.default("other"),
-    target: z
-      .string()
-      .nullable()
-      .default(null)
-      .describe("Target of the tool use as issued, when known."),
-    summary: z.string().describe("Redacted error summary."),
-    /** True when a later successful result is attributable to this failed invocation. */
-    recovered: z
-      .boolean()
-      .default(false)
-      .describe("True when a later successful result matches this failed invocation."),
-    tool_use_id: z
-      .string()
-      .nullable()
-      .default(null)
-      .describe("Tool use id correlating the error to its call, when known."),
-  })
-  .describe("One tool error observed during an attempt.");
-export type ToolErrorRecord = z.infer<typeof ToolErrorRecord>;
+export { ToolErrorRecord } from "./tool-error-record.js";
 
 /**
  * Typed taxonomy (GH #31) the orchestrator classifies every adapter/harness
@@ -299,6 +278,11 @@ export const AttemptTelemetryRecord = z
     ),
     attempt_id: Id.describe("Attempt id."),
     harness_id: Id.describe("Harness that ran the attempt."),
+    fallback_from_harness: Id.nullable()
+      .optional()
+      .describe(
+        "Harness this slot actually replaced, bound to an adapter handoff. Null means no change; absence means unknown.",
+      ),
     ...AttemptObservedModelFields,
     /**
      * Auth route the attempt ACTUALLY ran under (route evidence, like
@@ -479,10 +463,7 @@ export const RunTelemetry = z
           .describe(
             "Credential profile the deciding attempt ran under; null = engine-default credentials.",
           ),
-        /** Typed model mismatch on the deciding attempt (Quiz-2a): the engine
-         * SENT `requested` (the processing receipt's final native id when one
-         * was prepared, else the hint) but the stream DISCLOSED observed. Null
-         * when they match or either side is unknown — never inferred. */
+        /** Model sent and reported on the same physical handoff of the named auth attempt. */
         model_mismatch: z
           .object({
             requested: z.string(),
@@ -491,7 +472,7 @@ export const RunTelemetry = z
           .nullable()
           .default(null)
           .describe(
-            "Requested-vs-observed model mismatch on the deciding attempt; null when they match or either side is unknown.",
+            "Requested-vs-observed model mismatch on the named auth attempt; null when they match or either side is unknown.",
           ),
       })
       .nullable()

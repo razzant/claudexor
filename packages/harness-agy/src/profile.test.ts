@@ -17,8 +17,10 @@ import { claudexorOwnedRoot } from "@claudexor/util";
 import { createAgyAdapter } from "./index.js";
 import { AgyProfileKeychainError } from "./keychain.js";
 import {
+  agyProfileLoginIdentity,
   agyProfileRunEnv,
   agyTokenPath,
+  classifyAgyModelProbeResult,
   defaultAgyModelProbe,
   probeAgyCredentialProfile,
   resolveAgyProfileRoute,
@@ -68,6 +70,22 @@ describe("agy profile route and vendor probe", () => {
     process.env.CLAUDEXOR_AGY_BIN = bin;
     return { root, home, bin };
   }
+
+  it.skipIf(process.platform === "win32")(
+    "versions the owned fake store, never its contents",
+    async () => {
+      const { home } = fixture("#!/bin/sh\nexit 0\n");
+      const subject = profile(home);
+      expect(await agyProfileLoginIdentity(subject)).toBeNull();
+      mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      writeFileSync(agyTokenPath(home), "synthetic store bytes");
+      const before = await agyProfileLoginIdentity(subject);
+      expect(before).not.toBeNull();
+      expect(before).not.toContain("synthetic store bytes");
+      writeFileSync(agyTokenPath(home), "synthetic store bytes with a changed version");
+      expect(await agyProfileLoginIdentity(subject)).not.toBe(before);
+    },
+  );
 
   it("names the profile HOME its child receives for applied attempt evidence", () => {
     const { home } = fixture("#!/bin/sh\nexit 0\n");
@@ -194,6 +212,24 @@ describe("agy profile route and vendor probe", () => {
         "agy returned an unsuccessful status (exit 1; status ERROR): authentication failed or timed out",
     });
   });
+
+  it.each(["local_timeout", "probe_failed", "unauthenticated"] as const)(
+    "keeps %s observed and signals only the typed local timeout",
+    async (kind) => {
+      const { home } = fixture("#!/bin/sh\nexit 0\n");
+      let localTimeouts = 0;
+      const status = await probeAgyCredentialProfile(profile(home), {
+        runModelProbe: async () => ({ kind, detail: "authentication failed or timed out" }),
+        prepareProfileKeychain: () => undefined,
+        onLocalTimeout: () => {
+          localTimeouts++;
+        },
+      });
+      expect(localTimeouts).toBe(kind === "local_timeout" ? 1 : 0);
+      expect(status.verification).toBe(kind === "unauthenticated" ? "failed" : "not_run");
+      expect(status.stale).not.toBe(true);
+    },
+  );
 
   it("keeps a recoverable keychain-tool miss on the vendor fallback path", async () => {
     const { home } = fixture("#!/bin/sh\nexit 0\n");
@@ -654,8 +690,13 @@ describe("shared agy print classifier", () => {
 });
 
 describe("agy print command failure diagnostics", () => {
-  function startProbe(command: "/model" | "/quota", options: AgyPrintCommandOptions = {}) {
+  function startProbe(
+    command: "/model" | "/quota",
+    options: AgyPrintCommandOptions = {},
+    fakeOwnedPid?: number,
+  ) {
     const child = Object.assign(new EventEmitter(), {
+      pid: fakeOwnedPid,
       stdin: new PassThrough(),
       stdout: new PassThrough(),
       stderr: new PassThrough(),
@@ -666,15 +707,71 @@ describe("agy print command failure diagnostics", () => {
       command,
       {},
       {
-        ...options,
         platform: "linux",
         drainMs: 1,
         resolveBinary: () => "/fake/agy",
+        ...options,
         spawnProcess: (() => child) as never,
       },
     );
     return { child, run };
   }
+
+  it.each(["quiet", "partial", "unconfirmed", "natural refusal"] as const)(
+    "keeps %s distinct at the physical probe's deadline",
+    async (kind) => {
+      vi.useFakeTimers();
+      try {
+        // An entirely synthetic child. Use the Windows runner policy so its
+        // fake PID is never looked up in the test host's process table.
+        const reap = vi.fn(async () =>
+          kind === "unconfirmed"
+            ? { state: "unconfirmed" as const, survivors: [1234], unresolved: [] }
+            : { state: "confirmed" as const, pgids: [] },
+        );
+        const { child, run } = startProbe(
+          "/model",
+          {
+            platform: "win32",
+            timeoutMs: 25,
+            cancelDeadlineMs: 20,
+            resolveBinary: () => join(process.cwd(), "fake-agy.exe"),
+            processRegistry: { register: vi.fn(), unregister: vi.fn() },
+            reap,
+          },
+          1234,
+        );
+        if (kind === "partial") child.stdout.write('{"status":"ERROR"');
+        child.kill = () => {
+          if (kind === "natural refusal") {
+            child.stdout.end('{"status":"ERROR","error":"login required"}');
+            child.stderr.end();
+            return child.emit("exit", 17, null);
+          }
+          child.stdout.end();
+          child.stderr.end();
+          return child.emit("exit", null, "SIGKILL");
+        };
+        await vi.advanceTimersByTimeAsync(25);
+        await vi.advanceTimersByTimeAsync(25);
+        const result = await run;
+        const probe = classifyAgyModelProbeResult(result);
+        expect(reap).toHaveBeenCalledTimes(1);
+        if (kind === "quiet") {
+          expect(result).toMatchObject({ reason: "timed_out", quietLocalTimeout: true });
+          expect(probe.kind).toBe("local_timeout");
+        } else if (kind === "natural refusal") {
+          expect(result).toMatchObject({ kind: "completed", code: 17 });
+          expect(probe).toEqual({ kind: "unauthenticated", detail: "login required" });
+        } else {
+          expect(result).not.toHaveProperty("quietLocalTimeout");
+          expect(probe.kind).toBe("probe_failed");
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("keeps the timeout and observed signal, never the partial stream, through classification", async () => {
     const { child, run } = startProbe("/model", { timeoutMs: 25 });

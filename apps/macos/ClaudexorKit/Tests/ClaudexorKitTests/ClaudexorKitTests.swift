@@ -575,8 +575,11 @@ import Testing
         let detail = try JSONDecoder().decode(RunDetail.self, from: Data(json.utf8))
         #expect(detail.lastSeq == 17)
         #expect(detail.summary.waitingOnUser == true)
-        #expect(detail.summary.route?.observedModel == "claude-opus-4-8")
-        #expect(detail.summary.route?.verified == true)
+        // The older server could have borrowed this name from a losing attempt.
+        #expect(detail.summary.route != nil)
+        #expect(detail.summary.route?.observedModel == nil)
+        #expect(detail.summary.route?.harnessId == nil)
+        #expect(detail.summary.route?.verified == false)
         #expect(detail.pendingInteractions.count == 1)
         let interaction = try #require(detail.pendingInteractions.first)
         #expect(interaction.questions.first?.multiSelect == true)

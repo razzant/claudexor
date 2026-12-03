@@ -1,31 +1,18 @@
-import type { AdapterRegistry, ModelAdapter } from "@claudexor/core";
+import type { ModelAdapter } from "@claudexor/core";
 import { credentialProfilePolicyState } from "@claudexor/core";
 import { loadConfigCached } from "@claudexor/config";
-import {
-  ModelOperations,
-  ModelCapabilityLedger,
-  type PreProgressRefusalLedger,
-  type AccountServiceEvidence,
-  type ModelSubstitutionLedger,
-  type CredentialUnusableLedger,
-  type DaemonClient,
-  type ModelOperationDependencies,
-  type ModelOperationPersistence,
-  type QuotaRegistry,
-} from "@claudexor/daemon";
+import { ModelOperations, ModelCapabilityLedger } from "@claudexor/daemon";
 import { createCodexModelAdapter } from "@claudexor/harness-codex";
 import { resolveAccountForRun } from "@claudexor/orchestrator";
 import {
   ControlModelCatalogResponse,
   ControlModelAccountCatalogResponse,
   ControlProblem,
-  GlobalConfig,
   type CredentialProfile,
   type ImageCallRequest,
   type QuotaRequestKind,
   type ModelAccountChoice,
   type ModelRoutingEvidence,
-  type JobAdmission,
 } from "@claudexor/schema";
 import {
   errorCode,
@@ -51,30 +38,7 @@ import { admitModelAccount, liveAccountRefusal } from "./model-account-admission
 import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { modelCredentialRead } from "./model-credential-read.js";
 import { modelError, poolExhausted, refusalProblem } from "./model-service-refusals.js";
-
-interface ModelSource {
-  adapter: ModelAdapter;
-  label: string;
-  credentialHarness: string;
-}
-
-type Dependencies = ModelOperationPersistence &
-  Pick<ModelOperationDependencies, "resources" | "warn"> & {
-    client: Pick<DaemonClient, "enqueue" | "cancel">;
-    admission?: (id: string) => JobAdmission | null;
-    quota: () => QuotaRegistry;
-    config?: () => GlobalConfig;
-    registry?: AdapterRegistry;
-    sources?: readonly ModelSource[];
-    /** The store graph's account evidence; only raw models observe substitutions. */
-    unusable: CredentialUnusableLedger;
-    substitutions: ModelSubstitutionLedger;
-    capabilities?: ModelCapabilityLedger;
-    refusals?: PreProgressRefusalLedger;
-    /** Auto reads durable last-served facts. Only Agent and Ask write them. */
-    lastService?: Pick<AccountServiceEvidence, "orders"> | null;
-    migrationGate?: typeof accountsMigrationGate;
-  };
+import type { Dependencies, ModelSource } from "./model-service-dependencies.js";
 
 /** Model transport composition shares account, quota, command, and retention owners
  * with Agents. It never starts an Agent Run or creates another routing ledger. */
@@ -110,6 +74,7 @@ export function createModelServices(deps: Dependencies) {
       reuseCatalog?: boolean;
       excluded?: Set<string>;
       excludedFingerprint?: string | null;
+      requireBoundFallbackOnOutage?: boolean;
       correlatedRetry?: boolean;
       unmarkedOnly?: boolean;
       seen?: { capable: boolean };
@@ -122,6 +87,7 @@ export function createModelServices(deps: Dependencies) {
       const admitted = await measureModelPreparation("admission", () =>
         admitAccount(source, account, model, signal),
       );
+      const admissionCauses = new Set<"auth" | "quota">();
       return selectModelCatalog({
         adapter: source.adapter,
         harnessId: source.credentialHarness,
@@ -136,6 +102,7 @@ export function createModelServices(deps: Dependencies) {
         substitutions: () => substitutions.live(),
         recheck: (profile) => recheck(admitted, model, "text", profile.profile_id),
         ...options,
+        admissionCauses,
         pick: (excluded, refusals) =>
           pickAccount(
             source,
@@ -146,6 +113,7 @@ export function createModelServices(deps: Dependencies) {
             refusals,
             "text",
             options.poolEvents,
+            admissionCauses,
           ),
       });
     });
@@ -198,9 +166,11 @@ export function createModelServices(deps: Dependencies) {
     catalogRefusals: Map<string, ControlProblem>,
     requestKind: QuotaRequestKind = "text",
     poolEvents: ModelRoutingEvidence["poolEvents"] = [],
+    admissionCauses?: Set<"auth" | "quota">,
   ): Promise<CredentialProfile> => {
     const { harnessId, policy, profiles, probe, pinnedProfile } = admitted;
     for (;;) {
+      admissionCauses?.clear();
       const currentQuota = admissionEvidence();
       let profile: CredentialProfile | null;
       try {
@@ -242,6 +212,9 @@ export function createModelServices(deps: Dependencies) {
           nativeCredentialsDisabled: true,
           authPreference: "subscription",
           notePoolApiKeyRoute: () => {},
+          noteKnownPoolCause: (cause) => {
+            admissionCauses?.add(cause);
+          },
           emit: (type, payload) => {
             poolEvents.push({ type, payload });
           },
@@ -327,18 +300,30 @@ export function createModelServices(deps: Dependencies) {
           reuseCatalog: true,
           excluded,
           excludedFingerprint: retry?.binding.fingerprint,
+          requireBoundFallbackOnOutage: true,
           correlatedRetry: retry !== null,
           poolEvents,
           boundHistory: (profileId, fingerprint) =>
             historyBoundTo(request, { profileId, fingerprint }),
         });
       let selected = await select();
-      let binding = capabilities.bind(source.credentialHarness, selected.catalog, request.model);
+      const bindingOf = (row: typeof selected) =>
+        (row.catalogOutage && row.binding) ||
+        capabilities.bind(source.credentialHarness, row.catalog, request.model);
+      let binding = bindingOf(selected);
       signal.throwIfAborted();
       while (
         request.account.mode === "auto" &&
-        !measureModelPreparationSync("reserve", () => capabilities.reserve(binding, operationId))
+        ((selected.catalogOutage && !capabilities.current(binding)) ||
+          !measureModelPreparationSync("reserve", () => capabilities.reserve(binding, operationId)))
       ) {
+        // Reuse only candidates already read before this outage, in their original order.
+        if (selected.nextAfterOutage) {
+          selected = await selected.nextAfterOutage();
+          binding = bindingOf(selected);
+          signal.throwIfAborted();
+          continue;
+        }
         excluded.add(selected.profile.profile_id);
         try {
           selected = await select();
@@ -347,11 +332,15 @@ export function createModelServices(deps: Dependencies) {
             error && typeof error === "object" && "problem" in error ? error.problem : null,
           );
           if (!pool.success || !pool.data.context.poolCause) throw error;
+          // A shared-endpoint outage is a transport fact, not a pool verdict
+          // about unprobed accounts: it ends the operation instead of
+          // silently reusing an account whose read just failed.
+          if (pool.data.context.networkScope === "shared_endpoint") throw error;
           // Use the last eligible account even if another operation owns its probe.
           selected = { ...selected, reason: "marked_fallback" };
           break;
         }
-        binding = capabilities.bind(source.credentialHarness, selected.catalog, request.model);
+        binding = bindingOf(selected);
         signal.throwIfAborted();
       }
       if (capabilities.changed(binding))
@@ -359,7 +348,7 @@ export function createModelServices(deps: Dependencies) {
           "auth_changed",
           "The selected account changed after catalog discovery; try a new operation.",
         );
-      const { profile, catalog } = selected;
+      const { profile, catalog, catalogOutage } = selected;
       let contentRefused = false;
       const release = () => capabilities.release(binding, operationId, !contentRefused);
       signal.addEventListener("abort", release, { once: true });
@@ -436,6 +425,9 @@ export function createModelServices(deps: Dependencies) {
                   routing,
                   dispatched,
                   hasAlternative: async () => {
+                    // A fallback may reach generation using its already-read catalog.
+                    // A later refusal cannot justify another sweep of the failed endpoint.
+                    if (catalogOutage) return { clean: false, capable: false };
                     const seen = { capable: false };
                     try {
                       await resolve(source, { mode: "auto" }, input.model, signal, {

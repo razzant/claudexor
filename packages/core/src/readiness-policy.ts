@@ -8,8 +8,14 @@ type Positive<T> = { key: string; at: number; value: T };
 
 /** Dated admission facts under an exact identity (INV-135). Only physical
  * observations publish. Their start order is independent of the clock used for expiry. */
-export class DatedPositives<T> {
-  private readonly scopes = new Map<string, { latest: number; fact?: Positive<T> }>();
+type Observation<T, R> = {
+  latest: number;
+  fact?: Positive<T>;
+  retirement?: { of: Positive<T>; reason: R };
+};
+
+export class DatedPositives<T, R = never> {
+  private readonly scopes = new Map<string, Observation<T, R>>();
   private sequence = 0;
 
   get(scope: string, key: string | null, reuse = true): T | undefined {
@@ -23,15 +29,41 @@ export class DatedPositives<T> {
     return undefined;
   }
 
+  /** Capture the exact fact before an inconclusive check can take time. A
+   * later result can replace or retire it, but never refresh this witness. */
+  witness(scope: string, key: string | null, maxAgeMs: number) {
+    const fact = this.scopes.get(scope)?.fact;
+    if (!fact || fact.key !== key) return undefined;
+    const isCurrent = () => {
+      const age = Date.now() - fact.at;
+      return this.scopes.get(scope)?.fact === fact && age >= 0 && age < maxAgeMs;
+    };
+    const retirementReason = (): R | undefined => {
+      const retirement = this.scopes.get(scope)?.retirement;
+      const age = Date.now() - fact.at;
+      return retirement?.of === fact && age >= 0 && age < maxAgeMs
+        ? structuredClone(retirement.reason)
+        : undefined;
+    };
+    return isCurrent()
+      ? { value: structuredClone(fact.value), isCurrent, retirementReason }
+      : undefined;
+  }
+
   /** Start a physical observation. Finish with its dated fact, or empty on refusal. */
-  observe(scope: string): (fact?: Positive<T>) => void {
-    const entry = this.scopes.get(scope) ?? { latest: 0 };
+  observe(scope: string): (fact?: Positive<T> | "preserve", reason?: R) => void {
+    const entry: Observation<T, R> = this.scopes.get(scope) ?? { latest: 0 };
     this.scopes.set(scope, entry);
     const order = ++this.sequence;
-    return (fact) => {
+    return (fact, reason) => {
       if (order < entry.latest) return;
       entry.latest = order;
-      entry.fact = fact && structuredClone(fact);
+      const of = entry.fact ?? entry.retirement?.of;
+      entry.retirement =
+        of && reason !== undefined ? { of, reason: structuredClone(reason) } : undefined;
+      // A successful display observation clears a prior refusal without granting
+      // admission or refreshing the time or identity of a positive observation.
+      if (fact !== "preserve") entry.fact = fact && structuredClone(fact);
     };
   }
 

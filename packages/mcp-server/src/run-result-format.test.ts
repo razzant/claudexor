@@ -85,3 +85,118 @@ describe("launch handle mirrors", () => {
     expect(McpRunToolResult.parse(structured).objectResult).toBeNull();
   });
 });
+
+it("mirrors an engine model fallback and the attempt's declared file boundary", () => {
+  const route = {
+    requestedHarness: "cursor",
+    requestedModel: "preferred",
+    harnessId: "cursor",
+    adapterHandoff: true,
+    submittedModel: "alternate",
+    modelFallback: true,
+    observedModel: null,
+    verified: false,
+  };
+  const routeControls = [
+    {
+      harnessId: "cursor",
+      webMode: "off",
+      webMechanism: "tools",
+      browser: false,
+      access: "readonly",
+      accessMechanism: "tool_allowlist",
+      nativeAccess: null,
+      homeScoped: null,
+      nativeSessionStarted: false,
+    },
+  ];
+  const result = { summary: "synthetic", runId: "run-1", route, routeControls };
+  expect(formatRunResult(result)).toContain(
+    "adapter cursor/alternate; reported unknown (fallback model)",
+  );
+  expect(formatRunResult(result)).toContain(
+    "readonly — no OS file boundary declared (prepared; no native start reported)",
+  );
+  expect(McpRunToolResult.parse(structuredRunResult(result))).toMatchObject({
+    route,
+    routeControls,
+  });
+  expect(
+    formatRunResult({
+      ...result,
+      route: { ...route, adapterHandoff: false, modelFallback: null, submittedModel: null },
+    }),
+  ).toContain("adapter not reached");
+});
+
+it("names the route a fallback replaced even without an explicit primary", () => {
+  const auto = {
+    requestedHarness: null,
+    requestedModel: null,
+    harnessId: "claude",
+    adapterHandoff: true,
+    submittedModel: "claude-model",
+    harnessFallback: true,
+    fallbackFromHarness: "codex",
+    modelFallback: false,
+    observedModel: "claude-reported",
+    verified: true,
+  };
+  expect(formatRunResult({ summary: "synthetic", runId: "run-1", route: auto })).toContain(
+    "route: requested auto/default; adapter claude/claude-model; reported claude-reported (fallback harness from codex)",
+  );
+  expect(
+    formatRunResult({
+      route: { ...auto, submittedModel: null, observedModel: null, verified: false },
+    }),
+  ).toContain("adapter claude/default; reported unknown");
+  const both = {
+    ...auto,
+    requestedHarness: "original",
+    requestedModel: "first",
+    fallbackFromHarness: "middle",
+    fallbackFromModel: "third",
+    submittedModel: "fourth",
+    observedModel: null,
+    verified: false,
+  };
+  for (const [modelFallback, label] of [
+    [true, "fallback model from third"],
+    [null, "engine model override from third; same model not proven"],
+  ] as const) {
+    expect(formatRunResult({ route: { ...both, modelFallback } })).toContain(
+      `route: requested original/first; adapter claude/fourth; reported unknown (fallback harness from middle; ${label})`,
+    );
+  }
+  // An override no live row explains is disclosed with the id sent, never as proven.
+  const unproven = {
+    ...auto,
+    harnessFallback: false,
+    fallbackFromHarness: null,
+    modelFallback: null,
+    fallbackFromModel: "chosen",
+  };
+  expect(formatRunResult({ summary: "synthetic", runId: "run-1", route: unproven })).toContain(
+    "adapter claude/claude-model; reported claude-reported (engine model override from chosen; same model not proven)",
+  );
+});
+
+it("does not promote an older daemon's first observation to deciding route evidence", () => {
+  const source = {
+    route: {
+      requestedModel: "first",
+      harnessId: "earlier-lane",
+      observedModel: "lost",
+      verified: true,
+    },
+  };
+  expect(formatRunResult(source)).toContain(
+    "requested unknown/first; adapter handoff unknown; reported unknown",
+  );
+  expect(structuredRunResult(source)["route"]).toEqual({
+    requestedModel: "first",
+    observedModel: null,
+    harnessId: null,
+    verified: false,
+  });
+});

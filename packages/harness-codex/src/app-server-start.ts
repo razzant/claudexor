@@ -4,6 +4,7 @@ import { codexAppServerInput } from "./attachments.js";
 import { asObject, type JsonObject, type CodexAppServerRunInput } from "./app-server-protocol.js";
 import { codexAppServerThreadRequest, codexTurnParams } from "./app-server-session.js";
 import { ownsNotification } from "./app-server-threads.js";
+import { codexAppServerVersion } from "./missing-capability.js";
 
 /** Start under the run's policy and bind the receipt to the root turn, not a child. */
 export async function startCodexTurn(input: {
@@ -70,7 +71,7 @@ export async function startCodexThread(
   });
   // The leading server-built token is authoritative; the parenthesized client version is ours.
   const userAgent = initialized["userAgent"];
-  if (typeof userAgent === "string") observeVersion(/^[^/\s]+\/([^\s]+)/.exec(userAgent)?.[1]);
+  observeVersion(codexAppServerVersion(userAgent));
   await notify("initialized", null);
   const threadResult = await request(...codexAppServerThreadRequest(input.spec, input.effort));
   const threadId = asObject(threadResult["thread"])?.["id"];

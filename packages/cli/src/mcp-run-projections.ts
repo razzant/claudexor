@@ -20,6 +20,8 @@ import {
   projectRunCouncil,
   projectRunFinalMessages,
   projectRunLineage,
+  projectRunRoute,
+  projectRunRouteControls,
   projectRunPrimaryOutput,
   projectRunSpendUsd,
   projectRunControllableSpendUsd,
@@ -31,8 +33,12 @@ export function projectImmediateRunDetail(
   detail: Record<string, unknown> | null,
   expected: ExpectedRunFactsIdentity = {},
 ) {
+  const route = projectRunRoute(detail);
+  const routeControls = projectRunRouteControls(detail);
   return {
     attemptExecution: detail?.["attemptExecution"],
+    ...(route ? { route } : {}),
+    ...(routeControls ? { routeControls } : {}),
     deferredMessage: DeferredMessageProjection.nullable().parse(
       detail?.["deferredMessage"] ?? null,
     ),
@@ -171,8 +177,12 @@ export function projectRecoveryRunDetail(
             ? { lifecycle: status as RunOutcomeFacts["lifecycle"] }
             : {}),
         });
+  const route = projectRunRoute(detail);
+  const routeControls = projectRunRouteControls(detail);
   const base = {
     attemptExecution: detail["attemptExecution"],
+    ...(route ? { route } : {}),
+    ...(routeControls ? { routeControls } : {}),
     runId,
     runDir: typeof summary["runDir"] === "string" ? summary["runDir"] : null,
     status,

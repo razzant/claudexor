@@ -80,6 +80,7 @@ import {
   probeEnv,
 } from "./missing-cli.js";
 export { resolveCodexBin } from "./missing-cli.js";
+export { codexAppServerVersion, missingCodexCapability } from "./missing-capability.js";
 
 export const selectCodexRunAuthRoute = selectStrictAuthRoute;
 

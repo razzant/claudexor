@@ -1019,7 +1019,9 @@ describe("D-17 device-code runner worker", () => {
             if (!line.trim()) continue;
             const frame = JSON.parse(line) as { id?: number; method?: string };
             if (frame.method === "initialize")
-              stdout.write(`${JSON.stringify({ id: frame.id, result: {} })}\n`);
+              stdout.write(
+                `${JSON.stringify({ id: frame.id, result: { userAgent: "codex/0.42.1 (fixture)" } })}\n`,
+              );
             else if (frame.method === "account/login/start")
               stdout.write(
                 `${JSON.stringify({ id: frame.id, error: { code: -32601, message: "method not found" } })}\n`,
@@ -1047,6 +1049,10 @@ describe("D-17 device-code runner worker", () => {
     expect(exit).toBe(1);
     const result = readRunnerResult(spec.resultPath);
     expect(result?.errorCode).toBe("device_auth_unsupported");
+    expect(result?.codexCapabilityMiss).toEqual({
+      method: "account/login/start",
+      version: "0.42.1",
+    });
     expect(result?.commandStarted).toBe(false);
   });
 });

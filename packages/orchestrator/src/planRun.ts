@@ -11,7 +11,7 @@ import { redactSecrets } from "@claudexor/util";
 import { ArtifactStore, type RunPaths } from "@claudexor/artifact-store";
 import { EventLog } from "@claudexor/event-log";
 import { BudgetLedger } from "@claudexor/budget";
-import type { AttemptTelemetry } from "./attemptTelemetry.js";
+import type { TelemetryAttempt } from "./runTelemetryWriter.js";
 import { readOnlyNoSuccessTerminal } from "./attemptFinalize.js";
 import { cancelledResult, writeFailure } from "./runTerminals.js";
 import { requestRefusalFailure } from "./runTerminalResults.js";
@@ -46,7 +46,7 @@ export interface PlanRunDeps {
     runId: string,
     taskId: string,
     mode: ModeKind,
-    attempts: { attemptId: string; harnessId: string; telemetry: AttemptTelemetry }[],
+    attempts: TelemetryAttempt[],
     finalAttemptId: string | null,
   ): void;
   /** The tree the harness executes in (project vs. isolated thread worktree). */
@@ -82,11 +82,7 @@ export async function runCouncilPlan(
 ): Promise<OrchestratorResult> {
   const { input, contract, taskId, runId, store, paths, log, ledger, adapters, roHome } = args;
   const planAttempts: PlanAttemptSummary[] = [];
-  const attemptTelemetries: {
-    attemptId: string;
-    harnessId: string;
-    telemetry: AttemptTelemetry;
-  }[] = [];
+  const attemptTelemetries: TelemetryAttempt[] = [];
   // Distinct pool members, primary first (adapters are already ordered +
   // deduped by resolveCandidateAdapters with n=undefined). Council never
   // duplicates a harness into two members.
@@ -264,6 +260,7 @@ export async function runCouncilPlan(
       attemptId: mergeOutcome.attemptId,
       harnessId: mergeOutcome.harnessId,
       telemetry: mergeOutcome.telemetry,
+      harnessFallbackFrom: null,
     });
   planAttempts.push(plannerAttemptSummary(mergeOutcome));
 
@@ -345,7 +342,7 @@ export function writePlanHarnessFailure(
     log: EventLog;
     ledger: BudgetLedger;
     planAttempts: PlanAttemptSummary[];
-    attemptTelemetries: { attemptId: string; harnessId: string; telemetry: AttemptTelemetry }[];
+    attemptTelemetries: TelemetryAttempt[];
     /** QA-050: preserve a planner's pre-spawn budget denial. */
     budgetDenial?: BudgetDenial | null;
     preservedDrafts?: string[];

@@ -3,7 +3,7 @@
  * trailer an MCP host renders and its structured machine mirror. Kept out of
  * index.ts so the tool wiring stays within the readability ratchet.
  */
-import { acceptedReceiptMetadata } from "@claudexor/schema";
+import { acceptedReceiptMetadata, ControlRouteControl, readDecidingRoute } from "@claudexor/schema";
 
 /**
  * Render a run result for an MCP host: the human-readable summary FIRST, then
@@ -32,6 +32,40 @@ export function formatRunResult(result: unknown): string {
       trailer.push(`jobId: ${r["jobId"]}`);
     if (typeof r["runDir"] === "string" && r["runDir"]) trailer.push(`artifacts: ${r["runDir"]}`);
     if (typeof r["status"] === "string" && r["status"]) trailer.push(`status: ${r["status"]}`);
+    const route = readDecidingRoute(r["route"]);
+    if (route) {
+      const requested = `${route.requestedHarness === undefined ? "unknown" : (route.requestedHarness ?? "auto")}/${route.requestedModel ?? (route.requestedHarness === undefined ? "unknown" : "default")}`;
+      const decided = `${route.harnessId ?? "unknown"}/${route.submittedModel ?? "default"}${route.submittedNativeModel ? ` (sent ${route.submittedNativeModel})` : ""}`;
+      const handoff =
+        route.adapterHandoff === false
+          ? "adapter not reached"
+          : route.adapterHandoff === true
+            ? `adapter ${decided}`
+            : "adapter handoff unknown";
+      // Transitions identify their immediate predecessors, independently of the request.
+      const fromHarness = route.fallbackFromHarness ? ` from ${route.fallbackFromHarness}` : "";
+      const fromModel = route.fallbackFromModel ? ` from ${route.fallbackFromModel}` : "";
+      const changes = [];
+      if (route.harnessFallback === true) changes.push(`fallback harness${fromHarness}`);
+      if (route.modelFallback === true) changes.push(`fallback model${fromModel}`);
+      else if (route.modelFallback === null && route.adapterHandoff === true)
+        changes.push(`engine model override${fromModel}; same model not proven`);
+      const fallback = changes.length ? ` (${changes.join("; ")})` : "";
+      trailer.push(
+        `route: requested ${requested}; ${handoff}; reported ${route.observedModel ?? "unknown"}${fallback}`,
+      );
+    }
+    const controls = ControlRouteControl.array().safeParse(r["routeControls"]).data ?? [];
+    for (const control of controls) {
+      if (control.access !== "readonly" || control.accessMechanism === "fs_sandbox") continue;
+      const boundary =
+        control.accessMechanism === "native_settings"
+          ? "OS file boundary unknown (native settings)"
+          : "no OS file boundary declared";
+      const start = control.nativeSessionStarted ? "" : " (prepared; no native start reported)";
+      const line = `access: ${control.harnessId} readonly — ${boundary}${start}`;
+      if (!trailer.includes(line)) trailer.push(line);
+    }
     const objectResult = r["objectResult"] as Record<string, unknown> | null | undefined;
     if (objectResult?.["patchView"] === "unavailable")
       trailer.push(
@@ -54,6 +88,8 @@ export function formatRunResult(result: unknown): string {
  */
 export function structuredRunResult(result: unknown): Record<string, unknown> {
   const r = (result && typeof result === "object" ? result : {}) as Record<string, unknown>;
+  const route = readDecidingRoute(r["route"]);
+  const routeControls = ControlRouteControl.array().safeParse(r["routeControls"]).data;
   let summary = typeof result === "string" ? result.trim() : "";
   for (const key of ["summary", "answer", "text"]) {
     const v = r[key];
@@ -62,6 +98,8 @@ export function structuredRunResult(result: unknown): Record<string, unknown> {
   return {
     ...acceptedReceiptMetadata(r),
     ...(Array.isArray(r["attemptExecution"]) ? { attemptExecution: r["attemptExecution"] } : {}),
+    ...(route ? { route } : {}),
+    ...(routeControls ? { routeControls } : {}),
     summary,
     runId: typeof r["runId"] === "string" && r["runId"] ? r["runId"] : null,
     jobId: typeof r["jobId"] === "string" && r["jobId"] ? r["jobId"] : null,

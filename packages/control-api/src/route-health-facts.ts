@@ -58,7 +58,7 @@ export function routeHealthFactsOf(record: DaemonRunRecord): RouteHealthFacts {
         })
       : null);
   return {
-    route: controlRoute(telemetry, params),
+    route: controlRoute(telemetry, params, failure?.attemptId),
     failure,
     primaryHarness:
       typeof params["primaryHarness"] === "string" ? params["primaryHarness"] : undefined,

@@ -15,10 +15,11 @@ import {
 import { paramsRecord, type DaemonFacadeClient } from "./run-record.js";
 
 /** What a continuation needs to find its carrier and workspace: the work's
- * kind, project and execution tree, harness and model, plus the native
- * prompt-cache lifetime the predecessor's sessions were started under. Nothing
- * else is inherited implicitly. Either explicit key replaces its whole related
- * group. */
+ * kind, project and execution tree, harness and model, the strict-model routing
+ * prohibition, plus the native prompt-cache lifetime the predecessor's sessions
+ * were started under. Nothing else is inherited implicitly. Either explicit key
+ * replaces its whole related group; an explicit `strictModel: false` opts the
+ * successor out of the predecessor's strict routing. */
 const INHERITED_GROUPS = [
   ["mode"],
   ["scope"],
@@ -26,6 +27,7 @@ const INHERITED_GROUPS = [
   ["harnesses", "primaryHarness"],
   ["model", "models"],
   ["promptCacheTtl"],
+  ["strictModel"],
 ] as const;
 /** The same groups as one key list, for reads that disclose inherited values. */
 export const CONTINUATION_INHERITED_KEYS: readonly string[] = INHERITED_GROUPS.flat();

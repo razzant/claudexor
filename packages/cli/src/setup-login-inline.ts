@@ -169,9 +169,7 @@ export async function streamDurableLogin(
         const nextAction = terminalLoginFallback(job);
         if (opts.fallback && nextAction) {
           const fallbackLabel = nextAction.profileId ? `codex/${nextAction.profileId}` : "codex";
-          print(
-            `${fallbackLabel} login not_supported (device_auth_unsupported): this codex build has no in-app device-code sign-in.`,
-          );
+          print(`${fallbackLabel} login not_supported (device_auth_unsupported): ${job.message}`);
           const yes = await promptYesNo(
             "Start the legacy Terminal (browser-redirect) sign-in now? [y/N] ",
           );

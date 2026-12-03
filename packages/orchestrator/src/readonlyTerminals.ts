@@ -2,7 +2,7 @@ import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { BudgetLedger } from "@claudexor/budget";
 import type { EventLog } from "@claudexor/event-log";
-import { makeOutcomeFacts, type ModeKind } from "@claudexor/schema";
+import { makeOutcomeFacts, type ModeKind, type FallbackReason } from "@claudexor/schema";
 import type { OrchestratorResult } from "./orchestrator.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import {
@@ -39,6 +39,7 @@ export interface ReadonlyAttempt extends ContinuityTerminalFacts {
    * belongs in the denominator/omissions but never ran the harness, so the
    * all-denied terminal still routes through the QA-050 budget classifier. */
   budgetDenied?: boolean;
+  askRefusalReason?: FallbackReason;
   /** A5: the typed refusal (exhausted credential pool / spent window) this
    * attempt died on, so the chain terminal can speak it machine-readably. */
   declaredFailure?: ReturnType<typeof declaredFailure>;
@@ -61,12 +62,14 @@ interface ReadonlyTerminalContext {
 
 /** A read-only chain with no successful attempt (QA-036/QA-050/A5). */
 export function readOnlyChainFailureResult(
-  input: ReadonlyTerminalContext & { fallbackOpen: boolean },
+  input: ReadonlyTerminalContext & {
+    fallbackReason: FallbackReason | null;
+  },
 ): OrchestratorResult {
   const { store, paths, log, runId, taskId, mode, ledger, attempts, attemptTelemetries } = input;
   const { budgetStopped, budgetDenial } = input;
   const last = attempts[attempts.length - 1];
-  const webBlocked = attempts.some((a) => a.status === "blocked");
+  const webBlocked = !last?.askRefusalReason && attempts.some((a) => a.status === "blocked");
   // QA-050: a budget refusal is a BUDGET failure, not a harness one — route
   // it through the shared classifier so phase/category/code/route and the
   // remediation are budget-typed (never auth/setup) across every mode.
@@ -84,11 +87,11 @@ export function readOnlyChainFailureResult(
       (budgetStopped ? "budget exhausted before any attempt" : "harness failed"),
     attempts,
   );
-  if (input.fallbackOpen || webBlocked) {
+  if (input.fallbackReason || webBlocked) {
     log.emit("route.fallback.exhausted", {
       harness_id: last?.harnessId ?? null,
       attempt_id: last?.attemptId ?? null,
-      reason: "web_evidence_unsatisfied",
+      reason: input.fallbackReason ?? "web_evidence_unsatisfied",
       error: singleError,
     });
   }
@@ -126,11 +129,12 @@ export function readOnlyChainFailureResult(
       resetsAt: roDeclared?.resetsAt ?? null,
       requestRefusal: roDeclared?.requestRefusal,
       quotaRefusal: roDeclared?.quotaRefusal,
+      credentialReadiness: roDeclared?.credentialReadiness,
       vendorFailure: vendor,
       poolAttempts,
       nextActions: interruption
         ? interruptionNextActions(interruption)
-        : harnessFailureNextActions(roCategory),
+        : (roDeclared?.nextActions ?? harnessFailureNextActions(roCategory)),
     });
   }
   // QA-036: re-check the DELIVERABLE through the shared finalizer helper —

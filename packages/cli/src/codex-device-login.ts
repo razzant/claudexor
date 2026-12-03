@@ -1,3 +1,4 @@
+import { codexAppServerVersion } from "@claudexor/harness-codex";
 /**
  * D-17 Ф4 primary codex login flow: typed device-code auth over the official
  * codex app-server, with NO Terminal handoff.
@@ -86,6 +87,8 @@ export type DeviceLoginStart =
        * `device_auth_unsupported` result so the daemon demotes to the legacy
        * Terminal fallback — no stdout regex. */
       kind: "not_supported";
+      method: "initialize" | "account/login/start";
+      version?: string;
       detail: string;
     };
 
@@ -176,10 +179,18 @@ export async function startCodexDeviceLogin(
       connection.send({ id, method, params });
     });
 
-  await request(1, "initialize", {
+  const initialized = await request(1, "initialize", {
     clientInfo: { name: "claudexor", version: "2" },
     capabilities: {},
   });
+  if (initialized.error) {
+    if (initialized.error.code === METHOD_NOT_FOUND) {
+      return { kind: "not_supported", method: "initialize", detail: "method not found" };
+    }
+    throw new Error(
+      `codex app-server refused initialize: ${initialized.error.message ?? "unknown error"}`,
+    );
+  }
   connection.send({ method: "initialized", params: null });
 
   // Register a completion BUFFER before sending account/login/start. A
@@ -196,6 +207,9 @@ export async function startCodexDeviceLogin(
   };
   notificationHandlers.add(bufferHandler);
 
+  const version = codexAppServerVersion(
+    (initialized.result as { userAgent?: unknown } | undefined)?.userAgent,
+  );
   const startFrame = await request(2, "account/login/start", { type: flow });
   // No `await` runs between here and where the real completion handler replaces
   // the buffer below, so no notification can arrive unbuffered/unhandled in the
@@ -205,6 +219,8 @@ export async function startCodexDeviceLogin(
     if (startFrame.error.code === METHOD_NOT_FOUND) {
       return {
         kind: "not_supported",
+        method: "account/login/start",
+        ...(version === undefined ? {} : { version }),
         detail:
           startFrame.error.message ??
           "codex app-server does not expose account/login/start (typed device-code auth)",
