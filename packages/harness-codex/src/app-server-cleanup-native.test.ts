@@ -48,10 +48,13 @@ function holdPlan(dir: string) {
   return { ...plan, path: at("plan.json") };
 }
 
-async function nativeCodexEvents(text: string, options: NativeCase = {}): Promise<HarnessEvent[]> {
+async function nativeCodexEvents(
+  text: string,
+  options: NativeCase = {},
+  pids = new Set<number>(),
+): Promise<HarnessEvent[]> {
   const { cancel = false, wrapper = false, survivor, lateError } = options;
   const abort = new AbortController();
-  const pids = new Set<number>();
   const observed: HarnessEvent[] = [];
   const dir = options.hold ? mkdtempSync(join(tmpdir(), "cx-native-hold-")) : undefined;
   const plan = dir ? holdPlan(dir) : undefined;
@@ -234,17 +237,23 @@ describe("native process Codex cleanup (no vendor credentials)", () => {
     30000,
   );
   it("fails a malformed final frame at natural EOF", async () => {
-    const events = await nativeCodexEvents('{"verdict":"PASS"}', { lateError: "malformed" });
+    const pids = new Set<number>();
+    const events = await nativeCodexEvents('{"verdict":"PASS"}', { lateError: "malformed" }, pids);
     expect(events.some((e) => e.final)).toBe(false);
     const error = events.find((e) => e.type === "error");
+    const completed = events.at(-1);
+    expect(completed?.type).toBe("completed");
     expect(error?.payload?.["code"]).toBe("codex_app_server_failure");
     expect(error?.error).toMatch(/Invalid Codex app-server frame/);
-    const proof = { survivors: [], unresolved: [{ reason: WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE }] };
-    expect(error?.payload?.["termination_unconfirmed"]).toMatchObject(proof);
-    expect(events.at(-1)?.payload).toMatchObject({
-      code: "codex_app_server_failure",
-      termination_unconfirmed: proof,
-    });
+    // The unwrapped peer reports its own PID on stderr, independently of the reaper.
+    const [pgid] = pids;
+    const proof = {
+      survivors: [],
+      unresolved: [{ pgid, reason: WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE }],
+    };
+    expect(error?.payload?.["termination_unconfirmed"]).toEqual(proof);
+    expect(completed?.payload?.["code"]).toBe("codex_app_server_failure");
+    expect(completed?.payload?.["termination_unconfirmed"]).toEqual(proof);
   }, 30000);
   it("drops a partial frame an inheriting descendant holds past the post-exit drain", async () => {
     // The same kind of unterminated bytes as above, but the pipe never reaches
