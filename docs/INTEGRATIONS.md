@@ -1877,6 +1877,44 @@ Codex mapping below uses the same generic interaction contract as other
 interactive harnesses; timer controls are likewise independent of the
 controller and worker model.
 
+#### Codex native context window
+
+For a managed Codex app-server login (named or in the engine's default store),
+Claudexor requests the longer window when
+the effective configuration has no explicit `model_context_window` and the
+same native CLI announces a larger maximum for the exact model. One bounded
+`codex debug models` uses the run's binary, scoped login home, environment and
+working directory. That catalog is a capability signal, not account entitlement.
+A fresh start with no configured model uses a unique default from a complete
+native `model/list` reply, without changing which model the CLI chooses. On
+resume, both the explicit model and a matching saved OpenAI provider are needed;
+the provider check does not fetch turns. Unsupported or ambiguous discovery
+(including a legacy config reply with a separately selected profile) leaves
+native defaults in place, as do custom providers and catalog overrides. A
+`model_providers.openai.model_catalog_url` override counts even when the provider
+is still named `openai`. If the optional catalog closes on Windows and only
+whole-tree proof is unavailable, the run keeps the native default and records
+that limitation. An observed survivor or an unconfirmed catalog that returned
+before the direct child closed prevents thread dispatch. Stop is not reported as
+clean if teardown is unconfirmed; a Windows proof limitation during cleanup
+does not replace an already-reported approval refusal or malformed frame.
+Claudexor does not set an auto-compaction threshold. Codex can derive one from
+its window when no explicit limit applies; the window receipt does not measure it.
+
+`claudexor inspect <run-id>` displays the raw override sent and the usable
+window observed in the current root turn separately. `inspect --json` and the
+`final/telemetry.yaml` run artifact expose `attempts[].native_context_window`
+(under `telemetry` in the JSON command): `requested_tokens: null` means no
+override write or matching RPC reply was confirmed. `observed_tokens: null`
+means the current root turn did not report a usable window. A new root turn
+starts with no observation. Stop and failure retain the latest root receipt,
+including an observation read during Stop cleanup. These facts are in the CLI
+and artifact, not new fields in the Control API/MCP typed terminal reply.
+When `inspect` lists only the candidate attempts, open the review attempt's
+per-reviewer `raw-normalized-stream.jsonl` (`<NN>-<harness-id>/` under its
+reviewer artifact directory). The Codex reviewer's normalized events carry its
+own `native_context_window` when reported; the candidate's receipt is separate.
+
 #### Codex native approvals
 
 The Codex app-server transport relays `item/fileChange/requestApproval` and
@@ -3023,9 +3061,10 @@ arrives while the settled thread is read, and one that arrives while the process
 stops. After an explicit Stop the Ask, Agent and Plan attempts keep reading the
 cancelled stream, and then close it, within the inactivity watchdog's one
 existing cleanup deadline, counted from their next read after Stop; what arrives
-then, warnings included, is stored as evidence only: it is not published to live
-observers and never becomes the cancelled attempt's final answer, telemetry or
-tool-error verdict. Recorded assistant text can still appear in the diagnostic
+then, warnings included, is evidence: it is not published to live observers and
+cannot change the final answer or tool-error verdict. The only attempt telemetry
+updated from this drain is `attempts[].native_context_window`. Recorded assistant
+text can still appear in the diagnostic
 `final/retained-output.md` used by continuation; it does not make the run successful
 or label individual blocks as received after Stop. A directory-mode attempt still
 collects the typed file paths those late events name, so a file already written

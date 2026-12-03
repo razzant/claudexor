@@ -1280,12 +1280,16 @@ describe("Codex app-server transport", () => {
 
     expect(events.filter((event) => event.type === "completed")).toHaveLength(1);
     expect(events.some((event) => event.final)).toBe(false);
-    expect(events).toContainEqual(
-      expect.objectContaining({ type: "error", payload: { code: "codex_control_loss" } }),
-    );
+    expect(events.find((event) => event.type === "error")?.payload).toEqual({
+      code: "codex_control_loss",
+      termination_unconfirmed: { survivors: [43], unresolved: [] },
+    });
     expect(events.at(-1)).toMatchObject({
       type: "completed",
-      payload: { code: "codex_control_loss", termination_unconfirmed: { survivors: [43] } },
+      payload: {
+        code: "codex_control_loss",
+        termination_unconfirmed: { survivors: [43], unresolved: [] },
+      },
     });
   });
 

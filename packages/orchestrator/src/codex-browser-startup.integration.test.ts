@@ -65,6 +65,8 @@ function codexWithBrowser(outcome?: Outcome) {
         const reply = (result: Frame): Frame => ({ id, result });
         const turn = { threadId: THREAD, turnId: "turn-1" };
         if (method === "initialize") push(reply({}));
+        else if (method === "config/read")
+          push({ id, error: { code: -32601, message: "unknown method" } });
         else if (method === "thread/start") {
           push(reply({ thread: { id: THREAD } }), browser("starting"));
           if (outcome)
@@ -162,8 +164,9 @@ async function browserRun(opts: {
         },
       ]),
     // The adapter's own controller and spec; a test only removes channels.
-    runAppServer: (input) =>
-      runCodexAppServer({
+    runAppServer: (input) => {
+      expect(input.managedSubscription).toBe(true);
+      return runCodexAppServer({
         ...input,
         spawn: peer.spawn,
         pollIntervalMs: 5,
@@ -174,7 +177,8 @@ async function browserRun(opts: {
         ...(channels === "both" || channels === "abort_signal"
           ? {}
           : { spec: { ...input.spec, extra: { ...input.spec.extra, abortSignal: undefined } } }),
-      }),
+      });
+    },
   });
   const snapshots: QuotaSnapshot[] = [
     {

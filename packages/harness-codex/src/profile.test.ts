@@ -6,6 +6,7 @@ import type { CliRunLoopOptions } from "@claudexor/core";
 import { createCodexAdapter } from "./index.js";
 import { canonicalCodexProfileHome } from "./profile.js";
 import { defaultNativeCodexHome, probeLogin } from "./auth.js";
+import type { CodexAppServerRunInput } from "./app-server-run.js";
 
 function spec(over: Partial<HarnessRunSpec> = {}): HarnessRunSpec {
   return {
@@ -275,51 +276,63 @@ describe("Codex strict profile routing (INV-135)", () => {
     expect(reads).toEqual([]);
   });
 
-  it("api_key profile seeds a scoped auth.json from exactly the namespaced secret", async () => {
-    let runEnv: Record<string, string | null | undefined> | undefined;
-    const reads: string[] = [];
-    const adapter = createCodexAdapter({
-      detectVersion: async () => "codex 0.1-test",
-      ...NO_EFFORT_PROBE,
-      probeLogin: async () => {
-        throw new Error("no native probe for a key profile");
-      },
-      codexApiKey: () => {
-        throw new Error("default key ladder must not run under a profile");
-      },
-      resolveProfileSecret: (ref) => {
-        reads.push(ref);
-        return ref === "openai:acc2" ? "sk-profile-key" : null;
-      },
-      runCliHarness: async function* (options: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        runEnv = options.env;
-        yield { type: "completed", session_id: "s1", ts: new Date().toISOString() };
-      },
-    });
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(
-      spec({
-        credential_profile: profile({
-          credential_kind: "api_key",
-          isolation_locator: null,
-          secret_ref: "openai:acc2",
+  it.each([false, true])(
+    "api_key profile seeds a scoped auth.json from its own secret (app-server=%s)",
+    async (appServer) => {
+      let runEnv: Record<string, string | null | undefined> | undefined;
+      const reads: string[] = [];
+      const adapter = createCodexAdapter({
+        detectVersion: async () => "codex 0.1-test",
+        ...NO_EFFORT_PROBE,
+        probeLogin: async () => {
+          throw new Error("no native probe for a key profile");
+        },
+        codexApiKey: () => {
+          throw new Error("default key ladder must not run under a profile");
+        },
+        resolveProfileSecret: (ref) => {
+          reads.push(ref);
+          return ref === "openai:acc2" ? "sk-profile-key" : null;
+        },
+        ...(appServer
+          ? {
+              async *runAppServer(input: CodexAppServerRunInput): AsyncGenerator<HarnessEvent> {
+                expect(input.managedSubscription).toBe(false);
+                runEnv = input.env;
+                yield { type: "completed", session_id: "s1", ts: new Date().toISOString() };
+              },
+            }
+          : {}),
+        runCliHarness: async function* (options: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
+          runEnv = options.env;
+          yield { type: "completed", session_id: "s1", ts: new Date().toISOString() };
+        },
+      });
+      const events: HarnessEvent[] = [];
+      for await (const ev of adapter.run(
+        spec({
+          credential_profile: profile({
+            credential_kind: "api_key",
+            isolation_locator: null,
+            secret_ref: "openai:acc2",
+          }),
         }),
-      }),
-    ))
-      events.push(ev);
-    expect(events.some((e) => e.type === "error")).toBe(false);
-    expect(reads).toEqual(["openai:acc2"]);
-    const home = runEnv?.CODEX_HOME;
-    expect(typeof home).toBe("string");
-    if (typeof home === "string") {
-      expect(home).not.toBe(defaultNativeCodexHome());
-      // The scoped auth home rides the daemon's orphan-temp sweep allowlist
-      // (claudexor-ro-*), so a leak on crash is eventually reclaimed
-      // (round-21 #3).
-      expect(home).toContain("claudexor-ro-codex-auth-");
-      dirs.push(home);
-    }
-  });
+      ))
+        events.push(ev);
+      expect(events.some((e) => e.type === "error")).toBe(false);
+      expect(reads).toEqual(["openai:acc2"]);
+      const home = runEnv?.CODEX_HOME;
+      expect(typeof home).toBe("string");
+      if (typeof home === "string") {
+        expect(home).not.toBe(defaultNativeCodexHome());
+        // The scoped auth home rides the daemon's orphan-temp sweep allowlist
+        // (claudexor-ro-*), so a leak on crash is eventually reclaimed
+        // (round-21 #3).
+        expect(home).toContain("claudexor-ro-codex-auth-");
+        dirs.push(home);
+      }
+    },
+  );
 });
 
 describe("Codex config-dir readiness edges (round-20 contract)", () => {

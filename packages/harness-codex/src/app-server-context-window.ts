@@ -1,0 +1,203 @@
+import { spawnProcess } from "@claudexor/core";
+import type { HarnessEvent } from "@claudexor/schema";
+import { nowIso } from "@claudexor/util";
+import { asObject, type CodexAppServerRunInput, type JsonObject } from "./app-server-protocol.js";
+import type { CodexCleanupEvidence } from "./app-server-threads.js";
+
+const CONFIG_READ_MS = 1_500;
+const CATALOG_READ_MS = 5_000;
+const CATALOG_BYTES = 4 * 1024 * 1024;
+
+type Request = (method: string, params: JsonObject, taint?: boolean) => Promise<JsonObject>;
+
+export function contextWindowTokens(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+async function probe(
+  request: Request,
+  method: string,
+  params: JsonObject,
+): Promise<JsonObject | null> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      request(method, params, false),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), CONFIG_READ_MS);
+      }),
+    ]);
+  } catch {
+    return null; // Optional discovery must not taint or disclose the normal run.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readNativeCatalog(
+  input: CodexAppServerRunInput,
+  signal: AbortSignal,
+  unconfirmed: (event: CodexCleanupEvidence) => void,
+): Promise<unknown> {
+  // Let Codex own authenticated freshness/identity and native defaults. No browser,
+  // model turn, direct HTTP, copied personal configuration, or printed vendor output.
+  const lines: string[] = [];
+  let bytes = 0;
+  let complete = false;
+  let cleanupUnconfirmed = false;
+  const reportCleanup = (evidence: CodexCleanupEvidence) => {
+    cleanupUnconfirmed = true;
+    unconfirmed(evidence);
+  };
+  const oversized = new AbortController();
+  for await (const ev of (input.spawn ?? spawnProcess)(
+    input.bin,
+    [...input.args, "debug", "models"],
+    {
+      cwd: input.spec.cwd,
+      env: input.env,
+      inheritEnv: input.spec.env_inheritance,
+      abortSignal: AbortSignal.any([signal, oversized.signal]),
+      timeoutMs: CATALOG_READ_MS,
+      allowUnconfirmedReadEnd: true,
+      stdoutFraming: "lf",
+      streamLimits: { stdoutFrameBytes: CATALOG_BYTES, queuedFrames: 1, stderrBytes: 8_192 },
+      onTerminationUnconfirmed: reportCleanup,
+    },
+  )) {
+    if (ev.type === "termination_unconfirmed") reportCleanup(ev);
+    if (ev.type === "stdout" && !oversized.signal.aborted) {
+      bytes += Buffer.byteLength(ev.line) + 1;
+      if (bytes > CATALOG_BYTES) oversized.abort();
+      else lines.push(ev.line);
+    }
+    if (ev.type === "exit")
+      complete = ev.code === 0 && ev.signal === null && ev.drain !== "truncated";
+  }
+  return complete && !cleanupUnconfirmed && !signal.aborted && !oversized.signal.aborted
+    ? JSON.parse(lines.join("\n"))
+    : null;
+}
+
+/** Use only an unambiguous exact slug from the same native binary/profile/cwd. */
+export async function codexDefaultContextWindow(
+  input: CodexAppServerRunInput,
+  request: Request,
+  signal: AbortSignal,
+  live: () => boolean,
+  unconfirmed: (event: CodexCleanupEvidence) => void,
+): Promise<number | null> {
+  const { spec, env } = input;
+  if (!input.managedSubscription || !env["CODEX_HOME"] || !live()) return null;
+  // Reading the current config tells us nothing about the saved model of a model-less resume.
+  if (spec.resume_session_id && !spec.model_hint) return null;
+  const config = asObject(
+    (
+      await probe(request, "config/read", {
+        cwd: spec.cwd,
+        includeLayers: false,
+      })
+    )?.["config"],
+  );
+  if (!config || !live() || config["model_context_window"] !== null) return null;
+  // Legacy config/read reports the selected profile separately from the top-level
+  // model and provider. Leave the merge to Codex rather than guessing its result.
+  if (config["profile"] != null) return null;
+  const provider = config["model_provider"];
+  if (provider !== null && provider !== "openai") return null;
+  // The built-in provider ID survives an explicit catalog URL override.
+  const openaiProvider = asObject(asObject(config["model_providers"])?.["openai"]);
+  if (config["model_catalog_json"] != null || openaiProvider?.["model_catalog_url"] != null)
+    return null;
+  if (spec.resume_session_id) {
+    // Confirm the persisted provider without loading turns. Resume may retain it
+    // even when supplied a new model, so the effective cwd config alone is not proof.
+    const result = await probe(request, "thread/read", {
+      threadId: spec.resume_session_id,
+      includeTurns: false,
+    });
+    const thread = asObject(result?.["thread"]);
+    if (thread?.["id"] !== spec.resume_session_id || thread["modelProvider"] !== "openai")
+      return null;
+  }
+  let model = spec.model_hint ?? config["model"];
+  if (model === null && live()) {
+    const reply = await probe(request, "model/list", {});
+    const data = reply?.["data"];
+    if (reply?.["nextCursor"] !== null || !Array.isArray(data)) return null;
+    const rows = data.map(asObject);
+    if (rows.some((row) => typeof row?.["isDefault"] !== "boolean")) return null;
+    const defaults = rows.filter((row) => row?.["isDefault"] === true);
+    if (defaults.length !== 1) return null;
+    model = defaults[0]?.["model"];
+  }
+  if (typeof model !== "string" || !model.trim() || !live()) return null;
+  try {
+    const rows = asObject(await readNativeCatalog(input, signal, unconfirmed))?.["models"];
+    if (!Array.isArray(rows) || !live()) return null;
+    const matches = rows.map(asObject).filter((row) => row?.["slug"] === model);
+    if (matches.length !== 1) return null;
+    const ordinary = contextWindowTokens(matches[0]?.["context_window"]);
+    const maximum = contextWindowTokens(matches[0]?.["max_context_window"]);
+    return ordinary !== null && maximum !== null && maximum > ordinary ? maximum : null;
+  } catch {
+    return null; // An older CLI, failed catalog read or unrecognized reply changes nothing.
+  }
+}
+
+/** Window evidence for the root turn selected by the run loop. */
+export class CodexContextWindow {
+  requested: number | null = null;
+  private observed: number | null = null;
+  // The arrival reader can advance past several turns before the stream drains.
+  private readonly updates = new WeakMap<
+    JsonObject,
+    NonNullable<HarnessEvent["native_context_window"]>
+  >();
+
+  start(event: HarnessEvent): HarnessEvent {
+    return {
+      ...event,
+      native_context_window: { requested_tokens: this.requested, observed_tokens: null },
+    };
+  }
+
+  reset(notification: JsonObject): void {
+    if (this.observed === null) return;
+    this.observed = null;
+    this.updates.set(notification, this.receipt());
+  }
+
+  recordUsage(
+    notification: JsonObject,
+    params: JsonObject | null,
+    root: string | null,
+    turn: string,
+  ): void {
+    if (!root || !turn || params?.["threadId"] !== root || params["turnId"] !== turn) return;
+    const value = contextWindowTokens(asObject(params["tokenUsage"])?.["modelContextWindow"]);
+    if (value === null || value === this.observed) return;
+    this.observed = value;
+    this.updates.set(notification, this.receipt());
+  }
+
+  status(notification: JsonObject, session_id: string): HarnessEvent | undefined {
+    const receipt = this.updates.get(notification);
+    return (
+      receipt && {
+        type: "status",
+        session_id,
+        ts: nowIso(),
+        payload: { buffered: true },
+        native_context_window: receipt,
+      }
+    );
+  }
+
+  receipt(): NonNullable<HarnessEvent["native_context_window"]> {
+    return {
+      requested_tokens: this.requested,
+      observed_tokens: this.observed,
+    };
+  }
+}

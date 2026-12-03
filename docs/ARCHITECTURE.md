@@ -1066,6 +1066,16 @@ terminal exists. Native thread/turn ids are control handles, not durable engine
 truth; the engine store remains authoritative. Stop pauses an active goal,
 interrupts the exact stored turn id, terminates only background terminals whose
 item ids were observed in that run, verifies quiescence, then reaps app-server.
+The managed Codex app-server preamble uses an optional `config/read` for the
+effective window override, followed by a bounded, same-environment native catalog
+read for the selected model (`app-server-context-window.ts`). The thread RPC
+owns the raw override, with a write or reply as evidence. The root lifecycle
+owns the turn; numeric `modelContextWindow` requires both explicit IDs. The
+adapter carries that receipt into the
+attempt's `final/telemetry.yaml` and CLI inspect. Native retries clear the prior
+receipt; API/MCP result shapes do not change. See [Codex native context
+window](INTEGRATIONS.md#codex-native-context-window).
+
 Finality belongs to the ROOT thread (`app-server-threads.ts`): Codex may spawn
 native sub-agents whose threads emit their own `turn/started`, items, token
 usage and `turn/completed` on the same stdio stream, so a notification is the
@@ -1378,6 +1388,10 @@ for a new console is outside it. The Windows tree kill is
 needs no process group; the child also joins libuv's kill-on-close Job, so it
 normally ends with the daemon process. Its descendants never join that Job: they
 end through the harness itself or the tree kill.
+Ordinary capture, including deterministic gates, still waits for `close`.
+Only the optional Codex catalog can end its I/O when the bounded reap reaches
+an unconfirmed direct child. This reports uncertainty without an exit event;
+the launch's registration and close handle still belong to the actual `close`.
 A consumer passes `windowsConsole: "none"` to keep `DETACHED_PROCESS` and no
 console at all: agy does so for its runs and `--version` probe, because its
 print mode treats an openable `CONIN$` as interactive, and console programs an
@@ -8917,8 +8931,8 @@ whole window remains indistinguishable from a hang and is killed. An explicit
 Stop reuses the timeout's bounded drain: from the attempt's next read after
 Stop, Ask, Agent and Plan read what the cancelled stream still reports and then
 close the source, both within one cleanup deadline, not one each. What they read
-then is stored as evidence only and is not published to live observers, even
-when the observer callback for the same message is what pressed Stop. Directory
+then stays as evidence, including `attempts[].native_context_window`; it is not
+published to live observers, even when their callback pressed Stop. Directory
 attempts still collect the typed file paths those late events name, so files
 written before Stop remain in the captured result; a Git attempt needs no such
 list, because its capture reads the whole tree into the usual object result

@@ -23,6 +23,19 @@ function fresh() {
   return createAttemptTelemetry("auto", false);
 }
 
+it("retains the two native context numbers and clears the receipt before a retry starts", () => {
+  const t = fresh();
+  const first = { requested_tokens: 872_000, observed_tokens: 828_400 };
+  observeAttemptTelemetry(t, ev({ type: "completed", native_context_window: first }));
+  expect(attemptTelemetryRecord("a01", "codex", t).native_context_window).toEqual(first);
+
+  beginNativeRetry(t);
+  expect(attemptTelemetryRecord("a01", "codex", t).native_context_window).toBeUndefined();
+  const next = { requested_tokens: 500_000, observed_tokens: null };
+  observeAttemptTelemetry(t, ev({ type: "completed", native_context_window: next }));
+  expect(attemptTelemetryRecord("a01", "codex", t).native_context_window).toEqual(next);
+});
+
 describe("transient failure taxonomy (GH #31)", () => {
   it("classifies a typed transient timeout as timeout (retryable)", () => {
     const t = fresh();

@@ -97,9 +97,9 @@ export interface AttemptTelemetry
     routes.RouteControlsTelemetry {
   requestRefusal?: HarnessRequestRefusal;
   effortResolution?: EffortResolution;
-  /** #147: the size of the last raw-api request a try prepared, receipted just
-   * before its POST (one per try; the last wins). */
+  /** Last raw request-size receipt before dispatch (#147). */
   rawContext?: RawContextReceipt;
+  nativeContextWindow?: HarnessEvent["native_context_window"];
   requestRequirements: RequestRequirementResolution[];
   toolErrors: ToolErrorRecord[];
   /** tool_result events without a status field: never silently treated as ok. */
@@ -115,14 +115,12 @@ export interface AttemptTelemetry
   authSource: AuthSourceKind | null;
   /** Effective profile, last-wins across credential rotation (INV-135). */
   profileId: string | null;
-  /** Model hint the engine SENT this attempt (requested side; observedModel is
-   * the disclosed side of the model x route truth). */
+  /** Sent model hint, distinct from observedModel. */
   requestedModel: string | null;
   /** Adapter-declared transients, classified into the GH #31 taxonomy the retry policy gates on. */
   transientFailures: TransientFailureObservation[];
   transientRetries: number; // same-profile transient retries that actually RAN (observed)
-  /** #414: the vendor's own typed failure of this attempt's current try, set by
-   * its completion with or without exit evidence; reset per try (A3). */
+  /** #414: typed vendor failure from the current try; reset per try. */
   vendorFailure: VendorFailureEvidence | null;
   /** TYPED vendor rate-limit signals seen this attempt (W5.4): the rotation predicate's input. */
   rateLimits: { retryDelayMs: number | null; resetsAt: string | null }[];
@@ -255,8 +253,10 @@ export function browserUnused(t: AttemptTelemetry): boolean {
   return t.browser.requested && !t.browser.attempted && t.web.satisfied;
 }
 
-/** Observe typed adapter evidence, never payload strings or tool-name heuristics. */
-export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): void {
+/** Observe typed evidence; on Stop drain only the adapter's context receipt. */
+export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, stopped = false) {
+  if (ev.native_context_window) t.nativeContextWindow = ev.native_context_window;
+  if (stopped) return;
   if (ev.type === "error" && ev.request_refusal) t.requestRefusal = ev.request_refusal;
   observeProcessing(t, ev);
   observePromptCacheTtl(t, ev);
@@ -269,9 +269,8 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent): 
   // Delegation belt readiness (QA-024): normalized startup/error events carry
   // typed MCP server statuses. Read THAT server's status as first-class truth;
   // a failed belt must never launder into a native-subagent success.
-  if (t.delegationBelt.requested && Array.isArray(ev.payload?.["mcp_servers"])) {
+  if (t.delegationBelt.requested && Array.isArray(ev.payload?.["mcp_servers"]))
     belt.observeBeltStartup(t, ev);
-  }
   // Exact adapter-neutral evidence distinguishes the belt from a native subagent;
   // recovery uses matching ids when both exist, else legacy tool+kind+target.
   const beltToolEvent =
@@ -645,6 +644,7 @@ export function attemptTelemetryRecord(
     effort_resolution: t.effortResolution,
     request_refusal: t.requestRefusal,
     raw_context: t.rawContext,
+    native_context_window: t.nativeContextWindow,
     processing: t.processing,
     processing_cost_basis: t.processingCostBasis,
     prompt_cache_ttl: t.promptCacheTtl,

@@ -46,7 +46,7 @@ import {
 } from "@claudexor/schema";
 import { applyCheckRefusal, deliveryEffects } from "./apply-output.js";
 import { projectObjectResultDisclosure } from "./mcp-run-projections.js";
-import { accessRouteLines, webRouteLines } from "./inspect-route-lines.js";
+import { nativeRouteLines, webRouteLines } from "./inspect-route-lines.js";
 import {
   flagBool,
   flagStr,
@@ -1145,7 +1145,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
           `access: requested=${contract.data.access.requested_profile} effective=${contract.data.access.effective_profile}`,
         );
       }
-      for (const line of accessRouteLines(telemetry)) print(line);
+      for (const line of nativeRouteLines(telemetry)) print(line);
       for (const line of inspectDelegationLines(telemetry?.delegation ?? null)) print(line);
       if (telemetry) {
         print(
