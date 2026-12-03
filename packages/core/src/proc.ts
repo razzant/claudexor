@@ -52,7 +52,7 @@ export interface SpawnOptions {
   cancelKillDelayMs?: number;
   /**
    * Overall bound (ms) on the whole-tree death proof after a cancel. Past it the
-   * generator returns and `onTerminationUnconfirmed` fires rather than hanging.
+   * reap returns its observed outcome rather than waiting on OS process exit.
    * Defaults to `cancelKillDelayMs + 4000`.
    */
   cancelDeadlineMs?: number;
@@ -147,10 +147,10 @@ export type ProcEvent =
   | { type: "exit"; code: number | null; signal: NodeJS.Signals | null; drain?: "truncated" }
   /**
    * QA-027 fail-closed death-proof disclosure: the process was cancelled and the
-   * whole-tree reap could NOT confirm death — a descendant group is proven-alive
+   * whole-tree reap could NOT confirm death — a process or group is proven alive
    * (`survivors`) or its leader identity was unreadable (`unresolved`). Emitted
-   * once, AFTER the terminal `exit`, so an actively-iterating consumer terminalizes
-   * over a typed unconfirmed-death fact instead of a silent clean cancel.
+   * once, after `exit` if observed; it can end the stream without `exit` when
+   * the direct child survives.
    */
   | {
       type: "termination_unconfirmed";
@@ -161,8 +161,8 @@ export type ProcEvent =
 
 /**
  * Spawn a process and stream stdout/stderr lines as they arrive, ending with an
- * `exit` event. Throws (rejects the iterator) if the binary cannot be spawned
- * (e.g. ENOENT) so callers can detect an unavailable harness.
+ * `exit` event or an observed survivor without exit. Throws if the binary cannot
+ * be spawned (e.g. ENOENT) so callers can detect an unavailable harness.
  */
 export async function* spawnProcess(
   cmd: string,
@@ -203,9 +203,10 @@ export async function* spawnProcess(
     readerBlocked: () => capacity !== undefined,
     stopReader: () => lines.stop(),
   });
+  let releasedLiveChild = false;
   child.once("exit", (code, signal) => {
     opts.onExit?.(code, signal);
-    drain.arm();
+    if (!releasedLiveChild) drain.arm();
   });
 
   let resolveClosed!: () => void;
@@ -349,6 +350,7 @@ export async function* spawnProcess(
     unregisterChildProcess(registration);
     drain.clear();
     await lines.drained;
+    if (releasedLiveChild) return; // The stream already cut its I/O without claiming an exit.
     push({
       type: "exit",
       code,
@@ -381,9 +383,10 @@ export async function* spawnProcess(
     // synchronously (before its first await). Snapshotting before the direct
     // group is torn down is what catches an ESCAPED descendant group while its
     // ppid chain is still intact — the QA-027 orphan.
-    if (!cancelReap && typeof child.pid === "number") {
+    const rootPid = child.pid;
+    if (!cancelReap && rootPid !== undefined) {
       cancelReap = (opts.reap ?? reapProcessTree)({
-        rootPid: child.pid,
+        rootPid,
         cooperativeSignal: coop,
         graceMs: killDelay,
         deadlineMs: opts.cancelDeadlineMs ?? killDelay + 4_000,
@@ -394,6 +397,29 @@ export async function* spawnProcess(
         ...(directGroupHandle
           ? { seedHandles: [directGroupHandle], rootIdentity: directGroupHandle.leader }
           : {}),
+      }).then((outcome) => {
+        if (
+          !finished &&
+          child.exitCode === null &&
+          child.signalCode === null &&
+          outcome.state === "unconfirmed" &&
+          outcome.survivors.includes(rootPid)
+        ) {
+          // The reap observed the root alive. End only our I/O; keep the
+          // registration and let Node's real close settle it later.
+          releasedLiveChild = true;
+          if (killTimer) clearTimeout(killTimer);
+          lines.stop();
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          void lines.drained.then(() => {
+            finished = true;
+            wake?.();
+            wake = null;
+          });
+        }
+        return outcome;
       });
     }
     // Direct-group belt: an identity-verified cooperative nudge + SIGKILL
@@ -459,11 +485,7 @@ export async function* spawnProcess(
         wake = resolve;
       });
     }
-    // Death proof (QA-027): the process closed, but an ESCAPED descendant group
-    // may survive. Await the whole-tree reap and DISCLOSE an unconfirmed survival
-    // as a typed event on the active stream (not merely the optional callback),
-    // so a consumer that terminalizes on our completion cannot silently do so over
-    // a proven-alive survivor or an unreadable-identity group.
+    // Report the same reap outcome whether the child closed or survived.
     if (killTimer) clearTimeout(killTimer);
     const outcome = await settleReap();
     if (outcome?.state === "unconfirmed" && typeof child.pid === "number") {

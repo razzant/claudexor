@@ -50,6 +50,7 @@ async function runFixture(
     stopAt?: "config" | "catalog" | "usage";
     catalogCleanup?: "survivor-event" | "survivor-callback" | "proof-event" | "proof-callback";
     serverProofLimitation?: boolean;
+    approval?: boolean;
     written?: boolean;
     disconnect?: boolean;
     omitTurnReplyId?: boolean;
@@ -76,7 +77,7 @@ async function runFixture(
       if (options.stopAt === "catalog") stop.abort();
       const report = options.catalogCleanup;
       const evidence = report?.startsWith("survivor")
-        ? { rootPid: 313, survivors: [314], unresolved: [] }
+        ? { rootPid: 314, survivors: [314], unresolved: [] }
         : { rootPid: 313, survivors: [], unresolved: [PROOF_LIMIT] };
       if (report?.endsWith("callback")) {
         opts.onTerminationUnconfirmed?.(evidence);
@@ -88,13 +89,20 @@ async function runFixture(
         yield { type: "stdout", line };
       // A clean exit is still possible after the reader crosses its own aggregate limit.
       catalogAborted = opts.abortSignal?.aborted;
-      yield { type: "exit", code: options.catalogFails || report ? 1 : 0, signal: null };
+      if (report !== "survivor-event")
+        yield { type: "exit", code: options.catalogFails || report ? 1 : 0, signal: null };
       if (report) yield { type: "termination_unconfirmed", ...evidence };
       return;
     }
     const queue: string[] = [];
     let wake: (() => void) | undefined;
     let ended = false;
+    let closedNormally = false;
+    const serverEvidence = {
+      rootPid: 211,
+      survivors: [],
+      unresolved: [{ ...PROOF_LIMIT, pgid: 211 }],
+    };
     const push = (value: JsonObject) => {
       queue.push(JSON.stringify(value));
       wake?.();
@@ -154,6 +162,14 @@ async function runFixture(
             });
           break;
         case "turn/start": {
+          if (options.approval) {
+            push({
+              id: "approval-1",
+              method: "item/fileChange/requestApproval",
+              params: { threadId: "root", turnId: "turn", itemId: "patch-1" },
+            });
+            break;
+          }
           // A child, old or unattributed update cannot establish the receipt.
           push(usage("child", "turn", 876_000));
           push(usage("root", "previous", 877_000));
@@ -242,16 +258,14 @@ async function runFixture(
             wake = resolve;
           });
       }
+      closedNormally = true;
       yield { type: "exit", code: 0, signal: null };
       if (options.serverProofLimitation)
-        yield {
-          type: "termination_unconfirmed",
-          rootPid: 211,
-          survivors: [],
-          unresolved: [{ ...PROOF_LIMIT, pgid: 211 }],
-        };
+        yield { type: "termination_unconfirmed", ...serverEvidence };
     } finally {
       clearTimeout(bound);
+      if (!closedNormally && options.serverProofLimitation)
+        opts.onTerminationUnconfirmed?.(serverEvidence);
     }
   };
   const spec = HarnessRunSpec.parse({
@@ -580,6 +594,48 @@ describe("managed native Codex context window", () => {
     },
   );
 
+  it.each([false, true])(
+    "distinguishes an approval refusal from loss of server control (server evidence=%s)",
+    async (serverProofLimitation) => {
+      const { calls, completed, events } = await runFixture({
+        approval: true,
+        catalogCleanup: "proof-event",
+        serverProofLimitation,
+      });
+      expect(calls).toContainEqual({ id: "approval-1", result: { decision: "decline" } });
+      const code = serverProofLimitation ? "codex_control_loss" : "codex_approval_required";
+      for (const event of [events.find(({ type }) => type === "error"), completed]) {
+        expect(event?.payload).toMatchObject({
+          code,
+          termination_unconfirmed: {
+            survivors: [],
+            unresolved: serverProofLimitation
+              ? [{ ...PROOF_LIMIT, pgid: 211 }, PROOF_LIMIT]
+              : [PROOF_LIMIT],
+          },
+        });
+      }
+    },
+  );
+
+  it("keeps Stop unconfirmed even when the only evidence is the catalog proof limitation", async () => {
+    const { thread, completed, events } = await runFixture({
+      stopAt: "catalog",
+      catalogCleanup: "proof-event",
+    });
+    expect(thread).toBeUndefined();
+    expect(events.find(({ type }) => type === "error")?.payload?.["code"]).toBe(
+      "codex_control_loss",
+    );
+    expect(completed).toMatchObject({
+      aborted: true,
+      payload: {
+        code: "codex_control_loss",
+        termination_unconfirmed: { survivors: [], unresolved: [PROOF_LIMIT] },
+      },
+    });
+  });
+
   it.each([
     ["known", false],
     ["unknown", false],
@@ -621,21 +677,30 @@ describe("managed native Codex context window", () => {
     },
   );
 
-  it("retains the confirmed request on both the resume mismatch error and completion, without starting a turn", async () => {
-    const { events, calls, completed } = await runFixture({
-      resume: true,
-      model: "current",
-      wrongResumeId: true,
-    });
-    expect(calls.some(({ method }) => method === "turn/start")).toBe(false);
-    for (const event of [events.find(({ type }) => type === "error"), completed]) {
-      expect(event?.payload?.["code"]).toBe(CONTINUITY_IDENTITY_MISMATCH_CODE);
-      expect(event?.native_context_window).toEqual({
-        requested_tokens: 872_000,
-        observed_tokens: null,
+  it.each([false, true])(
+    "retains the window and cleanup on both mismatch events without a turn (catalog proof=%s)",
+    async (catalogProof) => {
+      const { events, calls, completed } = await runFixture({
+        resume: true,
+        model: "current",
+        wrongResumeId: true,
+        ...(catalogProof ? { catalogCleanup: "proof-event" } : {}),
+        serverProofLimitation: true,
       });
-    }
-  });
+      expect(calls.some(({ method }) => method === "turn/start")).toBe(false);
+      for (const event of [events.find(({ type }) => type === "error"), completed]) {
+        expect(event?.payload?.["code"]).toBe(CONTINUITY_IDENTITY_MISMATCH_CODE);
+        expect(event?.payload?.["termination_unconfirmed"]).toEqual({
+          survivors: [],
+          unresolved: [{ ...PROOF_LIMIT, pgid: 211 }, ...(catalogProof ? [PROOF_LIMIT] : [])],
+        });
+        expect(event?.native_context_window).toEqual({
+          requested_tokens: catalogProof ? null : 872_000,
+          observed_tokens: null,
+        });
+      }
+    },
+  );
 
   it("keeps the request unknown when the legacy writer hands off bytes but receives no reply", async () => {
     const { thread, completed, events } = await runFixture({ legacyDisconnect: true });

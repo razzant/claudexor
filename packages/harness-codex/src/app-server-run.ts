@@ -201,6 +201,7 @@ export async function* runCodexAppServer(
         inheritEnv: input.spec.env_inheritance,
         keepStdinOpen: true,
         abortSignal: abort.signal,
+        onTerminationUnconfirmed: cleanup.recordServer,
         onSpawn(childIo) {
           io = childIo;
           void childIo.closed.then(() => closeOwners());
@@ -331,11 +332,12 @@ export async function* runCodexAppServer(
       ...(outputDrainTruncated ? { output_drain: "truncated" } : {}),
     };
   };
+  const withWindow = (event: HarnessEvent) => ({
+    ...event,
+    native_context_window: contextWindow.receipt(),
+  });
   const completed = (payload: JsonObject, interrupted = false) =>
-    program.event({
-      ...codexCompletedEvent(input.spec.session_id, payload, interrupted),
-      native_context_window: contextWindow.receipt(),
-    });
+    program.event(withWindow(codexCompletedEvent(input.spec.session_id, payload, interrupted)));
   const readLifecycle = (): Promise<CodexThreadLifecycle> =>
     readCodexLifecycle(request, nativeThreadId, ownedCommandItemIds);
   const cancel = () => {
@@ -365,7 +367,7 @@ export async function* runCodexAppServer(
       await stopProcess();
       yield* subagents.takeWarnings(notifications, nativeThreadId, input.spec.session_id);
       for (const event of identityMismatch)
-        yield { ...event, native_context_window: contextWindow.receipt() };
+        yield withWindow({ ...event, payload: { ...event.payload, ...cleanup.payload() } });
       return;
     }
     const rootWasUnknown = nativeThreadId === null;
@@ -565,14 +567,13 @@ export async function* runCodexAppServer(
     }
     const aborted = cancellation.requested;
     const failure = processFailure ?? cancellation.failure ?? error;
-    if (failure instanceof CodexServerRequestRefusal) harnessReportedError = true;
+    const serverRefusal = failure instanceof CodexServerRequestRefusal ? failure : null;
+    if (serverRefusal) harnessReportedError = true;
     const requestRefusal = codexRequestRefusal(failure);
     const code =
-      cancellation.failure || cleanup.unconfirmed
+      cancellation.failure || (aborted ? cleanup.unconfirmed : cleanup.blocksStart)
         ? "codex_control_loss"
-        : failure instanceof CodexServerRequestRefusal
-          ? failure.code
-          : "codex_app_server_failure";
+        : (serverRefusal?.code ?? "codex_app_server_failure");
     const nativeError =
       !requestRefusal && failure !== processFailure && !cancellation.failure
         ? parseCodexStderrFailure(errorText(failure), input.spec.session_id, parseState)
@@ -585,7 +586,7 @@ export async function* runCodexAppServer(
         ts: nowIso(),
         error: redactSecrets(errorText(failure)),
         ...(requestRefusal ? { request_refusal: requestRefusal } : {}),
-        payload: { code: requestRefusal?.kind ?? code },
+        payload: { code: requestRefusal?.kind ?? code, ...cleanup.payload() },
       },
     );
     yield completed(terminalPayload({ code, native_session_id: nativeThreadId }), aborted);

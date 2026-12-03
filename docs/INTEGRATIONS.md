@@ -1908,6 +1908,10 @@ means the current root turn did not report a usable window. A new root turn
 starts with no observation. Stop and failure retain the latest root receipt,
 including an observation read during Stop cleanup. These facts are in the CLI
 and artifact, not new fields in the Control API/MCP typed terminal reply.
+When `inspect` lists only the candidate attempts, open the review attempt's
+per-reviewer `raw-normalized-stream.jsonl` (`<NN>-<harness-id>/` under its
+reviewer artifact directory). The Codex reviewer's normalized events carry its
+own `native_context_window` when reported; the candidate's receipt is separate.
 
 #### Codex native approvals
 
