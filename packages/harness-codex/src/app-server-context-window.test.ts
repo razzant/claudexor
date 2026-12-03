@@ -13,6 +13,18 @@ const BASE = { model: "current", model_provider: null, model_context_window: nul
 const ROW = { slug: "current", context_window: 272_000, max_context_window: 872_000 };
 const WIN = { requested_tokens: 872_000, observed_tokens: 828_400 };
 const PROOF_LIMIT = { pgid: 313, reason: WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE };
+const CATALOG_LIMIT = 4 * 1024 * 1024;
+
+function matchingCatalogFrames(bytes: number): string[] {
+  const row = (slug: string, description: string) => JSON.stringify({ ...ROW, slug, description });
+  const prefix = [
+    '{"models":[',
+    `${JSON.stringify(ROW)},`,
+    `${row("other", "é".repeat(CATALOG_LIMIT / 4))},`,
+  ];
+  const fixedBytes = Buffer.byteLength([...prefix, row("padding", ""), "]}"].join("\n")) + 1;
+  return [...prefix, row("padding", "x".repeat(bytes - fixedBytes)), "]}"];
+}
 
 function usage(
   threadId: string | undefined,
@@ -34,7 +46,7 @@ async function runFixture(
     config?: JsonObject | null;
     models?: JsonObject[];
     catalogFails?: boolean;
-    catalogLine?: string;
+    catalogLines?: string[];
     stopAt?: "config" | "catalog" | "usage";
     catalogCleanup?: "survivor-event" | "survivor-callback" | "proof-event" | "proof-callback";
     serverProofLimitation?: boolean;
@@ -57,6 +69,7 @@ async function runFixture(
   const calls: JsonObject[] = [];
   const launches: JsonObject[] = [];
   const stop = new AbortController();
+  let catalogAborted: boolean | undefined;
   const spawn: typeof spawnProcess = async function* (bin, args, opts = {}) {
     launches.push({ bin, args, cwd: opts.cwd, env: opts.env, inheritEnv: opts.inheritEnv });
     if (args.includes("debug")) {
@@ -69,10 +82,12 @@ async function runFixture(
         opts.onTerminationUnconfirmed?.(evidence);
         throw new Error("synthetic catalog stdout frame exceeded its size limit");
       }
-      yield {
-        type: "stdout",
-        line: options.catalogLine ?? JSON.stringify({ models: options.models ?? [ROW] }),
-      };
+      for (const line of options.catalogLines ?? [
+        JSON.stringify({ models: options.models ?? [ROW] }),
+      ])
+        yield { type: "stdout", line };
+      // A clean exit is still possible after the reader crosses its own aggregate limit.
+      catalogAborted = opts.abortSignal?.aborted;
       yield { type: "exit", code: options.catalogFails || report ? 1 : 0, signal: null };
       if (report) yield { type: "termination_unconfirmed", ...evidence };
       return;
@@ -286,6 +301,7 @@ async function runFixture(
     calls,
     thread,
     events,
+    catalogAborted,
     completed: events.find(({ type }) => type === "completed")!,
   };
 }
@@ -344,6 +360,46 @@ describe("managed native Codex context window", () => {
     ["unknown window setting", { config: { model_context_window: undefined } }, false],
     ["custom provider", { config: { model_provider: "elsewhere" } }, false],
     ["custom catalog", { config: { model_catalog_json: "custom.json" } }, false],
+    [
+      "custom catalog on the default OpenAI provider",
+      {
+        config: {
+          model_providers: { openai: { model_catalog_url: "https://example.test/models" } },
+        },
+      },
+      false,
+    ],
+    [
+      "custom catalog on the explicitly selected OpenAI provider",
+      {
+        config: {
+          model_provider: "openai",
+          model_providers: { openai: { model_catalog_url: "https://example.test/models" } },
+        },
+      },
+      false,
+    ],
+    [
+      "legacy selected profile supplies a different model",
+      { config: { profile: "selected", profiles: { selected: { model: "small" } } } },
+      false,
+    ],
+    [
+      "legacy selected profile can override provider settings even with an explicit model hint",
+      {
+        model: "current",
+        config: {
+          profile: "selected",
+          profiles: {
+            selected: {
+              model_provider: "custom",
+              model_catalog_json: "custom.json",
+            },
+          },
+        },
+      },
+      false,
+    ],
     ["unsupported config RPC", { config: null }, false],
     ["model-less resume", { resume: true }, false],
     ["unmanaged home", { managed: false }, false],
@@ -369,8 +425,7 @@ describe("managed native Codex context window", () => {
       },
       false,
     ],
-    ["bad catalog JSON", { catalogLine: "[broken" }, true],
-    ["oversized catalog", { catalogLine: " ".repeat(4 * 1024 * 1024) }, true],
+    ["bad catalog JSON", { catalogLines: ["[broken"] }, true],
     ["catalog from other model", { models: [{ ...ROW, slug: "different" }] }, true],
     ["ambiguous model", { models: [ROW, ROW] }, true],
     ["missing maximum", { models: [{ ...ROW, max_context_window: null }] }, true],
@@ -383,6 +438,28 @@ describe("managed native Codex context window", () => {
     expect((thread?.["params"] as JsonObject)["config"]).not.toHaveProperty("model_context_window");
     expect(completed.native_context_window).toEqual({
       requested_tokens: null,
+      observed_tokens: null,
+    });
+  });
+
+  it.each([-1, 1])("honors the aggregate catalog byte limit (offset %i)", async (delta) => {
+    const bytes = CATALOG_LIMIT + delta;
+    const catalogLines = matchingCatalogFrames(bytes);
+    expect(catalogLines.every((line) => Buffer.byteLength(line) < CATALOG_LIMIT)).toBe(true);
+    const json = catalogLines.join("\n");
+    expect(Buffer.byteLength(json) + 1).toBe(bytes);
+    expect(JSON.parse(json).models[0]).toEqual(ROW);
+
+    const { catalogAborted, thread, completed } = await runFixture({
+      catalogLines,
+      observed: null,
+    });
+    expect(catalogAborted).toBe(delta > 0);
+    const config = (thread?.["params"] as JsonObject)["config"];
+    if (delta > 0) expect(config).not.toHaveProperty("model_context_window");
+    else expect(config).toHaveProperty("model_context_window", WIN.requested_tokens);
+    expect(completed.native_context_window).toEqual({
+      requested_tokens: delta < 0 ? WIN.requested_tokens : null,
       observed_tokens: null,
     });
   });
@@ -413,6 +490,26 @@ describe("managed native Codex context window", () => {
     expect(completed.native_context_window).toEqual(WIN);
   });
 
+  it("uses the OpenAI catalog when other providers and unselected legacy profiles have custom catalogs", async () => {
+    const { launches, thread, completed } = await runFixture({
+      config: {
+        model_provider: "openai",
+        profile: null,
+        profiles: { unused: { model: "small", model_catalog_json: "custom.json" } },
+        model_providers: {
+          openai: {},
+          custom: { model_catalog_url: "https://example.test/models" },
+        },
+      },
+    });
+    expect(launches).toHaveLength(2);
+    expect(thread?.["params"]).toMatchObject({
+      model: null,
+      config: { model_context_window: 872_000 },
+    });
+    expect(completed.native_context_window).toEqual(WIN);
+  });
+
   it.each(["config", "catalog"] as const)(
     "cancels without thread or turn dispatch during %s discovery",
     async (stopAt) => {
@@ -428,8 +525,12 @@ describe("managed native Codex context window", () => {
   it.each(["survivor-event", "survivor-callback"] as const)(
     "does not dispatch while catalog termination is unconfirmed (%s)",
     async (catalogCleanup) => {
-      const { thread, completed } = await runFixture({ catalogCleanup });
+      const { thread, completed, events } = await runFixture({ catalogCleanup });
       expect(thread).toBeUndefined();
+      expect(completed.aborted).not.toBe(true);
+      expect(events.find(({ type }) => type === "error")?.error).toBe(
+        "Codex did not dispatch the thread",
+      );
       expect(completed.payload).toMatchObject({
         code: "codex_control_loss",
         termination_unconfirmed: { survivors: [314] },

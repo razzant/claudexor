@@ -1888,11 +1888,14 @@ working directory. That catalog is a capability signal, not account entitlement.
 A fresh start with no configured model uses a unique default from a complete
 native `model/list` reply, without changing which model the CLI chooses. On
 resume, both the explicit model and a matching saved OpenAI provider are needed;
-the provider check does not fetch turns. Unsupported or ambiguous discovery and
-custom providers/catalogs leave the native defaults in place. If the optional
-catalog stops on Windows and only whole-tree proof is unavailable, the run keeps
-the native default and records the limitation. An observed survivor prevents a
-new thread from starting; Stop is not reported as clean if teardown is unconfirmed.
+the provider check does not fetch turns. Unsupported or ambiguous discovery
+(including a legacy config reply with a separately selected profile) leaves
+native defaults in place, as do custom providers and catalog overrides. A
+`model_providers.openai.model_catalog_url` override counts even when the provider
+is still named `openai`. If the optional catalog stops on Windows and only
+whole-tree proof is unavailable, the run keeps the native default and records
+that limitation. An observed survivor prevents a new thread from starting; Stop
+is not reported as clean if teardown is unconfirmed.
 Claudexor does not set an auto-compaction threshold. Codex can derive one from
 its window when no explicit limit applies; the window receipt does not measure it.
 

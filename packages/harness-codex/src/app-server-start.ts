@@ -80,7 +80,7 @@ export async function startCodexThread(
   const [method, params] = codexAppServerThreadRequest(input.spec, input.effort);
   const config = asObject(params["config"]);
   const window = await codexDefaultContextWindow(input, request, signal, live, unconfirmed);
-  if (!live()) throw new Error("Codex app-server stopped before thread dispatch");
+  if (!live()) throw new Error("Codex did not dispatch the thread");
   if (window !== null && config) config["model_context_window"] = window;
   const threadResult = await request(method, params);
   const threadId = asObject(threadResult["thread"])?.["id"];

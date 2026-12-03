@@ -99,9 +99,15 @@ export async function codexDefaultContextWindow(
     )?.["config"],
   );
   if (!config || !live() || config["model_context_window"] !== null) return null;
+  // Legacy config/read reports the selected profile separately from the top-level
+  // model and provider. Leave the merge to Codex rather than guessing its result.
+  if (config["profile"] != null) return null;
   const provider = config["model_provider"];
   if (provider !== null && provider !== "openai") return null;
-  if (config["model_catalog_json"] != null) return null;
+  // The built-in provider ID survives an explicit catalog URL override.
+  const openaiProvider = asObject(asObject(config["model_providers"])?.["openai"]);
+  if (config["model_catalog_json"] != null || openaiProvider?.["model_catalog_url"] != null)
+    return null;
   if (spec.resume_session_id) {
     // Confirm the persisted provider without loading turns. Resume may retain it
     // even when supplied a new model, so the effective cwd config alone is not proof.
