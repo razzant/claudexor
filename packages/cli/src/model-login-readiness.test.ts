@@ -57,7 +57,7 @@ function fixture() {
     HarnessAdapter,
     "id" | "recentAskReadinessMaxAgeMs" | "credentialProfileIdentity" | "probeCredentialProfile"
   >;
-  const start = owner.runStartProbe(adapter as HarnessAdapter);
+  const start = owner.runStartProbe(adapter as unknown as HarnessAdapter);
   return {
     probe: (
       p = profile,
@@ -75,7 +75,13 @@ function fixture() {
     probes: () => physicalProbes,
     generation,
     refresh: () =>
-      displayAccountObservation(profile, adapter as HarnessAdapter, true, undefined, owner),
+      displayAccountObservation(
+        profile,
+        adapter as unknown as HarnessAdapter,
+        true,
+        undefined,
+        owner,
+      ),
     close: () => owner.close(),
   };
 }
