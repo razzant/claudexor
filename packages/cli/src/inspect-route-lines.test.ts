@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RunTelemetry, SCHEMA_VERSION } from "@claudexor/schema";
-import { accessRouteLines, webRouteLines } from "./inspect-route-lines.js";
+import { accessRouteLines, nativeRouteLines, webRouteLines } from "./inspect-route-lines.js";
 
 /**
  * #118/#413: `claudexor inspect` states what each route was handed for file and
@@ -50,6 +50,28 @@ const codex = {
   },
   native_session_started: false,
 };
+
+it("reads persisted Codex window receipts while keeping legacy attempts readable", () => {
+  const known = { requested_tokens: 872_000, observed_tokens: 828_400 };
+  const noWitness = { requested_tokens: null, observed_tokens: null };
+  const result = telemetry([
+    cursor,
+    { ...codex, native_context_window: known },
+    { ...codex, attempt_id: "a03", native_context_window: noWitness },
+  ]);
+  expect(
+    JSON.parse(JSON.stringify({ telemetry: result })).telemetry.attempts.map(
+      (attempt: Record<string, unknown>) => attempt["native_context_window"],
+    ),
+  ).toEqual([undefined, known, noWitness]);
+  expect(nativeRouteLines(result).slice(-2)).toEqual([
+    "context window: attempt=a02 requested_raw=872000 observed_usable=828400",
+    "context window: attempt=a03 requested_raw=not_sent observed_usable=unknown",
+  ]);
+  expect(nativeRouteLines(telemetry([cursor, codex]))).toEqual(
+    accessRouteLines(telemetry([cursor, codex])),
+  );
+});
 const inherited = {
   attempt_id: "a04",
   harness_id: "claude",

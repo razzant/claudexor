@@ -1066,6 +1066,15 @@ terminal exists. Native thread/turn ids are control handles, not durable engine
 truth; the engine store remains authoritative. Stop pauses an active goal,
 interrupts the exact stored turn id, terminates only background terminals whose
 item ids were observed in that run, verifies quiescence, then reaps app-server.
+The managed Codex app-server preamble uses an optional `config/read` for the
+effective window override, followed by a bounded, same-environment native catalog
+read for the selected model (`app-server-context-window.ts`). The thread RPC
+owns the raw override. The adapter's completed event owns the current root
+turn's positive `modelContextWindow` observation, carried separately into the
+attempt's `final/telemetry.yaml` and CLI inspect. Native retries clear the prior
+receipt; API/MCP result shapes do not change. See [Codex native context
+window](INTEGRATIONS.md#codex-native-context-window).
+
 Finality belongs to the ROOT thread (`app-server-threads.ts`): Codex may spawn
 native sub-agents whose threads emit their own `turn/started`, items, token
 usage and `turn/completed` on the same stdio stream, so a notification is the

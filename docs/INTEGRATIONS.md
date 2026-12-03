@@ -1877,6 +1877,26 @@ Codex mapping below uses the same generic interaction contract as other
 interactive harnesses; timer controls are likewise independent of the
 controller and worker model.
 
+#### Codex native context window
+
+For a managed Codex app-server login, Claudexor requests the longer window when
+the effective configuration has no explicit `model_context_window` and the
+same native CLI announces a larger maximum for the exact model. One bounded
+`codex debug models` uses the run's binary, scoped login home, environment and
+working directory. That catalog is a capability signal, not account entitlement.
+An unsupported probe, ambiguous entry, custom provider/catalog or model-less
+resume leaves the native configuration unchanged. Claudexor does not set or
+infer the separate auto-compaction limit.
+
+`claudexor inspect <run-id>` displays the raw override sent and the usable
+window observed in the current root turn separately. `inspect --json` and the
+`final/telemetry.yaml` run artifact expose `attempts[].native_context_window`
+(under `telemetry` in the JSON command): `requested_tokens: null` means no
+override was sent, `observed_tokens: null` means no usable window was observed,
+and a missing receipt is not a window of zero. Read the artifact or CLI output
+for these facts; the Control API/MCP typed terminal reply and model answer did
+not gain fields.
+
 #### Codex native approvals
 
 The Codex app-server transport relays `item/fileChange/requestApproval` and

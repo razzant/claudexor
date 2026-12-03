@@ -954,6 +954,40 @@
           ],
           "description": "Typed refusal code for a rejected raw patch contract."
         },
+        "native_context_window": {
+          "type": "object",
+          "properties": {
+            "requested_tokens": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Raw context-window override sent to the native client, or null if none was sent."
+            },
+            "observed_tokens": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HarnessEvent/properties/native_context_window/properties/requested_tokens/anyOf/0"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Usable model window reported by the native client on the current root turn, or null if unknown."
+            }
+          },
+          "required": [
+            "requested_tokens",
+            "observed_tokens"
+          ],
+          "additionalProperties": false
+        },
         "raw_context": {
           "type": "object",
           "properties": {
