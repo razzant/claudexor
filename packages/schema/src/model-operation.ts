@@ -144,7 +144,6 @@ export const ModelCallOptions = z
     reasoningEffort: NonBlankString.optional(),
     serviceTier: NonBlankString.optional(),
     processingPreference: ProcessingPreference.optional(),
-    processingFallback: z.literal("fast_or_refuse").optional(),
     parallelToolCalls: z.boolean().optional(),
     cacheKey: NonBlankString.optional(),
     maxOutputTokens: z.number().int().positive().optional(),

@@ -726,22 +726,15 @@ positive promise instead of relying on a one-time documentation cleanup.
 
 `processingPreference` is an advisory transport option for the selected model,
 independent of routing goal, reasoning effort, context and output policy.
-Standard requests ordinary service. Fast, Ultrafast and Economy may fall back to
-Standard; fallback, account rotation and retry must never introduce Fast or
-Ultrafast, and Fast never selects Ultrafast. Omission keeps
+Standard requests ordinary service. For an explicit Codex preference, the adapter
+selects the first available and permitted tier before dispatch: Ultrafast → Fast →
+Standard, or Fast → Standard. It never upgrades Fast to Ultrafast or inserts
+Economy in either sequence. Other adapters keep their existing behavior. Omission keeps
 legacy behavior, while explicit native `serviceTier` on `ModelCallOptions` takes
 precedence and is disclosed. Keep the captured preference and canonical request
 unchanged on exact replay. A confirmed no-generation processing refusal may
-produce a new Standard request and reservation; an unknown outcome may not.
-
-For Codex HTTP model operations, `options.processingFallback: "fast_or_refuse"`
-opts into an accelerated floor for Fast or Ultrafast (incompatible with a native
-`serviceTier` override). The selected account's model advertisement is checked
-before dispatch: Ultrafast may select ordinary Fast, but neither request may
-select Standard. Missing eligible tiers produce `processing_unavailable` with
-`generationStarted: false` and no Standard fallback hint. This does not guarantee
-that the provider applies the submitted tier. Keep any observed tier separate
-and do not regenerate after a successful response at a different tier.
+produce a new Standard request and reservation; an unknown outcome or a completed
+response reporting a lower tier may not.
 
 Choosing Fast or Ultrafast permits that service within existing monetary limits. It
 does not enable paid account settings, change credentials, buy credits, or raise
@@ -761,8 +754,7 @@ ignore the intent and read each account's own setting). Ordinary Fast is one
 intent under either spelling (`fast`/`priority`); Ultrafast is its own mode. Exact Retry
 keeps its source run's inherited intent as it keeps the frozen model and effort;
 a new command or thread turn chooses its own initial intent. An inherited intent the next account
-cannot serve falls back to ordinary service with its reason, like an advisory
-preference; an exact native `serviceTier` is never substituted, and an inherited
+cannot serve falls back to ordinary service with its reason; an exact native `serviceTier` is never substituted, and an inherited
 premium setting is never treated as an exact request.
 Allowance admission is not a debit receipt. A ChatGPT plan can spend purchased
 credits beyond its included limits for Standard as well as Fast, and no Codex

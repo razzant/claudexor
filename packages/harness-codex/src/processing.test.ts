@@ -202,8 +202,8 @@ describe("Codex Fast and Ultrafast are separate modes", () => {
     expect(observeCodexProcessing(receipt, "priority").observed).toBe("fast");
   });
 
-  it("falls back from unadvertised Ultrafast without introducing Fast, under every policy", () => {
-    for (const capability of [listed("priority", "flex"), listed(), undefined])
+  it("falls back to Standard when neither accelerated tier is advertised", () => {
+    for (const capability of [listed("flex"), listed(), undefined])
       for (const allowPaid of [true, false])
         for (const subscription of [true, false, null])
           expect(
@@ -216,9 +216,25 @@ describe("Codex Fast and Ultrafast are separate modes", () => {
           });
   });
 
+  it("falls back to Fast before Standard without treating a paid tier as included", () => {
+    for (const capability of [listed("priority"), listed("ultrafast", "priority")]) {
+      expect(prepareCodexProcessing("ultrafast", capability, undefined, false, true)).toMatchObject({
+        requested: "ultrafast",
+        submitted: "fast",
+        submittedNative: "priority",
+        reason: "ultrafast_unavailable; fast_selected",
+      });
+    }
+    expect(prepareCodexProcessing("ultrafast", listed("priority"))).toMatchObject({
+      requested: "ultrafast",
+      submittedNative: "priority",
+    });
+    expect(prepareCodexProcessing("fast", listed("ultrafast"))?.submitted).toBe("standard");
+  });
+
   it("keeps the paid policy: Ultrafast has no subscription allowance", () => {
     const capability = listed("ultrafast", "priority");
-    for (const subscription of [true, false, null])
+    for (const subscription of [false, null])
       expect(
         prepareCodexProcessing("ultrafast", capability, undefined, false, subscription),
       ).toMatchObject({

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { CredentialProfile, HarnessRunSpec } from "@claudexor/schema";
 import { usageAmountKind } from "../../budget/src/usage-evidence.js";
 import { clearCodexEffortCache, createCodexAdapter } from "./index.js";
@@ -31,7 +31,7 @@ function adapter(tiers: string[] = ["priority"]) {
           id: "model",
           isDefault: true,
           supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-          serviceTiers: env?.CODEX_HOME?.endsWith("/two") ? [] : tiers.map((id) => ({ id })),
+          serviceTiers: basename(env?.CODEX_HOME ?? "") === "two" ? [] : tiers.map((id) => ({ id })),
         },
       ]),
   });
@@ -80,8 +80,9 @@ describe("Codex subscription allowance is native-mode qualified", () => {
         preference: "ultrafast",
       });
       expect(noPaid.receipt).toMatchObject({
-        submittedNative: "default",
-        reason: "paid_processing_disallowed; ordinary_service_requested",
+        requested: "ultrafast",
+        submittedNative: tier,
+        reason: "ultrafast_unavailable; fast_selected",
       });
       // Both native transports send the prepared tier unchanged.
       for (const resume_session_id of [null, "native-thread"]) {
@@ -103,7 +104,7 @@ describe("Codex subscription allowance is native-mode qualified", () => {
     },
   );
   it.each([true, false])(
-    "falls back to ordinary service for Ultrafast the account does not advertise (allowPaid=%s)",
+    "uses the selected account catalog for Ultrafast fallback (allowPaid=%s)",
     async (allowPaid) => {
       const native = adapter(["priority"]);
       const input = { model: "model", effort: "high", cwd: "/fixture", allowPaid };
@@ -113,11 +114,14 @@ describe("Codex subscription allowance is native-mode qualified", () => {
           preference: "ultrafast",
           ...(credentialProfile ? { credentialProfile } : {}),
         });
+        const fastAvailable = credentialProfile?.credential_kind === "config_dir_login";
         expect(prepared.receipt).toMatchObject({
           requested: "ultrafast",
-          submitted: "standard",
-          submittedNative: "default",
-          reason: "requested_mode_not_advertised; ordinary_service_requested",
+          submitted: fastAvailable ? "fast" : "standard",
+          submittedNative: fastAvailable ? "priority" : "default",
+          reason: fastAvailable
+            ? "ultrafast_unavailable; fast_selected"
+            : "requested_mode_not_advertised; ordinary_service_requested",
         });
       }
       // The same account still serves an ordinary Fast request.
@@ -195,19 +199,19 @@ describe("Codex subscription allowance is native-mode qualified", () => {
     },
   );
 
-  it("prepares advertised Fast again for each account without borrowing inclusion or catalog", async () => {
+  it("reselects Ultrafast fallback for each account without borrowing inclusion or catalog", async () => {
     const native = adapter();
     const input = {
       model: "model",
       effort: "high",
       cwd: "/fixture",
-      preference: "fast" as const,
+      preference: "ultrafast" as const,
       allowPaid: false,
     };
     const first = await native.prepareProcessing!({ ...input, credentialProfile: profile() });
-    expect(first.receipt.submittedNative).toBe("priority");
+    expect(first.receipt).toMatchObject({ requested: "ultrafast", submittedNative: "priority" });
     expect(first.costBasis.kind).toBe("included");
-    const second = await native.prepareProcessing!({ ...input, credentialProfile: profile("two") });
+    const second = await native.prepareProcessing!({ ...input, chosen: first.receipt, credentialProfile: profile("two") });
     expect(second.receipt).toMatchObject({
       submitted: "standard",
       submittedNative: "default",

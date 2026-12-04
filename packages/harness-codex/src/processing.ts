@@ -68,6 +68,12 @@ export function prepareCodexProcessing(
   const listed = capability?.nativeModes.find(
     (entry) => codexTierMode(entry.id) === preference,
   )?.id;
+  if (preference === "ultrafast" && nativeOverride === undefined && (!listed || !allowPaid)) {
+    const fast = prepareCodexProcessing("fast", capability, undefined, allowPaid, subscription);
+    if (fast?.submitted === "fast") {
+      return { ...fast, requested: preference, reason: "ultrafast_unavailable; fast_selected" };
+    }
+  }
   const fallback = preference !== "standard" && !listed;
   const selectedNative = nativeOverride ?? (listed || (fallback ? "default" : requestedTier));
   return codexProcessingForPaidPolicy(
@@ -88,27 +94,6 @@ export function prepareCodexProcessing(
     allowPaid,
     subscription,
   );
-}
-
-export function selectCodexAcceleratedProcessing(
-  preference: "ultrafast" | "fast",
-  capability: ProcessingCapability | undefined,
-  allowPaid = true,
-  subscription: boolean | null = null,
-): ProcessingReceipt | undefined {
-  const allowed =
-    preference === "ultrafast" ? (["ultrafast", "fast"] as const) : (["fast"] as const);
-  for (const mode of allowed) {
-    const receipt = prepareCodexProcessing(mode, capability, undefined, allowPaid, subscription);
-    if (receipt?.submitted === mode) {
-      return {
-        ...receipt,
-        requested: preference,
-        reason: mode === preference ? receipt.reason : "ultrafast_unavailable; fast_selected",
-      };
-    }
-  }
-  return undefined;
 }
 
 /** Only a mode-qualified included allowance can retain nonstandard service

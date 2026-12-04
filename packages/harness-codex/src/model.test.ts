@@ -516,7 +516,7 @@ describe("Ultrafast on a live Codex model turn", () => {
   });
 
   it.each([[["priority"]], [[]]])(
-    "does not submit unadvertised Ultrafast (tiers %j): ordinary service, its reason, the same turn",
+    "does not submit unadvertised Ultrafast (tiers %j): selects the next available tier in the same turn",
     async (tiers) => {
       const fixture = setup();
       const sends: RequestInit[] = [];
@@ -542,12 +542,15 @@ describe("Ultrafast on a live Codex model turn", () => {
         },
         fixture.context,
       );
-      // One ordinary generation; the unsupported wire value is never sent.
+      const fast = tiers.length > 0;
+      // Even if Codex reports Standard after Fast, this turn is sent once.
       expect(result.outcome).toBe("completed");
       expect(fixture.onDispatch).toHaveBeenCalledTimes(1);
       expect(sends).toHaveLength(2);
       const sent = sends[1];
-      expect(JSON.parse(String(sent.body))).not.toHaveProperty("service_tier");
+      const payload = JSON.parse(String(sent.body));
+      if (fast) expect(payload.service_tier).toBe("priority");
+      else expect(payload).not.toHaveProperty("service_tier");
       expect(String(sent.body)).not.toContain("ultrafast");
       // The opaque turn state and the cache identity ride through unchanged.
       const headers = new Headers(sent.headers);
@@ -557,11 +560,13 @@ describe("Ultrafast on a live Codex model turn", () => {
       // The consumer reads the reason through the result schema the daemon applies.
       expect(ModelCallResult.parse(result).processing).toEqual({
         requested: "ultrafast",
-        submitted: "standard",
-        submittedNative: null,
+        submitted: fast ? "fast" : "standard",
+        submittedNative: fast ? "priority" : null,
         observed: "standard",
         observedNative: ["default"],
-        reason: "requested_mode_not_advertised; ordinary_service_requested",
+        reason: fast
+          ? "ultrafast_unavailable; fast_selected"
+          : "requested_mode_not_advertised; ordinary_service_requested",
         source: "codex.service_tier",
       });
     },
@@ -607,42 +612,6 @@ describe("Ultrafast on a live Codex model turn", () => {
       reason: "native_explicit",
     });
   });
-
-  it.each([
-    [["ultrafast", "priority"], "ultrafast"],
-    [["priority"], "fast"],
-    [["default"], null],
-  ] as const)(
-    "keeps the accelerated floor for the selected catalog %j",
-    async (tiers, expected) => {
-      const fixture = setup((init) => {
-        expect(JSON.parse(String(init?.body)).service_tier).toBe(
-          expected === "fast" ? "priority" : expected,
-        );
-        return answered("default", "token");
-      });
-      fixture.fetcher.mockResolvedValueOnce(tiered(...tiers));
-      fixture.request.options.processingPreference = "ultrafast";
-      fixture.request.options.processingFallback = "fast_or_refuse";
-      const result = await fixture.adapter.invoke(fixture.request, fixture.context);
-      const sends = fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
-      expect(sends).toHaveLength(expected === null ? 0 : 1);
-      expect(fixture.onDispatch).toHaveBeenCalledTimes(expected === null ? 0 : 1);
-      if (expected === null) {
-        expect(result.problem).toMatchObject({
-          code: "processing_unavailable",
-          context: { generationStarted: false },
-        });
-        expect(result.problem?.context).not.toHaveProperty("processingFallback");
-      } else {
-        expect(result.processing).toMatchObject({
-          requested: "ultrafast",
-          submitted: expected,
-          observed: "standard",
-        });
-      }
-    },
-  );
 
   it("classifies only a confirmed pre-generation Ultrafast refusal as advisory", async () => {
     const refused = (status: number, code: string) => {

@@ -8,7 +8,6 @@ export { parseCodexModelCatalog } from "./model-catalog.js";
 import { codexCapabilityRefusal } from "./model-capability-refusal.js";
 import {
   prepareCodexProcessing,
-  selectCodexAcceleratedProcessing,
   observeCodexProcessing,
   codexProcessingCost,
 } from "./processing.js";
@@ -231,29 +230,11 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
             parameter: "reasoningEffort",
           });
         }
-        const { processingPreference, processingFallback, serviceTier } = request.options;
-        if (processingFallback === "fast_or_refuse") {
-          if (
-            (processingPreference !== "ultrafast" && processingPreference !== "fast") ||
-            serviceTier !== undefined
-          ) {
-            throw new CodexModelError(
-              "invalid_request",
-              "fast_or_refuse needs Fast or Ultrafast and no explicit native serviceTier.",
-              { parameter: "processingFallback" },
-            );
-          }
-          processing = selectCodexAcceleratedProcessing(processingPreference, model?.processing);
-          if (!processing) {
-            throw new CodexModelError(
-              "processing_unavailable",
-              "No permitted accelerated Codex service tier is advertised for this account and model.",
-              { generationStarted: false, processingRefusal: "unsupported" },
-            );
-          }
-        } else {
-          processing = prepareCodexProcessing(processingPreference, model?.processing, serviceTier);
-        }
+        processing = prepareCodexProcessing(
+          request.options.processingPreference,
+          model?.processing,
+          request.options.serviceTier,
+        );
         // HTTP has no inherited CLI setting to clear. An unsupported preference
         // leaves the wire parameter absent; the receipt still names ordinary service.
         if (processing?.reason === "requested_mode_not_advertised; ordinary_service_requested")
