@@ -1,5 +1,6 @@
 ---
 "@claudexor/harness-codex": patch
+"@claudexor/orchestrator": patch
 "@claudexor/schema": patch
 "@claudexor/cli": patch
 ---

@@ -185,6 +185,11 @@ describe("Codex subscription allowance is native-mode qualified", () => {
           processing_allow_paid: allowPaid,
           resume_session_id,
         });
+        // With no receipt attached, the exec builder prepares its own from the default
+        // model's catalog and still takes no Fast step.
+        expect(codexExecArgs(spec, { effortCatalog: catalog, effort: "high" })).toContain(
+          'service_tier="default"',
+        );
         // The prepared receipt and the adapter's own preparation send the same tier.
         for (const sent of [
           { ...spec, processing: unnamed.receipt },

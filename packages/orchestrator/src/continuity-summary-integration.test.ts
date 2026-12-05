@@ -6,18 +6,27 @@
  * Orchestrator + resolveContinuity seam (the daemon-side facts wired as the
  * daemon wires them).
  */
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { runCapture } from "@claudexor/core";
+import { prepareHarnessProcessing, runCapture } from "@claudexor/core";
 import type { HarnessAdapter, ProcessingAdmission } from "@claudexor/core";
-import { ConformanceReport, HarnessManifest } from "@claudexor/schema";
+import {
+  ConformanceReport,
+  CredentialProfile,
+  HarnessManifest,
+  HarnessRunSpec,
+  type HarnessEvent,
+} from "@claudexor/schema";
 import { readThreadSummary } from "@claudexor/workspace";
+import { clearCodexEffortCache, createCodexAdapter } from "../../harness-codex/src/index.js";
+import { readModelListEfforts } from "../../harness-codex/src/effort-probe.js";
 import { Orchestrator } from "./orchestrator.js";
 import type { ThreadContinuityContext } from "./orchestrator.js";
 import type { ContinuityDisclosureResult } from "./continuity.js";
 import { summarizeThreadPrefix } from "./continuity-summary.js";
+import { runModelGovernedRoute } from "./modelGovernance.js";
 import { rmSync as __rmSyncReap } from "node:fs";
 import { afterAll as __afterAllReap } from "vitest";
 
@@ -236,5 +245,288 @@ describe("[INV-137] V9c cached summary replaces the one-line collapse in the pac
     expect((seen[1] as { processing_cost_basis: unknown }).processing_cost_basis).toMatchObject({
       kind: "included",
     });
+  });
+});
+
+describe("[INV-137] a Codex summary pass names no model and keeps ordinary service (#806)", () => {
+  afterEach(() => clearCodexEffortCache());
+
+  type Tiers = { id: string }[];
+  /** Service tiers of the lane's named model `one` and of the account's default
+   * model `two`; `configModel` is a model the account's own `config.toml` starts
+   * instead, which the catalog does not list. */
+  interface Account {
+    one: Tiers;
+    two: Tiers;
+    configModel?: string;
+  }
+
+  /** A registered sign-in account whose CLI records each launch. */
+  function codexLane(account: Account) {
+    const launches: HarnessRunSpec[] = [];
+    const args: string[][] = [];
+    const home = join(process.env["CLAUDEXOR_CONFIG_DIR"]!, "acct");
+    if (account.configModel) {
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, "config.toml"), `model = "${account.configModel}"\n`);
+    }
+    const adapter = createCodexAdapter({
+      detectVersion: async () => "codex-cli 0.156.1",
+      hasApiKey: () => false,
+      codexApiKey: () => {
+        throw new Error("API fallback forbidden");
+      },
+      resolveProfileSecret: () => {
+        throw new Error("API secrets forbidden");
+      },
+      probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
+      probeEfforts: async () =>
+        readModelListEfforts(
+          [
+            { id: "one", serviceTiers: account.one },
+            { id: "two", isDefault: true, serviceTiers: account.two },
+          ].map((model) => ({
+            ...model,
+            supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+          })),
+        ),
+      runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
+        launches.push(options.spec);
+        args.push(options.args);
+        const ts = new Date().toISOString();
+        const sessionId = options.spec.session_id;
+        yield { type: "message", session_id: sessionId, ts, text: SUMMARY_MARKER, final: true };
+        yield { type: "completed", session_id: sessionId, ts };
+      },
+    });
+    const profile = CredentialProfile.parse({
+      profile_id: "acct",
+      harness_id: "codex",
+      display_name: "acct",
+      credential_kind: "config_dir_login",
+      isolation_locator: home,
+    });
+    return { adapter, profile, launches, args };
+  }
+  type Lane = ReturnType<typeof codexLane>;
+  type SummaryProcessing = NonNullable<Parameters<typeof summarizeThreadPrefix>[0]["processing"]>;
+
+  /** The lane's own turn names model `one` and runs through the per-spawn gate; the
+   * receipt routing captures for it is what `resolveContinuity` hands the summary. */
+  async function laneTurn(
+    lane: Lane,
+    preference: "ultrafast" | "fast",
+    allowPaid: boolean,
+  ): Promise<SummaryProcessing> {
+    for await (const _ of runModelGovernedRoute(
+      {
+        adapter: lane.adapter,
+        knownModels: [],
+        modelInventory: {
+          model_inventory_routes: ["local_session"],
+          model_inventory_absence: "advisory",
+        },
+        authRouteEstimate: "local_session",
+        quotaAdmission: { profile: lane.profile },
+        settings: null,
+        paidFallback: "allowed_within_cap",
+      },
+      HarnessRunSpec.parse({
+        session_id: "lane",
+        intent: "explain",
+        prompt: "lane turn",
+        cwd: "/fixture",
+        model_hint: "one",
+        effort_hint: "high",
+        credential_profile: lane.profile,
+        processing_preference: preference,
+        processing_allow_paid: allowPaid,
+      }),
+    )) {
+      /* the lane's dispatch */
+    }
+    const captured = await prepareHarnessProcessing(lane.adapter, {
+      preference,
+      model: "one",
+      effort: "high",
+      cwd: "/fixture",
+      credentialProfile: lane.profile,
+      allowPaid,
+    });
+    return {
+      processing_preference: preference,
+      processing: captured.receipt,
+      processing_cost_basis: captured.costBasis,
+      processing_allow_paid: allowPaid,
+    };
+  }
+
+  async function summary(
+    lane: Lane,
+    processing: SummaryProcessing,
+    options: { adapter?: HarnessAdapter; signal?: AbortSignal; model?: string } = {},
+  ) {
+    const admitted: Pick<HarnessRunSpec, "model_hint" | "processing" | "processing_cost_basis">[] =
+      [];
+    let dispatched = 0;
+    const text = await summarizeThreadPrefix({
+      adapter: options.adapter ?? lane.adapter,
+      turns: [{ id: "t1", prompt: "decision", outputText: "state" }],
+      cwd: "/fixture",
+      env: {},
+      ...(options.model ? { model: options.model } : {}),
+      credentialProfile: lane.profile,
+      authPreference: "auto",
+      envInheritance: "clean",
+      ...(options.signal ? { signal: options.signal } : {}),
+      processing,
+      processingAdmission: (spec) => {
+        admitted.push({
+          model_hint: spec.model_hint,
+          processing: spec.processing,
+          processing_cost_basis: spec.processing_cost_basis,
+        });
+      },
+      physicalDispatchStarted: () => {
+        dispatched += 1;
+      },
+    });
+    return { text, admitted, dispatched };
+  }
+
+  const fastOnly: Account = { one: [{ id: "priority" }], two: [] };
+  const premium = [{ id: "ultrafast" }, { id: "priority" }];
+  const ultrafastCases: {
+    name: string;
+    account: Account;
+    allowPaid: boolean;
+    laneReason: string;
+  }[] = [
+    {
+      name: "the account's default model lists no accelerated tier",
+      account: fastOnly,
+      allowPaid: true,
+      laneReason: "ultrafast_unavailable; fast_selected",
+    },
+    {
+      name: "the default model lists Ultrafast and config.toml starts another model",
+      account: { one: [{ id: "priority" }], two: premium, configModel: "three" },
+      allowPaid: true,
+      laneReason: "ultrafast_unavailable; fast_selected",
+    },
+    {
+      name: "paid processing is off and both models list Ultrafast",
+      account: { one: premium, two: premium },
+      allowPaid: false,
+      laneReason: "paid_processing_disallowed; fast_selected",
+    },
+  ];
+
+  it.each(ultrafastCases)(
+    "Ultrafast, $name: the lane's model takes Fast; the summary keeps ordinary service",
+    async ({ account, allowPaid, laneReason }) => {
+      const lane = codexLane(account);
+      const captured = await laneTurn(lane, "ultrafast", allowPaid);
+      expect(lane.args[0]![lane.args[0]!.indexOf("-m") + 1]).toBe("one");
+      expect(lane.args[0]).toContain('service_tier="priority"');
+      expect(captured.processing).toMatchObject({
+        requested: "ultrafast",
+        submitted: "fast",
+        reason: laneReason,
+      });
+      const { text, admitted } = await summary(lane, captured);
+      expect(text).toContain(SUMMARY_MARKER);
+      expect(admitted[0]?.processing?.submittedNative).toBe("default");
+      expect(admitted).toEqual([
+        {
+          model_hint: null,
+          processing: {
+            requested: "ultrafast",
+            submitted: "standard",
+            submittedNative: "default",
+            observed: "unknown",
+            observedNative: [],
+            reason: "model_unnamed; ordinary_service_requested",
+            source: "codex.service_tier",
+          },
+          processing_cost_basis: expect.objectContaining({
+            nativeMode: "default",
+            kind: "included",
+          }),
+        },
+      ]);
+      expect(lane.launches).toHaveLength(2);
+      expect(lane.args[1]).not.toContain("-m");
+      expect(lane.args[1]).toContain('service_tier="default"');
+      expect(lane.args[1]!.join(" ")).not.toMatch(/priority|ultrafast/);
+    },
+  );
+
+  it("exact Fast and an explicit native tier: the summary keeps the captured receipt, as before", async () => {
+    const lane = codexLane(fastOnly);
+    const captured = await laneTurn(lane, "fast", true);
+    expect(captured.processing).toMatchObject({ requested: "fast", submittedNative: "priority" });
+    const exact = await summary(lane, captured);
+    expect(exact.admitted[0]!.processing).toEqual(captured.processing);
+    expect(lane.args[1]).toContain('service_tier="priority"');
+    // A deliberate native choice under an Ultrafast request, as a named native Fast
+    // model records it, is not the named-model step: it is kept too.
+    const explicit = {
+      ...captured.processing!,
+      requested: "ultrafast" as const,
+      reason: "native_explicit",
+    };
+    const kept = await summary(lane, {
+      ...captured,
+      processing_preference: "ultrafast",
+      processing: explicit,
+    });
+    expect(kept.admitted[0]!.processing).toEqual(explicit);
+    expect(lane.args[2]).toContain('service_tier="priority"');
+  });
+
+  it("exact Ultrafast: the summary keeps the captured receipt, as before", async () => {
+    const lane = codexLane({ one: premium, two: [] });
+    const captured = await laneTurn(lane, "ultrafast", true);
+    expect(captured.processing).toMatchObject({
+      requested: "ultrafast",
+      submitted: "ultrafast",
+      submittedNative: "ultrafast",
+    });
+    const { admitted } = await summary(lane, captured);
+    expect(admitted[0]!.processing).toEqual(captured.processing);
+    expect(lane.args[1]).toContain('service_tier="ultrafast"');
+  });
+
+  it("a summary that names its model keeps the receipt prepared for that model", async () => {
+    // A Codex pass names no model today; one that did would keep its lane's step.
+    const lane = codexLane(fastOnly);
+    const captured = await laneTurn(lane, "ultrafast", true);
+    const { admitted } = await summary(lane, captured, { model: "one" });
+    expect(admitted).toEqual([
+      expect.objectContaining({ model_hint: "one", processing: captured.processing }),
+    ]);
+    expect(lane.args[1]![lane.args[1]!.indexOf("-m") + 1]).toBe("one");
+    expect(lane.args[1]).toContain('service_tier="priority"');
+  });
+
+  it("a cancellation while the summary prepares its service admits and dispatches nothing", async () => {
+    const lane = codexLane(fastOnly);
+    const captured = await laneTurn(lane, "ultrafast", true);
+    const run = new AbortController();
+    let prepared = 0;
+    const adapter: HarnessAdapter = {
+      ...lane.adapter,
+      prepareProcessing: async (spec) => {
+        const result = await lane.adapter.prepareProcessing!(spec);
+        prepared += 1;
+        run.abort();
+        return result;
+      },
+    };
+    const cancelled = await summary(lane, captured, { adapter, signal: run.signal });
+    expect(prepared).toBe(1);
+    expect(cancelled).toEqual({ text: null, admitted: [], dispatched: 0 });
+    expect(lane.launches).toHaveLength(1);
   });
 });
