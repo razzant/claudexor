@@ -3,6 +3,8 @@ import { CLAUDEXOR_VERSION, nowIso } from "@claudexor/util";
 import { codexAppServerInput } from "./attachments.js";
 import { asObject, type JsonObject, type CodexAppServerRunInput } from "./app-server-protocol.js";
 import { codexAppServerThreadRequest, codexTurnParams } from "./app-server-session.js";
+import { codexDefaultContextWindow } from "./app-server-context-window.js";
+import { notificationArrival } from "./app-server-mcp-startup.js";
 import { ownsNotification } from "./app-server-threads.js";
 import { codexAppServerVersion } from "./missing-capability.js";
 
@@ -60,10 +62,13 @@ export async function startCodexTurn(input: {
 
 /** Initialize the server and record its own version before starting or resuming a thread. */
 export async function startCodexThread(
-  input: Pick<CodexAppServerRunInput, "spec" | "effort">,
-  request: (method: string, params: JsonObject) => Promise<JsonObject>,
+  input: CodexAppServerRunInput,
+  request: (method: string, params: JsonObject, taint?: boolean) => Promise<JsonObject>,
   notify: (method: string, params: JsonObject | null) => Promise<void>,
   observeVersion: (version: unknown) => void,
+  signal: AbortSignal,
+  live: () => boolean,
+  unconfirmed: Parameters<typeof codexDefaultContextWindow>[4],
 ): Promise<{ threadResult: JsonObject; threadId: string }> {
   const initialized = await request("initialize", {
     clientInfo: { name: "claudexor", version: CLAUDEXOR_VERSION },
@@ -73,8 +78,44 @@ export async function startCodexThread(
   const userAgent = initialized["userAgent"];
   observeVersion(codexAppServerVersion(userAgent));
   await notify("initialized", null);
-  const threadResult = await request(...codexAppServerThreadRequest(input.spec, input.effort));
+  const [method, params] = codexAppServerThreadRequest(input.spec, input.effort);
+  const config = asObject(params["config"]);
+  const window = await codexDefaultContextWindow(input, request, signal, live, unconfirmed);
+  if (!live()) throw new Error("Codex did not dispatch the thread");
+  if (window !== null && config) config["model_context_window"] = window;
+  const threadResult = await request(method, params);
   const threadId = asObject(threadResult["thread"])?.["id"];
   if (typeof threadId !== "string") throw new Error("Codex app-server omitted thread id");
   return { threadResult, threadId };
+}
+
+/** Read the same arrival queue for startup matches and the subsequent ordered stream. */
+export function codexNotificationReaders(
+  notifications: JsonObject[],
+  waiter: { wake?: () => void },
+  assertLive: () => void,
+) {
+  const nextNotification = async (
+    method: string,
+    accept: (params: JsonObject | null) => boolean = () => true,
+    consume = true,
+  ): Promise<JsonObject> => {
+    for (;;) {
+      const index = notifications.findIndex(
+        (item) => item["method"] === method && accept(asObject(item["params"])),
+      );
+      if (index >= 0) return consume ? notifications.splice(index, 1)[0]! : notifications[index]!;
+      assertLive();
+      await notificationArrival(waiter);
+    }
+  };
+  const takeNotification = async (timeoutMs?: number): Promise<JsonObject | null> => {
+    for (;;) {
+      const next = notifications.shift();
+      if (next) return next;
+      assertLive();
+      if (!(await notificationArrival(waiter, timeoutMs))) return null;
+    }
+  };
+  return { nextNotification, takeNotification };
 }

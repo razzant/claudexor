@@ -12,10 +12,17 @@
  * every unpinned pool choice (runs, reviewers, the Accounts `next_up`
  * projection) reads them.
  */
+import { loadConfig } from "@claudexor/config";
+import type { CredentialExecutionSubject } from "@claudexor/core";
 import { logPath, type AccountEvidence, type QuotaRegistry } from "@claudexor/daemon";
 import { Orchestrator, createCredentialExecutionObserver } from "@claudexor/orchestrator";
 import { buildRegistry } from "./registry.js";
-import type { RuntimeConcurrencyCaps, CapturedRunStart } from "@claudexor/schema";
+import type {
+  CredentialProfile,
+  RuntimeConcurrencyCaps,
+  CapturedRunStart,
+} from "@claudexor/schema";
+import { noProjectRepoRoot } from "@claudexor/util";
 import { logLine } from "./log-line.js";
 import { daemonRunScopeIndex } from "./run-scope-index.js";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
@@ -36,6 +43,38 @@ function refusalMemory(
   };
 }
 
+/**
+ * Local proof that the row a try was dispatched on is still the SAME
+ * registration: identical non-null creation stamp and binding coordinates
+ * (the fields `accountBindingDigest` keys service history on; label and
+ * Enabled excluded). It is not an account or payer identity. A removed,
+ * re-created, replaced, hand-written (no stamp) or unreadable row proves
+ * nothing.
+ */
+function sameRegistration(
+  subject: CredentialExecutionSubject,
+  registered: () => readonly CredentialProfile[],
+): boolean {
+  const dispatched = subject.registration;
+  if (subject.profileId === null || !dispatched?.created_at) return false;
+  let row: CredentialProfile | undefined;
+  try {
+    row = registered().find(
+      (profile) =>
+        profile.harness_id === subject.harnessId && profile.profile_id === subject.profileId,
+    );
+  } catch {
+    return false;
+  }
+  return (
+    row !== undefined &&
+    row.created_at === dispatched.created_at &&
+    row.credential_kind === dispatched.credential_kind &&
+    (row.secret_ref ?? null) === dispatched.secret_ref &&
+    (row.isolation_locator ?? null) === dispatched.isolation_locator
+  );
+}
+
 export function buildRunOrchestrator(args: {
   /** The store's account evidence graph (required: never a private fallback). */
   accounts: AccountEvidence;
@@ -48,7 +87,11 @@ export function buildRunOrchestrator(args: {
   runtimeConcurrencyCaps?: RuntimeConcurrencyCaps;
   /** The store graph's dated positive login owner, shared with raw-model selection. */
   loginReadiness?: ModelLoginReadiness;
+  /** The current managed registry; tests inject rows, production reads config. */
+  registeredProfiles?: () => readonly CredentialProfile[];
 }): Orchestrator {
+  const registered =
+    args.registeredProfiles ?? (() => loadConfig(noProjectRepoRoot()).global.credential_profiles);
   const readiness = args.loginReadiness;
   const { p, quotaStore } = args;
   const credentialUnusableLedger = args.accounts.unusable;
@@ -81,9 +124,13 @@ export function buildRunOrchestrator(args: {
         observe: (event) =>
           maintain(() => {
             observer.observe(event);
-            // Numeric quota and cooldown observations remain useful while
-            // sessions run across managed login changes. Authentication proof
-            // has its separate generation/order authority in the observer.
+            // Keep existing usage/quota observations across managed login changes.
+            // An invoice is about the dispatched credential, not the profile slot:
+            // after its generation moved it installs the profile's recheck only
+            // while the dispatched registration is provably the same row. A moved
+            // generation names no other payer, and a reconnect does not pay the
+            // invoice, but a removed or re-created row must not inherit it. The
+            // attempt keeps its own vendor diagnostic either way.
             const sameProfile =
               event.credential_profile_id === undefined ||
               event.credential_profile_id === subject.profileId;
@@ -91,7 +138,13 @@ export function buildRunOrchestrator(args: {
               subject.route === null ||
               event.credential_route === undefined ||
               event.credential_route === subject.route;
-            if (sameProfile && sameRoute) {
+            if (
+              sameProfile &&
+              sameRoute &&
+              (event.payload?.["cursor_billing_refusal"] !== true ||
+                credentialUnusableLedger.current(binding) ||
+                sameRegistration(subject, registered))
+            ) {
               quotaStore().ingest(subject.harnessId, {
                 ...event,
                 ...(subject.profileId !== null ? { credential_profile_id: subject.profileId } : {}),

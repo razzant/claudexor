@@ -45,12 +45,23 @@ describe("a confirmed Codex app-server capability miss", () => {
     expect(message).toContain("claudexor harness inspect codex --latest");
   });
 
-  it("does not call a different RPC error on a required method an incompatibility", () => {
+  it("offers inspection without diagnosing an ambiguous Invalid Request as an incompatibility", () => {
     for (const method of ["thread/read", "turn/start"]) {
-      const reply = codexAppServerReply(errorFrame(-32600, "Internal error"), method, program);
+      const reply = codexAppServerReply(errorFrame(-32600, "Invalid request"), method, program);
       expect(reply.kind).toBe("rpc_error");
-      expect(messageOf(reply)).not.toContain("claudexor harness inspect codex");
+      expect(reply).toMatchObject({ error: { code: -32600 } });
+      expect(messageOf(reply)).toContain(`rejected ${method} (JSON-RPC -32600): Invalid request`);
+      expect(messageOf(reply)).toContain("claudexor harness inspect codex --latest");
+      expect(messageOf(reply)).not.toContain("does not support");
     }
+  });
+
+  it("leaves an Invalid Request on an optional method undecorated", () => {
+    const reply = codexAppServerReply(errorFrame(-32600, "steer refused"), "turn/steer", program);
+    expect(reply).toMatchObject({
+      kind: "rpc_error",
+      error: { code: -32600, message: "steer refused" },
+    });
   });
 
   it("does not call an optional method's absence an incompatible run", () => {

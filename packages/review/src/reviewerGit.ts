@@ -43,7 +43,8 @@ async function runGitOrThrow(label: string, cwd: string, args: string[]): Promis
       : "termination reason unknown (no exit code or signal observed)";
     throw reviewerGitError(label, output ? `${termination}: ${output}` : termination);
   }
-  throw reviewerGitError(label, output || `exit ${result.code}`);
+  const exit = `exit ${result.code}`;
+  throw reviewerGitError(label, output ? `${exit}: ${output}` : exit);
 }
 
 function reviewerGitError(label: string, detail: string): Error {

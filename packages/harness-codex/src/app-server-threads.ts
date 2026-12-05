@@ -21,15 +21,66 @@ export function codexCompletedEvent(
   };
 }
 
+export type CodexCleanupEvidence = Omit<
+  Extract<ProcEvent, { type: "termination_unconfirmed" }>,
+  "type"
+>;
+
 /** This producer reason limits observation; it never proves whole-tree death. */
-export function codexCleanupIsProofLimitation(
-  event: Extract<ProcEvent, { type: "termination_unconfirmed" }>,
-): boolean {
+export function codexCleanupIsProofLimitation(event: CodexCleanupEvidence): boolean {
   return (
     event.survivors.length === 0 &&
     event.unresolved.length > 0 &&
     event.unresolved.every(({ reason }) => reason === WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE)
   );
+}
+
+/** The optional catalog and the app-server each own one child and its reap result. */
+export class CodexRunCleanup {
+  private catalog?: CodexCleanupEvidence;
+  private server?: { evidence: CodexCleanupEvidence; yielded: boolean };
+
+  readonly recordCatalog = (evidence: CodexCleanupEvidence): void => {
+    this.catalog = evidence;
+  };
+  recordServer(evidence: CodexCleanupEvidence): void {
+    this.server = { evidence, yielded: true };
+  }
+  readonly recordServerAfterReadFailure = (evidence: CodexCleanupEvidence): void => {
+    this.server = { evidence, yielded: false };
+  };
+
+  get blocksStart(): boolean {
+    return !!this.server || (!!this.catalog && !codexCleanupIsProofLimitation(this.catalog));
+  }
+
+  get controlLost(): boolean {
+    // A proof limitation reported while unwinding a failed read describes the
+    // cleanup only; an independent termination event can itself fail the run.
+    const server = this.server;
+    if (server && (server.yielded || !codexCleanupIsProofLimitation(server.evidence))) return true;
+    return !!this.catalog && !codexCleanupIsProofLimitation(this.catalog);
+  }
+
+  get unconfirmed(): boolean {
+    return !!(this.server || this.catalog);
+  }
+
+  payload(): JsonObject {
+    if (!this.unconfirmed) return {};
+    const server = this.server?.evidence;
+    const catalog = this.catalog;
+    const survivors = new Set([...(server?.survivors ?? []), ...(catalog?.survivors ?? [])]);
+    const unresolved = new Map(
+      [...(server?.unresolved ?? []), ...(catalog?.unresolved ?? [])].map((group) => [
+        `${group.pgid}:${group.reason}`,
+        group,
+      ]),
+    );
+    return {
+      termination_unconfirmed: { survivors: [...survivors], unresolved: [...unresolved.values()] },
+    };
+  }
 }
 
 /** Positive finality for normal teardown, not catch/cancel or an unknown turn. */

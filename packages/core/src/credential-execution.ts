@@ -1,4 +1,5 @@
 import type {
+  CredentialProfile,
   CredentialRoute,
   CredentialUnusableObservation,
   HarnessEvent,
@@ -11,7 +12,16 @@ export interface CredentialExecutionSubject {
   profileId: string | null;
   route: CredentialRoute | null;
   requestedModel: string | null;
+  /** The dispatched row's non-secret registration coordinates (the fields the
+   * daemon's account binding digest keys service history on). Local proof of
+   * the SAME registration, never a vendor account or payer identity. */
+  registration?: CredentialRegistration | null;
 }
+
+export type CredentialRegistration = Pick<
+  CredentialProfile,
+  "credential_kind" | "secret_ref" | "isolation_locator" | "created_at"
+>;
 
 export interface CredentialExecutionBinding {
   subject: CredentialExecutionSubject;
@@ -81,6 +91,14 @@ export function credentialExecutionSubject(
           ? "vendor_native"
           : null,
     requestedModel: spec.model_hint ?? null,
+    registration: profile
+      ? {
+          credential_kind: profile.credential_kind,
+          secret_ref: profile.secret_ref ?? null,
+          isolation_locator: profile.isolation_locator ?? null,
+          created_at: profile.created_at ?? null,
+        }
+      : null,
   };
 }
 

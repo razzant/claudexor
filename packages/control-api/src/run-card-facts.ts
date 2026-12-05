@@ -1,12 +1,16 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  CONTROL_CAPABILITIES_HEADER,
+  CONTROL_ROUTE_RECEIPT_HEADER,
   PlanQuestionsArtifact,
   derivePlanReadiness,
   RunFailure,
+  WorkProduct,
   isTerminalLifecycle,
   outcomeFactsFromFailure,
+  runFactsForReader,
   type ControlRunDetail,
   type DecisionRecord,
-  type RunFacts,
   type RunOutcomeFacts,
   type WorkState,
   type RunTelemetry,
@@ -78,56 +82,35 @@ export function legacyRunOutcomeFacts(
   };
 }
 
-/** The typed fact holders of a run answer: a summary row, a run detail, a history run. */
-interface RunFactHolder {
-  outcomeFacts?: RunOutcomeFacts | null;
-  failure?: RunFailure | null;
-  runFacts?: RunFacts | null;
-  decision?: DecisionRecord | null;
+export { runFactsForReader } from "@claudexor/schema";
+
+export function varyRunFacts(res: ServerResponse, method: string, path: string): void {
+  if (method === "GET" && /^\/(?:runs(?:\/[^/]+)?|threads\/[^/]+)$/.test(path)) {
+    res.setHeader("Vary", `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}`);
+  }
 }
 
-const engineStop = (facts: RunOutcomeFacts): RunOutcomeFacts =>
-  facts.reason === "run_deadline_expired" ? { ...facts, reason: "host_cancelled" } : facts;
-
-/**
- * run-deadline/1 facts of one run answer, as its HTTP reader reads them
- * (`readsRunDeadline`: `X-Claudexor-Capabilities: 1` on that request). An opted-in
- * reader gets every fact as recorded. A client built before run-deadline/1 parses
- * `RunOutcomeFacts.reason` and `RunFailure.code` as closed sets and drops the whole
- * outcome or failure on the new member; for it a deadline's stop reads as the engine's
- * (`host_cancelled`, never Stop's `user_cancelled` or maxSeconds' `wall_clock_exceeded`)
- * and that failure code as untyped. Only these typed fields change: stored records, the
- * human `outcomeBanner` and the deadline record (`GET /v2/runs/:id/deadline`, `expired`)
- * keep the exact cause for every reader.
- */
-export function runFactsForReader<T extends RunFactHolder>(run: T, readsRunDeadline: boolean): T {
-  if (readsRunDeadline) return run;
-  return {
-    ...run,
-    ...(run.outcomeFacts ? { outcomeFacts: engineStop(run.outcomeFacts) } : {}),
-    ...(run.failure?.code === "run_deadline_expired"
-      ? { failure: { ...run.failure, code: null } }
-      : {}),
-    ...(run.runFacts
-      ? { runFacts: { ...run.runFacts, outcome: engineStop(run.runFacts.outcome) } }
-      : {}),
-    ...(run.decision
-      ? { decision: { ...run.decision, facts: engineStop(run.decision.facts) } }
-      : {}),
-  };
+export function readsRouteReceipt(req: IncomingMessage): boolean {
+  return req.headers[CONTROL_ROUTE_RECEIPT_HEADER] === "1";
 }
 
 /** A run detail with its summary and children, as its reader reads them (`runFactsForReader`). */
 export function detailForReader(
   detail: ControlRunDetail,
   readsRunDeadline: boolean,
+  routeReceipt = false,
 ): ControlRunDetail {
-  if (readsRunDeadline) return detail;
-  return {
-    ...runFactsForReader(detail, false),
-    summary: runFactsForReader(detail.summary, false),
-    children: detail.children.map((child) => runFactsForReader(child, false)),
-  };
+  if (readsRunDeadline && routeReceipt) return detail;
+  const projected = runFactsForReader(detail, readsRunDeadline, routeReceipt);
+  const summary = runFactsForReader(detail.summary, readsRunDeadline, routeReceipt);
+  const children = detail.children.map((child) =>
+    runFactsForReader(child, readsRunDeadline, routeReceipt),
+  );
+  return projected === detail &&
+    summary === detail.summary &&
+    children.every((child, i) => child === detail.children[i])
+    ? detail
+    : { ...projected, summary, children };
 }
 
 export function planProjectionFor(
@@ -170,34 +153,33 @@ export function projectAuthRoute(telemetry: RunTelemetry | null) {
  * The deciding try is the recorded final answer. A recorded final id the
  * journal does not hold binds nothing. A run that left no final answer binds
  * only a producer the record identifies: a successful reducer, the single
- * delivered scout of a skipped synthesis, or the named failure. Anything else stays
- * unknown; when every recorded try used one harness, that lineage is reported
- * as `soleHarness`, never as the deciding route or its model.
+ * delivered scout of a skipped synthesis, or the failure's author. A failure
+ * record written before authorship was recorded (`attemptIsAuthor` absent) may
+ * name the first of several failed candidates, so its attempt binds only when it
+ * is the run's sole recorded attempt. Anything else stays unknown; when every
+ * recorded try used one harness, that lineage is reported as `soleHarness`,
+ * never as the deciding route or its model.
  */
 export function controlRoute(
   telemetry: RunTelemetry | null,
   p: Record<string, unknown>,
-  failureAttemptId?: string | null,
+  failure?: Pick<RunFailure, "attemptId" | "attemptIsAuthor"> | null,
+  reportProducerAttemptId?: string,
 ): ControlRouteInfo | null {
   const attempts = telemetry?.attempts ?? [];
   const byId = (id: string) => attempts.findLast((a) => a.attempt_id === id);
+  const named = failure?.attemptId;
+  const failureAttemptId =
+    named && (failure.attemptIsAuthor || attempts.every((a) => a.attempt_id === named))
+      ? named
+      : undefined;
   const synthesis = telemetry?.deep_scan_synthesis;
-  // The reducer writer skips synthesis only for one delivered scout. The
-  // telemetry intentionally aggregates web use across all scouts in that mode.
-  const deliveredScouts =
-    synthesis?.status === "skipped"
-      ? attempts.filter(
-          (a) =>
-            a.outcome.deliverable_present &&
-            (a.outcome.status === "success" || a.outcome.status === "success_with_warnings"),
-        )
-      : [];
   const finalAttempt = telemetry?.final_attempt_id
     ? byId(telemetry.final_attempt_id)
     : synthesis?.status === "succeeded" && synthesis.reducer_attempt_id
       ? byId(synthesis.reducer_attempt_id)
-      : synthesis?.status === "skipped" && deliveredScouts.length === 1
-        ? deliveredScouts[0]
+      : synthesis?.status === "skipped" && reportProducerAttemptId
+        ? byId(reportProducerAttemptId)
         : failureAttemptId
           ? byId(failureAttemptId)
           : undefined;
@@ -269,4 +251,24 @@ export function controlRoute(
     soleHarness,
     verified: observed !== null,
   };
+}
+
+/** A partial scout with a success-class outcome is not necessarily the author. */
+export function projectControlRoute(
+  rec: DaemonRunRecord,
+  telemetry: RunTelemetry | null,
+  params: Record<string, unknown>,
+  failure?: Pick<RunFailure, "attemptId" | "attemptIsAuthor"> | null,
+  maxBytes?: number,
+): ControlRouteInfo | null {
+  const product =
+    telemetry?.deep_scan_synthesis?.status === "skipped"
+      ? safeReadStructuredArtifact(rec, "final/work_product.yaml", WorkProduct, maxBytes)
+      : null;
+  return controlRoute(
+    telemetry,
+    params,
+    failure,
+    product?.kind === "report" ? product.producer_attempt_id : undefined,
+  );
 }

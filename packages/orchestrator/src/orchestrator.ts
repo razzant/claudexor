@@ -8,7 +8,7 @@ import {
   promptWithPointers as renderPromptWithPointers,
   threadContextPointer,
 } from "./prompt-framing.js";
-import { cancelledNextActions, requestRefusalFailure } from "./runTerminalResults.js";
+import { requestRefusalFailure } from "./runTerminalResults.js";
 import {
   openRunScopeCustody,
   prepSignal,
@@ -33,6 +33,7 @@ import {
   failedCandidatesResult,
   failAfterCandidates,
   convergenceCause,
+  convergenceFailureGuidance,
   raceStatement,
 } from "./candidateTerminals.js";
 import {
@@ -56,6 +57,7 @@ import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 import {
   continuityWorkspace,
   carryingAttempts,
+  finishOrAttemptError,
   resumableOf,
   resumableTerminal,
   type ContinuityTerminalFacts,
@@ -323,6 +325,7 @@ import * as secretDiff from "./secretDiff.js";
 import {
   attemptInterruption,
   finalizeAttempt,
+  markCandidateFinalizationFailure,
   interruptionDetail,
   unrecoveredToolErrorFailure,
   webEvidenceFailure,
@@ -1510,6 +1513,7 @@ export class Orchestrator {
             routed.authRouteEstimate,
             diagnosticGeneration,
             admissionProbes,
+            ledger,
           );
         } catch (err) {
           // Only an implicit pool may omit a member that failed before dispatch.
@@ -1684,17 +1688,11 @@ export class Orchestrator {
         });
       }
     }
-    // outputSchema is MANDATORY (Quiz-6a): a selected lane that cannot
-    // natively constrain its final message would deliver best-effort text —
-    // that is a typed preflight refusal, never silent degradation.
-    // The former DT2.1-16 refusal of interactive-transport lanes is GONE:
-    // `--json-schema` x stream-json is live-verified on claude 2.1.221 (the
-    // model emits a schema-conformant StructuredOutput tool call and the run
-    // settles clean), so a schema run keeps its interaction channel — since
-    // the daemon always arms one, the refusal was denying claude every
-    // daemon/CLI structured-output run. The WorkReport side_tool envelope
-    // stays interactive-gated separately (workReportEnvelope) as a deliberate
-    // scope choice; the caller schema itself rides regardless.
+    // Quiz-6a: outputSchema requires native enforcement; refuse incapable lanes at preflight.
+    // DT2.1-16's interactive-transport ban was lifted after Claude 2.1.221 proved
+    // `--json-schema` with stream-json (`StructuredOutput`, clean settlement). Schema runs
+    // retain the interaction channel that the daemon always arms; only the WorkReport
+    // side_tool envelope remains separately gated by workReportEnvelope.
     if (input.outputSchema !== undefined && input.outputSchema !== null) {
       const incapable = out.filter((lane) => !lane.supportsJsonSchemaOutput);
       if (incapable.length > 0) {
@@ -2268,6 +2266,7 @@ export class Orchestrator {
     /** The caller's, like `harnessHome`: its catch keeps the tries' accounts.
      * REQUIRED, so no caller can drop them by omission again. */
     poolEvidence: PoolAttemptEvidence,
+    retained?: { telemetry?: ReturnType<typeof createAttemptTelemetry> },
   ): Promise<CandidateRun> {
     const adapter = routed.adapter;
     const knobs = routeSpecKnobs(routed, contract, modelHint, effortHint);
@@ -2466,6 +2465,7 @@ export class Orchestrator {
       beltServerName,
       browserServerName,
     );
+    if (retained) retained.telemetry = telemetry;
     let activeSessionId = spec.session_id;
     const live = liveAttempt(runInput, routed, paths, contract, attemptId, () => activeSessionId);
     const onAbort = () => void adapter.cancel?.(activeSessionId)?.catch(() => {});
@@ -2550,10 +2550,10 @@ export class Orchestrator {
               harnessEventPayload(adapter.id, attemptId, ev, stopped),
               display,
             );
-            if (signal?.aborted) continue; // a live observer may itself have pressed Stop
-            if (display) safeInvoke(onHarnessEvent, ev);
+            if (display && !signal?.aborted) safeInvoke(onHarnessEvent, ev);
+            observeAttemptTelemetry(telemetry, ev, signal?.aborted);
+            if (signal?.aborted) continue;
             observeAuthSwitch(log, adapter.id, attemptId, ev);
-            observeAttemptTelemetry(telemetry, ev);
             const mismatch = continuity.observe(ev, runSpec, telemetry.outputMarkers);
             if (mismatch) {
               harnessErrored = true;
@@ -3259,6 +3259,7 @@ export class Orchestrator {
       // actually ran under, not merely that it stopped — and on which accounts.
       let harnessHome: ScopedHarnessHome | undefined;
       const tried = new PoolAttemptEvidence(adapter.id, slot.attemptId);
+      const retained: { telemetry?: ReturnType<typeof createAttemptTelemetry> } = {};
       try {
         envelope = await kept.envelope(wsm, {
           taskId,
@@ -3330,6 +3331,7 @@ export class Orchestrator {
           harnessHome,
           undefined,
           tried,
+          retained,
         );
         ledger.settle(
           slot.lease.lease_id,
@@ -3504,6 +3506,7 @@ export class Orchestrator {
         const stop = { ledger, leaseId: slot.lease.lease_id, log, harnessId: adapter.id };
         if (AC.releaseStoppedPreparation(err, { ...stop, attemptId: slot.attemptId })) return;
         const failureCost = AC.attemptFailureCost(err, "post-stream-error", 0);
+        markCandidateFinalizationFailure(retained.telemetry);
         ledger.settle(slot.lease.lease_id, failureCost.settlement);
         const message = safeErrorMessage(err);
         const declared = declaredFailure(err);
@@ -3539,17 +3542,19 @@ export class Orchestrator {
           errored: true,
           costEstimated: failureCost.estimated,
           errors: [message],
-          telemetry: createAttemptTelemetry(
-            knobs.webPolicy,
-            contract.external_context.web_required,
-            effectiveWeb,
-            [
-              slot.routed.browserRequirement,
-              slot.routed.denyRequirement,
-              slot.routed.delegationRequirement,
-            ],
-            knobs.model,
-          ),
+          telemetry:
+            retained.telemetry ??
+            createAttemptTelemetry(
+              knobs.webPolicy,
+              contract.external_context.web_required,
+              effectiveWeb,
+              [
+                slot.routed.browserRequirement,
+                slot.routed.denyRequirement,
+                slot.routed.delegationRequirement,
+              ],
+              knobs.model,
+            ),
           infraPhase,
           ...(envelope === undefined && delegateFailure.unpreparedWorkspaceRefusal(err, message)),
           poolAttempts: tried.snapshot(),
@@ -4845,6 +4850,7 @@ export class Orchestrator {
         let run: CandidateRun;
         let harnessHome: ScopedHarnessHome | undefined;
         const tried = new PoolAttemptEvidence(adapter.id, attemptId);
+        const retained: { telemetry?: ReturnType<typeof createAttemptTelemetry> } = {};
         try {
           harnessHome = this.harnessHomeFor(wsm, envelope, routed, input);
           AC.emitHarnessStarted(log, adapter.id, attemptId, knobs);
@@ -4894,6 +4900,7 @@ export class Orchestrator {
             harnessHome,
             observedPaths,
             tried,
+            retained,
           );
           ledger.settle(
             lease.lease?.lease_id ?? "",
@@ -4918,6 +4925,7 @@ export class Orchestrator {
           // Setup failures remain unknown; post-stream persistence failures
           // carry their route-specific settlement from runCandidateInEnvelope.
           const failureCost = AC.attemptFailureCost(err, "attempt-error");
+          markCandidateFinalizationFailure(retained.telemetry);
           const message = safeErrorMessage(err);
           // A5: keep a TYPED refusal alive past this catch (race-lane parity).
           const declared = declaredFailure(err);
@@ -4957,13 +4965,15 @@ export class Orchestrator {
             errors: [message],
             poolAttempts: tried.snapshot(),
             ...(declared.code || declared.quotaRefusal ? { declaredFailure: declared } : {}),
-            telemetry: createAttemptTelemetry(
-              knobs.webPolicy,
-              contract.external_context.web_required,
-              effectiveWeb,
-              [routed.browserRequirement, routed.denyRequirement, routed.delegationRequirement],
-              knobs.model,
-            ),
+            telemetry:
+              retained.telemetry ??
+              createAttemptTelemetry(
+                knobs.webPolicy,
+                contract.external_context.web_required,
+                effectiveWeb,
+                [routed.browserRequirement, routed.denyRequirement, routed.delegationRequirement],
+                knobs.model,
+              ),
           };
           if (envelope.workspace_kind === "directory") {
             ({ files: run.files, refusal: run.captureRefusal } = await captureDirectoryCandidate({
@@ -4998,12 +5008,12 @@ export class Orchestrator {
 
         // Cancellation/deadline keeps priority over a belt failure finalized concurrently.
         if (input.signal?.aborted || processingBudgetDenial) break;
-        // When this attempt's capture failed (and no Delegate failure leads), a
-        // budget terminal the ledger settled on it (stream hard cap, exact overshoot,
-        // unverifiable cash) outranks that capture failure and its typed refusal
-        // (race parity): the budget-aware finalizer below names the budget cause and
-        // remedy first, with the capture facts, source and inspection actions after.
-        if (delegateFailure.candidateFailureKind(run) === "capture" && ledger.terminal()) {
+        // An already-settled budget terminal leads over this capture or billing refusal.
+        if (
+          ledger.terminal() &&
+          (delegateFailure.candidateFailureKind(run) === "capture" ||
+            (run.errored && run.telemetry.billingRefused))
+        ) {
           exhausted = true;
           break;
         }
@@ -5308,7 +5318,9 @@ export class Orchestrator {
     // inspection actions follow it in the failure record).
     const convBudgetMapping =
       processingBudgetDenial ||
-      (convBudgetTerminal && lastRun?.captureRefusal && isBudgetTerminal(facts.reason))
+      (convBudgetTerminal &&
+        (lastRun?.captureRefusal || lastRun?.telemetry.billingRefused) &&
+        isBudgetTerminal(facts.reason))
         ? classifyBudgetFailure({ denial: processingBudgetDenial, terminal: convBudgetTerminal })
         : null;
     if (
@@ -5473,6 +5485,12 @@ export class Orchestrator {
           ? lastRun?.declaredFailure
           : undefined;
       const inspect = secretDiff.captureInspectionActions(lastRun?.captureRefusal);
+      const guidance = convergenceFailureGuidance(
+        lastRun,
+        facts,
+        convNeedsDecision,
+        Boolean(convBudgetMapping),
+      );
       record({
         phase: convNeedsDecision ? "review" : "convergence",
         category: isBudgetTerminal(facts.reason)
@@ -5481,7 +5499,7 @@ export class Orchestrator {
             ? "cancelled"
             : convNeedsDecision
               ? "policy"
-              : (convDeclared?.category ?? "internal"),
+              : (convDeclared?.category ?? (guidance.billing ? "harness_error" : "internal")),
         code: convBudgetMapping?.code ?? convDeclared?.code ?? null,
         resetsAt: convDeclared?.resetsAt ?? null,
         requestRefusal: convDeclared?.requestRefusal,
@@ -5491,29 +5509,7 @@ export class Orchestrator {
         attemptId: lastRun?.attemptId,
         vendorFailure: convCause ? lastRun?.telemetry.vendorFailure : null,
         runDir: paths.root,
-        nextActions: [
-          ...(facts.lifecycle === "cancelled"
-            ? cancelledNextActions(facts.reason)
-            : convNeedsDecision
-              ? [
-                  "Review the blocking findings on the run's turn",
-                  "Accept the risk to apply this exact patch, or discard the change",
-                ]
-              : facts.reason === "stuck_no_progress"
-                ? [
-                    "Inspect the stable patch",
-                    "Inspect the failing gate output",
-                    "Fix the gate or provide a different repair instruction",
-                  ]
-                : lastRun?.captureRefusal // no latest patch exists to inspect
-                  ? secretDiff.captureRefusalNextActions(lastRun.captureRefusal)
-                  : [
-                      "Open diagnostics",
-                      "Inspect latest patch and review findings",
-                      "Retry with more attempts or a narrower prompt",
-                    ]),
-          ...inspect,
-        ],
+        nextActions: [...guidance.nextActions, ...inspect],
         ...(convBudgetMapping
           ? budgetFailureRecord(convBudgetMapping, { runDir: paths.root, followUps: inspect })
           : {}),
@@ -6344,6 +6340,7 @@ export class Orchestrator {
     let fallbackReason: FallbackReason | null = null;
     let priorHarness = opts.deepScan ? undefined : input.primaryHarness;
     let budgetStopped = false;
+    let finishFailed = false; // a session handoff failed to settle: no further call
     // QA-050: keep the ledger's TYPED denial (not just a boolean) so the
     // terminal names the budget sub-code, the refused route/slot, and budget
     // remediation instead of a harness auth/setup template. First denial wins —
@@ -6751,8 +6748,8 @@ export class Orchestrator {
                 shown && !input.signal?.aborted,
               );
               appendHarnessEvent(attemptEventsPath, ev);
+              observeAttemptTelemetry(telemetry, ev, input.signal?.aborted);
               if (input.signal?.aborted) continue;
-              observeAttemptTelemetry(telemetry, ev);
               const mismatch = continuity.observe(ev, runSpec, telemetry.outputMarkers);
               if (mismatch) {
                 harnessError = mismatch;
@@ -6907,6 +6904,15 @@ export class Orchestrator {
       if (!harnessError && roFinalized.outcomeClass === "contract_failure") {
         harnessError = `work_report contract: ${roUnwrapped.contractViolation}`;
       }
+      const roFinish = await finishOrAttemptError(continuity, {
+        runSpec: spec,
+        errored: harnessError !== null,
+        aborted: input.signal?.aborted === true,
+        cancelReason: typeof input.signal?.reason === "string" ? input.signal.reason : null,
+        workState: roFinalized.workState,
+      });
+      harnessError ??= roFinish.error;
+      if (roFinish.error) finishFailed = true;
       setAttemptOutcome(telemetry, {
         deliverablePresent: roFinalized.deliverablePresent,
         gatesPassed: null,
@@ -6920,13 +6926,6 @@ export class Orchestrator {
         // finalizer class qualifies: contract failures, vetoes, and context
         // interruptions keep the strict deliverable requirement.
         emptyDeliverableAllowed: roFinalized.outcomeClass === "clean",
-      });
-      const roResumable = await continuity.finish({
-        runSpec: spec,
-        errored: harnessError !== null,
-        aborted: input.signal?.aborted === true,
-        cancelReason: typeof input.signal?.reason === "string" ? input.signal.reason : null,
-        workState: roFinalized.workState,
       });
       if (harnessError) {
         log.emit("harness.completed", {
@@ -6951,7 +6950,7 @@ export class Orchestrator {
             : poolExhausted || processingRefusal
               ? { declaredFailure: declaredFailure(processingRefusal ?? poolExhausted) }
               : {}),
-          ...continuity.terminalFacts(roResumable),
+          ...continuity.terminalFacts(roFinish.resumable),
         });
         launched.delete(tried);
         if (opts.deepScan) {
@@ -6978,7 +6977,7 @@ export class Orchestrator {
         report: report || "(no output)",
         error: scoutInterrupted ? interruptionDetail(roFinalized.reason) : null,
         telemetry,
-        ...continuity.terminalFacts(roResumable),
+        ...continuity.terminalFacts(roFinish.resumable),
       });
       launched.delete(tried);
       if (opts.deepScan) {
@@ -7011,17 +7010,15 @@ export class Orchestrator {
           },
         );
       } else {
-        // ask/audit: sequential fallback chain — first success wins; a blocked
-        // attempt opens a fallback arc to the next eligible harness.
+        // ask/audit: first success wins; a blocked attempt falls back to the next harness.
         let continuationCount = 0; // D-16d: one-shot budget across the chain
         for (const [idx, routed] of adapters.entries()) {
           if (input.signal?.aborted) break;
           const first = await runReadonlyAttempt(routed, idx);
           let last = attempts[attempts.length - 1];
-          // D-16d one-shot continuation: an ELIGIBLE terminal context exhaustion
-          // (repeated_refill, no completed report) gets ONE fresh-session re-run,
-          // re-grounded by a mechanical checkpoint packet. On completion the
-          // exhausted attempt is superseded so the continuation wins the terminal.
+          if (finishFailed) break;
+          // D-16d: an eligible terminal context exhaustion gets ONE re-grounded fresh
+          // session; on completion it supersedes the exhausted attempt.
           if (
             last?.status === "success" &&
             continuationCount === 0 &&
@@ -7045,10 +7042,8 @@ export class Orchestrator {
                   priorOutput: exhausted.report,
                 }),
               );
-              // The continuation lease is reserved INSIDE runReadonlyAttempt; emit
-              // run.continuation via onLaunch (fires only AFTER the grant, before the
-              // stream) so a denied lease never leaves a false "launched" disclosure
-              // nor consumes the one-shot. A refusal emits run.continuation.denied.
+              // onLaunch fires only after the lease grant, so a denied lease neither
+              // discloses a launch nor consumes the one-shot (run.continuation.denied).
               const outcome = await runReadonlyAttempt(
                 routed,
                 idx,
@@ -7072,13 +7067,14 @@ export class Orchestrator {
                 });
               } else {
                 const cont = attempts[attempts.length - 1];
-                if (cont && cont !== exhausted && cont.status === "success") {
+                if (cont && cont !== exhausted && (cont.status === "success" || finishFailed)) {
                   exhausted.status = "failed";
                   exhausted.error =
                     exhausted.error ?? "superseded by one-shot continuation (context exhausted)";
                   last = cont;
                 }
               }
+              if (finishFailed) break;
             }
           }
           const askRefusalReason = first.status === "launched" ? last?.askRefusalReason : undefined;
@@ -7088,8 +7084,7 @@ export class Orchestrator {
             last?.telemetry.billingRefused
           )
             break;
-          // Per-harness fallback_model: one same-harness retry on FAILURE (not
-          // policy blocks or the caller's max-turns cap, #299) before the next harness.
+          // fallback_model: one same-harness retry on FAILURE (not blocks or max-turns, #299).
           const fallbackModel =
             contract.strict_model || routed.quotaAdmission.recentTimeout || askRefusalReason
               ? undefined
@@ -7130,6 +7125,7 @@ export class Orchestrator {
               });
             }
           }
+          if (finishFailed) break;
           if (!last) continue; // budget-denied slot
           if (last.telemetry.billingRefused) break; // including a refusal from the fallback model
           if (last.status === "success") {

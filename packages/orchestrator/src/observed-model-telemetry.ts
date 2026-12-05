@@ -20,7 +20,7 @@ export interface ObservedModelTelemetry {
 export interface ModelHandoff {
   /** The model hint passed to the adapter. */
   submitted: string | null;
-  /** The id a model-id effort carrier sent instead of the hint; null when the hint was sent. */
+  /** The id a model-id effort carrier prepared beside the hint; null when it prepared no other id. */
   native: string | null;
   /** true/false/null: proven different / no override or proven alias / unexplained. */
   modelFallback: boolean | null;

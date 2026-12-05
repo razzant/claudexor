@@ -38,6 +38,7 @@ export function writeFailure(
     code?: RunFailureCode | null;
     safeMessage: string;
     harnessId?: string | null;
+    /** The failure's author only; a reference to inspect belongs in rawDetailRef. */
     attemptId?: string | null;
     rawDetailRef?: string;
     logRefs?: string[];
@@ -76,6 +77,9 @@ export function writeFailure(
     code: failure.code ?? null,
     harnessId: failure.harnessId ?? null,
     attemptId: failure.attemptId ?? null,
+    // Every writer names an attempt only when it is the failure's author (a
+    // terminal over several failed attempts passes none), so the name is the proof.
+    ...(failure.attemptId ? { attemptIsAuthor: true } : {}),
     safeMessage: redactSecrets(failure.safeMessage),
     lastVendorError:
       failure.poolAttempts?.at(-1)?.lastVendorError ??

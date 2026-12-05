@@ -32,40 +32,7 @@ export function formatRunResult(result: unknown): string {
       trailer.push(`jobId: ${r["jobId"]}`);
     if (typeof r["runDir"] === "string" && r["runDir"]) trailer.push(`artifacts: ${r["runDir"]}`);
     if (typeof r["status"] === "string" && r["status"]) trailer.push(`status: ${r["status"]}`);
-    const route = readDecidingRoute(r["route"]);
-    if (route) {
-      const requested = `${route.requestedHarness === undefined ? "unknown" : (route.requestedHarness ?? "auto")}/${route.requestedModel ?? (route.requestedHarness === undefined ? "unknown" : "default")}`;
-      const decided = `${route.harnessId ?? "unknown"}/${route.submittedModel ?? "default"}${route.submittedNativeModel ? ` (sent ${route.submittedNativeModel})` : ""}`;
-      const handoff =
-        route.adapterHandoff === false
-          ? "adapter not reached"
-          : route.adapterHandoff === true
-            ? `adapter ${decided}`
-            : "adapter handoff unknown";
-      // Transitions identify their immediate predecessors, independently of the request.
-      const fromHarness = route.fallbackFromHarness ? ` from ${route.fallbackFromHarness}` : "";
-      const fromModel = route.fallbackFromModel ? ` from ${route.fallbackFromModel}` : "";
-      const changes = [];
-      if (route.harnessFallback === true) changes.push(`fallback harness${fromHarness}`);
-      if (route.modelFallback === true) changes.push(`fallback model${fromModel}`);
-      else if (route.modelFallback === null && route.adapterHandoff === true)
-        changes.push(`engine model override${fromModel}; same model not proven`);
-      const fallback = changes.length ? ` (${changes.join("; ")})` : "";
-      trailer.push(
-        `route: requested ${requested}; ${handoff}; reported ${route.observedModel ?? "unknown"}${fallback}`,
-      );
-    }
-    const controls = ControlRouteControl.array().safeParse(r["routeControls"]).data ?? [];
-    for (const control of controls) {
-      if (control.access !== "readonly" || control.accessMechanism === "fs_sandbox") continue;
-      const boundary =
-        control.accessMechanism === "native_settings"
-          ? "OS file boundary unknown (native settings)"
-          : "no OS file boundary declared";
-      const start = control.nativeSessionStarted ? "" : " (prepared; no native start reported)";
-      const line = `access: ${control.harnessId} readonly — ${boundary}${start}`;
-      if (!trailer.includes(line)) trailer.push(line);
-    }
+    trailer.push(...runRouteLines(r));
     const objectResult = r["objectResult"] as Record<string, unknown> | null | undefined;
     if (objectResult?.["patchView"] === "unavailable")
       trailer.push(
@@ -81,6 +48,64 @@ export function formatRunResult(result: unknown): string {
   return result === undefined || result === null ? "" : String(result);
 }
 
+/** The same route facts on the ordinary and scoped Delegate MCP surfaces. */
+export function runRouteLines(r: Record<string, unknown>): string[] {
+  const trailer: string[] = [];
+  const route = readDecidingRoute(r["route"]);
+  if (route) {
+    const requested = `${route.requestedHarness === undefined ? "unknown" : (route.requestedHarness ?? "auto")}/${route.requestedModel ?? (route.requestedHarness === undefined ? "unknown" : "default")}`;
+    const decided = `${route.harnessId ?? "unknown"}/${route.submittedModel ?? "default"}${route.submittedNativeModel ? ` (prepared ${route.submittedNativeModel})` : ""}`;
+    const handoff =
+      route.adapterHandoff === false
+        ? "adapter not reached"
+        : route.adapterHandoff === true
+          ? `adapter ${decided}`
+          : "adapter handoff unknown";
+    // Transitions identify their immediate predecessors, independently of the request.
+    const fromHarness = route.fallbackFromHarness ? ` from ${route.fallbackFromHarness}` : "";
+    const fromModel = route.fallbackFromModel ? ` from ${route.fallbackFromModel}` : "";
+    const changes = [];
+    if (route.harnessFallback === true) changes.push(`fallback harness${fromHarness}`);
+    if (route.modelFallback === true) changes.push(`fallback model${fromModel}`);
+    else if (route.modelFallback === null && route.adapterHandoff === true)
+      changes.push(`engine model override${fromModel}; same model not proven`);
+    const fallback = changes.length ? ` (${changes.join("; ")})` : "";
+    trailer.push(
+      `route: requested ${requested}; ${handoff}; reported ${route.observedModel ?? "unknown"}${fallback}`,
+    );
+  }
+  const controls = ControlRouteControl.array().safeParse(r["routeControls"]).data ?? [];
+  for (const control of controls) {
+    if (control.access !== "readonly" || control.accessMechanism === "fs_sandbox") continue;
+    const boundary =
+      control.accessMechanism === "native_settings"
+        ? "OS file boundary unknown (native settings)"
+        : "no OS file boundary declared";
+    const start = control.nativeSessionStarted ? "" : " (prepared; no native start reported)";
+    const line = `access: ${control.harnessId} readonly — ${boundary}${start}`;
+    if (!trailer.includes(line)) trailer.push(line);
+  }
+  return trailer;
+}
+
+/** Keep the default structured MCP payload readable by released strict clients. */
+export function withoutRouteReceipt(r: Record<string, unknown>): Record<string, unknown> {
+  const { route: _route, routeControls: _controls, ...legacy } = r;
+  if (
+    legacy["failure"] &&
+    typeof legacy["failure"] === "object" &&
+    !Array.isArray(legacy["failure"])
+  ) {
+    const {
+      credentialReadiness: _readiness,
+      attemptIsAuthor: _author,
+      ...failure
+    } = legacy["failure"] as Record<string, unknown>;
+    return { ...legacy, failure };
+  }
+  return legacy;
+}
+
 /**
  * Structured mirror of a run result (McpRunToolResult shape): the SAME facts
  * the text trailer carries, machine-readable — summary, recovery handles, and
@@ -88,8 +113,6 @@ export function formatRunResult(result: unknown): string {
  */
 export function structuredRunResult(result: unknown): Record<string, unknown> {
   const r = (result && typeof result === "object" ? result : {}) as Record<string, unknown>;
-  const route = readDecidingRoute(r["route"]);
-  const routeControls = ControlRouteControl.array().safeParse(r["routeControls"]).data;
   let summary = typeof result === "string" ? result.trim() : "";
   for (const key of ["summary", "answer", "text"]) {
     const v = r[key];
@@ -98,8 +121,6 @@ export function structuredRunResult(result: unknown): Record<string, unknown> {
   return {
     ...acceptedReceiptMetadata(r),
     ...(Array.isArray(r["attemptExecution"]) ? { attemptExecution: r["attemptExecution"] } : {}),
-    ...(route ? { route } : {}),
-    ...(routeControls ? { routeControls } : {}),
     summary,
     runId: typeof r["runId"] === "string" && r["runId"] ? r["runId"] : null,
     jobId: typeof r["jobId"] === "string" && r["jobId"] ? r["jobId"] : null,
@@ -112,7 +133,8 @@ export function structuredRunResult(result: unknown): Record<string, unknown> {
         : null,
     outcomeFacts:
       r["outcomeFacts"] && typeof r["outcomeFacts"] === "object" ? r["outcomeFacts"] : null,
-    failure: r["failure"] && typeof r["failure"] === "object" ? r["failure"] : null,
+    failure:
+      r["failure"] && typeof r["failure"] === "object" ? withoutRouteReceipt(r)["failure"] : null,
     applyEligibility:
       r["applyEligibility"] && typeof r["applyEligibility"] === "object"
         ? r["applyEligibility"]

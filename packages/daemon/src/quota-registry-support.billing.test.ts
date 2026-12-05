@@ -12,7 +12,8 @@ import {
 /**
  * Cursor billing refusal (#318), recording side. A confirmed billing event
  * (the classifier's typed output) becomes a reopening-unknown cooldown whose
- * readiness label names billing, whose `cooldown_until` is the engine's bounded
+ * readiness label names a prior invoice refusal on the profile (not a debt of
+ * whoever is signed in now), whose `cooldown_until` is the engine's bounded
  * recheck — never a payment or reset date — and which no quota read retires
  * (cursor exposes no authenticated quota refresher). Synthetic fixtures only.
  */
@@ -47,7 +48,7 @@ function snapshotOf(event: HarnessEvent, harness = "cursor"): QuotaSnapshot {
 }
 
 describe("reactiveCooldownSnapshot: Cursor billing refusal (#318)", () => {
-  it("names billing in the readiness label, with a bounded recheck and no invented reset", () => {
+  it("labels a profile recheck after a prior invoice refusal, with a bounded recheck and no invented reset", () => {
     const snap = snapshotOf(billingEvent());
     expect(snap.subject).toMatchObject({
       harness: "cursor",
@@ -57,7 +58,7 @@ describe("reactiveCooldownSnapshot: Cursor billing refusal (#318)", () => {
     expect(snap.source).toBe("cursor_rate_limit");
     const constraint = snap.constraints.find((c) => c.id === REOPENING_UNKNOWN_COOLDOWN_ID);
     expect(constraint).toBeDefined();
-    expect(constraint?.label).toBe("Billing block (unpaid invoice)");
+    expect(constraint?.label).toBe("Profile recheck (prior Cursor invoice refusal)");
     expect(constraint?.resets_at).toBeNull(); // no vendor reset or debit invented
     expect(constraint?.used_ratio).toBeNull();
     expect(constraint?.applies_to_models).toBeUndefined(); // account-wide
@@ -114,7 +115,7 @@ describe("reactiveCooldownSnapshot: Cursor billing refusal (#318)", () => {
     );
     const constraint = kept.constraints.find((c) => c.id === REOPENING_UNKNOWN_COOLDOWN_ID);
     expect(constraint).toBeDefined();
-    expect(constraint?.label).toBe("Billing block (unpaid invoice)");
+    expect(constraint?.label).toBe("Profile recheck (prior Cursor invoice refusal)");
     expect(constraint?.cooldown_until).toBe(RECHECK);
   });
 });

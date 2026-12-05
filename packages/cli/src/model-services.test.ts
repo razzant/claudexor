@@ -1318,7 +1318,12 @@ describe("production model service composition", () => {
     },
   };
 
-  function occupyFirst(f: Awaited<ReturnType<typeof fixture>>, first: ControlModelCatalogResponse) {
+  function occupyFirst(
+    f: Awaited<ReturnType<typeof fixture>>,
+    first: ControlModelCatalogResponse,
+    profileId = "a",
+    take = true,
+  ) {
     const bound = f.capabilities.bind("codex", first, "test-model");
     expect(f.capabilities.current(bound)).toBe(true);
     f.capabilities.refuse(
@@ -1336,11 +1341,12 @@ describe("production model service composition", () => {
         messages: [{ role: "system", content: "fixture earlier request" }],
       }),
     );
-    expect(f.capabilities.state("codex", "a", "test-model")).toBe("provisional");
+    expect(f.capabilities.state("codex", profileId, "test-model")).toBe("provisional");
     f.clock.now += 4 * 60 * 60_000;
-    expect(f.capabilities.state("codex", "a", "test-model")).toBe("probe_due");
+    expect(f.capabilities.state("codex", profileId, "test-model")).toBe("probe_due");
+    if (!take) return;
     expect(f.capabilities.reserve(bound, "another-operation")).toBe(true);
-    expect(f.capabilities.state("codex", "a", "test-model")).toBe("probing");
+    expect(f.capabilities.state("codex", profileId, "test-model")).toBe("probing");
   }
 
   it("does not pick again when the only bound fallback's probe belongs to another operation", async () => {
@@ -1378,6 +1384,80 @@ describe("production model service composition", () => {
     });
     expect(done.state).toBe("succeeded");
     expect(f.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps previously read fallbacks when a probe reservation races before shared DNS", async () => {
+    const f = await fixture({ inventoryAbsence: "advisory" });
+    f.cfg.credential_profiles.push({
+      ...f.profiles[0]!,
+      profile_id: "c",
+      isolation_locator: join(f.root, "c"),
+    });
+    f.catalogModels.a = [];
+    const read = f.catalog.getMockImplementation()!;
+    const probeCatalog = await f.services.routes.modelCatalog("codex", "b");
+    f.catalog.mockClear(); // The setup read is not part of the Auto selection.
+    occupyFirst(f, probeCatalog, "b", false);
+    const reserve = f.capabilities.reserve.bind(f.capabilities);
+    vi.spyOn(f.capabilities, "reserve").mockImplementation((binding, owner) => {
+      if (binding.profileId !== "b") return reserve(binding, owner);
+      expect(f.capabilities.state("codex", "b", "test-model")).toBe("probe_due");
+      expect(reserve(binding, "other-operation")).toBe(true);
+      const taken = reserve(binding, owner);
+      expect(taken).toBe(false);
+      return taken;
+    });
+    let firstCatalog: ControlModelCatalogResponse | undefined;
+    f.catalog.mockImplementation(async (ctx) => {
+      if (ctx.profile.profile_id === "c") {
+        expect(f.capabilities.state("codex", "b", "test-model")).toBe("probing");
+        expect(f.invoke).not.toHaveBeenCalled();
+        throw unreachable(true);
+      }
+      const catalog = await read(ctx);
+      if (ctx.profile.profile_id === "a") firstCatalog = catalog;
+      return catalog;
+    });
+    const done = await f.run({ mode: "auto", preferredProfileId: "a" });
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b", "c"]);
+    expect(done.state).toBe("succeeded");
+    expect(done.dispatch.route).toMatchObject({
+      credentialProfileId: "a",
+      accountFingerprint: "a",
+    });
+    expect(done.routing?.selectionReason).toBe("unlisted_fallback");
+    expect(firstCatalog).toBeDefined();
+    expect(f.invoke).toHaveBeenCalledTimes(1);
+    expect(f.invoke).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "test-model" }),
+      expect.objectContaining({ catalog: firstCatalog }),
+    );
+  });
+
+  it("shared DNS preserves an already ranked undated cooldown without claiming a quota reset", async () => {
+    const f = await fixture();
+    f.quota.ingest("codex", {
+      type: "status",
+      session_id: "fixture-old-run",
+      ts: new Date().toISOString(),
+      credential_route: "vendor_native",
+      credential_profile_id: "b",
+      rate_limit: {
+        applies_to_request_kinds: ["text"],
+        resets_at: null,
+        retry_delay_ms: null,
+        reopening: "unknown",
+      },
+    });
+    f.catalog.mockRejectedValue(unreachable(true));
+    const done = await f.run();
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
+    expect(done.problem).toMatchObject({
+      code: "catalog_unavailable",
+      context: { poolCause: "network", poolCauses: ["unavailable"] },
+    });
+    expect(done.problem?.context.resetsAt).toBeUndefined();
+    expect(f.invoke).not.toHaveBeenCalled();
   });
 
   it("refuses before invoke when the fallback cannot bind its already-read catalog", async () => {
@@ -1459,6 +1539,65 @@ describe("production model service composition", () => {
       expect(f.invoke).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps an observed missing ChatGPT login beside shared DNS without probing again", async () => {
+    const f = await fixture();
+    const ready = f.probe.getMockImplementation()!;
+    f.probe.mockImplementation((profile) =>
+      profile.profile_id === "b"
+        ? Promise.resolve({
+            profile_id: "b",
+            harness_id: "codex",
+            availability: "unavailable",
+            verification: "not_run",
+            verification_source: "local_store",
+            detail: "no ChatGPT login in the profile CODEX_HOME (run the profile login)",
+            last_verified_at: null,
+          })
+        : ready(profile),
+    );
+    f.catalog.mockRejectedValue(unreachable(true));
+    const done = await f.run();
+    expect(done.problem).toMatchObject({
+      ...sharedOutageProblem,
+      context: { ...sharedOutageProblem.context, poolCauses: ["unavailable"] },
+    });
+    expect(done.problem?.context.resetsAt).toBeUndefined();
+    expect(f.probe.mock.calls.map(([profile]) => profile.profile_id).sort()).toEqual(["a", "b"]);
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
+    expect(done.dispatch.state).toBe("not_started");
+    expect(f.invoke).not.toHaveBeenCalled();
+  });
+
+  it("keeps a known model-scoped refusal alongside shared DNS without another selection", async () => {
+    const f = await fixture();
+    f.failures.b = "model_capability_refused";
+    f.failureContext.b = { httpStatus: 404, vendorCode: "model_not_found" };
+    const prior = await f.run({ mode: "pin", profileId: "b" });
+    expect(prior.problem?.code).toBe("model_capability_refused");
+    expect(f.unusable.live()).toMatchObject([
+      { profile_id: "b", model: "test-model", code: "capability_refused" },
+    ]);
+    f.invoke.mockClear();
+    f.catalog.mockReset();
+    const admissions = vi.spyOn(f.quota, "readAdmission");
+    const readiness = vi.spyOn(f.services.loginReadiness, "probe");
+    let readsAtFailure: number[] = [];
+    f.catalog.mockImplementation(async () => {
+      readsAtFailure = [admissions.mock.calls.length, readiness.mock.calls.length];
+      throw unreachable(true);
+    });
+    const done = await f.run();
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
+    expect(done.problem).toMatchObject({
+      ...sharedOutageProblem,
+      context: { ...sharedOutageProblem.context, poolCauses: ["model"] },
+    });
+    expect(done.problem?.context.resetsAt).toBeUndefined();
+    expect(done.dispatch.state).toBe("not_started");
+    expect([admissions.mock.calls.length, readiness.mock.calls.length]).toEqual(readsAtFailure);
+    expect(f.invoke).not.toHaveBeenCalled();
+  });
 
   it("keeps an unproven catalog failure as an unavailable pool, without a reset", async () => {
     const f = await fixture();

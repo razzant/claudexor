@@ -290,13 +290,21 @@ describe("codex live-message fixture (turn/steer)", () => {
     ]);
     // The vendor echoed the steer as a userMessage carrying our clientId → one
     // typed receipt; the model answered MANGO and steps 4..12 never ran.
-    expect(events.filter((event) => event.type === "status" && !event.quota)).toEqual([
+    expect(
+      events.filter((event) => event.type === "status" && !event.quota && !event.payload?.buffered),
+    ).toEqual([
       expect.objectContaining({
         payload: {
           code: "live_input_delivered",
           message_id: "live-message-fixture",
           native_turn_id: "turn-fixture",
         },
+      }),
+    ]);
+    expect(events.filter((event) => event.payload?.buffered)).toEqual([
+      expect.objectContaining({
+        type: "status",
+        native_context_window: { requested_tokens: null, observed_tokens: 258_400 },
       }),
     ]);
     const quotaEvents = events.filter((event) => event.quota);

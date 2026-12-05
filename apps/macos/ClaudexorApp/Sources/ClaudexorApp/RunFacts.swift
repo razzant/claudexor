@@ -292,11 +292,11 @@ enum RunFacts {
         let target = "\(route.harnessId ?? "unknown")/\(route.submittedModel ?? "default")"
         let handoff = route.adapterHandoff
         let adapter = handoff == true ? target
-            : handoff == false ? "not reached" : "handoff unknown"
+            : handoff == false ? "not reached" : "handoff unknown\(route.harnessId.map { " (\($0))" } ?? "")"
         let unprovenOverride = route.unprovenOverride
         let warning = route.harnessFallback == true || route.modelFallback == true || unprovenOverride
         var help = ["Requested: \(requested.isEmpty ? "unspecified" : requested).",
-                    "Adapter: \(adapter)\(route.submittedNativeModel.map { " (sent \($0))" } ?? "").",
+                    "Adapter: \(adapter)\(route.submittedNativeModel.map { " (prepared \($0))" } ?? "").",
                     "Reported model: \(route.observedModel ?? "unknown")."]
         if let from = route.fallbackFromHarness { help.append("Replaced harness: \(from).") }
         if let from = route.fallbackFromModel { help.append("Model before override: \(from).") }
@@ -313,6 +313,7 @@ enum RunFacts {
         else if let observed = route.observedModel { text = "Reported · \(observed)" }
         else if let sole = route.soleHarness { text = "Attempts · \(sole)"; help.append("No deciding try.") }
         else if !requested.isEmpty { text = "Requested · \(requested)" }
+        else if let harness = route.harnessId { text = "Harness · \(harness)" }
         else { return nil }
         return Fact(id: warning ? "engine_route_fallback" : "engine_route", text: text,
                     glyph: warning ? "arrow.triangle.2.circlepath" : "arrow.right",
@@ -356,10 +357,10 @@ enum RunFacts {
         if let mismatch = task.authRoute?.modelMismatch {
             facts.append(Fact(
                 id: "model_mismatch",
-                text: "\(mismatch.observed) ≠ \(mismatch.requested)",
-                glyph: "arrow.triangle.2.circlepath",
-                tone: .warning,
-                help: "The vendor served \(mismatch.observed) instead of the requested \(mismatch.requested) on the named authorization attempt."
+                text: "Model labels differ",
+                glyph: "info.circle",
+                tone: .neutral,
+                help: "On this authorization attempt, submitted label: \(mismatch.requested). Reported label: \(mismatch.observed). A spelling difference alone does not establish whether the model changed."
             ))
         }
         if let access = task.accessLabel {

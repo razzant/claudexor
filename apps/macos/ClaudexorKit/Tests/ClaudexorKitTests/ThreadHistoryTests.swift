@@ -60,6 +60,51 @@ struct ThreadHistoryTests {
         }
     }
 
+    @Test func sdkHistoryBindsReleasedRoutesOnlyToWhatEachTurnProves() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HistoryURLProtocol.self]
+        let client = GatewayClient(baseURL: URL(string: "http://history.invalid")!, token: "fixture",
+                                   session: URLSession(configuration: config))
+        defer { HistoryURLProtocol.handler = nil }
+        var body = try #require(JSONSerialization.jsonObject(with: fixture("thread-history-receipts")) as? [String: Any])
+        let turns = try #require(body["turns"] as? [[String: Any]])
+        let oldRoute: [String: Any] = ["requestedModel": "requested", "harnessId": "codex",
+                                       "observedModel": "reported", "verified": true]
+        var history = [turns[0]]
+        for (ordinal, mode) in ["plan", "agent", "plan", "agent"].enumerated() {
+            var turn = turns[1]
+            var run = try #require(turn["run"] as? [String: Any])
+            var route = oldRoute
+            if ordinal == 2 { route["verified"] = false }
+            if ordinal == 3 { route["adapterHandoff"] = NSNull() }
+            run["mode"] = mode
+            run["route"] = route
+            turn["run"] = run
+            turn["id"] = "route-turn-\(ordinal)"
+            turn["ordinal"] = ordinal + 1
+            history.append(turn)
+        }
+        body["turns"] = history
+        let data = try JSONSerialization.data(withJSONObject: body)
+        HistoryURLProtocol.handler = { request in
+            let url = try #require(request.url)
+            #expect(url.path == "/v2/threads/th-history/history")
+            #expect(request.value(forHTTPHeaderField: "X-Claudexor-Route-Receipt") == "1")
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        let page = try await client.threadHistory(id: "th-history")
+        #expect(page.turns[0].run == nil)
+        let routes = page.turns.dropFirst().compactMap { $0.run?.route }
+        #expect(routes.map(\.harnessId) == ["codex", "codex", "codex", "codex"])
+        #expect(routes.map(\.requestedModel) == ["requested", "requested", "requested", "requested"])
+        #expect(routes.map(\.observedModel) == ["reported", nil, nil, "reported"])
+        #expect(routes.map(\.verified) == [true, false, false, true])
+        let roundTrip = try JSONDecoder().decode(ThreadHistoryPage.self, from: JSONEncoder().encode(page))
+        #expect(roundTrip.turns.dropFirst().map { $0.run?.route?.observedModel } == ["reported", nil, nil, "reported"])
+        let naked = try JSONDecoder().decode(RouteInfo.self, from: JSONSerialization.data(withJSONObject: oldRoute))
+        #expect(naked.harnessId == nil && naked.observedModel == nil && naked.verified == false)
+    }
+
     @Test func copyUsesOneMatchingReplayForALargeReply() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HistoryURLProtocol.self]

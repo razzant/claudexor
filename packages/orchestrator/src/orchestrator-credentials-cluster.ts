@@ -19,6 +19,7 @@ import {
 } from "@claudexor/core";
 import type { HarnessAdapter } from "@claudexor/core";
 import type { EventLog } from "@claudexor/event-log";
+import type { BudgetLedger } from "@claudexor/budget";
 import { accountPoolRows } from "./account-pool.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import { profileQuotaBlock } from "./credential-cooldown.js";
@@ -26,6 +27,7 @@ import { limitSubjectRoute, profileHeadroomBreach } from "./credential-profile-r
 import { quotaRefusalBasis, quotaRefusalResetsAt } from "./quota-refusal-scope.js";
 import {
   AdmissionProfileProbes,
+  isFreshAskInput,
   type ProfileProbe,
   type RecentAskSelection,
 } from "./account-admission-probes.js";
@@ -121,11 +123,8 @@ export class OrchestratorCredentials {
     }
   }
 
-  /** The typed effective auth route for a SELECTED credential profile
-   * (round-18 #2): adapters execute strictly by credential_kind, so routing,
-   * billing classification, model truth, and quota lookup must share this
-   * one fact — never the default store's sources or a previous default-route
-   * metric. null = no profile selected or it does not resolve here. */
+  /** Routing, billing, model facts and quota share the selected profile's credential_kind.
+   * Never use default-route evidence; null means no selected or resolvable profile. */
   profileAuthRoute(input: RunInput, harnessId: string): "local_session" | "api_key" | null {
     try {
       const profile = this.resolveCredentialProfile(input, harnessId);
@@ -407,6 +406,7 @@ export class OrchestratorCredentials {
      * send's fresh choice: only a withheld $0 Ask's unbound pool choice reads it. */
     diagnosticGeneration?: DiagnosticGeneration,
     probes?: AdmissionProfileProbes,
+    ledger?: BudgetLedger,
   ): Promise<CredentialProfile | null> {
     const adapter = this.host.registry().get(harnessId);
     const registry = this.host.config(input.repoRoot)?.global.credential_profiles ?? [];
@@ -415,13 +415,14 @@ export class OrchestratorCredentials {
       throw credentialProfilePolicyProblem(profileCardinality, "credential_profile_ambiguous");
     const probe =
       probes && adapter ? this.admissionProbe(input, adapter, probes) : this.runStartProbe(adapter);
+    const quota = this.vendorQuotaObservations();
     return resolveAccountForRun({
       harnessId,
       registry,
       policy: this.profilePolicy(input.repoRoot, harnessId),
       profileCardinality,
-      snapshots: this.host.quotaSnapshots(),
-      quota: this.vendorQuotaObservations(),
+      snapshots: quota.snapshots,
+      quota,
       unusable: this.host.credentialUnusable(),
       refusals: this.host.preProgressRefusals()?.live(),
       lastService: this.host.preProgressRefusals()?.services,
@@ -442,6 +443,11 @@ export class OrchestratorCredentials {
         ? {
             noteRecentTimeoutSelection: (status: CredentialProfileStatus) =>
               probes.noteRecentSelection(status),
+            readPoolEvidence: () => {
+              const quota = this.vendorQuotaObservations();
+              ledger?.replacePoolQuotaSnapshots(harnessId, "vendor_native", quota.snapshots);
+              return { quota, unusable: this.host.credentialUnusable() };
+            },
           }
         : {}),
       notePoolApiKeyRoute: () => this.poolApiKeyRoutes.note(input, harnessId),
@@ -457,7 +463,7 @@ export class OrchestratorCredentials {
       isOrdinaryAsk(input) &&
       !input.threadAccountBindings?.[harnessId] &&
       !input.resumeSessions?.[harnessId] &&
-      !input.continuation &&
+      isFreshAskInput(input) &&
       this.effectiveProfileId(input, harnessId) === null &&
       this.host.authPreferenceForHarness(input.repoRoot, harnessId, input.authPreference) === "auto"
     );

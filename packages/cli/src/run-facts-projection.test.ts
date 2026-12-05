@@ -498,6 +498,6 @@ it("names what an Auto fallback replaced and discloses an unproven model overrid
       },
     }),
   ).toEqual([
-    "  engine model override (same model not proven): requested claude/chosen; model before override chosen; adapter claude/claude-model (sent claude-model-high); reported claude-reported",
+    "  engine model override (same model not proven): requested claude/chosen; model before override chosen; adapter claude/claude-model (prepared claude-model-high); reported claude-reported",
   ]);
 });

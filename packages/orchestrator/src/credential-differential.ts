@@ -268,7 +268,12 @@ export async function readyProfilesForRotation(args: {
   /** Receives each probed row's composed status, the one judged below, so a caller can
    * read that same evidence without probing the row again. */
   observed?: Map<string, CredentialProfileStatus>;
-  noteAuthRevoked?: () => void;
+  noteRefusal?: (cause: "auth" | "model" | "unavailable") => void;
+  /** Local observations only, sampled once after the physical probes settle. */
+  readEvidence?: () => {
+    quota: VendorQuotaObservations;
+    unusable: readonly CredentialUnusableObservation[];
+  };
 }): Promise<ReadonlySet<string>> {
   const profiles = staticRotationCandidates({
     registry: args.registry,
@@ -277,31 +282,25 @@ export async function readyProfilesForRotation(args: {
     current: args.current,
     excluded: args.excluded ?? new Set(),
   });
-  const entries = await Promise.all(
-    profiles.map(async (profile) => ({
-      profile,
-      // Rotating INTO a profile the vendor has already rejected would spend a
-      // whole attempt to rediscover the 401 the poller reported a minute ago.
-      status: composeCredentialProfileEvidence(
-        await probeCredentialProfileStatus(profile, args.probe),
-        {
-          quota: args.quota,
-          unusable: args.unusable,
-          model: args.model,
-          route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
-        },
-        args.noteAuthRevoked,
-      ),
-    })),
+  const statuses = await Promise.all(
+    profiles.map((profile) => probeCredentialProfileStatus(profile, args.probe)),
   );
-  for (const { profile, status } of entries) args.observed?.set(profile.profile_id, status);
-  return new Set(
-    entries
-      .filter(({ profile, status }) =>
-        // Pool and rotation choices are unpinned by construction (a pin
-        // never rotates): a last positive after a timeout may admit (#363).
-        profileStatusAdmits(profile, status, { unpinned: true }),
-      )
-      .map(({ profile }) => profile.profile_id),
-  );
+  const { quota, unusable } = args.readEvidence?.() ?? args;
+  const ready = new Set<string>();
+  for (const [i, profile] of profiles.entries()) {
+    // Do not spend an attempt rediscovering a known refusal of this exact row.
+    const status = composeCredentialProfileEvidence(
+      statuses[i]!,
+      {
+        quota,
+        unusable,
+        model: args.model,
+        route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
+      },
+      args.noteRefusal,
+    );
+    args.observed?.set(profile.profile_id, status);
+    if (profileStatusAdmits(profile, status, { unpinned: true })) ready.add(profile.profile_id);
+  }
+  return ready;
 }

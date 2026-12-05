@@ -13,10 +13,10 @@ public struct RouteInfo: Codable, Sendable, Hashable {
     public let requestedHarness: String?
     public let requestedModel: String?
     public let submittedModel: String?
-    /// Id a model-id effort carrier actually sent instead of `submittedModel`.
+    /// Id a model-id effort carrier prepared for the adapter; not proof that its CLI started.
     public let submittedNativeModel: String?
-    public let observedModel: String?
-    public let harnessId: String?
+    public private(set) var observedModel: String?
+    public private(set) var harnessId: String?
     public let harnessFallback: Bool?
     /// The immediately preceding harness that this handoff replaced.
     public let fallbackFromHarness: String?
@@ -26,7 +26,11 @@ public struct RouteInfo: Codable, Sendable, Hashable {
     public let adapterHandoff: Bool?
     /// With no deciding try, the one harness every try used; never a model claim.
     public let soleHarness: String?
-    public let verified: Bool?
+    public private(set) var verified: Bool?
+    // What an older daemon reported; only the typed history projection can bind it.
+    private let releasedHarness: String?
+    private let releasedModel: String?
+    private let releasedVerified: Bool?
 
     // An explicit null on a reached adapter means that an override could not
     // be resolved through the catalog. A missing field promises nothing.
@@ -45,8 +49,12 @@ public struct RouteInfo: Codable, Sendable, Hashable {
         requestedModel = try c.decodeIfPresent(String.self, forKey: .requestedModel)
         submittedModel = bound ? try c.decodeIfPresent(String.self, forKey: .submittedModel) : nil
         submittedNativeModel = bound ? try c.decodeIfPresent(String.self, forKey: .submittedNativeModel) : nil
-        observedModel = bound ? try c.decodeIfPresent(String.self, forKey: .observedModel) : nil
-        harnessId = bound ? try c.decodeIfPresent(String.self, forKey: .harnessId) : nil
+        let model = try c.decodeIfPresent(String.self, forKey: .observedModel)
+        let harness = try c.decodeIfPresent(String.self, forKey: .harnessId)
+        observedModel = bound ? model : nil
+        harnessId = bound ? harness : nil
+        releasedModel = bound ? nil : model
+        releasedHarness = bound ? nil : harness
         harnessFallback = bound ? try c.decodeIfPresent(Bool.self, forKey: .harnessFallback) : nil
         fallbackFromHarness = bound ? try c.decodeIfPresent(String.self, forKey: .fallbackFromHarness) : nil
         let fallback = bound ? try c.decodeIfPresent(Bool.self, forKey: .modelFallback) : nil
@@ -55,8 +63,24 @@ public struct RouteInfo: Codable, Sendable, Hashable {
         let handoff = try c.decodeIfPresent(Bool.self, forKey: .adapterHandoff)
         adapterHandoff = handoff
         soleHarness = bound ? try c.decodeIfPresent(String.self, forKey: .soleHarness) : nil
-        verified = bound ? try c.decodeIfPresent(Bool.self, forKey: .verified) : false
+        let proof = try c.decodeIfPresent(Bool.self, forKey: .verified)
+        verified = bound ? proof : false
+        releasedVerified = bound ? nil : proof
         unprovenOverride = handoff == true && c.contains(.modelFallback) && fallback == nil
+    }
+
+    /// Released history turns, unlike run summaries, bound this route to the final
+    /// attempt. Its first reported model names the answer only in a Plan, whose final
+    /// attempt makes one native call (mirrors `readTurnRoute` in the engine schema).
+    public func historyTurn(mode: String?) -> RouteInfo {
+        guard let releasedHarness else { return self }
+        var turn = self
+        turn.harnessId = releasedHarness
+        if mode == "plan", releasedVerified == true {
+            turn.observedModel = releasedModel
+            turn.verified = releasedModel != nil
+        }
+        return turn
     }
 
     public func encode(to encoder: Encoder) throws {

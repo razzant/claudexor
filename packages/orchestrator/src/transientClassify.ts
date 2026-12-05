@@ -31,6 +31,8 @@ export interface TransientFailureObservation {
    * (organization refusal or verification hold), beyond a category inferred from
    * prose. In memory only, for refusal scope and the in-run account hop. */
   entitlementDenied?: true;
+  /** Adapter-proven unpaid invoice, not merely the vendor's generic billing category. */
+  cursorUnpaidInvoice?: true;
   adapterCode: string | null;
 }
 
@@ -69,6 +71,7 @@ function observation(
     signal: extra.signal ?? null,
     adapterCode: extra.adapterCode ?? null,
     ...(extra.entitlementDenied ? { entitlementDenied: true as const } : {}),
+    ...(extra.cursorUnpaidInvoice ? { cursorUnpaidInvoice: true as const } : {}),
   };
 }
 
@@ -122,6 +125,9 @@ export function classifyStatusError(event: HarnessEvent): TransientFailureObserv
   return observation(category, {
     retryDelayMs: event.status?.retry_delay_ms ?? null,
     adapterCode: ec,
+    ...(ec === "billing_error" && event.payload?.["cursor_billing_refusal"] === true
+      ? { cursorUnpaidInvoice: true as const }
+      : {}),
     // The adapter's proof of an account-wide denial, never a model's absence.
     ...((ec === "oauth_org_not_allowed" || ec === "verification_required") &&
     event.payload?.["entitlement_denied"] === true

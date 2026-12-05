@@ -1,5 +1,6 @@
 import type { HarnessAdapter, RecentAskReadinessCheck } from "@claudexor/core";
 import type { CredentialProfile, CredentialProfileStatus } from "@claudexor/schema";
+import type { RunInput } from "./orchestrator.js";
 
 export type ProfileProbe = NonNullable<HarnessAdapter["probeCredentialProfile"]>;
 export type RecentAskSelection = {
@@ -9,6 +10,13 @@ export type RecentAskSelection = {
 
 const keyOf = ({ harness_id, profile_id }: Pick<CredentialProfile, "harness_id" | "profile_id">) =>
   `${harness_id}\0${profile_id}`;
+
+/** A fresh daemon Ask may retain its own work. Prior work or a belt child
+ * cannot use this grace to open a new account session. */
+export function isFreshAskInput(input: RunInput): boolean {
+  const { from, adopt, planned } = input.continuation ?? {};
+  return !(from || adopt || planned || input.planRef || input.retryOf || input.delegatedFromRunId);
+}
 
 /** One admission pass's probes. Normal billing reuses the selected raw status;
  * the dated Ask also binds the admission owner's local-only recheck. */

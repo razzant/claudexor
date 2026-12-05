@@ -3,6 +3,8 @@ import { asObject, type CodexThreadLifecycle, type JsonObject } from "./app-serv
 export interface CodexCancellationDeps {
   /** Resolves once the app-server child accepted its stdin. */
   spawned: Promise<void>;
+  /** False proves no thread mutation RPC crossed the local dispatch boundary. */
+  threadMayHaveStarted?: () => boolean;
   /** The root thread (`thread/start|thread/resume`); null before it is known. */
   threadId: () => string | null;
   /** The root thread's active turn; sub-agent turns never appear here. */
@@ -63,6 +65,10 @@ export class CodexCancellation {
 
   private async cooperative(): Promise<void> {
     const { deps } = this;
+    if (deps.threadMayHaveStarted?.() === false) {
+      this.quiescent = true; // Subject to the process proof in cancel's finally.
+      return;
+    }
     await deps.spawned;
     const threadId = deps.threadId();
     if (!threadId) return;

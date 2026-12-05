@@ -229,6 +229,51 @@ describe("bounded SQL thread history", () => {
     expect(page.turns.map((t) => t.id)).toEqual(old.turns.map((t) => t.id));
   });
 
+  it("projects the recorded head route even when the head's turn is outside the selected page", async () => {
+    const f = await fixture(3);
+    const head = f.bind(2, "succeeded");
+    writeFileSync(
+      join(head.runDir, "final/telemetry.yaml"),
+      JSON.stringify(
+        RunTelemetry.parse({
+          schema_version: SCHEMA_VERSION,
+          run_id: head.id,
+          task_id: "task-2",
+          mode: "ask",
+          requested_access: "full",
+          effective_access: "full",
+          external_context_policy: "off",
+          effective_web_mode: "off",
+          web: {},
+          final_attempt_id: "a01",
+          attempts: [
+            {
+              attempt_id: "a01",
+              harness_id: "fake",
+              web: {},
+              observed_model: "first-try-label",
+              last_native_model: {
+                submitted: "last-try-model",
+                observed: "deciding-label",
+                model_fallback: false,
+              },
+            },
+          ],
+          generated_at: "2026-10-26T11:00:00Z",
+        }),
+      ),
+    );
+    const oldPage = f.read({ beforeTurnId: f.ids[1], limit: 1 });
+    expect(oldPage.turns.map((turn) => turn.id)).toEqual([f.ids[0]]);
+    expect(oldPage.header.headRun?.run.route).toMatchObject({
+      adapterHandoff: true,
+      submittedModel: "last-try-model",
+      observedModel: "deciding-label",
+      verified: true,
+    });
+    expect(oldPage.header.headRun?.run.route).toEqual(f.read({ limit: 1 }).turns[0]?.run?.route);
+  });
+
   it("refuses a real partition epoch change and an unserved partition, then permits a fresh served read", async () => {
     const f = await fixture(21);
     const page = f.read();

@@ -1,4 +1,9 @@
+import { mkdirSync, writeFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
+import { join } from "node:path";
+import { stringify as stringifyYaml } from "yaml";
+import { safeArtifactRoot } from "./artifact-paths.js";
+import { readFilesWorkProduct } from "./files-work-product.js";
 import { ControlRunDecisionResponse } from "@claudexor/schema";
 import { nowIso, sha256 } from "@claudexor/util";
 import type { ControlOperatorDecisionRecord, DaemonRunRecord } from "./run-record.js";
@@ -131,4 +136,27 @@ export function acceptRiskDecision(
     }
     return respond();
   });
+}
+
+/** Compatibility projection for artifact-only CLI reads; the journal record is authority. */
+export function writeOperatorDecisionProjection(
+  rec: DaemonRunRecord,
+  record: ControlOperatorDecisionRecord,
+): void {
+  const root = rec.runDir ? safeArtifactRoot(rec.runDir) : null;
+  if (!root) return;
+  mkdirSync(join(root, "arbitration"), { recursive: true });
+  writeFileSync(
+    join(root, "arbitration", "operator_decision.yaml"),
+    stringifyYaml({
+      action: record.action,
+      finding_ids: record.findingIds,
+      accepted_risks: record.acceptedRisks,
+      patch_sha256: record.patchSha256,
+      // A files result's decision binds its manifest, as the run facts read it.
+      ...(readFilesWorkProduct(rec) ? { manifest_sha256: record.patchSha256 } : {}),
+      decided_at: record.decidedAt,
+    }),
+    "utf8",
+  );
 }

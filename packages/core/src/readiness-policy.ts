@@ -11,7 +11,7 @@ type Positive<T> = { key: string; at: number; value: T };
 type Observation<T, R> = {
   latest: number;
   fact?: Positive<T>;
-  retirement?: { of: Positive<T>; reason: R };
+  retirement?: { of: Positive<T>; at: number; reason: R };
 };
 
 export class DatedPositives<T, R = never> {
@@ -40,10 +40,9 @@ export class DatedPositives<T, R = never> {
     };
     const retirementReason = (): R | undefined => {
       const retirement = this.scopes.get(scope)?.retirement;
-      const age = Date.now() - fact.at;
-      return retirement?.of === fact && age >= 0 && age < maxAgeMs
-        ? structuredClone(retirement.reason)
-        : undefined;
+      if (retirement?.of !== fact) return undefined;
+      const age = Date.now() - retirement.at;
+      return age >= 0 && age < maxAgeMs ? structuredClone(retirement.reason) : undefined;
     };
     return isCurrent()
       ? { value: structuredClone(fact.value), isCurrent, retirementReason }
@@ -51,16 +50,16 @@ export class DatedPositives<T, R = never> {
   }
 
   /** Start a physical observation. Finish with its dated fact, or empty on refusal. */
-  observe(scope: string): (fact?: Positive<T> | "preserve", reason?: R) => void {
+  observe(scope: string): (fact?: Positive<T> | "preserve", reason?: R, at?: number) => void {
     const entry: Observation<T, R> = this.scopes.get(scope) ?? { latest: 0 };
     this.scopes.set(scope, entry);
     const order = ++this.sequence;
-    return (fact, reason) => {
+    return (fact, reason, at = Date.now()) => {
       if (order < entry.latest) return;
       entry.latest = order;
       const of = entry.fact ?? entry.retirement?.of;
       entry.retirement =
-        of && reason !== undefined ? { of, reason: structuredClone(reason) } : undefined;
+        of && reason !== undefined ? { of, at, reason: structuredClone(reason) } : undefined;
       // A successful display observation clears a prior refusal without granting
       // admission or refreshing the time or identity of a positive observation.
       if (fact !== "preserve") entry.fact = fact && structuredClone(fact);

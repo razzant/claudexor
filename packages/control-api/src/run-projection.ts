@@ -1,5 +1,5 @@
 import {
-  controlRoute,
+  projectControlRoute,
   readFailure,
   strategyFromParams,
   legacyRunOutcomeFacts,
@@ -259,7 +259,7 @@ export function summarizeRun(rec: DaemonRunRecord, facts?: RunEventFacts): Contr
     toolWarningsTotal: telemetry?.tool_warnings_total ?? 0,
     result: controlRunResult(rec),
     outcomeFacts: terminalFacts.outcomeFacts,
-    route: controlRoute(telemetry, p, failure?.attemptId),
+    route: projectControlRoute(rec, telemetry, p, failure),
     // QA-034: routing rationale projected verbatim from the engine telemetry —
     // surfaces never reconstruct the order from prose.
     routingRationale: telemetry?.routing_rationale ?? null,

@@ -190,6 +190,7 @@ export class ModelLoginReadiness {
           physicalSignal.throwIfAborted();
           if (status.profile_id !== profile.profile_id || status.harness_id !== profile.harness_id)
             throw new Error("Login probe returned another profile");
+          const completedAt = Date.now();
           // A login or program change during the probe still answers this probe;
           // only an answer under one unchanged identity is retained for reuse.
           const unchanged = key !== null && (await identity()) === key;
@@ -230,6 +231,7 @@ export class ModelLoginReadiness {
             publish(
               undefined,
               unchanged && maxAge !== undefined ? confirmedSignOut(profile, status) : undefined,
+              completedAt,
             );
           else if (unchanged && (maxAge === undefined || status.verification_source === "vendor"))
             publish({ key, at: Math.min(startedAt, observedAt), value: status });

@@ -273,11 +273,12 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
     const error = credentialPoolExhausted({
       harnessId: "cursor",
       profileId: null,
-      reason: "profile_headroom_preflight",
+      reason: "vendor_limit_rejected",
       candidates,
       subjectLimit: null,
     }) as Error & { resetsAt: string | null; problem: { context: { poolCauses: string[] } } };
     expect(error.resetsAt).toBeNull();
+    expect(error.message).not.toContain("earliest pool reset");
     expect(error.problem.context.poolCauses.sort()).toEqual(["quota", "unavailable"]);
     // Alone, the refused member claims no quota at all, so no pool reader maps it to a timer.
     const alone = credentialPoolExhausted({

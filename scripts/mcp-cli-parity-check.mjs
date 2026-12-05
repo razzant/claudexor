@@ -182,6 +182,13 @@ const BOOLEAN_FLAG_MAP = {
     tool: "claudexor_run_result",
     command: "inspect",
   },
+  "include-route-receipt": {
+    mcp: "includeRouteReceipt",
+    tool: "claudexor_thread_history",
+    command: "thread",
+    subcommand: "history",
+    alsoTools: ["claudexor_run_result"],
+  },
   json: { mcp: null, reason: "CLI output shaping, not a run control" },
   "json-stream": {
     mcp: null,
@@ -470,7 +477,10 @@ for (const [toolName, verb, mapping] of [
   const fields = Object.keys(tool?.inputSchema.properties ?? {}).filter(
     (field) => !["threadId", "turnId"].includes(field),
   );
-  if (fields.sort().join() !== Object.keys(mapping).sort().join())
+  const booleanFields = Object.values(BOOLEAN_FLAG_MAP)
+    .filter(({ tool }) => tool === toolName)
+    .map(({ mcp }) => mcp);
+  if (fields.sort().join() !== [...Object.keys(mapping), ...booleanFields].sort().join())
     failures.push(`${toolName} selector fields drifted`);
   for (const [field, flag] of Object.entries(mapping)) {
     if (!cliValueFlags.includes(flag) || !threadCommand?.subcommandFlags?.[verb]?.includes(flag))
@@ -560,28 +570,41 @@ for (const declared of Object.keys(BOOLEAN_FLAG_MAP)) {
   }
 }
 
-// Inspect and run_result select the same optional result projection.
-{
-  const flag = "include-final-messages";
-  const { mcp, tool, command } = BOOLEAN_FLAG_MAP[flag];
-  const reader = tools.find((entry) => entry.name === tool);
-  if (
-    reader?.annotations?.readOnlyHint !== true ||
-    reader.inputSchema.properties?.[mcp]?.type !== "boolean" ||
-    reader.inputSchema.required?.includes(mcp)
-  ) {
-    failures.push(`${tool} must accept the optional boolean '${mcp}' on its read`);
+// Read projection flags are command/verb-scoped, not inference run controls.
+for (const [flag, { mcp, tool, command, subcommand, alsoTools = [] }] of Object.entries(
+  BOOLEAN_FLAG_MAP,
+)) {
+  if (!tool) continue;
+  const readers = [tool, ...alsoTools];
+  for (const name of readers) {
+    const reader = tools.find((entry) => entry.name === name);
+    if (
+      reader?.annotations?.readOnlyHint !== true ||
+      reader.inputSchema.properties?.[mcp]?.type !== "boolean" ||
+      reader.inputSchema.required?.includes(mcp)
+    ) {
+      failures.push(`${name} must accept the optional boolean '${mcp}' on its read`);
+    }
   }
   const cli = cliRegistry.CLI_COMMANDS.find((entry) => entry.id === command);
-  if (cli?.mutability !== "read" || !cli.flags.includes(flag)) {
-    failures.push(`${tool}.${mcp} requires ${command} --${flag}`);
+  const usage = subcommand ? `${command} ${subcommand}` : command;
+  if (
+    cli?.mutability !== "read" ||
+    !cli.flags.includes(flag) ||
+    (subcommand && !cli.subcommandFlags?.[subcommand]?.includes(flag))
+  ) {
+    failures.push(`${tool}.${mcp} requires ${usage} --${flag}`);
   }
   for (const entry of cliRegistry.CLI_COMMANDS) {
     if (entry.id !== command && entry.flags.includes(flag))
       failures.push(`Result read flag '--${flag}' is also declared by '${entry.id}'`);
+    for (const [verb, flags] of Object.entries(entry.subcommandFlags ?? {})) {
+      if ((entry.id !== command || verb !== subcommand) && flags.includes(flag))
+        failures.push(`Result read flag '--${flag}' is also declared by '${entry.id} ${verb}'`);
+    }
   }
   for (const entry of tools) {
-    if (entry.name !== tool && Object.hasOwn(entry.inputSchema.properties ?? {}, mcp))
+    if (!readers.includes(entry.name) && Object.hasOwn(entry.inputSchema.properties ?? {}, mcp))
       failures.push(`Result read option '${mcp}' is also declared by '${entry.name}'`);
   }
 }

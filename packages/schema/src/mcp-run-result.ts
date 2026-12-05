@@ -115,8 +115,6 @@ export const McpRunToolResult = z
     ...TaskGroupReceipt.partial().shape,
     deferredMessage: DeferredMessageProjection.nullable().optional(),
     attemptExecution: z.array(AttemptExecutionEvidence).optional(),
-    route: ControlRouteInfo.optional(),
-    routeControls: z.array(ControlRouteControl).optional(),
     summary: z
       .string()
       .describe("Human-readable outcome summary (same text as the tool's text content)."),
@@ -209,8 +207,6 @@ export const McpRunHandleResult = z
   .object({
     deferredMessage: DeferredMessageProjection.nullable().optional(),
     attemptExecution: z.array(AttemptExecutionEvidence).optional(),
-    route: ControlRouteInfo.optional(),
-    routeControls: z.array(ControlRouteControl).optional(),
     summary: z
       .string()
       .describe("Human-readable outcome/status text (same as the tool's text content)."),
@@ -328,6 +324,10 @@ export const McpRunHandleResult = z
 export type McpRunHandleResult = z.infer<typeof McpRunHandleResult>;
 
 export const McpRunResultRead = McpRunHandleResult.extend({
+  route: ControlRouteInfo.optional().describe(
+    "Present when requested via includeRouteReceipt, if known.",
+  ),
+  routeControls: z.array(ControlRouteControl).optional().describe("Access evidence when opted in."),
   finalMessages: FinalMessagesOutcome.nullable()
     .optional()
     .describe(

@@ -16,7 +16,7 @@ export {
   type VendorQuotaObservations,
 } from "./credential-profiles.js";
 export { selectFromAccountPool } from "./account-pool.js";
-export { resolveAccountForRun } from "./account-resolution.js";
+export { resolveAccountForRun, type AccountPoolCause } from "./account-resolution.js";
 export * from "./credential-execution.js";
 export * from "./account-evidence.js";
 export { profileQuotaBlock } from "./credential-cooldown.js";

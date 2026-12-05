@@ -18,6 +18,7 @@ enum HistoryRunPresentation {
         guard let run = row.run, let id = row.runId, row.runStatus == "available" else { return nil }
         let start = date(run.startedAt ?? run.createdAt)
         let finish = date(run.finishedAt)
+        let route = run.route
         var task = TaskRun(id: id, title: String(row.prompt.prefix(64)), prompt: row.prompt,
             mode: RunMode(apiValue: run.mode, strategy: run.strategy), phase: RunPhase(api: run.state),
             project: thread?.repoRoot.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "No project",
@@ -25,7 +26,7 @@ enum HistoryRunPresentation {
             createdAt: start ?? .distantPast, updatedAt: finish ?? start ?? .distantPast,
             spendUsd: run.budget.spendUsd ?? 0, capUsd: run.budget.maxUsd ?? 0,
             spendKnown: run.budget.spendUsd != nil, capKnown: run.budget.maxUsd != nil,
-            spendEstimated: run.budget.estimated, routeProof: run.route?.verified == true ? .verified : .unverified,
+            spendEstimated: run.budget.estimated, routeProof: route?.verified == true ? .verified : .unverified,
             attentionNote: nil, plan: [], activity: [], candidates: [], findings: [], diff: [])
         task.repoRoot = thread?.repoRoot
         task.executionRoot = thread?.workspaceMode == "delegated" ? thread?.workspaceRoot : thread?.repoRoot
@@ -40,8 +41,8 @@ enum HistoryRunPresentation {
         // Carry the deciding-try route receipt into the historical turn, exactly
         // as the live card does: the fallback disclosure and reported model must
         // not disappear when a thread turn is reopened from history.
-        task.modelRoute = run.route
-        task.observedModel = run.route?.observedModel
+        task.modelRoute = route
+        task.observedModel = route?.observedModel
         task.outcomeFacts = run.outcomeFacts
         task.outcomeBanner = run.outcomeBanner
         task.operatorDecisionAction = run.operatorDecision?.action

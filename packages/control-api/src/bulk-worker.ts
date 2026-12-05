@@ -94,7 +94,7 @@ export function projectBulkJob(
           },
         );
         return JSON.stringify({
-          ...detailForReader(detail, job.input.runDeadlineFacts === true),
+          ...detailForReader(detail, job.input.runDeadlineFacts === true, job.input.routeReceipt),
           ...(deferred === undefined ? {} : { deferredMessage: deferred }),
         });
       }

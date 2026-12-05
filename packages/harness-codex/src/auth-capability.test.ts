@@ -37,6 +37,7 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
       resolveProfileSecret: unexpectedCredential,
       runAppServer: (input) => {
         transport(input);
+        expect(input.managedSubscription).toBe(true);
         expect(input.spec).toMatchObject({
           auth_preference: "subscription",
           credential_profile: null,
@@ -79,8 +80,12 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
                   break;
                 case "initialized":
                   break;
+                case "config/read":
+                  push({ id: request.id, error: { code: -32601, message: "unknown method" } });
+                  break;
                 case "thread/start":
                   expect(request.params?.config).not.toHaveProperty("model_reasoning_effort");
+                  expect(request.params?.config).not.toHaveProperty("model_context_window");
                   respond({ thread: { id: "native-codex-smoke" } });
                   break;
                 case "turn/start":
@@ -164,6 +169,7 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
     expect(methods).toEqual([
       "initialize",
       "initialized",
+      "config/read",
       "thread/start",
       "turn/start",
       "thread/read",

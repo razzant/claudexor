@@ -2,6 +2,7 @@ import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_STORE_IDENTITY_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_ROUTE_RECEIPT_HEADER,
   QuotaRequestKind,
 } from "@claudexor/schema";
 import type { ControlOperationParameter } from "@claudexor/schema";
@@ -81,6 +82,13 @@ export const RUN_DEADLINE_FACTS_HEADER = headerParam({
     "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned.",
 });
 
+export const ROUTE_RECEIPT_HEADER = headerParam({
+  name: CONTROL_ROUTE_RECEIPT_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape.",
+});
+
 export const REPLY_PROJECTION_HEADER = headerParam({
   name: CLAUDE_TURN_REPLIES_HEADER,
   enum: ["1"],
@@ -102,6 +110,13 @@ export function pathnameDecodes(pathname: string): boolean {
     return false;
   }
 }
+
+export const RUN_APPLICABILITY_REPO_ROOT = queryParam({
+  name: "repoRoot",
+  required: true,
+  description:
+    "Absolute existing project root whose protected-path policy and Git prerequisite should be projected.",
+});
 
 export const QUOTA_READ_PARAMETERS = [
   queryParam({

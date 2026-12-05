@@ -5331,6 +5331,8 @@ describe("Orchestrator", () => {
       let late: "expired" | "revoked" | "quota" | "signed_out" | null = null;
       let lateObserved = false;
       let witnessChecks = 0;
+      let siblingSpent = false;
+      let siblingSpentAfterWait: boolean | null = null;
       const ts = new Date(now).toISOString();
       const adapter = askAdapter("agy", function* (sessionId) {
         yield { type: "started", session_id: sessionId, ts };
@@ -5362,6 +5364,8 @@ describe("Orchestrator", () => {
         if (!fresh && !refused) {
           await Promise.resolve();
           now = Math.max(now, checkStarted + 30_000);
+          if (profile.profile_id === "a" && siblingSpentAfterWait !== null)
+            siblingSpent = siblingSpentAfterWait;
         }
         const prior =
           profile.profile_id === "a" &&
@@ -5411,6 +5415,12 @@ describe("Orchestrator", () => {
       });
       const resetsAt = new Date(now + 18_000_000).toISOString();
       const closedWindow = spentProfileSnapshot("codex", "a", resetsAt);
+      const spent = (subjectId: string): QuotaSnapshot => ({
+        ...closedWindow,
+        subject: { ...closedWindow.subject, harness: "agy", subject_id: subjectId },
+        source: "agy_command_usage",
+        observed_at: new Date(now).toISOString(),
+      });
       const orchestrator = new Orchestrator({
         registry: new Map([
           ["agy", adapter],
@@ -5432,17 +5442,10 @@ describe("Orchestrator", () => {
                 },
               ]
             : [],
-        quotaSnapshots: () =>
-          late === "quota" && lateObserved
-            ? [
-                {
-                  ...closedWindow,
-                  subject: { ...closedWindow.subject, harness: "agy" },
-                  source: "agy_command_usage",
-                  observed_at: new Date(now).toISOString(),
-                },
-              ]
-            : [],
+        quotaSnapshots: () => [
+          ...(late === "quota" && lateObserved ? [spent("a")] : []),
+          ...(siblingSpent ? [spent("b")] : []),
+        ],
       });
       const run = (extra: Partial<RunInput> = {}) => {
         starts.length = probes.length = calls.length = siblingLaunches.length = 0;
@@ -5454,6 +5457,8 @@ describe("Orchestrator", () => {
           prompt: "2+2?",
           mode: "ask",
           harnesses: ["agy"],
+          // continuationForRun's envelope for a new, ordinary daemon request.
+          continuation: { retain: true },
           onEvent: (event) => calls.push({ type: event.type, payload: event.payload ?? {} }),
           ...extra,
         });
@@ -5463,13 +5468,53 @@ describe("Orchestrator", () => {
         new ArtifactStore(repo).readYaml<RunFailure>(join(result.runDir, "final", "failure.yaml"));
       const selected = () =>
         calls.find((event) => event.type === "route.account.pool_selected")?.payload;
-      expect(legacyOutcome(await run())).toBe("success");
+      const predecessor = await run();
+      expect(legacyOutcome(predecessor)).toBe("success");
       expect(starts.map((start) => start.profile)).toEqual(["b"]);
       expect(selected()).toMatchObject({ profile_id: "b" });
       expect(selected()).not.toHaveProperty("readiness_basis");
       expect(witnessChecks).toBe(0);
 
+      // These are local registry changes while A's physical check is pending.
+      // B answers freshly either way; the decision must use its latest window.
+      siblingSpentAfterWait = true;
+      expect(legacyOutcome(await run())).toBe("success");
+      expect(starts.map((start) => start.profile)).toEqual(["a"]);
+      expect([...probes].sort()).toEqual(["a", "b"]);
+      expect(witnessChecks).toBe(1);
+      siblingSpentAfterWait = false;
+      expect(legacyOutcome(await run())).toBe("success");
+      expect(starts.map((start) => start.profile)).toEqual(["b"]);
+      // Fresh B can be verified again for billing without resolving the pool again.
+      expect(probes.filter((profile) => profile !== "b")).toEqual(["a"]);
+      expect(probes).toContain("b");
+      expect(
+        calls
+          .filter((event) => event.type === "route.account.pool_selected")
+          .map((event) => event.payload.profile_id),
+      ).toEqual(["b"]);
+      expect(selected()).not.toHaveProperty("readiness_basis");
+      expect(witnessChecks).toBe(0);
+      siblingSpentAfterWait = null;
+
       freshB = false;
+      const continued = await run({
+        continuation: {
+          retain: true,
+          adopt: null,
+          from: {
+            runId: predecessor.runId,
+            runDir: predecessor.runDir,
+            state: "succeeded",
+            workOrder: "2+2?",
+            preference: "packet",
+          },
+        },
+      });
+      expect(legacyOutcome(continued)).toBe("failed");
+      expect(starts).toEqual([]);
+      expect(witnessChecks).toBe(0);
+
       typedLimit = true;
       const nativeLimited = await run();
       expect(legacyOutcome(nativeLimited)).toBe("failed");
@@ -11706,6 +11751,9 @@ describe("Orchestrator", () => {
       n: 2, // Requested minimum; one available lane is disclosed as degraded.
     });
     expect(legacyOutcome(res)).toBe("failed");
+    expect(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "final", "failure.yaml")),
+    ).toMatchObject({ attemptId: "p02", harnessId: "cursor" });
     // Root cause 3: the proven-success p01 draft is NEVER labeled failed.
     expect(res.summary).not.toMatch(/p01\/cursor: failed/);
     expect(res.summary).toMatch(/p02\/cursor:/);

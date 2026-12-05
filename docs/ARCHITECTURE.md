@@ -427,6 +427,10 @@ explicit trusted `full`; no access rewrite hides that difference.
 
 #### Route controls receipt
 
+Control API read projections keep the released run and thread shapes unless the
+client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
+Opted-in readers get the enriched route and inconclusive-readiness facts.
+
 Every routed spawn passes the per-spawn gate, which records, just before it
 dispatches the adapter, what the engine prepared for that route
 (`HarnessEvent.route_controls`, folded into `attempts[].route_controls` of
@@ -803,8 +807,8 @@ reviewer and continuity-summary spawns run outside the per-spawn gate, so their
 observed models carry no proof. A null field only means no proof exists, and
 readers do not treat it as a mismatch. Reusing the preparation's read adds no
 vendor call; admission, routing, inventory-absence policy and
-`auth_route.model_mismatch`, which still compares the raw string with the sent
-id, are unchanged.
+`auth_route.model_mismatch`, which compares the reported string with the model
+id prepared for that adapter call, are unchanged.
 
 Codex raw model calls expose ordinary inference efforts, while the native CLI's
 `ultra` selector also owns automatic task delegation. The raw adapter excludes
@@ -1081,6 +1085,16 @@ terminal exists. Native thread/turn ids are control handles, not durable engine
 truth; the engine store remains authoritative. Stop pauses an active goal,
 interrupts the exact stored turn id, terminates only background terminals whose
 item ids were observed in that run, verifies quiescence, then reaps app-server.
+The managed Codex app-server preamble uses an optional `config/read` for the
+effective window override, followed by a bounded, same-environment native catalog
+read for the selected model (`app-server-context-window.ts`). The thread RPC
+owns the raw override, with a write or reply as evidence. The root lifecycle
+owns the turn; numeric `modelContextWindow` requires both explicit IDs. The
+adapter carries that receipt into the
+attempt's `final/telemetry.yaml` and CLI inspect. Native retries clear the prior
+receipt; API/MCP result shapes do not change. See [Codex native context
+window](INTEGRATIONS.md#codex-native-context-window).
+
 Finality belongs to the ROOT thread (`app-server-threads.ts`): Codex may spawn
 native sub-agents whose threads emit their own `turn/started`, items, token
 usage and `turn/completed` on the same stdio stream, so a notification is the
@@ -1393,6 +1407,10 @@ for a new console is outside it. The Windows tree kill is
 needs no process group; the child also joins libuv's kill-on-close Job, so it
 normally ends with the daemon process. Its descendants never join that Job: they
 end through the harness itself or the tree kill.
+Ordinary capture, including deterministic gates, still waits for `close`.
+Only the optional Codex catalog can end its I/O when the bounded reap reaches
+an unconfirmed direct child. This reports uncertainty without an exit event;
+the launch's registration and close handle still belong to the actual `close`.
 A consumer passes `windowsConsole: "none"` to keep `DETACHED_PROCESS` and no
 console at all: agy does so for its runs and `--version` probe, because its
 print mode treats an openable `CONIN$` as interactive, and console programs an
@@ -1630,16 +1648,16 @@ disabled/deleted/revoked/exhausted moves to a pool sibling with a typed
 `route.account.lane_switch` disclosure, never silently.
 (3) Otherwise the quota-aware POOL of enabled+ready subscription rows selects
 the account (`route.account.pool_selected`). Ready means fresh except the bounded
-Cursor rule above and Antigravity's ordinary unbound Auto Ask (#785). For the
-latter, the pool reads each eligible named profile once in the same pass,
-prefers a fresh eligible row, and considers a dated row only after the local
-probe's confirmed quiet timeout. Its last vendor-confirmed sign-in must be less
+Cursor rule and Antigravity's ordinary unbound Auto Ask (#785), including new
+daemon requests that retain their own work. The pool probes each eligible row
+once and ranks with current local evidence afterward. Only a confirmed quiet
+timeout permits a dated row. Its last vendor-confirmed sign-in must be less
 than 90 seconds old at handoff on the same profile, owned store and executable.
 That one handoff supplies the requested Ask; continuity can use a cached or
 mechanical summary but cannot generate a second turn on that basis. Existing
-pins, durable bindings, non-Ask paths and withheld $0 entitlement keep their own
-readiness rules. A logout, unconfirmed process stop, partial output, owner
-reserve, provider cooldown or usage refusal is not timeout permission. An
+pins, continuations, durable bindings, non-Ask paths and withheld $0 entitlement
+keep their rules. Logout, unconfirmed process stop, partial output, owner reserve,
+provider cooldown or usage refusal cannot authorize this handoff. An
 inconclusive probe is named as such, without a quota reset promise. Candidates
 rank by fresh model-applicable headroom
 descending, unknown/stale quota after known-positive headroom but before
@@ -1916,9 +1934,12 @@ moves it (#318): an empty, unknown or measured read does not show that the
 refused usage or credits returned. Its own recheck alone admits the next demanded
 attempt; nothing probes the vendor, and demand at that instant is not serialized.
 Cursor's vendor `ActionRequiredError: You have an unpaid invoice` refusal also
-uses this account-wide block, labelled as billing. A mere invoice mention is
-not a billing verdict. The refused operation ends without retry, rotation or model fallback;
-the recheck for future requests names no payment or reopening date.
+uses this block, labelled as a profile recheck after a prior invoice refusal. A
+late invoice holds after a login change only on the same unchanged registration.
+The refused operation ends without retry, rotation or model fallback; the recheck
+names no payment or reopening date. Other typed billing failures keep their own
+billing remedy, not an invoice claim or a Cursor hold. Mixed terminal diagnostics
+keep each failed attempt's guidance without advising a blanket replay.
 No transport retry replays the refused account,
 a reviewer seat's included, even when the refusal's words also read as a broken
 stream. A vendor-dated window with no such refusal
@@ -3799,7 +3820,8 @@ picks for that operation. An already-read fallback keeps its priority and live
 recheck; generation additionally needs a bound account and an available probe.
 The adapter still verifies the account before using that catalog. Neither a
 blocked handoff nor a later generation refusal starts another catalog sweep;
-the shared refusal reports only observed causes.
+the shared refusal preserves known causes, including model-scoped refusals and
+a local probe's confirmed missing login. It does not infer a reason for an unknown or unprobed account.
 A failure scoped to one account (its own route, proxy or credential) leaves the
 remaining accounts eligible. Legacy selected-account catalog reads obey the same current quota admission
 without starting a generation. The opt-in account view enumerates enabled
@@ -3993,7 +4015,8 @@ or interrupted) and other, plus for every route its three most frequent
 failure groups, keyed by the typed failure category, sub-code and the first
 line of the display-safe message (redacted, at most 160 characters). The
 harness is the run's settled route harness from telemetry, else its failure's
-harness, else its sole attempted harness, else its primary harness, else `unknown`; the access profile is the
+harness (an older record's only when it was the run's one proven lane, or a budget
+denial refused it), else its sole attempted harness, else its primary harness, else `unknown`; the access profile is the
 one the engine passed to its routes (telemetry, else the task contract), else `unknown`,
 and the retired `external_sandbox_full` counts as `full`. Routes are sorted by
 harness, then access. The answer is computed on demand from the retained run
@@ -4009,9 +4032,10 @@ command record for at least thirty days, longer than the window, so an
 exhausted listing is complete. A run still active, or one that finished after
 `generatedAt`, belongs to a later answer. Each selected run contributes only
 its route facts, read in the shared bulk worker (one `route-facts` job per
-run, yielding between runs) from at most three engine artifacts: telemetry,
-the task contract only when telemetry names no effective access, and the
-failure record, each capped at 1 MiB. The event journal, budgets and the rest
+run, yielding between runs) from at most four engine artifacts: telemetry,
+the task contract only when telemetry names no effective access, the failure
+record, and the work product only when a deep scan skipped synthesis (it names
+the scout that produced the report), each capped at 1 MiB. The event journal, budgets and the rest
 of the run card are never read, and an artifact that is absent, malformed or
 over the cap counts as absent. The lifecycle comes from the daemon job state,
 so a run whose artifacts are unreadable still counts under its real
@@ -4240,8 +4264,10 @@ not retry automatically.
   `strictModel: false` opts the successor out of the predecessor's strict routing. Setting either
   `harnesses` or `primaryHarness` inherits neither; setting either `model` or
   `models` inherits neither. With no caller model choice, the first try pins the
-  predecessor's attested model only when the target route lists that id, ahead
-  of a changed settings default; otherwise the inherited request/default applies.
+  model attested by the carrying attempt's last native try only when the target route lists that id,
+  ahead of a changed settings default. Without a per-try receipt, a completed legacy attempt can
+  use an unambiguous model report from its last accepted process's event span, not the shared native
+  session ID or first model in the attempt aggregate. Otherwise the inherited request/default applies.
   The receipt discloses the actual `observedModel`; terminal telemetry compares
   it with the composed first try's requested model, including an inherited pin.
   An explicit `promptCacheTtl` replaces the inherited lifetime, but the request
@@ -7194,10 +7220,10 @@ accepts its one-shot completion input over the transient sidecar, while Cursor
 self-completes by vendor polling. Antigravity uses the same disclosure/input
 shape but declares terminal stdin because the vendor rejects a plain pipe.
 
-**Typed capability probe, no stdout regex:** if the installed app-server lacks
-the auth methods it answers a JSON-RPC method-not-found; the runner maps that to
-the typed `device_auth_unsupported` result. Inspect the selected program on the
-engine host and use Update when offered. The daemon offers the legacy Terminal
+**Typed capability probe, no stdout regex:** JSON-RPC Method Not Found on a
+required login RPC maps to `device_auth_unsupported`. Invalid Request is an
+ambiguous sign-in failure with [inspection guidance](INTEGRATIONS.md#codex-app-server-compatibility),
+not a capability miss. The daemon offers the legacy Terminal
 `browser_redirect` handoff only on a confirmed Darwin engine. The handoff still
 probes `codex login --help`, shows the URL/one-time code, and records a bounded
 ANSI-stripped failure tail. The platform restriction is on the daemon opening
@@ -8458,9 +8484,10 @@ evidence or none (a Codex app-server turn ends with neither an exit code nor a
 signal); a signal kill and a cancelled completion carry none. It belongs to
 that try: the try's `poolAttempts` row carries it, and the terminal failure
 record carries `vendorFailure: { code, message, source }` of the LAST try of
-the attempt it speaks for (candidate lane: the first candidate, including an
-errored winner's arbitration record; read-only and plan lanes: the last
-attempt; budget and deep-scan terminals carry `null`), so a later try that
+the attempt it speaks for (candidate lane: the sole candidate or an errored
+winner's arbitration record; read-only and plan lanes: the last attempt; a lone
+deep-scan scout speaks for itself; several failed candidates or scouts and
+budget terminals carry `null`), so a later try that
 ended without evidence, crashed or was cancelled never speaks with an earlier
 try's cause. The forwarded code is OPAQUE evidence with no mapping table: no
 consumer branches on its value, it is never an input to retry, rotation,
@@ -8956,8 +8983,8 @@ whole window remains indistinguishable from a hang and is killed. An explicit
 Stop reuses the timeout's bounded drain: from the attempt's next read after
 Stop, Ask, Agent and Plan read what the cancelled stream still reports and then
 close the source, both within one cleanup deadline, not one each. What they read
-then is stored as evidence only and is not published to live observers, even
-when the observer callback for the same message is what pressed Stop. Directory
+then stays as evidence, including `attempts[].native_context_window`; it is not
+published to live observers, even when their callback pressed Stop. Directory
 attempts still collect the typed file paths those late events name, so files
 written before Stop remain in the captured result; a Git attempt needs no such
 list, because its capture reads the whole tree into the usual object result

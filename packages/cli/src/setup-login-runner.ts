@@ -402,6 +402,7 @@ async function runDeviceCodeLogin(
   try {
     const start = await startCodexDeviceLogin(connection, {
       flow: manifest.appServerFlow,
+      binary: manifest.binary,
       signal: abort.signal,
     });
     if (start.kind === "not_supported") {

@@ -18,7 +18,13 @@ import { CaptureOutputExceeded, type HarnessAdapter } from "@claudexor/core";
 import { CaptureBuffers } from "../../core/dist/capture-buffer.js";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import type { ReviewerSpec } from "@claudexor/review";
-import { ConformanceReport, HarnessManifest, RunFacts, type HarnessEvent } from "@claudexor/schema";
+import {
+  ConformanceReport,
+  HarnessManifest,
+  RunFacts,
+  RunTelemetry,
+  type HarnessEvent,
+} from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
 import { objectStorePath, storeEnv, WorkspaceManager } from "@claudexor/workspace";
 import { Orchestrator, type RunInput } from "./orchestrator.js";
@@ -177,6 +183,31 @@ function rawPatchAfterStatus(patchAfterStop: boolean, newLine: string): HarnessA
 }
 
 describe("Stop over #535 object results (#337 x #535)", () => {
+  it.each(["ask", "plan"] as const)(
+    "keeps the native context receipt in a stopped %s",
+    async (mode) => {
+      const stop = new AbortController();
+      const window = { requested_tokens: 872_000, observed_tokens: 828_400 };
+      const adapter: HarnessAdapter = {
+        ...createFakeHarness("fake-success"),
+        async *run(spec) {
+          const common = { session_id: spec.session_id, ts: new Date().toISOString() };
+          yield { ...common, type: "started" };
+          stop.abort();
+          yield { ...common, type: "message", text: "Not a delivered answer", final: true };
+          yield { ...common, type: "completed", native_context_window: window };
+        },
+      };
+      const { result, store } = await runStopped(adapter, { repoRoot: repo(), mode }, { stop });
+      expect(result.lifecycle).toBe("cancelled");
+      const telemetry = RunTelemetry.parse(
+        yaml(store, join(result.runDir, "final/telemetry.yaml")),
+      );
+      expect(telemetry.attempts[0]?.native_context_window).toEqual(window);
+      expect(existsSync(join(result.runDir, "final/answer.md"))).toBe(false);
+    },
+  );
+
   it("(a) a capture fault after Stop ends cancelled with the pre-Stop answer and media kept, no retry", async () => {
     const root = repo();
     const png = Buffer.from(
@@ -202,7 +233,12 @@ describe("Stop over #535 object results (#337 x #535)", () => {
         yield { ...common, type: "status", text: STOP };
         // Read only after Stop: recorded, never the answer.
         yield { ...common, type: "message", text: "AFTER_STOP_ANSWER", final: true };
-        yield { ...common, type: "completed", exit_code: 0 };
+        yield {
+          ...common,
+          type: "completed",
+          exit_code: 0,
+          native_context_window: { requested_tokens: 872_000, observed_tokens: 828_400 },
+        };
       },
     };
     vi.spyOn(WorkspaceManager.prototype, "captureDiff").mockRejectedValue(
@@ -219,6 +255,11 @@ describe("Stop over #535 object results (#337 x #535)", () => {
     expect(result.facts.reason).not.toBe("capture_refused");
     const facts = RunFacts.parse(yaml(store, join(result.runDir, "final/run_facts.yaml")));
     expect(facts.outcome.lifecycle).toBe("cancelled");
+    const telemetry = RunTelemetry.parse(yaml(store, join(result.runDir, "final/telemetry.yaml")));
+    expect(telemetry.attempts[0]?.native_context_window).toEqual({
+      requested_tokens: 872_000,
+      observed_tokens: 828_400,
+    });
     // The live effects keep the capture-refused receipt under the cancellation's facts.
     const workProduct = yaml(store, join(result.runDir, "final/work_product.yaml"))!;
     expect(workProduct.meta).toMatchObject({ capture_refused: true, lifecycle: "cancelled" });

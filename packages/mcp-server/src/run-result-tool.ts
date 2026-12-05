@@ -1,7 +1,7 @@
-import { FinalMessagesOutcome } from "@claudexor/schema";
+import { FinalMessagesOutcome, readDecidingRoute } from "@claudexor/schema";
 import resultSchema from "@claudexor/schema/generated/McpRunResultRead.schema.json" with { type: "json" };
 import { inlineJsonSchemaRefs } from "./inline-json-schema-refs.js";
-import { formatRunResult } from "./run-result-format.js";
+import { formatRunResult, withoutRouteReceipt } from "./run-result-format.js";
 import type { McpTool, McpToolOutput, RunnerFn } from "./index.js";
 
 type RunIdSchema = { properties: Record<string, unknown> } & Record<string, unknown>;
@@ -12,6 +12,11 @@ export function resultReadInput(runIdSchema: RunIdSchema): Record<string, unknow
     ...runIdSchema,
     properties: {
       ...runIdSchema.properties,
+      includeRouteReceipt: {
+        type: "boolean",
+        description:
+          "Request the enriched route and access receipt in structuredContent. Omit to keep the released result shape; route facts are still available in text.",
+      },
       includeFinalMessages: {
         type: "boolean",
         description:
@@ -30,10 +35,21 @@ export function resultReadOutput(
     text: formatRunResult(plain),
     structured: (plain && typeof plain === "object" ? plain : {}) as Record<string, unknown>,
   }),
+  includeRouteReceipt = false,
 ): McpToolOutput {
   const record = result && typeof result === "object" ? (result as Record<string, unknown>) : null;
   const { finalMessages, ...plain } = record ?? {};
-  const output = render(record && Object.hasOwn(record, "finalMessages") ? plain : result);
+  // An embedded runner can supply a released daemon's route directly. Its first
+  // observation does not establish the author of the result in either channel.
+  if (includeRouteReceipt && plain["route"]) {
+    const deciding = readDecidingRoute(plain["route"]);
+    if (deciding) plain["route"] = deciding;
+  }
+  const renderedResult = render(record && !Array.isArray(record) ? plain : result);
+  const output =
+    typeof renderedResult !== "string" && renderedResult.structured && !includeRouteReceipt
+      ? { ...renderedResult, structured: withoutRouteReceipt(renderedResult.structured) }
+      : renderedResult;
   if (!requested) return output;
   const outcome = FinalMessagesOutcome.nullable().parse(finalMessages ?? null);
   const rendered = typeof output === "string" ? { text: output } : output;
@@ -60,7 +76,12 @@ export function runResultTool(runner: RunnerFn, runIdSchema: RunIdSchema): McpTo
         runId: String(args?.runId ?? ""),
         ...(args?.includeFinalMessages === true ? { includeFinalMessages: true } : {}),
       });
-      return resultReadOutput(result, args?.includeFinalMessages === true);
+      return resultReadOutput(
+        result,
+        args?.includeFinalMessages === true,
+        undefined,
+        args?.includeRouteReceipt === true,
+      );
     },
   };
 }

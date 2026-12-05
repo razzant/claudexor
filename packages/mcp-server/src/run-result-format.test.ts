@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { McpRunToolResult } from "@claudexor/schema";
+import { McpRunToolResult, readDecidingRoute } from "@claudexor/schema";
 import { formatRunResult, structuredRunResult } from "./run-result-format.js";
 
 describe("launch handle mirrors", () => {
@@ -117,10 +117,9 @@ it("mirrors an engine model fallback and the attempt's declared file boundary", 
   expect(formatRunResult(result)).toContain(
     "readonly — no OS file boundary declared (prepared; no native start reported)",
   );
-  expect(McpRunToolResult.parse(structuredRunResult(result))).toMatchObject({
-    route,
-    routeControls,
-  });
+  const structured = McpRunToolResult.parse(structuredRunResult(result));
+  expect(structured).not.toHaveProperty("route");
+  expect(structured).not.toHaveProperty("routeControls");
   expect(
     formatRunResult({
       ...result,
@@ -181,6 +180,24 @@ it("names the route a fallback replaced even without an explicit primary", () =>
   );
 });
 
+it("calls an effort carrier's id prepared: the adapter may refuse before its CLI starts", () => {
+  // Cursor declines required MCP setup after the handoff and before any launch.
+  const refused = {
+    requestedHarness: "cursor",
+    requestedModel: "family",
+    adapterHandoff: true,
+    harnessId: "cursor",
+    submittedModel: "family",
+    submittedNativeModel: "family-high",
+    modelFallback: false,
+    observedModel: null,
+    verified: false,
+  };
+  expect(formatRunResult({ route: refused })).toContain(
+    "adapter cursor/family (prepared family-high); reported unknown",
+  );
+});
+
 it("does not promote an older daemon's first observation to deciding route evidence", () => {
   const source = {
     route: {
@@ -193,7 +210,8 @@ it("does not promote an older daemon's first observation to deciding route evide
   expect(formatRunResult(source)).toContain(
     "requested unknown/first; adapter handoff unknown; reported unknown",
   );
-  expect(structuredRunResult(source)["route"]).toEqual({
+  expect(structuredRunResult(source)).not.toHaveProperty("route");
+  expect(readDecidingRoute(source.route)).toEqual({
     requestedModel: "first",
     observedModel: null,
     harnessId: null,

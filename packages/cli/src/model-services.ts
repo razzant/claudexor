@@ -3,7 +3,7 @@ import { credentialProfilePolicyState } from "@claudexor/core";
 import { loadConfigCached } from "@claudexor/config";
 import { ModelOperations, ModelCapabilityLedger } from "@claudexor/daemon";
 import { createCodexModelAdapter } from "@claudexor/harness-codex";
-import { resolveAccountForRun } from "@claudexor/orchestrator";
+import { resolveAccountForRun, type AccountPoolCause } from "@claudexor/orchestrator";
 import {
   ControlModelCatalogResponse,
   ControlModelAccountCatalogResponse,
@@ -75,6 +75,7 @@ export function createModelServices(deps: Dependencies) {
       excluded?: Set<string>;
       excludedFingerprint?: string | null;
       requireBoundFallbackOnOutage?: boolean;
+      reserve?: Parameters<typeof selectModelCatalog>[0]["reserve"];
       correlatedRetry?: boolean;
       unmarkedOnly?: boolean;
       seen?: { capable: boolean };
@@ -87,7 +88,7 @@ export function createModelServices(deps: Dependencies) {
       const admitted = await measureModelPreparation("admission", () =>
         admitAccount(source, account, model, signal),
       );
-      const admissionCauses = new Set<"auth" | "quota">();
+      const admissionCauses = new Set<AccountPoolCause>();
       return selectModelCatalog({
         adapter: source.adapter,
         harnessId: source.credentialHarness,
@@ -166,11 +167,10 @@ export function createModelServices(deps: Dependencies) {
     catalogRefusals: Map<string, ControlProblem>,
     requestKind: QuotaRequestKind = "text",
     poolEvents: ModelRoutingEvidence["poolEvents"] = [],
-    admissionCauses?: Set<"auth" | "quota">,
+    admissionCauses?: Set<AccountPoolCause>,
   ): Promise<CredentialProfile> => {
     const { harnessId, policy, profiles, probe, pinnedProfile } = admitted;
     for (;;) {
-      admissionCauses?.clear();
       const currentQuota = admissionEvidence();
       let profile: CredentialProfile | null;
       try {
@@ -293,61 +293,47 @@ export function createModelServices(deps: Dependencies) {
     resolve: async (request, signal, operationId) => {
       const source = getSource(request.source);
       const retry = capabilities.claimRetry(request, operationId);
-      const excluded = new Set(retry ? [retry.binding.profileId] : []);
       const poolEvents: ModelRoutingEvidence["poolEvents"] = [];
-      const select = () =>
-        resolve(source, request.account, request.model, signal, {
-          reuseCatalog: true,
-          excluded,
-          excludedFingerprint: retry?.binding.fingerprint,
-          requireBoundFallbackOnOutage: true,
-          correlatedRetry: retry !== null,
-          poolEvents,
-          boundHistory: (profileId, fingerprint) =>
-            historyBoundTo(request, { profileId, fingerprint }),
-        });
-      let selected = await select();
-      const bindingOf = (row: typeof selected) =>
-        (row.catalogOutage && row.binding) ||
-        capabilities.bind(source.credentialHarness, row.catalog, request.model);
-      let binding = bindingOf(selected);
-      signal.throwIfAborted();
-      while (
-        request.account.mode === "auto" &&
-        ((selected.catalogOutage && !capabilities.current(binding)) ||
-          !measureModelPreparationSync("reserve", () => capabilities.reserve(binding, operationId)))
-      ) {
-        // Reuse only candidates already read before this outage, in their original order.
-        if (selected.nextAfterOutage) {
-          selected = await selected.nextAfterOutage();
-          binding = bindingOf(selected);
-          signal.throwIfAborted();
-          continue;
-        }
-        excluded.add(selected.profile.profile_id);
-        try {
-          selected = await select();
-        } catch (error) {
-          const pool = ControlProblem.safeParse(
-            error && typeof error === "object" && "problem" in error ? error.problem : null,
-          );
-          if (!pool.success || !pool.data.context.poolCause) throw error;
-          // A shared-endpoint outage is a transport fact, not a pool verdict
-          // about unprobed accounts: it ends the operation instead of
-          // silently reusing an account whose read just failed.
-          if (pool.data.context.networkScope === "shared_endpoint") throw error;
-          // Use the last eligible account even if another operation owns its probe.
-          selected = { ...selected, reason: "marked_fallback" };
-          break;
-        }
-        binding = bindingOf(selected);
+      const bindingOf = (row: Awaited<ReturnType<typeof resolve>>) =>
+        row.binding ?? capabilities.bind(source.credentialHarness, row.catalog, request.model);
+      let reserved: ReturnType<typeof bindingOf> | undefined;
+      const selected = await resolve(source, request.account, request.model, signal, {
+        reuseCatalog: true,
+        excluded: retry ? new Set([retry.binding.profileId]) : undefined,
+        excludedFingerprint: retry?.binding.fingerprint,
+        requireBoundFallbackOnOutage: true,
+        correlatedRetry: retry !== null,
+        poolEvents,
+        boundHistory: (profileId, fingerprint) =>
+          historyBoundTo(request, { profileId, fingerprint }),
+        ...(request.account.mode === "auto"
+          ? {
+              reserve: (row: Awaited<ReturnType<typeof resolve>>) => {
+                const binding = bindingOf(row);
+                if (
+                  !measureModelPreparationSync("reserve", () =>
+                    capabilities.reserve(binding, operationId),
+                  )
+                )
+                  return false;
+                reserved = binding;
+                return true;
+              },
+            }
+          : {}),
+      });
+      const binding = reserved ?? bindingOf(selected);
+      try {
         signal.throwIfAborted();
+        if (capabilities.changed(binding))
+          throw modelError(
+            "auth_changed",
+            "The selected account changed after catalog discovery; try a new operation.",
+          );
+      } catch (error) {
+        if (reserved) capabilities.release(reserved, operationId, false);
+        throw error;
       }
-      if (capabilities.changed(binding))
-        throw modelError(
-          "auth_changed",
-          "The selected account changed after catalog discovery; try a new operation.",
-        );
       const { profile, catalog, catalogOutage } = selected;
       let contentRefused = false;
       const release = () => capabilities.release(binding, operationId, !contentRefused);

@@ -277,6 +277,12 @@ never proves that no process ran. The run summary projects them as `routeControl
 `web retrieval` (naming `(page)` or `(search results)` for a verified result, and
 `none` when completed web tools retrieved nothing) and `web scope` lines. See the
 [route controls receipt](ARCHITECTURE.md#route-controls-receipt).
+Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
+account-readiness fields in HTTP run summaries, run detail and thread reads.
+The default wire shape remains readable by 6.2.0 clients. External MCP clients
+can request the enriched structured result with `includeRouteReceipt: true` on
+`claudexor_run_result`; the ordinary tools can display it as text.
+
 `claudexor inspect <run_id> --json`
 projects the run artifacts: output-ready state, the task contract, the
 engine-owned telemetry (web evidence, token usage, the auth route receipt,
@@ -512,14 +518,14 @@ on older runs), `outputConformance`, and `authRoute`
 ({requested, effective, source, reason, modelMismatch}) so embedders act on
 typed facts. `summary.route` (`route` in CLI terminal and `inspect --json`)
 separates the requested harness/model from `adapterHandoff`, `submittedModel`
-(and `submittedNativeModel` when an effort carrier sent another id) and
+(and `submittedNativeModel` when an effort carrier prepared another id) and
 `observedModel` on the deciding try. `harnessFallback`/`fallbackFromHarness`
 record whether the deciding handoff replaced another harness and, when it did,
 name that immediate predecessor. It need not be the original request; a race
 winner is no substitution. `modelFallback` is null when the catalog cannot prove
 an override's model differs, while `fallbackFromModel` still names it. Neither
 is a vendor alias or `modelMismatch` on `authRoute`. A handoff says the adapter was
-called, not that a vendor accepted the request; `verified` means the stream
+called, not that its CLI started or a vendor accepted the request; `verified` means the stream
 reported a model. Unknown facts stay null or absent.
 If `runControlKeys` from `GET /v2/agent-capabilities` includes `strictModel`,
 use `strictModel: true` on a run or thread turn with one explicit harness and
@@ -825,6 +831,12 @@ Each failed try can carry `vendorFailure` as `{code, message, source}`, even
 without an OS exit code. Code or message can be null. A null or absent record
 means no typed vendor evidence. The run's `summary.failure` describes the last
 try of the named attempt, and `poolAttempts` retains each try's own evidence.
+A failure names `attemptId` only for the attempt whose failure it states,
+with `attemptIsAuthor: true` (route-receipt readers only). When several race
+candidates or scan scouts failed, it names none; `rawDetailRef`, `eventRefs`
+and `poolAttempts` keep each one inspectable. A record without the field
+predates it: bind its `attemptId` to the route only when it is the run's sole
+attempt.
 Display the vendor code with its message. Branching on a vendor code to
 suggest a remedy would misinterpret new codes. The record quotes it in
 `safeMessage` and in the first next action for an untyped `harness_error`.
@@ -849,7 +861,8 @@ sign-in confirmation after a local timeout, `route.account.pool_selected`
 records `readiness_basis: last_positive_after_timeout`, `last_verified_at`
 and `stale_age_ms`. They describe selection, not a fresh sign-in, a quota
 entitlement or proof that a request was sent. If a newer vendor sign-out retires that
-confirmation before dispatch, the refusal names the account and advises signing in.
+confirmation before dispatch, its own observation date governs sign-in guidance;
+it cannot extend the expired confirmation's permission to dispatch.
 Only an implicit harness pool may pass over that lane before handoff; an explicit
 list from the request, thread or Settings keeps the refusal.
 
@@ -1151,9 +1164,19 @@ add a separate budget or lifecycle.
 
 **Paged conversation reads.** `claudexor thread history <id> [--limit N]
 [--cursor C | --before ID | --after ID | --around ID] [--expected-store-id ID]
-[--json]` and MCP `claudexor_thread_history` share the same existing-daemon read.
+[--include-route-receipt] [--json]` and MCP `claudexor_thread_history` share the same existing-daemon read.
 MCP uses `threadId`, `limit`, `cursor`, `beforeTurnId`, `afterTurnId`,
-`aroundTurnId`, `expectedStoreId`. Limits are 1–20 (default 20); no selector reads
+`aroundTurnId`, `expectedStoreId`. With `includeRouteReceipt: true` (CLI:
+`--include-route-receipt`), the page includes the deciding route on its head run
+and retained turn runs when known. By default the head has no route field and each
+turn's route has the released keys only. From older daemons a turn keeps its request
+and final harness; its attested model label is kept only for a Plan, whose final attempt makes
+one native call. This applies directly to Swift SDK history turns, not to run summaries or head cards.
+In HTTP use `X-Claudexor-Route-Receipt: 1`; the deadline and reply-preview
+headers are separate. The CLI and packaged MCP still request precise deadline facts,
+not Claude reply previews. MCP retains previews an embedded runner already supplied.
+The route option does not change cursors, deadline reasons or apply permissions.
+Limits are 1–20 (default 20); no selector reads
 the newest turns. `aroundTurnId` / `--around` returns the anchor and earlier turns;
 follow `newerCursor` for later turns. Rows ascend by ordinal. Follow the opaque emitted-edge cursors
 with the same limit, or use the actual mounted edge after eviction. Cursor walks
@@ -1903,6 +1926,55 @@ Worker-specific approval protocols stay inside their harness adapters. The
 Codex mapping below uses the same generic interaction contract as other
 interactive harnesses; timer controls are likewise independent of the
 controller and worker model.
+
+#### Codex app-server compatibility
+
+A required run or sign-in RPC may fail with Invalid Request (`-32600`), even
+on a peer that does not recognize the method. The diagnostic names the selected
+executable, its version when known, the method, code and redacted vendor reason.
+Inspect that program on the engine host (`claudexor harness inspect codex --latest`)
+and use its existing Update action if applicable. Invalid Request alone proves
+neither a missing method nor an account limit and does not select another sign-in
+flow. Method Not Found (`-32601`) on a required RPC is still a capability miss;
+optional capabilities and typed input-size refusals keep their own behavior.
+
+#### Codex native context window
+
+For a managed Codex app-server login (named or in the engine's default store),
+Claudexor requests the longer window when
+the effective configuration has no explicit `model_context_window` and the
+same native CLI announces a larger maximum for the exact model. One bounded
+`codex debug models` uses the run's binary, scoped login home, environment and
+working directory. That catalog is a capability signal, not account entitlement.
+A fresh start with no configured model uses a unique default from a complete
+native `model/list` reply, without changing which model the CLI chooses. On
+resume, both the explicit model and a matching saved OpenAI provider are needed;
+the provider check does not fetch turns. Unsupported or ambiguous discovery
+(including a legacy config reply with a separately selected profile) leaves
+native defaults in place, as do custom providers and catalog overrides. A
+`model_providers.openai.model_catalog_url` override counts even when the provider
+is still named `openai`. If the optional catalog closes on Windows and only
+whole-tree proof is unavailable, the run keeps the native default and records
+that limitation. An observed survivor or an unconfirmed catalog that returned
+before the direct child closed prevents thread dispatch. Stop is not reported as
+clean if teardown is unconfirmed; a Windows proof limitation during cleanup
+does not replace an already-reported approval refusal or malformed frame.
+Claudexor does not set an auto-compaction threshold. Codex can derive one from
+its window when no explicit limit applies; the window receipt does not measure it.
+
+`claudexor inspect <run-id>` displays the raw override sent and the usable
+window observed in the current root turn separately. `inspect --json` and the
+`final/telemetry.yaml` run artifact expose `attempts[].native_context_window`
+(under `telemetry` in the JSON command): `requested_tokens: null` means no
+override write or matching RPC reply was confirmed. `observed_tokens: null`
+means the current root turn did not report a usable window. A new root turn
+starts with no observation. Stop and failure retain the latest root receipt,
+including an observation read during Stop cleanup. These facts are in the CLI
+and artifact, not new fields in the Control API/MCP typed terminal reply.
+When `inspect` lists only the candidate attempts, open the review attempt's
+per-reviewer `raw-normalized-stream.jsonl` (`<NN>-<harness-id>/` under its
+reviewer artifact directory). The Codex reviewer's normalized events carry its
+own `native_context_window` when reported; the candidate's receipt is separate.
 
 #### Codex native approvals
 
@@ -3050,9 +3122,10 @@ arrives while the settled thread is read, and one that arrives while the process
 stops. After an explicit Stop the Ask, Agent and Plan attempts keep reading the
 cancelled stream, and then close it, within the inactivity watchdog's one
 existing cleanup deadline, counted from their next read after Stop; what arrives
-then, warnings included, is stored as evidence only: it is not published to live
-observers and never becomes the cancelled attempt's final answer, telemetry or
-tool-error verdict. Recorded assistant text can still appear in the diagnostic
+then, warnings included, is evidence: it is not published to live observers and
+cannot change the final answer or tool-error verdict. The only attempt telemetry
+updated from this drain is `attempts[].native_context_window`. Recorded assistant
+text can still appear in the diagnostic
 `final/retained-output.md` used by continuation; it does not make the run successful
 or label individual blocks as received after Stop. A directory-mode attempt still
 collects the typed file paths those late events name, so a file already written

@@ -115,6 +115,46 @@ struct HistoryHonestyTests {
         #expect(!facts.contains { $0.id == "engine_route_fallback" })
     }
 
+    @Test func reopenedTurnFromAnOlderDaemonKeepsOnlyWhatItsProducerProved() throws {
+        let page = try fixture("thread-history-receipts")
+        let source = try HistoryTestSource(count: 1)
+        for mode in ["plan", "agent"] {
+            var json = try source.object(page.turns[1])
+            var run = json["run"] as! [String: Any]
+            run["mode"] = mode
+            run["route"] = ["harnessId": "codex", "observedModel": "first", "verified": true]
+            json["run"] = run
+            let row = try JSONDecoder().decode(ThreadHistoryTurn.self, from: JSONSerialization.data(withJSONObject: json))
+            let task = try #require(HistoryRunPresentation.task(row, thread: page.header.thread))
+            let plan = mode == "plan"
+            #expect(task.modelRoute?.harnessId == "codex")
+            #expect(task.observedModel == (plan ? "first" : nil))
+            #expect(task.routeProof == (plan ? .verified : .unverified))
+            let fact = try #require(RunFacts.headerDetails(task).first { $0.id == "engine_route" })
+            #expect(fact.text == (plan ? "Reported · first" : "Harness · codex"))
+            #expect(fact.help?.contains("Adapter: handoff unknown (codex).") == true)
+        }
+    }
+
+    @Test func reopenedAuthorizationLabelsDoNotClaimThatTheVendorSubstitutedTheModel() throws {
+        let page = try fixture("thread-history-receipts")
+        let source = try HistoryTestSource(count: 1)
+        var json = try source.object(page.turns[1])
+        var run = json["run"] as! [String: Any]
+        var auth = run["authRoute"] as! [String: Any]
+        auth["modelMismatch"] = ["requested": "gpt-5.5-high", "observed": "GPT-5.5 High"]
+        run["authRoute"] = auth
+        json["run"] = run
+        let row = try JSONDecoder().decode(ThreadHistoryTurn.self, from: JSONSerialization.data(withJSONObject: json))
+        let task = try #require(HistoryRunPresentation.task(row, thread: page.header.thread))
+        #expect(task.authRoute?.modelMismatch?.requested == "gpt-5.5-high")
+        let facts = RunFacts.headerDetails(task)
+        let fact = try #require(facts.first { $0.id == "model_mismatch" })
+        #expect(fact.text == "Model labels differ" && fact.tone == .neutral)
+        #expect(fact.help == "On this authorization attempt, submitted label: gpt-5.5-high. Reported label: GPT-5.5 High. A spelling difference alone does not establish whether the model changed.")
+        #expect(!facts.contains { $0.id == "engine_route_fallback" })
+    }
+
     @Test func aLaterGestureCancelsPendingNavigationAndKeepsThePaintedIsland() async throws {
         let source = try HistoryTestSource(count: 45)
         var release: CheckedContinuation<Void, Never>?

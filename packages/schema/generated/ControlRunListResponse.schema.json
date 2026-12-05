@@ -1119,6 +1119,11 @@
                         "additionalProperties": false,
                         "description": "A login readiness check was inconclusive; retry can check again. This is neither a quota refusal nor a promise of a reopening time."
                       },
+                      "attemptIsAuthor": {
+                        "type": "boolean",
+                        "const": true,
+                        "description": "Present when attemptId names the attempt whose own failure this record states. Several failed candidates or scouts name no author (attemptId null; rawDetailRef and eventRefs stay the diagnostic links). Absent on records written before this field existed: readers bind their attemptId to a route only when it is the run's sole recorded attempt."
+                      },
                       "vendorFailure": {
                         "anyOf": [
                           {
@@ -2605,7 +2610,7 @@
                           "string",
                           "null"
                         ],
-                        "description": "Model id the deciding try actually passed to the vendor when a model-id effort carrier rewrote `submittedModel`; null when the hint itself was sent or unrecorded."
+                        "description": "Model id a model-id effort carrier prepared for the deciding handoff in place of `submittedModel`; null when none was prepared or recorded. The adapter may still refuse before launch, so only `observedModel` is evidence from the vendor stream."
                       },
                       "harnessFallback": {
                         "type": [

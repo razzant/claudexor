@@ -134,7 +134,7 @@ export function rankAccountPool(args: {
   refusals?: readonly PreProgressRefusalObservation[];
   /** Durable last-served facts for the final unknown-headroom tie-break. */
   lastService?: LastServiceReader | null;
-  noteQuotaBlock?: () => void;
+  noteQuotaBlock?: (cause: "quota" | "unavailable") => void;
 }): PoolCandidate[] {
   const now = Date.now();
   const markedAt = liveRefusalMarks(args.refusals ?? [], args.harnessId, args.model, now);
@@ -176,7 +176,8 @@ export function rankAccountPool(args: {
     );
     const refusal = quotaRefusalBasis(breach, block);
     if (refusal) {
-      if (block?.reopening !== "unknown") args.noteQuotaBlock?.();
+      // Unknown reopening means no reset instant, not no observed block.
+      args.noteQuotaBlock?.(block?.reopening === "unknown" ? "unavailable" : "quota");
       candidates.push({
         profile,
         verdict: {

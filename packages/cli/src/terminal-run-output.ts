@@ -66,7 +66,7 @@ export function terminalRunRouteLines(detail: Record<string, unknown> | null): s
       .filter(Boolean)
       .join("; ");
     lines.push(
-      `  ${label}: requested ${requested}${replacedHarness}${replacedModel}; adapter ${submitted}${route.submittedNativeModel ? ` (sent ${route.submittedNativeModel})` : ""}; reported ${route.observedModel ?? "unknown"}`,
+      `  ${label}: requested ${requested}${replacedHarness}${replacedModel}; adapter ${submitted}${route.submittedNativeModel ? ` (prepared ${route.submittedNativeModel})` : ""}; reported ${route.observedModel ?? "unknown"}`,
     );
   }
   for (const route of projectRunRouteControls(detail) ?? []) {

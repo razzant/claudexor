@@ -562,6 +562,29 @@ import Testing
 
     // MARK: Interactive DTOs
 
+    @Test func anExplicitNullHandoffIsACurrentRouteWhileAMissingOneIsAnOlderDaemon() throws {
+        func route(_ handoff: String) throws -> RouteInfo {
+            let json = #"{"requestedModel":"asked","observedModel":"m","harnessId":"codex","#
+                + #""soleHarness":"codex",\#(handoff)"verified":true}"#
+            return try JSONDecoder().decode(RouteInfo.self, from: Data(json.utf8))
+        }
+        let current = try route(#""adapterHandoff":null,"#)
+        #expect(current.adapterHandoff == nil && current.observedModel == "m" && current.harnessId == "codex")
+        #expect(current.soleHarness == "codex" && current.verified == true)
+        #expect(current.historyTurn(mode: "agent") == current)
+        let older = try route("")
+        #expect(older.requestedModel == "asked" && older.observedModel == nil && older.harnessId == nil)
+        #expect(older.soleHarness == nil && older.verified == false)
+        // A released history turn bound its harness to the final attempt; only a Plan
+        // also bound the label, because its final attempt makes one native call.
+        let plan = older.historyTurn(mode: "plan")
+        #expect(plan.harnessId == "codex" && plan.observedModel == "m" && plan.verified == true)
+        for mode in ["agent", "ask", nil] {
+            let turn = older.historyTurn(mode: mode)
+            #expect(turn.harnessId == "codex" && turn.observedModel == nil && turn.verified == false)
+        }
+    }
+
     @Test func runDetailDecodesLastSeqAndPendingInteractions() throws {
         let json = """
         {"summary":{"runId":"run-1","state":"running","waitingOnUser":true,

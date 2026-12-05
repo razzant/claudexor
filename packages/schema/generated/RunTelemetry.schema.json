@@ -778,6 +778,40 @@
                 "additionalProperties": false,
                 "description": "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit."
               },
+              "native_context_window": {
+                "type": "object",
+                "properties": {
+                  "requested_tokens": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Raw context-window override confirmed by a local write or matching native RPC reply; null if no override dispatch was confirmed."
+                  },
+                  "observed_tokens": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/RunTelemetry/properties/attempts/items/properties/native_context_window/properties/requested_tokens/anyOf/0"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Usable model window reported by the native client on the current root turn, or null if unknown."
+                  }
+                },
+                "required": [
+                  "requested_tokens",
+                  "observed_tokens"
+                ],
+                "additionalProperties": false
+              },
               "raw_context": {
                 "type": "object",
                 "properties": {
@@ -952,7 +986,7 @@
                       },
                       "native": {
                         "type": "string",
-                        "description": "Model id actually passed to the vendor when a model-id effort carrier rewrote the hint (`submitted`); absent when the hint itself was sent."
+                        "description": "Model id a model-id effort carrier prepared for this handoff in place of the hint (`submitted`); absent when it prepared no other id. The adapter may still refuse before launch, so it does not prove what the vendor received."
                       }
                     },
                     "required": [

@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { controlRoute } from "@claudexor/control-api";
 import {
   ControlRouteInfo,
+  WorkProduct,
   readDecidingRoute,
   type RunFailure,
   type RunTelemetry,
@@ -43,11 +44,24 @@ export async function inspectRunRoute(args: {
   telemetry: RunTelemetry | null;
   failure: RunFailure | null;
   readDaemonRoute?: DaemonRouteRead;
+  daemonRoute?: ControlRouteInfo | null;
+  workProduct?: unknown;
 }): Promise<InspectRoute> {
-  const fromDaemon = await (args.readDaemonRoute ?? readDaemonRoute)(args.runId, args.runDir);
+  const fromDaemon =
+    args.daemonRoute !== undefined
+      ? args.daemonRoute
+      : await (args.readDaemonRoute ?? readDaemonRoute)(args.runId, args.runDir);
   if (fromDaemon && fromDaemon.adapterHandoff !== undefined)
     return { route: fromDaemon, routeSource: "daemon" };
-  const local = controlRoute(args.telemetry, {}, args.failure?.attemptId);
+  const producer = WorkProduct.safeParse(args.workProduct);
+  const local = controlRoute(
+    args.telemetry,
+    {},
+    args.failure,
+    producer.success && producer.data.kind === "report"
+      ? producer.data.producer_attempt_id
+      : undefined,
+  );
   if (fromDaemon && local)
     return {
       route: { ...local, requestedHarness: undefined, requestedModel: fromDaemon.requestedModel },
@@ -94,7 +108,7 @@ export function inspectRouteLines({ route, routeSource, requestSource }: Inspect
     route.adapterHandoff === false
       ? "adapter not reached"
       : route.adapterHandoff === true
-        ? `adapter ${route.harnessId ?? "unknown"}/${route.submittedModel ?? "default"}${route.submittedNativeModel ? ` (sent ${route.submittedNativeModel})` : ""}`
+        ? `adapter ${route.harnessId ?? "unknown"}/${route.submittedModel ?? "default"}${route.submittedNativeModel ? ` (prepared ${route.submittedNativeModel})` : ""}`
         : `adapter handoff unknown${route.harnessId ? ` (${route.harnessId})` : ""}`;
   const notes: string[] = [];
   const fromModel = route.fallbackFromModel ? ` from ${route.fallbackFromModel}` : "";

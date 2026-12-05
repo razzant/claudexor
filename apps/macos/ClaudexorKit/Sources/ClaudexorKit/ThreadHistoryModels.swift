@@ -65,6 +65,7 @@ public struct ThreadHistoryRun: Codable, Sendable, Equatable {
     public let primaryHarness: String?
     public let runDir: String?
     public let authRoute: RunAuthRoute?
+    /// Route evidence for this turn, including what older history writers proved.
     public let route: RouteInfo?
     public let delegation: RunDelegationInfo?
     public let delegatedChildRunIds: [String]
@@ -83,6 +84,47 @@ public struct ThreadHistoryRun: Codable, Sendable, Equatable {
     public let claudeTurnReplies: ClaudeTurnReplies?
     public let toolCount: ThreadHistoryCount
     public let fileCount: ThreadHistoryCount
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decode(String.self, forKey: .state)
+        let runMode = try c.decodeIfPresent(String.self, forKey: .mode)
+        mode = runMode
+        strategy = try c.decodeIfPresent(String.self, forKey: .strategy)
+        n = try c.decodeIfPresent(Int.self, forKey: .n)
+        result = try c.decode(RunResult.self, forKey: .result)
+        outcomeFacts = try c.decodeIfPresent(RunOutcomeFacts.self, forKey: .outcomeFacts)
+        spendUsd = try c.decodeIfPresent(Double.self, forKey: .spendUsd)
+        spendEstimated = try c.decodeIfPresent(Bool.self, forKey: .spendEstimated)
+        outputReadyState = try c.decode(String.self, forKey: .outputReadyState)
+        waitingOnUser = try c.decode(Bool.self, forKey: .waitingOnUser)
+        asyncQuestionsOnly = try c.decodeIfPresent(Bool.self, forKey: .asyncQuestionsOnly)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        startedAt = try c.decodeIfPresent(String.self, forKey: .startedAt)
+        finishedAt = try c.decodeIfPresent(String.self, forKey: .finishedAt)
+        harnesses = try c.decodeIfPresent([String].self, forKey: .harnesses)
+        primaryHarness = try c.decodeIfPresent(String.self, forKey: .primaryHarness)
+        runDir = try c.decodeIfPresent(String.self, forKey: .runDir)
+        authRoute = try c.decodeIfPresent(RunAuthRoute.self, forKey: .authRoute)
+        route = try c.decodeIfPresent(RouteInfo.self, forKey: .route)?.historyTurn(mode: runMode)
+        delegation = try c.decodeIfPresent(RunDelegationInfo.self, forKey: .delegation)
+        delegatedChildRunIds = try c.decode([String].self, forKey: .delegatedChildRunIds)
+        budget = try c.decode(BudgetSnapshot.self, forKey: .budget)
+        failure = try c.decodeIfPresent(RunFailureInfo.self, forKey: .failure)
+        applyEligibility = try c.decodeIfPresent(ApplyEligibility.self, forKey: .applyEligibility)
+        applyEligibilityCoverage = try c.decode(String.self, forKey: .applyEligibilityCoverage)
+        operatorDecisionCoverage = try c.decode(String.self, forKey: .operatorDecisionCoverage)
+        unverifiedOperatorDecision = try c.decodeIfPresent(ThreadHistoryOperatorDecision.self, forKey: .unverifiedOperatorDecision)
+        failureMessageInfo = try c.decodeIfPresent(ThreadHistoryTextFacts.self, forKey: .failureMessageInfo)
+        requiredActions = try c.decode([ThreadHistoryRequiredAction].self, forKey: .requiredActions)
+        planReadiness = try c.decodeIfPresent(PlanReadiness.self, forKey: .planReadiness)
+        planQuestions = try c.decode([PlanQuestion].self, forKey: .planQuestions)
+        outcomeBanner = try c.decodeIfPresent(String.self, forKey: .outcomeBanner)
+        operatorDecision = try c.decodeIfPresent(ThreadHistoryOperatorDecision.self, forKey: .operatorDecision)
+        claudeTurnReplies = try c.decodeIfPresent(ClaudeTurnReplies.self, forKey: .claudeTurnReplies)
+        toolCount = try c.decode(ThreadHistoryCount.self, forKey: .toolCount)
+        fileCount = try c.decode(ThreadHistoryCount.self, forKey: .fileCount)
+    }
 }
 
 public struct ThreadHistoryTurn: Codable, Sendable, Equatable, Identifiable {

@@ -150,6 +150,30 @@ describe("Antigravity dated sign-in evidence (#785)", () => {
     }
   });
 
+  it("reports a fresh same-binding sign-out after the earlier success expires", async () => {
+    const f = fixture();
+    try {
+      await f.probe();
+      f.advance(89_000);
+      f.setOutcome("local_timeout");
+      const witnesses: RecentAskReadinessCheck[] = [];
+      await f.probe(profile, {
+        allowRecentAfterTimeout: true,
+        onRecentAfterTimeout: (check) => witnesses.push(check),
+      });
+      expect(witnesses).toHaveLength(1);
+      f.setOutcome("denied");
+      expect((await f.refresh()).status.verification).toBe("failed");
+      f.advance(2_000);
+      expect(await witnesses[0]!()).toEqual({ signedOut: "fixture signed out" });
+      f.advance(88_000);
+      expect(await witnesses[0]!()).toBe(false);
+      expect(f.probes()).toBe(3);
+    } finally {
+      f.close();
+    }
+  });
+
   it.each(["identity", "expiry"] as const)("checks %s again at handoff", async (change) => {
     const f = fixture();
     try {

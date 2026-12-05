@@ -14,6 +14,7 @@ import {
   type PreProgressRefusalObservation,
 } from "@claudexor/schema";
 import { describeCodexClientVersion } from "@claudexor/harness-codex";
+import type { AccountPoolCause } from "@claudexor/orchestrator";
 import { redactSecrets } from "@claudexor/util";
 import { bindModelAccountEvidence } from "./model-account-evidence.js";
 import {
@@ -37,7 +38,6 @@ export interface ModelCatalogSelection {
   catalogOutage?: Error;
   /** For generation only: bound at the original read, not rebuilt after an outage. */
   binding?: ReturnType<ModelCapabilityLedger["bind"]>;
-  nextAfterOutage?: () => Promise<ModelCatalogSelection>;
 }
 
 /** Live per-operation discovery. Listed beats advisory misses; marks beat
@@ -57,6 +57,8 @@ export async function selectModelCatalog(args: {
   excludedFingerprint?: string | null;
   /** Generation can reuse a fallback after a shared outage only with an account binding. */
   requireBoundFallbackOnOutage?: boolean;
+  /** Generation reserves an eligible candidate without restarting discovery. */
+  reserve?: (selection: ModelCatalogSelection) => boolean;
   /** A differential needs a comparator with no known model deficiency first. */
   correlatedRetry?: boolean;
   /** Only a clean alternative can authorize the host's one differential retry. */
@@ -72,7 +74,7 @@ export async function selectModelCatalog(args: {
   /** Set when the clean-alternative scan passes an account with no capability row:
    * a soft observation may belong to one request, so that account may still serve. */
   seen?: { capable: boolean };
-  admissionCauses?: ReadonlySet<"auth" | "quota">;
+  admissionCauses?: ReadonlySet<AccountPoolCause>;
   pick: (
     excluded: Set<string>,
     refusals: Map<string, ControlProblem>,
@@ -82,6 +84,12 @@ export async function selectModelCatalog(args: {
   const refusals = new Map<string, ControlProblem>();
   const fallback: Array<{ selection: ModelCatalogSelection; priority: number }> = [];
   const nextFallback = () => fallback.sort((a, b) => a.priority - b.priority).shift();
+  let lastBusy: ModelCatalogSelection | undefined;
+  const reserve = (selection: ModelCatalogSelection): boolean => {
+    if (!args.reserve || args.reserve(selection)) return true;
+    lastBusy = selection;
+    return false;
+  };
   // This selection's reads and exclusions stand. After a wait only the account
   // it was for is judged again; unrelated facts never restart or re-read.
   const refusedNow = async (profile: CredentialProfile) => {
@@ -99,10 +107,25 @@ export async function selectModelCatalog(args: {
       const pool = ControlProblem.safeParse(
         error && typeof error === "object" && "problem" in error ? error.problem : null,
       );
-      if (!pool.success || !pool.data.context.poolCause) throw error;
+      if (
+        !pool.success ||
+        !pool.data.context.poolCause ||
+        pool.data.context.networkScope === "shared_endpoint"
+      )
+        throw error;
       const candidate = nextFallback();
-      if (!candidate) throw error;
-      if (!(await refusedNow(candidate.selection.profile))) return candidate.selection;
+      if (!candidate) {
+        // A busy probe alone did not bar generation when the catalog was healthy.
+        if (lastBusy && !(await refusedNow(lastBusy.profile))) {
+          args.signal.throwIfAborted();
+          return { ...lastBusy, reason: "marked_fallback" };
+        }
+        throw error;
+      }
+      const { selection } = candidate;
+      const refused = await refusedNow(selection.profile);
+      args.signal.throwIfAborted();
+      if (!refused && reserve(selection)) return selection;
       continue;
     }
     excluded.add(profile.profile_id);
@@ -120,25 +143,26 @@ export async function selectModelCatalog(args: {
       // the already-read candidates, in their ordinary priority order.
       // The outage rides with the kept candidate: the operation must not
       // pick and read again after the shared endpoint is proven down.
-      const shared = () => sharedCatalogOutage(outage, refusals, args.admissionCauses);
-      const nextAfterOutage = async (): Promise<ModelCatalogSelection> => {
-        for (let candidate = nextFallback(); candidate; candidate = nextFallback()) {
-          args.signal.throwIfAborted();
-          const { selection } = candidate;
-          if (args.requireBoundFallbackOnOutage && !selection.binding) continue;
-          const refused = await refusedNow(selection.profile);
-          args.signal.throwIfAborted();
-          if (refused || (selection.binding && !args.capabilities.current(selection.binding)))
-            continue;
-          return { ...selection, catalogOutage: shared(), nextAfterOutage };
-        }
+      for (let candidate = nextFallback(); candidate; candidate = nextFallback()) {
         args.signal.throwIfAborted();
-        throw shared();
-      };
-      return nextAfterOutage();
+        const { selection } = candidate;
+        if (args.requireBoundFallbackOnOutage && !selection.binding) continue;
+        const refused = await refusedNow(selection.profile);
+        args.signal.throwIfAborted();
+        if (refused || (selection.binding && !args.capabilities.current(selection.binding)))
+          continue;
+        const kept = {
+          ...selection,
+          catalogOutage: sharedCatalogOutage(outage, refusals, args.admissionCauses),
+        };
+        if (reserve(kept)) return kept;
+      }
+      args.signal.throwIfAborted();
+      throw sharedCatalogOutage(outage, refusals, args.admissionCauses);
     }
     const { catalog, binding } = read;
     if (await refusedNow(profile)) continue;
+    args.signal.throwIfAborted();
     if (args.excludedFingerprint && catalog.accountFingerprint === args.excludedFingerprint)
       continue;
     const listed = args.model === null || catalog.models.some((m) => m.id === args.model);
@@ -182,8 +206,11 @@ export async function selectModelCatalog(args: {
       args.account.mode === "auto" &&
       args.account.preferredProfileId === profile.profile_id &&
       args.boundHistory?.(profile.profile_id, catalog.accountFingerprint)
-    )
-      return { profile, catalog, reason: "preferred" };
+    ) {
+      const preferred = { profile, catalog, binding, reason: "preferred" } as const;
+      if (reserve(preferred)) return preferred;
+      continue;
+    }
     if (args.unmarkedOnly && (state !== null || refused || substituted)) {
       if (state === null && args.seen) args.seen.capable = true;
       continue;
@@ -204,13 +231,16 @@ export async function selectModelCatalog(args: {
           : args.account.preferredProfileId === profile.profile_id
             ? "preferred"
             : "listed";
-    const selected = { profile, catalog, reason } as ModelCatalogSelection;
-    if (listed && !marked) return selected;
+    const selected: ModelCatalogSelection = { profile, catalog, binding, reason };
+    if (listed && !marked) {
+      if (reserve(selected)) return selected;
+      continue;
+    }
     // A soft observation may belong to one request; a capability row is the
     // account's own. A probe already in flight is still usable when nothing
     // else remains.
     fallback.push({
-      selection: binding ? { ...selected, binding } : selected,
+      selection: selected,
       priority: state === "probing" ? 3 : marked && state !== null ? 2 : marked ? 1 : 0,
     });
   }

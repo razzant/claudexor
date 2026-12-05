@@ -124,3 +124,58 @@ describe("late mandatory-context failure on the ordinary HTTP wire", () => {
     }
   });
 });
+
+describe("enriched HTTP route receipts", () => {
+  it("negotiates the populated route without changing the released default detail shape", async () => {
+    const { record } = failedPlanRun();
+    record.params = {
+      ...(record.params as object),
+      primaryHarness: "codex",
+      model: "fictional-model",
+    };
+    const token = "fixture";
+    const server = new DaemonControlApiServer({
+      token,
+      daemon: {
+        list: async (query) => ("id" in query && query.id === record.runId ? [record] : []),
+        status: async () => record,
+        enqueue: async () => {
+          throw new Error("unexpected enqueue");
+        },
+        cancel: async () => {
+          throw new Error("unexpected cancel");
+        },
+      },
+    });
+    const { host, port } = await server.start();
+    try {
+      const read = async (optIn: boolean) => {
+        const res = await fetch(`http://${host}:${port}/v2/runs/run-plan`, {
+          headers: {
+            authorization: `Bearer ${token}`,
+            "X-Claudexor-Protocol-Major": String(CONTROL_PROTOCOL_MAJOR),
+            ...(optIn ? { "X-Claudexor-Route-Receipt": "1" } : {}),
+          },
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+      const legacy = await read(false);
+      const released = releasedRunReader("ControlRunDetail");
+      expect(released(legacy), JSON.stringify(released.errors)).toBe(true);
+      expect(legacy).toMatchObject({ summary: { route: { requestedModel: "fictional-model" } } });
+      expect(legacy).not.toHaveProperty("summary.route.requestedHarness");
+      expect(await read(true)).toMatchObject({
+        summary: {
+          route: {
+            requestedModel: "fictional-model",
+            requestedHarness: "codex",
+            adapterHandoff: null,
+          },
+        },
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+});

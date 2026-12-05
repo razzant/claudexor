@@ -20,6 +20,7 @@ describe("reviewer workspace Git diagnostics", () => {
       "terminated by signal SIGKILL: git detail",
     ],
     [{ ...success, code: 128 }, "exit 128"],
+    [{ ...success, code: 128, stderr: "git detail" }, "exit 128: git detail"],
   ] as const)("reports an unsuccessful add with measured evidence", async (exit, detail) => {
     capture.mockImplementation(async (_cmd, args) => (args.includes("add") ? exit : success));
 

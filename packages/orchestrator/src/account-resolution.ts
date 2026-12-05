@@ -82,6 +82,8 @@ export type AccountResolutionEmit = (
   payload: Record<string, unknown>,
 ) => void;
 
+export type AccountPoolCause = "auth" | "quota" | "unavailable" | "model";
+
 export interface AccountResolutionContext {
   harnessId: string;
   registry: readonly CredentialProfile[];
@@ -115,7 +117,7 @@ export interface AccountResolutionContext {
   /** Model incompatibility exclusions for this unpinned selection epoch. */
   excludedProfileIds?: ReadonlySet<string>;
   /** Causes already observed while evaluating this pool, not new probes. */
-  noteKnownPoolCause?: (cause: "auth" | "quota") => void;
+  noteKnownPoolCause?: (cause: AccountPoolCause) => void;
   /** Default-route estimate of the legacy unprofiled ladder (no-rows harnesses). */
   defaultRoute: "local_session" | "api_key" | null;
   /** Whether the legacy native login is excluded (`native_credentials_enabled: false`). */
@@ -128,6 +130,8 @@ export interface AccountResolutionContext {
   diagnosticGeneration?: DiagnosticGeneration;
   /** Only the first selection of an ordinary unbound Auto Ask on an opted-in adapter. */
   noteRecentTimeoutSelection?: (status: CredentialProfileStatus) => void;
+  /** The recent-Ask decision reuses its probe answers, not pre-wait local observations. */
+  readPoolEvidence?: () => Pick<AccountResolutionContext, "quota" | "unusable">;
   /** Record that this harness's unpinned route fell to the PAID api_key route. */
   notePoolApiKeyRoute: () => void;
   emit: AccountResolutionEmit;
@@ -194,7 +198,7 @@ export async function resolveAccountForRun(
   // `credential_unusable` refusal. Each row's composed status is kept for the
   // withheld $0 choice below, so no row is probed again for it.
   const observed = new Map<string, CredentialProfileStatus>();
-  const readyIds = () =>
+  const readyIds = (readEvidence?: AccountResolutionContext["readPoolEvidence"]) =>
     readyProfilesForRotation({
       registry,
       harnessId,
@@ -206,7 +210,8 @@ export async function resolveAccountForRun(
       excluded: ctx.excludedProfileIds,
       model,
       observed,
-      noteAuthRevoked: ctx.noteKnownPoolCause && (() => ctx.noteKnownPoolCause?.("auth")),
+      noteRefusal: ctx.noteKnownPoolCause,
+      readEvidence,
     });
   if (ctx.pinnedProfile) {
     // D-U6: strict pin. A fresh exhausted window refuses with its reset time;
@@ -444,9 +449,14 @@ export async function resolveAccountForRun(
       boundSwitchReason = "the bound account was disabled or removed";
     }
   }
-  const readyProfileIds = await readyIds();
   const recentAsk =
     !boundId && ctx.authPreference === "auto" && ctx.noteRecentTimeoutSelection !== undefined;
+  let poolEvidence = { quota, unusable: ctx.unusable };
+  const readPoolEvidence = recentAsk ? ctx.readPoolEvidence : undefined;
+  const readyProfileIds = await readyIds(
+    readPoolEvidence && (() => (poolEvidence = readPoolEvidence())),
+  );
+  const poolSnapshots = readPoolEvidence ? poolEvidence.quota.snapshots : snapshots;
   const recent = new Set(
     recentAsk
       ? [...readyProfileIds].filter(
@@ -458,7 +468,7 @@ export async function resolveAccountForRun(
     selectFromAccountPool({
       registry,
       harnessId,
-      snapshots,
+      snapshots: poolSnapshots,
       readyProfileIds: ids,
       excludedProfileIds: ctx.excludedProfileIds,
       headroomThreshold: policy.headroom_threshold,
@@ -467,7 +477,7 @@ export async function resolveAccountForRun(
       substitutions: ctx.substitutions,
       refusals: ctx.refusals,
       lastService: ctx.lastService,
-      noteQuotaBlock: ctx.noteKnownPoolCause && (() => ctx.noteKnownPoolCause?.("quota")),
+      noteQuotaBlock: ctx.noteKnownPoolCause,
       // A withheld $0 Ask is served only on a row's own proof (auth-route-classification.ts):
       // a proven row goes first; with none, the ranked row stands and its lease refuses.
       ...(ctx.diagnosticGeneration === "forbidden"
@@ -540,7 +550,10 @@ export async function resolveAccountForRun(
     // decision); a fresh unbound run has no subject of its own.
     profileId: boundId,
     reason: "profile_headroom_preflight",
-    candidates: poolExhaustionCandidates(ctx, readyProfileIds),
+    candidates: poolExhaustionCandidates(
+      { ...ctx, ...poolEvidence, snapshots: poolSnapshots },
+      readyProfileIds,
+    ),
     subjectLimit: null,
   });
 }

@@ -1,5 +1,8 @@
 import { z } from "zod/v3";
 
+/** Separate from the deadline opt-in used by already released clients. */
+export const CONTROL_ROUTE_RECEIPT_HEADER = "x-claudexor-route-receipt";
+
 /** The engine-to-adapter handoff and stream observation belong to one native try. */
 export const AttemptNativeModel = z.object({
   submitted: z.string().nullable(),
@@ -22,7 +25,7 @@ export const AttemptNativeModel = z.object({
     .string()
     .optional()
     .describe(
-      "Model id actually passed to the vendor when a model-id effort carrier rewrote the hint (`submitted`); absent when the hint itself was sent.",
+      "Model id a model-id effort carrier prepared for this handoff in place of the hint (`submitted`); absent when it prepared no other id. The adapter may still refuse before launch, so it does not prove what the vendor received.",
     ),
 });
 export type AttemptNativeModel = z.infer<typeof AttemptNativeModel>;
@@ -65,7 +68,7 @@ export const ControlRouteInfo = z
       .nullable()
       .optional()
       .describe(
-        "Model id the deciding try actually passed to the vendor when a model-id effort carrier rewrote `submittedModel`; null when the hint itself was sent or unrecorded.",
+        "Model id a model-id effort carrier prepared for the deciding handoff in place of `submittedModel`; null when none was prepared or recorded. The adapter may still refuse before launch, so only `observedModel` is evidence from the vendor stream.",
       ),
     harnessFallback: z
       .boolean()

@@ -15,7 +15,7 @@ import { PassThrough, Writable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ProcessGroupService,
   inspectExecutable,
@@ -999,7 +999,12 @@ describe("D-17 device-code runner worker", () => {
     expect(JSON.stringify(readRunnerState(spec.statePath))).not.toContain("SECR-ET99");
   });
 
-  it("maps a capability-probe miss to the typed device_auth_unsupported result", async () => {
+  it.each([
+    { method: "account/login/start", code: -32601, reason: "method not found" },
+    { method: "account/login/start", code: -32600, reason: "Invalid request" },
+    { method: "initialize", code: -32600, reason: "Invalid request" },
+  ])("projects a $method reply ($code) without guessing compatibility", async (reply) => {
+    const { method, code, reason } = reply;
     const { manifestPath, spec } = prepareDeviceCode();
     atomicPrivateJson(spec.permitPath, {
       version: SETUP_LOGIN_PROTOCOL_VERSION,
@@ -1009,8 +1014,8 @@ describe("D-17 device-code runner worker", () => {
       commandDigest: spec.commandDigest,
       manifestDigest: spec.manifestDigest,
     });
-    // An app-server that returns JSON-RPC method-not-found on login/start.
-    const unsupported = (): ChildProcess => {
+    const methods: string[] = [];
+    const refusingAppServer = (): ChildProcess => {
       const emitter = new EventEmitter();
       const stdout = new PassThrough();
       const stdin = new Writable({
@@ -1018,13 +1023,14 @@ describe("D-17 device-code runner worker", () => {
           for (const line of chunk.toString().split("\n")) {
             if (!line.trim()) continue;
             const frame = JSON.parse(line) as { id?: number; method?: string };
-            if (frame.method === "initialize")
+            if (frame.method) methods.push(frame.method);
+            if (frame.method === method)
+              stdout.write(
+                `${JSON.stringify({ id: frame.id, error: { code, message: reason } })}\n`,
+              );
+            else if (frame.method === "initialize")
               stdout.write(
                 `${JSON.stringify({ id: frame.id, result: { userAgent: "codex/0.42.1 (fixture)" } })}\n`,
-              );
-            else if (frame.method === "account/login/start")
-              stdout.write(
-                `${JSON.stringify({ id: frame.id, error: { code: -32601, message: "method not found" } })}\n`,
               );
           }
           cb();
@@ -1041,18 +1047,31 @@ describe("D-17 device-code runner worker", () => {
       }) as unknown as ChildProcess;
     };
 
+    const spawnProcess = vi.fn(() => refusingAppServer());
     const exit = await runSetupLoginWorker(manifestPath, {
       processGroupService: processGroups(),
       selfPid: 4242,
-      spawnProcess: (() => unsupported()) as never,
+      spawnProcess: spawnProcess as never,
     });
     expect(exit).toBe(1);
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
+    expect(methods).toEqual(
+      method === "initialize" ? [method] : ["initialize", "initialized", method],
+    );
     const result = readRunnerResult(spec.resultPath);
-    expect(result?.errorCode).toBe("device_auth_unsupported");
-    expect(result?.codexCapabilityMiss).toEqual({
-      method: "account/login/start",
-      version: "0.42.1",
-    });
-    expect(result?.commandStarted).toBe(false);
+    if (code === -32601) {
+      expect(result?.errorCode).toBe("device_auth_unsupported");
+      expect(result?.codexCapabilityMiss).toEqual({ method, version: "0.42.1" });
+      expect(result?.commandStarted).toBe(false);
+    } else {
+      const version = method === "initialize" ? "version unknown" : "0.42.1";
+      expect(result?.exitCode).toBe(1);
+      expect(result?.commandStarted).toBe(true);
+      expect(result?.errorCode).toBeUndefined();
+      expect(result?.codexCapabilityMiss).toBeUndefined();
+      expect(result?.outputTail).toContain(`Selected Codex “${spec.binary}” (${version})`);
+      expect(result?.outputTail).toContain(`rejected ${method} (JSON-RPC -32600): ${reason}`);
+      expect(result?.outputTail).toContain("claudexor harness inspect codex --latest");
+    }
   });
 });

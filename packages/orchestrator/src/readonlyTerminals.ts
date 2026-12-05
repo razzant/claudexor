@@ -20,8 +20,7 @@ import {
 import {
   attemptCauseLines,
   attemptVendorFailure,
-  dominantHarnessFailureCategory,
-  harnessFailureNextActions,
+  failedAttemptsNextActions,
   withVendorCause,
 } from "./harnessFailure.js";
 import { poolFailure } from "./pool-attempt-evidence.js";
@@ -109,11 +108,6 @@ export function readOnlyChainFailureResult(
       poolAttempts,
     });
   } else {
-    // #31: classify the harness cause across the read-only attempts so auth
-    // guidance appears only on a real auth failure.
-    const roCategory = dominantHarnessFailureCategory(
-      attemptTelemetries.flatMap((a) => a.telemetry.transientFailures),
-    );
     // A5: the terminal already speaks with the LAST attempt's message; its
     // typed refusal rides along machine-readably instead of reducing to it.
     const roDeclared = webBlocked ? undefined : last?.declaredFailure;
@@ -134,7 +128,8 @@ export function readOnlyChainFailureResult(
       poolAttempts,
       nextActions: interruption
         ? interruptionNextActions(interruption)
-        : (roDeclared?.nextActions ?? harnessFailureNextActions(roCategory)),
+        : // #31: every attempt's own cause, so auth or billing guidance appears only on a real one.
+          (roDeclared?.nextActions ?? failedAttemptsNextActions(attempts, attemptTelemetries)),
     });
   }
   // QA-036: re-check the DELIVERABLE through the shared finalizer helper —
@@ -237,13 +232,17 @@ export function deepScanFailureResult(input: ReadonlyTerminalContext): Orchestra
   } else {
     // Mixed causes stay generic; only unanimous evidence may name the scan's cause.
     const declared = blocked ? null : unanimousDeclaredFailure(attempts);
-    const scanCategory = dominantHarnessFailureCategory(
-      attemptTelemetries.flatMap((a) => a.telemetry.transientFailures),
-    );
+    // A lone scout is the failure's author; several scouts name no single one
+    // (each keeps its own line, events and pool row), only a lane they all shared.
+    const sole = attempts.length === 1 ? attempts[0] : undefined;
+    const lanes = new Set(attempts.map((a) => a.harnessId));
     writeFailure(store, paths, {
       phase: "harness",
       category: blocked ? "policy" : (declared?.category ?? "harness_error"),
       code: declared?.code,
+      attemptId: sole?.attemptId ?? null,
+      harnessId: lanes.size === 1 ? (attempts[0]?.harnessId ?? null) : null,
+      vendorFailure: sole ? attemptVendorFailure(attemptTelemetries, sole.attemptId) : null,
       resetsAt: declared?.resetsAt,
       requestRefusal: declared?.requestRefusal,
       quotaRefusal: declared?.quotaRefusal,
@@ -252,7 +251,10 @@ export function deepScanFailureResult(input: ReadonlyTerminalContext): Orchestra
       runDir: paths.root,
       poolAttempts,
       nextActions: [
-        ...harnessFailureNextActions(scanCategory).filter((a) => !a.startsWith("Retry")),
+        ...failedAttemptsNextActions(
+          attempts.filter((a) => a.status !== "success"),
+          attemptTelemetries,
+        ).filter((a) => !a.startsWith("Retry")),
         "Reduce explore width",
         "Retry after setup",
       ],

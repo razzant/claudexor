@@ -1,4 +1,8 @@
-import { codexAppServerVersion } from "@claudexor/harness-codex";
+import {
+  CODEX_INVALID_REQUEST,
+  codexAppServerVersion,
+  codexInvalidRequestDiagnostic,
+} from "@claudexor/harness-codex";
 /**
  * D-17 Ф4 primary codex login flow: typed device-code auth over the official
  * codex app-server, with NO Terminal handoff.
@@ -101,6 +105,8 @@ export interface CodexDeviceLoginOptions {
   /** `chatgptDeviceCode` (primary) or `chatgpt` (secondary browser-callback,
    * surfaces an `authUrl` rather than a one-time code). */
   flow?: CodexDeviceLoginFlow;
+  /** The sealed executable the runner started, never a fresh PATH lookup. */
+  binary?: string;
   /** Abort awaiting completion (deadline/cancel); triggers account/login/cancel. */
   signal?: AbortSignal;
   /** Per-request timeout for the initialize/start handshake (default 8s). */
@@ -133,6 +139,24 @@ export async function startCodexDeviceLogin(
   const requestTimeoutMs = options.requestTimeoutMs ?? 8_000;
   const setTimeoutFn = options.setTimeoutFn ?? setTimeout;
   const clearTimeoutFn = options.clearTimeoutFn ?? clearTimeout;
+  const handshakeError = (
+    method: "initialize" | "account/login/start",
+    error: NonNullable<JsonRpcFrame["error"]>,
+    version?: string,
+  ): Error => {
+    const message = error.message ?? "unknown error";
+    return new Error(
+      error.code === CODEX_INVALID_REQUEST
+        ? codexInvalidRequestDiagnostic(
+            method,
+            message,
+            options.binary ?? null,
+            version,
+            process.platform,
+          )
+        : `codex app-server refused ${method}: ${message}`,
+    );
+  };
 
   const pending = new Map<
     number,
@@ -187,9 +211,7 @@ export async function startCodexDeviceLogin(
     if (initialized.error.code === METHOD_NOT_FOUND) {
       return { kind: "not_supported", method: "initialize", detail: "method not found" };
     }
-    throw new Error(
-      `codex app-server refused initialize: ${initialized.error.message ?? "unknown error"}`,
-    );
+    throw handshakeError("initialize", initialized.error);
   }
   connection.send({ method: "initialized", params: null });
 
@@ -226,9 +248,7 @@ export async function startCodexDeviceLogin(
           "codex app-server does not expose account/login/start (typed device-code auth)",
       };
     }
-    throw new Error(
-      `codex app-server refused account/login/start: ${startFrame.error.message ?? "unknown error"}`,
-    );
+    throw handshakeError("account/login/start", startFrame.error, version);
   }
 
   const disclosure = parseDisclosure(startFrame.result);

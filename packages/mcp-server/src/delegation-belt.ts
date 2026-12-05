@@ -30,6 +30,7 @@ import { DELEGATION_ENV, redactSecrets } from "@claudexor/util";
 import type { McpTool, McpToolAnnotations, McpToolOutput, RunnerFn } from "./index.js";
 import { attachmentRefsSchema } from "./attachment-ref-schema.js";
 import { resultReadInput, resultReadOutput } from "./run-result-tool.js";
+import { runRouteLines } from "./run-result-format.js";
 
 /** Runtime policy the belt enforces, derived from the injected delegation env. */
 export interface DelegationPolicy {
@@ -423,7 +424,12 @@ export function beltClaudexorTools(
         delegatedFromRunId: policy.parentRunId,
         ...(requested ? { includeFinalMessages: true } : {}),
       });
-      return resultReadOutput(result, requested, formatBeltResult);
+      return resultReadOutput(
+        result,
+        requested,
+        formatBeltResult,
+        mode === "__run_result" && args.includeRouteReceipt === true,
+      );
     },
   });
 
@@ -474,6 +480,7 @@ function formatBeltResult(result: unknown): McpToolOutput {
     const trailer: string[] = [];
     if (typeof r["runId"] === "string" && r["runId"]) trailer.push(`runId: ${r["runId"]}`);
     if (typeof r["status"] === "string" && r["status"]) trailer.push(`status: ${r["status"]}`);
+    trailer.push(...runRouteLines(r));
     const text =
       !summary && trailer.length === 0
         ? JSON.stringify(result)

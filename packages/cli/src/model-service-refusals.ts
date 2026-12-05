@@ -1,4 +1,5 @@
 import { ControlProblem } from "@claudexor/schema";
+import type { AccountPoolCause } from "@claudexor/orchestrator";
 
 /** Preserve precise pool causes: catalog absence is not quota and unknown reset stays unknown. */
 export function modelError(code: string, message: string, status = 409): Error {
@@ -33,7 +34,7 @@ const accountCause = (refusal: ControlProblem) =>
 export function sharedCatalogOutage(
   outage: ControlProblem,
   refusals: Map<string, ControlProblem>,
-  admissionCauses?: ReadonlySet<"auth" | "quota">,
+  admissionCauses?: ReadonlySet<AccountPoolCause>,
 ) {
   const poolCauses = new Set<string>(admissionCauses);
   for (const refusal of refusals.values()) {

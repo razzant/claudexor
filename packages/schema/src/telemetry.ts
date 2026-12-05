@@ -26,6 +26,7 @@ import { InputTokenUsage, HarnessRequestRefusal } from "./harness.js";
 import { AttemptObservedModelFields } from "./harness-model.js";
 import { PromptCacheTtlReceipt } from "./prompt-cache.js";
 import { RawContextReceipt } from "./raw.js";
+import { NativeContextWindowFields } from "./native-context-window.js";
 import { WebEvidenceRecord } from "./web-evidence.js";
 import { RouteControls } from "./route-controls.js";
 import { BrowserEvidenceRecord } from "./browser-evidence.js";
@@ -273,6 +274,7 @@ export const AttemptTelemetryRecord = z
     processing_cost_basis: ProcessingCostBasis.optional(),
     prompt_cache_ttl: PromptCacheTtlReceipt.optional(),
     usage_cost: UsageCostSummary.optional(),
+    ...NativeContextWindowFields,
     raw_context: RawContextReceipt.optional().describe(
       "Size of the raw-api request this attempt last prepared, from the status event that try emitted just before its POST (#147); not proof the provider received it. Absent for other transports.",
     ),

@@ -14,8 +14,9 @@ import type { ModelHandoff } from "./observed-model-telemetry.js";
  * proves neither, so the fallback stays null instead of being declared from
  * the strings alone; the replaced id is still recorded, and the id sent stays
  * the try's `submitted`. A model-id effort carrier (`--model`, e.g. Cursor or
- * Antigravity) sends `processing.submittedNative` instead of the hint: that id
- * is recorded beside the hint, never in its place.
+ * Antigravity) prepares `processing.submittedNative` in place of the hint: that
+ * id is recorded beside the hint. The adapter may still refuse before it
+ * launches its CLI, so neither id proves what a vendor received.
  */
 export function engineModelHandoff(
   fallbackFrom: string | null | undefined,

@@ -5,8 +5,9 @@ import {
   ThreadHistoryPage,
   ThreadPromptPartInput,
   ThreadPromptPart,
+  threadHistoryForReader,
 } from "@claudexor/schema";
-import { flagStr, requiredStringFlagError, type ParsedArgs } from "./args.js";
+import { flagBool, flagStr, requiredStringFlagError, type ParsedArgs } from "./args.js";
 import { CliError, controlProblemError, renderCliFailure, usageError } from "./cli-error.js";
 import { printJson } from "./cli-io.js";
 import { controlApiFetch } from "./live.js";
@@ -98,7 +99,7 @@ export async function threadHistoryCommand(args: ParsedArgs, json: boolean): Pro
     if (error || args._.length !== (prompt ? 4 : 3) || (!prompt && args._[1] !== "history"))
       throw usageError(
         error ??
-          "usage: claudexor thread history <id> [--limit N] [--cursor C | --before ID | --after ID | --around ID] [--json]",
+          "usage: claudexor thread history <id> [--limit N] [--cursor C | --before ID | --after ID | --around ID] [--include-route-receipt] [--json]",
       );
     const input: Record<string, unknown> = { threadId: args._[2] };
     if (prompt) input.turnId = args._[3];
@@ -117,7 +118,16 @@ export async function threadHistoryCommand(args: ParsedArgs, json: boolean): Pro
         throw usageError(`--${flag} must be an integer`);
       input[names[flag] ?? flag] = numeric ? Number(value) : value;
     }
-    printJson(await threadHistoryQuery(input, prompt));
+    const result = await threadHistoryQuery(input, prompt);
+    printJson(
+      "turns" in result
+        ? threadHistoryForReader(result, {
+            routeReceipt: flagBool(args, "include-route-receipt"),
+            readsDeadline: true,
+            readsClaudeReplies: true,
+          })
+        : result,
+    );
     return 0;
   } catch (error) {
     return renderCliFailure(json, error, { messagePrefix: "claudexor thread:" });

@@ -61,6 +61,24 @@ struct WebAccessFactsTests {
         #expect(!refused.contains { $0.id == "engine_route_fallback" })
     }
 
+    @MainActor
+    @Test func aRefreshWithoutARouteKeepsTheReceiptAndAnUnknownOneReplacesIt() throws {
+        func summary(_ route: [String: Any]?) throws -> RunSummary {
+            var json = try #require(JSONSerialization.jsonObject(with: Self.wire("codexSearch")) as? [String: Any])
+            json["route"] = route
+            return try JSONDecoder().decode(RunSummary.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+        let read = AppModel.liveTask(from: try summary(
+            ["harnessId": "codex", "observedModel": "m", "adapterHandoff": true, "verified": true]))
+        let kept = AppModel.mergeRefreshedTask(summary: try summary(nil), existing: read)
+        #expect(kept.observedModel == "m" && kept.routeProof == .verified && kept.modelRoute == read.modelRoute)
+        // An older daemon's route carries no handoff key: its unknown model is the answer.
+        let older = try summary(["harnessId": "codex", "observedModel": "first", "verified": true])
+        let replaced = AppModel.mergeRefreshedTask(summary: older, existing: read)
+        #expect(replaced.observedModel == nil && replaced.routeProof == .unverified)
+        #expect(replaced.modelRoute?.harnessId == nil)
+    }
+
     @Test func compoundRouteNamesBothChangesOnOneFact() throws {
         var summary = try #require(JSONSerialization.jsonObject(with: Self.wire("codexSearch")) as? [String: Any])
         for proven in [true, false] {

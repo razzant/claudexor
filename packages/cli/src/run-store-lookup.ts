@@ -29,6 +29,7 @@ import {
   ControlProblem,
   ControlRunDetail,
   ControlRunSummary,
+  ControlRouteInfo,
   isTerminalLifecycle,
   TaskGroupReceipt,
 } from "@claudexor/schema";
@@ -44,6 +45,8 @@ export interface ResolvedRunStore {
   root: string;
   /** The id naming `root`: the caller's for a local hit, else the recorded run tree's (a job id resolves to its run). */
   runId: string;
+  /** Present even for null if the registry answered for this exact tree. */
+  daemonRoute?: ControlRouteInfo | null;
 }
 
 // ArtifactStore.runPaths' id-shape fence, checked first so a malformed id is a
@@ -57,7 +60,7 @@ const SEGMENT_RULE = "a single path segment ([A-Za-z0-9._-], no separators)";
 const LOOKUP_RUN_DETAIL = ControlRunDetail.pick({ summary: true }).extend({
   summary: ControlRunSummary.pick({ state: true, runDir: true }),
 });
-type LookupSummary = Pick<ControlRunSummary, "state" | "runDir">;
+type LookupSummary = Pick<ControlRunSummary, "state" | "runDir"> & { route?: unknown };
 
 export async function resolveRunStore(runId: string): Promise<ResolvedRunStore> {
   if (!RUN_ID_SEGMENT.test(runId)) {
@@ -169,7 +172,10 @@ function knownRunStore(runId: string, summary: LookupSummary): ResolvedRunStore 
       },
     );
   }
-  return { store, root, runId: treeId };
+  // Keep the route separate from the minimum lookup schema: a new or malformed
+  // route cannot cost the validated run directory itself.
+  const route = ControlRouteInfo.nullable().safeParse(summary.route ?? null);
+  return { store, root, runId: treeId, ...(route.success ? { daemonRoute: route.data } : {}) };
 }
 
 function unavailableRunDir(root: string): { reason: string; text: string } | null {

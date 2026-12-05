@@ -48,7 +48,11 @@ import { makeControlRunRetrySchemas } from "./control-run-retry.js";
 import { ControlAuthRoute } from "./control-auth-route.js";
 import { ControlRouteControl, ControlWebEvidence } from "./control-web-evidence.js";
 import { ControlRouteInfo } from "./route-model.js";
-export { ControlRouteInfo, readDecidingRoute } from "./route-model.js";
+export {
+  CONTROL_ROUTE_RECEIPT_HEADER,
+  ControlRouteInfo,
+  readDecidingRoute,
+} from "./route-model.js";
 export { ControlRouteControl, ControlWebEvidence } from "./control-web-evidence.js";
 import { DelegatedChildRunIds, RunDelegationInfo } from "./delegation.js";
 import { HARNESS_INACTIVITY_TIMEOUT_DEFAULT_MS, InteractionTimeoutValue } from "./config.js";

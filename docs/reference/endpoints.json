@@ -1197,6 +1197,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        },
+        {
+          "name": "x-claudexor-route-receipt",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape."
         }
       ],
       "response_schema": "ControlRunListResponse",
@@ -1280,6 +1291,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        },
+        {
+          "name": "x-claudexor-route-receipt",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape."
         }
       ],
       "response_schema": "ControlRunDetail",
@@ -1959,6 +1981,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        },
+        {
+          "name": "x-claudexor-route-receipt",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape."
         }
       ],
       "response_schema": "ControlThreadDetail",
@@ -2106,6 +2139,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        },
+        {
+          "name": "x-claudexor-route-receipt",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape."
         }
       ],
       "response_schema": "ThreadHistoryPage",

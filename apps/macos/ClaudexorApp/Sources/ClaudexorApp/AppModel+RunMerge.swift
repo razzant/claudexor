@@ -34,8 +34,8 @@ extension AppModel {
         // the user; otherwise an answered/timed-out interaction would resurrect on
         // every list refresh.
         if task.pendingInteractions.isEmpty, task.waitingOnUser { task.pendingInteractions = existing.pendingInteractions }
-        // A present route with no deciding model is authoritative unknown.
-        // Only older/missing projections may retain the already read receipt.
+        // Any route in the summary, an older daemon's included, replaces the receipt,
+        // so its unknown model stays unknown. Only a summary without one keeps it.
         if summary.route == nil {
             task.observedModel = existing.observedModel
             task.routeProof = existing.routeProof

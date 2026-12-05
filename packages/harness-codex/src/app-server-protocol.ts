@@ -15,7 +15,11 @@ import { CODEX_MCP_STARTUP_TIMEOUT_SEC, codexBrowserInjected } from "./app-serve
 import type { CodexAppServerController } from "./app-server-steer.js";
 import { codexNativeWarningEvents, isCodexNativeWarningMethod } from "./app-server-warnings.js";
 import { codexEffortFor } from "./effort-probe.js";
-import { missingCodexCapability } from "./missing-capability.js";
+import {
+  CODEX_INVALID_REQUEST,
+  codexInvalidRequestDiagnostic,
+  missingCodexCapability,
+} from "./missing-capability.js";
 import { parseCodexEvent, type CodexParseState } from "./parse.js";
 import { codexRateLimitEvents } from "./quota.js";
 import { CodexRpcError, parseCodexRpcError } from "./rpc-error.js";
@@ -29,6 +33,8 @@ export interface CodexAppServerRunInput {
   args: string[];
   spec: HarnessRunSpec;
   env: Record<string, string | null | undefined>;
+  /** Set only by the adapter's verified managed subscription route. */
+  managedSubscription?: boolean;
   spawn?: typeof spawnProcess;
   controller?: CodexAppServerController;
   /** The run's ONE effort receipt (`submitted`); resolved from the snapshot when absent. */
@@ -120,6 +126,22 @@ export function codexAppServerReply(
   if (rpcError) {
     const error = parseCodexRpcError(rpcError);
     const required = CODEX_REQUIRED_APP_SERVER_METHODS.includes(method);
+    if (required && error.code === CODEX_INVALID_REQUEST && !codexRequestRefusal(error)) {
+      return {
+        kind: "rpc_error",
+        error: new CodexRpcError(
+          error.code,
+          codexInvalidRequestDiagnostic(
+            method,
+            error.message,
+            program.bin,
+            program.evidence().version,
+            process.platform,
+          ),
+          error.data,
+        ),
+      };
+    }
     return {
       kind: "rpc_error",
       error:

@@ -47,7 +47,7 @@ import {
 } from "@claudexor/schema";
 import { applyCheckRefusal, deliveryEffects } from "./apply-output.js";
 import { projectObjectResultDisclosure } from "./mcp-run-projections.js";
-import { accessRouteLines, webRouteLines } from "./inspect-route-lines.js";
+import { nativeRouteLines, webRouteLines } from "./inspect-route-lines.js";
 import {
   flagBool,
   flagStr,
@@ -101,7 +101,11 @@ import {
   type DaemonRunOutcome,
 } from "./daemon-run.js";
 import { inspectDelegationLines } from "./delegation-output.js";
-import { inspectBudgetLine, presentRunPrimaryOutput } from "./run-detail-projections.js";
+import {
+  inspectBudgetLine,
+  presentRunPrimaryOutput,
+  projectInspectToolDiagnostics,
+} from "./run-detail-projections.js";
 import { readRunFactsArtifact } from "./run-facts-projection.js";
 import { resolveRunStore, type ResolvedRunStore } from "./run-store-lookup.js";
 import {
@@ -1048,7 +1052,14 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
         store.readYaml(join(paths.finalDir, "telemetry.yaml")),
       );
       const telemetry = parsedTelemetry.success ? parsedTelemetry.data : null;
-      const inspected = await inspectRunRoute({ runId, runDir: paths.root, telemetry, failure });
+      const inspected = await inspectRunRoute({
+        runId,
+        runDir: paths.root,
+        telemetry,
+        failure,
+        workProduct,
+        daemonRoute: resolved.daemonRoute,
+      });
       // GH #29: inspect reads the same immutable receipt as GET and terminal JSON.
       const runFacts = readRunFactsArtifact(store, paths.finalDir, {
         runId,
@@ -1063,27 +1074,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
           ...(runFacts?.presentation ? { presentation: runFacts.presentation } : {}),
         },
       );
-      const inspectToolRecords = telemetry
-        ? telemetry.attempts.flatMap((a) =>
-            a.tool_errors
-              .filter((e) => !e.recovered)
-              .map((e) => ({
-                blocking:
-                  (a.outcome.status === "blocked" || a.outcome.status === "failed") &&
-                  !(e.kind === "web" && !a.web.required),
-                attemptId: a.attempt_id,
-                tool: e.tool,
-                target: e.target ?? undefined,
-                summary: e.summary,
-              })),
-          )
-        : [];
-      const toolErrors = inspectToolRecords
-        .filter((record) => record.blocking)
-        .map(({ attemptId, tool, target, summary }) => ({ attemptId, tool, target, summary }));
-      const toolWarnings = inspectToolRecords
-        .filter((record) => !record.blocking)
-        .map(({ attemptId, tool, target, summary }) => ({ attemptId, tool, target, summary }));
+      const { toolErrors, toolWarnings } = projectInspectToolDiagnostics(telemetry);
       // #546: a vendor's word about a command, read apart from both lists above.
       const reportedCommands = telemetry
         ? telemetry.attempts.flatMap((a) =>
@@ -1146,7 +1137,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
         );
       }
       for (const line of inspectRouteLines(inspected)) print(line);
-      for (const line of accessRouteLines(telemetry)) print(line);
+      for (const line of nativeRouteLines(telemetry)) print(line);
       for (const line of inspectDelegationLines(telemetry?.delegation ?? null)) print(line);
       if (telemetry) {
         print(

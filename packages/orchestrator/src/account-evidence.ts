@@ -83,7 +83,7 @@ export function modelScopedCredentialUnusable(
 export function composeCredentialProfileEvidence(
   status: CredentialProfileStatus,
   evidence: CredentialProfileEvidence,
-  noteAuthRevoked?: () => void,
+  noteRefusal?: (cause: "auth" | "model" | "unavailable") => void,
 ): CredentialProfileStatus {
   const quota =
     evidence.quota && evidence.route
@@ -105,7 +105,9 @@ export function composeCredentialProfileEvidence(
   const composed = withVendorCredentialObservation(status, vendor);
   const refusal = applicableCredentialUnusable(status, evidence);
   if (refusal ? refusal.code === "auth_revoked" : vendor?.outcome === "revoked")
-    noteAuthRevoked?.();
+    noteRefusal?.("auth");
+  else if (refusal?.code === "capability_refused" && refusal.model !== null) noteRefusal?.("model");
+  else if (!composed.stale && composed.availability === "unavailable") noteRefusal?.("unavailable");
   if (!refusal) return composed;
   return {
     ...composed,

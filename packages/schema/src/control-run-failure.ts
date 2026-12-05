@@ -303,6 +303,12 @@ export const RunFailure = z
       .describe(
         "A login readiness check was inconclusive; retry can check again. This is neither a quota refusal nor a promise of a reopening time.",
       ),
+    attemptIsAuthor: z
+      .literal(true)
+      .optional()
+      .describe(
+        "Present when attemptId names the attempt whose own failure this record states. Several failed candidates or scouts name no author (attemptId null; rawDetailRef and eventRefs stay the diagnostic links). Absent on records written before this field existed: readers bind their attemptId to a route only when it is the run's sole recorded attempt.",
+      ),
     vendorFailure: VendorFailureEvidence.nullable()
       .default(null)
       .describe(

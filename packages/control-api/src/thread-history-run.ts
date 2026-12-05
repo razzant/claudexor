@@ -27,7 +27,7 @@ import {
   strategyFromParams,
   legacyRunOutcomeFacts,
   planProjectionFor,
-  controlRoute,
+  projectControlRoute,
 } from "./run-card-facts.js";
 import { budgetSnapshot } from "./run-budget-snapshot.js";
 import { readRunEventsWithIntegrity, eventPayload } from "./run-timeline.js";
@@ -222,7 +222,7 @@ export function projectHistoryRun(
     // The same deciding-try receipt the run detail projects (controlRoute): a
     // first-wins observation is never evidence for the answer, and the handoff
     // and fallback facts travel with it. Unknown stays unknown.
-    route: controlRoute(telemetry, p, failure?.attemptId),
+    route: projectControlRoute(record, telemetry, p, failure, THREAD_HISTORY_FACT_BYTES),
     ...(includeClaudeReplies
       ? { claudeTurnReplies: { rows: replies, partial: partialReplies } }
       : {}),

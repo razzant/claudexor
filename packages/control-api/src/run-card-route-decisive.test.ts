@@ -37,7 +37,9 @@ const tele = (attempts: unknown[], extra: Record<string, unknown> = {}) =>
 describe("controlRoute deciding try when the run left no final answer", () => {
   it("binds the attempt a failure names (failed strict Ask that reached the adapter)", () => {
     const t = tele([tryOn("a1", "codex", handed("asked", "served"), null, null)]);
-    expect(controlRoute(t, { primaryHarness: "codex", model: "asked" }, "a1")).toMatchObject({
+    expect(
+      controlRoute(t, { primaryHarness: "codex", model: "asked" }, { attemptId: "a1" }),
+    ).toMatchObject({
       harnessId: "codex",
       submittedModel: "asked",
       observedModel: "served",
@@ -50,7 +52,7 @@ describe("controlRoute deciding try when the run left no final answer", () => {
 
   it("a pre-dispatch refusal reads adapter_handoff=false, not unknown", () => {
     const t = tele([tryOn("a1", "codex", null)]);
-    expect(controlRoute(t, { primaryHarness: "codex" }, "a1")).toMatchObject({
+    expect(controlRoute(t, { primaryHarness: "codex" }, { attemptId: "a1" })).toMatchObject({
       adapterHandoff: false,
       harnessId: "codex",
       observedModel: null,
@@ -76,7 +78,7 @@ describe("controlRoute deciding try when the run left no final answer", () => {
     const t = tele([tryOn("a1", "codex", handed("asked", "served"))], {
       final_attempt_id: "lost",
     });
-    expect(controlRoute(t, { primaryHarness: "codex" }, "a1")).toMatchObject({
+    expect(controlRoute(t, { primaryHarness: "codex" }, { attemptId: "a1" })).toMatchObject({
       harnessId: null,
       observedModel: null,
       verified: false,
@@ -100,18 +102,18 @@ describe("controlRoute deciding try when the run left no final answer", () => {
     });
   });
 
-  it("binds just the scout whose report was delivered when the reducer was skipped", () => {
-    const scout = (id: string, status: string, present: boolean) => ({
+  it("only credits the recorded deep-scan report producer when synthesis was skipped", () => {
+    const scouts = ["first", "second"].map((id) => ({
       ...tryOn(id, id, handed(id, `${id}-observed`)),
-      outcome: { status, deliverable_present: present },
-    });
+      outcome: { status: "success_with_warnings", deliverable_present: true },
+    }));
     const ended = { deep_scan_synthesis: { status: "skipped", reducer_attempt_id: null } };
-    const one = [scout("first", "failed", true), scout("second", "success_with_warnings", true)];
-    expect(controlRoute(tele(one, ended), {})).toMatchObject({
+    expect(controlRoute(tele(scouts, ended), {}, null, "second")).toMatchObject({
       harnessId: "second",
       observedModel: "second-observed",
     });
-    expect(controlRoute(tele([...one, scout("third", "success", true)], ended), {})).toMatchObject({
+    // A retained-but-incomplete scout can look successful even if it was the only one.
+    expect(controlRoute(tele(scouts.slice(0, 1), ended), {})).toMatchObject({
       harnessId: null,
       observedModel: null,
     });
@@ -284,7 +286,7 @@ describe("controlRoute harness substitution follows the router, not the pool siz
     });
   });
 
-  it("a model-id effort carrier keeps the hint and the id it actually sent", () => {
+  it("a model-id effort carrier keeps the hint and the id it prepared", () => {
     const carried = handed("family", "family-high", { native: "family-high" });
     const t = tele([tryOn("a1", "cursor", carried)], { final_attempt_id: "a1" });
     expect(controlRoute(t, { primaryHarness: "cursor", model: "family" })).toMatchObject({
@@ -382,6 +384,58 @@ describe("controlRoute legacy receipts without a per-try handoff", () => {
     expect(controlRoute(t, { harnesses: ["codex"] })).toMatchObject({
       observedModel: "GPT-5.5",
       verified: true,
+    });
+  });
+});
+
+describe("controlRoute binds a failure's attempt only to its proven author", () => {
+  const race = [
+    tryOn("a01", "codex", handed("asked", "first served")),
+    tryOn("a02", "claude", handed("asked", "second served")),
+  ];
+
+  it("a recorded author binds even after an earlier fallback try (Ask chain)", () => {
+    const t = tele(race);
+    expect(controlRoute(t, {}, { attemptId: "a02", attemptIsAuthor: true })).toMatchObject({
+      harnessId: "claude",
+      observedModel: "second served",
+      adapterHandoff: true,
+      soleHarness: null,
+    });
+  });
+
+  it("an older record naming the first of several failed candidates binds nothing", () => {
+    // Written before authorship was recorded: a01 may only be the diagnostic link.
+    const route = controlRoute(tele(race), { n: 2 }, { attemptId: "a01" });
+    expect(route).toMatchObject({
+      harnessId: null,
+      observedModel: null,
+      adapterHandoff: null,
+      soleHarness: null,
+      verified: false,
+    });
+  });
+
+  it("an older record of a run with one recorded attempt keeps its real route", () => {
+    const t = tele([tryOn("a01", "codex", handed("asked", "served"))]);
+    expect(controlRoute(t, {}, { attemptId: "a01" })).toMatchObject({
+      harnessId: "codex",
+      observedModel: "served",
+      adapterHandoff: true,
+      verified: true,
+    });
+  });
+
+  it("a mixed failure naming no author reports only the lane the candidates shared", () => {
+    const t = tele([
+      tryOn("a01", "codex", handed("asked", "x")),
+      tryOn("a02", "codex", handed("asked", "y")),
+    ]);
+    expect(controlRoute(t, { n: 2 }, { attemptId: null })).toMatchObject({
+      harnessId: null,
+      soleHarness: "codex",
+      observedModel: null,
+      verified: false,
     });
   });
 });

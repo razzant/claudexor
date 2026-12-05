@@ -29,6 +29,8 @@ function scriptedCodex(frames: {
   /** Answers this request with a JSON-RPC error and sends nothing after it. */
   refuse?: "thread/start" | "turn/start" | "thread/read";
   refusalCode?: number;
+  refusalMessage?: string;
+  refusalData?: Record<string, unknown>;
   /** Version from the server's initialize reply, never from the test binary. */
   version?: string;
   /** Resumes this thread id; the peer answers `thread/resume` with `thread-1` instead. */
@@ -52,7 +54,11 @@ function scriptedCodex(frames: {
         const { id, method } = JSON.parse(data) as { id?: number; method: string };
         const refused = {
           id,
-          error: { code: frames.refusalCode ?? -32603, message: `${method} refused` },
+          error: {
+            code: frames.refusalCode ?? -32603,
+            message: frames.refusalMessage ?? `${method} refused`,
+            data: frames.refusalData,
+          },
         };
         if (method === "initialize")
           push(
@@ -399,10 +405,68 @@ describe("Codex native warnings the run had not read when it stopped", () => {
         expect(failure?.error).toContain("claudexor harness inspect codex --latest");
         expect(failure?.error).toContain("Use the offered Update action");
       } else {
-        expect(failure?.error).toBe("thread/read refused");
+        expect(failure?.error).toContain(`Selected Codex “${bin}” (${version})`);
+        expect(failure?.error).toContain(
+          "rejected thread/read (JSON-RPC -32600): thread/read refused",
+        );
+        expect(failure?.error).toContain("claudexor harness inspect codex --latest");
+        expect(failure?.error).not.toContain("does not support");
       }
     },
   );
+
+  it.each([
+    ["a generic reason", "Invalid request", "Invalid request"],
+    [
+      "a decode error listing rate-limit methods",
+      `unknown variant \`turn/start\`, expected \`account/rateLimits/read\`; token ghp_${"a".repeat(36)}`,
+      "unknown variant `turn/start`, expected `account/rateLimits/read`; token [redacted]",
+    ],
+  ])(
+    "does not turn a required Invalid Request with %s into an account limit",
+    async (_label, refusalMessage, safeMessage) => {
+      const bin = realpathSync(process.execPath);
+      const events = await collect(
+        {
+          afterInitialize: [],
+          afterThreadStart: [],
+          inTurn: [],
+          refuse: "turn/start",
+          refusalCode: -32600,
+          refusalMessage,
+          version: "0.42.1",
+        },
+        bin,
+      );
+      const failure = events.find(({ type }) => type === "error");
+      expect(failure).toMatchObject({
+        payload: { code: "codex_app_server_failure" },
+        program: { path: bin, version: "0.42.1", versionSource: "vendor_stream" },
+      });
+      expect(failure?.error).toContain(`rejected turn/start (JSON-RPC -32600): ${safeMessage}`);
+      expect(JSON.stringify(events)).not.toContain(`ghp_${"a".repeat(36)}`);
+      expect(failure?.error).toContain("claudexor harness inspect codex --latest");
+      expect(events.some((event) => event.rate_limit)).toBe(false);
+      expect(events.at(-1)?.payload).toMatchObject({ code: "codex_app_server_failure" });
+    },
+  );
+
+  it("keeps the typed input refusal ahead of generic Invalid Request guidance", async () => {
+    const events = await collect({
+      afterInitialize: [],
+      afterThreadStart: [],
+      inTurn: [],
+      refuse: "turn/start",
+      refusalCode: -32600,
+      refusalMessage: "Invalid request",
+      refusalData: { input_error_code: "input_too_large", max_chars: 50, actual_chars: 100 },
+    });
+    expect(events.find(({ type }) => type === "error")).toMatchObject({
+      error: "Invalid request",
+      payload: { code: "input_too_large" },
+      request_refusal: { kind: "input_too_large", limit: 50, actual: 100 },
+    });
+  });
 
   it("delivers the startup warning queued behind a refused thread/start, ahead of the failure", async () => {
     const script: Script = {
