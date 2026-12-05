@@ -86,8 +86,14 @@ export function readOnlyChainFailureResult(
   const vendor = last?.finishFailed
     ? null
     : attemptVendorFailure(attemptTelemetries, last?.attemptId);
+  // An in-stream budget stop can be followed by a local finish failure.
+  // Keep the actual stop reason: the generic denial copy assumes no dispatch.
+  const budgetMessage =
+    budgetMapping && last?.finishFailed && last.error !== null
+      ? `${budgetDenial?.reason ?? budgetMapping.safeMessage}\n\n${last.error}`
+      : budgetMapping?.safeMessage;
   const { message: singleError, poolAttempts } = poolFailure(
-    budgetMapping?.safeMessage ??
+    budgetMessage ??
       (last?.error != null ? withVendorCause(last.error, vendor) : null) ??
       (budgetStopped ? "budget exhausted before any attempt" : "harness failed"),
     attempts,
