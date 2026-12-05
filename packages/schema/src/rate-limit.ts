@@ -37,7 +37,7 @@ export const RateLimitSignal = z.object({
     .enum(["unknown"])
     .optional()
     .describe(
-      "unknown: the vendor's own typed code refused further usage on this account and named no reopening time, and the refusal is not known to be a timed window (Codex usage_limit_exceeded and AGY's structured `Individual quota reached` also cover refusals whose scope is not a timed window). No reset is derived from it; the vendor's original failure evidence remains alongside the signal. Admission/continuation consumers decide whether the account is retried, and a typed refusal must not be mistaken for a transport failure. Absent: resets_at, retry_delay_ms and the vendor's window say when to come back, as before.",
+      "unknown: the vendor's own typed code refused further usage on this account and named no reopening time, and the refusal is not known to be a timed window (Codex usage_limit_exceeded, AGY's structured `Individual quota reached` and Cursor's unpaid-invoice refusal also cover refusals whose scope is not a timed window). Cursor's signal comes from the vendor's refusal prose on a failure channel only — its stderr fatal, its stream error frame or its non-success result — never from ordinary content. No reset is derived from it; the vendor's original failure evidence remains alongside the signal. Admission/continuation consumers decide whether the account is retried, and a typed refusal must not be mistaken for a transport failure. Absent: resets_at, retry_delay_ms and the vendor's window say when to come back, as before.",
     ),
 });
 export type RateLimitSignal = z.infer<typeof RateLimitSignal>;

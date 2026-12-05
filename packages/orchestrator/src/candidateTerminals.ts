@@ -17,11 +17,12 @@ import {
 import { publishRunDirectoryCandidate } from "./directoryCandidate.js";
 import * as secretDiff from "./secretDiff.js";
 import { classifyBudgetFailure, budgetFailureRecord, type BudgetDenial } from "./budgetFailure.js";
-import { failTerminally, writeFailure } from "./runTerminalResults.js";
+import { cancelledNextActions, failTerminally, writeFailure } from "./runTerminalResults.js";
 import { decisionBudgetSummary } from "./decisionBudget.js";
 import {
   attemptVendorFailure,
   dominantHarnessFailureCategory,
+  failedAttemptsNextActions,
   harnessFailureNextActions,
 } from "./harnessFailure.js";
 import { cancelReasonFromSignalToken, cancelledResult } from "./runTerminals.js";
@@ -199,7 +200,7 @@ export function erroredWinnerFailure(
     category: declared.category ?? "harness_error",
     vendorFailure: attemptVendorFailure([winner], winner.attemptId),
     nextActions: [
-      ...harnessFailureNextActions(category),
+      ...harnessFailureNextActions(category, winner.telemetry.transientFailures),
       "Inspect candidate artifacts",
       ...keptSources,
     ],
@@ -250,6 +251,58 @@ export function convergenceCause(
   // The attempt's own cause leads; a refused publication of its files follows it.
   const lines = [executor, unpublishedResult(lastRun)?.detail].filter(Boolean);
   return lines.length > 0 ? lines.join("\n") : null;
+}
+
+/** Remediation for the last convergence round; the caller still owns budget
+ * and publication overrides. An old refusal never replaces a newer terminal. */
+export function convergenceFailureGuidance(
+  lastRun: CandidateRun | null | undefined,
+  facts: RunOutcomeFacts,
+  decisionBlock: boolean,
+  budgetSpeaks: boolean,
+): { billing: boolean; nextActions: string[] } {
+  const capture = lastRun?.captureRefusal;
+  const billing =
+    lastRun?.errored === true &&
+    lastRun.telemetry.billingRefused === true &&
+    facts.reason === "not_converged" &&
+    !decisionBlock &&
+    !budgetSpeaks &&
+    !capture;
+  if (billing)
+    return {
+      billing,
+      nextActions: harnessFailureNextActions("config_error", lastRun.telemetry.transientFailures),
+    };
+  if (facts.lifecycle === "cancelled")
+    return { billing, nextActions: cancelledNextActions(facts.reason) };
+  if (decisionBlock)
+    return {
+      billing,
+      nextActions: [
+        "Review the blocking findings on the run's turn",
+        "Accept the risk to apply this exact patch, or discard the change",
+      ],
+    };
+  if (facts.reason === "stuck_no_progress")
+    return {
+      billing,
+      nextActions: [
+        "Inspect the stable patch",
+        "Inspect the failing gate output",
+        "Fix the gate or provide a different repair instruction",
+      ],
+    };
+  return {
+    billing,
+    nextActions: capture
+      ? captureRefusalNextActions(capture)
+      : [
+          "Open diagnostics",
+          "Inspect latest patch and review findings",
+          "Retry with more attempts or a narrower prompt",
+        ],
+  };
 }
 
 /** A review/arbitration failure still owns the completed candidates' continuity
@@ -415,20 +468,20 @@ export async function failedCandidatesResult(
     .filter((rel) => existsSync(join(paths.root, rel)));
   if (!existingEventRefs.length && existsSync(paths.eventsPath))
     existingEventRefs.push("events.jsonl");
-  // #31: auth guidance only on a classified auth failure; every other
-  // harness cause (timeout, rate limit, crash, config) gets remediation that
-  // fits it, instead of a doomed "Check harness authentication".
-  const harnessCategory = dominantHarnessFailureCategory(first.telemetry.transientFailures);
   // A run speaks with a candidate's TYPED refusal only when EVERY candidate
   // died of the same one (candidateEvidence owns that rule); mixed causes
   // keep the honest harness terminal.
   const unanimous = unanimousDeclaredFailure(runs);
+  // A lone candidate is the failure's author. Several failed candidates name no
+  // single one: the first stays the diagnostic link (rawDetailRef), never the
+  // attributed attempt, and only a lane they all shared is named.
+  const sole = runs.length === 1 ? first : undefined;
   writeFailure(store, paths, {
     phase,
     category: unanimous?.category ?? (phase === "workspace" ? "project" : "harness_error"),
     code: unanimous?.code ?? null,
-    harnessId: first.harnessId,
-    attemptId: first.attemptId,
+    harnessId: runs.every((r) => r.harnessId === first.harnessId) ? first.harnessId : null,
+    attemptId: sole?.attemptId ?? null,
     rawDetailRef: `attempts/${first.attemptId}/attempt.yaml`,
     eventRefs: existingEventRefs,
     runDir: paths.root,
@@ -437,14 +490,15 @@ export async function failedCandidatesResult(
     quotaRefusal: unanimous?.quotaRefusal,
     rawContextShortfall: unanimous?.rawContextShortfall,
     captureFailure: refusals[0]?.failure,
-    // The first candidate speaks (like harnessId/attemptId); a budget terminal speaks for itself.
-    vendorFailure: budget ? null : attemptVendorFailure([first], first.attemptId),
+    // Only the attributed candidate speaks; each candidate's own evidence stays in poolAttempts.
+    vendorFailure: budget || !sole ? null : attemptVendorFailure([sole], sole.attemptId),
     nextActions: [
       ...(own
         ? secretDiff.captureRefusalNextActions(own)
         : phase === "workspace"
           ? ["Check the project folder", "Open diagnostics", "Retry the run"]
-          : harnessFailureNextActions(harnessCategory)),
+          : // #31: each candidate's own classified cause picks its remedy (auth, billing, ...).
+            failedAttemptsNextActions(runs, runs)),
       ...refusals.flatMap(secretDiff.captureRefusalNextActions),
     ],
     ...(budget

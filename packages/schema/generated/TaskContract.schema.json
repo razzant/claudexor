@@ -578,6 +578,10 @@
           ],
           "description": "Native prompt-cache lifetime for the main conversation and helper requests of a harness that declares it. Omission sends no override: native defaults, profile settings and the inherited environment stay in effect."
         },
+        "strict_model": {
+          "type": "boolean",
+          "description": "Keep the requested model on the singleton task route; never apply an engine model override."
+        },
         "routing_efforts": {
           "type": "object",
           "additionalProperties": {

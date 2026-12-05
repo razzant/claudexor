@@ -155,6 +155,14 @@ export class CodexContextWindow {
     NonNullable<HarnessEvent["native_context_window"]>
   >();
 
+  requestSentHandler(params: JsonObject): (() => void) | undefined {
+    const window = contextWindowTokens(asObject(params["config"])?.["model_context_window"]);
+    if (window === null) return undefined;
+    return () => {
+      this.requested = window;
+    };
+  }
+
   start(event: HarnessEvent): HarnessEvent {
     return {
       ...event,

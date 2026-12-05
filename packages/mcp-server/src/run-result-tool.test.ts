@@ -231,3 +231,72 @@ describe("claudexor_run_result final-messages opt-in", () => {
     expect(called).toBe(false);
   });
 });
+
+describe("enriched MCP route receipts", () => {
+  it.each(["default", "Delegate"])(
+    "does not identify the deciding model from a legacy %s runner on opt-in",
+    async (surface) => {
+      const runner: RunnerFn = async () => ({
+        runId: "run-1",
+        parentRunId: "run-parent",
+        summary: "Note saved.",
+        route: {
+          requestedModel: "first",
+          harnessId: "earlier-lane",
+          observedModel: "lost",
+          verified: true,
+        },
+      });
+      const tools =
+        surface === "Delegate" ? beltClaudexorTools(runner, policy) : defaultClaudexorTools(runner);
+      const reply = await wireCall(tools, { runId: "run-1", includeRouteReceipt: true });
+      expect(reply.result?.["structuredContent"]).toMatchObject({
+        runId: "run-1",
+        route: { requestedModel: "first", harnessId: null, observedModel: null, verified: false },
+      });
+      expect(reply.result?.["content"]).toEqual([
+        {
+          type: "text",
+          text: expect.stringContaining("adapter handoff unknown; reported unknown"),
+        },
+      ]);
+    },
+  );
+
+  it.each(["default", "Delegate"])(
+    "keeps legacy structured output and negotiates the %s result receipt",
+    async (surface) => {
+      const route = {
+        requestedHarness: "codex",
+        requestedModel: "fictional-model",
+        adapterHandoff: true,
+        submittedModel: "fallback-fixture",
+        modelFallback: true,
+        fallbackFromModel: "fictional-model",
+        observedModel: "fallback-fixture",
+        harnessId: "codex",
+        verified: true,
+      };
+      const runner: RunnerFn = async () => ({
+        summary: "Note saved.",
+        runId: "run-1",
+        parentRunId: "run-parent",
+        route,
+        routeControls: [],
+      });
+      const tools =
+        surface === "Delegate" ? beltClaudexorTools(runner, policy) : defaultClaudexorTools(runner);
+      const ordinary = await wireCall(tools, { runId: "run-1" });
+      const body = ordinary.result?.["structuredContent"];
+      const read = releasedRunReader("McpRunHandleResult");
+      expect(read(body), JSON.stringify(read.errors)).toBe(true);
+      expect(body).not.toHaveProperty("route");
+      expect(body).not.toHaveProperty("routeControls");
+      expect(ordinary.result?.["content"]).toEqual([
+        { type: "text", text: expect.stringContaining("fallback model from fictional-model") },
+      ]);
+      const enriched = await wireCall(tools, { runId: "run-1", includeRouteReceipt: true });
+      expect(enriched.result?.["structuredContent"]).toMatchObject({ route, routeControls: [] });
+    },
+  );
+});

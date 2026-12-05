@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-import { interpretedCommand, killOwnedProcessTree, type HarnessInterpreter } from "@claudexor/core";
+import { interpretedCommand } from "@claudexor/core";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { processGroupServiceWithWindowsSupport } from "@claudexor/core";
+import { redactSecrets } from "@claudexor/util";
 import { isAgyProfileKeychainUnsafe, prepareAgyProfileKeychain } from "@claudexor/harness-agy";
 import {
   startCodexDeviceLogin,
@@ -28,6 +29,7 @@ import {
   persistRunnerCommandFailure as persistCommandFailure,
   persistRunnerFailure as persistFailure,
   persistRunnerResult as persistResult,
+  probeLoginHelp,
   runnerBootstrapEnv,
   waitForRunnerExit as waitForExit,
 } from "./setup-login-runner-support.js";
@@ -170,6 +172,7 @@ export async function runSetupLoginWorker(
         permit.issuedAt,
         "device_auth_unsupported",
         boundedTail(probe.output),
+        { method: "login --device-auth" },
       );
       return 1;
     }
@@ -399,13 +402,18 @@ async function runDeviceCodeLogin(
   try {
     const start = await startCodexDeviceLogin(connection, {
       flow: manifest.appServerFlow,
+      binary: manifest.binary,
       signal: abort.signal,
     });
     if (start.kind === "not_supported") {
       await terminateAppServerChild(child, connection);
       // Typed capability-probe miss: reuse the existing not_supported outcome
       // so the daemon offers the legacy Terminal fallback (no stdout regex).
-      persistFailure(manifest, now, permit.issuedAt, "device_auth_unsupported");
+      const version = start.version && redactSecrets(start.version).slice(0, 80);
+      persistFailure(manifest, now, permit.issuedAt, "device_auth_unsupported", undefined, {
+        method: start.method,
+        ...(version ? { version } : {}),
+      });
       return 1;
     }
     // Transient disclosure sidecar. The userCode rides ONLY this file (read-time
@@ -489,64 +497,6 @@ function appServerConnection(child: ChildProcess): CodexAppServerConnection {
       }
     },
   };
-}
-
-/** Run `<binary> login --help` captured, bounded to 10s. Fails OPEN: only a
- * COMPLETED probe whose help text lacks the flag reports unsupported. */
-function probeLoginHelp(
-  binary: string,
-  spawnProcess: typeof spawn,
-  probeEnv: NodeJS.ProcessEnv,
-  interpreter?: HarnessInterpreter,
-): Promise<{ completed: boolean; output: string }> {
-  return new Promise((resolveProbe) => {
-    const PROBE_OUTPUT_CAP = 65_536;
-    const chunks: Buffer[] = [];
-    let retainedBytes = 0;
-    let settled = false;
-    const settle = (completed: boolean) => {
-      if (settled) return;
-      settled = true;
-      resolveProbe({ completed, output: Buffer.concat(chunks).toString("utf8") });
-    };
-    let probe: ReturnType<typeof spawn>;
-    try {
-      const invocation = interpretedCommand(binary, ["login", "--help"], probeEnv, interpreter);
-      probe = spawnProcess(invocation.binary, invocation.args, {
-        // The real vendor spawn's scrubbed allowlist env, never the Terminal's.
-        env: invocation.env,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true, // captured help, unlike the sign-in: no console window
-      });
-    } catch {
-      settle(false);
-      return;
-    }
-    // Byte-accurate retention (UTF-16 string length under-counts multibyte
-    // output); decode ONCE at settle so split UTF-8 never corrupts.
-    const retain = (chunk: Buffer) => {
-      if (retainedBytes >= PROBE_OUTPUT_CAP) return;
-      const slice = chunk.subarray(0, PROBE_OUTPUT_CAP - retainedBytes);
-      chunks.push(Buffer.from(slice));
-      retainedBytes += slice.length;
-    };
-    probe.stdout?.on("data", retain);
-    probe.stderr?.on("data", retain);
-    probe.on("error", () => settle(false));
-    // `close` (streams drained) + exit code 0: an errored-but-chatty probe
-    // (old CLI printing \"unrecognized subcommand\") must fail OPEN to the
-    // real spawn, and `exit` could race the final help-output chunks.
-    probe.on("close", (code) => settle(code === 0 && retainedBytes > 0));
-    const timer = setTimeout(() => {
-      try {
-        killOwnedProcessTree(probe, "SIGKILL");
-      } catch {
-        // best-effort
-      }
-      settle(false);
-    }, 10_000);
-    timer.unref?.();
-  });
 }
 
 function isDirectEntrypoint(): boolean {

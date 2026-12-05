@@ -1687,6 +1687,30 @@
                   "additionalProperties": false,
                   "description": "Present when quota admission or a typed provider limit refused the account: with code subscription_window_exhausted it separates the owner's saved reserve from provider exhaustion; with a null code the provider refused usage and no reopening time is known, so no timer is implied. Absent on other failures and on records written before this field existed."
                 },
+                "credentialReadiness": {
+                  "type": "object",
+                  "properties": {
+                    "state": {
+                      "type": "string",
+                      "const": "unknown"
+                    },
+                    "retryable": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "retryable"
+                  ],
+                  "additionalProperties": false,
+                  "description": "A login readiness check was inconclusive; retry can check again. This is neither a quota refusal nor a promise of a reopening time."
+                },
+                "attemptIsAuthor": {
+                  "type": "boolean",
+                  "const": true,
+                  "description": "Present when attemptId names the attempt whose own failure this record states. Several failed candidates or scouts name no author (attemptId null; rawDetailRef and eventRefs stay the diagnostic links). Absent on records written before this field existed: readers bind their attemptId to a route only when it is the run's sole recorded attempt."
+                },
                 "vendorFailure": {
                   "anyOf": [
                     {

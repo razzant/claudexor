@@ -114,6 +114,44 @@ describe("an Ask attempt whose post-try step throws keeps its tries' accounts", 
     expectNamed(o, [A0, B1], /fixture: finishing the attempt failed/);
   });
 
+  it("chain: an in-stream budget stop and a finish error both reach the terminal", async () => {
+    const thrown = failFinishOnce();
+    const o = await run({
+      mode: "ask",
+      profiles: ["a", "b", "c"],
+      maxRetries: 0,
+      input: {
+        // The processing receipt enables the real stream hold; no budget mock.
+        processingPreference: "standard",
+        paidBudget: { kind: "finite", maxUsd: 1 },
+      },
+      script: function* ({ profile, emit }) {
+        if (profile === "a") return yield* refuse(emit);
+        yield emit({ type: "started" });
+        yield emit({
+          type: "usage",
+          usage: { cost_usd: 2, cost_basis: { kind: "cash", source: "fixture" } },
+        });
+      },
+    });
+    expect(thrown()).toBe(true);
+    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
+    expect(o.result.facts.reason).toBe("budget_exhausted");
+    const budget = /paid budget cap was reached during processing/;
+    const finish = /continuity finish failed: fixture: finishing the attempt failed/;
+    expectNamed(o, [A0], budget);
+    expectNamed(o, [A0], finish);
+    const store = new ArtifactStore(o.root);
+    const failure = RunFailure.parse(
+      store.readYaml(join(o.result.runDir, "final", "failure.yaml")),
+    );
+    expect(failure).toMatchObject({ phase: "budget", category: "budget", code: "hard_cap" });
+    expect(failure.nextActions[0]).toContain("Raise the per-run budget cap");
+    const error = o.events.find((e) => e.type === "run.failed")?.payload["error"];
+    expect(error).toMatch(budget);
+    expect(error).toMatch(finish);
+  });
+
   it("deep scan: the explorer's tries on a and b refused, then finishing it failed", async () => {
     const thrown = failFinishOnce();
     const o = await run({

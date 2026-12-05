@@ -31,6 +31,7 @@ export function oneShotRunInput(p: ControlRunStartRequest): RunInput {
     routingGoal: p.routingGoal,
     model: p.model,
     models: p.models,
+    strictModel: p.strictModel,
     effort: p.effort,
     efforts: p.efforts,
     processingPreference: p.processingPreference,

@@ -1100,6 +1100,30 @@
                         "additionalProperties": false,
                         "description": "Present when quota admission or a typed provider limit refused the account: with code subscription_window_exhausted it separates the owner's saved reserve from provider exhaustion; with a null code the provider refused usage and no reopening time is known, so no timer is implied. Absent on other failures and on records written before this field existed."
                       },
+                      "credentialReadiness": {
+                        "type": "object",
+                        "properties": {
+                          "state": {
+                            "type": "string",
+                            "const": "unknown"
+                          },
+                          "retryable": {
+                            "type": "boolean",
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "state",
+                          "retryable"
+                        ],
+                        "additionalProperties": false,
+                        "description": "A login readiness check was inconclusive; retry can check again. This is neither a quota refusal nor a promise of a reopening time."
+                      },
+                      "attemptIsAuthor": {
+                        "type": "boolean",
+                        "const": true,
+                        "description": "Present when attemptId names the attempt whose own failure this record states. Several failed candidates or scouts name no author (attemptId null; rawDetailRef and eventRefs stay the diagnostic links). Absent on records written before this field existed: readers bind their attemptId to a route only when it is the run's sole recorded attempt."
+                      },
                       "vendorFailure": {
                         "anyOf": [
                           {
@@ -2552,13 +2576,76 @@
                   {
                     "type": "object",
                     "properties": {
+                      "requestedHarness": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Harness explicitly named as primary or as the sole member of the request pool."
+                      },
                       "requestedModel": {
                         "type": [
                           "string",
                           "null"
                         ],
                         "default": null,
-                        "description": "Model requested for the run."
+                        "description": "Requested model for the named primary, or the deciding lane’s entry in a per-harness request map when there is no primary."
+                      },
+                      "adapterHandoff": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ],
+                        "description": "Whether the deciding try reached the adapter; null when unrecorded. Not proof of vendor acceptance."
+                      },
+                      "submittedModel": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Model hint passed to the adapter on the deciding physical try, or null when unavailable or unspecified."
+                      },
+                      "submittedNativeModel": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Model id a model-id effort carrier prepared for the deciding handoff in place of `submittedModel`; null when none was prepared or recorded. The adapter may still refuse before launch, so only `observedModel` is evidence from the vendor stream."
+                      },
+                      "harnessFallback": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ],
+                        "description": "Whether the deciding handoff followed a recorded harness change. A concurrent participant winning a race is not a change. Null without bound evidence."
+                      },
+                      "fallbackFromHarness": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Immediately preceding harness that the deciding handoff replaced; null otherwise."
+                      },
+                      "modelFallback": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ],
+                        "description": "Whether the engine's own override changed the model on the deciding adapter handoff: true when the live catalog proves a different model, false for no override or a proven alias, null when unrecorded or when the catalog explains neither spelling. Independent of the vendor-reported model."
+                      },
+                      "fallbackFromModel": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Model the engine's override replaced on the deciding handoff, recorded whenever it sent one (proven or not); null for no override, a replaced harness default or an unrecorded handoff."
+                      },
+                      "soleHarness": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "When the run left no deciding try, the one harness every recorded try used: a lineage fact, never a claim about the model that answered. Null otherwise."
                       },
                       "observedModel": {
                         "type": [
@@ -2574,7 +2661,7 @@
                           "null"
                         ],
                         "default": null,
-                        "description": "Harness that ran the final attempt."
+                        "description": "Harness selected for the deciding attempt; adapterHandoff reports whether it was reached."
                       },
                       "verified": {
                         "type": "boolean",

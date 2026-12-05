@@ -4,7 +4,7 @@ import {
   ThreadHistoryPage,
   ThreadHistoryHeader,
   ThreadHistoryTurn,
-  ControlTurnRunCard,
+  ThreadHistoryHeadCard,
   needsOperatorAttention,
   THREAD_HISTORY_PAGE_BYTES,
   THREAD_HISTORY_ROW_BYTES,
@@ -185,7 +185,8 @@ export function createThreadHistoryRead(source: () => ThreadHistorySource) {
               state: latest?.state ?? null,
             }
           : null,
-        headRun: headId && head ? { runId: headId, run: ControlTurnRunCard.parse(head.run) } : null,
+        headRun:
+          headId && head ? { runId: headId, run: ThreadHistoryHeadCard.parse(head.run) } : null,
         headRunStatus: !headId ? "unbound" : head ? "available" : "not_retained",
         sessions: [],
         sessionsComplete: false,

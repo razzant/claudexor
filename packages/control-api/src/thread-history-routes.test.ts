@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_ROUTE_RECEIPT_HEADER,
   ThreadHistoryPage,
   makeOutcomeFacts,
 } from "@claudexor/schema";
@@ -93,7 +94,7 @@ describe("history HTTP boundary", () => {
     for (const value of ["1", "0", "true"]) {
       const res = await f.read("/threads/t/history", { [CLAUDE_TURN_REPLIES_HEADER]: value });
       expect(res.getHeader("Vary")).toBe(
-        `${CLAUDE_TURN_REPLIES_HEADER}, ${CONTROL_CAPABILITIES_HEADER}`,
+        `${CLAUDE_TURN_REPLIES_HEADER}, ${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}`,
       );
       expect(f.services.threadHistory).toHaveBeenLastCalledWith(
         { threadId: "t", limit: 20 },
@@ -120,7 +121,7 @@ describe("history HTTP boundary", () => {
     const reasonFor = async (headers: Record<string, string>) => {
       const res = await f.read("/threads/t/history", headers);
       expect(res.getHeader("Vary")).toBe(
-        `${CLAUDE_TURN_REPLIES_HEADER}, ${CONTROL_CAPABILITIES_HEADER}`,
+        `${CLAUDE_TURN_REPLIES_HEADER}, ${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}`,
       );
       const body = f.ctx.json.mock.lastCall?.[2] as ThreadHistoryPage;
       return body.turns[0]?.run?.outcomeFacts?.reason;

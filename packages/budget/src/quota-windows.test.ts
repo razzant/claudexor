@@ -71,6 +71,43 @@ describe("budget incremental quota storage", () => {
     );
   });
 
+  it("replaces only the native pool snapshots and keeps a live cooldown", () => {
+    const ledger = new BudgetLedger();
+    const native = snapshot("weekly", 1);
+    const paid: QuotaSnapshot = {
+      ...native,
+      subject: { ...native.subject, credential_route: "managed_api_key" },
+    };
+    const paidInProjection: QuotaSnapshot = {
+      ...paid,
+      constraints: snapshot("weekly", 0.1).constraints,
+    };
+    ledger.observeQuotaSnapshot(native);
+    ledger.observeQuotaSnapshot(snapshot("removed", 1, ["sonnet"]));
+    ledger.observeQuotaSnapshot(paid);
+    ledger.observe({
+      harness_id: "claude",
+      credential_route: "vendor_native",
+      subject_id: "work",
+      ts: native.observed_at,
+      quality: "native",
+      kind: "rate_limited",
+      applies_to_models: ["opus"],
+      cooldown_until: "2026-10-04T01:00:00Z",
+    });
+    expect(ledger.cooldownActive("claude", "vendor_native", "work", now, "sonnet")).toBe(true);
+
+    ledger.replacePoolQuotaSnapshots("claude", "vendor_native", [
+      snapshot("weekly", 0.25),
+      paidInProjection,
+    ]);
+
+    expect(ledger.cooldownActive("claude", "vendor_native", "work", now, "sonnet")).toBe(false);
+    expect(ledger.bindingPaceSlack("claude", "vendor_native", "work", now, "sonnet")).toBe(-0.25);
+    expect(ledger.cooldownActive("claude", "managed_api_key", "work", now, "sonnet")).toBe(true);
+    expect(ledger.cooldownActive("claude", "vendor_native", "work", now, "opus")).toBe(true);
+  });
+
   it("does not collapse independent applicability on the same vendor window", () => {
     const ledger = new BudgetLedger();
     ledger.observeQuotaSnapshot(snapshot("weekly", 1, ["opus"]));

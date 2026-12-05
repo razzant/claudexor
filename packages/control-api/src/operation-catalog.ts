@@ -9,7 +9,12 @@ import {
   ControlHarnessSetupHarness,
 } from "@claudexor/schema";
 import { queryParam, resumeHeader, STORE_IDENTITY_HEADER } from "./operation-parameters.js";
-import { CAPABILITIES_HEADER, RUN_DEADLINE_FACTS_HEADER } from "./operation-parameters.js";
+import {
+  CAPABILITIES_HEADER,
+  ROUTE_RECEIPT_HEADER,
+  RUN_APPLICABILITY_REPO_ROOT,
+  RUN_DEADLINE_FACTS_HEADER,
+} from "./operation-parameters.js";
 import { REMOTE_OPERATION_DRAFTS } from "./remote-operation-descriptors.js";
 import { MODEL_OPERATION_DRAFTS } from "./model-routes.js";
 import { MAINTENANCE_OPERATION_DRAFTS } from "./maintenance-routes.js";
@@ -83,14 +88,7 @@ const operations: ControlOperationDescriptor[] = [
   j("GET", "/v2/agent-capabilities", "read_only", null, "AgentCapabilityCatalog"),
   j("GET", "/v2/run-applicability", "read_only", null, "ControlRunApplicabilityResponse", {
     applicability: "project",
-    parameters: [
-      queryParam({
-        name: "repoRoot",
-        required: true,
-        description:
-          "Absolute existing project root whose protected-path policy and Git prerequisite should be projected.",
-      }),
-    ],
+    parameters: [RUN_APPLICABILITY_REPO_ROOT],
   }),
   j("GET", "/v2/global/events", "read_only", null, null, {
     responseKind: "stream",
@@ -226,6 +224,7 @@ const operations: ControlOperationDescriptor[] = [
           "Opaque keyset cursor from a prior page's nextCursor; returns the next (older) page. A malformed cursor is a typed 400.",
       }),
       RUN_DEADLINE_FACTS_HEADER,
+      ROUTE_RECEIPT_HEADER,
     ],
   }),
   ...START_OPERATION_DRAFTS.map(descriptor),
@@ -327,7 +326,7 @@ const operations: ControlOperationDescriptor[] = [
     idempotency: "key_required",
   }),
   j("GET", "/v2/threads/:id", "read_only", null, "ControlThreadDetail", {
-    parameters: [RUN_DEADLINE_FACTS_HEADER],
+    parameters: [RUN_DEADLINE_FACTS_HEADER, ROUTE_RECEIPT_HEADER],
   }),
   j("PATCH", "/v2/threads/:id", "mutating", "ControlThreadUpdateRequest", "ControlThread", {
     idempotency: "natural",

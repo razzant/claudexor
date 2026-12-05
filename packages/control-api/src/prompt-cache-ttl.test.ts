@@ -43,10 +43,11 @@ describe("promptCacheTtl request contract", () => {
 
 describe("a thread turn forwards the lifetime into its enqueued run", () => {
   it.each([
-    ["1h", "1h"],
-    ["5m", "5m"],
-    ["Default", undefined],
-  ] as const)("%s", async (label, promptCacheTtl) => {
+    ["1h", "1h", false],
+    ["5m", "5m", false],
+    ["Default", undefined, false],
+    ["Strict route", undefined, true],
+  ] as const)("%s", async (label, promptCacheTtl, strictModel) => {
     const root = mkdtempSync(join(tmpdir(), "turn-prompt-cache-"));
     roots.push(root);
     const thread = Thread.parse({
@@ -76,6 +77,7 @@ describe("a thread turn forwards the lifetime into its enqueued run", () => {
       ControlThreadTurnRequest.parse({
         prompt: "next",
         ...(promptCacheTtl ? { promptCacheTtl } : {}),
+        ...(strictModel ? strictRoute : {}),
       }),
       `key-${label}`,
     );
@@ -83,6 +85,66 @@ describe("a thread turn forwards the lifetime into its enqueued run", () => {
     const params = enqueue.mock.calls[0]?.[0] as ControlRunStartRequest & { turnId?: string };
     expect(params).toMatchObject({ threadId: "th-ttl", turnId: "turn-1" });
     expect(params.promptCacheTtl).toBe(promptCacheTtl);
+    if (strictModel) expect(params).toMatchObject(strictRoute);
+  });
+});
+
+describe("a strict thread turn names its own route before sticky defaults", () => {
+  function stickyTurn(body: Record<string, unknown>) {
+    const root = mkdtempSync(join(tmpdir(), "turn-strict-"));
+    roots.push(root);
+    const thread = Thread.parse({
+      schema_version: SCHEMA_VERSION,
+      id: "th-strict",
+      created_at: "2026-11-30T00:00:00Z",
+      updated_at: "2026-11-30T00:00:00Z",
+      repo: { root, base_ref: "HEAD" },
+      eligible_harnesses: ["worker"],
+      primary_harness: "worker",
+    });
+    const enqueue = vi.fn(async (_params: unknown) => ({ id: "job-1" }));
+    const createThreadTurn = vi.fn(async () => ({ id: "turn-1" }));
+    const json = vi.fn();
+    const ctx = {
+      threadTurnChains: new Map(),
+      threadDetail: async () => ({ thread, turns: [], sessions: [] }),
+      createThreadTurn,
+      setTurnEnqueueError: vi.fn(),
+      normalizeStart: normalizeRunStart,
+      daemon: { enqueue, findAccepted: async () => null },
+      waitForRunStart: async () => ({ id: "job-1", state: "queued" }),
+      isTerminalState: () => false,
+      json,
+    } as unknown as ThreadTurnRouteCtx;
+    const run = handleThreadTurnCreate(
+      ctx,
+      {} as ServerResponse,
+      "th-strict",
+      ControlThreadTurnRequest.parse({ prompt: "next", ...body }),
+      `key-${JSON.stringify(body)}`,
+    );
+    return { run, enqueue, createThreadTurn, json };
+  }
+
+  it("refuses a scalar-only strict turn with the direct route's 400, before any turn or job", async () => {
+    const f = stickyTurn({ model: "model-a", strictModel: true });
+    await f.run;
+    expect(f.createThreadTurn).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.json).toHaveBeenCalledOnce();
+    expect(f.json.mock.calls[0]?.[1]).toBe(400);
+    expect(JSON.stringify(f.json.mock.calls[0]?.[2])).toContain(
+      "strictModel requires one explicit harness and one explicit model",
+    );
+  });
+
+  it("an ordinary turn keeps the sticky pool and its permitted substitution", async () => {
+    const f = stickyTurn({ model: "model-a" });
+    await f.run;
+    expect(f.enqueue).toHaveBeenCalledOnce();
+    const params = f.enqueue.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(params).toMatchObject({ harnesses: ["worker"], primaryHarness: "worker" });
+    expect(params).not.toHaveProperty("strictModel");
   });
 });
 
@@ -172,6 +234,35 @@ function retryFixture(frozen: "5m" | "1h" | null, recorded: Record<string, unkno
   const req = { headers: { "idempotency-key": "exact-retry" } } as unknown as IncomingMessage;
   return { ctx, req, enqueue };
 }
+
+const strictRoute = {
+  harnesses: ["worker"],
+  primaryHarness: "worker",
+  model: "model-a",
+  strictModel: true,
+} as const;
+
+describe("explicit strict model wire controls", () => {
+  it("normalizes a strict direct request without changing singleton defaults", () => {
+    const parse = (raw: unknown) => normalizeRunStart(ControlRunStartRequest.parse(raw));
+    expect(parse({ prompt: "work", mode: "ask", ...strictRoute })).toMatchObject(strictRoute);
+    expect(
+      parse({ prompt: "work", mode: "ask", harnesses: ["worker"], model: "model-a" }),
+    ).not.toHaveProperty("strictModel");
+    expect(() =>
+      parse({ prompt: "work", mode: "ask", ...strictRoute, harnesses: ["worker", "other"] }),
+    ).toThrow("strictModel requires one explicit harness and one explicit model");
+    expect(() =>
+      parse({ prompt: "work", mode: "ask", ...strictRoute, models: { worker: "decoy" } }),
+    ).toThrow("strictModel requires one explicit harness and one explicit model");
+  });
+
+  it("retains strict opt-in through Exact Retry", async () => {
+    const f = retryFixture(null, strictRoute);
+    await handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse);
+    expect(f.enqueue.mock.calls[0]?.[0]).toMatchObject({ ...strictRoute, retryOf: "source" });
+  });
+});
 
 describe("Exact Retry keeps the captured lifetime", () => {
   it.each([

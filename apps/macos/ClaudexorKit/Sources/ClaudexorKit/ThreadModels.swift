@@ -463,6 +463,7 @@ public struct ThreadTurnRequest: Codable, Sendable {
     /// Per-turn scalar model override: expands to the RESOLVED PRIMARY only.
     /// Prefer `models` for anything multi-harness (a race pool).
     public var model: String?
+    public var strictModel: Bool?
     /// Harness-scoped model map (harness id -> model id) for this turn. Specific
     /// beats general: an entry wins over the scalar and settings defaults.
     public var models: [String: String]?
@@ -501,7 +502,7 @@ public struct ThreadTurnRequest: Codable, Sendable {
                 attempts: Int? = nil, untilClean: Bool? = nil, swarm: Bool? = nil, deepScan: Bool? = nil,
                 create: Bool? = nil, council: Bool? = nil, delegate: Bool? = nil,
                 paidBudget: PaidBudget? = nil, primaryHarness: String? = nil, model: String? = nil,
-                models: [String: String]? = nil,
+                models: [String: String]? = nil, strictModel: Bool? = nil,
                 review: Bool? = nil, reviewerPanel: [ReviewerPanelEntry]? = nil,
                 reviewerModels: [String: String]? = nil, reviewerEfforts: [String: String]? = nil,
                 access: String? = nil, web: String? = nil, browser: Bool? = nil, planRunId: String? = nil,
@@ -523,6 +524,7 @@ public struct ThreadTurnRequest: Codable, Sendable {
         self.paidBudget = paidBudget
         self.primaryHarness = primaryHarness
         self.model = model
+        self.strictModel = strictModel
         self.models = models
         self.review = review
         self.reviewerPanel = reviewerPanel

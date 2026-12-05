@@ -167,7 +167,12 @@ where supported. `claudexor harness inspect --latest --json` shows the selected
 path/version, published version, action commands and available release notes.
 The engine decides whether an update exists; an unknown comparison is shown as
 unknown. Version reads happen when requested, including opening a version view,
-with no engine update timer.
+with no engine update timer. If Codex reports that a required app-server method
+is missing, inspect the selected program on the engine host under the engine
+account. Update that copy through the available action or its original installer,
+then inspect again before retrying. An explicit `CLAUDEXOR_CODEX_BIN` still wins;
+update its target or deliberately point the engine at the updated binary.
+An old-looking version alone is not a compatibility refusal.
 
 Receipts record actual commands, script URL/size/hash, before/after identity and
 vendor diagnostics. A successful install requires the program to answer its own

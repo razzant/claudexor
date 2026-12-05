@@ -39,6 +39,7 @@ public final class GatewayClient: Sendable {
         if externalPath != "healthz" {
             req.setValue("3", forHTTPHeaderField: "X-Claudexor-Protocol-Major")
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Capabilities") // run-deadline/1 facts; else the earlier shape
+            req.setValue("1", forHTTPHeaderField: "X-Claudexor-Route-Receipt")
         }
         if method == "POST" { req.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key") }
         if let timeout { req.timeoutInterval = timeout }

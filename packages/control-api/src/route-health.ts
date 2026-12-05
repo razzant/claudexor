@@ -78,11 +78,12 @@ function nonEmpty(value: string | null | undefined): string | null {
   return value ? value : null;
 }
 
-/** harness: settled route, else the failure's harness, else the primary harness, else unknown. */
+/** harness: settled route, else the failure's harness, else the sole attempted harness, else the primary harness, else unknown. */
 function routeOf(facts: RouteHealthFacts): RouteKey {
   const harnessId =
     nonEmpty(facts.route?.harnessId) ??
     nonEmpty(facts.failure?.harnessId) ??
+    nonEmpty(facts.route?.soleHarness) ??
     nonEmpty(facts.primaryHarness) ??
     "unknown";
   const recorded = facts.effectiveAccess;

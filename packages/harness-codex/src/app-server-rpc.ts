@@ -1,10 +1,10 @@
 import type { ChildStdin } from "@claudexor/core";
-import { asObject, type JsonObject } from "./app-server-protocol.js";
-import { parseCodexRpcError } from "./rpc-error.js";
+import type { codexAppServerReply, JsonObject } from "./app-server-protocol.js";
 
 interface PendingRequest {
   resolve(result: JsonObject): void;
   reject(error: Error): void;
+  method: string;
   taint: boolean;
   sent?: () => void;
 }
@@ -13,6 +13,13 @@ interface PendingRequest {
 export class CodexRpcRequests {
   private readonly pending = new Map<number, PendingRequest>();
   private nextId = 1;
+
+  constructor(
+    private readonly decodeReply: (
+      frame: JsonObject,
+      method: string,
+    ) => ReturnType<typeof codexAppServerReply>,
+  ) {}
 
   request(
     io: ChildStdin,
@@ -24,7 +31,7 @@ export class CodexRpcRequests {
     const id = this.nextId++;
     const frame = `${JSON.stringify({ id, method, params })}\n`;
     return new Promise<JsonObject>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, taint, sent });
+      this.pending.set(id, { resolve, reject, method, taint, sent });
       if (sent && io.send) {
         void io.send(frame).then((receipt) => {
           if (receipt.outcome === "written") sent();
@@ -40,18 +47,11 @@ export class CodexRpcRequests {
     const request = this.pending.get(id);
     if (!request) return false;
     this.pending.delete(id);
-    const rpcError = asObject(frame["error"]);
-    if (rpcError) {
-      request.sent?.();
-      request.reject(parseCodexRpcError(rpcError));
-      return request.taint;
-    }
-    const result = asObject(frame["result"]);
-    if (result) {
-      request.sent?.();
-      request.resolve(result);
-    } else request.reject(new Error("Codex app-server returned a malformed JSON-RPC result"));
-    return false;
+    const reply = this.decodeReply(frame, request.method);
+    if (reply.kind !== "malformed") request.sent?.();
+    if (reply.kind === "result") request.resolve(reply.result);
+    else request.reject(reply.error);
+    return reply.kind === "rpc_error" && request.taint;
   }
 
   rejectAll(error: Error): void {

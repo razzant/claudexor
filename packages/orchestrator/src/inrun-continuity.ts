@@ -233,7 +233,7 @@ export class InRunContinuity {
   }
 
   /** Decide what the attempt does after a settled try. */
-  async afterTry(facts: TryFacts): Promise<AfterTryVerdict> {
+  async afterTry(facts: TryFacts & { singleNativeTry?: true }): Promise<AfterTryVerdict> {
     this.poolEvidence.settle(facts);
     this.retainedOutput.add(facts.runSpec.session_id, facts.answer, this.tryIdentity);
     const accepted = acceptedTryOutput(facts.answer, facts.harnessErrored);
@@ -255,9 +255,7 @@ export class InRunContinuity {
     else if (this.tryIndex === 0) this.unstartedInputs = undeliveredInputs(this.deps);
     if (facts.budgetStopped) return this.breakWith("other");
     if (!facts.harnessErrored || facts.aborted) return { kind: "break" };
-    // A cancel or deadline after the try settled ends the attempt: nothing
-    // probes, rotates or retries. A try that never acted keeps its own #363
-    // refusal note, read from the captured facts as `rotate` reads them.
+    // Stop ends selection; a try that never acted can still record its own #363 refusal.
     if (facts.stopped) {
       if (this.deps.rotationEnabled && !this.acted && !facts.telemetry.contextExhausted)
         noteRefusedBeforeProgress({
@@ -268,12 +266,14 @@ export class InRunContinuity {
         });
       return { kind: "break" };
     }
-    if (facts.requestRefused) return this.breakWith("other");
+    if (facts.requestRefused || facts.telemetry.billingRefused) return this.breakWith("other");
     // A known permission refusal is not repaired by replaying the same rights
     // or rotating accounts. Keep its answer and ordinary continuation evidence.
     if (this.permissionDenied) return this.breakWith("permission_denied");
     if (facts.telemetry.contextExhausted) return this.breakWith("context_exhausted");
     if (facts.telemetry.turnLimitReached) return this.breakWith("turn_limit"); // #299
+    if (facts.singleNativeTry)
+      return this.breakWith(facts.sawTypedLimit ? "vendor_limit" : "other");
     if (!this.acted) return this.legacy(facts);
     // A typed refusal stops, unless the hop's target refused before any work of its own.
     if (facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category)))

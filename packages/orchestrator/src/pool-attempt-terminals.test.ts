@@ -18,6 +18,7 @@ import {
   ConformanceReport,
   HarnessManifest,
   RunFailure,
+  RunTelemetry,
   makeOutcomeFacts,
   type HarnessEvent,
   type HarnessRunSpec,
@@ -323,7 +324,7 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
     ["race", {}],
     ["convergence", { attempts: 1 }],
   ] as const)(
-    "%s: a post-stream failure after a fallback keeps the refusal before it",
+    "%s: a post-stream failure keeps the deciding handoff and earlier refusal",
     async (_lane, input) => {
       // The tries settled; finishing the attempt (capsule relocation) then threw.
       const finish = vi
@@ -336,6 +337,7 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
           input,
           script: function* ({ profile, emit, spec }) {
             if (profile === "a") return yield* refuse(emit);
+            yield emit({ type: "started", observed_model: "m1" });
             yield* edit(emit, spec, "candidate from b");
           },
         });
@@ -345,6 +347,14 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
         expect(t.rows).toEqual([["a", "a01", 0, "pre_progress"]]);
         expect(t.event).toEqual(t.failure.poolAttempts);
         expect(t.failure.safeMessage).toContain(OUT_OF_USAGE);
+        const telemetry = RunTelemetry.parse(
+          new ArtifactStore(o.root).readYaml(join(o.result.runDir, "final", "telemetry.yaml")),
+        );
+        const deciding = telemetry.attempts.find((a) => a.attempt_id === t.failure.attemptId);
+        expect(deciding?.last_native_model).toMatchObject({
+          observed: "m1",
+          model_fallback: false,
+        });
       } finally {
         finish.mockRestore();
       }

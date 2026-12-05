@@ -294,6 +294,21 @@ export const RunFailure = z
     quotaRefusal: QuotaRefusal.optional().describe(
       "Present when quota admission or a typed provider limit refused the account: with code subscription_window_exhausted it separates the owner's saved reserve from provider exhaustion; with a null code the provider refused usage and no reopening time is known, so no timer is implied. Absent on other failures and on records written before this field existed.",
     ),
+    credentialReadiness: z
+      .object({
+        state: z.literal("unknown"),
+        retryable: z.literal(true),
+      })
+      .optional()
+      .describe(
+        "A login readiness check was inconclusive; retry can check again. This is neither a quota refusal nor a promise of a reopening time.",
+      ),
+    attemptIsAuthor: z
+      .literal(true)
+      .optional()
+      .describe(
+        "Present when attemptId names the attempt whose own failure this record states. Several failed candidates or scouts name no author (attemptId null; rawDetailRef and eventRefs stay the diagnostic links). Absent on records written before this field existed: readers bind their attemptId to a route only when it is the run's sole recorded attempt.",
+      ),
     vendorFailure: VendorFailureEvidence.nullable()
       .default(null)
       .describe(

@@ -86,12 +86,19 @@ export function parseModelsList(json: any): ParsedModelsList {
   return { ok: true, models: out };
 }
 
+function parseTokenCount(value: unknown): number | undefined {
+  // Match the safe-integer range of HarnessEvent's usage counters.
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 /** Parse an OpenAI-compatible /chat/completions response. */
 export function parseChatCompletion(json: any): ChatResult {
   const choice = json?.choices?.[0];
   const content = choice?.message?.content;
   const text = String(content ?? "");
   const usage = json?.usage ?? {};
+  const inputTokens = parseTokenCount(usage.prompt_tokens);
+  const outputTokens = parseTokenCount(usage.completion_tokens);
   const providerCost =
     typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0
       ? usage.cost
@@ -103,9 +110,8 @@ export function parseChatCompletion(json: any): ChatResult {
     provider_error: parseProviderError(choice?.error),
     model: typeof json?.model === "string" ? json.model : null,
     usage: {
-      input_tokens: typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : undefined,
-      output_tokens:
-        typeof usage.completion_tokens === "number" ? usage.completion_tokens : undefined,
+      ...(inputTokens === undefined ? {} : { input_tokens: inputTokens }),
+      ...(outputTokens === undefined ? {} : { output_tokens: outputTokens }),
       ...(providerCost === undefined ? {} : { provider_cost: providerCost }),
     },
   };

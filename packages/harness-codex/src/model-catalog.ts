@@ -32,6 +32,25 @@ const UNREACHABLE = new Set([
   "UND_ERR_CONNECT_TIMEOUT",
 ]);
 
+/** The one host every account of this adapter reads its model catalog from. */
+const CODEX_CATALOG_HOST = "chatgpt.com";
+const CODEX_CATALOG_URL = `https://${CODEX_CATALOG_HOST}/backend-api/codex/models`;
+
+/** A DNS failure that names THIS endpoint's own host proves that every
+ * account's read fails the same way: the shared name does not resolve on this
+ * machine. A failure naming any other host (a proxy, a per-account route)
+ * says nothing about the other accounts, so it proves no shared outage. */
+function sharedEndpointDnsFailure(error: unknown, seen = new Set<unknown>()): boolean {
+  if (!error || typeof error !== "object" || seen.has(error)) return false;
+  seen.add(error);
+  const { code, hostname } = error as { code?: string; hostname?: string };
+  if ((code === "ENOTFOUND" || code === "EAI_AGAIN") && hostname === CODEX_CATALOG_HOST)
+    return true;
+  const inner = [(error as { cause?: unknown }).cause];
+  if (error instanceof AggregateError) inner.push(...error.errors);
+  return inner.some((nested) => sharedEndpointDnsFailure(nested, seen));
+}
+
 /** The typed code of a fetch failure that never reached the provider, read from the
  * error and its causes (undici keeps the socket error in `cause`), never from text. */
 export function unreachableCode(error: unknown, seen = new Set<unknown>()): string | null {
@@ -219,7 +238,7 @@ export function createCodexCatalogReader(
         try {
           const work = async () => {
             const response = await fetcher(
-              `https://chatgpt.com/backend-api/codex/models?client_version=${encodeURIComponent(declared.version)}`,
+              `${CODEX_CATALOG_URL}?client_version=${encodeURIComponent(declared.version)}`,
               {
                 headers: codexModelHeaders(auth),
                 signal: transport,
@@ -277,7 +296,13 @@ export function createCodexCatalogReader(
               : deadline.signal.aborted
                 ? "The selected Codex account's catalog exceeded its transport limit."
                 : "The selected Codex account's catalog could not be reached.",
-            network ? { cause: "network", errorCode: network } : {},
+            network
+              ? {
+                  cause: "network",
+                  errorCode: network,
+                  ...(sharedEndpointDnsFailure(error) ? { networkScope: "shared_endpoint" } : {}),
+                }
+              : {},
             true,
           );
         } finally {

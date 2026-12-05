@@ -11,6 +11,11 @@ import type { HarnessFailureCategory, VendorFailureEvidence } from "@claudexor/s
 import { redactSecrets } from "@claudexor/util";
 import type { TransientFailureObservation } from "./transientClassify.js";
 
+const INVOICE_ACTION = "Pay the outstanding invoice on the refused account in the Cursor dashboard";
+const BILLING_ACTION =
+  "Resolve the billing refusal on the affected account in the vendor dashboard";
+const billingRefused = (f: TransientFailureObservation) => f.adapterCode === "billing_error";
+
 /**
  * The category that best explains a terminal harness failure across a run's
  * attempt telemetries. `auth_failed` and `capability_refused` are deterministic
@@ -19,9 +24,11 @@ import type { TransientFailureObservation } from "./transientClassify.js";
  * classified failure wins. Null when no transient failure was classified.
  */
 export function dominantHarnessFailureCategory(
-  transientFailures: TransientFailureObservation[],
+  transientFailures: readonly TransientFailureObservation[],
 ): HarnessFailureCategory | null {
   if (transientFailures.length === 0) return null;
+  // A later exit-code report does not explain away an explicit billing refusal.
+  if (transientFailures.some(billingRefused)) return "config_error";
   const refusal = transientFailures.find(
     (f) => f.category === "auth_failed" || f.category === "capability_refused",
   );
@@ -35,44 +42,96 @@ export function dominantHarnessFailureCategory(
  * category gets remediation that fits its actual cause. A null category (no
  * classified transient) keeps the neutral diagnostics/retry guidance.
  */
-export function harnessFailureNextActions(category: HarnessFailureCategory | null): string[] {
+export function harnessFailureNextActions(
+  category: HarnessFailureCategory | null,
+  observations?: readonly TransientFailureObservation[],
+  besideBilling = false,
+): string[] {
+  if (observations?.some(billingRefused))
+    return [
+      observations.some((f) => f.cursorUnpaidInvoice) ? INVOICE_ACTION : BILLING_ACTION,
+      "Open diagnostics",
+    ];
+  // Another attempt's remedy is not a blanket instruction to replay the billing-refused run.
+  const retry = (action: string) => (besideBilling ? [] : [action]);
   switch (category) {
     case "auth_failed":
       return [
         "Re-authenticate this harness (run `claudexor doctor`, then the vendor login it names)",
         "Open diagnostics",
-        "Retry the run once the login is restored",
+        ...retry("Retry the run once the login is restored"),
       ];
     case "capability_refused":
       return [
         "The route refused the requested capability (model/org/permission); choose a permitted model or route",
         "Open diagnostics",
-        "Retry with a supported capability",
+        ...retry("Retry with a supported capability"),
       ];
     case "config_error":
       return [
         "The harness could not start or accepted an invalid request; check its install and the run's settings",
         "Open diagnostics",
-        "Retry after fixing the configuration",
+        ...retry("Retry after fixing the configuration"),
       ];
     case "rate_limited":
       return [
-        "The route was rate-limited; route another account/profile, or retry once the limit has cleared (resetsAt names the time when the vendor gave one)",
+        besideBilling
+          ? "For the rate-limited attempt, check the affected account's limit (resetsAt names the time when the vendor gave one)"
+          : "The route was rate-limited; route another account/profile, or retry once the limit has cleared (resetsAt names the time when the vendor gave one)",
         "Open diagnostics",
-        "Retry the run",
+        ...retry("Retry the run"),
       ];
     case "timeout":
       return [
         "The harness went silent past the inactivity window; raise runtime.harness_inactivity_timeout_ms if the workload is legitimately quiet",
         "Open diagnostics",
-        "Retry the run",
+        ...retry("Retry the run"),
       ];
     case "process_crash":
-      return ["The harness process crashed; open diagnostics for the exit detail", "Retry the run"];
+      return [
+        "The harness process crashed; open diagnostics for the exit detail",
+        ...retry("Retry the run"),
+      ];
     case "unknown_harness_error":
     case null:
-      return ["Open diagnostics", "Retry the run"];
+      return besideBilling
+        ? ["Inspect the other failed attempts in diagnostics"]
+        : ["Open diagnostics", "Retry the run"];
   }
+}
+
+/**
+ * Required-actions for a terminal that speaks for several failed attempts
+ * (Ask/Plan chain, deep-scan scouts, race candidates). Pass only attempts that
+ * failed. Billing leads with its own remedy; other failed attempts each keep
+ * their own diagnosis and share repeated steps. `declared` is a category the
+ * terminal already proved (a unanimous typed refusal).
+ */
+export function failedAttemptsNextActions(
+  failed: readonly { attemptId: string }[],
+  telemetries: readonly {
+    attemptId: string;
+    telemetry: { transientFailures: readonly TransientFailureObservation[] };
+  }[],
+  declared?: HarnessFailureCategory | null,
+): string[] {
+  const own = failed.map(
+    (a) => telemetries.find((t) => t.attemptId === a.attemptId)?.telemetry.transientFailures ?? [],
+  );
+  const billed = own.filter((fs) => fs.some(billingRefused));
+  const other = own.filter((fs) => !fs.some(billingRefused));
+  if (own.length === 0) return harnessFailureNextActions(declared ?? null);
+  return [
+    ...new Set(
+      [...billed, ...other].flatMap((fs) =>
+        harnessFailureNextActions(
+          declared ?? dominantHarnessFailureCategory(fs),
+          fs,
+          billed.length > 0,
+        ),
+      ),
+    ),
+  ];
 }
 
 /**

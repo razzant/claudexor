@@ -2237,7 +2237,7 @@ describe("setup jobs", () => {
     const done = manager.status({ jobId: job.jobId });
     expect(done.state).toBe("not_supported");
     expect(done.outcome?.reason).toBe("not_supported");
-    expect(done.message).toContain("--browser-redirect");
+    expect(done.message).toContain("browser-redirect");
     await manager.shutdown();
   });
 
@@ -2316,9 +2316,8 @@ describe("setup jobs", () => {
   });
 
   it("never offers the macOS-only Terminal handoff off macOS", async () => {
-    // The remedy names `--browser-redirect`, which startObservableLogin refuses
-    // unless the daemon runs on macOS. Windows reaches this message now that
-    // the daemon-hosted login works there, so it must not be advertised.
+    // The legacy daemon-owned Terminal handoff is restricted by engine platform.
+    // This does not rule out a client-owned terminal or a direct local login.
     const group = processGroupFixture({ leader: knownLeader(107) });
     const manager = createSetupJobManager({
       store: new SetupJobStore(join(root, "device-auth-unsupported-linux")),
@@ -2350,8 +2349,9 @@ describe("setup jobs", () => {
     await waitForTerminal(manager, job.jobId);
     const done = manager.status({ jobId: job.jobId });
     expect(done.state).toBe("not_supported");
-    expect(done.message).toContain("upgrade the codex CLI");
-    expect(done.message).not.toContain("--browser-redirect");
+    expect(done.message).toContain("claudexor harness inspect codex --latest");
+    expect(done.message).toContain("Use the offered Update action");
+    expect(done.message).not.toContain("browser-redirect");
     await manager.shutdown();
   });
 

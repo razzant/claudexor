@@ -136,6 +136,7 @@ function readSource(from: ContinueFromSource): PredecessorFacts {
     attempts,
     uncovered,
     attempt,
+    observedModel,
     patch,
     output,
     hasEvidence,
@@ -164,7 +165,7 @@ function readSource(from: ContinueFromSource): PredecessorFacts {
       : hasEvidence || from.state === "succeeded",
     hasEvidence,
     ownsSource: ownsContinuationSource(evidence),
-    observedModel: attempt?.observed_model ?? held?.capsule.requestedModel ?? null,
+    observedModel,
     profileId: held?.capsule.holderProfileId ?? attempt?.profile_id ?? null,
     // What the predecessor itself was given, else the daemon's chain record.
     workOrder: readTextSafe(join(from.runDir, WORK_ORDER_FILE))?.trim() || from.workOrder,

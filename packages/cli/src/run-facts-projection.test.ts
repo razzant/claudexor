@@ -8,7 +8,11 @@ import {
   projectTerminalDetailFields,
   readRunFactsArtifact,
 } from "./run-facts-projection.js";
-import { projectTerminalRunOutput, terminalRunRequiredActionLines } from "./terminal-run-output.js";
+import {
+  projectTerminalRunOutput,
+  terminalRunRequiredActionLines,
+  terminalRunRouteLines,
+} from "./terminal-run-output.js";
 
 const terminalReceipt = validateRunFactsInvariants({
   schema_version: SCHEMA_VERSION,
@@ -388,4 +392,112 @@ describe("RunFacts CLI projections (GH #29)", () => {
       /canonical RunFacts receipt is invalid/,
     );
   });
+});
+
+it("names same-harness substitution and distinguishes readonly from an OS boundary", () => {
+  const route = {
+    requestedHarness: "cursor",
+    requestedModel: "preferred",
+    harnessId: "cursor",
+    submittedModel: "alternative",
+    adapterHandoff: true,
+    modelFallback: true,
+    observedModel: null,
+    verified: false,
+  };
+  const routeControls = [
+    {
+      harnessId: "cursor",
+      webMode: "off",
+      webMechanism: "tools",
+      browser: false,
+      access: "readonly",
+      accessMechanism: "tool_allowlist",
+      nativeAccess: null,
+      homeScoped: null,
+      nativeSessionStarted: true,
+    },
+  ];
+  expect(terminalRunRouteLines({ summary: { route, routeControls } })).toEqual([
+    "  fallback model: requested cursor/preferred; adapter cursor/alternative; reported unknown",
+    "  access: cursor readonly — no OS file boundary declared",
+  ]);
+  expect(
+    terminalRunRouteLines({
+      summary: {
+        route: { ...route, modelFallback: false, observedModel: "Preferred display name" },
+      },
+    }),
+  ).toEqual([]);
+});
+
+it("names what an Auto fallback replaced and discloses an unproven model override", () => {
+  const route = {
+    requestedHarness: null,
+    requestedModel: null,
+    harnessId: "claude",
+    submittedModel: "claude-model",
+    adapterHandoff: true,
+    harnessFallback: true,
+    fallbackFromHarness: "codex",
+    modelFallback: false,
+    observedModel: "claude-reported",
+    verified: true,
+  };
+  expect(terminalRunRouteLines({ summary: { route } })).toEqual([
+    "  fallback harness: requested auto/default; replaced harness codex; adapter claude/claude-model; reported claude-reported",
+  ]);
+  expect(
+    terminalRunRouteLines({
+      summary: { route: { ...route, submittedModel: null, observedModel: null, verified: false } },
+    })[0],
+  ).toContain("adapter claude/default; reported unknown");
+  const both = {
+    ...route,
+    requestedHarness: "original",
+    requestedModel: "first",
+    fallbackFromHarness: "middle",
+    fallbackFromModel: "third",
+    submittedModel: "fourth",
+    observedModel: null,
+    verified: false,
+  };
+  for (const [modelFallback, label] of [
+    [true, "fallback model"],
+    [null, "engine model override (same model not proven)"],
+  ] as const) {
+    expect(terminalRunRouteLines({ summary: { route: { ...both, modelFallback } } })).toEqual([
+      `  fallback harness; ${label}: requested original/first; replaced harness middle; model before override third; adapter claude/fourth; reported unknown`,
+    ]);
+  }
+  expect(
+    terminalRunRouteLines({
+      summary: {
+        route: {
+          ...route,
+          requestedHarness: "original",
+          requestedModel: "first",
+          fallbackFromHarness: "middle",
+        },
+      },
+    })[0],
+  ).toContain("requested original/first; replaced harness middle; adapter claude/claude-model");
+  expect(
+    terminalRunRouteLines({
+      summary: {
+        route: {
+          ...route,
+          requestedHarness: "claude",
+          requestedModel: "chosen",
+          harnessFallback: false,
+          fallbackFromHarness: null,
+          modelFallback: null,
+          fallbackFromModel: "chosen",
+          submittedNativeModel: "claude-model-high",
+        },
+      },
+    }),
+  ).toEqual([
+    "  engine model override (same model not proven): requested claude/chosen; model before override chosen; adapter claude/claude-model (prepared claude-model-high); reported claude-reported",
+  ]);
 });

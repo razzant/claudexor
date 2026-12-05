@@ -323,6 +323,7 @@ enum AuthSheetPresentation {
     static func deviceAuthFallback(job: SetupJob) -> DeviceAuthFallback? {
         guard job.harness == .codex,
               job.state == .notSupported,
+              job.execution?.processGroup.leader.platform == "darwin",
               job.nativeCommand?.errorCode == .deviceAuthUnsupported else { return nil }
         return .terminalLogin
     }

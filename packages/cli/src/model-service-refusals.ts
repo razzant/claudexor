@@ -1,4 +1,5 @@
 import { ControlProblem } from "@claudexor/schema";
+import type { AccountPoolCause } from "@claudexor/orchestrator";
 
 /** Preserve precise pool causes: catalog absence is not quota and unknown reset stays unknown. */
 export function modelError(code: string, message: string, status = 409): Error {
@@ -18,6 +19,35 @@ export function modelRefusal(
   return Object.assign(new Error(problem.message), problem, { status: 409, problem });
 }
 
+const accountCause = (refusal: ControlProblem) =>
+  refusal.code === "model_account_unavailable"
+    ? null
+    : refusal.code === "auth_required"
+      ? "auth"
+      : refusal.code === "subscription_window_exhausted"
+        ? "quota"
+        : refusal.code === "model_unavailable"
+          ? "model"
+          : "unavailable";
+
+/** An established transport fact, not a pool verdict about unprobed accounts. */
+export function sharedCatalogOutage(
+  outage: ControlProblem,
+  refusals: Map<string, ControlProblem>,
+  admissionCauses?: ReadonlySet<AccountPoolCause>,
+) {
+  const poolCauses = new Set<string>(admissionCauses);
+  for (const refusal of refusals.values()) {
+    if (refusal.context.cause === "network") continue;
+    const cause = accountCause(refusal);
+    if (cause) poolCauses.add(cause);
+  }
+  return modelRefusal({
+    ...outage,
+    context: { ...outage.context, poolCause: "network", poolCauses: [...poolCauses] },
+  });
+}
+
 export const poolExhausted = (
   sourceId: string,
   error: unknown,
@@ -32,7 +62,7 @@ export const poolExhausted = (
     const errorCode = tried[0]!.context.errorCode;
     return modelRefusal({
       code: "catalog_unavailable",
-      message: `The model provider could not be reached from this machine (${String(errorCode)}); every account tried failed to connect`,
+      message: `The model provider could not be reached from this machine (${String(errorCode)}); every account it read failed to connect`,
       retryable: true,
       context: { source: sourceId, poolCause: "network", cause: "network", errorCode, poolCauses },
     });
@@ -42,18 +72,9 @@ export const poolExhausted = (
   if (causes.has("quota"))
     resets.push(typeof context?.resetsAt === "string" ? context.resetsAt : null);
   for (const refusal of catalogRefusals.values()) {
-    // A disabled or removed account cannot become usable by quota or login.
-    if (refusal.code === "model_account_unavailable") continue;
-    causes.add(
-      refusal.code === "auth_required"
-        ? "auth"
-        : refusal.code === "subscription_window_exhausted"
-          ? "quota"
-          : refusal.code === "model_unavailable"
-            ? "model"
-            : "unavailable",
-    );
-    if (refusal.code === "subscription_window_exhausted")
+    const cause = accountCause(refusal);
+    if (cause) causes.add(cause);
+    if (cause === "quota")
       resets.push(typeof refusal.context.resetsAt === "string" ? refusal.context.resetsAt : null);
   }
   const poolCause =

@@ -1,12 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import type { HarnessAdapter } from "@claudexor/core";
 import { QuotaRegistry, createAccountEvidence } from "@claudexor/daemon";
+import { createCursorAdapter } from "@claudexor/harness-cursor";
 import { Orchestrator } from "@claudexor/orchestrator";
+import { claudexorOwnedRoot } from "@claudexor/util";
 import {
   ConformanceReport,
   CredentialProfile,
@@ -17,6 +19,10 @@ import {
   type HarnessEvent,
 } from "@claudexor/schema";
 import { enumerateAccountCatalogs } from "./account-catalog.js";
+import {
+  bustCredentialStatusCaches,
+  bustGlobalCredentialStatusCaches,
+} from "./credential-status-invalidation.js";
 import { buildRunOrchestrator } from "./run-orchestrator.js";
 import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
 
@@ -32,8 +38,12 @@ import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
  */
 const CREDITS =
   "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
+const INVOICE = "ActionRequiredError: You have an unpaid invoice. Pay it to continue using Cursor.";
 const T0 = Date.parse("2026-11-09T12:00:00.000Z");
 const RECHECK = 5 * 60_000;
+/** The managed registration stamp `registerConfigDirProfile` writes. */
+const REGISTERED = "2026-11-01T00:00:00.000Z";
+const HOLD = "Profile recheck (prior Cursor invoice refusal)";
 const roots: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
@@ -54,29 +64,42 @@ function repo(): string {
   return root;
 }
 
-function fixture(ids: string[], vendor: { refuses: boolean }) {
+function fixture(
+  ids: string[],
+  vendor: { refuses: boolean; beforeInvoice?: () => void },
+  harnessId: "codex" | "cursor" = "codex",
+  fallbackModel?: string,
+  stamp: string | null = REGISTERED,
+) {
+  const homesRoot = harnessId === "cursor" ? join(claudexorOwnedRoot(), "profiles") : tmpdir();
+  if (harnessId === "cursor") mkdirSync(homesRoot, { recursive: true });
   const homes = Object.fromEntries(
     ids.map((id) => {
-      const home = mkdtempSync(join(tmpdir(), `cx-codex-recheck-home-${id}-`));
+      const home = mkdtempSync(join(homesRoot, `cx-${harnessId}-recheck-home-${id}-`));
       roots.push(home);
       return [id, home];
     }),
   );
   const profiles = ids.map((id) => ({
     profile_id: id,
-    harness_id: "codex",
+    harness_id: harnessId,
     display_name: id,
     credential_kind: "config_dir_login",
     isolation_locator: homes[id],
+    created_at: stamp,
   }));
-  writeFileSync(
-    join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
-    JSON.stringify({
-      runtime: { transient_retry: { max_retries: 2, initial_delay_ms: 1, max_delay_ms: 2 } },
-      credential_profiles: profiles,
-      harnesses: { codex: { default_model: "fixture-model" } },
-    }),
-  );
+  const writeConfig = () =>
+    writeFileSync(
+      join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+      JSON.stringify({
+        runtime: { transient_retry: { max_retries: 2, initial_delay_ms: 1, max_delay_ms: 2 } },
+        credential_profiles: profiles,
+        harnesses: {
+          [harnessId]: { default_model: "fixture-model", fallback_model: fallbackModel },
+        },
+      }),
+    );
+  writeConfig();
   const starts: Array<{ profile: string; intent: string }> = [];
   let barrier = {
     expected: 0,
@@ -95,12 +118,48 @@ function fixture(ids: string[], vendor: { refuses: boolean }) {
     clearTimeout(timer);
     if (first === "bound") barrier.timedOut = true;
   };
+  // The real Cursor adapter translates and stamps the refusal. Only its CLI
+  // I/O and local readiness are supplied by the fixture.
+  const cursor =
+    harnessId === "cursor"
+      ? createCursorAdapter({
+          nativeAuthOk: async () => ({ kind: "authenticated" }) as const,
+          cursorApiKey: () => null,
+          listCursorModels: async () => [],
+          runCliHarness: async function* (opts): AsyncGenerator<HarnessEvent> {
+            const session = opts.spec.session_id;
+            const ts = new Date().toISOString();
+            if (vendor.refuses) {
+              yield { type: "started", session_id: session, ts };
+              // A nonempty thinking frame marks real work in the rotation predicate.
+              yield { type: "thinking", session_id: session, ts, text: "Checking the fixture" };
+              vendor.beforeInvoice?.();
+              const error = opts.parseStderrFailure?.(INVOICE, session);
+              if (error) yield error;
+              yield {
+                type: "completed",
+                session_id: session,
+                ts,
+                payload: { exit_code: 1, harness_reported_error: true },
+              };
+              return;
+            }
+            yield { type: "started", session_id: session, ts };
+            yield { type: "message", session_id: session, ts, text: "done", final: true };
+            yield { type: "completed", session_id: session, ts };
+          },
+        })
+      : null;
   const adapter: HarnessAdapter = {
-    id: "codex",
+    id: harnessId,
     async *run(spec) {
       const profile = spec.credential_profile!.profile_id;
       starts.push({ profile, intent: spec.intent });
       await atBarrier();
+      if (cursor) {
+        yield* cursor.run(spec);
+        return;
+      }
       const emit = (event: Partial<HarnessEvent>): HarnessEvent =>
         ({
           session_id: spec.session_id,
@@ -131,8 +190,8 @@ function fixture(ids: string[], vendor: { refuses: boolean }) {
     },
     discover: async () =>
       HarnessManifest.parse({
-        id: "codex",
-        display_name: "fixture codex",
+        id: harnessId,
+        display_name: `fixture ${harnessId}`,
         kind: "local_cli",
         provider_family: "local",
         capabilities: {
@@ -146,7 +205,7 @@ function fixture(ids: string[], vendor: { refuses: boolean }) {
       }),
     doctor: async () =>
       ConformanceReport.parse({
-        harness_id: "codex",
+        harness_id: harnessId,
         status: "ok",
         enabled_intents: ["implement", "explain"],
         auth_sources: [
@@ -155,25 +214,31 @@ function fixture(ids: string[], vendor: { refuses: boolean }) {
       }),
     probeCredentialProfile: async (profile) => ({
       profile_id: profile.profile_id,
-      harness_id: "codex",
+      harness_id: harnessId,
       availability: "available",
       verification: "passed",
       verification_source: "local_store",
       last_verified_at: new Date().toISOString(),
     }),
     async models() {
-      return [{ id: "fixture-model", label: null, context_window: null, routes: null }];
+      return ["fixture-model", ...(fallbackModel ? [fallbackModel] : [])].map((id) => ({
+        id,
+        label: null,
+        context_window: null,
+        routes: null,
+      }));
     },
   };
   const quota = new QuotaRegistry(memoryEventLedger(new Date().toISOString()));
+  const accounts = createAccountEvidence();
   const daemon = buildRunOrchestrator({
-    accounts: createAccountEvidence(),
+    accounts,
     p: {} as Parameters<typeof buildRunOrchestrator>[0]["p"],
     delegationBudgetAuthority: undefined,
     quotaStore: () => quota,
   }) as unknown as { deps: ConstructorParameters<typeof Orchestrator>[0] };
   const orchestrator = new Orchestrator({
-    registry: new Map([["codex", adapter]]),
+    registry: new Map([[harnessId, adapter]]),
     reviewers: [],
     quotaSnapshots: daemon.deps.quotaSnapshots,
     quotaAbsences: daemon.deps.quotaAbsences,
@@ -190,8 +255,8 @@ function fixture(ids: string[], vendor: { refuses: boolean }) {
       ...(mode === "agent" ? { inPlace: true } : {}),
       mode,
       prompt: "Fix the fixture.",
-      harnesses: ["codex"],
-      models: { codex: "fixture-model" },
+      harnesses: [harnessId],
+      models: { [harnessId]: "fixture-model" },
       authPreference: "subscription",
       review: false,
       web: "off",
@@ -231,7 +296,7 @@ function fixture(ids: string[], vendor: { refuses: boolean }) {
   const refusals = (profile: string) =>
     quota
       .read()
-      .snapshots.filter((s) => s.subject.harness === "codex" && s.subject.subject_id === profile)
+      .snapshots.filter((s) => s.subject.harness === harnessId && s.subject.subject_id === profile)
       .flatMap((s) => s.constraints)
       .filter((c) => c.id === REOPENING_UNKNOWN_COOLDOWN_ID);
   /** A Refresh's newer recognized read that measured nothing (#318: it retires nothing). */
@@ -260,8 +325,170 @@ function fixture(ids: string[], vendor: { refuses: boolean }) {
     });
     return row;
   };
-  return { burst, refuse, refusals, refresh, catalog, quota };
+  /** The daemon's own invalidations: a profile mutation (one slot) or a login
+   * lifecycle (every generation, whichever harness logged in). Neither names
+   * the billing principal now behind the slot. */
+  const reconnect = (scope: "slot" | "login", profile: string) =>
+    scope === "slot"
+      ? bustCredentialStatusCaches(() => quota, accounts, { harnessId, profileId: profile })
+      : bustGlobalCredentialStatusCaches(() => quota, accounts);
+  /** A managed registry change of one row, as the daemon's own mutation ends
+   * it: removed (null) or re-created under the same id with a new stamp. */
+  const reregister = (profile: string, created: string | null) => {
+    const index = profiles.findIndex((row) => row.profile_id === profile);
+    if (created === null) profiles.splice(index, 1);
+    else profiles[index] = { ...profiles[index]!, created_at: created };
+    writeConfig();
+    reconnect("slot", profile);
+  };
+  return { burst, refuse, refusals, refresh, catalog, quota, reconnect, reregister };
 }
+
+it("a recorded Cursor billing refusal keeps the next Auto Ask off that account and sends no pinned Ask (#318)", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+  const vendor = { refuses: true };
+  const f = fixture(["cursor-billing-a", "cursor-billing-b"], vendor, "cursor", "fixture-other");
+  const pinned = [{ mode: "ask" as const, pinned: "cursor-billing-a" }];
+  const first = await f.burst([{ mode: "ask" }], 1);
+  expect(first.starts.map(({ profile }) => profile)).toEqual(["cursor-billing-a"]);
+  expect(first.outcomes[0]).toMatchObject({
+    lifecycle: "failed",
+    failure: { safeMessage: expect.stringContaining("unpaid invoice"), resetsAt: null },
+  });
+  expect(first.outcomes[0]?.failure?.quotaRefusal).toBeUndefined();
+  expect(f.refusals("cursor-billing-a")).toMatchObject([
+    {
+      label: HOLD,
+      resets_at: null,
+      cooldown_until: new Date(T0 + RECHECK).toISOString(),
+    },
+  ]);
+  expect(f.refusals("cursor-billing-b")).toEqual([]);
+
+  vendor.refuses = false;
+  vi.setSystemTime(T0 + 60_000);
+  const auto = await f.burst([{ mode: "ask" }], 1);
+  expect(auto.starts.map(({ profile }) => profile)).toEqual(["cursor-billing-b"]);
+  expect(auto.outcomes[0]?.lifecycle).toBe("succeeded");
+  const held = await f.burst(pinned, 0);
+  expect(held.starts).toEqual([]);
+  expect(held.outcomes[0]).toMatchObject({
+    lifecycle: "failed",
+    failure: { resetsAt: null, quotaRefusal: { constraintId: REOPENING_UNKNOWN_COOLDOWN_ID } },
+  });
+});
+
+// #318 account ownership. A credential change names no billing principal (no
+// authoritative account identity is captured for the invoice or the slot), so
+// it neither retires a recorded hold nor skips a late invoice on the SAME local
+// registration (same creation stamp and binding coordinates). The label says
+// what happened on the profile, not that whoever is signed in now owes it.
+// Its own bounded recheck alone admits the next try.
+describe.each<[string, "slot" | "login"]>([
+  ["a reconnect of the refused slot", "slot"],
+  ["another account's login lifecycle", "login"],
+])("an unpaid Cursor invoice across %s (#318)", (_label, scope) => {
+  it("a late invoice on the same registration still holds that profile until its own recheck", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+    const id = "cursor-billing-a";
+    const vendor: { refuses: boolean; beforeInvoice?: () => void } = { refuses: true };
+    const f = fixture([id, "cursor-billing-b"], vendor, "cursor", "fixture-other");
+    vendor.beforeInvoice = () => f.reconnect(scope, id);
+    const first = await f.burst([{ mode: "ask", pinned: id }], 1);
+    expect(first.outcomes[0]).toMatchObject({
+      lifecycle: "failed",
+      failure: { safeMessage: expect.stringContaining("unpaid invoice") },
+    });
+    expect(f.refusals(id)).toMatchObject([
+      { label: HOLD, resets_at: null, cooldown_until: new Date(T0 + RECHECK).toISOString() },
+    ]);
+    expect(f.refusals("cursor-billing-b")).toEqual([]);
+
+    vendor.refuses = false;
+    vi.setSystemTime(T0 + 60_000);
+    const held = await f.burst([{ mode: "ask", pinned: id }], 0);
+    expect(held.starts).toEqual([]);
+    expect(held.outcomes[0]).toMatchObject({
+      lifecycle: "failed",
+      failure: { resetsAt: null, quotaRefusal: { constraintId: REOPENING_UNKNOWN_COOLDOWN_ID } },
+    });
+    // An independent account keeps serving.
+    const other = await f.burst([{ mode: "ask", pinned: "cursor-billing-b" }], 1);
+    expect(other.outcomes[0]?.lifecycle).toBe("succeeded");
+
+    vi.setSystemTime(T0 + RECHECK);
+    const due = await f.burst([{ mode: "ask", pinned: id }], 1);
+    expect(due.starts.map(({ profile }) => profile)).toEqual([id]);
+    expect(due.outcomes[0]?.lifecycle).toBe("succeeded");
+  });
+
+  it("a recorded invoice survives the change and keeps only its own slot off", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+    const id = "cursor-billing-a";
+    const vendor = { refuses: true };
+    const f = fixture([id, "cursor-billing-b"], vendor, "cursor", "fixture-other");
+    await f.burst([{ mode: "ask", pinned: id }], 1);
+    const [hold] = f.refusals(id);
+    expect(hold).toMatchObject({ label: HOLD });
+
+    vendor.refuses = false;
+    vi.setSystemTime(T0 + 60_000);
+    f.reconnect(scope, id);
+    expect(f.refusals(id)).toEqual([hold]);
+    const held = await f.burst([{ mode: "ask", pinned: id }], 0);
+    expect(held.starts).toEqual([]);
+    expect(held.outcomes[0]).toMatchObject({
+      failure: { quotaRefusal: { constraintId: REOPENING_UNKNOWN_COOLDOWN_ID } },
+    });
+    const auto = await f.burst([{ mode: "ask" }], 1);
+    expect(auto.starts.map(({ profile }) => profile)).toEqual(["cursor-billing-b"]);
+    expect(f.refusals(id)).toEqual([hold]);
+  });
+
+  it("a late invoice on a row without a registration stamp proves nothing and records no hold", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+    const id = "cursor-billing-a";
+    const vendor: { refuses: boolean; beforeInvoice?: () => void } = { refuses: true };
+    const f = fixture([id, "cursor-billing-b"], vendor, "cursor", "fixture-other", null);
+    vendor.beforeInvoice = () => f.reconnect(scope, id);
+    const first = await f.burst([{ mode: "ask", pinned: id }], 1);
+    // The refused attempt keeps its own vendor diagnostic.
+    expect(first.outcomes[0]).toMatchObject({
+      lifecycle: "failed",
+      failure: { safeMessage: expect.stringContaining("unpaid invoice") },
+    });
+    expect(f.refusals(id)).toEqual([]);
+  });
+});
+
+// A removed or re-created row is not the registration the refused try was
+// dispatched on: a late invoice leaves the attempt's diagnostic and no hold,
+// so the replacement under the same id inherits nothing.
+describe.each<[string, string | null]>([
+  ["removed", null],
+  ["re-created under the same id", "2026-11-09T11:59:00.000Z"],
+])("a late unpaid Cursor invoice after its row was %s (#318)", (_label, created) => {
+  it("keeps the attempt's own diagnostic and installs no hold", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+    const id = "cursor-billing-a";
+    const vendor: { refuses: boolean; beforeInvoice?: () => void } = { refuses: true };
+    const f = fixture([id, "cursor-billing-b"], vendor, "cursor", "fixture-other");
+    vendor.beforeInvoice = () => f.reregister(id, created);
+    const first = await f.burst([{ mode: "ask", pinned: id }], 1);
+    expect(first.outcomes[0]).toMatchObject({
+      lifecycle: "failed",
+      failure: { safeMessage: expect.stringContaining("unpaid invoice") },
+    });
+    expect(f.refusals(id)).toEqual([]);
+    if (created === null) return;
+
+    vendor.refuses = false;
+    vi.setSystemTime(T0 + 60_000);
+    const next = await f.burst([{ mode: "ask", pinned: id }], 1);
+    expect(next.starts.map(({ profile }) => profile)).toEqual([id]);
+    expect(next.outcomes[0]?.lifecycle).toBe("succeeded");
+  });
+});
 
 describe("demand at a Codex usage refusal's own recheck (#318)", () => {
   it("pinned Agent and Ask demand starts nothing before the recheck and all of it at the recheck; a refusal met again records a new one", async () => {

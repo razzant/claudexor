@@ -43,6 +43,8 @@ export type AgyPrintCommandResult =
   | {
       kind: "failed";
       reason: AgyPrintFailureReason;
+      /** The local deadline ended a quiet child and its owned tree was reaped. */
+      quietLocalTimeout?: true;
       detail: string;
       stdout: string;
       stderr: string;
@@ -452,12 +454,27 @@ export async function runAgyPrintCommand(
       stderr: capturedErr,
     };
   }
-  if (requested) {
+  // A natural exit racing the deadline is an exit, including when the child
+  // emitted a typed auth refusal. Only an observed kill, empty drained pipes
+  // and proof that the owned tree ended constitute the quiet local timeout.
+  const naturallyExited =
+    requested === "timeout" && outcome.code !== null && outcome.signal === null;
+  if (requested && !naturallyExited) {
     const reason: AgyPrintFailureReason =
       requested === "timeout" ? "timed_out" : requested === "abort" ? "aborted" : "output_overflow";
     return {
       kind: "failed",
       reason,
+      ...(reason === "timed_out" &&
+      outcome.code === null &&
+      outcome.signal === "SIGKILL" &&
+      termination?.state === "confirmed" &&
+      stdoutEnded &&
+      stderrEnded &&
+      capturedOut.length === 0 &&
+      capturedErr.length === 0
+        ? { quietLocalTimeout: true as const }
+        : {}),
       detail: agyFailureDetail(cancelCause(requested), observedExit),
       stdout: capturedOut,
       stderr: capturedErr,

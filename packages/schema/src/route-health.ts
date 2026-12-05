@@ -44,7 +44,7 @@ export const ControlRouteHealthRoute = z
       .string()
       .min(1)
       .describe(
-        "Harness of the route: the run's settled route harness, else its failure's harness, else its primary harness, else unknown.",
+        "Harness of the route: the run's settled route harness, else its failure's harness, else its sole attempted harness, else its primary harness, else unknown.",
       ),
     access: z
       .enum([...AccessProfile.options, "unknown"])

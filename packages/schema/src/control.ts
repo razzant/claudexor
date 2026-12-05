@@ -47,6 +47,12 @@ import { WorkspaceScopePath } from "./files-manifest.js";
 import { makeControlRunRetrySchemas } from "./control-run-retry.js";
 import { ControlAuthRoute } from "./control-auth-route.js";
 import { ControlRouteControl, ControlWebEvidence } from "./control-web-evidence.js";
+import { ControlRouteInfo } from "./route-model.js";
+export {
+  CONTROL_ROUTE_RECEIPT_HEADER,
+  ControlRouteInfo,
+  readDecidingRoute,
+} from "./route-model.js";
 export { ControlRouteControl, ControlWebEvidence } from "./control-web-evidence.js";
 import { DelegatedChildRunIds, RunDelegationInfo } from "./delegation.js";
 import { HARNESS_INACTIVITY_TIMEOUT_DEFAULT_MS, InteractionTimeoutValue } from "./config.js";
@@ -119,6 +125,12 @@ export const ControlRunStartRequest = z
     model: NonBlankString.optional().describe(
       "Scalar model convenience: expands to the resolved primary harness only (never the pool); rejected with a multi-harness pool and no primary — use models instead.",
     ),
+    strictModel: z
+      .boolean()
+      .optional()
+      .describe(
+        "When true, require an explicit singleton harness and model and prohibit engine fallback to another harness or model. Omission or false keeps ordinary routing.",
+      ),
     /** Harness-scoped model map (harness id → model id). Specific beats
      * general: an entry here wins over the scalar `model` and over the
      * per-harness settings default. */
@@ -252,7 +264,7 @@ export const ControlRunStartRequest = z
       "Server-owned Exact Retry lineage; direct POST /runs rejects it.",
     ),
     continueFrom: Id.optional().describe(
-      "Continue a terminal predecessor run owned by this daemon; one accepted successor per predecessor. Omitted mode, scope, execution, harness, model and promptCacheTtl come from the predecessor; prompt is the continuation text and may be empty.",
+      "Continue a terminal predecessor run owned by this daemon; one accepted successor per predecessor. Omitted mode, scope, execution, harness, model, strictModel and promptCacheTtl come from the predecessor; prompt is the continuation text and may be empty. An explicit strictModel:false opts out of the predecessor's strict routing.",
     ),
     continueCarrier: ContinueCarrierPreference.optional().describe(
       "Carrier preference for continueFrom; omitted = auto.",
@@ -410,30 +422,6 @@ export const ControlProjectMetadata = z
   })
   .describe("Project metadata projected onto a run summary.");
 export type ControlProjectMetadata = z.infer<typeof ControlProjectMetadata>;
-
-/**
- * Run-level route evidence projected from telemetry (observed model per
- * attempt). `verified` is true only when an observed model was actually
- * reported by the harness stream — never inferred from the request.
- */
-export const ControlRouteInfo = z
-  .object({
-    requestedModel: z.string().nullable().default(null).describe("Model requested for the run."),
-    observedModel: z
-      .string()
-      .nullable()
-      .default(null)
-      .describe("Model the harness stream actually reported."),
-    harnessId: z.string().nullable().default(null).describe("Harness that ran the final attempt."),
-    verified: z
-      .boolean()
-      .default(false)
-      .describe(
-        "True only when an observed model was actually reported by the harness stream — never inferred from the request.",
-      ),
-  })
-  .describe("Run-level route evidence projected from telemetry (requested vs observed model).");
-export type ControlRouteInfo = z.infer<typeof ControlRouteInfo>;
 
 /**
  * Honest terminal outcome of a run, projected from final/work_product.yaml and

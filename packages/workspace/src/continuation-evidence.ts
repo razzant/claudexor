@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parse as yamlParse } from "yaml";
 import { RunResumable, RunTelemetry, SessionCapsule, type RunEvent } from "@claudexor/schema";
 import { RETAINED_OUTPUT_PATH, readRunEvents, retainedOutput } from "@claudexor/event-log";
+import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
 import { readTextSafe } from "@claudexor/util";
 import {
   carryingAttempt,
@@ -212,6 +213,49 @@ export function continuationSource(
   return { held, owns };
 }
 
+/** The legacy attempt aggregate kept the first label across tries. Read only
+ * the last accepted process's settled receipt or its own unambiguous stream. */
+function legacyContinuationModel(
+  events: readonly RunEvent[],
+  facts: RunExecutionFacts,
+  attemptId: string,
+): string | null {
+  const starts = facts.accepted.filter((start) => start.attemptId === attemptId);
+  const last = starts.at(-1);
+  if (!last?.sessionId) return null;
+  const receipt = facts.receiptOf(last);
+  let observed: string | null = null;
+  let streamEnded = false;
+  for (const [index, { type, payload }] of events.entries()) {
+    if (type === "run.completed" || type === "run.failed" || type === "run.blocked") break;
+    if (index < last.index || payload["attempt_id"] !== attemptId) continue;
+    if (type === "harness.completed") {
+      if (payload["status"] === "cancelled") return null;
+      if (receipt && receipt.index < index) return receipt.receipt.observedModel;
+      return observed;
+    }
+    if (
+      type === "route.profile.rotated" ||
+      type === "route.transient.retry_scheduled" ||
+      type === "harness.started"
+    )
+      return null;
+    if (type !== "harness.event") continue;
+    const { type: kind, session_id: session, observed_model: model, after_stop: stopped } = payload;
+    if (index > last.index && kind === "started") return null;
+    if (session !== last.sessionId) continue;
+    const nested = payload["payload"] as Record<string, unknown> | null | undefined;
+    if (kind === "error" && nested?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE) return null;
+    if (stopped === true || streamEnded) continue;
+    if (typeof model === "string" && model.trim()) {
+      if (observed !== null && observed !== model) return null;
+      observed = model;
+    }
+    if (kind === "completed") streamEnded = true;
+  }
+  return null;
+}
+
 export function readContinuationEvidence(runDir: string) {
   const events = readRunEvents(join(runDir, "events.jsonl"));
   const facts = runExecutionFacts(events.events);
@@ -255,6 +299,12 @@ export function readContinuationEvidence(runDir: string) {
     // The attempts whose work the held session never received.
     uncovered: held ? uncoveredAttempts(facts, held.attemptId) : [],
     attempt,
+    observedModel:
+      attempt?.last_native_model !== undefined
+        ? (attempt.last_native_model?.observed ?? null)
+        : events.malformed === 0
+          ? legacyContinuationModel(events.events, facts, attemptId)
+          : null,
     patch,
     output,
     hasEvidence,

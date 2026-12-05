@@ -397,6 +397,7 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
     "include-final-messages",
     "inspect: include the recorded final-messages document reference",
   ),
+  booleanFlag("include-route-receipt", "thread history: include the deciding route receipt"),
   booleanFlag(
     "purge-trashed-threads",
     "project remove: also purge the project's threads already in the trash",

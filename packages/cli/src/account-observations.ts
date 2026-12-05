@@ -220,8 +220,12 @@ export async function displayAccountObservation(
       const finishProbe =
         adapter?.credentialProfileIdentity &&
         (adapter.probeCredentialAccount || adapter.probeCredentialProfile)
-          ? readiness?.observeDisplayProbe(profile)
+          ? readiness?.observeDisplayProbe(
+              profile,
+              adapter.recentAskReadinessMaxAgeMs !== undefined,
+            )
           : undefined;
+      let localTimeout = false;
       const status = await probeCredentialProfileStatus(
         profile,
         adapter?.probeCredentialAccount
@@ -237,11 +241,23 @@ export async function displayAccountObservation(
               return receipt.status;
             }
           : adapter?.probeCredentialProfile
-            ? (candidate) => adapter.probeCredentialProfile!(candidate, physicalSignal)
+            ? (candidate) =>
+                adapter.probeCredentialProfile!(
+                  candidate,
+                  physicalSignal,
+                  adapter.recentAskReadinessMaxAgeMs !== undefined
+                    ? {
+                        onLocalTimeout: () => {
+                          localTimeout = true;
+                        },
+                      }
+                    : undefined,
+                )
             : undefined,
       );
       physicalSignal.throwIfAborted();
-      finishProbe?.(status);
+      if (localTimeout) finishProbe?.(status, true);
+      else finishProbe?.(status);
       return { status, identity };
     },
     fresh,

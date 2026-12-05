@@ -83,7 +83,18 @@ export function reactiveCooldownSnapshot(
       ) ?? []),
       {
         id: constraintId,
-        label: "Cooldown",
+        // #318: a Cursor billing refusal names itself in the readiness display
+        // during the bounded recheck interval (quota-command and the app's
+        // QuotaPresentation render the label). It says what happened on the
+        // profile (a prior attempt got an invoice refusal), not that whoever is
+        // signed in there now owes it. Additive: only the Cursor billing
+        // classifier sets this payload flag, so every other provider's cooldown
+        // keeps the generic label and the constraint id / reset / cooldown
+        // semantics are unchanged.
+        label:
+          event.payload?.["cursor_billing_refusal"] === true
+            ? "Profile recheck (prior Cursor invoice refusal)"
+            : "Cooldown",
         ...(event.rate_limit?.applies_to_models !== undefined
           ? { applies_to_models: event.rate_limit.applies_to_models }
           : {}),

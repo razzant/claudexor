@@ -5,7 +5,8 @@ import type {
 } from "@claudexor/schema";
 import { quotaSourceTraits } from "@claudexor/schema";
 import {
-  vendorVerifiedProfileStatus,
+  vendorCredentialObservation,
+  withVendorCredentialObservation,
   type VendorQuotaObservations,
 } from "./credential-profiles.js";
 
@@ -82,6 +83,7 @@ export function modelScopedCredentialUnusable(
 export function composeCredentialProfileEvidence(
   status: CredentialProfileStatus,
   evidence: CredentialProfileEvidence,
+  noteRefusal?: (cause: "auth" | "model" | "unavailable") => void,
 ): CredentialProfileStatus {
   const quota =
     evidence.quota && evidence.route
@@ -97,8 +99,15 @@ export function composeCredentialProfileEvidence(
           ),
         }
       : evidence.quota;
-  const composed = vendorVerifiedProfileStatus(status, quota);
+  const vendor = quota
+    ? vendorCredentialObservation(quota, status.harness_id, status.profile_id)
+    : null;
+  const composed = withVendorCredentialObservation(status, vendor);
   const refusal = applicableCredentialUnusable(status, evidence);
+  if (refusal ? refusal.code === "auth_revoked" : vendor?.outcome === "revoked")
+    noteRefusal?.("auth");
+  else if (refusal?.code === "capability_refused" && refusal.model !== null) noteRefusal?.("model");
+  else if (!composed.stale && composed.availability === "unavailable") noteRefusal?.("unavailable");
   if (!refusal) return composed;
   return {
     ...composed,

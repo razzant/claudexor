@@ -142,7 +142,8 @@ export const CredentialProfileStatus = z
       .describe("Age in milliseconds of the bounded stale observation, when stale is true."),
     /** What a stale observation stands on, when it is not the generic
      * last-known-good transport grace (absent) that only an already selected
-     * route may consume. INV-135 #363: only a Cursor row produces this. */
+     * route may consume. INV-135 #363: a Cursor readiness row and the
+     * Antigravity ordinary-Ask login probe produce this. */
     stale_basis: z
       .enum(["last_positive_after_timeout"])
       .optional()

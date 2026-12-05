@@ -82,7 +82,6 @@ import {
   prepareHarnessProcessing,
   admitPreparedProcessing,
   observeCredentialExecution,
-  observedModelCatalogMatch,
   withDispatchModelCatalog,
 } from "@claudexor/core";
 import {
@@ -99,8 +98,11 @@ import {
 } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { ProcessingBudgetAdmissionError } from "./processing-dispatch.js";
+import { AskReadinessRefusal } from "./account-admission-refusal.js";
 import { pinnedNativeSpawn, withheldCostBasis } from "./auth-route-classification.js";
 import { routeControlsEvent, type RouteControlSource } from "./routeControls.js";
+import { engineModelHandoff } from "./model-handoff.js";
+import { stampObservedModelCatalogMatch, type ModelHandoff } from "./observed-model-telemetry.js";
 
 export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> {
   adapter: HarnessAdapter;
@@ -139,6 +141,7 @@ export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> 
    * from this same identity, never the default credential store. */
   quotaAdmission: { profile: CredentialProfile | null; pinnedNative?: true };
   billingVerificationForProfile?: (profile: CredentialProfile) => Promise<AuthVerification>;
+  assertCurrentAskReadiness?: (spec: HarnessRunSpec) => Promise<void>;
   paidFallback?: PaidFallback;
   settings: { defaultModel: string | null; fallbackModel: string | null } | null;
   /** Speed the lane chose without a preference (see RoutedAdapter). */
@@ -163,6 +166,9 @@ type ModelTruth = {
   /** That typed read itself, rows with their metadata or its failure; absent
    * for a manifest list or a fail-soft producer. */
   observation?: ModelCatalogObservation;
+  /** Live listed rows kept for alias comparison even when the read is fail-soft;
+   * they grant no admission authority (catalogRead/observation stay unchanged). */
+  aliasRows?: Extract<ModelCatalogObservation, { status: "listed" }>["models"];
   /** This read failed and the route's earlier successful read at the same
    * identity answers instead: the failure, and when that earlier read was. */
   earlierRead?: { failure: ModelCatalogFailure; observedAt: string };
@@ -240,6 +246,9 @@ async function modelTruthForRoute(
       ...(read.status === "listed" && !read.failSoft
         ? { observation: { status: "listed" as const, models: read.models, credential } }
         : {}),
+      // Fail-soft live rows stay usable for alias comparison only; they grant no
+      // admission authority (catalogRead/observation above are unchanged).
+      ...(read.status === "listed" ? { aliasRows: read.models } : {}),
     };
   }
   // The manifest hint list is judged under the SAME declaration as the live
@@ -353,6 +362,7 @@ export async function admitCurrentProfileDispatch(
   routed: Pick<ModelGovernedRoute, "billingVerificationForProfile" | "paidFallback"> &
     Partial<Pick<ModelGovernedRoute, "diagnosticGeneration" | "quotaAdmission">>,
   spec: HarnessRunSpec,
+  deferDispatchMarker = false,
 ): Promise<void> {
   if (spec.credential_profile && routed.billingVerificationForProfile) {
     // The dispatched row can differ from admission after rotation/model fallback.
@@ -381,6 +391,10 @@ export async function admitCurrentProfileDispatch(
   }
   spec.extra["paidFallback"] = routed.paidFallback;
   await admitPreparedProcessing(spec);
+  if (!deferDispatchMarker) markProfileDispatchStarted(spec);
+}
+
+function markProfileDispatchStarted(spec: HarnessRunSpec): void {
   const markStarted = spec.extra["markPhysicalDispatchStarted"];
   if (typeof markStarted === "function") (markStarted as () => void)();
 }
@@ -391,6 +405,7 @@ export async function admitCurrentProfileDispatch(
  * attempt records it as its declared failure, never as a crashed harness. */
 export type DispatchRefusal =
   | ProcessingBudgetAdmissionError
+  | AskReadinessRefusal
   | RoutingPreflightError
   | ModelCatalogUnavailableError
   | ModelSelectionRequiredError
@@ -399,6 +414,7 @@ export type DispatchRefusal =
 export function isDispatchRefusal(err: unknown): err is DispatchRefusal {
   return (
     err instanceof ProcessingBudgetAdmissionError ||
+    err instanceof AskReadinessRefusal ||
     err instanceof RoutingPreflightError ||
     err instanceof ModelCatalogUnavailableError ||
     err instanceof ModelSelectionRequiredError ||
@@ -423,6 +439,8 @@ export async function* runModelGovernedRoute(
    * gate's own catalog read (#147); the caller keeps the packet it returns. */
   dispatch: {
     rawContext?: (capacity: RawRequestCapacity | null) => Promise<RawContextPacket>;
+    fallbackFrom?: string | null | undefined;
+    onHandoff?: (handoff: ModelHandoff) => void;
   } = {},
 ): AsyncIterable<HarnessEvent> {
   const missingModel = missingRouteModel(routed.adapter, spec.model_hint);
@@ -494,7 +512,8 @@ export async function* runModelGovernedRoute(
     const capacity = routed.adapter.rawRequestCapacity?.(spec, rows) ?? null;
     spec = { ...spec, raw_context_packet: await dispatch.rawContext(capacity) };
   }
-  await admitCurrentProfileDispatch(routed, spec);
+  const assertCurrentAsk = routed.assertCurrentAskReadiness;
+  await admitCurrentProfileDispatch(routed, spec, assertCurrentAsk !== undefined);
   if (spec.processing?.reason === "processing_control_unavailable") {
     yield {
       type: "status",
@@ -536,36 +555,23 @@ export async function* runModelGovernedRoute(
   if (controls) yield controls;
   // The receipt is a yield too: a run stopped while it was read is not dispatched.
   if (abortSignalFromSpec(spec)?.aborted) return;
+  if (assertCurrentAsk) {
+    await assertCurrentAsk(spec);
+    if (abortSignalFromSpec(spec)?.aborted) return;
+    markProfileDispatchStarted(spec);
+  }
   const sent = truth?.observation ? withDispatchModelCatalog(spec, truth.observation) : spec;
+  // A known alias resolves to the same catalog id. Keep vendor-reported labels
+  // out of this determination: only an explicit engine override is a fallback,
+  // and only live rows can prove it (engineModelHandoff).
+  const rows =
+    truth?.aliasRows ??
+    (truth?.observation?.status === "listed" ? truth.observation.models : catalog);
+  dispatch.onHandoff?.(engineModelHandoff(dispatch.fallbackFrom, sent, rows, preparedEffort));
   const events = stampObservedModelCatalogMatch(
     routed.adapter.run(sent),
     catalog,
     sent.credential_profile?.profile_id ?? null,
   );
   yield* observeCredentialExecution(routed.adapter.id, sent, events);
-}
-
-/**
- * The gate is the only author of `observed_model_catalog_match`: it
- * resolves each disclosed model string against THIS spawn's catalog, and only
- * on events of the profile that catalog was read for. Whatever it did not
- * compute is stripped, so no stale or adapter-supplied proof travels on.
- */
-async function* stampObservedModelCatalogMatch(
-  events: AsyncIterable<HarnessEvent>,
-  catalog: readonly HarnessModel[],
-  profileId: string | null,
-): AsyncIterable<HarnessEvent> {
-  for await (const event of events) {
-    if (!event.observed_model && event.observed_model_catalog_match === undefined) {
-      yield event;
-      continue;
-    }
-    const match =
-      event.observed_model && (event.credential_profile_id ?? null) === profileId
-        ? observedModelCatalogMatch(event.observed_model, catalog, profileId)
-        : null;
-    const { observed_model_catalog_match: _stripped, ...rest } = event;
-    yield match ? { ...rest, observed_model_catalog_match: match } : rest;
-  }
 }

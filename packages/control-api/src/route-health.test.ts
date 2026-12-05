@@ -124,7 +124,7 @@ describe("route health aggregation", () => {
     ]);
   });
 
-  it("names the harness from the route, else the failure, else the primary harness, else unknown", () => {
+  it("names the harness from the route, failure, sole attempted lane, primary, or unknown", () => {
     const health = aggregateRouteHealth(
       [
         {
@@ -140,6 +140,14 @@ describe("route health aggregation", () => {
           lifecycle: "succeeded",
           facts: summary({ state: "succeeded", primaryHarness: "codex" }),
         },
+        {
+          lifecycle: "cancelled",
+          facts: summary({
+            state: "cancelled",
+            route: { harnessId: null, soleHarness: "tried" },
+            primaryHarness: "requested",
+          }),
+        },
         { lifecycle: "succeeded", facts: summary({ state: "succeeded", primaryHarness: "" }) },
         { lifecycle: "succeeded", facts: summary({ state: "succeeded" }) },
       ],
@@ -148,6 +156,7 @@ describe("route health aggregation", () => {
     expect(health.routes.map((r) => [r.harnessId, r.runs])).toEqual([
       ["codex", 1],
       ["cursor", 1],
+      ["tried", 1],
       ["unknown", 2],
     ]);
   });

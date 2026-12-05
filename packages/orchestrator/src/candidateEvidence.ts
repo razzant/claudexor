@@ -9,7 +9,7 @@ import type { AppliedAttemptFacts } from "./delegatedHome.js";
 import type { ProducedOmission } from "./candidateOutputs.js";
 import type { CaptureRefusal } from "./secretDiff.js";
 import { captureRefusedFacts } from "./captureRefusal.js";
-import { pickTelemetry, type TelemetryAttempt } from "./runTelemetryWriter.js";
+import { pickTelemetry, replacedHarness, type TelemetryAttempt } from "./runTelemetryWriter.js";
 import { telemetrySummary, toolWarnings } from "./attemptTelemetry.js";
 import { directoryHasOutput, type DirectoryCandidate } from "./directoryCandidate.js";
 import { gatesPassed } from "@claudexor/review";
@@ -116,7 +116,13 @@ export interface CandidateRun extends ContinuityTerminalFacts, CandidateObjectFa
 export function declaredFailureSpeaks(
   declared: DeclaredFailure | null | undefined,
 ): declared is DeclaredFailure {
-  return Boolean(declared?.code || declared?.category === "config_error" || declared?.quotaRefusal);
+  return Boolean(
+    declared?.code ||
+    declared?.category === "config_error" ||
+    declared?.quotaRefusal ||
+    (declared?.category === "harness_unavailable" &&
+      (declared.credentialReadiness || declared.nextActions)),
+  );
 }
 
 /**
@@ -265,12 +271,14 @@ export function interruptionOf(run: Pick<CandidateRun, "telemetry">): AttemptInt
   return attemptInterruption(run.telemetry) ?? "context_capacity_exhausted";
 }
 
-/** The telemetry-roster shape ({attemptId, harnessId, telemetry}) that
- * `writeRunTelemetry` and the cancelled terminals consume. ONE owner so the
- * race lane's several hand-offs don't each re-spell the same map (behavior-
- * identical to the inline form). */
-export function candidateRoster(runs: CandidateRun[]): TelemetryAttempt[] {
-  return runs.map((r) => ({ attemptId: r.attemptId, harnessId: r.harnessId, ...pickTelemetry(r) }));
+/** Agent candidate roster. A concurrent slot is not a substitute. */
+export function candidateRoster(runs: CandidateRun[], singlePrimary?: string): TelemetryAttempt[] {
+  return runs.map((r) => ({
+    attemptId: r.attemptId,
+    harnessId: r.harnessId,
+    ...pickTelemetry(r),
+    harnessFallbackFrom: replacedHarness(singlePrimary, r.harnessId),
+  }));
 }
 
 /** Candidate status projection shared by normal and cancelled race results. */

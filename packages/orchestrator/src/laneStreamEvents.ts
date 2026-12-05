@@ -126,7 +126,7 @@ export function emitTransientExhausted(
   telemetry: AttemptTelemetry,
   maxRetries: number,
 ): void {
-  if (telemetry.transientFailures.length === 0) return;
+  if (telemetry.billingRefused || telemetry.transientFailures.length === 0) return;
   emit("route.transient.exhausted", {
     harness_id: harnessId,
     attempt_id: attemptId,

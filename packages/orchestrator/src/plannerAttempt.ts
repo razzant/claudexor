@@ -1,3 +1,4 @@
+import { modelHandoff } from "./observed-model-telemetry.js";
 import {
   bindProcessingAdmission,
   processingAdmissionForLease,
@@ -286,16 +287,19 @@ export async function runPlannerAttempt(
     });
     if (!input.signal?.aborted) {
       const pacing = { waiting: false, version: 0 };
-      const watchedPlan = withInactivityWatchdog(runModelGovernedRoute(routed, spec), {
-        timeoutMs: deps.inactivityTimeoutMs(input.repoRoot),
-        countsAsProgress: countsAsAgentProgress,
-        onTimeout: () => {
-          plannerAbort.abort();
-          void adapter.cancel?.(spec.session_id)?.catch(() => {});
+      const watchedPlan = withInactivityWatchdog(
+        runModelGovernedRoute(routed, spec, { onHandoff: modelHandoff(telemetry) }),
+        {
+          timeoutMs: deps.inactivityTimeoutMs(input.repoRoot),
+          countsAsProgress: countsAsAgentProgress,
+          onTimeout: () => {
+            plannerAbort.abort();
+            void adapter.cancel?.(spec.session_id)?.catch(() => {});
+          },
+          ...laneSuspension(pacing, planInteraction),
+          stopSignal: input.signal,
         },
-        ...laneSuspension(pacing, planInteraction),
-        stopSignal: input.signal,
-      });
+      );
       const files = [paths.eventsPath, attemptEventsPath];
       for await (const ev of pacedByAppends(watchedPlan, files, pacing)) {
         // A read after Stop is evidence only: stored, never shown live.
@@ -429,6 +433,7 @@ export async function runPlannerAttempt(
     pinnedId != null &&
     !webBlocked &&
     !processingDenial &&
+    !telemetry.billingRefused &&
     !telemetry.requestRefusal &&
     !input.signal?.aborted &&
     declared === undefined

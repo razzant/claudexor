@@ -174,6 +174,14 @@ export const SetupLoginRunnerResult = z
      * deliberately does not carry it (the ≤600-char slice in the failure
      * message is the only journal/API exposure). Only tee'd flows (codex). */
     outputTail: z.string().max(4000).optional(),
+    /** The command-bound probe which proved an unsupported Codex capability. */
+    codexCapabilityMiss: z
+      .object({
+        method: z.enum(["initialize", "account/login/start", "login --device-auth"]),
+        version: z.string().min(1).max(80).optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
   .superRefine((value, context) => {

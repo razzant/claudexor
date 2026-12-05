@@ -16,7 +16,12 @@
  * finalizer read one contract (`WorkReportEnvelopeMode` / `UnwrappedAnswer`).
  */
 import type { RunReason, WorkReport, WorkReportSource, WorkState } from "@claudexor/schema";
-import type { AttemptTelemetry, ToolErrorRecord, WebEvidenceState } from "./attemptTelemetry.js";
+import {
+  setAttemptOutcome,
+  type AttemptTelemetry,
+  type ToolErrorRecord,
+  type WebEvidenceState,
+} from "./attemptTelemetry.js";
 import type { UnverifiedWorkReport } from "./workReportEnvelope.js";
 
 /** A typed vendor limit that ended an attempt's work before it completed. */
@@ -226,4 +231,15 @@ export function webEvidenceFailure(
   web: Pick<WebEvidenceState, "attempted" | "errorSummary">,
 ): string {
   return `web evidence unsatisfied: ${web.errorSummary ?? (web.attempted ? "web tool failed without verified recovery" : "web evidence required but never attempted")}`;
+}
+
+/** Retain route evidence, but do not promote a failed artifact write to a delivered attempt. */
+export function markCandidateFinalizationFailure(t: AttemptTelemetry | undefined): void {
+  if (!t) return;
+  setAttemptOutcome(t, {
+    deliverablePresent: false,
+    gatesPassed: t.outcome?.gatesPassed ?? null,
+    harnessErrored: true,
+    webRequiredUnsatisfied: t.outcome?.webRequiredUnsatisfied ?? false,
+  });
 }

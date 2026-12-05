@@ -156,6 +156,10 @@ export const ThreadHistoryTurn = ControlThreadTurn.omit({ run: true })
   .strict();
 export type ThreadHistoryTurn = z.infer<typeof ThreadHistoryTurn>;
 
+export const ThreadHistoryHeadCard = ControlTurnRunCard.extend({
+  route: ControlRunSummary.shape.route.optional(),
+});
+
 export const ThreadHistoryHeader = z
   .object({
     thread: ControlThread.omit({ runIds: true }).strict(),
@@ -169,7 +173,7 @@ export const ThreadHistoryHeader = z
       .extend({ jobId: id.nullable(), state: ControlRunState.nullable() })
       .strict()
       .nullable(),
-    headRun: z.object({ runId: id, run: ControlTurnRunCard }).strict().nullable(),
+    headRun: z.object({ runId: id, run: ThreadHistoryHeadCard }).strict().nullable(),
     headRunStatus: runStatus,
     sessions: z.array(ControlSession).max(THREAD_HISTORY_SESSION_LIMIT),
     sessionsComplete: z.boolean(),

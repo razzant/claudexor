@@ -178,6 +178,36 @@ export function runControlApplicability(value: { mode?: ModeKind }): RunControlA
   };
 }
 
+/** An opt-in route must be complete before the engine reads fallback defaults. */
+export function strictModelViolation(value: {
+  strictModel?: boolean;
+  harnesses?: readonly string[];
+  primaryHarness?: string;
+  model?: string;
+  models?: Readonly<Record<string, string>>;
+  n?: number;
+  council?: boolean;
+  deepScan?: boolean;
+}): string | null {
+  if (value.strictModel !== true) return null;
+  const harness = value.harnesses?.length === 1 ? value.harnesses[0] : undefined;
+  const mapped = Object.entries(value.models ?? {});
+  const explicitModel = value.model ?? mapped.find(([id]) => id === harness)?.[1];
+  if (
+    !harness ||
+    (value.primaryHarness !== undefined && value.primaryHarness !== harness) ||
+    !explicitModel?.trim() ||
+    explicitModel.trim().toLowerCase() === "auto" ||
+    mapped.some(([id, model]) => id !== harness || model !== explicitModel)
+  ) {
+    return "strictModel requires one explicit harness and one explicit model for that harness";
+  }
+  if (value.council || value.deepScan || (value.n ?? 1) > 1) {
+    return "strictModel cannot be combined with a multi-lane strategy";
+  }
+  return null;
+}
+
 /** Mode/strategy coherence (D11): meaningless flag combinations are refused
  * at every wire boundary instead of being silently ignored. ONE owner — the
  * control-api normalization funnel throws these as 400s; kept beside the

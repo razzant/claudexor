@@ -54,6 +54,7 @@ public struct StartRunRequest: Codable, Sendable {
     /// Scalar convenience: expands to the RESOLVED PRIMARY harness only (never
     /// the pool). Prefer `models` for anything multi-harness.
     public var model: String?
+    public var strictModel: Bool?
     /// Harness-scoped model map (harness id -> model id). Specific beats
     /// general: an entry wins over the scalar `model` and settings defaults.
     public var models: [String: String]?
@@ -80,7 +81,7 @@ public struct StartRunRequest: Codable, Sendable {
     public init(prompt: String, mode: String? = nil, scope: RunScope = .none,
                 execution: RunExecution = RunExecution(), harnesses: [String]? = nil,
                 primaryHarness: String? = nil, routingGoal: String? = nil, model: String? = nil,
-                models: [String: String]? = nil,
+                models: [String: String]? = nil, strictModel: Bool? = nil,
                 review: Bool? = nil, reviewerPanel: [ReviewerPanelEntry]? = nil,
                 reviewerModels: [String: String]? = nil, reviewerEfforts: [String: String]? = nil,
                 n: Int? = nil, paidBudget: PaidBudget? = nil, access: String? = nil,
@@ -96,6 +97,7 @@ public struct StartRunRequest: Codable, Sendable {
         self.primaryHarness = primaryHarness
         self.routingGoal = routingGoal
         self.model = model
+        self.strictModel = strictModel
         self.models = models
         self.review = review
         self.reviewerPanel = reviewerPanel

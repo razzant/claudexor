@@ -1,6 +1,9 @@
 import type { EventLog } from "@claudexor/event-log";
 import { RoutePrimaryDivergedPayload as RoutePrimaryDivergedPayloadSchema } from "@claudexor/schema";
 
+import type { AskReadinessRefusal } from "./account-admission-refusal.js";
+import { safeErrorMessage } from "./runSupport.js";
+
 /** Disclose a requested or configured primary lost before dispatch. Browser
  * omissions carry their capability cause; existing pool/quota drops keep
  * their original classification. A degraded primary the Auto pool never
@@ -14,6 +17,7 @@ export function emitPrimaryDivergence(
   dropped: string[],
   browserOmissions: string[] = [],
   statuses: ReadonlyMap<string, { status: string; reasons: string[] }> = new Map(),
+  askRefusal?: AskReadinessRefusal,
 ): void {
   if (!log || !requested || ordered.some((r) => r.adapter.id === requested)) return;
   const survivedPool = pool.some((r) => r.adapter.id === requested);
@@ -28,17 +32,21 @@ export function emitPrimaryDivergence(
     RoutePrimaryDivergedPayloadSchema.parse({
       requested,
       effective: ordered[0]?.adapter.id ?? null,
-      reason: browserOmissions.includes(requested)
-        ? "capability_incompatible"
+      reason:
+        askRefusal?.fallbackReason ??
+        (browserOmissions.includes(requested)
+          ? "capability_incompatible"
+          : survivedPool
+            ? "quota_exhausted"
+            : degraded
+              ? "readiness_preferred"
+              : "auth_unavailable"),
+      detail: askRefusal
+        ? safeErrorMessage(askRefusal)
         : survivedPool
-          ? "quota_exhausted"
-          : degraded
-            ? "readiness_preferred"
-            : "auth_unavailable",
-      detail: survivedPool
-        ? `${requested} is on cooldown or over its budget/quota pace`
-        : (droppedDetail ??
-          (degraded ? `${requested} is degraded${reasons}` : `${requested} is unavailable`)),
+          ? `${requested} is on cooldown or over its budget/quota pace`
+          : (droppedDetail ??
+            (degraded ? `${requested} is degraded${reasons}` : `${requested} is unavailable`)),
     }) as unknown as Record<string, unknown>,
   );
 }

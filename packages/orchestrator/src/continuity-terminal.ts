@@ -77,3 +77,21 @@ export function resumableTerminal(
   store.writeYaml(join(paths.finalDir, "resumable.yaml"), resumable);
   return { resumable };
 }
+
+/**
+ * A read-only attempt's continuity finish (receipt, capsule relocation, the
+ * resumable block). A throw after the try settled is that attempt's own error:
+ * the attempt, its recorded handoff and its telemetry still reach the run's
+ * terminal instead of the throw escaping the run with none of them.
+ */
+export async function finishOrAttemptError<I>(
+  continuity: { finish(input: I): Promise<RunResumable | null> },
+  input: I,
+): Promise<{ resumable: RunResumable | null; error: string | null }> {
+  try {
+    return { resumable: await continuity.finish(input), error: null };
+  } catch (err) {
+    const cause = err instanceof Error ? err.message : String(err);
+    return { resumable: null, error: `continuity finish failed: ${cause}` };
+  }
+}
