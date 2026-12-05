@@ -137,3 +137,13 @@ export function aggregateRunWebEvidence(
     }
   );
 }
+
+/** QA-040: generic MCP kind is insufficient; match the engine-armed namespace. */
+export function matchesBrowser(
+  browser: { serverName: string | null; requested: boolean },
+  tool: { name: string; target?: string },
+): boolean {
+  const server = browser.serverName;
+  if (!browser.requested || !server) return false;
+  return tool.name.startsWith(`mcp__${server}__`) || (tool.target ?? "").startsWith(`${server}:`);
+}

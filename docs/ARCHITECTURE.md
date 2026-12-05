@@ -427,6 +427,10 @@ explicit trusted `full`; no access rewrite hides that difference.
 
 #### Route controls receipt
 
+Control API read projections keep the released run and thread shapes unless the
+client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
+Opted-in readers get the enriched route and inconclusive-readiness facts.
+
 Every routed spawn passes the per-spawn gate, which records, just before it
 dispatches the adapter, what the engine prepared for that route
 (`HarnessEvent.route_controls`, folded into `attempts[].route_controls` of
@@ -515,7 +519,9 @@ omission is disclosed once via a `route.pool.degraded` event carrying the
 requested-vs-effective harnesses/width and every dropped lane's typed stage. A
 profile id shared across harnesses creates an implicit AUTO pool: a typed quota
 refusal removes only that lane while a sibling survives, whereas an explicit
-pool remains strict and an exhausted primary keeps its original typed terminal
+pool (request, sticky thread or Settings) remains strict even if an account check
+fails at the last gate before adapter handoff. A named harness is not an
+account pin: the ordinary Auto Ask rule below may still admit its one dated try. An exhausted primary keeps its original typed terminal
 if no fallback survives admission and ordering. A
 pool smaller than `N` with NO drops is still a legitimate best-of-N on the
 available harness(es); deep-scan likewise repeats a surviving harness for scout
@@ -801,8 +807,8 @@ reviewer and continuity-summary spawns run outside the per-spawn gate, so their
 observed models carry no proof. A null field only means no proof exists, and
 readers do not treat it as a mismatch. Reusing the preparation's read adds no
 vendor call; admission, routing, inventory-absence policy and
-`auth_route.model_mismatch`, which still compares the raw string with the sent
-id, are unchanged.
+`auth_route.model_mismatch`, which compares the reported string with the model
+id prepared for that adapter call, are unchanged.
 
 Codex raw model calls expose ordinary inference efforts, while the native CLI's
 `ultra` selector also owns automatic task delegation. The raw adapter excludes
@@ -895,7 +901,20 @@ frozen values, so a run made on a settings default stays reproducible after
 the default changes (QA-035); an inherited native speed is kept the same way
 from the source run's frozen routing-time intent (Processing and account catalogs); the resolved map is what route-spec building
 reads; per-attempt overrides
-(budget downgrade to `fallback_model`, fallback retry) sit on top. A route whose
+(budget downgrade to `fallback_model`, fallback retry) sit on top unless the
+caller opts into `strictModel: true`. For a strict `POST /v2/runs` or
+`POST /v2/threads/:id/turns`, send `harnesses: [H], primaryHarness: H, model: M`.
+The engine keeps that task route on retry, without selecting another harness
+or applying a local fallback model. Existing account rotation within `H`,
+credential pins, native aliases and budget admission still apply. Before
+requiring strict routing, check `GET /v2/agent-capabilities` for `strictModel`
+in `runControlKeys`; absent support is not permission to retry without it.
+The run receipt separates the request, deciding adapter handoff, and reported
+model. Selection is not handoff; handoff is not vendor acceptance. The engine
+binds a harness change to the dispatched attempt and names its actual predecessor.
+A race winner is not a fallback; missing evidence (including old records) is
+unknown. Auth mismatch compares the named auth attempt's own last send and report.
+A model alias or missing report does not prove engine substitution. A route whose
 request must name a model (raw API, `modelRequirement`) has no default of its own:
 below the run and the saved default only the operator's instance choice applies (an
 instance argument, else that instance's own variable, frozen the same way and judged
@@ -1628,9 +1647,19 @@ the run as `threadAccountBindings`; a binding whose row became
 disabled/deleted/revoked/exhausted moves to a pool sibling with a typed
 `route.account.lane_switch` disclosure, never silently.
 (3) Otherwise the quota-aware POOL of enabled+ready subscription rows selects
-the account (`route.account.pool_selected`); "ready" is fresh readiness except
-a Cursor row's bounded last positive status answer after a timed-out probe
-(see [Auth And Secrets](#5-auth-and-secrets)): fresh model-applicable headroom
+the account (`route.account.pool_selected`). Ready means fresh except the bounded
+Cursor rule and Antigravity's ordinary unbound Auto Ask (#785), including new
+daemon requests that retain their own work. The pool probes each eligible row
+once and ranks with current local evidence afterward. Only a confirmed quiet
+timeout permits a dated row. Its last vendor-confirmed sign-in must be less
+than 90 seconds old at handoff on the same profile, owned store and executable.
+That one handoff supplies the requested Ask; continuity can use a cached or
+mechanical summary but cannot generate a second turn on that basis. Existing
+pins, continuations, durable bindings, non-Ask paths and withheld $0 entitlement
+keep their rules. Logout, unconfirmed process stop, partial output, owner reserve,
+provider cooldown or usage refusal cannot authorize this handoff. An
+inconclusive probe is named as such, without a quota reset promise. Candidates
+rank by fresh model-applicable headroom
 descending, unknown/stale quota after known-positive headroom but before
 exhausted (stale quota never authorizes routing), deterministic profile-id
 tie-break; a row under an observed live block (a reactive vendor-limit
@@ -1904,6 +1933,13 @@ nothing about the account. Unlike the generic refusal, no quota read retires or
 moves it (#318): an empty, unknown or measured read does not show that the
 refused usage or credits returned. Its own recheck alone admits the next demanded
 attempt; nothing probes the vendor, and demand at that instant is not serialized.
+Cursor's vendor `ActionRequiredError: You have an unpaid invoice` refusal also
+uses this block, labelled as a profile recheck after a prior invoice refusal. A
+late invoice holds after a login change only on the same unchanged registration.
+The refused operation ends without retry, rotation or model fallback; the recheck
+names no payment or reopening date. Other typed billing failures keep their own
+billing remedy, not an invoice claim or a Cursor hold. Mixed terminal diagnostics
+keep each failed attempt's guidance without advising a blanket replay.
 No transport retry replays the refused account,
 a reviewer seat's included, even when the refusal's words also read as a broken
 stream. A vendor-dated window with no such refusal
@@ -3429,21 +3465,20 @@ continuation reuse.
 Raw model selection and run start (the admission pass, the account preflight,
 billing verification and reviewer seats; mid-run rotation still probes
 physically) share one admission-grade positive login observation per store
-graph (`model-login-readiness.ts`), keyed by the whole profile and locator, the stat
-versions of its owned `auth.json` and `config.toml` (including missing settings),
-known credential generation, and `observeHarnessProgram` identity/version.
-Unknown identity never authorizes reuse. Positive, dated, non-stale probes
-expire from their physical start/date under the shared doctor positive policy
-(`CLAUDEXOR_DOCTOR_TTL_MS`, default 90 seconds); hits never extend that date.
-Display projections, negative/unknown results, eligible sets and winners are
-never reused for admission. A physical login probe, including one acquired by the
-Accounts view, drops the remembered positive if it refuses, cannot confirm the login,
-or fails. A success from a probe that started before that evidence cannot restore it. Live quota and unusable-credential evidence can
-exclude a locally ready account without launching another probe. A hit runs no
-CLI: a program replaced behind an unchanged wrapper, or a `config.toml` the CLI
-can no longer load while its file identity is unchanged, is seen only when the
-positive expires. A probe whose file or program identity changed while it ran
-still answers its callers, but that answer is not retained.
+graph (`model-login-readiness.ts`), keyed by the exact profile and locator, the
+adapter's non-secret store versions, credential generation, and
+`observeHarnessProgram` identity/version. Unknown identity never authorizes reuse.
+Positive hits under the shared doctor TTL (`CLAUDEXOR_DOCTOR_TTL_MS`, default
+90 seconds) never renew the physical date. The Antigravity adapter instead
+always probes physically. Only the confirmed quiet probe timeout preserves
+its prior dated proof without republishing it; Accounts refresh still reports
+unknown and never treats that date as a fresh success. A definitive refusal or
+another inconclusive result retires it. A result across a store/program change
+cannot renew the old proof. The [INV-135 pool rule](#credential-profiles-inv-135-unified-account-model)
+rechecks the exact dated binding, current eligibility, usable credential and
+quota just before the one Ask handoff; it does not re-run the login or prove
+subscription entitlement. Display projections, eligible sets and winners are
+not reusable admission evidence.
 
 Only identical in-flight raw I/O is shared. Catalog keys additionally include
 account/capability fingerprints, an opaque digest of current authorization,
@@ -3778,7 +3813,17 @@ and a mixed, unknown, empty or disabled pool stays unavailable with compact
 exhaustion. A selection in which every account it tried failed to connect to the
 provider is a network outage, not an exhausted pool: retryable
 `catalog_unavailable` with `poolCause: network`, the connection `errorCode`, and the
-causes of the accounts it could not try in `poolCauses`. Legacy selected-account catalog reads obey the same current quota admission
+causes of the accounts it could not try in `poolCauses`. A DNS failure that names
+that endpoint's own host proves the outage for this source: the refusal carries
+`networkScope: "shared_endpoint"`. The selection stops catalog reads and account
+picks for that operation. An already-read fallback keeps its priority and live
+recheck; generation additionally needs a bound account and an available probe.
+The adapter still verifies the account before using that catalog. Neither a
+blocked handoff nor a later generation refusal starts another catalog sweep;
+the shared refusal preserves known causes, including model-scoped refusals and
+a local probe's confirmed missing login. It does not infer a reason for an unknown or unprobed account.
+A failure scoped to one account (its own route, proxy or credential) leaves the
+remaining accounts eligible. Legacy selected-account catalog reads obey the same current quota admission
 without starting a generation. The opt-in account view enumerates enabled
 inventories separately, as described [above](#processing-and-account-catalogs).
 
@@ -3970,7 +4015,8 @@ or interrupted) and other, plus for every route its three most frequent
 failure groups, keyed by the typed failure category, sub-code and the first
 line of the display-safe message (redacted, at most 160 characters). The
 harness is the run's settled route harness from telemetry, else its failure's
-harness, else its primary harness, else `unknown`; the access profile is the
+harness (an older record's only when it was the run's one proven lane, or a budget
+denial refused it), else its sole attempted harness, else its primary harness, else `unknown`; the access profile is the
 one the engine passed to its routes (telemetry, else the task contract), else `unknown`,
 and the retired `external_sandbox_full` counts as `full`. Routes are sorted by
 harness, then access. The answer is computed on demand from the retained run
@@ -3986,9 +4032,10 @@ command record for at least thirty days, longer than the window, so an
 exhausted listing is complete. A run still active, or one that finished after
 `generatedAt`, belongs to a later answer. Each selected run contributes only
 its route facts, read in the shared bulk worker (one `route-facts` job per
-run, yielding between runs) from at most three engine artifacts: telemetry,
-the task contract only when telemetry names no effective access, and the
-failure record, each capped at 1 MiB. The event journal, budgets and the rest
+run, yielding between runs) from at most four engine artifacts: telemetry,
+the task contract only when telemetry names no effective access, the failure
+record, and the work product only when a deep scan skipped synthesis (it names
+the scout that produced the report), each capped at 1 MiB. The event journal, budgets and the rest
 of the run card are never read, and an artifact that is absent, malformed or
 over the cap counts as absent. The lifecycle comes from the daemon job state,
 so a run whose artifacts are unreadable still counts under its real
@@ -4213,11 +4260,14 @@ not retry automatically.
   that held a run-deadline/1 deadline is refused instead), so for a
   successor that ran they answer the same `continuation_superseded`: the
   caller continues the head instead. Omitted `mode`, `scope`, `execution`, `harnesses`, `primaryHarness`, `model`,
-  `models` and `promptCacheTtl` come from the predecessor before request defaults. Setting either
+  `models`, `strictModel` and `promptCacheTtl` come from the predecessor before request defaults; an explicit
+  `strictModel: false` opts the successor out of the predecessor's strict routing. Setting either
   `harnesses` or `primaryHarness` inherits neither; setting either `model` or
   `models` inherits neither. With no caller model choice, the first try pins the
-  predecessor's attested model only when the target route lists that id, ahead
-  of a changed settings default; otherwise the inherited request/default applies.
+  model attested by the carrying attempt's last native try only when the target route lists that id,
+  ahead of a changed settings default. Without a per-try receipt, a completed legacy attempt can
+  use an unambiguous model report from its last accepted process's event span, not the shared native
+  session ID or first model in the attempt aggregate. Otherwise the inherited request/default applies.
   The receipt discloses the actual `observedModel`; terminal telemetry compares
   it with the composed first try's requested model, including an inherited pin.
   An explicit `promptCacheTtl` replaces the inherited lifetime, but the request
@@ -7170,14 +7220,15 @@ accepts its one-shot completion input over the transient sidecar, while Cursor
 self-completes by vendor polling. Antigravity uses the same disclosure/input
 shape but declares terminal stdin because the vendor rejects a plain pipe.
 
-**Typed capability probe, no stdout regex:** if the installed app-server lacks
-the auth methods it answers a JSON-RPC method-not-found; the runner maps that to
-the typed `device_auth_unsupported` result, so the daemon offers the legacy
-Terminal `browser_redirect` fallback (never an opaque argv error). The legacy
-Terminal flow is DEMOTED to this fallback: it still probes `codex login --help`,
-tees output so the operator sees the URL/one-time code, and persists a bounded
-ANSI-stripped tail so the daemon can disclose the real failure cause (e.g. the
-ChatGPT "Allow device code login" toggle being off).
+**Typed capability probe, no stdout regex:** JSON-RPC Method Not Found on a
+required login RPC maps to `device_auth_unsupported`. Invalid Request is an
+ambiguous sign-in failure with [inspection guidance](INTEGRATIONS.md#codex-app-server-compatibility),
+not a capability miss. The daemon offers the legacy Terminal
+`browser_redirect` handoff only on a confirmed Darwin engine. The handoff still
+probes `codex login --help`, shows the URL/one-time code, and records a bounded
+ANSI-stripped failure tail. The platform restriction is on the daemon opening
+Terminal; direct CLI and `client_pty` logins remain governed by their own
+platform/command support.
 
 **Transient login disclosure (event-store authority, INV-146 engine credentials):** the one-time
 `userCode` and every captured sign-in URL ride ONLY a transient
@@ -7374,13 +7425,15 @@ artifact readers. `accept_clean_patch` delivers through `verifyAndDeliver` and
 override. UI must not fake local accept/unblock state.
 
 The CLI resolves a run for `inspect` from any cwd: the project store, the user Ask
-store, then the run registry of an already-running daemon. Read-only lookups
-(`inspect` and the MCP status, inspect and result tools) never auto-start a daemon,
+and one-shot stores, then the run registry of an already-running daemon. Read-only
+lookups (`inspect` and the MCP status, inspect and result tools) never auto-start a daemon,
 so a typo'd id cannot launch one; `apply` is server-owned delivery and starts it
-like the acting paths (`agent`/`best-of`/`create`, `decision`). A local retained run
-is shown while the daemon is down, and its files say nothing about whether it is
-still running. Only the run registry's own 404 from a running daemon (the
-run-detail route's `http_404` problem) reports `no such run` (`run_not_found`), naming
+like the acting paths (`agent`/`best-of`/`create`, `decision`). A local hit never
+consults the daemon. Its artifacts can describe the deciding try but not the
+original route request or whether the run is still live. A nonlocal hit uses
+the route receipt, if valid, from the same run detail that located the artifacts.
+Only the run registry's own 404 (the run-detail route's `http_404` problem) from a
+running daemon reports `no such run` (`run_not_found`), naming
 the store that answered when it has an identity ([engine store identity](#engine-store-identity)).
 Other recognized outcomes keep typed codes: `invalid_argument` for a malformed id;
 `daemon_unavailable` when no daemon is reachable (runs from other projects were not
@@ -8433,9 +8486,10 @@ evidence or none (a Codex app-server turn ends with neither an exit code nor a
 signal); a signal kill and a cancelled completion carry none. It belongs to
 that try: the try's `poolAttempts` row carries it, and the terminal failure
 record carries `vendorFailure: { code, message, source }` of the LAST try of
-the attempt it speaks for (candidate lane: the first candidate, including an
-errored winner's arbitration record; read-only and plan lanes: the last
-attempt; budget and deep-scan terminals carry `null`), so a later try that
+the attempt it speaks for (candidate lane: the sole candidate or an errored
+winner's arbitration record; read-only and plan lanes: the last attempt; a lone
+deep-scan scout speaks for itself; several failed candidates or scouts and
+budget terminals carry `null`), so a later try that
 ended without evidence, crashed or was cancelled never speaks with an earlier
 try's cause. The forwarded code is OPAQUE evidence with no mapping table: no
 consumer branches on its value, it is never an input to retry, rotation,
@@ -8693,7 +8747,13 @@ the rapid-refill breaker `rapid_refill_breaker` → `capacity_exhausted` with a
 typed cause), the `compact_boundary` system frame → a compaction event, and the
 top-level typed `rate_limit_event` → the existing `rate_limit` signal (a routine
 `allowed` or `allowed_warning` heartbeat may carry independent measured quota
-windows but never arms rotation). Codex exec's
+windows but never arms rotation). The codex app-server's root-thread v2
+`item/completed` `contextCompaction` is only observed: a `status` event with a
+`compaction_completed` `context` and no token counts, so it never counts as
+agent progress. Only the turn that `turn/start` confirmed and the root turns
+starting after it are this run's; a resumed thread's earlier or unseen turn is
+not. A compaction still queued when the run ends is reported before the
+terminal. Codex exec's
 recorded oversized-input refusal remains separate: the app-server preserves
 RPC data and emits `request_refusal`, which reaches final failure as
 `input_too_large` with Unicode-scalar measurements and no quota reset. It stops
@@ -8919,15 +8979,15 @@ progress for the window means the vendor CLI is wedged — the stream is aborted
 (process-group kill) and the attempt fails with a typed message instead of
 parking the run in `running` forever. One closed typed policy resets the window
 for non-empty thinking/message deltas, tool calls/results, file or patch
-changes, plan progress, and completed context compaction. Starts, status/retry/
+changes, plan progress, and a completed compaction as a typed `context` event
+(`compaction_completed`; its start does not count). Starts, status/retry/
 reconnect/keepalive chatter, usage-only updates, transient errors, terminal
 frames, and unknown future event kinds stay observable but do not extend the
 lease. Waiting on a typed user interaction suspends the watchdog under the
 separate finite-or-disabled interaction policy, and so does the lane's own wait for a
 full journal (flow control under [Main thread and disk waits](#main-thread-and-disk-waits)).
-Long active runs therefore stay
-alive while they make real progress; a tool call that streams nothing for the
-whole window remains indistinguishable from a hang and is killed. An explicit
+A tool call that streams nothing for the whole window is indistinguishable from
+a hang and is killed. An explicit
 Stop reuses the timeout's bounded drain: from the attempt's next read after
 Stop, Ask, Agent and Plan read what the cancelled stream still reports and then
 close the source, both within one cleanup deadline, not one each. What they read
@@ -8978,9 +9038,15 @@ tool-error rollups are projections of the engine-owned
 that predate that artifact report `available: false` instead of recomputed
 guesses. Timeline projections include tool name, target/domain/path, error
 summary, severity, harness, attempt, and raw event reference, and are capped
-with an explicit truncation marker. A tool row whose `command_outcome` does not
+with an explicit truncation marker. With `includeTimelineFacts=true` on
+`GET /v2/runs/:id`, a harness row also carries the event type, tool status and
+exit code, and `context` kind its journal entry reports; other readers keep the
+earlier row shape. A tool row whose `command_outcome` does not
 report an observed exit is a warning, decided by that typed fact; so is the
-`command_outcome_refined` row that later names the same command.
+`command_outcome_refined` row that later names the same command. Such a row's
+facts carry no exit code, and a command's `ok` appears there only with an exit
+code, an `exited` outcome or `command_exit_observed` (Claude's Bash or PowerShell
+ended in the foreground: its task completed, or its synchronous result came).
 
 ## 8. Artifact Layout
 

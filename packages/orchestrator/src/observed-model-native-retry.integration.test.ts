@@ -209,6 +209,11 @@ for (const lane of ["ask", "agent"] as const) {
         expect(run.attempt.observed_model).toBe("GPT-5.5 High");
         expect(run.attempt.profile_id).toBe("work");
         expect(run.attempt.observed_model_catalog_match).toBeNull();
+        expect(run.attempt.last_native_model).toEqual({
+          submitted: "gpt-5.5-high",
+          observed: retryModel ?? null,
+          model_fallback: false,
+        });
       },
     );
   });

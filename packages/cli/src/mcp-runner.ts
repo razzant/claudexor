@@ -79,7 +79,10 @@ export function mcpSurfaceRunner(options: McpSurfaceRunnerOptions = {}) {
   return async (p: any, hooks?: SurfaceRunnerHooks) => {
     const beltContext = Boolean(options.delegationParentRunId);
     if (p?.mode === "__thread_history" || p?.mode === "__thread_prompt") {
-      const { mode, ...input } = p;
+      // History receipt negotiation is on the MCP result, not an HTTP query key.
+      const { mode, ...query } = p;
+      const { includeRouteReceipt: _receipt, ...historyInput } = query;
+      const input = mode === "__thread_history" ? historyInput : query;
       return threadHistoryQuery(input, mode === "__thread_prompt", beltContext, hooks?.signal);
     }
     if (typeof p?.mode === "string" && p.mode.startsWith("__upload_")) {

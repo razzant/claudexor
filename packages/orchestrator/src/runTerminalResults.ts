@@ -38,6 +38,7 @@ export function writeFailure(
     code?: RunFailureCode | null;
     safeMessage: string;
     harnessId?: string | null;
+    /** The failure's author only; a reference to inspect belongs in rawDetailRef. */
     attemptId?: string | null;
     rawDetailRef?: string;
     logRefs?: string[];
@@ -57,6 +58,7 @@ export function writeFailure(
     poolAttempts?: readonly PoolAttemptFailure[];
     /** Typed basis of a quota-admission refusal (#318); omitted otherwise. */
     quotaRefusal?: QuotaRefusal;
+    credentialReadiness?: RunFailure["credentialReadiness"];
     nextActions?: string[];
   },
 ): void {
@@ -75,6 +77,9 @@ export function writeFailure(
     code: failure.code ?? null,
     harnessId: failure.harnessId ?? null,
     attemptId: failure.attemptId ?? null,
+    // Every writer names an attempt only when it is the failure's author (a
+    // terminal over several failed attempts passes none), so the name is the proof.
+    ...(failure.attemptId ? { attemptIsAuthor: true } : {}),
     safeMessage: redactSecrets(failure.safeMessage),
     lastVendorError:
       failure.poolAttempts?.at(-1)?.lastVendorError ??
@@ -88,6 +93,7 @@ export function writeFailure(
     ...(failure.rawContextShortfall ? { rawContextShortfall: failure.rawContextShortfall } : {}),
     ...(failure.captureFailure ? { captureFailure: failure.captureFailure } : {}),
     ...(failure.quotaRefusal ? { quotaRefusal: failure.quotaRefusal } : {}),
+    ...(failure.credentialReadiness ? { credentialReadiness: failure.credentialReadiness } : {}),
     // Vendor failure text is a diagnostic derivative: masked like safeMessage (INV-146).
     vendorFailure: vendor && redactVendorFailure(vendor),
     poolAttempts: (failure.poolAttempts ?? []).map((row) => ({
@@ -157,6 +163,8 @@ export interface DeclaredFailure {
   quotaRefusal?: QuotaRefusal;
   rawContextShortfall?: RawContextShortfall;
   category?: RunFailure["category"];
+  credentialReadiness?: RunFailure["credentialReadiness"];
+  nextActions?: string[];
   code: RunFailureCode | null;
   resetsAt: string | null;
 }
@@ -201,7 +209,11 @@ export function declaredFailure(err: unknown): DeclaredFailure {
   const refusal = HarnessRequestRefusal.safeParse(record["requestRefusal"]);
   const quota = QuotaRefusal.safeParse(record["quotaRefusal"]);
   const shortfall = RawContextShortfall.safeParse(record["rawContextShortfall"]);
+  const readiness = RunFailure.shape.credentialReadiness.safeParse(record["credentialReadiness"]);
+  const actions = RunFailure.shape.nextActions.safeParse(record["nextActions"]);
   return {
+    ...(readiness.success && readiness.data ? { credentialReadiness: readiness.data } : {}),
+    ...(actions.success && actions.data.length ? { nextActions: actions.data } : {}),
     ...(typeof record["category"] === "string" && category.success
       ? { category: category.data }
       : {}),
@@ -440,9 +452,12 @@ export function failTerminally(
     requestRefusal: declared.requestRefusal,
     quotaRefusal: declared.quotaRefusal,
     rawContextShortfall: declared.rawContextShortfall,
+    credentialReadiness: declared.credentialReadiness,
     poolAttempts,
     nextActions: [
-      ...(budget?.nextActions ?? failureMeta.nextActions ?? ["Open diagnostics", "Retry the run"]),
+      ...(budget?.nextActions ??
+        failureMeta.nextActions ??
+        declared.nextActions ?? ["Open diagnostics", "Retry the run"]),
       ...(failureMeta.followUps ?? []),
     ],
   });

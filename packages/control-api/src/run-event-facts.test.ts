@@ -22,6 +22,7 @@ import {
   validateRunFactsInvariants,
 } from "@claudexor/schema";
 import { projectBulkJob } from "./bulk-worker.js";
+import { detailForReader } from "./run-card-facts.js";
 import { retainedRunEventFactsForTests } from "./run-event-facts.js";
 import { detailFor } from "./run-projection.js";
 import type { DaemonRunRecord } from "./run-record.js";
@@ -31,6 +32,7 @@ afterAll(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 const at = "2026-10-29T00:00:00.000Z";
+const TIMELINE_FACT_KEYS = ["harnessEventType", "toolStatus", "toolExitCode", "contextKind"];
 const receipt = {
   tryIndex: 0,
   attemptId: "a01",
@@ -189,13 +191,47 @@ function run(id: string) {
   };
 }
 
-/** The worker's detail job keeps folded facts; a projection outside any scope folds afresh. */
+/**
+ * The worker's detail job keeps folded facts; a projection outside any scope folds
+ * afresh. Each reader is compared with the fresh fold as that same reader reads it:
+ * with every opt-in every recorded fact, by default the released shape. Equivalent
+ * requests stay byte-identical in both lanes, and the projection itself gives an
+ * ordinary reader no harness row facts.
+ */
 async function bothLanes(record: DaemonRunRecord): Promise<ControlRunDetail> {
-  const kept = (await projectBulkJob(
-    { kind: "detail", input: { record, cursor: 7, pending: [], operator: null, children: [] } },
-    async () => null,
-  )) as string;
-  expect(kept).toBe(JSON.stringify(detailFor(record, [], 7)));
+  const keptAs = async (optIn: boolean) =>
+    (await projectBulkJob(
+      {
+        kind: "detail",
+        input: {
+          record,
+          cursor: 7,
+          pending: [],
+          operator: null,
+          children: [],
+          ...(optIn
+            ? { runDeadlineFacts: true, routeReceipt: true, includeTimelineFacts: true }
+            : {}),
+        },
+      },
+      async () => null,
+    )) as string;
+  // The opted-in read goes first, so the incremental fold after each append is the
+  // one compared with every recorded fact; the default read then reuses that fold.
+  const kept = await keptAs(true);
+  const fresh = detailFor(record, [], 7, null, [], { includeTimelineFacts: true });
+  expect(kept).toBe(JSON.stringify(fresh));
+  const released = await keptAs(false);
+  const ordinary = detailFor(record, [], 7);
+  expect(released).toBe(JSON.stringify(detailForReader(ordinary, false)));
+  // The same rows, each without the opted-in facts.
+  expect(ordinary.timeline).toEqual(
+    fresh.timeline.map((row) => {
+      const earlier: Record<string, unknown> = { ...row };
+      for (const key of TIMELINE_FACT_KEYS) delete earlier[key];
+      return earlier;
+    }),
+  );
   return ControlRunDetail.parse(JSON.parse(kept));
 }
 
@@ -224,6 +260,7 @@ describe("folded run event facts at the detail job", () => {
     );
     let d = await bothLanes(r.record);
     expect(d.timeline[0]?.title).toBe("106 earlier event(s) omitted from this projection");
+    expect(d.timeline.map((row) => row.harnessEventType)).toContain("message");
     expect(d.budget).toMatchObject({
       spendUsd: 0,
       estimated: false,

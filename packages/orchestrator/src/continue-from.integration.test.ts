@@ -20,7 +20,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HarnessAdapter, HarnessContinuityCapability } from "@claudexor/core";
+import {
+  CONTINUITY_IDENTITY_MISMATCH_CODE,
+  type HarnessAdapter,
+  type HarnessContinuityCapability,
+} from "@claudexor/core";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import {
   ConformanceReport,
@@ -1261,6 +1265,207 @@ describe("continueFrom model selection", () => {
       );
     },
   );
+  it.each([
+    { last: "m2", asks: "m1", gets: "m2", why: "the model its last try reported" },
+    { last: undefined, asks: "m2", gets: "m2", why: "no model its last try did not report" },
+    {
+      last: "m2",
+      asks: "m1",
+      gets: "m2",
+      legacy: true,
+      why: "the last try from its legacy receipt",
+    },
+    {
+      last: undefined,
+      asks: "m2",
+      gets: "m2",
+      legacy: true,
+      why: "no model from a silent last legacy try",
+    },
+    {
+      last: "m2",
+      asks: "m1",
+      gets: "m1",
+      nullHandoff: true,
+      why: "no legacy report over an explicit current null handoff",
+    },
+    {
+      last: undefined,
+      asks: "m2",
+      gets: "m1",
+      legacy: true,
+      single: true,
+      why: "a corroborated single legacy try",
+    },
+    {
+      last: undefined,
+      asks: "m2",
+      gets: "m2",
+      legacy: true,
+      single: true,
+      silent: true,
+      why: "no attested model from a capsule request alone",
+    },
+    {
+      last: undefined,
+      asks: "m2",
+      gets: "m2",
+      legacy: true,
+      noReceipt: true,
+      why: "no earlier model from an ambiguous legacy retry",
+    },
+  ])(
+    "inherits $why",
+    async ({ last, asks, gets, legacy, nullHandoff, single, silent, noReceipt }) => {
+      let f!: Fixture;
+      f = fixture(single ? ["a"] : ["a", "b"], function* (ctx) {
+        if (ctx.phase === "successor") return yield* finishing(ctx.emit, ctx.cwd, "sid-A");
+        seedSession(f.stores[ctx.profile]!, "sid-A");
+        yield ctx.emit({
+          type: "started",
+          ...(ctx.nth === 1 && !silent
+            ? { observed_model: "m1" }
+            : last
+              ? { observed_model: last }
+              : {}),
+          payload: { native_session_id: "sid-A" },
+        });
+        writeFileSync(join(ctx.cwd, `part-${ctx.nth}.txt`), "work\n");
+        yield ctx.emit({ type: "file_change", payload: { path: `part-${ctx.nth}.txt` } });
+        yield* limit(ctx.emit);
+      });
+      const { pred } = await chain(f, {
+        successor: { models: { fake: asks } },
+        inheritModel: true,
+        between: (runDir) => {
+          const path = join(runDir, "final", "telemetry.yaml");
+          const store = new ArtifactStore(f.root);
+          const telemetry = RunTelemetry.parse(store.readYaml(path));
+          expect(telemetry.attempts).toMatchObject([
+            {
+              observed_model: silent ? null : "m1",
+              last_native_model: { observed: single && !silent ? "m1" : (last ?? null) },
+            },
+          ]);
+          expect(f.spawns.filter((spawn) => spawn.phase === "predecessor")).toHaveLength(
+            single ? 1 : 2,
+          );
+          if (!legacy && !nullHandoff) return;
+          const attempts = telemetry.attempts.map(({ last_native_model: _, ...old }) =>
+            nullHandoff ? { ...old, last_native_model: null } : old,
+          );
+          store.writeYaml(path, { ...telemetry, attempts });
+          if (noReceipt) {
+            const log = join(runDir, "events.jsonl");
+            const lines = readFileSync(log, "utf8").trimEnd().split("\n");
+            const kept = lines.filter(
+              (line) => (JSON.parse(line) as RunEvent).type !== "run.continuity",
+            );
+            expect(kept.length).toBeLessThan(lines.length);
+            writeFileSync(log, kept.join("\n") + "\n");
+          }
+        },
+      });
+      expect(pred.result.lifecycle).not.toBe("succeeded");
+      expect(f.spawns.find((s) => s.phase === "successor")!.model).toBe(gets);
+    },
+  );
+  it.each(["reported", "silent", "ambiguous", "late", "revoked", "unstarted", "explicit"] as const)(
+    "inherits only the deciding model from a receipt-less legacy retry (%s)",
+    async (report) => {
+      let f!: Fixture;
+      f = fixture(["a"], function* (ctx) {
+        if (ctx.phase === "successor") return yield* finishing(ctx.emit, ctx.cwd, "sid-A");
+        yield ctx.emit({
+          type: "started",
+          payload: { native_session_id: "sid-A" },
+          ...(ctx.nth === 1 ? { observed_model: "m1" } : {}),
+        });
+        if (ctx.nth === 1) {
+          yield ctx.emit({
+            type: "error",
+            error: "connection reset",
+            transient: { kind: "network", retry_delay_ms: 0 },
+          });
+        } else {
+          seedSession(f.stores[ctx.profile]!, "sid-A");
+          writeFileSync(join(ctx.cwd, "part1.txt"), "retry work\n");
+          yield ctx.emit({ type: "file_change", payload: { path: "part1.txt" } });
+          const model = ["silent", "late"].includes(report) ? {} : { observed_model: "m2" };
+          yield ctx.emit({
+            type: "message",
+            text: "This process answered.",
+            final: true,
+            ...model,
+          });
+          if (report === "ambiguous") yield ctx.emit({ type: "status", observed_model: "m1" });
+        }
+        yield ctx.emit({ type: "completed" });
+      });
+      const { pred, succ } = await chain(f, {
+        successor: { models: { fake: "m1" } },
+        inheritModel: report !== "explicit",
+        between: (runDir) => {
+          const path = join(runDir, "final", "telemetry.yaml");
+          const store = new ArtifactStore(f.root);
+          const telemetry = RunTelemetry.parse(store.readYaml(path));
+          expect(telemetry.attempts[0]?.observed_model).toBe("m1");
+          const attempts = telemetry.attempts.map(({ last_native_model: _, ...old }) => old);
+          store.writeYaml(path, { ...telemetry, attempts });
+          const log = join(runDir, "events.jsonl");
+          const events = readFileSync(log, "utf8")
+            .trimEnd()
+            .split("\n")
+            .map((line) => JSON.parse(line) as RunEvent);
+          expect(events.filter((row) => row.type === "run.continuity")).toHaveLength(0);
+          const starts = events.filter(
+            (row) => row.type === "harness.event" && row.payload["type"] === "started",
+          );
+          expect(starts).toHaveLength(2);
+          expect(starts.map((row) => row.payload["payload"])).toMatchObject([
+            { native_session_id: "sid-A" },
+            { native_session_id: "sid-A" },
+          ]);
+          expect(starts[0]!.payload["session_id"]).not.toBe(starts[1]!.payload["session_id"]);
+          if (["late", "revoked", "unstarted"].includes(report)) {
+            const completion = events.findIndex((row) => row.type === "harness.completed");
+            expect(completion).toBeGreaterThan(events.indexOf(starts[1]!));
+            const next = events[completion]!;
+            const attemptId = starts[1]!.payload["attempt_id"];
+            const sessionId = starts[1]!.payload["session_id"];
+            const rejected: RunEvent =
+              report === "unstarted"
+                ? { ...next, type: "harness.started", payload: { attempt_id: attemptId, retry: 2 } }
+                : {
+                    ...next,
+                    type: "harness.event",
+                    payload: {
+                      attempt_id: attemptId,
+                      session_id: sessionId,
+                      ...(report === "revoked"
+                        ? { type: "error", payload: { code: CONTINUITY_IDENTITY_MISMATCH_CODE } }
+                        : { type: "status", observed_model: "m2" }),
+                    },
+                  };
+            events.splice(completion, 0, rejected);
+            const firstSeq = events[0]!.seq ?? 1;
+            writeFileSync(
+              log,
+              events
+                .map((row, index) => JSON.stringify({ ...row, seq: firstSeq + index }))
+                .join("\n") + "\n",
+            );
+          }
+        },
+      });
+      expect(pred.result.lifecycle, pred.result.summary).toBe("succeeded");
+      expect(succ.result.lifecycle, succ.result.summary).toBe("succeeded");
+      expect(f.spawns.find((spawn) => spawn.phase === "successor")!.model).toBe(
+        report === "reported" ? "m2" : "m1",
+      );
+    },
+  );
+
   it.each(["auto", "packet"] as const)(
     "pins the attested model across settings drift (%s)",
     async (preference) => {

@@ -6,6 +6,7 @@ import {
   ControlRunStartRequest,
   RunExecution,
   ControlThreadTurnResponse,
+  strictModelViolation,
 } from "@claudexor/schema";
 import type { ResourceAttachmentRef, TurnEnqueueProblem } from "@claudexor/schema";
 import type { DaemonFacadeClient, DaemonRunRecord } from "./daemon-server.js";
@@ -291,22 +292,16 @@ export function handleThreadTurnCreate(
       // command params, so Retry, Run Again, continuation, /produced and
       // revert read the same caller-owned address the process actually used.
       const delegatedExecution = delegatedThreadExecution(thread.workspace, mode, body.execution);
-      // Sticky routing inheritance (thin gateway — pure DTO passthrough, the
-      // engine's orderPool/resolveCandidateAdapters owns all ordering): pool/
-      // primary precedence is per-turn body > thread sticky > omit (engine then
-      // auto-pools doctor-OK defaults plus exact-profile-ready account rows / falls back to config primary).
-      // The pool THIS turn routes/races over: a per-turn override, else the
-      // thread's sticky pool, else omit.
+      // Sticky routing (pure DTO passthrough; the engine owns all ordering): pool and
+      // primary come from the turn body, else the thread's sticky value, else omit
+      // (the engine then auto-pools ready defaults / falls back to config primary).
       const turnPool = Array.isArray(body["harnesses"])
         ? (body["harnesses"] as string[])
         : thread.eligible_harnesses && thread.eligible_harnesses.length > 0
           ? thread.eligible_harnesses
           : undefined;
-      // Inherit the sticky primary ONLY when it stays valid in that pool. If the
-      // pool (per-turn OR the inherited thread pool) does not contain the primary
-      // — e.g. the user dropped the primary harness from the pool via the "⋯"
-      // chips — drop the bias rather than drag it along; the engine would
-      // otherwise reject the turn with "primary not in pool".
+      // Inherit the sticky primary ONLY while that pool still contains it (the user
+      // may have dropped it via the "⋯" chips); the engine would refuse it otherwise.
       const inheritPrimary =
         body["primaryHarness"] === undefined &&
         thread.primary_harness &&
@@ -321,6 +316,13 @@ export function handleThreadTurnCreate(
         answersPlanRunId: _answersPlanRunIdConsumed,
         ...runStartBody
       } = body;
+      // A strict turn names its own harness and model in the SUBMITTED body, as POST
+      // /v2/runs requires: checked before sticky defaults could fill them in.
+      const submittedStrictViolation = strictModelViolation(
+        runStartBody as Parameters<typeof strictModelViolation>[0],
+      );
+      if (submittedStrictViolation)
+        throw Object.assign(new Error(submittedStrictViolation), { status: 400 });
       const params = ctx.normalizeStart(
         ControlRunStartRequest.parse({
           ...runStartBody,
@@ -370,12 +372,9 @@ export function handleThreadTurnCreate(
         idempotency,
       })) as { id: string };
       createdTurnId = turn.id;
-      // Preflight AFTER the turn exists (W19/INV-093): a browser/requirements
-      // refusal now has a turnId to land on, so the outer catch persists it via
-      // setTurnEnqueueError and the app renders an inline refusal card instead
-      // of raw JSON with no turn to attach to.
-      // The accepted turn already holds its resolved refs (#249): its own dispatch
-      // reads them as that holder, so a release during this await never refuses it.
+      // Preflight AFTER the turn exists (W19/INV-093): a refusal lands on the turn
+      // (setTurnEnqueueError, an inline card), not in raw JSON with no turn. The
+      // turn already holds its refs (#249), so a release meanwhile never refuses it.
       await (ctx.preflightThreadRunRequirements ?? ctx.preflightRunRequirements)?.(params, {
         owner: "turn",
         id: turn.id,

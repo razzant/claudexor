@@ -263,7 +263,7 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
   valueFlag(
     "processing",
     `<${ProcessingPreference.options.join("|")}>`,
-    "Advisory processing preference; fallback never introduces Fast or Ultrafast.",
+    "Advisory processing preference; fallback never adds Ultrafast, and only Codex Ultrafast may fall back to Fast.",
   ),
   valueFlag(
     "prompt-cache-ttl",
@@ -397,6 +397,7 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
     "include-final-messages",
     "inspect: include the recorded final-messages document reference",
   ),
+  booleanFlag("include-route-receipt", "thread history: include the deciding route receipt"),
   booleanFlag(
     "purge-trashed-threads",
     "project remove: also purge the project's threads already in the trash",

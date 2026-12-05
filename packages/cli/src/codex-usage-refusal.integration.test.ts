@@ -17,7 +17,9 @@ import { QuotaRegistry, createAccountEvidence } from "@claudexor/daemon";
 import { Orchestrator } from "@claudexor/orchestrator";
 import { reviewCandidate } from "@claudexor/review";
 import {
+  CONTROL_CAPABILITIES_HEADER,
   CONTROL_PROTOCOL_MAJOR,
+  CONTROL_ROUTE_RECEIPT_HEADER,
   ConformanceReport,
   CredentialProfile,
   GlobalConfig,
@@ -919,7 +921,22 @@ describe("a Codex failure's own cause reaches the run's readers (#633, #635, #62
   const wireStep =
     "Read the vendor's own failure record (codex_app_server: serverOverloaded) before retrying";
 
-  /** GET /v2/runs/:id from the real control API over the run's own record. */
+  /**
+   * A default reader keeps the released 6.2.0 failure shape: no authorship marker and
+   * no credential readiness (`X-Claudexor-Route-Receipt` absent). The cause it carries
+   * is unchanged.
+   */
+  const released = (failure: RunFailure | null) => {
+    if (!failure) return failure;
+    const { attemptIsAuthor: _author, credentialReadiness: _readiness, ...rest } = failure;
+    return rest;
+  };
+
+  /**
+   * GET /v2/runs/:id from the real control API over the run's own record: once as a
+   * default reader, once with the opt-ins the MCP run tools send (`controlApiFetch`),
+   * which the status and result projections then read as they do in production.
+   */
   async function readers(run: Run, root: string) {
     const record = {
       id: "job-reader",
@@ -942,19 +959,28 @@ describe("a Codex failure's own cause reaches the run's readers (#633, #635, #62
       },
     } as unknown as ConstructorParameters<typeof DaemonControlApiServer>[0]);
     const { host, port } = await server.start();
-    try {
+    const read = async (optIn: Record<string, string>) => {
       const response = await fetch(`http://${host}:${port}/v2/runs/${run.result.runId}`, {
         headers: {
           Authorization: "Bearer fixture-token",
           "X-Claudexor-Protocol-Major": String(CONTROL_PROTOCOL_MAJOR),
+          ...optIn,
         },
       });
       expect(response.status).toBe(200);
-      const detail = (await response.json()) as Record<string, unknown>;
+      return (await response.json()) as Record<string, unknown>;
+    };
+    try {
+      const detail = await read({});
+      const receipt = await read({
+        [CONTROL_CAPABILITIES_HEADER]: "1",
+        [CONTROL_ROUTE_RECEIPT_HEADER]: "1",
+      });
       return {
         detail,
-        status: projectRecoveryRunDetail("__run_status", run.result.runId, detail),
-        result: projectRecoveryRunDetail("__run_result", run.result.runId, detail),
+        receipt,
+        status: projectRecoveryRunDetail("__run_status", run.result.runId, receipt),
+        result: projectRecoveryRunDetail("__run_result", run.result.runId, receipt),
       };
     } finally {
       await server.stop();
@@ -975,7 +1001,9 @@ describe("a Codex failure's own cause reaches the run's readers (#633, #635, #62
     expect(run.result.summary.split("\n")[0]).toBe(lead);
     expect(run.failure!.nextActions[0]).toBe(wireStep);
     const read = await readers(run, f.root);
-    for (const failure of [read.detail["failure"], read.status["failure"], read.result["failure"]])
+    expect(run.failure!.attemptIsAuthor).toBe(true);
+    expect(read.detail["failure"]).toEqual(released(run.failure));
+    for (const failure of [read.receipt["failure"], read.status["failure"], read.result["failure"]])
       expect(failure).toEqual(run.failure);
     const summary = read.detail["summary"] as Record<string, unknown>;
     expect(String(summary["error"]).split("\n")[0]).toBe(lead);
@@ -1096,7 +1124,9 @@ describe("a Codex failure's own cause reaches the run's readers (#633, #635, #62
     expect(run.failure!.safeMessage.split("\n")[0]).toContain(cause);
     expect(run.result.summary.split("\n")[0]).toContain(cause);
     const read = await readers(run, f.root);
-    for (const failure of [read.detail["failure"], read.status["failure"], read.result["failure"]])
+    expect(run.failure!.attemptIsAuthor).toBe(true);
+    expect(read.detail["failure"]).toEqual(released(run.failure));
+    for (const failure of [read.receipt["failure"], read.status["failure"], read.result["failure"]])
       expect(failure).toEqual(run.failure);
     const summary = read.detail["summary"] as Record<string, unknown>;
     expect(String(summary["error"]).split("\n")[0]).toContain(cause);

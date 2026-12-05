@@ -88,7 +88,7 @@ struct AuthSheetJobPanel: View {
                 // a dead end — a first-class button STARTS the Terminal sign-in.
                 if deviceAuthFallback == .terminalLogin {
                     VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                        Text("This codex build does not support in-app device-code sign-in. Use the Terminal sign-in instead.")
+                        Text("The Terminal sign-in opens a window on the engine host.")
                             .font(.caption).foregroundStyle(.secondary)
                         Button(action: startTerminalFallback) {
                             Label("Open Terminal sign-in", systemImage: "terminal")

@@ -1,13 +1,54 @@
 import {
   ControlPrimaryOutput,
+  type ControlRouteInfo,
+  readDecidingRoute,
+  ControlRouteControl,
   CouncilProjection,
   FinalMessagesOutcome,
   RunFailure,
   type ControlPrimaryOutput as ControlPrimaryOutputType,
   type DecisionRecord,
   type RunFailure as RunFailureType,
+  type RunTelemetry,
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
+
+/** Use the server's run-level receipt, not an independently selected attempt. */
+export function projectRunRoute(detail: Record<string, unknown> | null): ControlRouteInfo | null {
+  const summary = detail?.["summary"] as Record<string, unknown> | undefined;
+  return readDecidingRoute(summary?.["route"]);
+}
+
+/** Carry the already projected attempt access receipts, not a second access policy. */
+export function projectRunRouteControls(detail: Record<string, unknown> | null) {
+  const summary = detail?.["summary"] as Record<string, unknown> | undefined;
+  return ControlRouteControl.array().safeParse(summary?.["routeControls"]).data;
+}
+
+export function projectInspectToolDiagnostics(telemetry: RunTelemetry | null) {
+  const records = telemetry
+    ? telemetry.attempts.flatMap((a) =>
+        a.tool_errors
+          .filter((e) => !e.recovered)
+          .map((e) => ({
+            blocking:
+              (a.outcome.status === "blocked" || a.outcome.status === "failed") &&
+              !(e.kind === "web" && !a.web.required),
+            attemptId: a.attempt_id,
+            tool: e.tool,
+            target: e.target ?? undefined,
+            summary: e.summary,
+          })),
+      )
+    : [];
+  const toolErrors = records
+    .filter((record) => record.blocking)
+    .map(({ attemptId, tool, target, summary }) => ({ attemptId, tool, target, summary }));
+  const toolWarnings = records
+    .filter((record) => !record.blocking)
+    .map(({ attemptId, tool, target, summary }) => ({ attemptId, tool, target, summary }));
+  return { toolErrors, toolWarnings };
+}
 
 export type PrimaryOutputPresentation = Pick<ControlPrimaryOutputType, "kind" | "path" | "text"> & {
   truncated?: boolean;

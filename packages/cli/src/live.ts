@@ -270,7 +270,11 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
 
 // SSOT: the negotiated major lives in the schema; the re-export keeps the
 // existing CLI/MCP/ACP import path stable.
-import { CONTROL_CAPABILITIES_HEADER, CONTROL_PROTOCOL_MAJOR } from "@claudexor/schema";
+import {
+  CONTROL_CAPABILITIES_HEADER,
+  CONTROL_PROTOCOL_MAJOR,
+  CONTROL_ROUTE_RECEIPT_HEADER,
+} from "@claudexor/schema";
 export { CONTROL_PROTOCOL_MAJOR };
 
 /** One control-plane transport boundary for CLI, MCP and ACP projections.
@@ -294,6 +298,7 @@ export function controlApiFetch(
     // This client reads run-deadline/1 facts: the exact deadline reason and an
     // inherited deadline (its handshake also lists capabilities).
     headers.set(CONTROL_CAPABILITIES_HEADER, "1");
+    headers.set(CONTROL_ROUTE_RECEIPT_HEADER, "1");
   }
   if (
     (init.method ?? "GET").toUpperCase() === "POST" &&

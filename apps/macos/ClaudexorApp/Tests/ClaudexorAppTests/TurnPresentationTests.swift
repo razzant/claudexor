@@ -361,15 +361,15 @@ import ClaudexorKit
         #expect(HarnessFamily.copilot.apiKeyAuthReadinessRequest == apiKey)
     }
 
-    @Test func serverOwnedJobTargetWinsWithoutTreatingDefaultAsMissing() {
-        let profileJob = fallbackJob(
+    @Test func serverOwnedJobTargetWinsWithoutTreatingDefaultAsMissing() throws {
+        let profileJob = try fallbackJob(
             harness: .codex, state: .notSupported,
             errorCode: .deviceAuthUnsupported, profileId: "work")
         #expect(AuthSheetPresentation.setupTarget(
             requestedProfileId: "other", job: profileJob, bootstrapProfileId: "codex-default"
         ) == .init(profileId: "work", differsFromRequested: true))
 
-        let defaultJob = fallbackJob(
+        let defaultJob = try fallbackJob(
             harness: .codex, state: .notSupported,
             errorCode: .deviceAuthUnsupported, profileId: nil)
         #expect(AuthSheetPresentation.setupTarget(
@@ -384,8 +384,8 @@ import ClaudexorKit
     /// sugar — the engine may resolve the job onto the `<harness>-default` row
     /// and report that id. The sheet FOLLOWS the resolution (verification and
     /// controls target the row), and it is not presented as a target mismatch.
-    @Test func bootstrapLoginResolvesOntoItsRowWithoutAMismatch() {
-        let resolvedJob = fallbackJob(
+    @Test func bootstrapLoginResolvesOntoItsRowWithoutAMismatch() throws {
+        let resolvedJob = try fallbackJob(
             harness: .cursor, state: .notSupported,
             errorCode: .deviceAuthUnsupported, profileId: "cursor-default")
         #expect(AuthSheetPresentation.setupTarget(
@@ -393,7 +393,7 @@ import ClaudexorKit
         ) == .init(profileId: "cursor-default", differsFromRequested: false))
         // A claude/codex bootstrap keeps the default-store job (null target) —
         // still the requested flow, never a mismatch.
-        let defaultJob = fallbackJob(
+        let defaultJob = try fallbackJob(
             harness: .codex, state: .notSupported,
             errorCode: .deviceAuthUnsupported, profileId: nil)
         #expect(AuthSheetPresentation.setupTarget(
@@ -405,8 +405,8 @@ import ClaudexorKit
     /// (nil target) that adopts an active login of someone else's NAMED row
     /// keeps the disclosure — only the family's own bootstrap resolution and
     /// jobs this sheet created itself are silent.
-    @Test func familySheetDisclosesAForeignNamedRowsLoginButNotItsOwn() {
-        let foreignJob = fallbackJob(
+    @Test func familySheetDisclosesAForeignNamedRowsLoginButNotItsOwn() throws {
+        let foreignJob = try fallbackJob(
             harness: .claude, state: .notSupported,
             errorCode: .deviceAuthUnsupported, profileId: "work")
         // Adopted from the server, not created here: the ownership note stays.
@@ -469,8 +469,8 @@ import ClaudexorKit
     // typed code `device_auth_unsupported` on the native-command receipt.
     private func fallbackJob(
         harness: SetupHarness, state: SetupJobState, errorCode: SetupNativeCommandErrorCode?,
-        profileId: String? = nil
-    ) -> SetupJob {
+        profileId: String? = nil, enginePlatform: String? = "darwin"
+    ) throws -> SetupJob {
         let receipt: SetupNativeCommandReceipt? = errorCode.map {
             SetupNativeCommandReceipt(
                 executionId: "exec-1", commandDigest: String(repeating: "a", count: 64),
@@ -478,30 +478,47 @@ import ClaudexorKit
                 commandStarted: false, exitCode: nil, signal: nil, errorCode: $0,
                 finishedAt: "2026-07-23T00:00:00Z")
         }
+        let execution = try enginePlatform.map { platform in
+            try JSONDecoder().decode(SetupExecutionEvidence.self, from: Data("""
+                {"executionId":"exec-1","commandDigest":"\(String(repeating: "a", count: 64))",
+                "manifestDigest":"\(String(repeating: "b", count: 64))","observedAt":"2026-07-23T00:00:00Z",
+                "processGroup":{"schemaVersion":1,"pgid":42,"leader":{"status":"known","pid":42,
+                "platform":"\(platform)","source":"\(platform == "darwin" ? "proc_pidinfo" : "procfs_stat")",
+                "startToken":"fixture-start","processGroupId":42}}}
+                """.utf8))
+        }
         return SetupJob(
             jobId: "j", harness: harness, action: .login, state: state, phase: .completed,
             outcome: SetupJobOutcome(reason: state == .notSupported ? .notSupported : .commandFailed),
-            message: "m", createdAt: "2026-07-23T00:00:00Z", nativeCommand: receipt,
+            message: "m", createdAt: "2026-07-23T00:00:00Z", execution: execution, nativeCommand: receipt,
             profileId: profileId)
     }
 
-    @Test func deviceAuthUnsupportedExposesTheTerminalFallbackAction() {
-        let job = fallbackJob(harness: .codex, state: .notSupported, errorCode: .deviceAuthUnsupported)
+    @Test func deviceAuthUnsupportedExposesTheTerminalFallbackAction() throws {
+        let job = try fallbackJob(harness: .codex, state: .notSupported, errorCode: .deviceAuthUnsupported)
         // Not a dead-end label: the state yields a first-class native action.
         #expect(AuthSheetPresentation.deviceAuthFallback(job: job) == .terminalLogin)
     }
 
-    @Test func notSupportedWithoutTheTypedCodeHasNoFallbackAction() {
+    @Test func deviceAuthFallbackRequiresKnownDarwinEngine() throws {
+        for platform in ["linux", nil] {
+            let job = try fallbackJob(harness: .codex, state: .notSupported,
+                                      errorCode: .deviceAuthUnsupported, enginePlatform: platform)
+            #expect(AuthSheetPresentation.deviceAuthFallback(job: job) == nil)
+        }
+    }
+
+    @Test func notSupportedWithoutTheTypedCodeHasNoFallbackAction() throws {
         // e.g. vendor not installed — no device_auth_unsupported receipt, so the
         // Terminal-fallback action is not claimed.
-        let job = fallbackJob(harness: .codex, state: .notSupported, errorCode: nil)
+        let job = try fallbackJob(harness: .codex, state: .notSupported, errorCode: nil)
         #expect(AuthSheetPresentation.deviceAuthFallback(job: job) == nil)
     }
 
-    @Test func deviceAuthFallbackIsCodexOnlyAndNotSupportedOnly() {
+    @Test func deviceAuthFallbackIsCodexOnlyAndNotSupportedOnly() throws {
         #expect(AuthSheetPresentation.deviceAuthFallback(
-            job: fallbackJob(harness: .claude, state: .notSupported, errorCode: .deviceAuthUnsupported)) == nil)
+            job: try fallbackJob(harness: .claude, state: .notSupported, errorCode: .deviceAuthUnsupported)) == nil)
         #expect(AuthSheetPresentation.deviceAuthFallback(
-            job: fallbackJob(harness: .codex, state: .failed, errorCode: .deviceAuthUnsupported)) == nil)
+            job: try fallbackJob(harness: .codex, state: .failed, errorCode: .deviceAuthUnsupported)) == nil)
     }
 }

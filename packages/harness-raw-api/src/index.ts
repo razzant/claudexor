@@ -452,12 +452,12 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
         }
         const json = await res.json();
         const parsed = measureWork("run.stream", () => parseChatCompletion(json), id);
+        const { provider_cost: providerCost, ...tokenUsage } = parsed.usage;
         const usage = {
-          input_tokens: parsed.usage.input_tokens,
-          output_tokens: parsed.usage.output_tokens,
-          ...(providerUsageCostUnit === "usd" && parsed.usage.provider_cost !== undefined
+          ...tokenUsage,
+          ...(providerUsageCostUnit === "usd" && providerCost !== undefined
             ? {
-                cost_usd: parsed.usage.provider_cost,
+                cost_usd: providerCost,
                 ...(spec.processing
                   ? {
                       cost_basis: {

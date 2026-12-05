@@ -32,6 +32,7 @@ import { isAgyProfileKeychainUnsafe, prepareAgyProfileKeychain } from "./keychai
 import {
   AGY_BIN,
   agyChildHome,
+  agyProfileLoginIdentity,
   defaultAgyModelProbe,
   probeAgyCredentialProfile,
   resolveAgyProfileRoute,
@@ -419,7 +420,9 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
 
     // INV-135: pinned routing is admitted by THIS probe (there is no default
     // store for the harness doctor to credit).
-    async probeCredentialProfile(profile, abortSignal) {
+    credentialProfileIdentity: agyProfileLoginIdentity,
+    recentAskReadinessMaxAgeMs: 90_000,
+    async probeCredentialProfile(profile, abortSignal, options) {
       // The signal must reach the live probe: dropping it left an aborted
       // doctor sweep waiting out the probe's own 30s timeout.
       return probeAgyCredentialProfile(
@@ -427,6 +430,7 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
         {
           runModelProbe: defaultAgyModelProbe,
           prepareProfileKeychain: (home) => prepareProfileKeychain(home),
+          onLocalTimeout: options?.onLocalTimeout,
         },
         abortSignal,
       );

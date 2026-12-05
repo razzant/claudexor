@@ -4,15 +4,15 @@ An account that cannot serve a requested Codex model is demoted for that model.
 Other models, account enablement, quota and authentication retain their existing
 rules. Each model operation still sends inference at most once.
 
-Selection's raw login readiness, which run start shares, may reuse a dated
-positive probe for the same profile, `auth.json` and `config.toml` file versions, known credential generation
-and observed program identity. Its age starts at the physical probe, uses the
-positive doctor TTL (`CLAUDEXOR_DOCTOR_TTL_MS`, default 90 seconds), and never
-renews on a hit. Negative, unknown, failed, undated or stale results always
-probe again, drop the remembered positive, and outrank a success from an
-older probe that answers after them. This admission owner is separate from the display cache; quota
-and revocation overlays remain live, including on a hit. The existing strict
-pin and `last_positive_after_timeout` distinction is unchanged.
+Selection's raw login readiness, shared with run start, may reuse a dated
+positive on the same exact profile, adapter-reported store versions, credential
+generation and observed program. A hit never renews the physical date (the
+positive doctor TTL defaults to 90 seconds). Display facts are separate and
+live quota and revocation still apply. Antigravity always probes physically;
+its one ordinary Auto Ask handoff after a confirmed local timeout follows the
+[INV-135 pool rule](ARCHITECTURE.md#credential-profiles-inv-135-unified-account-model).
+It does not give a stale admission to raw model calls, reviews or strict pins,
+refresh a prior sign-in, or prove quota or billing entitlement.
 
 Concurrent identical login probes and catalog HTTP reads share only raw I/O.
 Unknown or different identities never join and never cancel each other. After

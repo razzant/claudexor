@@ -277,6 +277,12 @@ never proves that no process ran. The run summary projects them as `routeControl
 `web retrieval` (naming `(page)` or `(search results)` for a verified result, and
 `none` when completed web tools retrieved nothing) and `web scope` lines. See the
 [route controls receipt](ARCHITECTURE.md#route-controls-receipt).
+Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
+account-readiness fields in HTTP run summaries, run detail and thread reads.
+The default wire shape remains readable by 6.2.0 clients. External MCP clients
+can request the enriched structured result with `includeRouteReceipt: true` on
+`claudexor_run_result`; the ordinary tools can display it as text.
+
 `claudexor inspect <run_id> --json`
 projects the run artifacts: output-ready state, the task contract, the
 engine-owned telemetry (web evidence, token usage, the auth route receipt,
@@ -510,7 +516,20 @@ none — never a fake 0), the optional normalized `inputTokenUsage` object
 (complete input total, cache reads, cache writes; each null when unknown, absent
 on older runs), `outputConformance`, and `authRoute`
 ({requested, effective, source, reason, modelMismatch}) so embedders act on
-typed truth instead of parsing prose.
+typed facts. `summary.route` (`route` in CLI terminal and `inspect --json`)
+separates the requested harness/model from `adapterHandoff`, `submittedModel`
+(and `submittedNativeModel` when an effort carrier prepared another id) and
+`observedModel` on the deciding try. `harnessFallback`/`fallbackFromHarness`
+record whether the deciding handoff replaced another harness and, when it did,
+name that immediate predecessor. It need not be the original request; a race
+winner is no substitution. `modelFallback` is null when the catalog cannot prove
+an override's model differs, while `fallbackFromModel` still names it. Neither
+is a vendor alias or `modelMismatch` on `authRoute`. A handoff says the adapter was
+called, not that its CLI started or a vendor accepted the request; `verified` means the stream
+reported a model. Unknown facts stay null or absent.
+If `runControlKeys` from `GET /v2/agent-capabilities` includes `strictModel`,
+use `strictModel: true` on a run or thread turn with one explicit harness and
+model to prohibit engine substitutions. Do not retry without it when required.
 
 ## Daemon And Control API
 
@@ -755,12 +774,13 @@ explicit cancel or the deadline timeout signals it. Codex login defaults to
 typed device-code over the official codex app-server with NO Terminal (D-17): a
 one-time code plus verification URL are surfaced on the job snapshot (and the
 CLI/AuthSheet render them inline), and the daemon waits for the app-server's
-completion. The request `loginFlow` selects the secondary app-server
-browser-callback flow or the legacy Terminal localhost-callback
-(`--browser-redirect` on the CLI, codex only). If the installed app-server lacks
-the typed auth methods the daemon returns a typed `not_supported` outcome
-(offer the Terminal `--browser-redirect` fallback) — never a silent fallback,
-never stdout parsing. The one-time code is a transient disclosure: it rides the
+completion. The request `loginFlow` selects the secondary app-server browser
+callback or the legacy localhost callback (`--browser-redirect` on the CLI,
+Codex only). Missing auth methods return typed `not_supported` with Inspect/Update
+guidance for the selected engine binary. Offer the daemon's legacy Terminal
+handoff only when the engine host is confirmed Darwin; that limitation does not
+forbid an otherwise supported direct CLI or `client_pty` login. There is no
+silent fallback or stdout parsing of a capability miss. The one-time code rides the
 job snapshot/SSE overlay only and is never journaled, logged, or persisted. The
 isolation instruction still applies — complete the link in a private window or a
 profile signed into no other OpenAI account, because an in-browser account
@@ -801,16 +821,27 @@ null `runFacts`. Older receipts lacking presentation use the artifact/failure
 fallback.
 
 For opted-in reads, cache the serving daemon's valid `GET /v2/operations` catalog.
-Add `?includeFinalMessages=true` only if `get:runs.id` advertises it. If catalog
+Add `?includeFinalMessages=true` or `?includeTimelineFacts=true` only if
+`get:runs.id` advertises it. If catalog
 discovery fails, use the plain GET and retry discovery on the next opt-in.
 For a [recorded document](ARCHITECTURE.md#final-messages),
 use its `path` in `GET /v2/runs/:id/artifacts/<path>`. Before parsing the
-download, check its size and SHA-256 against the pointer.
+download, check its size and SHA-256 against the pointer. Timeline facts add
+`harnessEventType`, `toolStatus`, `toolExitCode` and `contextKind` to harness
+rows, each only when the journal reports it; a command whose exit was not
+observed shows neither `ok` nor an exit code. Count call outcomes on
+`tool_result` rows: a `file_change` row can repeat one per changed path.
 
 Each failed try can carry `vendorFailure` as `{code, message, source}`, even
 without an OS exit code. Code or message can be null. A null or absent record
 means no typed vendor evidence. The run's `summary.failure` describes the last
 try of the named attempt, and `poolAttempts` retains each try's own evidence.
+A failure names `attemptId` only for the attempt whose failure it states,
+with `attemptIsAuthor: true` (route-receipt readers only). When several race
+candidates or scan scouts failed, it names none; `rawDetailRef`, `eventRefs`
+and `poolAttempts` keep each one inspectable. A record without the field
+predates it: bind its `attemptId` to the route only when it is the run's sole
+attempt.
 Display the vendor code with its message. Branching on a vendor code to
 suggest a remedy would misinterpret new codes. The record quotes it in
 `safeMessage` and in the first next action for an untyped `harness_error`.
@@ -826,6 +857,19 @@ likewise promises no time, and one such member leaves the whole pool undated.
 A vendor-dated window with no such refusal beside it keeps
 `subscription_window_exhausted` and its `resetsAt`. No quota read retires the
 refusal (#318): only the engine's own bounded recheck lets a later run try the account.
+
+For an ordinary unbound Antigravity Ask in Auto, `credentialReadiness: {state:
+"unknown", retryable: true}` on the failure means there was no usable current
+sign-in result for an otherwise eligible account. The failure has no quota
+reset to wait for. A new Ask can check again. When selection used a recent
+sign-in confirmation after a local timeout, `route.account.pool_selected`
+records `readiness_basis: last_positive_after_timeout`, `last_verified_at`
+and `stale_age_ms`. They describe selection, not a fresh sign-in, a quota
+entitlement or proof that a request was sent. If a newer vendor sign-out retires that
+confirmation before dispatch, its own observation date governs sign-in guidance;
+it cannot extend the expired confirmation's permission to dispatch.
+Only an implicit harness pool may pass over that lane before handoff; an explicit
+list from the request, thread or Settings keeps the refusal.
 
 When Claude reports `verification_required` on an attempt, admission of that
 pinned profile shows the code alongside `capability_refused`. Other ledger
@@ -1125,9 +1169,19 @@ add a separate budget or lifecycle.
 
 **Paged conversation reads.** `claudexor thread history <id> [--limit N]
 [--cursor C | --before ID | --after ID | --around ID] [--expected-store-id ID]
-[--json]` and MCP `claudexor_thread_history` share the same existing-daemon read.
+[--include-route-receipt] [--json]` and MCP `claudexor_thread_history` share the same existing-daemon read.
 MCP uses `threadId`, `limit`, `cursor`, `beforeTurnId`, `afterTurnId`,
-`aroundTurnId`, `expectedStoreId`. Limits are 1–20 (default 20); no selector reads
+`aroundTurnId`, `expectedStoreId`. With `includeRouteReceipt: true` (CLI:
+`--include-route-receipt`), the page includes the deciding route on its head run
+and retained turn runs when known. By default the head has no route field and each
+turn's route has the released keys only. From older daemons a turn keeps its request
+and final harness; its attested model label is kept only for a Plan, whose final attempt makes
+one native call. This applies directly to Swift SDK history turns, not to run summaries or head cards.
+In HTTP use `X-Claudexor-Route-Receipt: 1`; the deadline and reply-preview
+headers are separate. The CLI and packaged MCP still request precise deadline facts,
+not Claude reply previews. MCP retains previews an embedded runner already supplied.
+The route option does not change cursors, deadline reasons or apply permissions.
+Limits are 1–20 (default 20); no selector reads
 the newest turns. `aroundTurnId` / `--around` returns the anchor and earlier turns;
 follow `newerCursor` for later turns. Rows ascend by ordinal. Follow the opaque emitted-edge cursors
 with the same limit, or use the actual mounted edge after eviction. Cursor walks
@@ -1729,8 +1783,9 @@ attempt needs a new key. Host cancellation stops the HTTP request, not the run.
 **Successors.** `claudexor_run_continue` starts one successor of a terminal
 single-candidate Agent or Ask run through the existing `continueFrom` admission
 and returns the launch handle. The engine inherits only the mode, scope,
-execution, harness and model groups and the prompt-cache lifetime, which this
-tool cannot change: another lifetime, Default included, needs a new run. Every other control takes its ordinary
+execution, harness and model groups, `strictModel` and the prompt-cache lifetime. MCP cannot
+change `strictModel` or the lifetime; an explicit `strictModel: false` on a raw Control API
+successor opts out. Another lifetime, Default included, needs a new run. Every other control takes its ordinary
 new-run default, not the predecessor's value, unless restated: `access`, `web`
 or `externalContextPolicy`, `credentialProfileId`, `effort` and `efforts` (an
 `efforts` entry wins for its harness), `paidBudget`, `maxSeconds` and
@@ -1877,6 +1932,17 @@ Codex mapping below uses the same generic interaction contract as other
 interactive harnesses; timer controls are likewise independent of the
 controller and worker model.
 
+#### Codex app-server compatibility
+
+A required run or sign-in RPC may fail with Invalid Request (`-32600`), even
+on a peer that does not recognize the method. The diagnostic names the selected
+executable, its version when known, the method, code and redacted vendor reason.
+Inspect that program on the engine host (`claudexor harness inspect codex --latest`)
+and use its existing Update action if applicable. Invalid Request alone proves
+neither a missing method nor an account limit and does not select another sign-in
+flow. Method Not Found (`-32601`) on a required RPC is still a capability miss;
+optional capabilities and typed input-size refusals keep their own behavior.
+
 #### Codex native context window
 
 For a managed Codex app-server login (named or in the engine's default store),
@@ -1900,6 +1966,10 @@ clean if teardown is unconfirmed; a Windows proof limitation during cleanup
 does not replace an already-reported approval refusal or malformed frame.
 Claudexor does not set an auto-compaction threshold. Codex can derive one from
 its window when no explicit limit applies; the window receipt does not measure it.
+A completed compaction the app-server reports for the run's own turns (v2
+`item/completed` `contextCompaction`) is journaled as a `status` event with a
+`compaction_completed` `context` and no token counts; it does not extend the
+inactivity window.
 
 `claudexor inspect <run-id>` displays the raw override sent and the usable
 window observed in the current root turn separately. `inspect --json` and the

@@ -192,7 +192,7 @@ export const DeferredMessageCapturedControls = z
     inherited: z
       .record(z.unknown())
       .describe(
-        "Continuation-inherited groups from the predecessor's accepted request (mode, scope, execution, harness and model groups, promptCacheTtl); omitted per-harness models were completed from Settings at creation.",
+        "Continuation-inherited groups from the predecessor's accepted request (mode, scope, execution, harness and model groups, strictModel, promptCacheTtl); omitted per-harness models were completed from Settings at creation. An explicit strictModel:false opts out of the predecessor's strict routing.",
       ),
     resolved: z
       .record(z.unknown())

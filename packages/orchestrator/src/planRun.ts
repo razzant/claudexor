@@ -11,14 +11,13 @@ import { redactSecrets } from "@claudexor/util";
 import { ArtifactStore, type RunPaths } from "@claudexor/artifact-store";
 import { EventLog } from "@claudexor/event-log";
 import { BudgetLedger } from "@claudexor/budget";
-import type { AttemptTelemetry } from "./attemptTelemetry.js";
+import type { TelemetryAttempt } from "./runTelemetryWriter.js";
 import { readOnlyNoSuccessTerminal } from "./attemptFinalize.js";
 import { cancelledResult, writeFailure } from "./runTerminals.js";
 import { requestRefusalFailure } from "./runTerminalResults.js";
 import { unanimousDeclaredFailure } from "./candidateEvidence.js";
 import { type BudgetDenial, budgetFailureRecord, classifyBudgetFailure } from "./budgetFailure.js";
-import { attemptCauseLines, attemptVendorFailure } from "./harnessFailure.js";
-import { dominantHarnessFailureCategory, harnessFailureNextActions } from "./harnessFailure.js";
+import { attemptCauseLines, failedAttemptsNextActions } from "./harnessFailure.js";
 import {
   buildCouncilProjection,
   councilDraftRelPath,
@@ -46,7 +45,7 @@ export interface PlanRunDeps {
     runId: string,
     taskId: string,
     mode: ModeKind,
-    attempts: { attemptId: string; harnessId: string; telemetry: AttemptTelemetry }[],
+    attempts: TelemetryAttempt[],
     finalAttemptId: string | null,
   ): void;
   /** The tree the harness executes in (project vs. isolated thread worktree). */
@@ -82,11 +81,7 @@ export async function runCouncilPlan(
 ): Promise<OrchestratorResult> {
   const { input, contract, taskId, runId, store, paths, log, ledger, adapters, roHome } = args;
   const planAttempts: PlanAttemptSummary[] = [];
-  const attemptTelemetries: {
-    attemptId: string;
-    harnessId: string;
-    telemetry: AttemptTelemetry;
-  }[] = [];
+  const attemptTelemetries: TelemetryAttempt[] = [];
   // Distinct pool members, primary first (adapters are already ordered +
   // deduped by resolveCandidateAdapters with n=undefined). Council never
   // duplicates a harness into two members.
@@ -264,6 +259,7 @@ export async function runCouncilPlan(
       attemptId: mergeOutcome.attemptId,
       harnessId: mergeOutcome.harnessId,
       telemetry: mergeOutcome.telemetry,
+      harnessFallbackFrom: null,
     });
   planAttempts.push(plannerAttemptSummary(mergeOutcome));
 
@@ -345,7 +341,7 @@ export function writePlanHarnessFailure(
     log: EventLog;
     ledger: BudgetLedger;
     planAttempts: PlanAttemptSummary[];
-    attemptTelemetries: { attemptId: string; harnessId: string; telemetry: AttemptTelemetry }[];
+    attemptTelemetries: TelemetryAttempt[];
     /** QA-050: preserve a planner's pre-spawn budget denial. */
     budgetDenial?: BudgetDenial | null;
     preservedDrafts?: string[];
@@ -393,6 +389,7 @@ export function writePlanHarnessFailure(
       }),
     );
   } else {
+    const producer = ctx.aggregateFailure ? undefined : planAttempts.at(-1);
     const refusals = (ctx.aggregateFailure ? planAttempts : planAttempts.slice(-1)).map(
       (p) =>
         p.declaredFailure ??
@@ -409,22 +406,24 @@ export function writePlanHarnessFailure(
             declaredFailure: refusal,
           })),
         );
-    const harnessCategory = dominantHarnessFailureCategory(
-      ctx.attemptTelemetries.flatMap((attempt) => attempt.telemetry.transientFailures),
-    );
     writeFailure(store, paths, {
       // The typed provenance the attempt declared (code, reset, refusals) speaks.
       ...declared,
       phase: "harness",
       category: blocked ? "policy" : (declared?.category ?? "harness_error"),
-      vendorFailure: ctx.aggregateFailure
-        ? null
-        : attemptVendorFailure(ctx.attemptTelemetries, planAttempts.at(-1)?.attemptId),
+      attemptId: producer?.attemptId,
+      harnessId: producer?.harnessId,
+      vendorFailure:
+        ctx.attemptTelemetries.find((a) => a.attemptId === producer?.attemptId)?.telemetry
+          .vendorFailure ?? null,
       safeMessage: message,
       eventRefs: planAttempts.map((p) => `attempts/${p.attemptId}/events.jsonl`),
       runDir: paths.root,
-      nextActions: harnessFailureNextActions(
-        declared?.category === "config_error" ? "config_error" : harnessCategory,
+      // Only failed planners explain the failure; a billing refusal leads to its invoice.
+      nextActions: failedAttemptsNextActions(
+        failed,
+        ctx.attemptTelemetries,
+        declared?.category === "config_error" ? "config_error" : null,
       ),
     });
   }

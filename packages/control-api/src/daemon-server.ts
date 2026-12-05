@@ -28,11 +28,10 @@ import {
   markRunApplyState,
 } from "./run-delivery-state.js";
 import { timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import { join } from "node:path";
 import { revertInPlaceFromAnchor, validateApplyGate, verifyAndDeliver } from "@claudexor/delivery";
-import { safeArtifactRoot } from "./artifact-paths.js";
 import { TERMINAL_STATES } from "./sse-shared.js";
 import { readFilesWorkProduct } from "./files-work-product.js";
 import { appendRunAuditEvent } from "./run-audit.js";
@@ -82,7 +81,11 @@ import {
   type RunApplyRouteContext,
 } from "./run-apply-routes.js";
 import { rerunWithFeedback } from "./decision-rerun.js";
-import { acceptRiskDecision, type RiskDecisionBody } from "./decision-accept-risk.js";
+import {
+  acceptRiskDecision,
+  writeOperatorDecisionProjection,
+  type RiskDecisionBody,
+} from "./decision-accept-risk.js";
 import { handleProjectRoute, type ProjectRouteServices } from "./project-routes.js";
 import { writeBinaryResponse } from "./binary-response.js";
 import { handleRecoveryRoute } from "./recovery-routes.js";
@@ -174,8 +177,12 @@ import {
   safeProblemContext,
   safeProblemRequiredActions,
 } from "@claudexor/util";
-import { stringify as stringifyYaml } from "yaml";
-import { readFailure, runFactsForReader } from "./run-card-facts.js";
+import {
+  readFailure,
+  readsRouteReceipt,
+  runFactsForReader,
+  varyRunFacts,
+} from "./run-card-facts.js";
 import { runOutcomeFacts, winnerWorkStateFor } from "./run-projection.js";
 
 export {
@@ -744,6 +751,8 @@ export class DaemonControlApiServer {
       return this.json(res, protocol.status, protocol.body, protocol.contentType);
     }
     const path = protocol.path;
+    varyRunFacts(res, method, path);
+    const summarize = (record: DaemonRunRecord) => this.summarizeRunOrDiagnostic(record, req);
     const dataRoutes = {
       daemon: this.opts.daemon,
       services: this.opts.services,
@@ -757,8 +766,7 @@ export class DaemonControlApiServer {
       serializeThreadMutation: <T>(threadId: string, work: () => Promise<T>) =>
         chainThreadMutation(this.threadTurnChains, threadId, work),
       stopping: this.stopSignal.signal,
-      summarize: (record: DaemonRunRecord) =>
-        this.summarizeRunOrDiagnostic(record, runStart.readsRunDeadline(req)),
+      summarize,
       bulk: this.bulk,
       readBody: (request: IncomingMessage, maxBytes?: number) => this.readBody(request, maxBytes),
       json: (response: ServerResponse, status: number, body: unknown) =>
@@ -893,6 +901,7 @@ export class DaemonControlApiServer {
                   cursor,
                   ...detailQuery,
                   runDeadlineFacts: runStart.readsRunDeadline(req),
+                  routeReceipt: readsRouteReceipt(req),
                   pending: this.pendingInteractionsFor(rec),
                   operator: this.operatorDecisionFor(rec),
                   children: children.map((record) => ({
@@ -1017,7 +1026,7 @@ export class DaemonControlApiServer {
         const cards = await projectTurnRunCards(
           detail.turns as { run_id?: string | null }[],
           runs,
-          (record) => this.summarizeRunOrDiagnostic(record, runStart.readsRunDeadline(req)),
+          summarize,
           () => !requestGone(req, res),
         );
         if (requestGone(req, res)) return;
@@ -2192,9 +2201,14 @@ export class DaemonControlApiServer {
    */
   private async summarizeRunOrDiagnostic(
     rec: DaemonRunRecord,
-    readsRunDeadline: boolean,
+    request: IncomingMessage,
   ): Promise<ControlRunSummary> {
-    const summary = runFactsForReader(await this.summarizeRunCached(rec), readsRunDeadline);
+    const cached = await this.summarizeRunCached(rec);
+    const summary = runFactsForReader(
+      cached,
+      runStart.readsRunDeadline(request),
+      readsRouteReceipt(request),
+    );
     const attention = pendingQuestionAttention(this.pendingInteractionsFor(rec, true));
     return summary.waitingOnUser === attention.waitingOnUser &&
       summary.asyncQuestionsOnly === attention.asyncQuestionsOnly
@@ -2261,27 +2275,4 @@ export class DaemonControlApiServer {
       throw error;
     }
   }
-}
-
-/** Compatibility projection for artifact-only CLI reads; the journal record is authority. */
-function writeOperatorDecisionProjection(
-  rec: DaemonRunRecord,
-  record: ControlOperatorDecisionRecord,
-): void {
-  const root = rec.runDir ? safeArtifactRoot(rec.runDir) : null;
-  if (!root) return;
-  mkdirSync(join(root, "arbitration"), { recursive: true });
-  writeFileSync(
-    join(root, "arbitration", "operator_decision.yaml"),
-    stringifyYaml({
-      action: record.action,
-      finding_ids: record.findingIds,
-      accepted_risks: record.acceptedRisks,
-      patch_sha256: record.patchSha256,
-      // A files result's decision binds its manifest, as the run facts read it.
-      ...(readFilesWorkProduct(rec) ? { manifest_sha256: record.patchSha256 } : {}),
-      decided_at: record.decidedAt,
-    }),
-    "utf8",
-  );
 }

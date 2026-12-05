@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import type { spawnProcess } from "@claudexor/core";
 import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { describe, expect, it } from "vitest";
@@ -26,7 +27,12 @@ function scriptedCodex(frames: {
   afterThreadStart: Frame[];
   inTurn: Frame[];
   /** Answers this request with a JSON-RPC error and sends nothing after it. */
-  refuse?: "thread/start" | "turn/start";
+  refuse?: "thread/start" | "turn/start" | "thread/read";
+  refusalCode?: number;
+  refusalMessage?: string;
+  refusalData?: Record<string, unknown>;
+  /** Version from the server's initialize reply, never from the test binary. */
+  version?: string;
   /** Resumes this thread id; the peer answers `thread/resume` with `thread-1` instead. */
   resume?: string;
   /** Sent while the settled root thread is read, ahead of the reply. */
@@ -46,8 +52,19 @@ function scriptedCodex(frames: {
     options.onSpawn?.({
       write(data) {
         const { id, method } = JSON.parse(data) as { id?: number; method: string };
-        const refused = { id, error: { code: -32603, message: `${method} refused` } };
-        if (method === "initialize") push({ id, result: {} }, ...frames.afterInitialize);
+        const refused = {
+          id,
+          error: {
+            code: frames.refusalCode ?? -32603,
+            message: frames.refusalMessage ?? `${method} refused`,
+            data: frames.refusalData,
+          },
+        };
+        if (method === "initialize")
+          push(
+            { id, result: frames.version ? { userAgent: `fixture-codex/${frames.version}` } : {} },
+            ...frames.afterInitialize,
+          );
         else if (method === "thread/start" || method === "thread/resume")
           push(
             ...(frames.refuse === method
@@ -80,10 +97,12 @@ function scriptedCodex(frames: {
                 ]),
           );
         else if (method === "thread/read")
-          push(...(frames.onThreadRead ?? []), {
-            id,
-            result: { thread: { status: { type: "idle" } } },
-          });
+          push(
+            ...(frames.onThreadRead ?? []),
+            frames.refuse === method
+              ? refused
+              : { id, result: { thread: { status: { type: "idle" } } } },
+          );
         else if (method === "thread/goal/get") push({ id, result: { goal: null } });
         else if (method === "thread/backgroundTerminals/list") push({ id, result: { data: [] } });
       },
@@ -104,10 +123,10 @@ function scriptedCodex(frames: {
 
 type Script = Parameters<typeof scriptedCodex>[0];
 
-async function collect(script: Script): Promise<HarnessEvent[]> {
+async function collect(script: Script, bin = "codex"): Promise<HarnessEvent[]> {
   const events: HarnessEvent[] = [];
   for await (const event of runCodexAppServer({
-    bin: "codex",
+    bin,
     args: [],
     env: {},
     pollIntervalMs: 0,
@@ -329,6 +348,125 @@ describe("Codex native warning diagnostic masking", () => {
 describe("Codex native warnings the run had not read when it stopped", () => {
   const startup = configWarning({ summary: BWRAP, details: null });
   const malformed = configWarning({ summary: 42 });
+
+  it.each(["thread/start", "turn/start"] as const)(
+    "attributes a proved %s capability miss at first use",
+    async (refuse) => {
+      const base = { afterInitialize: [], afterThreadStart: [], inTurn: [], refuse };
+      const events = await collect({ ...base, refusalCode: -32601 });
+      expect(events.find(({ type }) => type === "error")).toMatchObject({
+        error: expect.stringContaining(`${refuse} (JSON-RPC method not found)`),
+        payload: { code: "codex_capability_unsupported" },
+      });
+      expect(events.find(({ type }) => type === "error")?.error).toContain(
+        "claudexor harness inspect codex --latest",
+      );
+      expect(
+        (await collect({ ...base, refusalCode: -32600 })).find(({ type }) => type === "error")
+          ?.payload?.["code"],
+      ).not.toBe("codex_capability_unsupported");
+    },
+  );
+
+  it.each([
+    [-32601, "codex_capability_unsupported"],
+    [-32600, "codex_app_server_failure"],
+  ] as const)(
+    "attributes the matching thread/read error %i after turn/completed",
+    async (refusalCode, code) => {
+      // Use an existing path to give the program resolver real path evidence.
+      // The injected spawn never executes this or any vendor binary.
+      const bin = realpathSync(process.execPath);
+      const version = "0.42.1";
+      const events = await collect(
+        {
+          afterInitialize: [],
+          afterThreadStart: [],
+          inTurn: [], // The script still emits its normal answer and turn/completed.
+          refuse: "thread/read",
+          refusalCode,
+          version,
+        },
+        bin,
+      );
+      expect(events[0]?.type).toBe("started");
+      const failure = events.find(({ type }) => type === "error");
+      expect(failure).toMatchObject({
+        payload: { code },
+        program: { path: bin, version, versionSource: "vendor_stream" },
+      });
+      expect(events.at(-1)).toMatchObject({
+        type: "completed",
+        payload: { code, native_session_id: "thread-1" },
+      });
+      if (refusalCode === -32601) {
+        expect(failure?.error).toContain(`Selected Codex “${bin}” (${version})`);
+        expect(failure?.error).toContain("thread/read (JSON-RPC method not found)");
+        expect(failure?.error).toContain("claudexor harness inspect codex --latest");
+        expect(failure?.error).toContain("Use the offered Update action");
+      } else {
+        expect(failure?.error).toContain(`Selected Codex “${bin}” (${version})`);
+        expect(failure?.error).toContain(
+          "rejected thread/read (JSON-RPC -32600): thread/read refused",
+        );
+        expect(failure?.error).toContain("claudexor harness inspect codex --latest");
+        expect(failure?.error).not.toContain("does not support");
+      }
+    },
+  );
+
+  it.each([
+    ["a generic reason", "Invalid request", "Invalid request"],
+    [
+      "a decode error listing rate-limit methods",
+      `unknown variant \`turn/start\`, expected \`account/rateLimits/read\`; token ghp_${"a".repeat(36)}`,
+      "unknown variant `turn/start`, expected `account/rateLimits/read`; token [redacted]",
+    ],
+  ])(
+    "does not turn a required Invalid Request with %s into an account limit",
+    async (_label, refusalMessage, safeMessage) => {
+      const bin = realpathSync(process.execPath);
+      const events = await collect(
+        {
+          afterInitialize: [],
+          afterThreadStart: [],
+          inTurn: [],
+          refuse: "turn/start",
+          refusalCode: -32600,
+          refusalMessage,
+          version: "0.42.1",
+        },
+        bin,
+      );
+      const failure = events.find(({ type }) => type === "error");
+      expect(failure).toMatchObject({
+        payload: { code: "codex_app_server_failure" },
+        program: { path: bin, version: "0.42.1", versionSource: "vendor_stream" },
+      });
+      expect(failure?.error).toContain(`rejected turn/start (JSON-RPC -32600): ${safeMessage}`);
+      expect(JSON.stringify(events)).not.toContain(`ghp_${"a".repeat(36)}`);
+      expect(failure?.error).toContain("claudexor harness inspect codex --latest");
+      expect(events.some((event) => event.rate_limit)).toBe(false);
+      expect(events.at(-1)?.payload).toMatchObject({ code: "codex_app_server_failure" });
+    },
+  );
+
+  it("keeps the typed input refusal ahead of generic Invalid Request guidance", async () => {
+    const events = await collect({
+      afterInitialize: [],
+      afterThreadStart: [],
+      inTurn: [],
+      refuse: "turn/start",
+      refusalCode: -32600,
+      refusalMessage: "Invalid request",
+      refusalData: { input_error_code: "input_too_large", max_chars: 50, actual_chars: 100 },
+    });
+    expect(events.find(({ type }) => type === "error")).toMatchObject({
+      error: "Invalid request",
+      payload: { code: "input_too_large" },
+      request_refusal: { kind: "input_too_large", limit: 50, actual: 100 },
+    });
+  });
 
   it("delivers the startup warning queued behind a refused thread/start, ahead of the failure", async () => {
     const script: Script = {

@@ -91,10 +91,11 @@ export function projectBulkJob(
             retentionProblem: problem,
             includeFinalMessages: job.input.includeFinalMessages,
             includeEarlierAssistantOutput: job.input.includeEarlierAssistantOutput,
+            includeTimelineFacts: job.input.includeTimelineFacts,
           },
         );
         return JSON.stringify({
-          ...detailForReader(detail, job.input.runDeadlineFacts === true),
+          ...detailForReader(detail, job.input.runDeadlineFacts === true, job.input.routeReceipt),
           ...(deferred === undefined ? {} : { deferredMessage: deferred }),
         });
       }

@@ -1,6 +1,6 @@
 import { z } from "zod/v3";
 import { ApplyEligibility } from "./apply-eligibility.js";
-import { ControlBudgetSnapshot } from "./control.js";
+import { ControlBudgetSnapshot, ControlRouteControl, ControlRouteInfo } from "./control.js";
 import { ControlThreadTurnResponse } from "./control-operation-responses.js";
 import { RunFailure } from "./control-run-failure.js";
 import { RunOutcomeFacts } from "./decision.js";
@@ -324,6 +324,10 @@ export const McpRunHandleResult = z
 export type McpRunHandleResult = z.infer<typeof McpRunHandleResult>;
 
 export const McpRunResultRead = McpRunHandleResult.extend({
+  route: ControlRouteInfo.optional().describe(
+    "Present when requested via includeRouteReceipt, if known.",
+  ),
+  routeControls: z.array(ControlRouteControl).optional().describe("Access evidence when opted in."),
   finalMessages: FinalMessagesOutcome.nullable()
     .optional()
     .describe(

@@ -296,6 +296,56 @@ describe("raw-api provider cost receipts", () => {
     expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
   });
 
+  it.each([
+    ["0", "7", { input_tokens: 0, output_tokens: 7 }],
+    ["-1", "0", { output_tokens: 0 }],
+    ["0", "0.5", { input_tokens: 0 }],
+    // These are JSON numbers but decode to infinities in JavaScript.
+    ["1e309", "4", { output_tokens: 4 }],
+    ["10", "-1e309", { input_tokens: 10 }],
+    ["9007199254740992", "-1", {}],
+  ] as const)(
+    "emits schema-valid Raw API token counts for %s and %s",
+    async (input, output, expected) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              `{"model":"fixture/model","choices":[{"message":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":${input},"completion_tokens":${output},"cost":0}}`,
+              { headers: { "content-type": "application/json" } },
+            ),
+        ),
+      );
+
+      const adapter = createRawApiAdapter({
+        baseUrl: "https://fixture.example.invalid/v1",
+        providerUsageCostUnit: "usd",
+      });
+      const events = await collect(
+        adapter.run(
+          HarnessRunSpec.parse({
+            session_id: "provider-counts",
+            intent: "review",
+            prompt: "x",
+            cwd: process.cwd(),
+          }),
+        ),
+      );
+
+      expect(events.map((event) => HarnessEvent.parse(event).type)).toEqual([
+        "started",
+        "message",
+        "usage",
+        "completed",
+      ]);
+      expect(events[1]?.text).toBe("done");
+      expect(events[2]?.usage).toStrictEqual({ ...expected, cost_usd: 0 });
+      expect(events[2]?.observed_model).toBe("fixture/model");
+      expect(events[3]?.observed_model).toBe("fixture/model");
+    },
+  );
+
   it("emits a cost-only usage receipt even when token counts are absent", async () => {
     vi.stubGlobal(
       "fetch",
@@ -327,7 +377,7 @@ describe("raw-api provider cost receipts", () => {
       type: "usage",
       session_id: "provider-cost-only",
       ts: expect.any(String),
-      usage: { input_tokens: undefined, output_tokens: undefined, cost_usd: 0.75 },
+      usage: { cost_usd: 0.75 },
       observed_model: "openrouter/model",
     });
     expect(usageEvent?.usage).not.toHaveProperty("provider_cost");
@@ -953,8 +1003,7 @@ describe("raw-api terminal provider completions", () => {
       session_id: `trusted-terminal-${cost}-${omitTokenCounts}`,
       ts: expect.any(String),
       usage: {
-        input_tokens: omitTokenCounts ? undefined : 7,
-        output_tokens: omitTokenCounts ? undefined : 3,
+        ...(omitTokenCounts ? {} : { input_tokens: 7, output_tokens: 3 }),
         cost_usd: cost,
       },
       observed_model: "provider-model",

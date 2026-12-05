@@ -9,7 +9,7 @@ import type {
 import { commandOutcomeLabel, InputTokenUsage } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { CursorBackgroundShells } from "./background-shells.js";
-import { applyCursorVendorLimit } from "./retry-signals.js";
+import { applyCursorBillingRefusal, applyCursorVendorLimit } from "./retry-signals.js";
 import { classifyCursorToolResult } from "./tool-result.js";
 
 type Json = any;
@@ -506,12 +506,11 @@ function parseCursorEventStateful(
       // event above, never a message); classify it onto THIS terminal error so a
       // vendor limit stays a TYPED rate_limit signal. This branch matters
       // because once the stream emitted any error, the run loop skips the
-      // stderr-failure callback (core/runloop.ts sawError gate).
-      applyCursorVendorLimit(
-        failure,
-        `${obj.subtype} ${typeof obj.result === "string" ? obj.result : ""}`,
-        state.scopeModel,
-      );
+      // stderr-failure callback (core/runloop.ts sawError gate). Billing
+      // refusals (#318) classify through the same failure-only channels.
+      const prose = typeof obj.result === "string" ? obj.result : "";
+      if (!applyCursorBillingRefusal(failure, prose))
+        applyCursorVendorLimit(failure, `${obj.subtype} ${prose}`, state.scopeModel);
       out.push(failure);
     }
     return out;
@@ -522,8 +521,10 @@ function parseCursorEventStateful(
     const failure: HarnessEvent = { type: "error", session_id: sessionId, ts, error: message };
     // Same typed vendor-limit classification as the stderr path: an `error`
     // frame sets the run loop's sawError gate, so this branch is the only
-    // chance to type a limit that arrives as a stream error.
-    applyCursorVendorLimit(failure, message, state.scopeModel);
+    // chance to type a limit that arrives as a stream error. Billing refusals
+    // (#318) ride the same failure-only branch.
+    if (!applyCursorBillingRefusal(failure, message))
+      applyCursorVendorLimit(failure, message, state.scopeModel);
     return [failure];
   }
 
@@ -550,7 +551,11 @@ export function parseCursorStderrFailure(
     ts: nowIso(),
     error: message,
   };
-  if (!applyCursorVendorLimit(event, message, requestedModel ?? null)) return null;
+  if (
+    !applyCursorBillingRefusal(event, message) &&
+    !applyCursorVendorLimit(event, message, requestedModel ?? null)
+  )
+    return null;
   if (profile) event.credential_profile_id = profile.profile_id;
   return event;
 }

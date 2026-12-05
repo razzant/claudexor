@@ -5,6 +5,7 @@ import {
   CodexServerRequestRefusal,
   type JsonObject,
 } from "./app-server-protocol.js";
+import type { CodexParseState } from "./parse.js";
 import { codexAppServerApprovalParams } from "./sandbox.js";
 
 /** thread/start, or thread/resume of the bound native session, under legacy thread params. */
@@ -53,4 +54,15 @@ export function codexTurnSandboxPolicy(
 /** Approval params of every turn/start, plus the run's auxiliary turn policy when present. */
 export function codexTurnParams(spec: HarnessRunSpec, sandboxPolicy?: JsonObject): JsonObject {
   return { ...codexAppServerApprovalParams(spec), ...(sandboxPolicy ? { sandboxPolicy } : {}) };
+}
+
+/** The root thread's parse state for this run's spec (sub-agent threads keep their own). */
+export function codexRootParseState(spec: HarnessRunSpec): CodexParseState {
+  return {
+    envelopeActive: spec.output_schema !== undefined && spec.output_schema !== null,
+    requiredMcpServers: spec.extra_mcp_servers
+      .filter((server) => server.required)
+      .map((server) => server.name),
+    startedEmitted: true,
+  };
 }

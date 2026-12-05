@@ -50,7 +50,7 @@
               "harnessId": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Harness of the route: the run's settled route harness, else its failure's harness, else its primary harness, else unknown."
+                "description": "Harness of the route: the run's settled route harness, else its failure's harness, else its sole attempted harness, else its primary harness, else unknown."
               },
               "access": {
                 "type": "string",

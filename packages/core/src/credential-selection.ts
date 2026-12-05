@@ -43,6 +43,12 @@ export function credentialProfilePinned(
   return profileId !== undefined && spec.extra?.[PINNED_PROFILE_KEY] === profileId;
 }
 
+/** A local-only check of the exact observed profile/program and dated fact.
+ * Never a credential, a new vendor probe, or evidence of billing entitlement. */
+export type RecentAskReadinessCheck = (
+  signal?: AbortSignal,
+) => Promise<boolean | { signedOut: string }>;
+
 /** The pin fact for a profile readiness probe, which carries no spec (#532). */
 export interface CredentialProfileProbeOptions {
   /** The engine is admitting an explicit pin, which is never admitted on an
@@ -51,4 +57,10 @@ export interface CredentialProfileProbeOptions {
    * check, up to a bound the adapter owns; the probe's abort signal ends the
    * wait sooner. Absent, the ordinary budget decides. */
   pinned?: boolean;
+  /** Only opted-in ordinary Auto Ask may consider a dated positive. */
+  allowRecentAfterTimeout?: boolean;
+  /** The admission owner supplies a bound check to this particular waiter. */
+  onRecentAfterTimeout?: (stillCurrent: RecentAskReadinessCheck) => void;
+  /** Adapter-to-probe-owner signal; never supplied by a public request. */
+  onLocalTimeout?: () => void;
 }

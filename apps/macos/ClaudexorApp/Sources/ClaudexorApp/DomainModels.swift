@@ -553,6 +553,7 @@ struct TaskRun: Identifiable, Hashable {
     var webObservation: WebObservation?
     /// #118/#413: what was prepared for each route and whether it started; [] when unrecorded.
     var routeControls: [RouteControlInfo] = []
+    var modelRoute: RouteInfo?
     var browserRequirementDetail: String?
     var requestedAccess: String?
     var effectiveAccess: String?

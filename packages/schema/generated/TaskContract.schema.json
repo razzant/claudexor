@@ -568,7 +568,7 @@
             "ultrafast",
             "economy"
           ],
-          "description": "Advisory service preference. Fast, Ultrafast or Economy may use ordinary Standard service; fallback never introduces Fast or Ultrafast, and Fast never selects Ultrafast. Omission preserves native defaults. Explicit native serviceTier takes precedence."
+          "description": "Advisory service preference. Fast, Ultrafast or Economy may use ordinary Standard service, and Codex Ultrafast first tries advertised, permitted Fast; no other fallback introduces Fast or Ultrafast. Omission preserves native defaults. Explicit native serviceTier takes precedence."
         },
         "prompt_cache_ttl": {
           "type": "string",
@@ -577,6 +577,10 @@
             "1h"
           ],
           "description": "Native prompt-cache lifetime for the main conversation and helper requests of a harness that declares it. Omission sends no override: native defaults, profile settings and the inherited environment stay in effect."
+        },
+        "strict_model": {
+          "type": "boolean",
+          "description": "Keep the requested model on the singleton task route; never apply an engine model override."
         },
         "routing_efforts": {
           "type": "object",

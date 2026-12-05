@@ -301,6 +301,10 @@ export interface HarnessAdapter {
   /** Admission reuse requires an adapter-owned version of its login/settings files.
    * Null means unknown: callers must perform a physical probe. Never returns secrets. */
   credentialProfileIdentity?(profile: CredentialProfile): Promise<string | null>;
+  /** Always probe physically. For ordinary Auto Ask only, a typed local timeout
+   * may use this adapter's prior vendor-positive login for at most this age.
+   * No effect without a versionable profile or on any other dispatch path. */
+  recentAskReadinessMaxAgeMs?: number;
   probeCredentialProfile?(
     profile: CredentialProfile,
     abortSignal?: AbortSignal,

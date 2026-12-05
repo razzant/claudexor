@@ -55,8 +55,9 @@ describe("runModelGovernedRoute", () => {
       model_hint: "profile-only-model",
     });
 
+    const onHandoff = vi.fn();
     const consume = async (): Promise<void> => {
-      for await (const _event of runModelGovernedRoute(routed, spec)) {
+      for await (const _event of runModelGovernedRoute(routed, spec, { onHandoff })) {
         // Rejection occurs before any event can be emitted.
       }
     };
@@ -70,7 +71,66 @@ describe("runModelGovernedRoute", () => {
       credentialProfile: profile,
     });
     expect(run).not.toHaveBeenCalled();
+    expect(onHandoff).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["alternate", undefined, true, "requested"],
+    ["same-id-alias", "requested", false, "requested"],
+    ["requested", undefined, false, undefined],
+  ] as const)(
+    "records the actual handoff to %s even without a native started event",
+    async (hint, resolved, fallback, replaced) => {
+      const catalog = [
+        { id: "requested", label: "Friendly name" },
+        { id: hint, label: null, resolved_model: resolved },
+      ];
+      const matches = [...new Map(catalog.map((row) => [row.id, row])).values()];
+      const run = vi.fn((_spec: HarnessRunSpec) =>
+        (async function* () {
+          yield* [];
+        })(),
+      );
+      const adapter = {
+        id: "cursor",
+        models: async () => matches,
+        modelCatalog: async () => ({ status: "listed", models: matches }),
+        run,
+      } as unknown as HarnessAdapter;
+      const routed: ModelGovernedRoute = {
+        adapter,
+        knownModels: [],
+        authRouteEstimate: "local_session",
+        quotaAdmission: { profile: null },
+        settings: null,
+      };
+      const spec = HarnessRunSpec.parse({
+        session_id: "ses-handoff",
+        intent: "audit",
+        prompt: "review",
+        cwd: "/repo",
+        model_hint: hint,
+      });
+      const onHandoff = vi.fn();
+      for await (const _event of runModelGovernedRoute(routed, spec, {
+        fallbackFrom: "requested",
+        onHandoff,
+      })) {
+        /* no native events */
+      }
+      expect(onHandoff.mock.calls).toEqual([
+        [
+          {
+            submitted: hint,
+            native: null,
+            modelFallback: fallback,
+            ...(replaced ? { fallbackFrom: replaced } : {}),
+          },
+        ],
+      ]);
+      expect(run).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 describe("assertRouteModelsAllowed", () => {

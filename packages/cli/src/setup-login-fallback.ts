@@ -29,11 +29,13 @@ export interface TerminalLoginNextAction {
 }
 
 function hasTerminalLoginFallback(
-  job: Pick<ControlSetupJob, "harness" | "state" | "nativeCommand">,
+  job: Pick<ControlSetupJob, "harness" | "state" | "nativeCommand" | "execution">,
 ): boolean {
   return (
     job.harness === "codex" &&
     job.state === "not_supported" &&
+    // The process was launched by the engine, which may run on a different OS.
+    job.execution?.processGroup.leader.platform === "darwin" &&
     job.nativeCommand?.errorCode === "device_auth_unsupported"
   );
 }
@@ -41,7 +43,7 @@ function hasTerminalLoginFallback(
 /** The typed next action for a terminal job, or null for an ordinary outcome.
  * The target comes from the server-owned job so every machine producer agrees. */
 export function terminalLoginFallback(
-  job: Pick<ControlSetupJob, "harness" | "state" | "nativeCommand" | "profileId">,
+  job: Pick<ControlSetupJob, "harness" | "state" | "nativeCommand" | "execution" | "profileId">,
 ): TerminalLoginNextAction | null {
   if (hasTerminalLoginFallback(job)) {
     return {
@@ -64,7 +66,10 @@ export function terminalLoginFallback(
  * declined path; a TTY OFFERS the transition directly (see below).
  */
 export function terminalLoginReport(
-  job: Pick<ControlSetupJob, "harness" | "state" | "message" | "nativeCommand" | "profileId">,
+  job: Pick<
+    ControlSetupJob,
+    "harness" | "state" | "message" | "nativeCommand" | "profileId" | "execution"
+  >,
   label: string,
 ): { lines: string[]; exitCode: number } {
   const nextAction = terminalLoginFallback(job);
@@ -72,7 +77,7 @@ export function terminalLoginReport(
     const fallbackLabel = nextAction.profileId ? `codex/${nextAction.profileId}` : "codex";
     return {
       lines: [
-        `${fallbackLabel} login not_supported (device_auth_unsupported): this codex build has no in-app device-code sign-in.`,
+        `${fallbackLabel} login not_supported (device_auth_unsupported): ${job.message}`,
         nextAction.profileId
           ? "Next: retry this profile with the legacy Terminal sign-in (the browser-redirect flow)."
           : "Next: run `claudexor auth login codex --browser-redirect` for the Terminal sign-in.",
@@ -80,8 +85,10 @@ export function terminalLoginReport(
       exitCode: 1,
     };
   }
+  const reason =
+    job.nativeCommand?.errorCode === "device_auth_unsupported" ? " (device_auth_unsupported)" : "";
   return {
-    lines: [`${label} login ${job.state}: ${job.message}`],
+    lines: [`${label} login ${job.state}${reason}: ${job.message}`],
     exitCode: job.state === "succeeded" ? 0 : 1,
   };
 }
@@ -139,7 +146,7 @@ export async function createTerminalFallbackJob(
   const accepted = !NEGATIVE_TERMINAL_STATES.includes(job.state);
   print(
     accepted
-      ? `Opening the Terminal ${label} sign-in (managed by claudexord as ${job.jobId}). Complete it in the Terminal window that opens.`
+      ? `Opening the Terminal ${label} sign-in (managed by claudexord as ${job.jobId}). Complete it in the Terminal window on the engine host.`
       : `Terminal ${label} sign-in was not started: ${job.message}`,
   );
   return accepted ? 0 : 1;

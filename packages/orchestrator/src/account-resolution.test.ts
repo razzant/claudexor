@@ -137,6 +137,60 @@ describe("resolveAccountForRun pool terminal evidence (#558)", () => {
   });
 });
 
+it("AGY Auto Ask refuses an undated mixed pool: one quota reset, one unknown sign-in (#785)", async () => {
+  const resetsAt = "2099-06-01T00:00:00.000Z";
+  const snapshots: QuotaSnapshot[] = [
+    {
+      subject: {
+        harness: "agy",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: "a",
+      },
+      source: "agy_command_usage",
+      observed_at: new Date().toISOString(),
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "daily",
+          label: "Daily quota",
+          used_ratio: 1,
+          window_seconds: 86400,
+          resets_at: resetsAt,
+          cooldown_until: null,
+        },
+      ],
+    },
+  ];
+  const noteRecentTimeoutSelection = vi.fn();
+  const context = ctx({
+    harnessId: "agy",
+    registry: ["a", "b"].map((profile_id) => profileRow({ profile_id, harness_id: "agy" })),
+    authPreference: "auto",
+    noteRecentTimeoutSelection,
+    snapshots,
+    quota: { snapshots, absences: [] },
+    probe: async (row) => ({
+      profile_id: row.profile_id,
+      harness_id: row.harness_id,
+      availability: row.profile_id === "a" ? "available" : "unknown",
+      verification: row.profile_id === "a" ? "passed" : "not_run",
+      verification_source: "vendor",
+      last_verified_at: null,
+    }),
+  });
+  await expect(resolveAccountForRun(context)).rejects.toMatchObject({
+    message: expect.stringContaining("sign-in readiness is unknown"),
+    resetsAt: null,
+    credentialReadiness: { state: "unknown", retryable: true },
+  });
+  expect(context.events).not.toContainEqual(
+    expect.objectContaining({ type: "route.account.pool_selected" }),
+  );
+  expect(noteRecentTimeoutSelection).not.toHaveBeenCalled();
+  expect(context.apiKeyRouteNoted()).toBe(false);
+});
+
 describe("resolveAccountForRun ladder predicate (Enabled-toggle bypass fix)", () => {
   it("fails loud on a pre-existing ambiguous profile set before any readiness probe", async () => {
     let probes = 0;

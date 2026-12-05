@@ -355,7 +355,8 @@ function validateKeychainFile(path: string, home: string, required: boolean): bo
         unsafe: true,
       });
     }
-    fchmodSync(fd, 0o600);
+    // A redundant chmod changes ctime, which versions the login store.
+    if ((opened.mode & 0o7777) !== 0o600) fchmodSync(fd, 0o600);
   } finally {
     closeSync(fd);
   }

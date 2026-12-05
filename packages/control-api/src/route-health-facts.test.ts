@@ -2,8 +2,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { RunFailure, RunTelemetry, SCHEMA_VERSION, TaskContract } from "@claudexor/schema";
+import {
+  RunFailure,
+  RunTelemetry,
+  SCHEMA_VERSION,
+  TaskContract,
+  WorkProduct,
+} from "@claudexor/schema";
 import { projectBulkJob } from "./bulk-worker.js";
+import { aggregateRouteHealth } from "./route-health.js";
 import { ROUTE_HEALTH_ARTIFACT_MAX_BYTES, type RouteHealthFacts } from "./route-health-facts.js";
 import type { DaemonRunRecord } from "./run-record.js";
 import { eventsParseCountForTests, resetEventsParseCountForTests } from "./run-timeline.js";
@@ -136,13 +143,17 @@ describe("route health facts", () => {
       "spawn ENOENT",
     );
     expect(await routeFacts(contractOnly)).toMatchObject({
-      route: null,
+      route: { requestedHarness: "agy", harnessId: null, adapterHandoff: null },
       effectiveAccess: "readonly",
       failure: { category: "unknown", safeMessage: "spawn ENOENT" },
       error: "spawn ENOENT",
     });
     const bare = await routeFacts(runWith({}));
-    expect(bare).toMatchObject({ route: null, failure: null, primaryHarness: "agy" });
+    expect(bare).toMatchObject({
+      route: { requestedHarness: "agy", harnessId: null, adapterHandoff: null },
+      failure: null,
+      primaryHarness: "agy",
+    });
     expect(bare.effectiveAccess).toBeUndefined();
   });
 
@@ -157,7 +168,7 @@ describe("route health facts", () => {
     );
     const degraded = await routeFacts(over);
     expect(degraded).toMatchObject({
-      route: null,
+      route: { requestedHarness: "agy", harnessId: null, adapterHandoff: null },
       failure: { category: "unknown", safeMessage: "spawn ENOENT" },
     });
     expect(degraded.effectiveAccess).toBeUndefined();
@@ -170,5 +181,99 @@ describe("route health facts", () => {
       effectiveAccess: "readonly",
       failure: { category: "harness_error" },
     });
+  });
+
+  it("credits the scout that produced a skipped synthesis's report, not the failed primary", async () => {
+    const telemetry = JSON.stringify(
+      RunTelemetry.parse({
+        schema_version: SCHEMA_VERSION,
+        run_id: "run-1",
+        task_id: "task-1",
+        mode: "ask",
+        requested_access: "readonly",
+        effective_access: "readonly",
+        external_context_policy: "auto",
+        effective_web_mode: "auto",
+        web,
+        final_attempt_id: null,
+        deep_scan_synthesis: { status: "skipped", reducer_attempt_id: null },
+        attempts: [
+          { attempt_id: "a01", harness_id: "agy", web },
+          { attempt_id: "a02", harness_id: "codex", web },
+        ],
+        generated_at: "2026-10-28T10:00:00.000Z",
+      }),
+    );
+    const product = (producer: string) =>
+      JSON.stringify(
+        WorkProduct.parse({
+          id: "wp-1",
+          kind: "report",
+          source_task_id: "task-1",
+          producer_attempt_id: producer,
+        }),
+      );
+    const record = runWith({
+      "final/telemetry.yaml": telemetry,
+      "final/work_product.yaml": product("a02"),
+    });
+    expect(await routeFacts(record)).toMatchObject({
+      route: { requestedHarness: "agy", harnessId: "codex", soleHarness: null },
+    });
+    // Without the work product nothing names the producer: the route stays unknown.
+    const unnamed = runWith({ "final/telemetry.yaml": telemetry });
+    expect(await routeFacts(unnamed)).toMatchObject({
+      route: { requestedHarness: "agy", harnessId: null, soleHarness: null },
+    });
+  });
+
+  it("takes the harness of an older failure record only when one lane is proven", async () => {
+    const health = async (
+      lanes: string[] | null,
+      failure: Record<string, unknown>,
+      harnesses?: string[],
+    ) => {
+      const attempts = (lanes ?? []).map((harness_id, i) => ({
+        attempt_id: `a0${i + 1}`,
+        harness_id,
+        web,
+      }));
+      const telemetry = {
+        ...(JSON.parse(telemetryText("agy", "readonly")) as RunTelemetry),
+        final_attempt_id: null,
+        attempts,
+      };
+      const record = runWith({
+        ...(lanes ? { "final/telemetry.yaml": JSON.stringify(telemetry) } : {}),
+        "final/failure.yaml": JSON.stringify(
+          RunFailure.parse({ category: "harness_error", safeMessage: "failed", ...failure }),
+        ),
+      });
+      const facts = await routeFacts({ ...record, params: { mode: "agent", harnesses } });
+      const report = aggregateRouteHealth([{ lifecycle: "failed", facts }], {
+        from: "2026-10-21T12:00:00.000Z",
+        generatedAt: "2026-10-28T12:00:00.000Z",
+        complete: true,
+        incompleteReason: null,
+      });
+      return report.routes[0]?.harnessId;
+    };
+    const first = { harnessId: "codex", attemptId: "a01" };
+    // The released race terminal named its first diagnostic, not a deciding lane.
+    expect(await health(["codex", "claude"], first)).toBe("unknown");
+    expect(await health(["codex", "codex"], first)).toBe("codex");
+    expect(await health(["codex"], first)).toBe("codex");
+    // Missing telemetry or an empty attempt list proves nothing; a one-harness pool does.
+    for (const unread of [null, []]) {
+      expect(await health(unread, first)).toBe("unknown");
+      expect(await health(unread, first, ["codex", "claude"])).toBe("unknown");
+      expect(await health(unread, first, ["codex"])).toBe("codex");
+    }
+    // Proven authors, an exact budget denial and a preflight failure keep theirs.
+    expect(await health(["codex", "claude"], { ...first, attemptIsAuthor: true })).toBe("codex");
+    expect(await health(["claude", "codex"], { ...first, attemptId: "a03", phase: "budget" })).toBe(
+      "codex",
+    );
+    expect(await health([], { harnessId: "codex" })).toBe("codex");
   });
 });

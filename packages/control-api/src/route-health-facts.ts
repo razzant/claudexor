@@ -4,13 +4,21 @@
  * its primary harness and its effective access) and nothing else of the run
  * card, so it never goes through the shared summarizer, which also projects
  * budgets from the whole event journal and reads artifacts without a size
- * limit. This read opens at most three small engine artifacts, each capped at
- * ROUTE_HEALTH_ARTIFACT_MAX_BYTES, and never the event journal. An artifact
+ * limit. This read opens at most four small engine artifacts, each capped at
+ * ROUTE_HEALTH_ARTIFACT_MAX_BYTES, and never the event journal: the work
+ * product only for a deep scan whose synthesis was skipped, where it names the
+ * scout that produced the report, as on the run card. An artifact
  * that is absent, malformed or over the cap counts as absent, so the run
  * falls back along the contract's attribution order, down to unknown. It runs
  * in the shared bulk worker (job kind `route-facts`), off the control plane.
  */
-import { RunFailure, RunTelemetry, TaskContract, type ControlRunSummary } from "@claudexor/schema";
+import {
+  RunFailure,
+  RunTelemetry,
+  TaskContract,
+  WorkProduct,
+  type ControlRunSummary,
+} from "@claudexor/schema";
 import { safeReadStructuredArtifact } from "./run-artifact-read.js";
 import { controlRoute } from "./run-card-facts.js";
 import { paramsRecord, type DaemonRunRecord } from "./run-record.js";
@@ -38,6 +46,26 @@ function bounded<T>(
   }
 }
 
+/**
+ * A failure record written before `attemptIsAuthor` may name the first of several
+ * failed candidates. Its harness owns the run only when it was the run's one lane:
+ * every recorded attempt used it, or, without readable attempts, the request pool
+ * held nothing else. A budget denial names the exact lane it refused, and a
+ * failure that names no attempt was attributed by its own writer: both keep it.
+ */
+function provenFailureHarness(
+  failure: RunFailure,
+  telemetry: RunTelemetry | null,
+  pool: unknown,
+): RunFailure {
+  if (failure.attemptId === null || failure.attemptIsAuthor || failure.phase === "budget")
+    return failure;
+  const recorded = telemetry?.attempts.map((attempt) => attempt.harness_id) ?? [];
+  const lanes: unknown[] = recorded.length > 0 ? recorded : Array.isArray(pool) ? pool : [];
+  const proven = lanes.length > 0 && lanes.every((lane) => lane === failure.harnessId);
+  return proven ? failure : { ...failure, harnessId: null };
+}
+
 export function routeHealthFactsOf(record: DaemonRunRecord): RouteHealthFacts {
   const params = paramsRecord(record);
   const telemetry = bounded(record, "final/telemetry.yaml", RunTelemetry);
@@ -57,9 +85,18 @@ export function routeHealthFactsOf(record: DaemonRunRecord): RouteHealthFacts {
           runDir: record.runDir ?? null,
         })
       : null);
+  const product =
+    telemetry?.deep_scan_synthesis?.status === "skipped"
+      ? bounded(record, "final/work_product.yaml", WorkProduct)
+      : null;
   return {
-    route: controlRoute(telemetry, params),
-    failure,
+    route: controlRoute(
+      telemetry,
+      params,
+      failure,
+      product?.kind === "report" ? product.producer_attempt_id : undefined,
+    ),
+    failure: failure && provenFailureHarness(failure, telemetry, params["harnesses"]),
     primaryHarness:
       typeof params["primaryHarness"] === "string" ? params["primaryHarness"] : undefined,
     effectiveAccess,

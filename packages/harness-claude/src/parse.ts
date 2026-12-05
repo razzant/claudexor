@@ -1,5 +1,5 @@
-import type { HarnessEvent, ToolKind, ToolRef } from "@claudexor/schema";
-import { InputTokenUsage } from "@claudexor/schema";
+import type { HarnessEvent, ToolRef } from "@claudexor/schema";
+import { COMMAND_EXIT_OBSERVED, InputTokenUsage } from "@claudexor/schema";
 import { turnLimitError } from "@claudexor/core";
 import { nowIso } from "@claudexor/util";
 import { BROWSER_MCP_SERVER, browserPageRetrieval } from "@claudexor/core";
@@ -13,6 +13,8 @@ import { isSuccessResultFrame } from "./interactive.js";
 import { requiredMcpStartupReceipts } from "./required-mcp.js";
 import { createClaudeQuestionTracker, type ClaudeQuestionInput } from "./question-outcome.js";
 import { summarizeToolResultContent, toolResultText } from "./tool-output.js";
+import { createClaudeCommandEnds } from "./command-end.js";
+import { EDIT_TOOLS, toolKindFor, toolTarget } from "./tool-identity.js";
 import { claudeApiRetryEvents, claudeEntitlementEvents } from "./retry-signals.js";
 import {
   claudeCompletion,
@@ -25,17 +27,7 @@ import {
 
 type Json = any;
 
-const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const BROWSER_TOOL_PREFIX = `mcp__${BROWSER_MCP_SERVER}__`;
-
-function toolKindFor(name: string): ToolKind {
-  if (name === "WebSearch" || name === "WebFetch") return "web";
-  if (name === "Bash" || name === "BashOutput" || name === "KillShell") return "command";
-  if (name === "Glob" || name === "Grep") return "search";
-  if (name === "Read" || name === "LS" || EDIT_TOOLS.has(name)) return "file";
-  if (name.startsWith("mcp__")) return "mcp";
-  return "other";
-}
 
 export type ClaudeEventParser = (obj: Json, sessionId: string) => HarnessEvent[] | null;
 
@@ -62,6 +54,7 @@ export function createClaudeParser(opts: ClaudeParserOptions = {}): ClaudeEventP
   const turns: ClaudeTurnState = { results: 0, cumulativeCostUsd: null };
   const speech = createClaudeSpeechState();
   const questions = createClaudeQuestionTracker(opts.questionInput);
+  const commands = createClaudeCommandEnds();
   return (obj: Json, sessionId: string): HarnessEvent[] | null =>
     parseClaudeEventStateful(
       obj,
@@ -72,6 +65,7 @@ export function createClaudeParser(opts: ClaudeParserOptions = {}): ClaudeEventP
       turns,
       speech,
       questions,
+      commands,
     );
 }
 
@@ -176,6 +170,7 @@ function parseClaudeEventStateful(
   turns: ClaudeTurnState = { results: 0, cumulativeCostUsd: null },
   speech: ClaudeSpeechState = createClaudeSpeechState(),
   questions = createClaudeQuestionTracker(),
+  commands = createClaudeCommandEnds(),
 ): HarnessEvent[] | null {
   const ts = nowIso();
   const type = obj?.type;
@@ -282,6 +277,7 @@ function parseClaudeEventStateful(
           target: toolTarget(name, input),
         };
         if (tool.use_id) pendingTools.set(tool.use_id, tool);
+        commands.called(tool, input);
         if (name === "AskUserQuestion") questions.asked(tool.use_id);
         if (EDIT_TOOLS.has(name)) {
           const path = input.file_path ?? input.path ?? input.notebook_path;
@@ -368,6 +364,10 @@ function parseClaudeEventStateful(
     if (obj.isReplay === true) return [];
     const content: Json[] = obj.message?.content ?? [];
     const out: HarnessEvent[] = [];
+    // A user text (`content` a string) holds no tool results and yields nothing.
+    const results = Array.isArray(content)
+      ? content.filter((block) => block?.type === "tool_result").length
+      : 0;
     for (const block of content) {
       if (block?.type === "tool_result") {
         const detail = summarizeToolResultContent(block.content);
@@ -375,6 +375,7 @@ function parseClaudeEventStateful(
         const useId = typeof block.tool_use_id === "string" ? block.tool_use_id : undefined;
         const origin = useId ? pendingTools.get(useId) : undefined;
         if (useId) pendingTools.delete(useId);
+        const ended = commands.ended(useId, obj, results);
         // ExitPlanMode and AskUserQuestion are Claude's interactive FLOW
         // CONTROL tools, not work tools. Their is_error result ends the
         // interaction: a benign thinking event (detail preserved, the question
@@ -446,6 +447,8 @@ function parseClaudeEventStateful(
               ? `tool_result: ${status}${detail ? `: ${detail}` : ""}`
               : "tool_result",
           tool,
+          // The CLI's typed frames show this shell call ended (command-end.ts, #450).
+          ...(ended && status === "ok" ? { payload: { code: COMMAND_EXIT_OBSERVED } } : {}),
         });
       }
     }
@@ -546,6 +549,10 @@ function parseClaudeEventStateful(
 
   if (type === "stream_event") return claudeStreamEvents(obj, sessionId, ts, speech);
 
+  // A shell call's task start / completion (command-end.ts); no event of its own.
+  if (type === "system" && (obj.subtype === "task_started" || obj.subtype === "task_notification"))
+    commands.task(obj);
+
   // recognized but uninteresting system subtypes (incl. 2.1.165's
   // `post_turn_summary` review-status frame): known plumbing, never counted as
   // a dropped event. The SIGNAL-bearing system subtype (`compact_boundary`) is
@@ -566,19 +573,6 @@ function parseClaudeEventStateful(
   if (type === "command_lifecycle") return [];
 
   return null;
-}
-
-function toolTarget(name: string, input: Record<string, unknown>): string | undefined {
-  const candidates = [
-    input["query"],
-    input["url"],
-    input["file_path"],
-    input["path"],
-    input["command"],
-  ];
-  const found = candidates.find((v) => typeof v === "string" && v.trim().length > 0);
-  // The agent's own tool input (INV-146): bounded for display, never masked.
-  return found ? `${name}: ${String(found)}`.slice(0, 500) : undefined;
 }
 
 function numberOrUndef(v: unknown): number | undefined {

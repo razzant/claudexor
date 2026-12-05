@@ -738,15 +738,42 @@ describe("claudexor inspect lookup outcomes (built CLI, #235)", () => {
     );
   });
 
-  it("reads the run directory the daemon recorded, verbatim", async () => {
-    const runDir = materializeRun(otherProject(), "run-tree");
-    await startStubDaemon(
-      detailRoute({ jobId: "job-tree", runId: "run-alias", state: "running", runDir }),
-    );
-    const result = await inspect(["run-alias", "--json"]);
-    expect(result).toMatchObject({ status: 0, stderr: "" });
-    expect(JSON.parse(result.stdout)).toMatchObject({ runId: "run-tree", runDir });
-  });
+  it.each([
+    {
+      kind: "enriched",
+      route: {
+        requestedHarness: "codex",
+        requestedModel: "chosen",
+        harnessId: "claude",
+        adapterHandoff: true,
+        submittedModel: "reserve",
+        submittedNativeModel: "reserve-high",
+        observedModel: "reserve-reported",
+        verified: true,
+        harnessFallback: true,
+        fallbackFromHarness: "codex",
+      },
+      source: "daemon",
+    },
+    { kind: "malformed", route: { adapterHandoff: [] }, source: "run_dir" },
+  ])(
+    "uses one lookup for the daemon's recorded run directory and $kind route",
+    async ({ route, source }) => {
+      const runDir = materializeRun(otherProject(), "run-tree");
+      await startStubDaemon(
+        detailRoute({ jobId: "job-tree", runId: "run-alias", state: "running", runDir, route }),
+      );
+      const result = await inspect(["run-alias", "--json"]);
+      expect(result).toMatchObject({ status: 0, stderr: "" });
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        runId: "run-tree",
+        runDir,
+        routeSource: source,
+        route: source === "daemon" ? route : null,
+      });
+      expect(requests).toEqual(["GET /healthz", "POST /v2/handshake", "GET /v2/runs/run-alias"]);
+    },
+  );
 
   it("refuses a recorded run directory that is relative or outside a run store", async () => {
     const outside = join(dir, "not-a-run-store", "run-odd");

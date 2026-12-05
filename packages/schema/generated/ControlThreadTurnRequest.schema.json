@@ -68,6 +68,10 @@
           "$ref": "#/definitions/ControlThreadTurnRequest/properties/harnesses/items",
           "description": "Scalar model convenience: expands to the resolved primary harness only (never the pool); rejected with a multi-harness pool and no primary — use models instead."
         },
+        "strictModel": {
+          "type": "boolean",
+          "description": "When true, require an explicit singleton harness and model and prohibit engine fallback to another harness or model. Omission or false keeps ordinary routing."
+        },
         "models": {
           "type": "object",
           "additionalProperties": {
@@ -94,7 +98,7 @@
             "ultrafast",
             "economy"
           ],
-          "description": "Advisory service preference. Fast, Ultrafast or Economy may use ordinary Standard service; fallback never introduces Fast or Ultrafast, and Fast never selects Ultrafast. Omission preserves native defaults. Explicit native serviceTier takes precedence."
+          "description": "Advisory service preference. Fast, Ultrafast or Economy may use ordinary Standard service, and Codex Ultrafast first tries advertised, permitted Fast; no other fallback introduces Fast or Ultrafast. Omission preserves native defaults. Explicit native serviceTier takes precedence."
         },
         "promptCacheTtl": {
           "type": "string",
@@ -363,7 +367,7 @@
               },
               "processingPreference": {
                 "$ref": "#/definitions/ControlThreadTurnRequest/properties/processingPreference",
-                "description": "Advisory service preference. Fast, Ultrafast or Economy may use ordinary Standard service; fallback never introduces Fast or Ultrafast, and Fast never selects Ultrafast. Omission preserves native defaults. Explicit native serviceTier takes precedence."
+                "description": "Advisory service preference. Fast, Ultrafast or Economy may use ordinary Standard service, and Codex Ultrafast first tries advertised, permitted Fast; no other fallback introduces Fast or Ultrafast. Omission preserves native defaults. Explicit native serviceTier takes precedence."
               }
             },
             "required": [

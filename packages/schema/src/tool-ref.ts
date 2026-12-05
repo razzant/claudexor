@@ -82,6 +82,19 @@ export type ToolCommandOutcome = z.infer<typeof ToolCommandOutcome>;
  */
 export const COMMAND_OUTCOME_REFINED = "command_outcome_refined";
 
+/**
+ * `payload.code` of an `ok` command `tool_result` whose end the adapter observed
+ * in typed vendor frames that carry no exit code (Claude Bash/PowerShell: the
+ * call's foreground task reported `completed` before its result, or the result
+ * frame holds the tool's own synchronous result, `interrupted: false`, with no
+ * background sign). The adapter keeps the reported status and adds no
+ * `command_outcome`, so recovery, ACP updates and continuation evidence read the
+ * row as before. Only a reader of observed exits (the opted-in timeline facts)
+ * reads this code; without it, an exit code or an `exited` outcome, a command's
+ * `ok` proves no exit.
+ */
+export const COMMAND_EXIT_OBSERVED = "command_exit_observed";
+
 /** The call and refined command facts of a `command_outcome_refined` status
  * event or of its stored `harness.event` payload; null for anything else,
  * including a row that claims an exit or an undefined report. */

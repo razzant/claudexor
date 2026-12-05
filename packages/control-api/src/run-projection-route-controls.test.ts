@@ -26,7 +26,10 @@ const offWeb = {
   status: "none",
 };
 
-function summary(telemetry: Record<string, unknown> | null): ControlRunSummary {
+function summary(
+  telemetry: Record<string, unknown> | null,
+  params?: Record<string, unknown>,
+): ControlRunSummary {
   const runDir = mkdtempSync(join(tmpdir(), "claudexor-route-controls-projection-"));
   roots.push(runDir);
   mkdirSync(join(runDir, "final"));
@@ -52,7 +55,7 @@ function summary(telemetry: Record<string, unknown> | null): ControlRunSummary {
     taskId: "task-rc",
     state: "succeeded",
     runDir,
-    params: { mode: "agent", prompt: "audit", access: "readonly" },
+    params: { mode: "agent", prompt: "audit", access: "readonly", ...params },
   };
   return ControlRunSummary.parse(summarizeRun(record));
 }
@@ -252,3 +255,42 @@ describe("route controls and web scope on the run summary", () => {
     });
   });
 });
+
+it.each([true, false, null] as const)(
+  "carries the deciding handoff through the public run summary (%s)",
+  (fallback) => {
+    const native =
+      fallback === null
+        ? null
+        : {
+            submitted: fallback ? "alternate" : "requested",
+            observed: fallback ? null : "Requested display label",
+            model_fallback: fallback,
+          };
+    const result = summary(
+      {
+        final_attempt_id: "a02",
+        attempts: [
+          { attempt_id: "a01", harness_id: "codex", web: offWeb, observed_model: "earlier" },
+          {
+            attempt_id: "a02",
+            harness_id: "codex",
+            web: offWeb,
+            observed_model: "earlier native try",
+            last_native_model: native,
+          },
+        ],
+      },
+      { primaryHarness: "codex", model: "requested" },
+    );
+    expect(result.route).toMatchObject({
+      requestedModel: "requested",
+      harnessId: "codex",
+      adapterHandoff: native !== null,
+      submittedModel: native?.submitted ?? null,
+      modelFallback: fallback,
+      observedModel: native?.observed ?? null,
+      verified: fallback === false,
+    });
+  },
+);

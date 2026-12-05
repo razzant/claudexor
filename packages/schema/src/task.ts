@@ -350,6 +350,12 @@ export const TaskContract = z
       ),
     processing_preference: ProcessingPreference.optional(),
     prompt_cache_ttl: PromptCacheTtl.optional(),
+    strict_model: z
+      .boolean()
+      .optional()
+      .describe(
+        "Keep the requested model on the singleton task route; never apply an engine model override.",
+      ),
     /** QA-035: the RESOLVED reasoning-effort per admitted lane, frozen at
      * contract build so Exact Retry replays the effort that actually governed
      * the run instead of re-reading (possibly changed) settings. Empty = no

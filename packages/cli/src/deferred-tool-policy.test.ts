@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { routeSpecKnobs } from "../../orchestrator/src/route-spec-knobs.js";
 vi.mock("@claudexor/schema", () => import("../../schema/src/index.js"));
 vi.mock("@claudexor/control-api", () => import("../../control-api/src/index.js"));
 vi.mock("@claudexor/orchestrator", () => import("../../orchestrator/src/index.js"));
@@ -85,21 +86,9 @@ function config(allow: string[] = [], deny: string[] = []) {
 // manifest/doctor are offline; run() must never be entered by preparation.
 interface LaneOwner {
   resolveCandidateAdapters(input: RunInput, intent: "implement"): Promise<RoutedAdapter[]>;
-  routeSpecKnobs(
-    route: RoutedAdapter,
-    contract: ActiveTaskContract,
-  ): Parameters<LaneOwner["harnessSpecKnobs"]>[1];
   harnessSpecKnobs(
     contract: ActiveTaskContract,
-    knobs: {
-      webPolicy: "auto" | "off" | "on";
-      toolsAllow: string[];
-      toolsDeny: string[];
-      model: string | null;
-      effort: HarnessRunSpec["effort_hint"];
-      maxTurns: number | null;
-      promptCacheTtl?: "5m" | "1h";
-    },
+    knobs: ReturnType<typeof routeSpecKnobs>,
     intent: "implement",
   ): Partial<HarnessRunSpec>;
 }
@@ -189,7 +178,7 @@ async function fixture(allow: string[] = [], deny: string[] = []) {
       () => {},
     );
     const contract = buildTaskContract(resolved, "task-fixture", "agent", {});
-    const knobs = owner!.routeSpecKnobs(route!, contract);
+    const knobs = routeSpecKnobs(route!, contract);
     const spec = HarnessRunSpec.parse({
       session_id: "fixture",
       intent: "implement",

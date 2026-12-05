@@ -701,7 +701,12 @@ export function createSetupJobManager(opts: SetupJobManagerOptions) {
       return;
     }
     job = persistNativeCommandOutcome(jobId, result);
-    const runnerFailure = setupRunnerFailureOutcome(job.harness, result, platform);
+    const runnerFailure = setupRunnerFailureOutcome(
+      job.harness,
+      result,
+      platform,
+      job.authorization?.executable.realpath,
+    );
     if (runnerFailure) {
       finish(jobId, ...runnerFailure);
       return;

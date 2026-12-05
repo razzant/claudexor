@@ -429,6 +429,20 @@ export class BudgetLedger {
     this.quotaSnapshots.set(quotaSnapshotIdentity(snapshot), snapshot);
   }
 
+  /** The registry's complete admission view for one pool, after its login probes.
+   * Stream observations, other routes and financial holds keep their own lifetimes. */
+  replacePoolQuotaSnapshots(
+    harnessId: string,
+    credentialRoute: CredentialRoute,
+    snapshots: readonly QuotaSnapshot[],
+  ): void {
+    const belongs = ({ subject }: QuotaSnapshot) =>
+      subject.harness === harnessId && subject.credential_route === credentialRoute;
+    for (const [id, snapshot] of this.quotaSnapshots)
+      if (belongs(snapshot)) this.quotaSnapshots.delete(id);
+    for (const snapshot of snapshots) if (belongs(snapshot)) this.observeQuotaSnapshot(snapshot);
+  }
+
   observationsFor(harnessId: string): BudgetObservation[] {
     return this.observations.filter((observation) => observation.harness_id === harnessId);
   }
@@ -527,22 +541,19 @@ export class BudgetLedger {
       );
     }
     const slacks: number[] = [];
-    for (const observation of latest.values()) {
-      if (
-        typeof observation.used_ratio !== "number" ||
-        typeof observation.window_seconds !== "number" ||
-        !observation.resets_at
-      )
-        continue;
-      const resetMs = Date.parse(observation.resets_at);
-      if (!Number.isFinite(resetMs) || resetMs <= now) continue;
-      const remaining = Math.min(
-        1,
-        Math.max(0, (resetMs - now) / 1000 / observation.window_seconds),
-      );
-      const elapsedFraction = 1 - remaining;
-      slacks.push(elapsedFraction - observation.used_ratio);
-    }
+    const addSlack = ({
+      used_ratio,
+      window_seconds,
+      resets_at,
+    }: Pick<BudgetObservation, "used_ratio" | "window_seconds" | "resets_at">): void => {
+      if (typeof used_ratio !== "number" || typeof window_seconds !== "number" || !resets_at)
+        return;
+      const resetMs = Date.parse(resets_at);
+      if (!Number.isFinite(resetMs) || resetMs <= now) return;
+      const fractionLeft = (resetMs - now) / 1000 / window_seconds;
+      slacks.push(1 - Math.min(1, Math.max(0, fractionLeft)) - used_ratio);
+    };
+    for (const observation of latest.values()) addSlack(observation);
     if (credentialRoute) {
       for (const snapshot of this.snapshotsFor(harnessId, credentialRoute, credentialSubjectId)) {
         for (const constraint of snapshot.constraints) {
@@ -551,19 +562,7 @@ export class BudgetLedger {
             !quotaConstraintAppliesToModel(constraint, model)
           )
             continue;
-          if (
-            typeof constraint.used_ratio !== "number" ||
-            typeof constraint.window_seconds !== "number" ||
-            !constraint.resets_at
-          )
-            continue;
-          const resetMs = Date.parse(constraint.resets_at);
-          if (!Number.isFinite(resetMs) || resetMs <= now) continue;
-          const remaining = Math.min(
-            1,
-            Math.max(0, (resetMs - now) / 1000 / constraint.window_seconds),
-          );
-          slacks.push(1 - remaining - constraint.used_ratio);
+          addSlack(constraint);
         }
       }
     }

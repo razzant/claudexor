@@ -1,3 +1,5 @@
+import { modelHandoff } from "./observed-model-telemetry.js";
+import type { TelemetryAttempt } from "./runTelemetryWriter.js";
 export { rawScoutBundle } from "./deepScanOutput.js";
 import {
   bindProcessingAdmission,
@@ -121,7 +123,7 @@ export interface DeepScanReducerArgs {
   paths: RunPaths;
   signal?: AbortSignal;
   onHarnessEvent?: (ev: HarnessEvent) => void;
-  attemptTelemetries: { attemptId: string; harnessId: string; telemetry: AttemptTelemetry }[];
+  attemptTelemetries: TelemetryAttempt[];
 }
 
 export type DeepScanReducerResult =
@@ -377,16 +379,19 @@ export async function runDeepScanReducer(
       ...(built.ignored?.length ? { ignored_settings: built.ignored } : {}),
     });
     const pacing = { waiting: false, version: 0 };
-    const watched = withInactivityWatchdog(runModelGovernedRoute(args.routed, spec), {
-      timeoutMs: deps.inactivityTimeoutMs,
-      countsAsProgress: countsAsAgentProgress,
-      onTimeout: () => {
-        reducerAbort.abort();
-        cancelActiveSession();
+    const watched = withInactivityWatchdog(
+      runModelGovernedRoute(args.routed, spec, { onHandoff: modelHandoff(telemetry) }),
+      {
+        timeoutMs: deps.inactivityTimeoutMs,
+        countsAsProgress: countsAsAgentProgress,
+        onTimeout: () => {
+          reducerAbort.abort();
+          cancelActiveSession();
+        },
+        ...laneSuspension(pacing),
+        cleanupDeadlineMs: cleanupGraceMs,
       },
-      ...laneSuspension(pacing),
-      cleanupDeadlineMs: cleanupGraceMs,
-    });
+    );
     const read = pacedByAppends(watched, [paths.eventsPath, attemptEventsPath], pacing);
     const iterator = read[Symbol.asyncIterator]();
     for (;;) {
@@ -469,8 +474,13 @@ export async function runDeepScanReducer(
     webRequiredUnsatisfied: false,
     workState: finalized.workState,
   });
-  // Roster/cost visible: the reducer is a normal attempt in run telemetry.
-  args.attemptTelemetries.push({ attemptId, harnessId: adapter.id, telemetry });
+  // A dispatched reducer is a distinct synthesis role, not a scout fallback.
+  args.attemptTelemetries.push({
+    attemptId,
+    harnessId: adapter.id,
+    telemetry,
+    harnessFallbackFrom: null,
+  });
   if (runCancelled) {
     log.emit("harness.completed", {
       harness_id: adapter.id,
@@ -521,7 +531,7 @@ export async function resolveDeepScanSynthesis(
     paths: RunPaths;
     signal?: AbortSignal;
     onHarnessEvent?: (ev: HarnessEvent) => void;
-    attemptTelemetries: { attemptId: string; harnessId: string; telemetry: AttemptTelemetry }[];
+    attemptTelemetries: TelemetryAttempt[];
   },
 ): Promise<{
   deepScanSynthesis: DeepScanSynthesis;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { makeOutcomeFacts } from "@claudexor/schema";
+import { COMMAND_EXIT_OBSERVED, makeOutcomeFacts } from "@claudexor/schema";
 import { timelineEvents } from "./run-timeline.js";
 
 describe("timeline preparation stop disclosure", () => {
@@ -226,5 +226,191 @@ describe("timelineEvents projects workspace.prepared (#563)", () => {
     expect(row(["input.txt"], { files: 1 }, []).severity).toBe("info");
     expect(row(["empty"], { directories: 1 }, []).severity).toBe("info");
     expect(row(["link"], { symlinks: 1 }, []).detail).toContain("copied as links, not followed");
+  });
+});
+
+describe("timeline typed harness row facts", () => {
+  const harness = (payload: Record<string, unknown>) => ({
+    type: "harness.event",
+    payload: { harness_id: "codex", attempt_id: "a01", session_id: "s1", ...payload },
+  });
+  const withFacts = (events: Record<string, unknown>[]) =>
+    timelineEvents({}, events, undefined, { includeTimelineFacts: true });
+  const facts = (rows: ReturnType<typeof timelineEvents>) =>
+    rows.map(({ harnessEventType, toolStatus, toolExitCode, contextKind }) =>
+      JSON.parse(JSON.stringify({ harnessEventType, toolStatus, toolExitCode, contextKind })),
+    );
+
+  it("projects the event type, reported status and exit code, and the context kind", () => {
+    const rows = withFacts([
+      harness({
+        type: "tool_call",
+        text: "fixture-cmd --check",
+        tool: { name: "command", kind: "command", use_id: "item-7", target: "fixture-cmd --check" },
+      }),
+      harness({
+        type: "tool_result",
+        text: "tool_result: error: fixture failure",
+        tool: { name: "command", kind: "command", use_id: "item-7", status: "error", exit_code: 2 },
+      }),
+      harness({
+        type: "status",
+        text: "context compaction completed",
+        context: {
+          kind: "compaction_completed",
+          cause: "unknown",
+          trigger: null,
+          pre_tokens: null,
+        },
+        payload: { code: "context_compaction_completed", item_id: "compact-1" },
+      }),
+    ]);
+    expect(facts(rows)).toEqual([
+      { harnessEventType: "tool_call" },
+      { harnessEventType: "tool_result", toolStatus: "error", toolExitCode: 2 },
+      { harnessEventType: "status", contextKind: "compaction_completed" },
+    ]);
+    // A use id is unique only within one native session: it is not a row fact.
+    expect(rows[0]).not.toHaveProperty("toolUseId");
+  });
+
+  it("builds the facts only for a reader that asked; the default rows keep the released shape", () => {
+    const events = [
+      harness({
+        type: "tool_result",
+        text: "tool_result: error",
+        tool: { name: "command", kind: "command", status: "error", exit_code: 2 },
+      }),
+    ];
+    const [plain] = timelineEvents({}, events);
+    for (const key of ["harnessEventType", "toolStatus", "toolExitCode", "contextKind"])
+      expect(plain).not.toHaveProperty(key);
+    expect(withFacts(events)[0]).toEqual({
+      ...plain,
+      harnessEventType: "tool_result",
+      toolStatus: "error",
+      toolExitCode: 2,
+    });
+  });
+
+  it("reads Claude's legacy PowerShell row as a command, the same name elsewhere as reported", () => {
+    const row = (ids: Record<string, string>) => ({
+      type: "harness.event",
+      payload: {
+        ...ids,
+        type: "tool_result",
+        text: "tool_result",
+        // Claude journals before this release: kind `other`, no observed end.
+        tool: { name: "PowerShell", kind: "other", use_id: "toolu-ps", status: "ok" },
+      },
+    });
+    // Claude is identified as the row identifies its harness: `harness_id`, else `harness`.
+    const rows = withFacts([
+      row({ harness_id: "claude" }),
+      row({ harness: "claude" }),
+      row({ harness_id: "codex" }),
+      row({ harness_id: "codex", harness: "claude" }),
+    ]);
+    expect(rows.map((r) => r.harnessId)).toEqual(["claude", "claude", "codex", "codex"]);
+    expect(facts(rows)).toEqual([
+      { harnessEventType: "tool_result" },
+      { harnessEventType: "tool_result" },
+      { harnessEventType: "tool_result", toolStatus: "ok" },
+      { harnessEventType: "tool_result", toolStatus: "ok" },
+    ]);
+  });
+
+  it("never reports ok or an exit code for a command whose exit was not observed (#450)", () => {
+    const result = (tool: Record<string, unknown>) =>
+      harness({
+        type: "tool_result",
+        text: "tool_result",
+        tool: { name: "shell", kind: "command", ...tool },
+      });
+    const rows = withFacts([
+      // Cursor: a successful handoff to a background shell, and an elapsed timeout.
+      result({ status: "ok", command_outcome: { state: "backgrounded", shell_id: "3" } }),
+      result({
+        status: "ok",
+        exit_code: 0,
+        command_outcome: { state: "timed_out", timeout_ms: 30000 },
+      }),
+      result({ status: "error", command_outcome: { state: "unknown" } }),
+      result({ status: "ok", exit_code: 0, command_outcome: { state: "exited" } }),
+    ]);
+    expect(facts(rows)).toEqual([
+      { harnessEventType: "tool_result" },
+      { harnessEventType: "tool_result" },
+      { harnessEventType: "tool_result", toolStatus: "error" },
+      { harnessEventType: "tool_result", toolStatus: "ok", toolExitCode: 0 },
+    ]);
+    expect(rows.map((row) => row.severity)).toEqual(["warning", "warning", "error", "info"]);
+  });
+
+  it("reports a command's ok only with an observed end, other tools' status as reported", () => {
+    const result = (tool: Record<string, unknown>, payload?: Record<string, unknown>) =>
+      harness({
+        type: "tool_result",
+        text: "tool_result",
+        tool: { name: "Bash", kind: "command", use_id: "toolu-1", status: "ok", ...tool },
+        ...(payload ? { payload } : {}),
+      });
+    const rows = withFacts([
+      // The raw normalized Claude result as journaled before this release
+      // (e.g. a background handoff): an ok with no evidence of an exit.
+      result({}),
+      // The same row with its foreground task's typed completion observed.
+      result({}, { code: COMMAND_EXIT_OBSERVED }),
+      // An observed exit code, and a typed exited outcome.
+      result({ exit_code: 0 }),
+      result({ command_outcome: { state: "exited" } }),
+      // A failed command, and a non-command tool, keep their reported status.
+      result({ status: "error" }),
+      result({ name: "Read", kind: "file" }),
+    ]);
+    expect(facts(rows)).toEqual([
+      { harnessEventType: "tool_result" },
+      { harnessEventType: "tool_result", toolStatus: "ok" },
+      { harnessEventType: "tool_result", toolStatus: "ok", toolExitCode: 0 },
+      { harnessEventType: "tool_result", toolStatus: "ok" },
+      { harnessEventType: "tool_result", toolStatus: "error" },
+      { harnessEventType: "tool_result", toolStatus: "ok" },
+    ]);
+    // The ordinary rows are unchanged: only the opted-in fact reads the evidence.
+    expect(rows.map((row) => row.severity)).toEqual([
+      "info",
+      "info",
+      "info",
+      "info",
+      "error",
+      "info",
+    ]);
+  });
+
+  it("leaves unreported and unrecognized facts out, never reading them as success", () => {
+    const rows = withFacts([
+      // An older engine journaled a compaction without its typed signal.
+      harness({ type: "context", title: "context" }),
+      harness({
+        type: "tool_result",
+        text: "tool_result",
+        tool: { name: "x", status: "maybe", exit_code: 1.5 },
+      }),
+      {
+        type: "run.created",
+        payload: {
+          type: "tool_result",
+          tool: { status: "ok" },
+          context: { kind: "compaction_completed" },
+        },
+      },
+    ]);
+    expect(facts(rows)).toEqual([
+      { harnessEventType: "context" },
+      { harnessEventType: "tool_result" },
+      {},
+    ]);
+    for (const key of ["toolStatus", "toolExitCode", "contextKind"])
+      expect(rows[2]).not.toHaveProperty(key);
   });
 });

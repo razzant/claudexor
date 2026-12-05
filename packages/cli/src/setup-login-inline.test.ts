@@ -5,8 +5,36 @@ import { terminalLoginFallback, terminalLoginReport } from "./setup-login-fallba
 
 type TerminalJob = Pick<
   ControlSetupJob,
-  "harness" | "state" | "message" | "nativeCommand" | "profileId"
+  "harness" | "state" | "message" | "nativeCommand" | "profileId" | "execution"
 >;
+
+function engineExecution(
+  platform: "darwin" | "linux" | "win32",
+): NonNullable<ControlSetupJob["execution"]> {
+  return {
+    executionId: "exec-1",
+    commandDigest: "a".repeat(64),
+    manifestDigest: "b".repeat(64),
+    observedAt: "2026-07-23T00:00:00.500Z",
+    processGroup: {
+      schemaVersion: 1,
+      pgid: 42,
+      leader: {
+        status: "known",
+        pid: 42,
+        processGroupId: 42,
+        platform,
+        startToken: "fixture-start",
+        source:
+          platform === "darwin"
+            ? "proc_pidinfo"
+            : platform === "linux"
+              ? "procfs_stat"
+              : "win32_process_times",
+      },
+    },
+  };
+}
 
 function receipt(
   errorCode?: "device_auth_unsupported" | "spawn_failed",
@@ -31,6 +59,7 @@ describe("D-17 audit 8: CLI terminal login report", () => {
       harness: "codex",
       message: "codex does not expose typed device-code auth over its app-server",
       nativeCommand: receipt("device_auth_unsupported"),
+      execution: engineExecution("darwin"),
       profileId: null,
     };
     const report = terminalLoginReport(job, "codex");
@@ -74,6 +103,7 @@ describe("D-17 audit 8: CLI terminal login report", () => {
       harness: "codex",
       message: "codex does not expose typed device-code auth over its app-server",
       nativeCommand: receipt("device_auth_unsupported"),
+      execution: engineExecution("darwin"),
       profileId: "work",
     };
     const report = terminalLoginReport(job, "codex/wrong-observer");
@@ -91,6 +121,7 @@ describe("D-17 audit 8: typed nextAction", () => {
         state: "not_supported",
         harness: "codex",
         nativeCommand: receipt("device_auth_unsupported"),
+        execution: engineExecution("darwin"),
         profileId: null,
       }),
     ).toEqual({
@@ -107,10 +138,27 @@ describe("D-17 audit 8: typed nextAction", () => {
         state: "not_supported",
         harness: "codex",
         nativeCommand: receipt("device_auth_unsupported"),
+        execution: engineExecution("darwin"),
         profileId: "work",
       }),
     ).toMatchObject({ profileId: "work" });
   });
+
+  it.each(["linux", "win32", undefined] as const)(
+    "does not offer a Terminal on engine platform %s",
+    (platform) => {
+      const job: TerminalJob = {
+        harness: "codex",
+        state: "not_supported",
+        profileId: "work",
+        message: "Update the selected Codex on the engine host.",
+        nativeCommand: receipt("device_auth_unsupported"),
+        ...(platform ? { execution: engineExecution(platform) } : {}),
+      };
+      expect(terminalLoginFallback(job)).toBeNull();
+      expect(terminalLoginReport(job, "codex/work").lines.join(" ")).toContain(job.message);
+    },
+  );
 
   it("has no next action for an ordinary terminal or a plain not_supported", () => {
     expect(
@@ -142,6 +190,7 @@ describe("D-17 audit 8: typed nextAction", () => {
         harness: "claude",
         state: "not_supported",
         nativeCommand: receipt("device_auth_unsupported"),
+        execution: engineExecution("darwin"),
         profileId: "work",
       }),
     ).toBeNull();
@@ -202,6 +251,7 @@ function unsupportedJob(profileId: string | null = null): unknown {
     finishedAt: "2026-07-23T00:00:01.000Z",
     authCapability: AUTH_CAP_DISCLOSED,
     authorization: AUTHORIZATION,
+    execution: engineExecution("darwin"),
     nativeCommand: {
       executionId: "exec-1",
       commandDigest: "a".repeat(64),

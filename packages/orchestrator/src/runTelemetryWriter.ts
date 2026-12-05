@@ -26,6 +26,13 @@ export interface TelemetryAttempt {
   harnessId: string;
   telemetry: AttemptTelemetry;
   applied?: { harness_home_isolated?: boolean };
+  /** Null means the selected lane did not replace another harness. */
+  harnessFallbackFrom?: string | null;
+}
+
+/** Exclude retries of the same harness, even when they change the model. */
+export function replacedHarness(prior: string | null | undefined, selected: string): string | null {
+  return prior && prior !== selected ? prior : null;
 }
 
 /** The telemetry half of a candidate run: its attempt telemetry and applied facts. */
@@ -130,11 +137,19 @@ export function writeRunTelemetryArtifact(args: {
 }): void {
   const { store, finalDir, contract, runId, taskId, mode, attempts, finalAttemptId } = args;
   {
-    const records = attempts.map((a) =>
-      attemptTelemetryRecord(a.attemptId, a.harnessId, a.telemetry, a.applied),
-    );
+    const records = attempts.map((a) => {
+      const record = attemptTelemetryRecord(a.attemptId, a.harnessId, a.telemetry, a.applied);
+      // Selection is not handoff; a pre-dispatch refusal proves no transition.
+      if (
+        record.last_native_model?.model_fallback !== undefined &&
+        a.harnessFallbackFrom !== undefined
+      ) {
+        record.fallback_from_harness = a.harnessFallbackFrom;
+      }
+      return record;
+    });
     const finalRecord = finalAttemptId
-      ? records.find((r) => r.attempt_id === finalAttemptId)
+      ? records.findLast((r) => r.attempt_id === finalAttemptId)
       : undefined;
     const runWeb = finalRecord?.web ?? aggregateRunWebEvidence(records, contract);
     const telemetry = RunTelemetrySchema.parse({
@@ -163,14 +178,11 @@ export function writeRunTelemetryArtifact(args: {
           records.find((r) => r.auth_mode !== null) ??
           finalRecord ??
           records[0];
-        const requestedModel = disclosing?.requested_model ?? null;
-        // Only model-id effort carriers put the sent model in submittedNative;
-        // other adapters use it for service tiers or flags such as fastMode.
-        const sentModel =
-          disclosing?.effort_resolution?.parameter === "--model"
-            ? (disclosing.processing?.submittedNative ?? requestedModel)
-            : requestedModel;
-        const observedModel = disclosing?.observed_model ?? null;
+        // If the final lane didn't disclose auth, this receipt names a different
+        // attempt. Use only the named attempt's last physical handoff and report.
+        const native = disclosing?.last_native_model ?? null;
+        const sentModel = native ? (native.native ?? native.submitted) : null;
+        const observedModel = native?.observed ?? null;
         // The requested route is the RESOLVED per-harness preference of the
         // disclosing lane (run-level scalar → per-harness config → global),
         // not the bare run-level scalar — otherwise a configured
@@ -185,9 +197,7 @@ export function writeRunTelemetryArtifact(args: {
           reason: deriveAuthRouteReason(requestedRoute, disclosing?.auth_mode ?? null),
           harness_id: disclosing?.harness_id ?? null,
           attempt_id: disclosing?.attempt_id ?? null,
-          // The DECIDING attempt's disclosed profile (adapters stamp it on
-          // stream events; rotation makes it differ from the contract's
-          // requested id) — never the frozen request.
+          // Profile from the same named attempt, never the frozen request.
           profile_id: disclosing?.profile_id ?? null,
           // Typed mismatch, only when BOTH sides are known and differ.
           model_mismatch:

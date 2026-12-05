@@ -10,8 +10,10 @@ import type { HarnessEvent } from "@claudexor/schema";
 import { measureWork, nowIso, redactSecrets } from "@claudexor/util";
 import {
   asObject,
+  CodexRpcError,
   CodexServerRequestRefusal,
   codexAppServerEvents,
+  codexAppServerReply,
   codexRequestRefusal,
   createCodexSteer,
   errorText,
@@ -34,8 +36,8 @@ import { CodexApprovals } from "./app-server-approvals.js";
 import { CodexAsyncQuestions } from "./app-server-async-questions.js";
 import { CodexAutoReview } from "./app-server-auto-review.js";
 import { codexNotificationReaders, startCodexThread, startCodexTurn } from "./app-server-start.js";
-import { CodexContextWindow, contextWindowTokens } from "./app-server-context-window.js";
-import { codexTurnSandboxPolicy } from "./app-server-session.js";
+import { CodexContextWindow } from "./app-server-context-window.js";
+import { codexRootParseState, codexTurnSandboxPolicy } from "./app-server-session.js";
 import {
   CodexRunCleanup,
   CodexSubagentThreads,
@@ -48,8 +50,10 @@ import {
   observeCodexRootError,
   ownsNotification,
 } from "./app-server-threads.js";
-import { parseCodexStderrFailure, type CodexParseState } from "./parse.js";
+import { parseCodexStderrFailure } from "./parse.js";
 import { CodexRpcRequests } from "./app-server-rpc.js";
+import { CODEX_INVALID_REQUEST } from "./missing-capability.js";
+import { CodexCompactionObserver } from "./app-server-compaction.js";
 import { codexResumeIdentityMismatch } from "./resume-identity.js";
 export { CodexAppServerController } from "./app-server-protocol.js";
 export { codexAppServerEvents, codexAppServerThreadParams } from "./app-server-protocol.js";
@@ -62,7 +66,7 @@ export async function* runCodexAppServer(
   verifyCodexAttachments(input.spec.attachments);
   const run = input.spawn ?? spawnProcess;
   const abort = new AbortController();
-  const rpc = new CodexRpcRequests();
+  const rpc = new CodexRpcRequests((frame, method) => codexAppServerReply(frame, method, program));
   const notifications: JsonObject[] = [];
   const notificationWaiter: { wake?: () => void } = {};
   let io: ChildStdin | null = null;
@@ -105,13 +109,8 @@ export async function* runCodexAppServer(
   const requiredMcpStatuses = codexRequiredMcpStatuses(input.spec);
   const browserStartup = new CodexBrowserStartup(input.spec);
   const contextWindow = new CodexContextWindow();
-  const parseState: CodexParseState = {
-    envelopeActive: input.spec.output_schema !== undefined && input.spec.output_schema !== null,
-    requiredMcpServers: input.spec.extra_mcp_servers
-      .filter((server) => server.required)
-      .map((server) => server.name),
-    startedEmitted: true,
-  };
+  const compaction = new CodexCompactionObserver(input.spec.session_id);
+  const parseState = codexRootParseState(input.spec);
   const enqueue = (notification: JsonObject): void => {
     notifications.push(notification);
     notificationWaiter.wake?.();
@@ -156,6 +155,7 @@ export async function* runCodexAppServer(
       if (typeof id === "string" && id) {
         if (rootTurn?.id !== id) contextWindow.reset(notification);
         rootTurn = { id, active: true, windowEligible: turnDispatched };
+        compaction.turnStarted(id);
       }
     } else if (method === "turn/completed" && rootTurn) {
       const turn = asObject(params?.["turn"]);
@@ -263,22 +263,10 @@ export async function* runCodexAppServer(
       !owned.live()
     )
       throw new Error("Codex app-server stopped before dispatch");
-    const window = threadRequest
-      ? contextWindowTokens(asObject(params["config"])?.["model_context_window"])
-      : null;
+    const sent = threadRequest ? contextWindow.requestSentHandler(params) : undefined;
     if (threadRequest) threadDispatched = true;
     if (method === "turn/start") turnDispatched = true;
-    return rpc.request(
-      io!,
-      method,
-      params,
-      taint,
-      window === null
-        ? undefined
-        : () => {
-            contextWindow.requested = window;
-          },
-    );
+    return rpc.request(io!, method, params, taint, sent);
   };
   const notify = async (method: string, params: JsonObject | null): Promise<void> => {
     await spawned;
@@ -395,7 +383,7 @@ export async function* runCodexAppServer(
       request,
       nextNotification,
     });
-    yield program.event(contextWindow.start(started));
+    yield program.event(contextWindow.start(compaction.anchor(started)));
     yield* browserStartup.takeEvents(input.spec.session_id);
     if (launchAdvisory) {
       yield {
@@ -437,6 +425,7 @@ export async function* runCodexAppServer(
             asyncQuestions.events(notification) ??
             autoReview.events(notification) ??
             steer.deliveredEvents(notification) ??
+            compaction.events(notification) ??
             codexAppServerEvents(notification, input.spec.session_id, parseState);
           if (mapped) {
             for (const event of mapped) {
@@ -534,6 +523,7 @@ export async function* runCodexAppServer(
           throw new Error("Codex completion was invalidated during process teardown");
         yield* subagents.takeWarnings(notifications, nativeThreadId, input.spec.session_id);
         yield* asyncQuestions.takeEvents(notifications);
+        yield* compaction.takeQueued(notifications, nativeThreadId);
         if (!handback) yield* codexSettledTerminal(terminal.events, parseState);
         yield completed(
           terminalPayload({
@@ -551,6 +541,7 @@ export async function* runCodexAppServer(
     await stopProcess();
     yield* subagents.takeWarnings(notifications, nativeThreadId, input.spec.session_id);
     yield* asyncQuestions.takeEvents(notifications);
+    yield* compaction.takeQueued(notifications, nativeThreadId);
     if (processFailure && cancellation.requested) cancellation.failure ??= processFailure;
     if (
       cancellation.requested &&
@@ -574,8 +565,15 @@ export async function* runCodexAppServer(
       cancellation.failure || (aborted ? cleanup.unconfirmed : cleanup.controlLost)
         ? "codex_control_loss"
         : (serverRefusal?.code ?? "codex_app_server_failure");
+    // A protocol error can list method names (including account/rateLimits/read), not quotas.
+    const invalidRequest =
+      failure instanceof CodexRpcError && failure.code === CODEX_INVALID_REQUEST;
     const nativeError =
-      !requestRefusal && failure !== processFailure && !cancellation.failure
+      !invalidRequest &&
+      !serverRefusal &&
+      !requestRefusal &&
+      failure !== processFailure &&
+      !cancellation.failure
         ? parseCodexStderrFailure(errorText(failure), input.spec.session_id, parseState)
         : null;
     if (nativeError) harnessReportedError = true;

@@ -1,5 +1,5 @@
 import {
-  controlRoute,
+  projectControlRoute,
   readFailure,
   strategyFromParams,
   legacyRunOutcomeFacts,
@@ -259,7 +259,7 @@ export function summarizeRun(rec: DaemonRunRecord, facts?: RunEventFacts): Contr
     toolWarningsTotal: telemetry?.tool_warnings_total ?? 0,
     result: controlRunResult(rec),
     outcomeFacts: terminalFacts.outcomeFacts,
-    route: controlRoute(telemetry, p),
+    route: projectControlRoute(rec, telemetry, p, failure),
     // QA-034: routing rationale projected verbatim from the engine telemetry —
     // surfaces never reconstruct the order from prose.
     routingRationale: telemetry?.routing_rationale ?? null,
@@ -282,10 +282,13 @@ export function detailFor(
     retentionProblem,
     includeFinalMessages,
     includeEarlierAssistantOutput,
+    includeTimelineFacts,
   }: {
     retentionProblem?: string | null;
     includeFinalMessages?: boolean | undefined;
     includeEarlierAssistantOutput?: boolean | undefined;
+    /** `includeTimelineFacts=true`: harness.event rows keep their typed facts. */
+    includeTimelineFacts?: boolean | undefined;
   } = {},
 ): ControlRunDetail {
   // Capture the resume fence before projection. Events arriving during queued
@@ -351,7 +354,9 @@ export function detailFor(
         }),
     // #307: the terminal's recorded outcome; a pointer only while its document has that size.
     ...(includeFinalMessages ? { finalMessages: readRunFinalMessages(rec, facts) } : {}),
-    timeline: timelineEvents(rec, facts.timeline, facts.integrity),
+    timeline: timelineEvents(rec, facts.timeline, facts.integrity, {
+      includeTimelineFacts: includeTimelineFacts === true,
+    }),
     budget: budgetSnapshot(rec, decision, facts),
     finalSummary: boundedArtifactText(rec, "final/summary.md"),
     decision,

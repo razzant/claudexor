@@ -262,7 +262,7 @@ describe("Accounts display acquisition", () => {
       f.probe.mockResolvedValue(logout);
       await f.service.credentialProfiles({ snapshot: true });
       await f.service.credentialProfiles();
-      expect(start.mock.calls).toEqual([[f.profile]]);
+      expect(start.mock.calls).toEqual([[f.profile, false]]);
       expect(finish.mock.calls).toEqual([[logout]]);
       expect(f.probe).toHaveBeenCalledTimes(1);
     } finally {
