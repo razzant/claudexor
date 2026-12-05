@@ -68,6 +68,12 @@ export function prepareCodexProcessing(
   const listed = capability?.nativeModes.find(
     (entry) => codexTierMode(entry.id) === preference,
   )?.id;
+  if (preference === "ultrafast" && nativeOverride === undefined && (!listed || !allowPaid)) {
+    const fast = prepareCodexProcessing("fast", capability, undefined, allowPaid, subscription);
+    if (fast?.submitted === "fast") {
+      return { ...fast, requested: preference, reason: "ultrafast_unavailable; fast_selected" };
+    }
+  }
   const fallback = preference !== "standard" && !listed;
   const selectedNative = nativeOverride ?? (listed || (fallback ? "default" : requestedTier));
   return codexProcessingForPaidPolicy(
