@@ -19,6 +19,7 @@ import {
   setGlobalGenerationInTx,
 } from "@claudexor/daemon";
 import {
+  CONTROL_ROUTE_RECEIPT_HEADER,
   ConformanceReport,
   ControlAccountRoutingEvidenceResponse,
   ControlCredentialProfileUpdateResponse,
@@ -608,8 +609,18 @@ for (const lane of ["agent", "ask"] as const) {
           ["a", 0, "pre_progress", REFUSAL["refuse_usage"]],
           ["b", 1, "pre_progress", REFUSAL["refuse_invoice"]],
         ]);
-        // The artifact, the run detail and its summary carry the same record.
-        expect(result.failure).toEqual(failure);
+        // The artifact, the run detail and its summary carry the same record. A default
+        // reader gets it in the released shape (no authorship marker); a reader opting
+        // into the route receipt, as the MCP run tools do, gets it exactly as recorded.
+        const { attemptIsAuthor, ...releasedFailure } = result.failure!;
+        expect(attemptIsAuthor).toBe(true);
+        expect(failure).toEqual(releasedFailure);
+        const receipt = (await (
+          await fetch(`${daemon.base}/v2/runs/${result.runId}`, {
+            headers: { ...headers, [CONTROL_ROUTE_RECEIPT_HEADER]: "1" },
+          })
+        ).json()) as Record<string, unknown>;
+        expect(RunFailure.parse(receipt["failure"])).toEqual(result.failure);
         const attempts = (text: string) => text.slice(text.indexOf("Account attempts:"));
         for (const text of [failure.safeMessage, result.summaryMd, String(result.error)]) {
           const listed = attempts(text);
@@ -626,7 +637,7 @@ for (const lane of ["agent", "ask"] as const) {
         const item = items.find((entry) => entry["runId"] === result.runId);
         expect(RunFailure.parse(item?.["failure"]).poolAttempts).toEqual(failure.poolAttempts);
         // The MCP run projection preserves it.
-        expect(projectImmediateRunDetail(result.detail).failure).toEqual(failure);
+        expect(projectImmediateRunDetail(receipt).failure).toEqual(result.failure);
         // Terminal and rotation events carry the same ordered list.
         const failed = result.events.find((e) => e.type === "run.failed")!;
         expect(failed.payload["pool_attempts"]).toEqual(failure.poolAttempts);

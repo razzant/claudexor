@@ -1052,9 +1052,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
         store.readYaml(join(paths.finalDir, "telemetry.yaml")),
       );
       const telemetry = parsedTelemetry.success ? parsedTelemetry.data : null;
-      const inspected = await inspectRunRoute({
-        runId,
-        runDir: paths.root,
+      const inspected = inspectRunRoute({
         telemetry,
         failure,
         workProduct,

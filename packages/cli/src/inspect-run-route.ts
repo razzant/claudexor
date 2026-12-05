@@ -1,14 +1,11 @@
-import { resolve } from "node:path";
 import { controlRoute } from "@claudexor/control-api";
 import {
-  ControlRouteInfo,
   WorkProduct,
   readDecidingRoute,
+  type ControlRouteInfo,
   type RunFailure,
   type RunTelemetry,
 } from "@claudexor/schema";
-import { connectDaemonIfRunning } from "./daemon-run.js";
-import { controlApiFetch } from "./live.js";
 
 /** Where `claudexor inspect` read the route receipt. */
 export type InspectRouteSource = "daemon" | "run_dir";
@@ -21,36 +18,19 @@ export interface InspectRoute {
   requestSource?: "daemon";
 }
 
-/** `undefined` = the daemon gave no answer for this exact run directory. */
-export type DaemonRouteRead = (
-  runId: string,
-  runDir: string,
-) => Promise<ControlRouteInfo | null | undefined>;
-
-const DAEMON_ROUTE_TIMEOUT_MS = 5_000;
-
 /**
- * The run's route receipt for `claudexor inspect`. A running daemon that
- * answers for this exact run directory supplies its own `summary.route`: the
- * receipt `GET /v2/runs/:id`, terminal JSON and MCP carry. A lookup never
- * starts a daemon (#93). Without that answer the same projection (controlRoute)
- * reads the run directory's telemetry and failure. The run directory keeps no
- * request, so the requested side stays unknown unless a daemon supplied it;
- * a recorded substitution belongs to the attempt itself.
+ * Project from the lookup's already-read daemon receipt, if any, and the
+ * run directory. No I/O here: a local hit must not attach to the daemon.
+ * The frozen task contract's resolved model map includes engine defaults,
+ * not the original request. Do not reconstruct it from the executed lane.
  */
-export async function inspectRunRoute(args: {
-  runId: string;
-  runDir: string;
+export function inspectRunRoute(args: {
   telemetry: RunTelemetry | null;
   failure: RunFailure | null;
-  readDaemonRoute?: DaemonRouteRead;
   daemonRoute?: ControlRouteInfo | null;
   workProduct?: unknown;
-}): Promise<InspectRoute> {
-  const fromDaemon =
-    args.daemonRoute !== undefined
-      ? args.daemonRoute
-      : await (args.readDaemonRoute ?? readDaemonRoute)(args.runId, args.runDir);
+}): InspectRoute {
+  const fromDaemon = args.daemonRoute;
   if (fromDaemon && fromDaemon.adapterHandoff !== undefined)
     return { route: fromDaemon, routeSource: "daemon" };
   const producer = WorkProduct.safeParse(args.workProduct);
@@ -70,31 +50,6 @@ export async function inspectRunRoute(args: {
     };
   if (fromDaemon && !local) return { route: readDecidingRoute(fromDaemon), routeSource: "daemon" };
   return { route: local, routeSource: fromDaemon === null && !local ? "daemon" : "run_dir" };
-}
-
-async function readDaemonRoute(
-  runId: string,
-  runDir: string,
-): Promise<ControlRouteInfo | null | undefined> {
-  try {
-    const connection = await connectDaemonIfRunning();
-    if (!connection) return undefined;
-    const response = await controlApiFetch(connection.addr, `/runs/${encodeURIComponent(runId)}`, {
-      signal: AbortSignal.timeout(DAEMON_ROUTE_TIMEOUT_MS),
-    });
-    if (!response.ok) return undefined;
-    const body = (await response.json()) as { summary?: { runDir?: unknown; route?: unknown } };
-    const summary = body?.summary;
-    // Another store's run with the same id is not this run's receipt.
-    if (typeof summary?.runDir !== "string" || resolve(summary.runDir) !== resolve(runDir))
-      return undefined;
-    if (summary.route === null || summary.route === undefined) return null;
-    const parsed = ControlRouteInfo.safeParse(summary.route);
-    return parsed.success ? parsed.data : undefined;
-  } catch {
-    // A refusing, unreachable or slow daemon leaves the run directory as the source.
-    return undefined;
-  }
 }
 
 /** One human line for the receipt, the same facts every surface discloses. */

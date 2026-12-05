@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { RunFailure, RunTelemetry, SCHEMA_VERSION, type ControlRouteInfo } from "@claudexor/schema";
 import { inspectRouteLines, inspectRunRoute } from "./inspect-run-route.js";
 
@@ -50,7 +50,7 @@ const failure = RunFailure.parse({
 });
 
 describe("claudexor inspect route receipt", () => {
-  it("shows the daemon's own receipt for this run directory verbatim", async () => {
+  it("shows the receipt returned by the daemon lookup verbatim", () => {
     const daemonRoute: ControlRouteInfo = {
       requestedHarness: "codex",
       requestedModel: "chosen",
@@ -64,29 +64,15 @@ describe("claudexor inspect route receipt", () => {
       harnessId: "claude",
       verified: true,
     };
-    const readDaemonRoute = vi.fn(async () => daemonRoute);
-    const result = await inspectRunRoute({
-      runId: "run-1",
-      runDir: "/runs/run-1",
-      telemetry,
-      failure,
-      readDaemonRoute,
-    });
-    expect(readDaemonRoute).toHaveBeenCalledWith("run-1", "/runs/run-1");
+    const result = inspectRunRoute({ telemetry, failure, daemonRoute });
     expect(result).toEqual({ route: daemonRoute, routeSource: "daemon" });
     expect(inspectRouteLines(result)).toEqual([
       "route: requested codex/chosen; adapter claude/reserve; reported reserve-reported (fallback harness from codex; fallback model from chosen)",
     ]);
   });
 
-  it("without a daemon answer projects the run directory and keeps the request unknown", async () => {
-    const result = await inspectRunRoute({
-      runId: "run-1",
-      runDir: "/runs/run-1",
-      telemetry,
-      failure,
-      readDaemonRoute: async () => undefined,
-    });
+  it("projects the local deciding try offline and keeps the original request unknown", () => {
+    const result = inspectRunRoute({ telemetry, failure });
     expect(result.routeSource).toBe("run_dir");
     expect(result.route).toMatchObject({
       requestedHarness: null,
@@ -107,7 +93,7 @@ describe("claudexor inspect route receipt", () => {
     );
   });
 
-  it("reads the deciding handoff from disk rather than credit an earlier model from an old daemon", async () => {
+  it("reads the deciding handoff from disk rather than credit an earlier model from an old daemon", () => {
     const local = RunTelemetry.parse({
       ...telemetry,
       attempts: telemetry.attempts.map((a) => ({
@@ -121,13 +107,7 @@ describe("claudexor inspect route receipt", () => {
       observedModel: "earlier",
       verified: true,
     };
-    const result = await inspectRunRoute({
-      runId: "run-1",
-      runDir: "/runs/run-1",
-      telemetry: local,
-      failure,
-      readDaemonRoute: async () => old,
-    });
+    const result = inspectRunRoute({ telemetry: local, failure, daemonRoute: old });
     expect(result).toMatchObject({
       routeSource: "run_dir",
       requestSource: "daemon",
@@ -139,13 +119,7 @@ describe("claudexor inspect route receipt", () => {
         fallbackFromHarness: "previous-lane",
       },
     });
-    const offline = await inspectRunRoute({
-      runId: "run-1",
-      runDir: "/runs/run-1",
-      telemetry: local,
-      failure,
-      readDaemonRoute: async () => undefined,
-    });
+    const offline = inspectRunRoute({ telemetry: local, failure });
     expect(offline.route).toMatchObject({
       requestedHarness: null,
       requestedModel: null,
@@ -154,15 +128,26 @@ describe("claudexor inspect route receipt", () => {
     });
   });
 
-  it("a run without telemetry has no route line", async () => {
-    const result = await inspectRunRoute({
-      runId: "run-1",
-      runDir: "/runs/run-1",
-      telemetry: null,
-      failure: null,
-      readDaemonRoute: async () => undefined,
-    });
+  it("a local run without telemetry has no route line", () => {
+    const result = inspectRunRoute({ telemetry: null, failure: null });
     expect(result).toEqual({ route: null, routeSource: "run_dir" });
     expect(inspectRouteLines(result)).toEqual([]);
+  });
+
+  it("without local telemetry, a legacy daemon receipt preserves only the original model", () => {
+    const result = inspectRunRoute({
+      telemetry: null,
+      failure: null,
+      daemonRoute: {
+        requestedModel: "original",
+        harnessId: "wrong-lane",
+        observedModel: "earlier",
+        verified: true,
+      },
+    });
+    expect(result).toEqual({
+      routeSource: "daemon",
+      route: { requestedModel: "original", harnessId: null, observedModel: null, verified: false },
+    });
   });
 });

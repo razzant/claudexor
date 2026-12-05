@@ -209,10 +209,7 @@ export function rpcProvenance(reply: Promise<JsonObject>): Promise<CodexRpcProve
 export {
   CodexAppServerController,
   createCodexSteer,
-  type CodexSteer,
-  type CodexSteerDeps,
   type CodexSteerFn,
-  type CodexSteerInput,
 } from "./app-server-steer.js";
 
 export type CodexRequest = (method: string, params: JsonObject) => Promise<JsonObject>;

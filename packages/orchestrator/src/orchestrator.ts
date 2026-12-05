@@ -6911,8 +6911,10 @@ export class Orchestrator {
         cancelReason: typeof input.signal?.reason === "string" ? input.signal.reason : null,
         workState: roFinalized.workState,
       });
-      harnessError ??= roFinish.error;
-      if (roFinish.error) finishFailed = true;
+      if (roFinish.error !== null) {
+        finishFailed = true;
+        harnessError = redactSecrets(roFinish.error);
+      }
       setAttemptOutcome(telemetry, {
         deliverablePresent: roFinalized.deliverablePresent,
         gatesPassed: null,
@@ -6928,28 +6930,31 @@ export class Orchestrator {
         emptyDeliverableAllowed: roFinalized.outcomeClass === "clean",
       });
       if (harnessError) {
+        const status = webBlocked && roFinish.error === null ? "blocked" : "failed";
         log.emit("harness.completed", {
           harness_id: adapter.id,
           attempt_id: attemptId,
-          status: webBlocked ? "blocked" : "failed",
+          status,
           error: harnessError,
           ...telemetrySummary(telemetry),
         });
         attempts.push({
           attemptId,
           harnessId: adapter.id,
-          status: webBlocked ? "blocked" : "failed",
+          status,
           report,
           error: harnessError,
           telemetry,
           ...(processingRefusal instanceof AskReadinessRefusal
             ? { askRefusalReason: processingRefusal.fallbackReason }
             : {}),
-          ...(telemetry.requestRefusal
-            ? { declaredFailure: requestRefusalFailure(telemetry.requestRefusal) }
-            : poolExhausted || processingRefusal
-              ? { declaredFailure: declaredFailure(processingRefusal ?? poolExhausted) }
-              : {}),
+          ...(roFinish.error !== null
+            ? { finishFailed: true }
+            : telemetry.requestRefusal
+              ? { declaredFailure: requestRefusalFailure(telemetry.requestRefusal) }
+              : poolExhausted || processingRefusal
+                ? { declaredFailure: declaredFailure(processingRefusal ?? poolExhausted) }
+                : {}),
           ...continuity.terminalFacts(roFinish.resumable),
         });
         launched.delete(tried);

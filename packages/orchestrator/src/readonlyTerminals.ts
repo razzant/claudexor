@@ -34,6 +34,8 @@ export interface ReadonlyAttempt extends ContinuityTerminalFacts {
   report: string;
   error: string | null;
   telemetry: AttemptTelemetry;
+  /** A local continuity failure ended the attempt; native failures are evidence, not its cause. */
+  finishFailed?: boolean;
   /** QA-019: this scout was refused BEFORE spawn by the budget gate — it
    * belongs in the denominator/omissions but never ran the harness, so the
    * all-denied terminal still routes through the QA-050 budget classifier. */
@@ -68,7 +70,8 @@ export function readOnlyChainFailureResult(
   const { store, paths, log, runId, taskId, mode, ledger, attempts, attemptTelemetries } = input;
   const { budgetStopped, budgetDenial } = input;
   const last = attempts[attempts.length - 1];
-  const webBlocked = !last?.askRefusalReason && attempts.some((a) => a.status === "blocked");
+  const webBlocked =
+    !last?.finishFailed && !last?.askRefusalReason && attempts.some((a) => a.status === "blocked");
   // QA-050: a budget refusal is a BUDGET failure, not a harness one — route
   // it through the shared classifier so phase/category/code/route and the
   // remediation are budget-typed (never auth/setup) across every mode.
@@ -77,9 +80,12 @@ export function readOnlyChainFailureResult(
       ? classifyBudgetFailure({ denial: budgetDenial, terminal: ledger.terminal() })
       : null;
   // A typed limit that ended the last attempt is its outcome (#299), below budget and web.
-  const interruption = budgetMapping || webBlocked ? null : attemptInterruption(last?.telemetry);
+  const interruption =
+    budgetMapping || webBlocked || last?.finishFailed ? null : attemptInterruption(last?.telemetry);
   // The last attempt speaks, with the vendor's own failure for its last try (#633).
-  const vendor = attemptVendorFailure(attemptTelemetries, last?.attemptId);
+  const vendor = last?.finishFailed
+    ? null
+    : attemptVendorFailure(attemptTelemetries, last?.attemptId);
   const { message: singleError, poolAttempts } = poolFailure(
     budgetMapping?.safeMessage ??
       (last?.error != null ? withVendorCause(last.error, vendor) : null) ??
@@ -126,10 +132,12 @@ export function readOnlyChainFailureResult(
       credentialReadiness: roDeclared?.credentialReadiness,
       vendorFailure: vendor,
       poolAttempts,
-      nextActions: interruption
-        ? interruptionNextActions(interruption)
-        : // #31: every attempt's own cause, so auth or billing guidance appears only on a real one.
-          (roDeclared?.nextActions ?? failedAttemptsNextActions(attempts, attemptTelemetries)),
+      // #31: auth/billing guidance must come from attempts whose cause is native.
+      nextActions: last?.finishFailed
+        ? ["Open diagnostics"]
+        : interruption
+          ? interruptionNextActions(interruption)
+          : (roDeclared?.nextActions ?? failedAttemptsNextActions(attempts, attemptTelemetries)),
     });
   }
   // QA-036: re-check the DELIVERABLE through the shared finalizer helper —
@@ -206,17 +214,19 @@ export function deepScanFailureResult(input: ReadonlyTerminalContext): Orchestra
       : null;
   // D-16 r8: ALL scouts stopped by a typed limit (context or the max-turns cap,
   // also when the vendor then exited non-zero) → the aggregate is interrupted.
-  const limits = attempts.map((a) => attemptInterruption(a.telemetry));
+  const limits = attempts.map((a) => (a.finishFailed ? null : attemptInterruption(a.telemetry)));
   const allInterrupted = attempts.length > 0 && limits.every((limit) => limit !== null);
   const scanFailFacts = allInterrupted
     ? makeOutcomeFacts("interrupted", { reason: limits[0]! })
     : makeOutcomeFacts("failed", {
         reason: scanBudgetMapping ? scanBudgetMapping.reason : "harness_failed",
       });
+  const finishFailures = new Set(attempts.filter((a) => a.finishFailed).map((a) => a.attemptId));
+  const nativeCauses = attemptTelemetries.filter((t) => !finishFailures.has(t.attemptId));
   const { message, poolAttempts } = poolFailure(
     scanBudgetMapping
       ? scanBudgetMapping.safeMessage
-      : attemptCauseLines(attempts, attemptTelemetries).join("\n"),
+      : attemptCauseLines(attempts, nativeCauses).join("\n"),
     attempts,
   );
   input.writeTelemetry();
@@ -242,7 +252,8 @@ export function deepScanFailureResult(input: ReadonlyTerminalContext): Orchestra
       code: declared?.code,
       attemptId: sole?.attemptId ?? null,
       harnessId: lanes.size === 1 ? (attempts[0]?.harnessId ?? null) : null,
-      vendorFailure: sole ? attemptVendorFailure(attemptTelemetries, sole.attemptId) : null,
+      vendorFailure:
+        sole && !sole.finishFailed ? attemptVendorFailure(nativeCauses, sole.attemptId) : null,
       resetsAt: declared?.resetsAt,
       requestRefusal: declared?.requestRefusal,
       quotaRefusal: declared?.quotaRefusal,
@@ -250,14 +261,17 @@ export function deepScanFailureResult(input: ReadonlyTerminalContext): Orchestra
       eventRefs: attempts.map((a) => `attempts/${a.attemptId}/events.jsonl`),
       runDir: paths.root,
       poolAttempts,
-      nextActions: [
-        ...failedAttemptsNextActions(
-          attempts.filter((a) => a.status !== "success"),
-          attemptTelemetries,
-        ).filter((a) => !a.startsWith("Retry")),
-        "Reduce explore width",
-        "Retry after setup",
-      ],
+      nextActions:
+        finishFailures.size > 0 && finishFailures.size === attempts.length
+          ? ["Open diagnostics"]
+          : [
+              ...failedAttemptsNextActions(
+                attempts.filter((a) => a.status !== "success" && !a.finishFailed),
+                nativeCauses,
+              ).filter((a) => !a.startsWith("Retry")),
+              "Reduce explore width",
+              "Retry after setup",
+            ],
     });
   }
   // QA-036: no successful explorer means no synthesizable deliverable.

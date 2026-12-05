@@ -7425,13 +7425,15 @@ artifact readers. `accept_clean_patch` delivers through `verifyAndDeliver` and
 override. UI must not fake local accept/unblock state.
 
 The CLI resolves a run for `inspect` from any cwd: the project store, the user Ask
-store, then the run registry of an already-running daemon. Read-only lookups
-(`inspect` and the MCP status, inspect and result tools) never auto-start a daemon,
+and one-shot stores, then the run registry of an already-running daemon. Read-only
+lookups (`inspect` and the MCP status, inspect and result tools) never auto-start a daemon,
 so a typo'd id cannot launch one; `apply` is server-owned delivery and starts it
-like the acting paths (`agent`/`best-of`/`create`, `decision`). A local retained run
-is shown while the daemon is down, and its files say nothing about whether it is
-still running. Only the run registry's own 404 from a running daemon (the
-run-detail route's `http_404` problem) reports `no such run` (`run_not_found`), naming
+like the acting paths (`agent`/`best-of`/`create`, `decision`). A local hit never
+consults the daemon. Its artifacts can describe the deciding try but not the
+original route request or whether the run is still live. A nonlocal hit uses
+the route receipt, if valid, from the same run detail that located the artifacts.
+Only the run registry's own 404 (the run-detail route's `http_404` problem) from a
+running daemon reports `no such run` (`run_not_found`), naming
 the store that answered when it has an identity ([engine store identity](#engine-store-identity)).
 Other recognized outcomes keep typed codes: `invalid_argument` for a malformed id;
 `daemon_unavailable` when no daemon is reachable (runs from other projects were not

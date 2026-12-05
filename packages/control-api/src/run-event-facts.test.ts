@@ -22,6 +22,7 @@ import {
   validateRunFactsInvariants,
 } from "@claudexor/schema";
 import { projectBulkJob } from "./bulk-worker.js";
+import { detailForReader } from "./run-card-facts.js";
 import { retainedRunEventFactsForTests } from "./run-event-facts.js";
 import { detailFor } from "./run-projection.js";
 import type { DaemonRunRecord } from "./run-record.js";
@@ -189,13 +190,35 @@ function run(id: string) {
   };
 }
 
-/** The worker's detail job keeps folded facts; a projection outside any scope folds afresh. */
+/**
+ * The worker's detail job keeps folded facts; a projection outside any scope folds
+ * afresh. Each reader is compared with the fresh fold as that same reader reads it:
+ * with both opt-ins every recorded fact, by default the released shape. Equivalent
+ * requests stay byte-identical in both lanes.
+ */
 async function bothLanes(record: DaemonRunRecord): Promise<ControlRunDetail> {
-  const kept = (await projectBulkJob(
-    { kind: "detail", input: { record, cursor: 7, pending: [], operator: null, children: [] } },
-    async () => null,
-  )) as string;
-  expect(kept).toBe(JSON.stringify(detailFor(record, [], 7)));
+  const keptAs = async (optIn: boolean) =>
+    (await projectBulkJob(
+      {
+        kind: "detail",
+        input: {
+          record,
+          cursor: 7,
+          pending: [],
+          operator: null,
+          children: [],
+          ...(optIn ? { runDeadlineFacts: true, routeReceipt: true } : {}),
+        },
+      },
+      async () => null,
+    )) as string;
+  // The opted-in read goes first, so the incremental fold after each append is the
+  // one compared with every recorded fact; the default read then reuses that fold.
+  const kept = await keptAs(true);
+  const fresh = detailFor(record, [], 7);
+  expect(kept).toBe(JSON.stringify(fresh));
+  const released = await keptAs(false);
+  expect(released).toBe(JSON.stringify(detailForReader(fresh, false)));
   return ControlRunDetail.parse(JSON.parse(kept));
 }
 

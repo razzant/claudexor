@@ -264,6 +264,15 @@ describe("final-messages discovery and bytes over HTTP", () => {
             schemaRef: null,
             description: expect.stringContaining("run-deadline/1"),
           },
+          {
+            name: "x-claudexor-route-receipt",
+            location: "header",
+            required: false,
+            repeatable: false,
+            enum: ["1"],
+            schemaRef: null,
+            description: expect.stringContaining("Omission keeps the released response shape."),
+          },
         ],
       });
       const readAs620 = releasedRunReader("ControlRunDetail");
