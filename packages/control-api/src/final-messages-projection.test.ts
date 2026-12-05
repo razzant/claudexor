@@ -256,6 +256,15 @@ describe("final-messages discovery and bytes over HTTP", () => {
             description: expect.stringContaining("earlier assistant text"),
           },
           {
+            name: "includeTimelineFacts",
+            location: "query",
+            required: false,
+            repeatable: false,
+            enum: ["true", "false"],
+            schemaRef: null,
+            description: expect.stringContaining("harness.event timeline rows"),
+          },
+          {
             name: "x-claudexor-capabilities",
             location: "header",
             required: false,
@@ -328,6 +337,74 @@ describe("final-messages discovery and bytes over HTTP", () => {
       });
       const malformed = await get("/runs/run-fm?includeFinalMessages=notes");
       expect(malformed.status).toBe(400);
+    });
+  });
+
+  it("adds the typed timeline facts only for a reader that asks with includeTimelineFacts=true", async () => {
+    const r = finishedRun("Report.", "legacy");
+    const harness = (seq: number, payload: Record<string, unknown>) =>
+      event(seq, "harness.event", {
+        harness_id: "codex",
+        attempt_id: "a01",
+        session_id: "s1",
+        ...payload,
+      });
+    const command = (seq: number, status: string, exit_code: number) =>
+      harness(seq, {
+        type: "tool_result",
+        text: `tool_result: ${status}`,
+        tool: { name: "command", kind: "command", status, exit_code },
+      });
+    const compaction = harness(4, {
+      type: "status",
+      text: "context compaction completed",
+      context: {
+        kind: "compaction_completed",
+        cause: "unknown",
+        native_code: null,
+        trigger: null,
+        pre_tokens: null,
+      },
+    });
+    const rows = [
+      event(1, "run.created", { mode: "ask" }),
+      command(2, "ok", 0),
+      command(3, "error", 2),
+      compaction,
+      final(5, ACK),
+      event(6, "run.completed", { lifecycle: "succeeded" }),
+    ];
+    writeFileSync(
+      join(r.runDir, "events.jsonl"),
+      rows.map((row) => `${JSON.stringify(row)}\n`).join(""),
+    );
+    const keys = ["harnessEventType", "toolStatus", "toolExitCode", "contextKind"];
+
+    await withRunApi(r.record, async (get) => {
+      const readAs620 = releasedRunReader("ControlRunDetail");
+      for (const suffix of ["", "?includeTimelineFacts=false"]) {
+        const res = await get("/runs/run-fm" + suffix);
+        expect(res.status).toBe(200);
+        const plain = (await res.json()) as { timeline: Record<string, unknown>[] };
+        expect(readAs620(plain), JSON.stringify(readAs620.errors)).toBe(true);
+        for (const row of plain.timeline)
+          for (const key of keys) expect(row).not.toHaveProperty(key);
+      }
+      const res = await get("/runs/run-fm?includeTimelineFacts=true");
+      expect(res.status).toBe(200);
+      const detail = ControlRunDetail.parse(await res.json());
+      const facts = detail.timeline
+        .filter((row) => row.harnessEventType !== undefined)
+        .map(({ harnessEventType, toolStatus, toolExitCode, contextKind }) =>
+          JSON.parse(JSON.stringify({ harnessEventType, toolStatus, toolExitCode, contextKind })),
+        );
+      expect(facts).toEqual([
+        { harnessEventType: "tool_result", toolStatus: "ok", toolExitCode: 0 },
+        { harnessEventType: "tool_result", toolStatus: "error", toolExitCode: 2 },
+        { harnessEventType: "status", contextKind: "compaction_completed" },
+        { harnessEventType: "message" },
+      ]);
+      expect((await get("/runs/run-fm?includeTimelineFacts=yes")).status).toBe(400);
     });
   });
 });

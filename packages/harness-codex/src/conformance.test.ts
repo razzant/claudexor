@@ -730,3 +730,75 @@ describe("codex native warnings fixture (configWarning / warning)", () => {
     expect(events.at(-1)?.payload).not.toHaveProperty("harness_reported_error");
   });
 });
+
+describe("codex context compaction fixture (item/completed contextCompaction)", () => {
+  it("replays the synthetic 0.174.0 stream: one typed observation, command outcomes kept", async () => {
+    const name = "app-server/synthetic-context-compaction-0.174.0.jsonl";
+    const lines = readFileSync(join(FIXTURES, name), "utf8").split("\n").filter(Boolean);
+    const { spawn, writes } = appServerReplay(lines);
+    const events: HarnessEvent[] = [];
+    for await (const event of runCodexAppServer({
+      bin: "codex",
+      args: [],
+      spec: HarnessRunSpec.parse({
+        session_id: "ses-compaction",
+        intent: "explain",
+        prompt: "List and check the fixture items.",
+        cwd: process.cwd(),
+        access: "readonly",
+        model_hint: "fixture-model",
+      }),
+      env: {},
+      spawn,
+      pollIntervalMs: 0,
+    }))
+      events.push(event);
+
+    expect(writes.map((request) => request.method)).toEqual([
+      "initialize",
+      "initialized",
+      "thread/start",
+      "turn/start",
+      "thread/read",
+      "thread/goal/get",
+      "thread/backgroundTerminals/list",
+    ]);
+    // The item maps once; the deprecated `thread/compacted` adds no second row.
+    expect(events.filter((event) => event.context !== undefined)).toEqual([
+      expect.objectContaining({
+        type: "status",
+        text: "context compaction completed",
+        context: {
+          kind: "compaction_completed",
+          cause: "unknown",
+          native_code: null,
+          trigger: null,
+          pre_tokens: null,
+        },
+        payload: {
+          code: "context_compaction_completed",
+          item_id: "compact-1",
+          native_turn_id: "turn-compaction",
+        },
+      }),
+    ]);
+    expect(
+      events
+        .filter((event) => event.type === "tool_result")
+        .map((event) => [event.tool?.status, event.tool?.exit_code]),
+    ).toEqual([
+      ["ok", 0],
+      ["error", 2],
+    ]);
+    // The compaction item's start and the alias stay the unrecognized frames.
+    expect(events.at(-1)).toMatchObject({
+      type: "completed",
+      payload: {
+        native_session_id: "thread-compaction",
+        native_turn_id: "turn-compaction",
+        dropped_unrecognized_events: 2,
+      },
+    });
+    expect(events.at(-1)?.payload).not.toHaveProperty("harness_reported_error");
+  });
+});

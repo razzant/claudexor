@@ -296,6 +296,8 @@ export function harnessEventPayload(
     request_refusal: ev.request_refusal,
     permission_denial: ev.permission_denial,
     turn_limit: ev.turn_limit,
+    // The typed context signal (compaction / capacity), for readers of the journal.
+    context: ev.context,
     tool: ev.tool,
     interaction: ev.interaction,
     // Preserve finality/status for answer dedup and activity (W-C1/W-C2);

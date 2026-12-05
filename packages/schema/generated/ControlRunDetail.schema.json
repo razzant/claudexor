@@ -4206,6 +4206,33 @@
                 "default": null,
                 "description": "Error detail: a failed tool's own output, unmasked; for an error event, its masked diagnostic."
               },
+              "harnessEventType": {
+                "type": "string",
+                "description": "Present on GET /v2/runs/:id with includeTimelineFacts=true, on harness.event rows only: the journaled normalized harness event type (tool_call, tool_result, file_change, status, context, …)."
+              },
+              "toolStatus": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "error",
+                  "cancelled",
+                  "denied"
+                ],
+                "description": "Present on GET /v2/runs/:id with includeTimelineFacts=true: the adapter-reported outcome of the row's tool call. Absent when unreported (never read as ok), and never ok for a command whose exit was not observed (background, timed out, unknown). A file_change row may repeat the outcome of a call that also has a tool_result row, once per changed path: count call outcomes on tool_result rows, changed files on file_change rows."
+              },
+              "toolExitCode": {
+                "type": "integer",
+                "description": "Present on GET /v2/runs/:id with includeTimelineFacts=true: the reported exit code of a command tool. Absent when unreported or when the command's exit was not observed."
+              },
+              "contextKind": {
+                "type": "string",
+                "enum": [
+                  "compaction_started",
+                  "compaction_completed",
+                  "capacity_exhausted"
+                ],
+                "description": "Present on GET /v2/runs/:id with includeTimelineFacts=true: the journaled typed context signal (an observed compaction or capacity exhaustion); absent when the row carries none."
+              },
               "ignoredSettings": {
                 "type": "array",
                 "items": {

@@ -892,12 +892,12 @@ export const HarnessEvent = z
     /**
      * Typed CONTEXT-management signal (D-16), a sibling of `transient`/
      * `rate_limit` and DELIBERATELY separate from the transient-retry taxonomy:
-     * adapters set it in their parse layer from native compaction / context-
-     * exhaustion frames (claude `compact_boundary` system frames + result
-     * `terminal_reason`, codex only when a recorded fixture proves a typed
-     * marker). Context signals NEVER enter the transient_retry loop; a terminal
-     * `capacity_exhausted` with no completed WorkReport is what the finalizer
-     * maps to `interrupted / context_capacity_exhausted`.
+     * adapters set it from native compaction / context-exhaustion frames
+     * (claude `compact_boundary` system frames + result `terminal_reason`;
+     * codex root-turn `contextCompaction` items, app-server-compaction.ts and
+     * its fixture provenance). Context signals NEVER enter the transient_retry
+     * loop; a terminal `capacity_exhausted` with no completed WorkReport is what
+     * the finalizer maps to `interrupted / context_capacity_exhausted`.
      */
     context: z
       .object({

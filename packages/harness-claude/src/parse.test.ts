@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+import { COMMAND_EXIT_OBSERVED, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { claudeArgsForSpec } from "./index.js";
 import { createClaudeParser, parseClaudeEvent } from "./parse.js";
 import { createClaudeQuestionTracker, type ClaudeQuestionInput } from "./question-outcome.js";
@@ -1513,5 +1515,227 @@ describe("tool targets are the agent's own actions, kept exact (INV-146)", () =>
       "s1",
     );
     expect(out?.[0]?.tool?.target).toBe(`Bash: curl -H "Authorization: ${token}"`);
+  });
+});
+
+describe("claude command result: observed end versus request or handoff (#450)", () => {
+  const fixture = (name: string) =>
+    readFileSync(fileURLToPath(new URL(`../fixtures/stream-json/${name}`, import.meta.url)), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { direction: string; frame: unknown })
+      .filter((record) => record.direction === "cli->client")
+      .map((record) => record.frame);
+  const commandResults = (frames: unknown[]) => {
+    const parse = createClaudeParser();
+    return frames
+      .flatMap((frame) => parse(frame, "s1") ?? [])
+      .filter((e) => e.type === "tool_result" && e.tool?.kind === "command");
+  };
+  const bash = (id: string, input: Record<string, unknown> = { command: "make test" }) => ({
+    type: "assistant",
+    message: { content: [{ type: "tool_use", id, name: "Bash", input }] },
+  });
+  const started = (id: string, is_backgrounded: boolean, task = `task-${id}`) => ({
+    type: "system",
+    subtype: "task_started",
+    task_id: task,
+    tool_use_id: id,
+    is_backgrounded,
+    task_type: "local_bash",
+  });
+  const notified = (id: string, status: string, task = `task-${id}`) => ({
+    type: "system",
+    subtype: "task_notification",
+    task_id: task,
+    tool_use_id: id,
+    status,
+  });
+  const result = (id: string, is_error = false, tool_use_result?: Record<string, unknown>) => ({
+    type: "user",
+    message: { content: [{ type: "tool_result", tool_use_id: id, content: "x", is_error }] },
+    ...(tool_use_result ? { tool_use_result } : {}),
+  });
+  // The synchronous structured result the recorded 2.1.283 CLI attaches to a quick Bash.
+  const sync = (extra: Record<string, unknown> = {}) => ({
+    stdout: "x",
+    stderr: "",
+    interrupted: false,
+    isImage: false,
+    noOutputExpected: false,
+    ...extra,
+  });
+  const rows = (events: HarnessEvent[]) =>
+    events.map((e) => [e.tool?.use_id, e.tool?.status, e.payload?.["code"]]);
+
+  it("types the recorded quick foreground result by its synchronous structured result", () => {
+    // Recorded 2.1.283: no task frames; the result frame carries `tool_use_result`.
+    expect(rows(commandResults(fixture("recorded-live-final-text-2.1.283.jsonl")))).toEqual([
+      ["toolu_fixture-4", "ok", COMMAND_EXIT_OBSERVED],
+    ]);
+  });
+
+  it("never reads an end from an interrupted, unrecognized or shared structured result", () => {
+    const tool = (
+      id: string,
+      name: string,
+      input: Record<string, unknown> = { command: "ls" },
+    ) => ({
+      type: "assistant",
+      message: { content: [{ type: "tool_use", id, name, input }] },
+    });
+    const twoResults = {
+      type: "user",
+      message: {
+        content: ["t-pair-1", "t-pair-2"].map((id) => ({
+          type: "tool_result",
+          tool_use_id: id,
+          content: "x",
+          is_error: false,
+        })),
+      },
+      tool_use_result: sync(),
+    };
+    expect(
+      rows(
+        commandResults([
+          bash("t-quick"),
+          result("t-quick", false, sync()),
+          bash("t-interrupted"),
+          result("t-interrupted", false, sync({ interrupted: true })),
+          // A key outside the recorded synchronous shape (here a background id) proves no end.
+          bash("t-moved"),
+          started("t-moved", false),
+          result("t-moved", false, sync({ backgroundTaskId: "task-t-moved" })),
+          // The call's own result contradicts a completed foreground task: it decides.
+          bash("t-done-int"),
+          started("t-done-int", false),
+          notified("t-done-int", "completed"),
+          result("t-done-int", false, sync({ interrupted: true })),
+          bash("t-done-moved"),
+          started("t-done-moved", false),
+          notified("t-done-moved", "completed"),
+          result("t-done-moved", false, sync({ backgroundTaskId: "task-t-done-moved" })),
+          // The input asked for a background run; the start said background.
+          bash("t-asked", { command: "make watch", run_in_background: true }),
+          result("t-asked", false, sync()),
+          bash("t-bg-start"),
+          started("t-bg-start", true),
+          result("t-bg-start", false, sync()),
+          // A start that does not say foreground is no foreground claim.
+          bash("t-unsaid"),
+          { ...started("t-unsaid", false), is_backgrounded: undefined },
+          result("t-unsaid", false, sync()),
+          // One structured result for two calls belongs to neither; only an
+          // independent completed foreground task proves its own call's end.
+          bash("t-pair-1"),
+          bash("t-pair-2"),
+          started("t-pair-1", false),
+          notified("t-pair-1", "completed"),
+          twoResults,
+          // No structured result at all: the shape of a result before this observation.
+          bash("t-plain"),
+          result("t-plain"),
+          // Claude's built-in PowerShell runs a command too; BashOutput ends none.
+          tool("t-ps", "PowerShell"),
+          result("t-ps", false, sync()),
+          tool("t-output", "BashOutput", { bash_id: "task-1" }),
+          result("t-output", false, sync()),
+        ]),
+      ),
+    ).toEqual([
+      ["t-quick", "ok", COMMAND_EXIT_OBSERVED],
+      ["t-interrupted", "ok", undefined],
+      ["t-moved", "ok", undefined],
+      ["t-done-int", "ok", undefined],
+      ["t-done-moved", "ok", undefined],
+      ["t-asked", "ok", undefined],
+      ["t-bg-start", "ok", undefined],
+      ["t-unsaid", "ok", undefined],
+      ["t-pair-1", "ok", COMMAND_EXIT_OBSERVED],
+      ["t-pair-2", "ok", undefined],
+      ["t-plain", "ok", undefined],
+      ["t-ps", "ok", COMMAND_EXIT_OBSERVED],
+      ["t-output", "ok", undefined],
+    ]);
+  });
+
+  it("reads a user text message (string content) as no tool results", () => {
+    // The shape the client sends (outgoing in protocol/control-handshake.jsonl line 2);
+    // a parser that meets it must stay harmless, not read it as results.
+    const parse = createClaudeParser();
+    expect(
+      parse(
+        {
+          type: "user",
+          message: { role: "user", content: "Reply DONE." },
+          parent_tool_use_id: null,
+        },
+        "s1",
+      ),
+    ).toEqual([]);
+  });
+
+  it("types the recorded foreground completions and nothing on the background handoff", () => {
+    // Recorded 2.1.283: task_started is_backgrounded:false, then task_notification
+    // completed for the same task, then the result.
+    expect(rows(commandResults(fixture("recorded-live-fold-2.1.283.jsonl")))).toEqual([
+      ["toolu_fixture-4", "ok", COMMAND_EXIT_OBSERVED],
+      ["toolu_fixture-5", "ok", COMMAND_EXIT_OBSERVED],
+    ]);
+    // The background handoff's result returns before its task completes.
+    const handoff = commandResults(fixture("scripted-quota-refusal.jsonl"));
+    expect(rows(handoff)).toEqual([["toolu_fixture-q2", "ok", undefined]]);
+    // The reported status and the command facts every other reader uses stay as they were.
+    for (const event of handoff) {
+      expect(event).not.toHaveProperty("payload");
+      expect(event.tool).not.toHaveProperty("command_outcome");
+      expect(event.tool).not.toHaveProperty("exit_code");
+    }
+  });
+
+  it("needs the same call's foreground start and its completed task, never a request or a start", () => {
+    expect(
+      rows(
+        commandResults([
+          // Started in the foreground, no completion before the result.
+          bash("t-started"),
+          started("t-started", false),
+          result("t-started"),
+          // A completion naming another task of the call, and one naming no open call.
+          bash("t-other"),
+          started("t-other", false),
+          notified("t-other", "completed", "task-elsewhere"),
+          notified("t-unknown", "completed"),
+          result("t-other"),
+          // A background task that completed: still no foreground end.
+          bash("t-back", { command: "make watch", run_in_background: true }),
+          started("t-back", true),
+          notified("t-back", "completed"),
+          result("t-back"),
+          // A completion that is not `completed`, and a completed foreground error.
+          bash("t-stopped"),
+          started("t-stopped", false),
+          notified("t-stopped", "stopped"),
+          result("t-stopped"),
+          bash("t-failed"),
+          started("t-failed", false),
+          notified("t-failed", "completed"),
+          result("t-failed", true),
+          // The positive case.
+          bash("t-done"),
+          started("t-done", false),
+          notified("t-done", "completed"),
+          result("t-done"),
+        ]),
+      ),
+    ).toEqual([
+      ["t-started", "ok", undefined],
+      ["t-other", "ok", undefined],
+      ["t-back", "ok", undefined],
+      ["t-stopped", "ok", undefined],
+      ["t-failed", "error", undefined],
+      ["t-done", "ok", COMMAND_EXIT_OBSERVED],
+    ]);
   });
 });
