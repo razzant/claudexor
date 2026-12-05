@@ -34,6 +34,12 @@ export const RUN_DETAIL_OPERATION = jsonOperation(
         description:
           "Include the earlier assistant text preview and exact artifact path beside an eligible primary answer. Omission or false keeps the original primary output shape.",
       }),
+      queryParam({
+        name: "includeTimelineFacts",
+        enum: ["true", "false"],
+        description:
+          "Include the typed facts of harness.event timeline rows: event type, tool outcome and exit code, context signal. Omission or false keeps the original timeline row shape.",
+      }),
       RUN_DEADLINE_FACTS_HEADER,
       ROUTE_RECEIPT_HEADER,
     ],
@@ -44,6 +50,7 @@ export function parseRunDetailQuery(url: URL) {
   return {
     includeFinalMessages: optionalBooleanQuery(url, "includeFinalMessages"),
     includeEarlierAssistantOutput: optionalBooleanQuery(url, "includeEarlierAssistantOutput"),
+    includeTimelineFacts: optionalBooleanQuery(url, "includeTimelineFacts"),
   };
 }
 

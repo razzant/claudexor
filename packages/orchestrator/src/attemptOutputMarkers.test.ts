@@ -37,6 +37,16 @@ describe("attemptOutputMarkers (A2 structural predicate input)", () => {
       ev("message", { text: "You've hit your usage limit" }),
       ev("error", { error: "You've hit your usage limit" }),
       ev("status", { text: "non-success result prose" }),
+      ev("status", {
+        text: "context compaction completed",
+        context: {
+          kind: "compaction_completed",
+          cause: "unknown",
+          native_code: null,
+          trigger: null,
+          pre_tokens: null,
+        },
+      }),
       ev("started"),
       ev("usage", { usage: { input_tokens: 1 } }),
       ev("completed"),

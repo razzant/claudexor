@@ -1282,6 +1282,18 @@
           "description": "Include the earlier assistant text preview and exact artifact path beside an eligible primary answer. Omission or false keeps the original primary output shape."
         },
         {
+          "name": "includeTimelineFacts",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "Include the typed facts of harness.event timeline rows: event type, tool outcome and exit code, context signal. Omission or false keeps the original timeline row shape."
+        },
+        {
           "name": "x-claudexor-capabilities",
           "in": "header",
           "required": false,

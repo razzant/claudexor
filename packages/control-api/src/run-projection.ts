@@ -282,10 +282,13 @@ export function detailFor(
     retentionProblem,
     includeFinalMessages,
     includeEarlierAssistantOutput,
+    includeTimelineFacts,
   }: {
     retentionProblem?: string | null;
     includeFinalMessages?: boolean | undefined;
     includeEarlierAssistantOutput?: boolean | undefined;
+    /** `includeTimelineFacts=true`: harness.event rows keep their typed facts. */
+    includeTimelineFacts?: boolean | undefined;
   } = {},
 ): ControlRunDetail {
   // Capture the resume fence before projection. Events arriving during queued
@@ -351,7 +354,9 @@ export function detailFor(
         }),
     // #307: the terminal's recorded outcome; a pointer only while its document has that size.
     ...(includeFinalMessages ? { finalMessages: readRunFinalMessages(rec, facts) } : {}),
-    timeline: timelineEvents(rec, facts.timeline, facts.integrity),
+    timeline: timelineEvents(rec, facts.timeline, facts.integrity, {
+      includeTimelineFacts: includeTimelineFacts === true,
+    }),
     budget: budgetSnapshot(rec, decision, facts),
     finalSummary: boundedArtifactText(rec, "final/summary.md"),
     decision,

@@ -8747,7 +8747,13 @@ the rapid-refill breaker `rapid_refill_breaker` → `capacity_exhausted` with a
 typed cause), the `compact_boundary` system frame → a compaction event, and the
 top-level typed `rate_limit_event` → the existing `rate_limit` signal (a routine
 `allowed` or `allowed_warning` heartbeat may carry independent measured quota
-windows but never arms rotation). Codex exec's
+windows but never arms rotation). The codex app-server's root-thread v2
+`item/completed` `contextCompaction` is only observed: a `status` event with a
+`compaction_completed` `context` and no token counts, so it never counts as
+agent progress. Only the turn that `turn/start` confirmed and the root turns
+starting after it are this run's; a resumed thread's earlier or unseen turn is
+not. A compaction still queued when the run ends is reported before the
+terminal. Codex exec's
 recorded oversized-input refusal remains separate: the app-server preserves
 RPC data and emits `request_refusal`, which reaches final failure as
 `input_too_large` with Unicode-scalar measurements and no quota reset. It stops
@@ -8973,15 +8979,15 @@ progress for the window means the vendor CLI is wedged — the stream is aborted
 (process-group kill) and the attempt fails with a typed message instead of
 parking the run in `running` forever. One closed typed policy resets the window
 for non-empty thinking/message deltas, tool calls/results, file or patch
-changes, plan progress, and completed context compaction. Starts, status/retry/
+changes, plan progress, and a completed compaction as a typed `context` event
+(`compaction_completed`; its start does not count). Starts, status/retry/
 reconnect/keepalive chatter, usage-only updates, transient errors, terminal
 frames, and unknown future event kinds stay observable but do not extend the
 lease. Waiting on a typed user interaction suspends the watchdog under the
 separate finite-or-disabled interaction policy, and so does the lane's own wait for a
 full journal (flow control under [Main thread and disk waits](#main-thread-and-disk-waits)).
-Long active runs therefore stay
-alive while they make real progress; a tool call that streams nothing for the
-whole window remains indistinguishable from a hang and is killed. An explicit
+A tool call that streams nothing for the whole window is indistinguishable from
+a hang and is killed. An explicit
 Stop reuses the timeout's bounded drain: from the attempt's next read after
 Stop, Ask, Agent and Plan read what the cancelled stream still reports and then
 close the source, both within one cleanup deadline, not one each. What they read
@@ -9032,9 +9038,15 @@ tool-error rollups are projections of the engine-owned
 that predate that artifact report `available: false` instead of recomputed
 guesses. Timeline projections include tool name, target/domain/path, error
 summary, severity, harness, attempt, and raw event reference, and are capped
-with an explicit truncation marker. A tool row whose `command_outcome` does not
+with an explicit truncation marker. With `includeTimelineFacts=true` on
+`GET /v2/runs/:id`, a harness row also carries the event type, tool status and
+exit code, and `context` kind its journal entry reports; other readers keep the
+earlier row shape. A tool row whose `command_outcome` does not
 report an observed exit is a warning, decided by that typed fact; so is the
-`command_outcome_refined` row that later names the same command.
+`command_outcome_refined` row that later names the same command. Such a row's
+facts carry no exit code, and a command's `ok` appears there only with an exit
+code, an `exited` outcome or `command_exit_observed` (Claude's Bash or PowerShell
+ended in the foreground: its task completed, or its synchronous result came).
 
 ## 8. Artifact Layout
 

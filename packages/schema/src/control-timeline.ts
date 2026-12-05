@@ -75,6 +75,34 @@ export const ControlTimelineEvent = z
       .describe(
         "Error detail: a failed tool's own output, unmasked; for an error event, its masked diagnostic.",
       ),
+    // Sparse typed facts of a harness.event row, sent only to a reader that asked
+    // with includeTimelineFacts=true; each key is present only when the journaled
+    // row reports the fact in a valid shape.
+    harnessEventType: z
+      .string()
+      .optional()
+      .describe(
+        "Present on GET /v2/runs/:id with includeTimelineFacts=true, on harness.event rows only: the journaled normalized harness event type (tool_call, tool_result, file_change, status, context, …).",
+      ),
+    toolStatus: z
+      .enum(["ok", "error", "cancelled", "denied"])
+      .optional()
+      .describe(
+        "Present on GET /v2/runs/:id with includeTimelineFacts=true: the adapter-reported outcome of the row's tool call. Absent when unreported (never read as ok), and never ok for a command whose exit was not observed (background, timed out, unknown). A file_change row may repeat the outcome of a call that also has a tool_result row, once per changed path: count call outcomes on tool_result rows, changed files on file_change rows.",
+      ),
+    toolExitCode: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        "Present on GET /v2/runs/:id with includeTimelineFacts=true: the reported exit code of a command tool. Absent when unreported or when the command's exit was not observed.",
+      ),
+    contextKind: z
+      .enum(["compaction_started", "compaction_completed", "capacity_exhausted"])
+      .optional()
+      .describe(
+        "Present on GET /v2/runs/:id with includeTimelineFacts=true: the journaled typed context signal (an observed compaction or capacity exhaustion); absent when the row carries none.",
+      ),
     /** Unsupported per-harness knobs the selected route silently could not honor
      * (INV-105): the engine discloses them on `harness.started`, and this
      * projection carries them so the row can render a visible warning ("max_turns

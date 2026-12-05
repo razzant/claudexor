@@ -91,6 +91,7 @@ export function projectBulkJob(
             retentionProblem: problem,
             includeFinalMessages: job.input.includeFinalMessages,
             includeEarlierAssistantOutput: job.input.includeEarlierAssistantOutput,
+            includeTimelineFacts: job.input.includeTimelineFacts,
           },
         );
         return JSON.stringify({

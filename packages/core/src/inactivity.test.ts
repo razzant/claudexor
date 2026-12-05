@@ -234,6 +234,21 @@ describe("countsAsAgentProgress", () => {
       }),
       false,
     ],
+    [
+      // Codex reports its observed compaction this way: a disclosure, not progress.
+      "status carrying a context completion",
+      event({
+        type: "status",
+        context: {
+          kind: "compaction_completed",
+          cause: "unknown",
+          native_code: null,
+          trigger: null,
+          pre_tokens: null,
+        },
+      }),
+      false,
+    ],
     ["completed", event({ type: "completed" }), false],
   ] as const)("classifies %s", (_name, input, expected) => {
     expect(countsAsAgentProgress(input)).toBe(expected);

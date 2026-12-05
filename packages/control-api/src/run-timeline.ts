@@ -1,19 +1,16 @@
 /**
- * Timeline projection over a run's canonical events.jsonl: severity
- * classification (typed event kinds + typed tool status — no prose parsing),
- * bounded output with an EXPLICIT truncation marker, and the shared
- * event-reading helpers the budget snapshot reuses.
+ * Timeline projection over a run's canonical events.jsonl: rows with their
+ * severity (timeline-severity.ts), bounded output with an EXPLICIT truncation
+ * marker, and the shared event-reading helpers the budget snapshot reuses.
  */
 import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { preparationStopSummary } from "@claudexor/workspace";
 import {
-  commandOutcomeUnconfirmed,
   ControlTimelineEvent,
   type ControlEvidenceIntegrity,
   ControlWebEvidence,
-  FallbackReason,
   WorkspacePreparedPayload,
   workspacePreparationSummary,
   HarnessSpeech,
@@ -21,6 +18,8 @@ import {
   type TaskContract,
 } from "@claudexor/schema";
 import { safeArtifactPath, safeArtifactRoot } from "./artifact-paths.js";
+import { harnessRowFacts } from "./harness-row-facts.js";
+import { timelineSeverity } from "./timeline-severity.js";
 import { projectionRead } from "./projection-context.js";
 
 const TIMELINE_EVENTS_MAX = 500;
@@ -271,52 +270,6 @@ function prettyEventType(type: string): string {
   return type.replace(/\./g, " · ").replace(/_/g, " ");
 }
 
-const WARNING_EVENT_TYPES = new Set([
-  "route.fallback.started",
-  "route.fallback.auth_switched",
-  "route.fallback.exhausted",
-  "route.primary.diverged",
-  "route.pool.degraded",
-  "route.profile.headroom_exceeded",
-  "route.profile.rotation_exhausted",
-  "delegation.belt.degraded",
-  "policy.web.upgraded",
-  "run.blocked",
-  // The outcome stands; kept work or a stale tree needs the operator's attention.
-  "workspace.settlement_failed",
-]);
-const ERROR_EVENT_TYPES = new Set(["run.failed", "reviewer.failed", "reviewer.timed_out"]);
-
-function timelineSeverity(
-  type: string,
-  payload: Record<string, unknown>,
-  tool: Record<string, unknown>,
-): "info" | "warning" | "error" {
-  if (payload["error"] || tool["status"] === "error" || ERROR_EVENT_TYPES.has(type)) return "error";
-  // #450: a command still running in a background shell, timed out or in an
-  // unknown state is not a finished success (typed fact, never row text).
-  if (commandOutcomeUnconfirmed(tool["command_outcome"])) return "warning";
-  const reason = FallbackReason.safeParse(payload["reason"]);
-  if (
-    type === "route.fallback.auth_switched" &&
-    reason.success &&
-    reason.data === "readiness_preferred"
-  )
-    return "info";
-  if (type === "control.applied") {
-    const control = payload["control"] as Record<string, unknown> | null | undefined;
-    const timeLimit = payload["timeLimit"] as Record<string, unknown> | null | undefined;
-    if (
-      control?.["kind"] === "time_limit" &&
-      control["action"] === "reached" &&
-      timeLimit?.["mode"] === "soft"
-    )
-      return "warning";
-  }
-  if (WARNING_EVENT_TYPES.has(type)) return "warning";
-  return "info";
-}
-
 /** The rows the timeline displays: the newest eligible events (a ring in file
  * order) and how many eligible events the whole log holds. */
 export interface TimelineWindow {
@@ -362,6 +315,7 @@ export function timelineEvents(
   rec: RunDirCarrier,
   events?: Record<string, unknown>[] | TimelineWindow,
   integrity?: RunEventsIntegrity,
+  { includeTimelineFacts = false }: { includeTimelineFacts?: boolean } = {},
 ): ControlTimelineEvent[] {
   let window = events;
   if (!window || Array.isArray(window)) {
@@ -445,11 +399,13 @@ export function timelineEvents(
       ignoredSettings.length > 0 || partialGitInitialization || preparation?.warning
         ? "warning"
         : timelineSeverity(type, payload, tool);
+    // One reading of the row's harness: its facts identify Claude by this value.
+    const harnessId = stringOrNull(payload["harness_id"] ?? payload["harness"]);
     out.push(
       ControlTimelineEvent.parse({
         type,
         ts: typeof ev["ts"] === "string" ? ev["ts"] : undefined,
-        harnessId: stringOrNull(payload["harness_id"] ?? payload["harness"]),
+        harnessId,
         attemptId: stringOrNull(payload["attempt_id"] ?? payload["attemptId"]),
         messageId,
         outcome,
@@ -464,6 +420,7 @@ export function timelineEvents(
         toolName: stringOrNull(tool["name"]),
         target: stringOrNull(tool["target"]),
         errorSummary,
+        ...(includeTimelineFacts ? harnessRowFacts(type, payload, tool, harnessId) : {}),
         ignoredSettings,
         rawRef: "events.jsonl",
       }),

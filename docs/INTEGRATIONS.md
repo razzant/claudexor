@@ -821,11 +821,16 @@ null `runFacts`. Older receipts lacking presentation use the artifact/failure
 fallback.
 
 For opted-in reads, cache the serving daemon's valid `GET /v2/operations` catalog.
-Add `?includeFinalMessages=true` only if `get:runs.id` advertises it. If catalog
+Add `?includeFinalMessages=true` or `?includeTimelineFacts=true` only if
+`get:runs.id` advertises it. If catalog
 discovery fails, use the plain GET and retry discovery on the next opt-in.
 For a [recorded document](ARCHITECTURE.md#final-messages),
 use its `path` in `GET /v2/runs/:id/artifacts/<path>`. Before parsing the
-download, check its size and SHA-256 against the pointer.
+download, check its size and SHA-256 against the pointer. Timeline facts add
+`harnessEventType`, `toolStatus`, `toolExitCode` and `contextKind` to harness
+rows, each only when the journal reports it; a command whose exit was not
+observed shows neither `ok` nor an exit code. Count call outcomes on
+`tool_result` rows: a `file_change` row can repeat one per changed path.
 
 Each failed try can carry `vendorFailure` as `{code, message, source}`, even
 without an OS exit code. Code or message can be null. A null or absent record
@@ -1961,6 +1966,10 @@ clean if teardown is unconfirmed; a Windows proof limitation during cleanup
 does not replace an already-reported approval refusal or malformed frame.
 Claudexor does not set an auto-compaction threshold. Codex can derive one from
 its window when no explicit limit applies; the window receipt does not measure it.
+A completed compaction the app-server reports for the run's own turns (v2
+`item/completed` `contextCompaction`) is journaled as a `status` event with a
+`compaction_completed` `context` and no token counts; it does not extend the
+inactivity window.
 
 `claudexor inspect <run-id>` displays the raw override sent and the usable
 window observed in the current root turn separately. `inspect --json` and the

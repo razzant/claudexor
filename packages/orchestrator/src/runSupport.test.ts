@@ -213,6 +213,26 @@ describe("harnessEventPayload (run-event projection)", () => {
     ).toBe(false);
   });
 
+  it("journals the typed context signal of an observed compaction, and no key without one", () => {
+    const context = {
+      kind: "compaction_completed",
+      cause: "unknown",
+      native_code: null,
+      trigger: null,
+      pre_tokens: null,
+    } as const;
+    const observed: HarnessEvent = {
+      type: "status",
+      session_id: "ses-1",
+      ts: "2026-12-05T00:00:00Z",
+      text: "context compaction completed",
+      context,
+    };
+    expect(harnessEventPayload("codex", "a01", observed)["context"]).toEqual(context);
+    const plain = harnessEventPayload("codex", "a01", { ...observed, context: undefined });
+    expect("context" in JSON.parse(JSON.stringify(plain))).toBe(false);
+  });
+
   it("bounds only the display title, with a visible cut on a whole character (#651)", () => {
     // The rocket starts at unit 499: a plain 500-unit slice would end on its lone half.
     const question = `${"q".repeat(499)}🚀 and the decisive condition after the cut`;
