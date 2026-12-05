@@ -255,7 +255,9 @@ export function providerProblem(
   headers?: Headers,
 ): ControlProblem {
   const error = providerError(value);
-  const vendorCode = vendorErrorCode(text(error?.code) ?? text(error?.type));
+  const codeText = text(error?.code);
+  const vendorType = vendorErrorCode(text(error?.type));
+  const vendorCode = vendorErrorCode(codeText ?? text(error?.type));
   // The backend's own usage refusal is `usage_limit_reached`; the CLI renames it
   // `usage_limit_exceeded` only on its rollout/app-server path (retry-signals.ts),
   // so that name is no code of this vocabulary and stays generic here.
@@ -280,6 +282,11 @@ export function providerProblem(
                 : "invalid_request";
   const context: Record<string, unknown> = status === null ? {} : { httpStatus: status };
   if (vendorCode) context.vendorCode = vendorCode;
+  // The provider can spell a refusal's class in `type` behind an unknown
+  // `code`. The recognized class is display-only here. The separate
+  // contentRefusalProblem below still reads the error's own fields.
+  if (vendorType && codeText !== null && vendorCode === null)
+    context.diagnosticVendorType = vendorType;
   if (typeof error?.param === "string") context.parameter = responseParameter(error.param);
   const requestId = responseRequestId(headers);
   if (requestId) context.requestId = requestId;

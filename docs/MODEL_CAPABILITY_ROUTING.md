@@ -73,7 +73,13 @@ catalog and account evidence. It remains unknown whether generation started.
 For all Codex text failures, public diagnostics report only recognized
 codes, field names, event types, incomplete reasons and error classes, plus
 request IDs in known formats. Unrecognized values are omitted or masked.
-Exact HTTP or stream failure bytes require the separate `captureFailureEvidence=true`
+In the generic Codex diagnostic shared by text, images and catalog reads, a
+non-empty unknown `code` can hide a recognized `type`. The class is then
+available for display in `problem.context.diagnosticVendorType`. No routing
+path reads this key: the generic problem keeps its existing code and HTTP
+status rules. A failed inference still follows the content-refusal rule above,
+which reads the error's own `code` or `type` and ends the request. Exact HTTP or
+stream failure bytes require the separate `captureFailureEvidence=true`
 opt-in and stay in the private result.
 
 A completed assistant message containing a refusal part is still an answer.
