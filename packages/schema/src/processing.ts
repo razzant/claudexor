@@ -5,7 +5,7 @@ import { IsoTimestamp, NonBlankString } from "./primitives.js";
 export const ProcessingPreference = z
   .enum(["standard", "fast", "ultrafast", "economy"])
   .describe(
-    "Advisory service preference. Fast, Ultrafast or Economy may use ordinary Standard service, and Codex Ultrafast first tries advertised, permitted Fast; no other fallback introduces Fast or Ultrafast. Omission preserves native defaults. Explicit native serviceTier takes precedence.",
+    "Advisory service preference. Fast, Ultrafast or Economy may use ordinary Standard service, and Codex Ultrafast for a named model first tries advertised, permitted Fast; no other fallback introduces Fast or Ultrafast. Omission preserves native defaults. Explicit native serviceTier takes precedence.",
   );
 export type ProcessingPreference = z.infer<typeof ProcessingPreference>;
 

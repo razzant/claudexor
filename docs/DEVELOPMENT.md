@@ -727,10 +727,15 @@ positive promise instead of relying on a one-time documentation cleanup.
 `processingPreference` is an advisory transport option for the selected model,
 independent of routing goal, reasoning effort, context and output policy.
 Standard requests ordinary service. Fast, Ultrafast and Economy may fall back to
-Standard before dispatch. An explicit Codex Ultrafast for a named model first
-takes the account's advertised and permitted Fast, so its order is Ultrafast →
-Fast → Standard; account rotation and retry apply that order to each account's
-own catalog.
+Standard before dispatch. When an explicit Codex Ultrafast for a named model is
+prepared from the selected account's catalog, as for HTTP model calls and native
+sessions on a registered sign-in account, it takes that account's advertised and
+permitted Fast before Standard: the order is Ultrafast → Fast → Standard, and
+account rotation and retry apply it to each account's own catalog. A native
+session that names no model does not take this Fast step; its Ultrafast and Fast
+behave as before. Preparation without an account catalog (an API key, or a native
+run with no registered account) still falls back to Standard, even when a later
+catalog lists Fast.
 Otherwise fallback, account rotation and retry never introduce Fast or Ultrafast:
 Fast never selects Ultrafast, and no fallback selects Economy. Omission keeps
 legacy behavior, while explicit native `serviceTier` on `ModelCallOptions` takes

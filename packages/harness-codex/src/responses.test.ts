@@ -1,6 +1,13 @@
 import { ReadableStream } from "node:stream/web";
 import { describe, expect, it } from "vitest";
-import { ModelCallRequest, ModelCallResult, type ModelRoute } from "@claudexor/schema";
+import {
+  ModelCallRequest,
+  ModelCallResult,
+  type ModelCallOptions,
+  type ModelRoute,
+  type ProcessingReceipt,
+} from "@claudexor/schema";
+import { processingAdmissionProblem } from "./processing-refusal.js";
 import {
   buildResponsesRequest,
   CODEX_CONTINUATION_FORMAT,
@@ -611,6 +618,73 @@ describe("Codex native SSE outcomes", () => {
     const cliSpelling = providerProblem(429, { error: { code: "usage_limit_exceeded" } });
     expect(cliSpelling).toMatchObject({ code: "rate_limited", retryable: true });
     expect(cliSpelling.context).not.toHaveProperty("vendorCode");
+  });
+
+  it("keeps a hidden type display-only and routing byte-for-byte", () => {
+    // A non-empty unknown `code` hides the class from the vocabulary. Context is
+    // compared completely, so an unexpected `vendorCode` (a quota or tariff
+    // switch) fails the same exact assertion that held before this change.
+    const hidden = (status: number, type: string) =>
+      providerProblem(status, { error: { code: "opaque_backend_code", type } });
+    const quota = hidden(429, "usage_limit_reached");
+    expect(quota.code).toBe("rate_limited");
+    expect(quota.retryable).toBe(true);
+    expect(quota.context).toEqual({ httpStatus: 429, diagnosticVendorType: "usage_limit_reached" });
+    const capacity = hidden(429, "resource_unavailable");
+    expect(capacity.context).toEqual({
+      httpStatus: 429,
+      diagnosticVendorType: "resource_unavailable",
+    });
+    const size = hidden(400, "context_length_exceeded");
+    expect(size.code).toBe("invalid_request");
+    expect(size.retryable).toBe(false);
+    expect(size.context).toEqual({
+      httpStatus: 400,
+      diagnosticVendorType: "context_length_exceeded",
+    });
+    // A known code keeps precedence: still only `vendorCode`, no second key.
+    expect(
+      providerProblem(503, { error: { code: "server_error", type: "server_overloaded" } }).context,
+    ).toEqual({ httpStatus: 503, vendorCode: "server_error" });
+    // Nothing recognized publishes nothing new, and unknown strings stay private.
+    const unknown = providerProblem(400, {
+      error: {
+        code: "opaque_backend_code",
+        type: "picnic_class",
+        param: "input[12].picnic",
+        message: "private refusal",
+      },
+    });
+    expect(unknown.context).toEqual({ httpStatus: 400, parameter: "[redacted]" });
+    expect(unknown.message).not.toContain("opaque_backend_code");
+    expect(unknown.message).not.toContain("picnic_class");
+    expect(unknown.message).not.toContain("private refusal");
+  });
+
+  it("keeps Flex classification reading vendorCode, never the display key", () => {
+    const options: ModelCallOptions = { processingPreference: "economy" };
+    const submitted: ProcessingReceipt = {
+      requested: "economy",
+      submitted: "economy",
+      submittedNative: "flex",
+      observed: "economy",
+      observedNative: ["flex"],
+      reason: null,
+      source: "fixture",
+    };
+    // The documented Flex capacity refusal keeps its typed no-generation outcome.
+    const documented = providerProblem(429, { error: { code: "resource_unavailable" } });
+    expect(processingAdmissionProblem(documented, options, submitted)).toMatchObject({
+      code: "processing_unavailable",
+      context: { processingRefusal: "capacity", generationStarted: false },
+    });
+    // The same class behind an unknown code rides only the display key: with no
+    // `vendorCode` the classifier returns the problem itself, so the new key
+    // cannot switch the Flex or tariff decision.
+    const hiddenCapacity = providerProblem(429, {
+      error: { code: "opaque_backend_code", type: "resource_unavailable" },
+    });
+    expect(processingAdmissionProblem(hiddenCapacity, options, submitted)).toBe(hiddenCapacity);
   });
 
   it("keeps incomplete and missing terminals distinct when they carry an error code", async () => {
