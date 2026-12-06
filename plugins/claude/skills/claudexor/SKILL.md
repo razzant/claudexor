@@ -243,8 +243,11 @@ outcome.
 Use `claudexor_run_continue` for an authorized successor of a terminal run. Its
 optional prompt may be empty. Only mode, scope, execution, harness, model, strictModel and
 prompt-cache lifetime carry over (this tool cannot change strictModel or the
-lifetime; another lifetime, Default included, needs a new run): restate access, web, account, effort, budget, time limit and review
-settings the successor must keep. Retain its handle and use the same key and
+lifetime; another lifetime, Default included, needs a new run), plus each inherited
+`family/<key>` lane's frozen selector and effective effort. The tool takes no model or
+models; an `efforts` entry overrides only its lane's
+effort, a scalar `effort` every lane's. Restate access, web, account, a native lane's effort,
+budget, time limit and review settings the successor must keep. Retain its handle and use the same key and
 arguments to recover an unknown response. These controllers do not restart a
 daemon or expand Delegate access.
 

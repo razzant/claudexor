@@ -56,6 +56,7 @@
  * the model it sends is the instance's own choice, the run says where that came from.
  */
 import { RoutingPreflightError, billingKnowledgeForAuthRoute } from "@claudexor/budget";
+import { modelTruthRefusal } from "./model-truth-refusal.js";
 import type { AuthVerification, EffortResolution, PaidFallback } from "@claudexor/schema";
 import type {
   DiagnosticGeneration,
@@ -65,7 +66,6 @@ import type {
   RawRequestCapacity,
 } from "@claudexor/core";
 import {
-  HarnessUnavailableError,
   ModelCatalogUnavailableError,
   ModelSelectionRequiredError,
   RawContextRefusalError,
@@ -79,13 +79,16 @@ import {
   validateModel,
   validateModelOnUnreadCatalog,
   hasModelInventoryForRoute,
+  supportsModelFamilySelectors,
   prepareHarnessProcessing,
   admitPreparedProcessing,
   observeCredentialExecution,
   withDispatchModelCatalog,
 } from "@claudexor/core";
 import {
+  isModelFamilySelector,
   knownModelIdsForRoute,
+  modelFamilySelectorKey,
   type CredentialProfile,
   type HarnessCapabilities,
   type HarnessEvent,
@@ -103,6 +106,7 @@ import { pinnedNativeSpawn, withheldCostBasis } from "./auth-route-classificatio
 import { routeControlsEvent, type RouteControlSource } from "./routeControls.js";
 import { engineModelHandoff } from "./model-handoff.js";
 import { stampObservedModelCatalogMatch, type ModelHandoff } from "./observed-model-telemetry.js";
+import * as familyAccount from "./family-account-admission.js";
 
 export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> {
   adapter: HarnessAdapter;
@@ -142,6 +146,8 @@ export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> 
   quotaAdmission: { profile: CredentialProfile | null; pinnedNative?: true };
   billingVerificationForProfile?: (profile: CredentialProfile) => Promise<AuthVerification>;
   assertCurrentAskReadiness?: (spec: HarnessRunSpec) => Promise<void>;
+  /** This account's quota verdict on a family selector's resolved member (family-account-admission.ts). */
+  familyMemberBlock?: familyAccount.FamilyMemberBlock;
   paidFallback?: PaidFallback;
   settings: { defaultModel: string | null; fallbackModel: string | null } | null;
   /** Speed the lane chose without a preference (see RoutedAdapter). */
@@ -274,38 +280,30 @@ function assertModelsAllowed(
 ): string[] {
   const unverified: string[] = [];
   const refusedVariants = routed.modelInventory?.model_refused_variants ?? [];
+  const familySelectors = supportsModelFamilySelectors(routed.adapter);
   for (const { role, model } of candidates) {
     const check = truth.failure
-      ? validateModelOnUnreadCatalog(model, truth.failure, truth.absence, { refusedVariants })
+      ? validateModelOnUnreadCatalog(model, truth.failure, truth.absence, {
+          refusedVariants,
+          familySelectors,
+        })
       : validateModel(model, truth.list, truth.source, truth.absence, {
           catalogRead: truth.catalogRead,
           routingVariants: routed.modelInventory?.model_routing_variants ?? [],
           refusedVariants,
+          familySelectors,
+          ...(truth.observation?.status === "listed"
+            ? { listedRows: truth.observation.models }
+            : {}),
         });
     if (check.status === "ok") {
       if (check.unverified && check.message) unverified.push(check.message);
       continue;
     }
-    if (check.catalogFailure)
-      throw new ModelCatalogUnavailableError(
-        `harness '${routed.adapter.id}' refused ${role} '${model}' (truth source: api): ${check.message}`,
-        check.catalogFailure,
-      );
-    if (check.refusedVariant)
-      throw new HarnessUnavailableError(
-        `harness '${routed.adapter.id}' refused ${role} '${model}': ${check.message}`,
-      );
-    // A pinned profile OWNS this inventory: sending the operator to the
-    // profile-less `claudexor models` would print a different account's list.
-    // Observations only — which account supplied which list — never a cause
-    // guess ("re-authenticate", "plan", "entitlement") the gate cannot know.
-    const remedy = profile
-      ? `the selected credential profile '${profile.profile_id}' supplied this ${truth.source === "api" ? "live inventory" : "manifest list"} (${truth.list.length} models); inspect that profile's own vendor model list`
-      : `run \`claudexor models --harness ${routed.adapter.id}\``;
-    throw new HarnessUnavailableError(
-      `harness '${routed.adapter.id}' refused ${role} '${model}' (truth source: ${truth.source}${truth.source === "manifest" ? `, route: ${truth.route ?? "undecided"}` : ""}): ${check.message}; ` +
-        remedy,
-    );
+    throw modelTruthRefusal({
+      harnessId: routed.adapter.id,
+      ...{ role, model, check, truth, profile, familySelectors },
+    });
   }
   return unverified;
 }
@@ -348,11 +346,24 @@ export async function assertRouteModelsAllowed(
     if (!resolved) continue;
     const profile = routed.quotaAdmission.profile;
     const routeStateEnv = routeStateEnvFor?.(id);
-    const truth = await modelTruthForRoute(routed, {
-      cwd,
-      ...(routeStateEnv ? { env: routeStateEnv } : {}),
-      profile,
-    });
+    // A selector its own grammar refuses (`family/`, `family/a b`) is refused
+    // on no list at all: no catalog read, no vendor preparation (core checkModel).
+    const selector =
+      supportsModelFamilySelectors(routed.adapter) && isModelFamilySelector(resolved);
+    const truth: ModelTruth =
+      selector && modelFamilySelectorKey(resolved) === null
+        ? {
+            list: [],
+            source: "manifest",
+            route: null,
+            absence: "authoritative",
+            catalogRead: false,
+          }
+        : await modelTruthForRoute(routed, {
+            cwd,
+            ...(routeStateEnv ? { env: routeStateEnv } : {}),
+            profile,
+          });
     assertModelsAllowed(routed, [{ role: "model", model: resolved }], truth, profile);
   }
 }
@@ -391,7 +402,8 @@ export async function admitCurrentProfileDispatch(
   }
   spec.extra["paidFallback"] = routed.paidFallback;
   await admitPreparedProcessing(spec);
-  if (!deferDispatchMarker) markProfileDispatchStarted(spec);
+  // A run cancelled during the awaits above is not sent: no physical-send mark.
+  if (!deferDispatchMarker && !abortSignalFromSpec(spec)?.aborted) markProfileDispatchStarted(spec);
 }
 
 function markProfileDispatchStarted(spec: HarnessRunSpec): void {
@@ -401,7 +413,7 @@ function markProfileDispatchStarted(spec: HarnessRunSpec): void {
 
 /** What `runModelGovernedRoute` refuses with BEFORE anything is sent: budget
  * or routing admission, no model on a route that must name one, an unreadable
- * catalog, an undeliverable packet. An
+ * catalog, an undeliverable packet, a family member this account cannot send. An
  * attempt records it as its declared failure, never as a crashed harness. */
 export type DispatchRefusal =
   | ProcessingBudgetAdmissionError
@@ -409,7 +421,8 @@ export type DispatchRefusal =
   | RoutingPreflightError
   | ModelCatalogUnavailableError
   | ModelSelectionRequiredError
-  | RawContextRefusalError;
+  | RawContextRefusalError
+  | familyAccount.AccountScopedRefusal;
 
 export function isDispatchRefusal(err: unknown): err is DispatchRefusal {
   return (
@@ -418,7 +431,8 @@ export function isDispatchRefusal(err: unknown): err is DispatchRefusal {
     err instanceof RoutingPreflightError ||
     err instanceof ModelCatalogUnavailableError ||
     err instanceof ModelSelectionRequiredError ||
-    err instanceof RawContextRefusalError
+    err instanceof RawContextRefusalError ||
+    familyAccount.isAccountScopedRefusal(err)
   );
 }
 
@@ -470,6 +484,9 @@ export async function* runModelGovernedRoute(
     preparedEffort = prepared.effort;
     catalog = prepared.catalog ?? [];
     spec = { ...spec, processing: prepared.receipt, processing_cost_basis: prepared.costBasis };
+    const member = isModelFamilySelector(spec.model_hint) ? nativeModel : null; // its quota here
+    const refused = member && routed.familyMemberBlock?.(spec.credential_profile ?? null, member);
+    if (refused) throw refused;
   }
   const model = spec.model_hint?.trim();
   const unverified: string[] = [];
@@ -494,7 +511,11 @@ export async function* runModelGovernedRoute(
         "the model and its limits",
     );
   if (model && truth) {
-    unverified.push(...assertModelsAllowed(routed, [{ role: "model", model }], truth, profile));
+    // A selector resolved above by THIS account is judged as its listed member below.
+    const resolvedFamily =
+      isModelFamilySelector(model) && nativeModel !== null && !isModelFamilySelector(nativeModel);
+    if (!resolvedFamily)
+      unverified.push(...assertModelsAllowed(routed, [{ role: "model", model }], truth, profile));
     if (nativeModel && nativeModel !== model) {
       unverified.push(
         ...assertModelsAllowed(

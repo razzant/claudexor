@@ -24,6 +24,7 @@ import { RUN_DETAIL_OPERATION } from "./run-detail-route.js";
 import { START_OPERATION_DRAFTS, TURN_LOOKUP_OPERATION_DRAFTS } from "./run-start-routes.js";
 import { descriptor, jsonOperation as j } from "./operation-descriptor.js";
 import { TASK_GROUP_RUNS_OPERATION_DRAFTS } from "./task-group-routes.js";
+import { HARNESS_MODELS_OPERATION } from "./harness-models-route.js";
 
 const operations: ControlOperationDescriptor[] = [
   j(
@@ -178,27 +179,7 @@ const operations: ControlOperationDescriptor[] = [
     mutability: "read_only",
     responseKind: "binary",
   }),
-  j("GET", "/v2/harnesses/:id/models", "read_only", null, "ControlHarnessModelsQueryResponse", {
-    parameters: [
-      queryParam({
-        name: "view",
-        enum: ["accounts"],
-        description:
-          "Opt in to all enabled account catalogs with separate availability and provenance; omission preserves the legacy response.",
-      }),
-      queryParam({
-        name: "credentialProfileId",
-        schemaRef: "Id",
-        description: "Restrict the accounts view to this exact enabled credential profile.",
-      }),
-      queryParam({
-        name: "route",
-        enum: ["local_session", "api_key"],
-        description:
-          "Filter enumerated models to the given credential route (models foreign to the route are hidden).",
-      }),
-    ],
-  }),
+  HARNESS_MODELS_OPERATION,
   j(
     "POST",
     "/v2/harnesses/:id/auth-readiness",

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { HarnessModel, ProcessingPreference } from "@claudexor/schema";
-import { cursorProcessingModels, prepareCursorProcessing } from "./processing.js";
+import {
+  cursorLimitScopeModel,
+  cursorProcessingModels,
+  prepareCursorProcessing,
+} from "./processing.js";
 import { createCursorAdapter } from "./index.js";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import type { CliRunLoopOptions } from "@claudexor/core";
@@ -310,5 +314,170 @@ describe("Cursor preparation hands its own catalog read to the per-spawn gate", 
     expect(listed).toBe(1);
     expect(prepared.model).toBe("gpt-5.5-high");
     expect(prepared.catalog).toEqual(labelled);
+  });
+});
+
+describe("Cursor family/<key> selectors choose a listed member, never the bare key", () => {
+  const directSpec = (model: string, effort?: string) =>
+    HarnessRunSpec.parse({
+      session_id: "s-family",
+      intent: "implement",
+      prompt: "test",
+      cwd: "/repo",
+      access: "workspace_write",
+      auth_preference: "api_key",
+      model_hint: model,
+      ...(effort ? { effort_hint: effort } : {}),
+    });
+
+  it("family/grok-4.7 + effort selects the standard listed level and keeps the selector as requested", () => {
+    const prepared = prepareCursorProcessing(undefined, "family/grok-4.7", grok, true, "max");
+    expect(prepared.model).toBe("grok-4.7-xhigh");
+    expect(prepared.receipt).toMatchObject({
+      submittedNative: "grok-4.7-xhigh",
+      submitted: "standard",
+    });
+    expect(prepared.effort).toMatchObject({
+      requested: "max",
+      submitted: "xhigh",
+      resolution: "downward",
+      parameter: "--model",
+    });
+  });
+
+  it("the Processing policy runs on the chosen member exactly as for a native id", () => {
+    expect(prepareCursorProcessing("fast", "family/grok-4.7", grok, true, "low").model).toBe(
+      "grok-4.7-low-fast",
+    );
+    expect(prepareCursorProcessing("fast", "family/grok-4.7", grok, false, "low")).toMatchObject({
+      model: "grok-4.7-low",
+      receipt: { reason: "paid_processing_disallowed; ordinary_variant_selected" },
+    });
+    // An explicit native Fast family keeps its native intent.
+    expect(
+      prepareCursorProcessing("standard", "family/grok-4.7-fast", grok, true, "high"),
+    ).toMatchObject({
+      model: "grok-4.7-high-fast",
+      receipt: { submitted: "fast", reason: "native_explicit" },
+    });
+  });
+
+  it("refuses when the fast pair would change a KNOWN window; unknown windows stay allowed", () => {
+    const windows = [
+      HarnessModel.parse({ id: "grok-4.7-low", context_window: 256_000 }),
+      HarnessModel.parse({ id: "grok-4.7-high", context_window: 256_000 }),
+      HarnessModel.parse({ id: "grok-4.7-low-fast", context_window: 500_000 }),
+      HarnessModel.parse({ id: "grok-4.7-high-fast", context_window: 500_000 }),
+    ];
+    expect(() => prepareCursorProcessing("fast", "family/grok-4.7", windows, true, "high")).toThrow(
+      /context window 256000\) would run as the processing variant "grok-4.7-high-fast" \(context window 500000/,
+    );
+    expect(prepareCursorProcessing(undefined, "family/grok-4.7", windows, true, "high").model).toBe(
+      "grok-4.7-high",
+    );
+    expect(prepareCursorProcessing("fast", "family/grok-4.7", grok, true, "high").model).toBe(
+      "grok-4.7-high-fast",
+    );
+  });
+
+  it.each([
+    ["no effort", grok, null, "no effort was requested"],
+    ["an empty list", [], "high", "answer was empty"],
+    ["an unlisted family", grok, "high", 'lists no level variant of family "grok-9"'],
+  ] as const)("%s → typed refusal before any spawn", (name, list, effort, why) => {
+    const model = name === "an unlisted family" ? "family/grok-9" : "family/grok-4.7";
+    expect(() => prepareCursorProcessing(undefined, model, [...list], true, effort)).toThrow(why);
+  });
+
+  it("a direct run resolves from the live list; argv never carries the selector", async () => {
+    let captured: CliRunLoopOptions | undefined;
+    const adapter = adapterCapturing(
+      async () => grok,
+      (opts) => (captured = opts),
+    );
+    for await (const _event of adapter.run(directSpec("family/grok-4.7", "medium"))) {
+      /* consume */
+    }
+    expect(captured?.args[captured.args.indexOf("--model") + 1]).toBe("grok-4.7-medium");
+    expect(captured?.args.some((arg) => arg.includes("family/"))).toBe(false);
+    expect(captured?.spec.model_hint).toBe("family/grok-4.7");
+  });
+
+  it("a vendor limit on a family run is scoped to the submitted member, a native run's to its id", async () => {
+    const LIMIT =
+      "ActionRequiredError: You've hit your usage limit. Switch to a different model or set a Spend Limit to continue.";
+    const scopeOf = async (model: string, effort?: string) => {
+      let captured: CliRunLoopOptions | undefined;
+      const adapter = adapterCapturing(
+        async () => grok,
+        (opts) => (captured = opts),
+      );
+      for await (const _event of adapter.run(directSpec(model, effort))) {
+        /* consume */
+      }
+      return captured?.parseStderrFailure?.(LIMIT, "s-family")?.rate_limit?.applies_to_models;
+    };
+    // The vendor received grok-4.7-medium: never the selector, never the whole family.
+    expect(await scopeOf("family/grok-4.7", "medium")).toEqual(["grok-4.7-medium"]);
+    // A legacy native id keeps its requested-id scope, byte for byte.
+    expect(await scopeOf("grok-4.7-high")).toEqual(["grok-4.7-high"]);
+    expect(cursorLimitScopeModel("family/grok-4.7", "grok-4.7-low-fast")).toBe("grok-4.7-low-fast");
+    expect(cursorLimitScopeModel("grok-4.7-low", "grok-4.7-low-fast")).toBe("grok-4.7-low");
+  });
+
+  it("a direct run without an effort is refused and nothing is spawned (never `--model grok-4.7`)", async () => {
+    let spawned = 0;
+    const adapter = adapterCapturing(
+      async () => grok,
+      () => (spawned += 1),
+    );
+    const consume = async () => {
+      for await (const _event of adapter.run(directSpec("family/grok-4.7"))) {
+        /* consume */
+      }
+    };
+    await expect(consume()).rejects.toMatchObject({ code: "model_selection_required" });
+    expect(spawned).toBe(0);
+  });
+
+  it("a blank or unplaceable effort refuses before the catalog is read", async () => {
+    for (const effort of ["  ", "turbo"]) {
+      let reads = 0;
+      const adapter = adapterCapturing(
+        async () => {
+          reads += 1;
+          return grok;
+        },
+        () => undefined,
+      );
+      await expect(
+        adapter.prepareProcessing!({ cwd: "/repo", model: "family/grok-4.7", effort }),
+      ).rejects.toMatchObject({ code: "model_selection_required" });
+      const consume = async () => {
+        for await (const _event of adapter.run(directSpec("family/grok-4.7", effort))) {
+          /* consume */
+        }
+      };
+      // A run spec already refuses a blank effort by its own grammar; a word
+      // outside the shared order reaches the adapter and is refused unread.
+      if (effort.trim()) {
+        await expect(consume()).rejects.toMatchObject({ code: "model_selection_required" });
+      } else await expect(consume()).rejects.toThrow(/effort must be a lowercase slug/);
+      expect(reads).toBe(0);
+    }
+  });
+
+  it("the adapter's prepareProcessing hands the same read back for the per-spawn gate", async () => {
+    const adapter = adapterCapturing(
+      async () => grok,
+      () => undefined,
+    );
+    const prepared = await adapter.prepareProcessing!({
+      cwd: "/repo",
+      model: "family/grok-4.7",
+      effort: "xhigh",
+    });
+    expect(prepared.model).toBe("grok-4.7-xhigh");
+    expect(prepared.catalog?.map((row) => row.id)).toContain("grok-4.7-xhigh");
   });
 });

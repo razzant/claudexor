@@ -10296,6 +10296,78 @@ describe("Orchestrator", () => {
     );
   });
 
+  it("a family reviewer's selection refusal keeps its typed code for the run's readers (W1 residual 3)", async () => {
+    // A `--model` effort carrier: a `family/<key>` reviewer with no effort on the
+    // seat, the run or the harness refuses before any candidate work.
+    const familyReviewer: HarnessAdapter = {
+      id: "rev",
+      effortParameter: "--model",
+      async discover() {
+        return HarnessManifest.parse({
+          id: "rev",
+          display_name: "rev",
+          kind: "local_cli",
+          provider_family: "cursor",
+          capabilities: { read_files: true, review: true, known_models: [] },
+          access_profiles_supported: ["readonly"],
+        });
+      },
+      async doctor() {
+        return ConformanceReport.parse({
+          harness_id: "rev",
+          status: "ok",
+          enabled_intents: ["review"],
+        });
+      },
+      // eslint-disable-next-line require-yield
+      async *run() {
+        throw new Error("a refused reviewer must never spawn");
+      },
+    } as HarnessAdapter;
+    const repo = await initRepo();
+    const configDir = reapMk(join(tmpdir(), "claudexor-family-reviewer-config-"));
+    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
+    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
+    try {
+      const orch = new Orchestrator({
+        registry: new Map([
+          ["fake-impl", diffImplementer("fake-impl")],
+          ["rev", familyReviewer],
+        ]),
+        reviewerPanel: [{ harness: "rev", model: "family/grok-4.7" }],
+      });
+      const res = await orch.run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        harnesses: ["fake-impl"],
+        n: 1,
+      });
+      expect(legacyOutcome(res)).toBe("failed");
+      // What a control-plane reader parses (`readFailure` → final/failure.yaml →
+      // RunFailure): the typed code and the config category, not an outage.
+      const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
+      expect(failure).toMatch(/^code: model_selection_required$/m);
+      expect(failure).toMatch(/^category: config_error$/m);
+      expect(failure).toMatch(/^phase: review_preflight$/m);
+      // The terminal event keeps the run-level reason every refusal before spawn
+      // uses (routing refusals too) and points at that artifact for the cause.
+      const failed = readFileSync(join(res.runDir, "events.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> })
+        .find((event) => event.type === "run.failed");
+      expect(failed?.payload).toMatchObject({
+        reason: "harness_failed",
+        phase: "review_preflight",
+        failure_ref: "final/failure.yaml",
+      });
+    } finally {
+      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
+      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
+    }
+  });
+
   it("persists convergence review artifacts with reviewer effort metadata", async () => {
     const repo = await initRepo();
     const registry = new Map<string, HarnessAdapter>([

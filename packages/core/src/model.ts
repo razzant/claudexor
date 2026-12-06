@@ -8,7 +8,12 @@ import type {
   ModelRoutingVariant,
   RefusedModelVariant,
 } from "@claudexor/schema";
-import { ObservedModelCatalogMatch } from "@claudexor/schema";
+import {
+  ObservedModelCatalogMatch,
+  isModelFamilySelector,
+  modelFamilySelectorKey,
+} from "@claudexor/schema";
+import { modelFamilyListed } from "./model-families.js";
 import type {
   HarnessAdapter,
   HarnessModelSpec,
@@ -112,6 +117,11 @@ export interface ModelListDetail {
   routingVariants?: readonly ModelRoutingVariant[];
   /** Request-time suffixes the harness refuses whatever a list says (#393). */
   refusedVariants?: readonly RefusedModelVariant[];
+  /** The harness resolves `family/<key>` selectors (its effort rides the model id). */
+  familySelectors?: boolean;
+  /** The rows of `known` with their origin, when the caller holds them: a family
+   * selector is judged on live rows only, as the spawn resolves it. */
+  listedRows?: readonly HarnessModel[];
 }
 
 /** A catalog read as consumers hold it. `failSoft` marks a legacy `models()`
@@ -197,12 +207,17 @@ export function validateModelOnUnreadCatalog(
   requested: string | null | undefined,
   failure: ModelCatalogFailure,
   absence: ModelInventoryAbsence,
-  detail: Pick<ModelListDetail, "refusedVariants"> = {},
+  detail: Pick<ModelListDetail, "refusedVariants" | "familySelectors"> = {},
 ): ModelCheck {
   const model = typeof requested === "string" ? requested.trim() : "";
   if (!model) return { status: "ok", message: null };
   const refused = refusedVariantCheck(model, detail.refusedVariants ?? []);
   if (refused) return refused;
+  if (detail.familySelectors && isModelFamilySelector(model))
+    return (
+      malformedFamilyCheck(model) ??
+      unresolvedFamilyCheck(model, modelCatalogFailureText(failure), absence)
+    );
   if (absence === "advisory")
     return {
       status: "ok",
@@ -291,6 +306,31 @@ function routingVariantNote(
   );
 }
 
+/** A selector in the family namespace that names no key (`family/`,
+ * `family/a b`) is refused at input, before any catalog lookup, on every
+ * truth source: it can never resolve and is never forwarded. */
+function malformedFamilyCheck(model: string): ModelCheck | null {
+  return modelFamilySelectorKey(model) === null
+    ? {
+        status: "rejected",
+        message: `family selector "${model}" names no family key: the grammar is \`family/<key>\` with a non-empty key and no whitespace; it is refused, never forwarded`,
+      }
+    : null;
+}
+
+/** A family selector judged without a live list: the running account's own list
+ * chooses its member at dispatch, where it is otherwise refused before the task is sent. */
+function unresolvedFamilyCheck(
+  model: string,
+  why: string,
+  absence: ModelInventoryAbsence,
+): ModelCheck {
+  const message = `${why}, so family selector "${model}" is resolved from the running account's live list at dispatch, or refused there before the task is sent`;
+  return absence === "advisory"
+    ? { status: "ok", message, unverified: true }
+    : { status: "rejected", message };
+}
+
 /** Where the truth list came from; used to phrase actionable refusals. */
 export type ModelTruthSource = "api" | "manifest";
 
@@ -311,6 +351,30 @@ export function validateModel(
   const refused = refusedVariantCheck(model, detail.refusedVariants ?? []);
   if (refused) return refused;
   const advisory = absence === "advisory";
+  if (detail.familySelectors && isModelFamilySelector(model)) {
+    const malformed = malformedFamilyCheck(model);
+    if (malformed) return malformed;
+    // Only the running account's own live rows show a family; ids without their
+    // origin (a fail-soft answer, an unscoped default-account listing) may be
+    // hints or another account's menu, so the spawn's own read decides.
+    const rows = (source === "api" ? (detail.listedRows ?? []) : []).filter(
+      (row) => row.origin !== "hint",
+    );
+    if (rows.length > 0)
+      return modelFamilyListed(model, rows)
+        ? { status: "ok", message: null }
+        : {
+            status: "rejected",
+            message: `model "${model}" names no unambiguous level family in this account's listed models; a family selector is refused, never forwarded`,
+          };
+    const why =
+      source !== "api"
+        ? "manifest hints never resolve a family selector"
+        : known.length === 0
+          ? "the harness returned no model list"
+          : "this list is not the running account's own live catalog read";
+    return unresolvedFamilyCheck(model, why, absence);
+  }
   if (known.includes(model)) return { status: "ok", message: null };
   const variant = routingVariantOf(model, detail.routingVariants ?? []);
   if (variant && known.includes(variant.metadataId))

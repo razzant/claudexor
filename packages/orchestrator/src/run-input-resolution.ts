@@ -120,6 +120,7 @@ export function resolveRunInputDefaults(input: RunInput, deps: RunInputResolutio
     model: undefined,
     models,
     effort: undefined,
+    reviewerEffort: input.reviewerEffort ?? input.effort,
     efforts,
     routingGoal:
       input.routingGoal ??

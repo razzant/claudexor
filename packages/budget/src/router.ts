@@ -50,6 +50,10 @@ export interface RouterCandidate {
   /** Known model id, null for an intentional vendor-native default, or omitted
    * only when the caller has no model context at all. */
   model?: string | null;
+  /** The id quota windows are judged by when it differs from `model`: the
+   * listed member a `family/<key>` selector resolved to on this route's
+   * account. Tier matching keeps reading the requested `model`. */
+  quotaModel?: string | null;
   effort?: EffortHint;
   billingKnowledge?: BillingKnowledge;
   /** Typed auth-route evidence. When present it is AUTHORITATIVE for billing
@@ -133,6 +137,10 @@ function pinInstant(ctx: RouteContext): RouteContext {
   return ctx.now === undefined ? { ...ctx, now: Date.now() } : ctx;
 }
 
+function quotaModelOf(candidate: RouterCandidate): string | null | undefined {
+  return candidate.quotaModel !== undefined ? candidate.quotaModel : candidate.model;
+}
+
 function eligible(candidates: RouterCandidate[], ctx: RouteContext): RouterCandidate[] {
   const ready = candidates.filter(
     (candidate) =>
@@ -142,7 +150,7 @@ function eligible(candidates: RouterCandidate[], ctx: RouteContext): RouterCandi
         candidate.credentialRoute,
         candidate.credentialSubjectId,
         ctx.now,
-        candidate.model,
+        quotaModelOf(candidate),
       ),
   );
   const free = ready.filter((candidate) => !isIncrementalPaid(candidate));
@@ -166,7 +174,7 @@ function autoSlack(candidate: RouterCandidate, ctx: RouteContext): number | null
     candidate.credentialRoute,
     candidate.credentialSubjectId,
     ctx.now,
-    candidate.model,
+    quotaModelOf(candidate),
   );
 }
 

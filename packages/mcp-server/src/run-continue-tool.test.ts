@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
@@ -103,6 +106,33 @@ describe("MCP run continuation", () => {
       ["additionalProperties", "description", "propertyNames", "type"].sort(),
     );
     expect(JSON.stringify(efforts)).not.toContain('"enum"');
+  });
+
+  it("offers only the overrides it accepts: effort and efforts, never a model (tool and every shipped Skill)", () => {
+    const tool = defaultClaudexorTools(vi.fn(async () => ({}))).find(
+      (t) => t.name === "claudexor_run_continue",
+    )!;
+    const properties = tool.inputSchema.properties as Record<string, unknown>;
+    expect(properties).not.toHaveProperty("model");
+    expect(properties).not.toHaveProperty("models");
+    const promises = /no model or effort is given|explicit model|names a model/;
+    expect(tool.description).not.toMatch(promises);
+    expect(tool.description).toMatch(/takes no model or models/);
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    for (const copy of [
+      "plugins/copilot",
+      "plugins/cursor",
+      "plugins/claude",
+      "plugins/hermes",
+      "packages/claudexor/pi",
+    ]) {
+      const skill = readFileSync(join(root, copy, "skills/claudexor/SKILL.md"), "utf8");
+      const start = skill.indexOf("Use `claudexor_run_continue`");
+      expect(start, copy).toBeGreaterThan(-1);
+      const paragraph = skill.slice(start, skill.indexOf("\n\n", start)).replace(/\s+/g, " ");
+      expect(paragraph, copy).not.toMatch(promises);
+      expect(paragraph, copy).toMatch(/takes no model or models/);
+    }
   });
 
   it("exposes optional group metadata only on public one-shot launch and continuation tools", () => {

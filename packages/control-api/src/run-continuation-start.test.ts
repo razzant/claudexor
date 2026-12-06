@@ -192,6 +192,212 @@ describe("POST /v2/runs with continueFrom", () => {
   });
 });
 
+/** A predecessor run dir whose frozen contract says what governed each lane. */
+function frozenRunDir(models: Record<string, string>, efforts: Record<string, string>): string {
+  const runDir = tempDir();
+  mkdirSync(join(runDir, "context"), { recursive: true });
+  const map = (m: Record<string, string>) =>
+    Object.entries(m).map(([harness, value]) => `  ${harness}: ${JSON.stringify(value)}`);
+  writeFileSync(
+    join(runDir, "context", "task.yaml"),
+    [
+      "schema_version: 2",
+      "task_id: task-p",
+      "created_at: 2026-07-15T00:00:00.000Z",
+      "repo:",
+      `  root: ${JSON.stringify(runDir)}`,
+      "  base_ref: HEAD",
+      "mode:",
+      "  kind: agent",
+      "user_intent:",
+      "  raw: test run",
+      "routing_models:",
+      ...map(models),
+      "routing_efforts:",
+      ...map(efforts),
+      "tests:",
+      "  commands: []",
+      "",
+    ].join("\n"),
+  );
+  return runDir;
+}
+
+describe("POST /v2/runs continueFrom: a family lane keeps its effective effort (W1 residual 2)", () => {
+  // The predecessor ran cursor on `family/grok-4.7` and claude on a native id;
+  // its request named no effort (settings decided), the contract froze both.
+  const familyPredecessor = (root: string, params: Record<string, unknown> = {}) =>
+    predecessor(root, {
+      runDir: frozenRunDir(
+        { cursor: "family/grok-4.7", claude: "claude-fable-5-1" },
+        { cursor: "high", claude: "low" },
+      ),
+      params: {
+        prompt: "build the dashboard",
+        mode: "agent",
+        scope: { kind: "project", root },
+        execution: { isolation: "live", delegated: true, workspaceRoot: root },
+        harnesses: ["cursor", "claude"],
+        primaryHarness: "cursor",
+        models: { cursor: "family/grok-4.7", claude: "claude-fable-5-1" },
+        ...params,
+      },
+    });
+  const continueWith = async (record: DaemonRunRecord, body: Record<string, unknown>) => {
+    const { daemon, enqueued } = fakeDaemon([record]);
+    await withServer(daemon, async (base) => {
+      const response = await postRun(base, { continueFrom: "run-p", prompt: "", ...body });
+      expect(response.status).toBe(200);
+    });
+    expect(enqueued).toHaveLength(1);
+    return enqueued[0]!;
+  };
+
+  it("an inherited family selector inherits only its lane's frozen effort", async () => {
+    const successor = await continueWith(familyPredecessor(tempDir()), {});
+    expect(successor["models"]).toEqual({
+      cursor: "family/grok-4.7",
+      claude: "claude-fable-5-1",
+    });
+    // The native claude lane keeps resolving its effort as before.
+    expect(successor["efforts"]).toEqual({ cursor: "high" });
+    expect(successor).not.toHaveProperty("effort");
+  });
+
+  it("an explicit effort or efforts override wins for the lane it names", async () => {
+    const scalar = await continueWith(familyPredecessor(tempDir()), { effort: "low" });
+    expect(scalar["effort"]).toBe("low");
+    expect(scalar).not.toHaveProperty("efforts");
+    const map = await continueWith(familyPredecessor(tempDir()), { efforts: { cursor: "low" } });
+    expect(map["efforts"]).toEqual({ cursor: "low" });
+  });
+
+  it("with two family lanes an efforts entry wins only for its harness; the other lane keeps its level", async () => {
+    // Documented override: an `efforts` entry wins for its harness, a scalar for every lane.
+    const twoLanes = (root: string) =>
+      predecessor(root, {
+        runDir: frozenRunDir(
+          { cursor: "family/grok-4.7", agy: "family/gemini-4-flash", claude: "claude-fable-5-1" },
+          { cursor: "high", agy: "low", claude: "low" },
+        ),
+        params: {
+          prompt: "p",
+          mode: "agent",
+          scope: { kind: "project", root },
+          execution: { isolation: "live", delegated: true, workspaceRoot: root },
+          harnesses: ["cursor", "agy", "claude"],
+          primaryHarness: "cursor",
+          models: {
+            cursor: "family/grok-4.7",
+            agy: "family/gemini-4-flash",
+            claude: "claude-fable-5-1",
+          },
+        },
+      });
+    const one = await continueWith(twoLanes(tempDir()), { efforts: { cursor: "medium" } });
+    expect(one["efforts"]).toEqual({ cursor: "medium", agy: "low" });
+    // A native lane's entry is the caller's; the native lane never inherits one.
+    const native = await continueWith(twoLanes(tempDir()), { efforts: { claude: "max" } });
+    expect(native["efforts"]).toEqual({ cursor: "high", agy: "low", claude: "max" });
+    const scalar = await continueWith(twoLanes(tempDir()), { effort: "medium" });
+    expect(scalar).not.toHaveProperty("efforts");
+  });
+
+  it("an explicit model inherits no effort; a native predecessor is unchanged", async () => {
+    const explicit = await continueWith(familyPredecessor(tempDir()), {
+      models: { cursor: "family/grok-4.7" },
+    });
+    expect(explicit).not.toHaveProperty("efforts");
+    const root = tempDir();
+    const native = await continueWith(
+      predecessor(root, {
+        runDir: frozenRunDir({ claude: "claude-fable-5-1" }, { claude: "low" }),
+      }),
+      {},
+    );
+    expect(native["model"]).toBe("claude-fable-5-1");
+    expect(native).not.toHaveProperty("efforts");
+    expect(native).not.toHaveProperty("effort");
+  });
+
+  it("without a contract the accepted request's effort is used; with none the successor carries none", async () => {
+    const root = tempDir();
+    const handle = (params: Record<string, unknown>) =>
+      predecessor(root, {
+        params: {
+          prompt: "p",
+          mode: "agent",
+          scope: { kind: "project", root },
+          execution: { isolation: "live", delegated: true, workspaceRoot: root },
+          harnesses: ["cursor"],
+          model: "family/grok-4.7",
+          ...params,
+        },
+      });
+    expect((await continueWith(handle({ effort: "high" }), {}))["efforts"]).toEqual({
+      cursor: "high",
+    });
+    // No valid effort ever existed: nothing is invented (the engine keeps its typed refusal).
+    const none = await continueWith(handle({}), {});
+    expect(none).not.toHaveProperty("efforts");
+    expect(none).not.toHaveProperty("effort");
+  });
+});
+
+describe("POST /v2/runs continueFrom: a Settings-chosen family lane stays frozen (W2 item 6)", () => {
+  it("a selector only the contract names (a Settings default chose it) is carried with its level", async () => {
+    const root = tempDir();
+    const record = predecessor(root, {
+      runDir: frozenRunDir(
+        { cursor: "family/grok-4.7", claude: "claude-fable-5-1" },
+        { cursor: "high", claude: "low" },
+      ),
+      params: {
+        prompt: "p",
+        mode: "agent",
+        scope: { kind: "project", root },
+        execution: { isolation: "live", delegated: true, workspaceRoot: root },
+        harnesses: ["cursor", "claude"],
+        primaryHarness: "cursor",
+        // The request named only claude's model: cursor's came from Settings.
+        models: { claude: "claude-fable-5-1" },
+      },
+    });
+    const { daemon, enqueued } = fakeDaemon([record]);
+    await withServer(daemon, async (base) => {
+      const response = await postRun(base, { continueFrom: "run-p", prompt: "" });
+      expect(response.status).toBe(200);
+    });
+    // A later Settings change cannot re-route the inherited lane.
+    expect(enqueued[0]?.["models"]).toEqual({
+      cursor: "family/grok-4.7",
+      claude: "claude-fable-5-1",
+    });
+    expect(enqueued[0]?.["efforts"]).toEqual({ cursor: "high" });
+  });
+
+  it("a malformed efforts is left for the request parser to refuse, never coerced", async () => {
+    const root = tempDir();
+    const record = predecessor(root, {
+      runDir: frozenRunDir({ cursor: "family/grok-4.7" }, { cursor: "high" }),
+      params: {
+        prompt: "p",
+        mode: "agent",
+        scope: { kind: "project", root },
+        execution: { isolation: "live", delegated: true, workspaceRoot: root },
+        harnesses: ["cursor"],
+        model: "family/grok-4.7",
+      },
+    });
+    const { daemon, enqueued } = fakeDaemon([record]);
+    await withServer(daemon, async (base) => {
+      const response = await postRun(base, { continueFrom: "run-p", prompt: "", efforts: [] });
+      expect(response.status).toBe(400);
+    });
+    expect(enqueued).toEqual([]);
+  });
+});
+
 describe("GET /v2/runs/:id continuation facts", () => {
   it("serves summary.resumable and summary.continuity from the run's artifacts", async () => {
     const runDir = tempDir();

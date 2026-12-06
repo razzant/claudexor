@@ -45,6 +45,21 @@ export class ModelSelectionRequiredError extends HarnessUnavailableError {
   readonly category = "config_error";
   readonly retryable = false;
 }
+/** A `family/<key>` model selector names no listed member the run's account and
+ * effort can choose (no effort, an unread or empty list, no member, colliding
+ * ids or conflicting known metadata). Refused before the task is sent, with the same
+ * code as a missing model: the selector is never stripped and sent bare.
+ * `accountScoped`: the request is well formed and the running account's READ
+ * list lacks the family or holds it ambiguously, so another account may serve
+ * the same request; a malformed selector or an unplaceable effort is not. */
+export class ModelFamilyUnresolvedError extends ModelSelectionRequiredError {
+  constructor(
+    message: string,
+    readonly accountScoped = false,
+  ) {
+    super(message);
+  }
+}
 /** A final-route effort preference cannot be placed; changing routes cannot repair it. */
 export class EffortPreferenceRejectedError extends ClaudexorError {
   readonly code = "effort_preference_rejected";

@@ -3,13 +3,22 @@ import { RoutingPreflightError } from "@claudexor/budget";
 import {
   HarnessUnavailableError,
   ModelCatalogUnavailableError,
+  ModelFamilyUnresolvedError,
   RawContextRefusalError,
+  selectEffortVariant,
+  selectModelFamilyVariant,
   dispatchModelCatalog,
   withDispatchModelCatalog,
   type HarnessAdapter,
   type RawRequestCapacity,
 } from "@claudexor/core";
-import { HarnessRunSpec, CredentialProfile, type RawContextPacket } from "@claudexor/schema";
+import {
+  HarnessRunSpec,
+  CredentialProfile,
+  isModelFamilySelector,
+  type HarnessEvent,
+  type RawContextPacket,
+} from "@claudexor/schema";
 import {
   assertRouteModelsAllowed,
   isDispatchRefusal,
@@ -1003,4 +1012,186 @@ describe("one catalog read per spawn serves the model, the raw packet and the ad
     for (const other of [new HarnessUnavailableError("absent"), new Error("crash"), "text"])
       expect(isDispatchRefusal(other)).toBe(false);
   });
+});
+
+/**
+ * A model-id effort carrier (Cursor/Antigravity shape): its `prepareProcessing`
+ * resolves a `family/<key>` selector from the SPAWN's own account list, like
+ * the real adapters, through the one core resolver.
+ */
+describe("family/<key> selectors at the per-spawn gate", () => {
+  const LISTS: Record<string, string[]> = {
+    a: ["gemini-4-neon-low", "gemini-4-neon-high", "gemini-3.8-flash-low"],
+    b: ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-3.8-flash-low"],
+    c: ["gemini-3.8-flash-low", "gemini-3.8-flash-high"],
+  };
+  const profile = (id: string) =>
+    CredentialProfile.parse({
+      profile_id: id,
+      harness_id: "agy",
+      display_name: id,
+      credential_kind: "config_dir_login",
+      isolation_locator: `/profiles/${id}`,
+    });
+  const rows = (id: string | undefined) =>
+    (LISTS[id ?? ""] ?? []).map((model) => ({
+      id: model,
+      label: null,
+      context_window: null,
+      routes: null,
+      origin: "live" as const,
+    }));
+
+  function carrier(runSpecs: HarnessRunSpec[]): ModelGovernedRoute {
+    const adapter = {
+      id: "agy",
+      effortParameter: "--model",
+      models: async (spec?: { credentialProfile?: CredentialProfile }) =>
+        rows(spec?.credentialProfile?.profile_id),
+      prepareProcessing: async (spec: {
+        model?: string | null;
+        effort?: string | null;
+        credentialProfile?: CredentialProfile;
+      }) => {
+        const listed = rows(spec.credentialProfile?.profile_id);
+        const level = isModelFamilySelector(spec.model)
+          ? selectModelFamilyVariant(spec.effort, spec.model, listed)
+          : selectEffortVariant(
+              spec.effort,
+              spec.model ?? null,
+              listed.map((row) => row.id),
+            );
+        return {
+          model: level.model,
+          effort: level.effort,
+          receipt: {
+            requested: null,
+            submitted: null,
+            submittedNative: level.model,
+            observed: "unknown",
+            observedNative: [],
+            reason: null,
+            source: "fixture",
+          },
+          costBasis: { nativeMode: null, kind: "unknown", source: "fixture" },
+        };
+      },
+      run: (spec: HarnessRunSpec) =>
+        (async function* () {
+          runSpecs.push(spec);
+          yield* [];
+        })(),
+    } as unknown as HarnessAdapter;
+    return {
+      adapter,
+      knownModels: [],
+      modelInventory: {
+        model_inventory_routes: ["local_session"],
+        model_inventory_absence: "advisory",
+      },
+      authRouteEstimate: "local_session",
+      quotaAdmission: { profile: profile("a") },
+      settings: null,
+    };
+  }
+  const spec = (account: string, effort: string | null, model = "family/gemini-4-neon") =>
+    HarnessRunSpec.parse({
+      session_id: `family-${account}`,
+      intent: "audit",
+      prompt: "review",
+      cwd: "/repo",
+      auth_preference: "subscription",
+      credential_profile: profile(account),
+      model_hint: model,
+      ...(effort ? { effort_hint: effort } : {}),
+    });
+  const consume = async (routed: ModelGovernedRoute, s: HarnessRunSpec) => {
+    for await (const _event of runModelGovernedRoute(routed, s)) {
+      /* consume */
+    }
+  };
+
+  it("each spawn resolves from its own account; the selector stays the requested model", async () => {
+    const runSpecs: HarnessRunSpec[] = [];
+    const routed = carrier(runSpecs);
+    await assertRouteModelsAllowed([routed], { agy: "family/gemini-4-neon" }, "/repo");
+    await consume(routed, spec("a", "max"));
+    await consume(routed, spec("b", "max"));
+    expect(runSpecs.map((s) => [s.model_hint, s.processing?.submittedNative])).toEqual([
+      ["family/gemini-4-neon", "gemini-4-neon-high"],
+      ["family/gemini-4-neon", "gemini-4-neon-medium"],
+    ]);
+    // Rotation to an account without the family, after routing deferred its
+    // refusal (no routing receipt): refused at this spawn, never sent as argv.
+    await expect(consume(routed, spec("c", "max"))).rejects.toBeInstanceOf(
+      ModelFamilyUnresolvedError,
+    );
+    expect(runSpecs).toHaveLength(2);
+    expect(runSpecs.some((s) => s.processing?.submittedNative?.startsWith("family/"))).toBe(false);
+  });
+
+  it("a resolved family spawn is judged by its listed member, not disclosed as unverified", async () => {
+    // Regression: the fail-soft list carried no rows, so the gate re-labelled a
+    // selector its own preparation had just resolved as an unverified model.
+    const runSpecs: HarnessRunSpec[] = [];
+    const events: HarnessEvent[] = [];
+    for await (const event of runModelGovernedRoute(carrier(runSpecs), spec("a", "max")))
+      events.push(event);
+    expect(runSpecs.map((s) => s.processing?.submittedNative)).toEqual(["gemini-4-neon-high"]);
+    // The effort receipt names the selector; the unverified-model note must not.
+    const notes = events.map((event) => JSON.stringify(event));
+    expect(notes.filter((text) => text.includes("resolved from the running account"))).toEqual([]);
+    expect(notes.some((text) => text.includes("gemini-4-neon-high"))).toBe(true);
+  });
+
+  it.each([
+    [
+      "an account without the family",
+      "c",
+      "high",
+      'lists no level variant of family "gemini-4-neon"',
+    ],
+    ["no effort", "a", null, "no effort was requested"],
+  ] as const)(
+    "%s → a typed dispatch refusal, nothing spawned",
+    async (_name, account, effort, why) => {
+      const runSpecs: HarnessRunSpec[] = [];
+      const refusal = await consume(carrier(runSpecs), spec(account, effort)).catch(
+        (error: unknown) => error,
+      );
+      expect(isDispatchRefusal(refusal)).toBe(true);
+      expect(refusal).toBeInstanceOf(ModelFamilyUnresolvedError);
+      expect(refusal).toMatchObject({ code: "model_selection_required" });
+      expect((refusal as Error).message).toContain(why);
+      expect(runSpecs).toEqual([]);
+    },
+  );
+
+  it("a fail-soft list is no family proof at preflight: the spawn's own read decides", async () => {
+    const runSpecs: HarnessRunSpec[] = [];
+    const routed = { ...carrier(runSpecs), quotaAdmission: { profile: profile("c") } };
+    await expect(
+      assertRouteModelsAllowed([routed], { agy: "family/gemini-4-neon" }, "/repo"),
+    ).resolves.toBeUndefined();
+    // A legacy native id on the same advisory carrier is still forwarded.
+    await expect(
+      assertRouteModelsAllowed([routed], { agy: "gemini-4-neon-high" }, "/repo"),
+    ).resolves.toBeUndefined();
+    await expect(consume(routed, spec("c", "high"))).rejects.toBeInstanceOf(
+      ModelFamilyUnresolvedError,
+    );
+    expect(runSpecs).toEqual([]);
+  });
+
+  it.each(["family/", "family/Gemini Neon"])(
+    "a malformed selector %j is refused at preflight as a typed selection refusal",
+    async (model) => {
+      const refusal = await assertRouteModelsAllowed([carrier([])], { agy: model }, "/repo").catch(
+        (error: unknown) => error,
+      );
+      expect(refusal).toBeInstanceOf(ModelFamilyUnresolvedError);
+      expect(refusal).toMatchObject({ code: "model_selection_required" });
+      expect((refusal as Error).message).not.toContain("claudexor models");
+    },
+  );
 });

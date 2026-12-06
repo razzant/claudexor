@@ -16,6 +16,7 @@ import {
 } from "@claudexor/schema";
 import { readTextSafe } from "@claudexor/util";
 import type { ArtifactStore } from "@claudexor/artifact-store";
+import { supportsModelFamilySelectors } from "@claudexor/core";
 import type { HarnessAdapter, ProcessingAdmission } from "@claudexor/core";
 import {
   readThreadSummary,
@@ -159,8 +160,11 @@ export async function workspaceAnchor(repoRoot: string): Promise<ContinuityAncho
 
 export interface ContinuitySummaryInputs {
   req: ContinuityRequest;
-  /** The lane's own model, on a route whose request must name one (#395). */
+  /** The lane's own model, on a route whose request must name one (#395), or
+   * the lane's `family/<key>` selector (resolved only when a summary is sent). */
   model?: string | undefined;
+  /** The lane's effective effort; read only with a `family/<key>` model. */
+  effort?: string | null | undefined;
   /** Present only for a thread turn; a non-thread run gets no summary. */
   threadId: string | undefined;
   /** Project root that keys the summary cache (matches the lane-home keying). */
@@ -193,6 +197,7 @@ export interface ContinuitySummaryInputs {
   /** A withheld $0 Ask's mode and pin, carried to the summary's own send gate. */
   diagnosticGeneration?: import("./modelGovernance.js").ModelGovernedRoute["diagnosticGeneration"];
   quotaAdmission?: import("./modelGovernance.js").ModelGovernedRoute["quotaAdmission"];
+  quotaSnapshots?: () => readonly import("@claudexor/schema").QuotaSnapshot[];
 }
 
 /**
@@ -219,6 +224,7 @@ export async function resolveContinuitySummary(
     const text = await summarizeThreadPrefix({
       adapter: inputs.adapter,
       ...(inputs.model ? { model: inputs.model } : {}),
+      ...(inputs.effort ? { effort: inputs.effort } : {}),
       turns: plan.collapsedPrefix,
       cwd: inputs.cwd,
       inputFileDir: inputs.inputFileDir ?? null,
@@ -235,6 +241,7 @@ export async function resolveContinuitySummary(
       paidFallback: inputs.paidFallback,
       diagnosticGeneration: inputs.diagnosticGeneration,
       quotaAdmission: inputs.quotaAdmission,
+      quotaSnapshots: inputs.quotaSnapshots,
     });
     if (!text) return null;
     writeThreadSummary(projectRoot, threadId, upToTurnId, text);
@@ -242,4 +249,47 @@ export async function resolveContinuitySummary(
   } catch {
     return null;
   }
+}
+
+/** The lane facts a summary send is judged by at its own gate: an Ask's
+ * withheld-$0 mode and pin, and the quota projection for a family member. */
+export function summaryRouteFacts(
+  route:
+    | Pick<
+        import("./modelGovernance.js").ModelGovernedRoute,
+        "diagnosticGeneration" | "quotaAdmission"
+      >
+    | undefined,
+  quotaSnapshots: ContinuitySummaryInputs["quotaSnapshots"],
+): Pick<ContinuitySummaryInputs, "diagnosticGeneration" | "quotaAdmission" | "quotaSnapshots"> {
+  return {
+    diagnosticGeneration: route?.diagnosticGeneration,
+    quotaAdmission: route?.quotaAdmission,
+    quotaSnapshots,
+  };
+}
+
+/** The model (and, on a route whose id carries the level, its effort) a thread
+ * summary send names: the CURRENT attempt's effective model and effort when the
+ * caller has them (a fallback from a native id to a family, or back, included),
+ * else the run's. Such a route's id is prepared only on a cache miss, on the
+ * summary's own account, never taken from an earlier receipt. */
+export function continuitySummaryModel(
+  adapter: HarnessAdapter | undefined,
+  runInput: { models?: Record<string, string>; effort?: string; efforts?: Record<string, string> },
+  harnessId: string,
+  attempt?: { model_hint?: string | null; effort_hint?: string | null },
+): { model?: string | undefined; effort?: string | null } {
+  const current = attempt !== undefined && "model_hint" in attempt;
+  const model = (current ? attempt.model_hint : runInput.models?.[harnessId]) ?? undefined;
+  // A route whose id carries the level names its model and level, native or family.
+  if (adapter && supportsModelFamilySelectors(adapter) && model)
+    // run-input-resolution already folds the harness config default into efforts.
+    return {
+      model,
+      effort: current
+        ? (attempt.effort_hint ?? null)
+        : (runInput.efforts?.[harnessId] ?? runInput.effort ?? null),
+    };
+  return { model: adapter?.modelRequirement && model };
 }

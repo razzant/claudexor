@@ -59,12 +59,17 @@ export function reactiveCooldownSnapshot(
     new Date(now.getTime() + (typeof delay === "number" ? delay : 5 * 60_000)).toISOString();
   // #558: a usage refusal with no reopening time keeps its provenance in the
   // cooldown's own engine-owned identity: no usage or reset is invented for it.
+  // An unnamed limit scoped to exact models is identified by that scope, so a
+  // limit on one member (Cursor's High) never replaces another member's (Low).
+  const models = event.rate_limit?.applies_to_models;
   const constraintId =
     event.rate_limit?.reopening === "unknown"
       ? REOPENING_UNKNOWN_COOLDOWN_ID
       : event.rate_limit?.constraint_id
         ? `cooldown:${event.rate_limit.constraint_id}`
-        : "cooldown";
+        : models?.length
+          ? `cooldown:model:${[...models].sort().join(",")}`
+          : "cooldown";
   return {
     subject: existing?.subject ?? {
       harness,
@@ -439,9 +444,18 @@ export function quotaSnapshotDueAt(snapshot: QuotaSnapshot): number {
   return Math.min(observed + QUOTA_FRESHNESS_TTL_MS, ...resets);
 }
 
-function resetExpiredAt(constraint: Pick<QuotaConstraint, "resets_at">, now: number): boolean {
-  const reset = constraint.resets_at ? Date.parse(constraint.resets_at) : Number.NaN;
-  return Number.isFinite(reset) && reset <= now;
+/** Ended when every end the window states has passed: its effective release is
+ * the LATER of `resets_at` and `cooldown_until` (`quotaSnapshotAvailability`:
+ * a window blocks until every active condition lifts), whether or not it blocks
+ * now. A window that states no end is unknown, never ended, and so is a refusal
+ * with no reopening (#558): it stays as evidence, as no read retires it either
+ * (`withoutSupersededQuotaConstraints`). */
+function released(constraint: QuotaConstraint, now: number): boolean {
+  if (constraint.id === REOPENING_UNKNOWN_COOLDOWN_ID) return false;
+  const ends = [constraint.resets_at, constraint.cooldown_until].flatMap((at) =>
+    at ? [Date.parse(at)] : [],
+  );
+  return ends.length > 0 && ends.every((at) => Number.isFinite(at) && at <= now);
 }
 
 export function isExpiredScopedCooldown(
@@ -454,7 +468,7 @@ export function isExpiredScopedCooldown(
   return (
     Object.values(REACTIVE_COOLDOWN_SOURCE).includes(source) &&
     constraint.id.startsWith("cooldown:") &&
-    resetExpiredAt(constraint, now)
+    released(constraint, now)
   );
 }
 

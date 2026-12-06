@@ -260,3 +260,153 @@ describe("Antigravity effort selects the listed variant from the pinned account'
     expect(prepared.costBasis.kind).toBe("unknown");
   });
 });
+
+describe("Antigravity family/<key> selectors resolve from the pinned account's live list", () => {
+  it("a blank or unplaceable effort refuses a family before `agy models` is read", async () => {
+    for (const effort of ["  ", "turbo"]) {
+      const { root, profile, listed } = fixture("listed");
+      await expect(
+        adapter().prepareProcessing!({
+          cwd: root,
+          model: "family/gemini-3.8-flash",
+          effort,
+          credentialProfile: profile,
+        }),
+      ).rejects.toMatchObject({ code: "model_selection_required" });
+      expect(listed()).toBe(false);
+    }
+  });
+
+  it("a blank effort on a native id selects nothing and reads no list", async () => {
+    const { root, profile, listed } = fixture("listed");
+    const prepared = await adapter().prepareProcessing!({
+      cwd: root,
+      model: "gemini-3.8-flash-high",
+      effort: "  ",
+      credentialProfile: profile,
+    });
+    expect(listed()).toBe(false);
+    expect(prepared.model).toBe("gemini-3.8-flash-high");
+  });
+
+  it("family/gemini-3.8-flash + xhigh → the listed high member; the selector stays the requested model", async () => {
+    const { root, profile, listed } = fixture("listed");
+    const prepared = await adapter().prepareProcessing!({
+      cwd: root,
+      model: "family/gemini-3.8-flash",
+      effort: "xhigh",
+      credentialProfile: profile,
+    });
+    expect(listed()).toBe(true);
+    expect(prepared.model).toBe("gemini-3.8-flash-high");
+    expect(prepared.receipt.submittedNative).toBe("gemini-3.8-flash-high");
+    expect(prepared.effort).toMatchObject({
+      requested: "xhigh",
+      submitted: "high",
+      resolution: "downward",
+      parameter: "--model",
+      source: "account_catalog",
+    });
+    expect(prepared.effort?.reason).toContain('family selector "family/gemini-3.8-flash"');
+    await collect(
+      runSpec({
+        cwd: root,
+        model_hint: "family/gemini-3.8-flash",
+        effort_hint: "xhigh",
+        credential_profile: profile,
+        processing: prepared.receipt,
+        processing_cost_basis: prepared.costBasis,
+      }),
+    );
+    const options = observed.options[0]!;
+    expect(options.args[options.args.indexOf("--model") + 1]).toBe("gemini-3.8-flash-high");
+    expect(options.args.some((arg) => arg.includes("family/"))).toBe(false);
+    expect(options.spec.model_hint).toBe("family/gemini-3.8-flash");
+  });
+
+  it("a direct run with a selector and an effort prepares itself; argv never carries the selector", async () => {
+    const { root, profile } = fixture("listed");
+    await collect(
+      runSpec({
+        cwd: root,
+        model_hint: "family/claude-opus-5-5",
+        effort_hint: "low",
+        credential_profile: profile,
+      }),
+    );
+    const options = observed.options[0]!;
+    expect(options.args[options.args.indexOf("--model") + 1]).toBe("claude-opus-5-5-low");
+    expect(options.args.some((arg) => arg.includes("family/"))).toBe(false);
+  });
+
+  it.each([
+    ["no effort", "listed", "work", null, "no effort was requested"],
+    ["no pinned account", "listed", null, "high", "no account is pinned"],
+    ["an unreadable list", "unreadable", "work", "high", "could not be read"],
+    [
+      "an unlisted family",
+      "listed",
+      "work",
+      "high",
+      'lists no level variant of family "gemini-4-neon"',
+    ],
+  ] as const)("%s → refused before any spawn", async (_case, models, account, effort, why) => {
+    const { root, profile } = fixture(models);
+    const model =
+      _case === "an unlisted family" ? "family/gemini-4-neon" : "family/gemini-3.8-flash";
+    await expect(
+      adapter().prepareProcessing!({
+        cwd: root,
+        model,
+        effort,
+        ...(account ? { credentialProfile: profile } : {}),
+      }),
+    ).rejects.toThrow(why);
+    const run = collect(
+      runSpec({
+        cwd: root,
+        model_hint: model,
+        ...(effort ? { effort_hint: effort } : {}),
+        ...(account ? { credential_profile: profile } : {}),
+      }),
+    );
+    // Without an account agy refuses even earlier, as its own error event.
+    if (account) await expect(run).rejects.toMatchObject({ code: "model_selection_required" });
+    else expect((await run).find((event) => event.type === "error")).toBeDefined();
+    expect(observed.options).toHaveLength(0);
+  });
+
+  it("a receipt that still names a selector is refused at the vendor command", async () => {
+    const { root, profile } = fixture("listed");
+    await expect(
+      collect(
+        runSpec({
+          cwd: root,
+          model_hint: "family/gemini-3.8-flash",
+          effort_hint: "high",
+          credential_profile: profile,
+          processing: {
+            requested: null,
+            submitted: null,
+            submittedNative: "family/gemini-3.8-flash",
+            observed: "unknown",
+            observedNative: [],
+            reason: null,
+            source: "agy_account_model_inventory",
+          },
+        }),
+      ),
+    ).rejects.toThrow("without a resolved listed member");
+    expect(observed.options).toHaveLength(0);
+  });
+
+  it("a legacy native id with no effort still passes through untouched", async () => {
+    const { root, profile, listed } = fixture("listed");
+    await collect(
+      runSpec({ cwd: root, model_hint: "gemini-3.8-flash-low", credential_profile: profile }),
+    );
+    expect(listed()).toBe(false);
+    const options = observed.options[0]!;
+    expect(options.args[options.args.indexOf("--model") + 1]).toBe("gemini-3.8-flash-low");
+  });
+});

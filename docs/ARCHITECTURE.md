@@ -733,7 +733,96 @@ engine's spawn gate or the reviewer dispatch — never a second `omitted`. An
 ambiguous id (two level tokens), a family-less id, an unknown word, an empty or
 unread account list (Antigravity: no pinned account; the static hint list never
 authorizes a rewrite) keep the id unchanged with an `omitted` receipt and a
-note; nothing refuses. The level choice never crosses fast/standard: the
+note; nothing refuses. A `family/<key>` model (owner decision 2026-12-03) is
+the separate, explicit form of the same choice: the key is that family, the
+level comes from the run's effort, and the same preparation picks the member
+the running account lists (`core/model-families.ts`, the one owner of family
+discovery for both the spawn and the `modelFamilies` an account catalog
+publishes). No effort, an unread or empty list, no member, two ids for one
+level or members disagreeing on a KNOWN window, route or modality refuse it
+before the task is sent; an inventory read may already have run
+(`ModelFamilyUnresolvedError`, code `model_selection_required`);
+a Cursor fast pair may not change a known window either, and an unknown window
+stays unknown. Routing-time preparation only defers that refusal to each
+spawn and reviewer dispatch, which re-prepare from their own account, and the
+adapter refuses a selector that still reaches its `--model` argument. The
+selector stays the requested model; it is never sent or stripped to the key.
+Its level is the harness's run effort (`efforts[id]`, else `effort`); a
+reviewer uses its own effort, else the run's (its scalar too when the reviewer
+is outside the candidate pool), else the harness setting. A
+missing or blank effort, or a word outside the shared order, refuses before any
+account or catalog read. The refusal ends that lane: neither `fallback_model`
+nor another harness stands in for the chosen family, and an `--attempts` or
+`--until-clean` convergence stops on it. Quota speaks of the
+member: an unresolved selector is governed only by a window naming the selector
+(or a prefix of its key), so an account choice made before that account's
+preparation (run preflight, a reviewer seat, the next account of a rotation)
+judges only such family-wide windows. Once an account has prepared its member,
+that account's own windows judge the member by the router's exact rule
+(`quotaConstraintAppliesToModel`; a `…-high-fast` window never cools `…-high`,
+a High-only cooldown never blocks a Low the account actually resolves), in two
+existing seams (`family-account-admission.ts`). Run admission
+(`prepareRoutedProcessing`): when the admitted account's member is spent, or
+its read list lacks the family or holds it ambiguously
+(`ModelFamilyUnresolvedError`, `accountScoped`), an unpinned lane is moved to the
+next account of the ordinary account choice (`excludedProfileIds`) and
+prepared there, each account once, re-admitted whole on that account
+(`admitLaneAccount`: route, billing verification, native pin and its own
+one-attempt Ask readiness). If none serves, the tried accounts and the ordinary
+choice's rows for the rest decide: only absent families (the rest disabled or
+incompatible) leave the first account to its spawn gate's typed refusal; a
+spent member on the one account the lane may use (pinned, profile-less, no
+other admits) is that account's quota refusal, code and reset kept; otherwise
+the ordinary pool verdict over all of them (`credential_pool_exhausted`,
+earliest reset or unknown; a not-ready account, also one an Ask's readiness
+rule refused, is a cause whose windows set no reset; an absent family is no
+quota cause), recorded once as `route.account.pool_exhausted` with that reset.
+Like an ordinary preflight refusal, an implicit multi-harness pool omits that
+lane and an explicit pool refuses.
+The spawn gate (`runModelGovernedRoute`) re-judges the member it prepared: the
+same verdict is an account-scoped dispatch refusal (`subscription_window_exhausted`
+or the reopening-unknown code; `model_selection_required` for an absent family),
+recorded as the try's pre-progress death, so the existing structural rotation
+tries the next account, which re-prepares and is judged at its own gate. A pin,
+a `fail` limit policy, a try that already acted and an exhausted pool keep
+that typed refusal terminal; a request error (malformed selector, no or
+unplaceable effort, an unread or empty list) is terminal without walking the
+pool. The router's admission and Cursor's limit scope use the prepared
+`submittedNative`; native ids keep their existing matching. A reviewer seat
+uses the same verdict: the panel's admission (`prepareReviewerProcessing`,
+before candidate cost) moves an unpinned seat whose account lacks the family or
+has its member spent to the next account of the ordinary reviewer account
+choice (`excludedProfileIds`), keeping its effort, processing preference and
+paid policy. When the pin's account, or every eligible account, already has
+its own member spent (or lists no such family), that known refusal (the same
+verdicts as run admission) ends the run in the reviewer preflight before any
+candidate for an explicit seat; an automatic panel discloses and omits that
+family and tries the next (an unread list stays deferred). Standalone and
+sealed diff review admit their seats the same way, except that a seat's
+untyped preparation failure (native or family branch) is left to that seat's
+own dispatch on its own account: that seat records `INSUFFICIENT_EVIDENCE`,
+the others still answer, and only a typed quota, budget or configuration
+refusal or an unserved family (its pool verdict included) refuses the panel; Agent review refuses on any
+failure before candidate cost. Each actual reviewer dispatch re-prepares on the account that runs
+and judges that member against that account's quota before the panel's own
+admission (`withReviewerFamilyGate`): a window first seen there refuses that
+seat with nothing sent, without moving it. Quota evidence comes only from an
+injected reader (the daemon's); the standalone `claudexor review` keeps its
+independent process boundary (FEATURES engine/profiles) and reads none. A continuation that inherits a selector keeps it unpinned and
+keeps each family lane's frozen selector (one a Settings default chose too) and
+effective effort unless the caller sends `model`/`models` (which replace the
+whole inherited model group, every lane), or an effort for it (a
+scalar `effort`, or that lane's `efforts` entry; from the predecessor's frozen
+`routing_models`/`routing_efforts`, else its accepted request; native lanes
+unchanged). A
+continuity summary (cache miss only) on a model-id effort carrier (Cursor,
+Antigravity) prepares the current attempt's model, selector or native id, at
+that attempt's effort on its own account (one catalog read), never sending an
+id an earlier receipt or another account chose, and keeps the mechanical
+collapse when that account's quota refuses a family member. Account catalogs publish `modelFamilies` only to a request with
+`includeModelFamilies=true` (`view=accounts`); the same observation without it
+keeps the released strict catalog shape.
+The level choice never crosses fast/standard: the
 existing fast-pair and paid policy run after it on the selected id. A settings
 write accepts the preference for these routes like any flag carrier. Claude
 uses the installed binary's accepted list and its
@@ -8200,10 +8289,10 @@ Display, budget, routing, pacing and profile headroom share applicability; a spe
 Fable window cannot cool Opus. Each recognised Codex window retains usage, duration,
 reset, provenance and freshness. The global event ledger is authority. Elapsed
 reset marks stale and requests refresh, never zeroes usage; unknown stays `null`.
-The exhaustive schema trait registry classifies sources on four independent axes:
+The exhaustive schema trait registry classifies sources on five independent axes:
 vendor-authenticated credential evidence, primary harness whose absence demands
-refresh, top-level refresher production, and full-inventory versus incremental
-replacement. Refresh demand is per enabled credential subject. Display/routing use
+refresh, top-level refresher production, full-inventory versus incremental
+replacement, and exact native-model scope (`cursor_rate_limit`; other sources keep alias matching). Refresh demand is per enabled credential subject. Display/routing use
 current-time freshness: without an earlier reset, fresh through exactly five minutes,
 stale only afterwards. Display ages the whole snapshot at its first reset; run
 admission, model-operation selection and `next_up` apply the same rule per

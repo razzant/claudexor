@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
-import { HarnessUnavailableError } from "@claudexor/core";
+import { HarnessUnavailableError, ModelFamilyUnresolvedError } from "@claudexor/core";
 import {
   ConformanceReport,
   HarnessManifest,
@@ -905,5 +905,283 @@ describe("file reading among a panel's gates (INV-042)", () => {
     expect(ignored.join("\n")).toContain(
       "reviewer family 'blind' skipped: it cannot read the candidate evidence files itself",
     );
+  });
+});
+
+/**
+ * `family/<key>` on a model-id effort carrier: a reviewer panel judges the
+ * selector on the rows ITS OWN account read returned (origin kept), never on
+ * bare ids, manifest hints or another account's list.
+ */
+describe("reviewer panels judge a family selector on the selected account's own rows", () => {
+  const account = (id: string): CredentialProfile =>
+    CredentialProfile.parse({
+      profile_id: id,
+      harness_id: "cursor",
+      display_name: id,
+      credential_kind: "config_dir_login",
+      isolation_locator: `/profiles/${id}`,
+    });
+  type Row = { id: string; origin?: "live" | "hint" };
+  const carrier = async (
+    lists: Record<string, Row[]>,
+    absence: "authoritative" | "advisory" = "authoritative",
+    calls: string[] = [],
+  ): Promise<HarnessAdapter> => {
+    const adapter = reviewerAdapter("cursor", "cursor", ["low", "high"], {
+      knownModels: ["manifest-only-model"],
+    });
+    Object.assign(adapter, { effortParameter: "--model" });
+    const manifest = await adapter.discover();
+    manifest.capabilities.model_inventory_routes = ["local_session"];
+    manifest.capabilities.model_inventory_absence = absence;
+    adapter.discover = async () => manifest;
+    adapter.models = async (spec) => {
+      const id = spec?.credentialProfile?.profile_id ?? "default";
+      calls.push(id);
+      return (lists[id] ?? []).map((row) => ({
+        id: row.id,
+        label: null,
+        context_window: null,
+        routes: null,
+        ...(row.origin ? { origin: row.origin } : {}),
+      }));
+    };
+    return adapter;
+  };
+  const pool = (adapter: HarnessAdapter, order: string[], ignored: string[] = []) => ({
+    ...deps([adapter]),
+    resolveReviewerProfile: async (input: { excludedProfileIds?: ReadonlySet<string> }) => {
+      const next = order.find((id) => !input.excludedProfileIds?.has(id));
+      return next ? account(next) : null;
+    },
+    onIgnoredSetting: (detail: string) => ignored.push(detail),
+  });
+  const GROK: Row[] = [{ id: "grok-4.7-low" }, { id: "grok-4.7-high" }, { id: "composer-2" }];
+
+  it("AUTO: a family the selected account lists is selected, not skipped", async () => {
+    // Regression: the auto read kept ids only, so the authoritative check had no
+    // rows and skipped every real family.
+    const ignored: string[] = [];
+    const specs = await resolveAutoReviewerPanel(
+      pool(await carrier({ first: GROK }), ["first"], ignored),
+      { reviewerModels: { cursor: "family/grok-4.7" }, reviewerEfforts: { cursor: "high" } },
+    );
+    expect(ignored).toEqual([]);
+    expect(specs).toHaveLength(1);
+    expect(specs[0]?.requestedModel).toBe("family/grok-4.7");
+    expect(specs[0]?.credentialProfile?.profile_id).toBe("first");
+  });
+
+  it("AUTO: walks to the account that lists the family; a lacking account is excluded", async () => {
+    const calls: string[] = [];
+    const specs = await resolveAutoReviewerPanel(
+      pool(await carrier({ first: [{ id: "composer-2" }], second: GROK }, "authoritative", calls), [
+        "first",
+        "second",
+      ]),
+      { reviewerModels: { cursor: "family/grok-4.7" }, reviewerEfforts: { cursor: "high" } },
+    );
+    expect(calls).toEqual(["first", "second"]);
+    expect(specs[0]?.credentialProfile?.profile_id).toBe("second");
+  });
+
+  it("AUTO: hint rows, a bare id and an unlisted family stay skipped at zero cost", async () => {
+    for (const [rows, model] of [
+      [GROK.map((row) => ({ ...row, origin: "hint" as const })), "family/grok-4.7"],
+      [GROK, "family/composer-2"],
+      [GROK, "family/grok-9"],
+    ] as const) {
+      const ignored: string[] = [];
+      const specs = await resolveAutoReviewerPanel(
+        // After the excluded account, the panel reads the default route: same rows.
+        pool(await carrier({ first: [...rows], default: [...rows] }), ["first"], ignored),
+        { reviewerModels: { cursor: model }, reviewerEfforts: { cursor: "high" } },
+      );
+      expect(specs).toEqual([]);
+      expect(ignored).toEqual([
+        expect.stringContaining(`requested model '${model}' is unavailable`),
+      ]);
+    }
+  });
+
+  it("AUTO: manifest hints are no account evidence for a family", async () => {
+    const adapter = reviewerAdapter("cursor", "cursor", ["low", "high"], {
+      knownModels: ["grok-4.7-low", "grok-4.7-high"],
+    });
+    Object.assign(adapter, { effortParameter: "--model" });
+    const ignored: string[] = [];
+    const specs = await resolveAutoReviewerPanel(
+      { ...deps([adapter]), onIgnoredSetting: (d: string) => ignored.push(d) },
+      { reviewerModels: { cursor: "family/grok-4.7" }, reviewerEfforts: { cursor: "high" } },
+    );
+    expect(specs).toEqual([]);
+    expect(ignored).toEqual([
+      expect.stringContaining("manifest hints never resolve a family selector"),
+    ]);
+  });
+
+  it("EXPLICIT: an authoritative live read that lists the family admits it on that account", async () => {
+    const specs = await resolveExplicitReviewerPanel(
+      pool(await carrier({ first: GROK }), ["first"]),
+      [
+        {
+          harness: "cursor",
+          model: "family/grok-4.7",
+          effort: "high",
+          credentialProfileId: "first",
+        },
+      ],
+    );
+    expect(specs[0]?.requestedModel).toBe("family/grok-4.7");
+    expect(specs[0]?.credentialProfile?.profile_id).toBe("first");
+    // A pinned account whose own read lists no member keeps the typed selection
+    // refusal and names that account, never a list of ids and another account's command.
+    const missing = resolveExplicitReviewerPanel(pool(await carrier({ first: GROK }), ["first"]), [
+      { harness: "cursor", model: "family/grok-9", effort: "high", credentialProfileId: "first" },
+    ]);
+    await expect(missing).rejects.toBeInstanceOf(ModelFamilyUnresolvedError);
+    await expect(missing).rejects.toMatchObject({ code: "model_selection_required" });
+    await expect(missing).rejects.toThrow(
+      /'family\/grok-9' on account 'first': model "family\/grok-9" names no unambiguous level family/,
+    );
+    await expect(missing).rejects.not.toThrow(/claudexor models --harness/);
+  });
+
+  it("EXPLICIT: a family reviewer inherits the run's effort; its own effort wins", async () => {
+    const inherit = await resolveExplicitReviewerPanel(
+      { ...pool(await carrier({ first: GROK }), ["first"]), runEffortFor: () => "high" },
+      [{ harness: "cursor", model: "family/grok-4.7", credentialProfileId: "first" }],
+    );
+    expect(inherit[0]?.requestedEffort).toBe("high");
+    const own = await resolveExplicitReviewerPanel(
+      { ...pool(await carrier({ first: GROK }), ["first"]), runEffortFor: () => "high" },
+      [
+        {
+          harness: "cursor",
+          model: "family/grok-4.7",
+          effort: "low",
+          credentialProfileId: "first",
+        },
+      ],
+    );
+    expect(own[0]?.requestedEffort).toBe("low");
+    const setting = await resolveExplicitReviewerPanel(
+      {
+        ...pool(await carrier({ first: GROK }), ["first"]),
+        harnessSettings: { cursor: { effort: "low" } },
+      },
+      [{ harness: "cursor", model: "family/grok-4.7", credentialProfileId: "first" }],
+    );
+    expect(setting[0]?.requestedEffort).toBe("low");
+  });
+
+  it("EXPLICIT: no or an unplaceable effort refuses before any account or catalog read", async () => {
+    for (const effort of [undefined, "  ", "turbo"]) {
+      const calls: string[] = [];
+      const resolved: string[] = [];
+      const panelDeps = {
+        ...pool(await carrier({ first: GROK }, "authoritative", calls), ["first"]),
+        resolveReviewerProfile: async () => {
+          resolved.push("profile");
+          return account("first");
+        },
+      };
+      const refused = resolveExplicitReviewerPanel(panelDeps, [
+        { harness: "cursor", model: "family/grok-4.7", ...(effort ? { effort } : {}) },
+      ]);
+      await expect(refused).rejects.toBeInstanceOf(ModelFamilyUnresolvedError);
+      await expect(refused).rejects.toThrow(/before any candidate work/);
+      expect(calls).toEqual([]);
+      expect(resolved).toEqual([]);
+    }
+  });
+
+  it("EXPLICIT: a selector its grammar refuses is refused before any account, doctor or catalog read, pinned or not", async () => {
+    for (const model of ["family/", "family/grok 4.7"]) {
+      for (const credentialProfileId of ["first", undefined]) {
+        const calls: string[] = [];
+        const order: string[] = [];
+        const adapter = await carrier({ first: GROK, second: GROK }, "authoritative", calls);
+        const discover = adapter.discover.bind(adapter);
+        const doctor = adapter.doctor.bind(adapter);
+        adapter.discover = async () => (order.push("discover"), discover());
+        adapter.doctor = async (spec) => (order.push("doctor"), doctor(spec));
+        const panelDeps = {
+          ...pool(adapter, ["first", "second"]),
+          resolveReviewerProfile: async () => {
+            order.push("account");
+            return account("first");
+          },
+        };
+        const refused = resolveExplicitReviewerPanel(panelDeps, [
+          {
+            harness: "cursor",
+            model,
+            effort: "high",
+            ...(credentialProfileId ? { credentialProfileId } : {}),
+          },
+        ]);
+        await expect(refused).rejects.toBeInstanceOf(ModelFamilyUnresolvedError);
+        await expect(refused).rejects.toMatchObject({ code: "model_selection_required" });
+        await expect(refused).rejects.toThrow(/before any candidate work: it names no family key/);
+        expect(calls).toEqual([]);
+        expect(order).toEqual([]);
+      }
+    }
+  });
+
+  it("AUTO: a selector its grammar refuses is skipped with its reason at zero cost", async () => {
+    const calls: string[] = [];
+    const ignored: string[] = [];
+    const skipped = await resolveAutoReviewerPanel(
+      pool(await carrier({ first: GROK }, "authoritative", calls), ["first"], ignored),
+      { reviewerModels: { cursor: "family/" }, reviewerEfforts: { cursor: "high" } },
+    );
+    expect(skipped).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(ignored).toEqual([
+      "reviewer family 'cursor' skipped: model 'family/': it names no family key",
+    ]);
+  });
+
+  it("AUTO: a family reviewer inherits the run's then the harness's effort, else is skipped at zero cost", async () => {
+    const run = await resolveAutoReviewerPanel(
+      { ...pool(await carrier({ first: GROK }), ["first"]), runEffortFor: () => "high" },
+      { reviewerModels: { cursor: "family/grok-4.7" } },
+    );
+    expect(run[0]?.requestedEffort).toBe("high");
+    const setting = await resolveAutoReviewerPanel({
+      ...pool(await carrier({ first: GROK }), ["first"]),
+      harnessSettings: { cursor: { default_model: "family/grok-4.7", effort: "low" } },
+    });
+    expect(setting[0]?.requestedModel).toBe("family/grok-4.7");
+    expect(setting[0]?.requestedEffort).toBe("low");
+    const calls: string[] = [];
+    const ignored: string[] = [];
+    const skipped = await resolveAutoReviewerPanel(
+      pool(await carrier({ first: GROK }, "authoritative", calls), ["first"], ignored),
+      { reviewerModels: { cursor: "family/grok-4.7" } },
+    );
+    expect(skipped).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(ignored).toEqual([expect.stringContaining("no effort was requested")]);
+  });
+
+  it("native ids keep their effort: no inheritance and no refusal without one", async () => {
+    const specs = await resolveExplicitReviewerPanel(
+      { ...pool(await carrier({ first: GROK }), ["first"]), runEffortFor: () => "high" },
+      [{ harness: "cursor", model: "grok-4.7-low", credentialProfileId: "first" }],
+    );
+    expect(specs[0]?.requestedModel).toBe("grok-4.7-low");
+    expect(specs[0]?.requestedEffort).toBeNull();
+  });
+
+  it("native ids keep their path: an authoritative miss is still refused as before", async () => {
+    await expect(
+      resolveExplicitReviewerPanel(pool(await carrier({ first: GROK }), ["first"]), [
+        { harness: "cursor", model: "grok-9-high", credentialProfileId: "first" },
+      ]),
+    ).rejects.toThrow(/does not support requested model 'grok-9-high'/);
   });
 });

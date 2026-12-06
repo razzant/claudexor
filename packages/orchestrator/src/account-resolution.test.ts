@@ -477,6 +477,46 @@ describe("bound-row A7 unusable ledger (thread stickiness)", () => {
     expect(laneSwitch?.payload).toMatchObject({ from_profile_id: "a", to_profile_id: "b" });
     expect(String(laneSwitch?.payload["reason"])).toMatch(/unusable \(auth_revoked\)/);
   });
+
+  it("a rotation list names the pool's causes: an unbound row outside it states none, the bound row keeps its own", async () => {
+    const revokedB = {
+      harness_id: "claude",
+      profile_id: "b",
+      model: null,
+      code: "auth_revoked" as const,
+      source: "vendor_poller" as const,
+      detail: "the vendor rejected this profile's credential",
+      observed_at: "2026-01-01T00:00:00.000Z",
+      expires_at: "2099-01-01T00:00:00.000Z",
+    };
+    const causes = async (boundProfileId: string | null) => {
+      const context = ctx({
+        registry: [profileRow({ profile_id: "a" }), profileRow({ profile_id: "b" })],
+        policy: { limit_action: "fail", rotation_eligible: ["a"], headroom_threshold: 0.9 },
+        boundProfileId,
+        unusable: [revokedB],
+        probe: async (profile) => ({
+          profile_id: profile.profile_id,
+          harness_id: profile.harness_id,
+          availability: "unavailable",
+          verification: "failed",
+          verification_source: "local_store",
+          detail: "not signed in",
+          last_verified_at: null,
+        }),
+      });
+      const error = await resolveAccountForRun(context).then(
+        () => null,
+        (err: { code?: string; problem?: { context?: { poolCauses?: string[] } } }) => err,
+      );
+      expect(error?.code).toBe("credential_pool_exhausted");
+      return [...(error?.problem?.context?.poolCauses ?? [])].sort();
+    };
+    // b is never probed for the pool (outside the list): no cause of its refusal.
+    expect(await causes(null)).toEqual(["unavailable"]);
+    // The thread's own bound b re-pools; its revoked credential still states a cause.
+    expect(await causes("b")).toEqual(["auth", "unavailable"]);
+  });
 });
 
 describe("model-substitution observations (model operations only)", () => {

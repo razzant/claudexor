@@ -37,6 +37,12 @@ export interface QuotaSourceTraits {
   /** At least one registered top-level quota refresher can produce this
    * source. This is independent of whether it satisfies refresh demand. */
   readonly producedByRefresher: boolean;
+  /** Its `applies_to_models` names one refused run's exact id, never a vendor
+   * alias: the member a `family/<key>` run sent, or the id a native run
+   * requested (`cursorLimitScopeModel`). Every reader (display included)
+   * matches a model to it exactly, as admission does; declared prefixes still
+   * apply. */
+  readonly exactModelScope: boolean;
 }
 
 export const QUOTA_SOURCE_TRAITS = {
@@ -45,30 +51,35 @@ export const QUOTA_SOURCE_TRAITS = {
     vendorAuthenticated: true,
     refreshDemandHarness: "codex",
     producedByRefresher: true,
+    exactModelScope: false,
   },
   codex_rollout: {
     snapshotMode: "full",
     vendorAuthenticated: false,
     refreshDemandHarness: null,
     producedByRefresher: false,
+    exactModelScope: false,
   },
   claude_statusline: {
     snapshotMode: "full",
     vendorAuthenticated: false,
     refreshDemandHarness: null,
     producedByRefresher: true,
+    exactModelScope: false,
   },
   claude_api_retry: {
     snapshotMode: "full",
     vendorAuthenticated: false,
     refreshDemandHarness: null,
     producedByRefresher: false,
+    exactModelScope: false,
   },
   claude_oauth_usage: {
     snapshotMode: "full",
     vendorAuthenticated: true,
     refreshDemandHarness: "claude",
     producedByRefresher: true,
+    exactModelScope: false,
   },
   agy_command_usage: {
     snapshotMode: "full",
@@ -78,6 +89,7 @@ export const QUOTA_SOURCE_TRAITS = {
     vendorAuthenticated: true,
     refreshDemandHarness: "agy",
     producedByRefresher: true,
+    exactModelScope: false,
   },
   cursor_rate_limit: {
     snapshotMode: "full",
@@ -88,12 +100,15 @@ export const QUOTA_SOURCE_TRAITS = {
     vendorAuthenticated: false,
     refreshDemandHarness: null,
     producedByRefresher: false,
+    // Its scope is one refused run's exact id (harness-cursor cursorLimitScopeModel).
+    exactModelScope: true,
   },
   grok_rate_limit: {
     snapshotMode: "full",
     vendorAuthenticated: false,
     refreshDemandHarness: null,
     producedByRefresher: false,
+    exactModelScope: false,
   },
   claude_rate_limit_event: {
     snapshotMode: "window",
@@ -101,18 +116,21 @@ export const QUOTA_SOURCE_TRAITS = {
     vendorAuthenticated: false,
     refreshDemandHarness: null,
     producedByRefresher: false,
+    exactModelScope: false,
   },
   codex_app_server_event: {
     snapshotMode: "window",
     vendorAuthenticated: false,
     refreshDemandHarness: null,
     producedByRefresher: false,
+    exactModelScope: false,
   },
   codex_image_response: {
     snapshotMode: "window",
     vendorAuthenticated: false,
     refreshDemandHarness: null,
     producedByRefresher: false,
+    exactModelScope: false,
   },
 } as const satisfies Record<QuotaSource, QuotaSourceTraits>;
 
@@ -484,6 +502,7 @@ export const ControlQuotaResponse = z
 export type ControlQuotaResponse = z.infer<typeof ControlQuotaResponse>;
 
 export {
+  quotaFamilySelectorScopeApplies,
   quotaModelPrefixMatches,
   quotaSnapshotAvailability,
   withQuotaAvailability,

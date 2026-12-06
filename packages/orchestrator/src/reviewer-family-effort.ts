@@ -1,0 +1,67 @@
+import {
+  ModelFamilyUnresolvedError,
+  familySelectorRefusal,
+  supportsModelFamilySelectors,
+  type HarnessAdapter,
+} from "@claudexor/core";
+import { isModelFamilySelector, type EffortHint } from "@claudexor/schema";
+
+/**
+ * A `family/<key>` reviewer's level: its own effort first, then the run's
+ * (`runEffortFor`), then the harness setting. A selector its grammar refuses
+ * (`family/`, `family/a b`) or an unplaceable level is a `refusal`; null = placeable on
+ * some account (the reviewer's own dispatch still resolves it on the account
+ * that runs). A native id (or a harness without family selectors) returns its
+ * own effort unchanged.
+ */
+export function reviewerFamilyEffort(
+  deps: {
+    runEffortFor?: (harnessId: string) => string | null | undefined;
+    harnessSettings: Record<string, { effort?: string | null } | undefined>;
+  },
+  adapter: HarnessAdapter,
+  harnessId: string,
+  requestedModel: string | null,
+  own: EffortHint | null,
+): { family: boolean; effort: EffortHint | null; refusal: string | null } {
+  if (!supportsModelFamilySelectors(adapter) || !isModelFamilySelector(requestedModel))
+    return { family: false, effort: own, refusal: null };
+  const effort =
+    own ?? deps.runEffortFor?.(harnessId) ?? deps.harnessSettings[harnessId]?.effort ?? null;
+  // The selector's own grammar first, then its level: both are refused before
+  // any account, doctor or catalog read (the same owner as the spawn gate).
+  return { family: true, effort, refusal: familySelectorRefusal(requestedModel, effort) };
+}
+
+/** The typed selection refusal of a family reviewer on the account whose own
+ * read decided it (never a list of ids or a `claudexor models` hint). */
+export function reviewerFamilyRefusal(
+  harnessId: string,
+  requestedModel: string | null,
+  profile: { profile_id: string } | null,
+  why: string | null,
+): ModelFamilyUnresolvedError {
+  const on = profile ? ` on account '${profile.profile_id}'` : "";
+  return new ModelFamilyUnresolvedError(
+    `reviewer harness '${harnessId}' refused requested model '${requestedModel}'${on}: ${why}`,
+  );
+}
+
+/**
+ * When an unpinned family reviewer's own catalog reads excluded every account,
+ * the pool verdict carries no cause (each excluded row is model-incompatible):
+ * the typed catalog refusal of the last account read is the honest answer. A
+ * pool verdict with any real cause (quota, sign-in) is returned as it is.
+ */
+export function catalogExhaustion(
+  error: unknown,
+  harnessId: string,
+  requestedModel: string | null,
+  excluded: ReadonlyMap<string, string | null>,
+): unknown {
+  const pool = error as { code?: unknown; problem?: { context?: { poolCauses?: unknown[] } } };
+  const last = [...excluded].at(-1);
+  if (!last || pool?.code !== "credential_pool_exhausted") return error;
+  if (pool.problem?.context?.poolCauses?.length !== 0) return error;
+  return reviewerFamilyRefusal(harnessId, requestedModel, { profile_id: last[0] }, last[1]);
+}

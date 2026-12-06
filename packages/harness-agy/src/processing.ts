@@ -1,14 +1,18 @@
 import {
+  assertSendableNativeModel,
   selectEffortVariant,
+  assertFamilyEffortPlaceable,
+  selectModelFamilyVariant,
   type HarnessModelSpec,
   type HarnessProcessingSpec,
   type PreparedHarnessProcessing,
 } from "@claudexor/core";
-import type {
-  HarnessModel,
-  HarnessRunSpec,
-  ProcessingCostBasis,
-  ProcessingReceipt,
+import {
+  isModelFamilySelector,
+  type HarnessModel,
+  type HarnessRunSpec,
+  type ProcessingCostBasis,
+  type ProcessingReceipt,
 } from "@claudexor/schema";
 
 export type AgyModelLister = (spec: HarnessModelSpec) => Promise<HarnessModel[]>;
@@ -23,19 +27,29 @@ export type AgyModelLister = (spec: HarnessModelSpec) => Promise<HarnessModel[]>
  * day's memory of a menu and never authorizes an id this account may not have.
  * `model` == `receipt.submittedNative` == the `--model` argument; `effort` is
  * the receipt of the level choice (`parameter: --model`). Without an effort
- * (or without a model) no vendor process is spawned here.
+ * (or without a model) no vendor process is spawned here. A `family/<key>`
+ * selector resolves from the same live list or throws before the task is sent.
  */
 export async function prepareAgyProcessing(
   spec: HarnessProcessingSpec,
   listModels: AgyModelLister,
 ): Promise<PreparedHarnessProcessing> {
-  const selecting = Boolean(spec.effort && spec.model);
-  const catalog =
-    selecting && spec.credentialProfile ? (await listModels(spec)).map((model) => model.id) : [];
+  // A family whose effort no account could place refuses before the list read;
+  // a blank effort selects nothing, so it reads no list either.
+  if (isModelFamilySelector(spec.model)) assertFamilyEffortPlaceable(spec.model, spec.effort);
+  const selecting = Boolean(spec.effort?.trim() && spec.model);
+  const rows = selecting && spec.credentialProfile ? await listModels(spec) : [];
   const unavailable = spec.credentialProfile
     ? "the pinned account's `agy models` list could not be read"
     : "agy routes only through named accounts and no account is pinned, so there is no account model list";
-  const level = selectEffortVariant(spec.effort, spec.model, catalog, unavailable);
+  const level = isModelFamilySelector(spec.model)
+    ? selectModelFamilyVariant(spec.effort, spec.model, rows, unavailable)
+    : selectEffortVariant(
+        spec.effort,
+        spec.model,
+        rows.map((model) => model.id),
+        unavailable,
+      );
   const receipt: ProcessingReceipt = {
     requested: spec.preference ?? null,
     submitted: null,
@@ -63,8 +77,12 @@ export async function applyAgyRunProcessing(
   spec: HarnessRunSpec,
   listModels: AgyModelLister,
 ): Promise<{ spec: HarnessRunSpec; nativeModel: string | null }> {
-  if (spec.processing || !spec.effort_hint || !spec.model_hint)
-    return { spec, nativeModel: spec.processing?.submittedNative ?? spec.model_hint ?? null };
+  const family = isModelFamilySelector(spec.model_hint);
+  if (spec.processing || !spec.model_hint || (!spec.effort_hint && !family)) {
+    const nativeModel = spec.processing?.submittedNative ?? spec.model_hint ?? null;
+    assertSendableNativeModel(nativeModel);
+    return { spec, nativeModel };
+  }
   const prepared = await prepareAgyProcessing(
     {
       preference: spec.processing_preference,
@@ -78,6 +96,7 @@ export async function applyAgyRunProcessing(
     },
     listModels,
   );
+  assertSendableNativeModel(prepared.model);
   return {
     spec: { ...spec, processing: prepared.receipt, processing_cost_basis: prepared.costBasis },
     nativeModel: prepared.model,

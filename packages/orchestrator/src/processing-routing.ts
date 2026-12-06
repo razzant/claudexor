@@ -1,13 +1,29 @@
 import {
   type DiagnosticGeneration,
+  ModelFamilyUnresolvedError,
   prepareHarnessProcessing,
   type PreparedHarnessProcessing,
 } from "@claudexor/core";
 import { billingKnowledgeForAuthRoute, processingBillingKnowledge } from "@claudexor/budget";
-import type { BillingKnowledge, CostEvidence, GlobalConfig, PaidBudget } from "@claudexor/schema";
+import {
+  isModelFamilySelector,
+  type BillingKnowledge,
+  type CostEvidence,
+  type GlobalConfig,
+  type PaidBudget,
+} from "@claudexor/schema";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import type { ReviewerSpec } from "@claudexor/review";
 import { withheldCostBasis } from "./auth-route-classification.js";
+import { isDispatchRefusal } from "./modelGovernance.js";
+import type { LaneAccountSubject } from "./lane-admission.js";
+import {
+  isFamilyUnservedRefusal,
+  prepareFamilyAccount,
+  reviewerFamilySeam,
+  type FamilyAccountAdmission,
+  type ReviewerFamilyAccounts,
+} from "./family-account-admission.js";
 
 export async function prepareRoutedProcessing(
   routes: RoutedAdapter[],
@@ -18,30 +34,61 @@ export async function prepareRoutedProcessing(
   envFor: ((id: string) => Record<string, string> | undefined) | undefined,
   /** The mode the readiness admission probed under; never re-derived from the budget alone. */
   diagnosticGeneration: DiagnosticGeneration,
-): Promise<void> {
+  /** Moves a `family/<key>` lane off an account that cannot serve it (family-account-admission.ts). */
+  familyAccounts?: FamilyAccountAdmission,
+): Promise<Array<{ routed: RoutedAdapter; error: unknown }>> {
+  const refused: Array<{ routed: RoutedAdapter; error: unknown }> = [];
   await Promise.all(
     routes.map(async (route) => {
+      const harnessId = route.adapter.id;
+      if (familyAccounts)
+        route.familyMemberBlock = familyAccounts.memberBlock(harnessId, route.authRouteEstimate);
       if (!input.processingPreference && !route.adapter.prepareProcessing) return;
       route.processingAllowPaid =
         config.routing.paid_fallback !== "never" &&
         !(paidBudget.kind === "finite" && paidBudget.maxUsd === 0) &&
         diagnosticGeneration !== "forbidden";
-      route.processing = await prepareHarnessProcessing(route.adapter, {
-        preference: input.processingPreference,
-        model: route.quotaAdmission.model,
-        effort: input.efforts?.[route.adapter.id] ?? input.effort ?? route.settings?.effort ?? null,
-        cwd,
-        env: envFor?.(route.adapter.id),
-        credentialProfile: route.quotaAdmission.profile,
-        // A lane pinned to its verified native session prepares for that route.
-        authPreference: route.quotaAdmission.pinnedNative ? "subscription" : input.authPreference,
-        allowPaid: route.processingAllowPaid,
-        diagnosticGeneration,
-        // Exact Retry keeps its source's inherited intent, like a later try does.
-        ...(!input.processingPreference && input.processingIntent?.[route.adapter.id]
-          ? { chosen: input.processingIntent[route.adapter.id] }
-          : {}),
-      });
+      const prepare = () =>
+        prepareHarnessProcessing(route.adapter, {
+          preference: input.processingPreference,
+          model: route.quotaAdmission.model,
+          effort: input.efforts?.[harnessId] ?? input.effort ?? route.settings?.effort ?? null,
+          cwd,
+          env: envFor?.(harnessId),
+          credentialProfile: route.quotaAdmission.profile,
+          // A lane pinned to its verified native session prepares for that route.
+          authPreference: route.quotaAdmission.pinnedNative ? "subscription" : input.authPreference,
+          allowPaid: route.processingAllowPaid,
+          diagnosticGeneration,
+          // Exact Retry keeps its source's inherited intent, like a later try does.
+          ...(!input.processingPreference && input.processingIntent?.[harnessId]
+            ? { chosen: input.processingIntent[harnessId] }
+            : {}),
+        });
+      // A family selector is prepared on each account it may run on; one no
+      // account's list offers is refused by the lane's own spawn gate, as that
+      // attempt's typed failure; a spent member on every account it may use is
+      // returned as the lane's account refusal, like an ordinary preflight's.
+      const first = subjectOf(route);
+      const prepared = isModelFamilySelector(route.quotaAdmission.model)
+        ? await prepareFamilyAccount({
+            harnessId,
+            model: route.quotaAdmission.model,
+            defaultRoute: route.authRouteEstimate,
+            admission: () => route.quotaAdmission,
+            admit: async (profile) =>
+              void Object.assign(route, await familyAccounts!.subject(route, profile)),
+            restore: () => void Object.assign(route, first),
+            prepare,
+            seam: familyAccounts,
+          }).catch((error: unknown) => {
+            if (!isFamilyUnservedRefusal(error)) throw error;
+            refused.push({ routed: route, error });
+            return undefined;
+          })
+        : await prepare();
+      if (!prepared) return;
+      route.processing = prepared;
       // A withheld $0 Ask reads an "included" class only on the lane's own proof: a named row's
       // vendor verification (the router's own rule) or the verified native pin. The initial lease
       // and the ranking read this; every send repeats it on its own spec (modelGovernance.ts).
@@ -62,6 +109,63 @@ export async function prepareRoutedProcessing(
           input.processingIntent?.[route.adapter.id] ?? route.processing.receipt;
     }),
   );
+  return refused;
+}
+
+/** The account subject a family move replaces whole, and a restore puts back. */
+function subjectOf(route: RoutedAdapter): LaneAccountSubject {
+  return {
+    quotaAdmission: route.quotaAdmission,
+    paidFallback: route.paidFallback,
+    billingVerificationForProfile: route.billingVerificationForProfile,
+    assertCurrentAskReadiness: route.assertCurrentAskReadiness,
+  };
+}
+
+/**
+ * The model quota windows judge this route by. A `family/<key>` request is
+ * judged by the listed member its account's routing-time preparation chose (a
+ * window spent on that native id refuses it; one spent on a sibling level does
+ * not); an unresolved selector stays the selector, which only a family-wide
+ * window governs. A native id is judged as requested, exactly as before.
+ */
+export function quotaAdmissionModel(
+  route: Pick<RoutedAdapter, "quotaAdmission" | "processing">,
+): string | null {
+  return quotaJudgedModel(route.quotaAdmission.model, route.processing?.receipt.submittedNative);
+}
+
+/** The same rule for any request: the prepared member of a `family/<key>`
+ * selector, else the request as given. */
+export function quotaJudgedModel<T extends string | null | undefined>(
+  requested: T,
+  submittedNative: string | null | undefined,
+): T | string {
+  return isModelFamilySelector(requested) &&
+    submittedNative &&
+    !isModelFamilySelector(submittedNative)
+    ? submittedNative
+    : requested;
+}
+
+/** Routing-time preparation is an estimate: a `family/<key>` selector it cannot
+ * resolve is refused where the spawn happens (`runModelGovernedRoute`, reviewer
+ * dispatch), which re-prepares with the account that will actually run. Every
+ * other error is rethrown. */
+function deferFamilyRefusal(error: unknown): undefined {
+  if (error instanceof ModelFamilyUnresolvedError) return undefined;
+  throw error;
+}
+
+/** A diff review has no candidate spend to protect: a seat's ordinary preparation
+ * failure (native or `family/<key>` branch) is left to that seat's own dispatch,
+ * which records it as the seat's incomplete evidence while another seat still
+ * answers. A typed quota, budget or configuration refusal, and a family no
+ * account serves (`isFamilyUnservedRefusal`, e.g. its pool verdict), still
+ * refuse the panel. */
+function deferToSeat(error: unknown): undefined {
+  if (isDispatchRefusal(error) || isFamilyUnservedRefusal(error)) throw error;
+  return undefined;
 }
 
 export function processingCostEvidence(
@@ -96,28 +200,97 @@ export function processingCostEvidence(
   };
 }
 
-export async function prepareReviewerProcessing(
-  reviewers: ReviewerSpec[],
-  input: RunInput,
+/** What a reviewer panel's resolution and its seats' admission read from the run. */
+export type ReviewerRun = Pick<
+  RunInput,
+  | "repoRoot"
+  | "authPreference"
+  | "signal"
+  | "effort"
+  | "efforts"
+  | "reviewerEffort"
+  | "processingPreference"
+  | "paidBudget"
+>;
+
+/** One seat prepared and family-admitted exactly as a whole panel is, so an
+ * explicit, automatic or injected seat passes the same admission. */
+export function reviewerSeatAdmission(
+  run: Pick<RunInput, "processingPreference" | "repoRoot">,
   config: GlobalConfig,
   budget: PaidBudget,
+  families?: ReviewerFamilyAccounts,
+  ordinaryFailure: SeatPreparationFailure = "refuse",
+): (spec: ReviewerSpec) => Promise<ReviewerSpec> {
+  return async (spec) =>
+    (await prepareReviewerProcessing([spec], run, config, budget, families, ordinaryFailure))[0]!;
+}
+
+/** Where a seat's ordinary (untyped) preparation failure lands: Agent review
+ * refuses the panel before any candidate spends; diff review leaves it to the seat. */
+export type SeatPreparationFailure = "refuse" | "per_seat";
+
+export async function prepareReviewerProcessing(
+  reviewers: ReviewerSpec[],
+  input: Pick<RunInput, "processingPreference" | "repoRoot">,
+  config: GlobalConfig,
+  budget: PaidBudget,
+  /** Moves an unpinned `family/<key>` seat off an account that cannot serve it. */
+  families?: ReviewerFamilyAccounts,
+  ordinaryFailure: SeatPreparationFailure = "refuse",
 ): Promise<ReviewerSpec[]> {
   return Promise.all(
-    reviewers.map(async (reviewer) => {
+    reviewers.map(async (original) => {
+      let reviewer = original;
       const preference = reviewer.processingPreference ?? input.processingPreference;
       if (!preference && !reviewer.adapter.prepareProcessing) return reviewer;
       const allowPaid =
         config.routing.paid_fallback !== "never" &&
         !(budget.kind === "finite" && budget.maxUsd === 0);
-      const processing = await prepareHarnessProcessing(reviewer.adapter, {
-        preference,
-        model: reviewer.requestedModel ?? null,
-        effort: reviewer.requestedEffort ?? null,
-        cwd: input.repoRoot,
-        credentialProfile: reviewer.credentialProfile,
-        authPreference: reviewer.authPreference ?? undefined,
-        allowPaid,
+      const prepare = () =>
+        prepareHarnessProcessing(reviewer.adapter, {
+          preference,
+          model: reviewer.requestedModel ?? null,
+          effort: reviewer.requestedEffort ?? null,
+          cwd: input.repoRoot,
+          credentialProfile: reviewer.credentialProfile,
+          authPreference: reviewer.authPreference ?? undefined,
+          allowPaid,
+        });
+      // A family seat is prepared on each account it may run on (the same
+      // admission as a lane's); its effort, preference and paid policy never change.
+      const seam = families && reviewerFamilySeam(families, reviewer);
+      const processing = await (
+        seam && isModelFamilySelector(reviewer.requestedModel)
+          ? prepareFamilyAccount({
+              harnessId: reviewer.adapter.id,
+              model: reviewer.requestedModel,
+              defaultRoute: seam.route,
+              admission: () => ({ profile: reviewer.credentialProfile ?? null }),
+              admit: async (profile) => {
+                reviewer = { ...reviewer, credentialProfile: profile, profilePinned: false };
+              },
+              restore: () => (reviewer = original),
+              prepare,
+              seam,
+              // A spent member already known here refuses the panel before any
+              // candidate spends (resolveReviewersWithArtifacts), not at dispatch.
+              unserved: "refuse",
+            })
+          : prepare().catch(deferFamilyRefusal)
+      ).catch((error: unknown) => {
+        if (ordinaryFailure === "refuse") throw error;
+        // Native and family branches alike: the seat keeps its own account and
+        // its dispatch re-prepares there.
+        reviewer = original;
+        return deferToSeat(error);
       });
+      // The reviewer's own dispatch preparation resolves it on the account that
+      // runs (or refuses it before its spawn) under the SAME preference and paid
+      // policy this pass computed: a catalog that recovers by dispatch never
+      // turns an explicit Fast into Standard, nor a paid_fallback "never" into Fast.
+      if (!processing)
+        return { ...reviewer, processingPreference: preference, processingAllowPaid: allowPaid };
       return {
         ...reviewer,
         processingPreference: preference,

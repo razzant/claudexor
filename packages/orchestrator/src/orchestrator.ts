@@ -215,8 +215,11 @@ import type {
 } from "@claudexor/core";
 import {
   prepareRoutedProcessing,
+  quotaAdmissionModel,
   processingCostEvidence,
-  prepareReviewerProcessing,
+  reviewerSeatAdmission,
+  type ReviewerRun,
+  type SeatPreparationFailure,
 } from "./processing-routing.js";
 import {
   acceptedTryOutput,
@@ -238,16 +241,18 @@ import {
   runModelGovernedRoute,
   type DispatchRefusal,
 } from "./modelGovernance.js";
+import * as familyAccount from "./family-account-admission.js";
 import {
   authModeForCredentialRoute,
   authModeForPreference,
   authRouteEvidenceFor,
-  pinnedNativeAdmission,
 } from "./auth-route-classification.js";
+import { admitLaneAccount, type LaneAdmissionContext } from "./lane-admission.js";
 import { isFullAccess, RequestRequirementsResolver } from "./requestRequirements.js";
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { activateDelegationParent } from "./delegation-parent-activation.js";
 import { writeReviewerPreflightFailure, writeRoutingFailureTerminal } from "./routing-failure.js";
+import { familySelectionRefused } from "./routing-failure.js";
 export { routingFailureClassification } from "./routing-failure.js";
 import { resolveReadOnlyCandidates, runParallelCandidates } from "./strategyConcurrency.js";
 import { planPrompt } from "./plan-prompt.js";
@@ -303,6 +308,7 @@ import { resolveAutoReviewerPanel, resolveExplicitReviewerPanel } from "./review
 import { ensureWriteModeGitBoundary, preTurnSnapshot } from "./git-precondition.js";
 import { buildContinuation, type ContinuityDisclosureResult } from "./continuity.js";
 import { resolveContinuitySummary, threadContinuityRequest } from "./continuity-facts.js";
+import { continuitySummaryModel, summaryRouteFacts } from "./continuity-facts.js";
 import { runDiffReview, type DiffReviewInput, type DiffReviewResult } from "./diffReview.js";
 import {
   type DeepScanReducerDeps,
@@ -557,6 +563,9 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
   models?: Record<string, string>;
   /** Optional reasoning-effort hint forwarded to harnesses that support it. */
   effort?: EffortHint;
+  /** The scalar `effort` as given, kept after resolution clears it: a family
+   * reviewer outside the pool inherits the run's level from it (never a lane). */
+  reviewerEffort?: EffortHint;
   processingPreference?: ProcessingPreference;
   /** Native prompt-cache lifetime for routes that declare it; omitted = Default. */
   promptCacheTtl?: PromptCacheTtl;
@@ -778,6 +787,7 @@ export interface RoutedAdapter {
   /** Exact-account verification for each physical dispatch, including rotation. */
   billingVerificationForProfile?: (profile: CredentialProfile) => Promise<AuthVerification>;
   assertCurrentAskReadiness?: (spec: HarnessRunSpec) => Promise<void>;
+  familyMemberBlock?: familyAccount.FamilyMemberBlock; // see ModelGovernedRoute
   paidFallback?: PaidFallback;
   /** Manifest `synthesize` capability (#27 / D-6): only such routes are eligible
    * to run the deep-scan bounded synthesis reducer over the scout reports. */
@@ -832,7 +842,7 @@ export class Orchestrator {
   /** Scoped DIFF review — thin delegate; mechanics live in diffReview.ts. */
   async reviewDiff(input: DiffReviewInput): Promise<DiffReviewResult> {
     return runDiffReview(input, {
-      resolveReviewers: this.resolveReviewers.bind(this),
+      resolveReviewers: (run, warn) => this.resolveReviewers(run, warn, "per_seat"),
       reviewScoped: (i) => this.reviewScoped(i),
       execRootOf: (root) => this.execRootOf({ repoRoot: root } as RunInput),
       envInheritance: (root) => envInheritance(this.config(root)),
@@ -922,13 +932,28 @@ export class Orchestrator {
     }
   }
 
+  /** Resolve AND admit a panel: every seat (explicit, automatic or injected)
+   * passes the same preparation and family-account admission before any
+   * candidate spends; Agent review, standalone and sealed diff review alike. */
   private async resolveReviewers(
-    run: Pick<RunInput, "repoRoot" | "authPreference" | "signal">,
+    run: ReviewerRun,
     onIgnoredSetting?: (detail: string) => void,
+    ordinaryFailure?: SeatPreparationFailure,
   ): Promise<ReviewerSpec[]> {
-    if (this.deps.reviewers) return requireReadingReviewers(this.deps.reviewers);
     const { repoRoot: cwd, authPreference, signal } = run;
+    const config = this.config(cwd).global;
+    const admitSeat = reviewerSeatAdmission(
+      run,
+      config,
+      effectivePaidBudget(run, this.deps, config),
+      familyAccount.reviewerFamilies(this.credentials, this.deps.quotaSnapshots, run),
+      ordinaryFailure,
+    );
+    if (this.deps.reviewers)
+      return Promise.all((await requireReadingReviewers(this.deps.reviewers)).map(admitSeat));
     const panelDeps = {
+      runEffortFor: (id: string) => run.efforts?.[id] ?? run.reviewerEffort ?? run.effort ?? null,
+      admitSeat,
       cwd,
       registry: this.deps.registry,
       harnessSettings: this.config(cwd)?.global.harnesses ?? {},
@@ -963,19 +988,11 @@ export class Orchestrator {
     try {
       // Reviewer knobs a panel omitted or dropped → ignored-settings channel (QA-070):
       const warn = (d: string) => void log.emit("review.preflight", { ignored_settings: [d] });
-      const config = this.config(input.repoRoot).global;
       const reviewers = await this.resolveReviewers(input, warn);
-      return {
-        reviewers: await prepareReviewerProcessing(
-          withReviewerPromptCacheTtl(reviewers, input.promptCacheTtl, warn),
-          input,
-          config,
-          effectivePaidBudget(input, this.deps, config),
-        ),
-      };
+      return { reviewers: withReviewerPromptCacheTtl(reviewers, input.promptCacheTtl, warn) };
     } catch (err) {
       const message = safeErrorMessage(err);
-      await writeReviewerPreflightFailure(store, paths, log, { runId, mode, message });
+      await writeReviewerPreflightFailure(store, paths, log, { runId, mode, message, err });
       return {
         failed: {
           runId,
@@ -1500,6 +1517,19 @@ export class Orchestrator {
     );
     // Quota admission resolves the spawning account before budget routing;
     // the first spec build reuses that exact profile.
+    const laneAdmission: LaneAdmissionContext = {
+      input,
+      credentials: this.credentials,
+      probes: admissionProbes,
+      diagnosticGeneration,
+      authSources: (id) => statusById.get(id)?.authSources ?? [],
+      paidFallback: this.config(input.repoRoot).global.routing.paid_fallback,
+      migrationGate: this.deps.accountsMigrationGate,
+    };
+    const admitLane = admitLaneAccount.bind(null, laneAdmission);
+    // Only an implicit pool may omit a member that failed before dispatch.
+    const omittable = (err: unknown) =>
+      !explicitPool && pool.length > 1 && declaredFailure(err).category === "harness_unavailable";
     const quotaPrepared = await Promise.all(
       pool.map(async (routed) => {
         const model = input.models?.[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
@@ -1516,82 +1546,47 @@ export class Orchestrator {
             ledger,
           );
         } catch (err) {
-          // Only an implicit pool may omit a member that failed before dispatch.
-          if (
-            !explicitPool &&
-            pool.length > 1 &&
-            declaredFailure(err).category === "harness_unavailable"
-          ) {
-            return { prepared: null, refused: { routed, error: err } };
-          }
+          if (omittable(err)) return { prepared: null, refused: { routed, error: err } };
           throw err;
         }
-        const route = profile
-          ? profile.credential_kind === "api_key"
-            ? ("managed_api_key" as const)
-            : ("vendor_native" as const)
-          : // The explicitly-opted PAID route (Q3=A) classifies as managed_api_key.
-            this.credentials.poolApiKeyRoute(input, routed.adapter.id)
-            ? ("managed_api_key" as const)
-            : routed.authRouteEstimate === "api_key"
-              ? ("managed_api_key" as const)
-              : routed.authRouteEstimate === "local_session"
-                ? ("vendor_native" as const)
-                : null;
-        const profileVerification = profile
-          ? await this.credentials.selectedProfileBillingVerification(profile, admissionProbes)
-          : null;
-        const pin = pinnedNativeAdmission(
-          diagnosticGeneration,
-          profile,
-          route,
-          statusById.get(routed.adapter.id)?.authSources ?? [],
-        );
-        const recent = admissionProbes.recentSelection(profile);
         return {
-          prepared: {
-            ...routed,
-            quotaAdmission: {
-              model,
-              profile,
-              route,
-              profileVerification,
-              ...pin,
-              ...(recent ? { recentTimeout: true as const } : {}),
-            },
-            paidFallback: this.config(input.repoRoot).global.routing.paid_fallback,
-            billingVerificationForProfile: (actual: CredentialProfile) =>
-              recent
-                ? Promise.resolve("not_run" as const)
-                : this.credentials.selectedProfileBillingVerification(actual),
-            ...(recent && profile
-              ? {
-                  assertCurrentAskReadiness: async (spec: HarnessRunSpec) => {
-                    await this.credentials.assertRecentAskDispatch(input, profile, recent, spec);
-                    const migrationBlock = this.deps.accountsMigrationGate?.(routed.adapter.id);
-                    if (migrationBlock)
-                      throw new AskReadinessRefusal(migrationBlock.reason, {
-                        nextActions: ["Check the accounts migration state before retrying."],
-                      });
-                    if (!admissionProbes.takeRecentHandoff())
-                      throw unknownAskReadiness(
-                        routed.adapter.id,
-                        "the dated Ask attempt was already used",
-                      );
-                  },
-                }
-              : {}),
-          },
+          prepared: { ...routed, ...(await admitLane(routed, model, profile)) },
           refused: null,
         };
       }),
     );
-    const quotaPreparedPool = quotaPrepared.flatMap((result) =>
+    const admittedPool = quotaPrepared.flatMap((result) =>
       result.prepared ? [result.prepared] : [],
     );
-    const quotaRefusals = quotaPrepared.flatMap((result) =>
-      result.refused ? [result.refused] : [],
+    const processingConfig = this.config(input.repoRoot).global;
+    // A family lane no account can serve for quota is refused here exactly
+    // like the ordinary preflight above: omitted from an implicit pool, else thrown.
+    const familyRefusals = await prepareRoutedProcessing(
+      admittedPool,
+      input,
+      this.execRootOf(input),
+      processingConfig,
+      effectivePaidBudget(input, this.deps, processingConfig),
+      (id) => (routeContext ? (routeContext.envForHarness?.(id) ?? routeContext.env) : undefined),
+      diagnosticGeneration,
+      {
+        ...this.credentials.familyAccounts(
+          input,
+          log,
+          diagnosticGeneration,
+          admissionProbes,
+          ledger,
+        ),
+        subject: (routed, profile) => admitLane(routed, routed.quotaAdmission.model, profile),
+      },
     );
+    for (const { error } of familyRefusals) if (!omittable(error)) throw error;
+    const familyRefused = new Set(familyRefusals.map((refusal) => refusal.routed));
+    const quotaPreparedPool = admittedPool.filter((routed) => !familyRefused.has(routed));
+    const quotaRefusals = [
+      ...quotaPrepared.flatMap((result) => (result.refused ? [result.refused] : [])),
+      ...familyRefusals,
+    ];
     const primaryQuotaRefusal = input.primaryHarness
       ? quotaRefusals.find(({ routed }) => routed.adapter.id === input.primaryHarness)
       : undefined;
@@ -1600,16 +1595,6 @@ export class Orchestrator {
     }
     for (const { routed, error } of quotaRefusals)
       dropLane(routed.adapter.id, "credential", safeErrorMessage(error));
-    const processingConfig = this.config(input.repoRoot).global;
-    await prepareRoutedProcessing(
-      quotaPreparedPool,
-      input,
-      this.execRootOf(input),
-      processingConfig,
-      effectivePaidBudget(input, this.deps, processingConfig),
-      (id) => (routeContext ? (routeContext.envForHarness?.(id) ?? routeContext.env) : undefined),
-      diagnosticGeneration,
-    );
     const ordered = this.orderPool(quotaPreparedPool, input, intent, statusById, ledger, runId);
     if (ordered.length === 0) {
       if (primaryQuotaRefusal) throw primaryQuotaRefusal.error;
@@ -1786,6 +1771,7 @@ export class Orchestrator {
           harnessId: r.adapter.id,
           available: true,
           model: r.quotaAdmission.model,
+          quotaModel: quotaAdmissionModel(r),
           effort:
             input.efforts?.[r.adapter.id] ??
             input.effort ??
@@ -1870,7 +1856,7 @@ export class Orchestrator {
         ? {
             credentialRoute: route.quotaAdmission.route ?? undefined,
             credentialSubjectId: route.quotaAdmission.profile?.profile_id ?? null,
-            model: route.quotaAdmission.model,
+            model: quotaAdmissionModel(route),
           }
         : null;
     };
@@ -2106,7 +2092,9 @@ export class Orchestrator {
     paths: RunPaths,
     repoRoot: string,
     log?: EventLog,
-    processing?: Parameters<typeof resolveContinuitySummary>[0]["processing"],
+    /** The attempt's processing and its effective model/effort (`model_hint`, `effort_hint`). */
+    processing?: Parameters<typeof resolveContinuitySummary>[0]["processing"] &
+      Partial<Pick<HarnessRunSpec, "model_hint" | "effort_hint">>,
     processingAdmission?: import("@claudexor/core").ProcessingAdmission,
     physicalDispatchStarted?: () => void,
     /** An Ask's withheld-$0 mode and pin: its summary send is priced like the lane's own. */
@@ -2139,7 +2127,12 @@ export class Orchestrator {
         adapter: route?.quotaAdmission.recentTimeout
           ? undefined
           : this.deps.registry.get(harnessId),
-        model: this.deps.registry.get(harnessId)?.modelRequirement && runInput.models?.[harnessId],
+        ...continuitySummaryModel(
+          this.deps.registry.get(harnessId),
+          runInput,
+          harnessId,
+          processing,
+        ),
         credentialProfile: sessionFields.credential_profile,
         authPreference: sessionFields.auth_preference ?? "auto",
         laneEnv:
@@ -2156,8 +2149,7 @@ export class Orchestrator {
         billingVerificationForProfile: (profile) =>
           this.credentials.selectedProfileBillingVerification(profile),
         paidFallback: this.config(runInput.repoRoot).global.routing.paid_fallback,
-        diagnosticGeneration: route?.diagnosticGeneration,
-        quotaAdmission: route?.quotaAdmission,
+        ...summaryRouteFacts(route, this.deps.quotaSnapshots),
       });
       const result = buildContinuation(req);
       // Disclose on every lane and stamp the turn (INV-137: never silent).
@@ -2307,6 +2299,8 @@ export class Orchestrator {
       processingLease.onDenied,
     );
     const capturedProcessing = {
+      model_hint: knobs.model,
+      effort_hint: knobs.effort,
       processing_preference: contract.processing_preference,
       processing: knobs.processing?.receipt,
       processing_cost_basis: knobs.processing?.costBasis,
@@ -2622,10 +2616,9 @@ export class Orchestrator {
           harnessErrored = true;
           errors.push(safeErrorMessage(err));
           if (isDispatchRefusal(err)) {
-            processingRefusal = err;
-            break;
-          }
-          if (!rawLane.refused(err) && !recordAdapterThrow(telemetry, err)) break;
+            processingRefusal = err; // an account-scoped one may still move on below
+            if (!familyAccount.recordAccountRefusal(telemetry, err)) break;
+          } else if (!rawLane.refused(err) && !recordAdapterThrow(telemetry, err)) break;
         } finally {
           clearFileBackedContext();
         }
@@ -2683,6 +2676,8 @@ export class Orchestrator {
         }
         if (verdict.kind === "break") break;
         spec = verdict.spec;
+        // The next try is judged by its own dispatch, not this account's refusal.
+        processingRefusal = null;
         applied = appliedNow();
         errors.length = 0;
         harnessErrored = false;
@@ -4501,7 +4496,7 @@ export class Orchestrator {
     input: Parameters<typeof reviewCandidate>[0],
   ): ReturnType<typeof reviewCandidate> {
     return reviewCandidate({
-      ...input,
+      ...familyAccount.withReviewerFamilyGate(input, this.deps.quotaSnapshots),
       credentialObserverFactory: this.deps.credentialObserverFactory,
       reviewerTimeoutMs: input.reviewerTimeoutMs ?? reviewerTimeoutMs(this.config(input.cwd)),
       transientRetryPolicy:
@@ -5017,7 +5012,13 @@ export class Orchestrator {
           exhausted = true;
           break;
         }
-        if (endsConvergence(run)) break;
+        // A family selection refusal ends the loop as it ends Ask/SoloPlan: no
+        // repair turn or another harness can choose the level it lacks.
+        if (
+          endsConvergence(run) ||
+          familySelectionRefused(run.declaredFailure, contract.routing_models, routed)
+        )
+          break;
         if (delegateFailure.candidateFailureKind(run)) {
           await delegateFailure.persistFailedCandidateOutput({
             ...{ store, log, paths, execRoot, preTurnSha, taskId, mode, run },
@@ -5903,6 +5904,8 @@ export class Orchestrator {
         planAttempts.push(plannerAttemptSummary(outcome));
         if (outcome.status !== "success") {
           if (outcome.telemetry?.effortResolution?.resolution === "rejected") break;
+          if (familySelectionRefused(outcome.declaredFailure, contract.routing_models, routed))
+            break;
           if (outcome.telemetry?.turnLimitReached || outcome.telemetry?.billingRefused) break;
           const next = adapters[idx + 1];
           if (next && !input.signal?.aborted) {
@@ -6794,11 +6797,10 @@ export class Orchestrator {
           } catch (err) {
             harnessError = safeErrorMessage(err);
             if (isDispatchRefusal(err)) {
-              processingRefusal = err;
-              break;
-            }
-            // #31: classify the throw (watchdog timeout vs process crash) as typed.
-            if (!recordAdapterThrow(telemetry, err)) break;
+              processingRefusal = err; // an account-scoped one may still move on below
+              if (!familyAccount.recordAccountRefusal(telemetry, err)) break;
+              // #31: classify any other throw (watchdog timeout vs process crash) as typed.
+            } else if (!recordAdapterThrow(telemetry, err)) break;
           }
 
           const newTransients = telemetry.transientFailures.slice(transientStart);
@@ -6836,6 +6838,8 @@ export class Orchestrator {
           }
           if (verdict.kind === "break") break;
           spec = verdict.spec;
+          // The next try is judged by its own dispatch, not this account's refusal.
+          processingRefusal = null;
           harnessError = null;
           await sleep(verdict.delayMs);
         }
@@ -7096,6 +7100,7 @@ export class Orchestrator {
               : routed.settings?.fallbackModel;
           const firstModel =
             contract.routing_models[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
+          if (familySelectionRefused(last?.declaredFailure, contract.routing_models, routed)) break;
           if (
             last &&
             last.status === "failed" &&

@@ -27,6 +27,7 @@ import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import {
   carriedRunAttempts,
   composeContinuedTry,
+  TryModels,
   continuityReceipt,
   relocateCapsule,
   resumableBlock,
@@ -76,8 +77,7 @@ export class InRunContinuity {
   private startedAccepted = false;
   private trySessionId: string | null = null;
   private expectedSessionId: string | null = null;
-  private tryModel: string | null = null;
-  private tryRequestedModel: string | null = null;
+  private readonly tryModels = new TryModels();
   private tryIdentity: ContinuityIdentityCheck = "not_applicable";
   private tryFirstInputTokens: number | null = null;
   private continued: ContinuedTry | null = null;
@@ -134,8 +134,7 @@ export class InRunContinuity {
       discloseContinuedTry(this.deps, this.continued, this.threadSwitch);
     }
     this.expectedSessionId = runSpec.resume_session_id ?? null;
-    this.tryModel = null;
-    this.tryRequestedModel = runSpec.model_hint ?? null;
+    this.tryModels.begin(runSpec.model_hint ?? null);
     this.tryIdentity = "not_applicable";
     this.tryFirstInputTokens = null;
     return this.refusal;
@@ -151,7 +150,7 @@ export class InRunContinuity {
     this.poolEvidence.observe(ev);
     if (ev.permission_denial) this.permissionDenied = true;
     this.refusal?.observe(ev, markers);
-    if (ev.observed_model && this.tryModel === null) this.tryModel = ev.observed_model;
+    this.tryModels.observe(ev);
     if (ev.rate_limit) {
       this.limit = {
         resetsAt: ev.rate_limit.resets_at ?? null,
@@ -587,8 +586,9 @@ export class InRunContinuity {
         deps: this.deps,
         continued,
         tryIndex: this.tryIndex,
-        requestedModel: this.tryRequestedModel,
-        observedModel: this.tryModel,
+        requestedModel: this.tryModels.compared,
+        observedModel: this.tryModels.observed,
+        observedCatalogId: this.tryModels.observedCatalogId,
         nativeRejected: this.nativeRejected,
         identity: this.tryIdentity,
         reingestedTokens: this.tryFirstInputTokens,

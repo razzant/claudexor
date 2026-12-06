@@ -2,11 +2,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import type { HarnessAdapter } from "@claudexor/core";
-import { ConformanceReport, HarnessManifest, type ProcessingReceipt } from "@claudexor/schema";
+import { ModelFamilyUnresolvedError, type HarnessAdapter } from "@claudexor/core";
+import {
+  ConformanceReport,
+  CredentialProfile,
+  HarnessManifest,
+  type ProcessingReceipt,
+  type QuotaSnapshot,
+} from "@claudexor/schema";
 import { readThreadSummary } from "@claudexor/workspace";
 import { summarizeThreadPrefix } from "./continuity-summary.js";
-import { resolveContinuitySummary } from "./continuity-facts.js";
+import { continuitySummaryModel, resolveContinuitySummary } from "./continuity-facts.js";
 import {
   buildContinuation,
   planContinuation,
@@ -404,5 +410,297 @@ describe("a withheld $0 Ask's continuity summary send", () => {
       ["subscription_entitlement", "included"],
       ["unknown", "unknown"],
     ]);
+  });
+});
+
+/**
+ * A `family/<key>` lane keeps its family, effort and paid choice on the summary
+ * send: the summary's own account resolves the member only when a summary is
+ * really sent (cache miss), an unresolvable family keeps the mechanical
+ * collapse without any send, and a cache hit prepares and sends nothing.
+ */
+describe("a family/<key> lane's continuity summary send", () => {
+  const filler = "f".repeat(5 * 1024);
+  const turn = (id: string) => ({ id, prompt: filler, outputText: filler });
+  const req = (): ContinuityRequest => ({
+    lane: { harness: "carrier", profileId: null },
+    priorTurns: ["t1", "t2", "t3", "t4"].map(turn),
+    laneCheckpointTurnId: null,
+    nativeResumeAvailable: false,
+    priorHeadLane: { harness: "lane-a", profileId: null },
+    activePlan: null,
+    anchor: null,
+  });
+  /** A model-id effort carrier (no modelRequirement) with a recordable catalog. */
+  const carrier = (listed: boolean) => {
+    const prepared: Array<{
+      model: string | null;
+      effort: string | null;
+      allowPaid?: boolean;
+      profile?: string;
+      diagnosticGeneration?: string;
+    }> = [];
+    const sent: Array<{
+      model: string | null;
+      native: string | null | undefined;
+      profile?: string;
+    }> = [];
+    const adapter: HarnessAdapter = {
+      ...manifestFor("carrier"),
+      effortParameter: "--model",
+      prepareProcessing: async (spec) => {
+        const profile = spec.credentialProfile?.profile_id;
+        prepared.push({
+          model: spec.model,
+          effort: spec.effort,
+          allowPaid: spec.allowPaid,
+          ...(profile ? { profile } : {}),
+          ...(spec.diagnosticGeneration ? { diagnosticGeneration: spec.diagnosticGeneration } : {}),
+        });
+        if (!listed)
+          throw new ModelFamilyUnresolvedError(
+            `model family selector "${spec.model}" was refused before the task was sent: the account listed no models`,
+          );
+        // Account "b" lists no High: its own list places "high" on Medium.
+        const level = profile === "b" ? "grok-4.7-medium" : "grok-4.7-high";
+        const native = spec.allowPaid === false ? level : `${level}-fast`;
+        return {
+          model: native,
+          receipt: {
+            requested: spec.preference ?? null,
+            submitted: spec.allowPaid === false ? "standard" : "fast",
+            submittedNative: native,
+            observed: "unknown",
+            observedNative: [],
+            reason: null,
+            source: "fixture",
+          } satisfies ProcessingReceipt,
+          costBasis: { nativeMode: native, kind: "unknown", source: "fixture" },
+        };
+      },
+      async *run(spec) {
+        const profile = spec.credential_profile?.profile_id;
+        sent.push({
+          model: spec.model_hint,
+          native: spec.processing?.submittedNative,
+          ...(profile ? { profile } : {}),
+        });
+        const ts = new Date().toISOString();
+        yield { type: "message", session_id: spec.session_id, ts, text: "S", final: true } as never;
+        yield { type: "completed", session_id: spec.session_id, ts } as never;
+      },
+    };
+    return { adapter, prepared, sent };
+  };
+  const inputs = (adapter: HarnessAdapter, projectRoot: string, threadId: string) => ({
+    req: req(),
+    threadId,
+    projectRoot,
+    cwd: projectRoot,
+    adapter,
+    model: "family/grok-4.7",
+    effort: "high",
+    credentialProfile: null,
+    authPreference: "auto" as const,
+    laneEnv: {},
+    envInheritance: "clean" as const,
+    processing: { processing_preference: "fast" as const, processing_allow_paid: false },
+  });
+
+  it("cache miss, unread family: no default send, the mechanical collapse stays", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+    const lane = carrier(false);
+    const resolved = await resolveContinuitySummary(inputs(lane.adapter, projectRoot, "th-unread"));
+    expect(resolved).toBeNull();
+    expect(lane.prepared).toEqual([{ model: "family/grok-4.7", effort: "high", allowPaid: false }]);
+    expect(lane.sent).toEqual([]);
+  });
+
+  it("cache miss, resolved family: the summary sends the member its own account chose", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+    const lane = carrier(true);
+    const resolved = await resolveContinuitySummary(inputs(lane.adapter, projectRoot, "th-ok"));
+    expect(resolved?.text).toBe("S");
+    // The run's paid policy (never) and preference ride the summary's own preparation.
+    expect(lane.prepared).toEqual([{ model: "family/grok-4.7", effort: "high", allowPaid: false }]);
+    expect(lane.sent).toEqual([{ model: "family/grok-4.7", native: "grok-4.7-high" }]);
+  });
+
+  it("a run that forbids diagnostic generation keeps it on the member's catalog read", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+    const lane = carrier(true);
+    const resolved = await resolveContinuitySummary({
+      ...inputs(lane.adapter, projectRoot, "th-forbidden"),
+      diagnosticGeneration: "forbidden",
+    });
+    expect(resolved?.text).toBe("S");
+    expect(lane.prepared).toEqual([
+      {
+        model: "family/grok-4.7",
+        effort: "high",
+        allowPaid: false,
+        diagnosticGeneration: "forbidden",
+      },
+    ]);
+    expect(lane.sent).toEqual([{ model: "family/grok-4.7", native: "grok-4.7-high" }]);
+  });
+
+  it("cache hit: no extra preparation and no send", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+    const first = carrier(true);
+    const resolved = await resolveContinuitySummary(inputs(first.adapter, projectRoot, "th-hit"));
+    expect(resolved?.text).toBe("S");
+    const lane = carrier(true);
+    const again = await resolveContinuitySummary(inputs(lane.adapter, projectRoot, "th-hit"));
+    expect(again?.text).toBe("S");
+    expect(lane.prepared).toEqual([]);
+    expect(lane.sent).toEqual([]);
+  });
+
+  /** Account b, the account a summary send runs on in the receipt cases below. */
+  const accountB = CredentialProfile.parse({
+    profile_id: "b",
+    harness_id: "carrier",
+    display_name: "b",
+    credential_kind: "config_dir_login",
+    isolation_locator: join(tmpdir(), "claudexor-family-summary-b"),
+  });
+  /** A routing-time receipt handed by the caller, prepared on ANOTHER account (a). */
+  const receiptFromA: ProcessingReceipt = {
+    requested: null,
+    submitted: null,
+    submittedNative: "grok-4.7-high",
+    observed: "unknown",
+    observedNative: [],
+    reason: null,
+    source: "fixture",
+  };
+  const spentOnB = (models: string[]): QuotaSnapshot =>
+    ({
+      subject: {
+        harness: "carrier",
+        credential_route: "vendor_native",
+        subject_id: "b",
+        plan_label: null,
+      },
+      constraints: [
+        {
+          id: "cooldown-b",
+          label: "model cooldown",
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: null,
+          cooldown_until: "2099-01-01T00:00:00.000Z",
+          applies_to_models: models,
+        },
+      ],
+      source: "cursor_rate_limit",
+      observed_at: new Date().toISOString(),
+      freshness: "fresh",
+    }) as QuotaSnapshot;
+
+  it("a receipt from another account never bypasses this account's own list (cache miss)", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+    const lane = carrier(true);
+    const resolved = await resolveContinuitySummary({
+      ...inputs(lane.adapter, projectRoot, "th-foreign"),
+      credentialProfile: accountB,
+      processing: { processing: receiptFromA, processing_allow_paid: false },
+    });
+    expect(resolved?.text).toBe("S");
+    // b's own list places "high": never a's High, never a vendor default.
+    expect(lane.prepared).toEqual([
+      { model: "family/grok-4.7", effort: "high", allowPaid: false, profile: "b" },
+    ]);
+    expect(lane.sent).toEqual([
+      { model: "family/grok-4.7", native: "grok-4.7-medium", profile: "b" },
+    ]);
+  });
+
+  it("b's own member is judged by b's quota: spent → no send, the mechanical collapse stays", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+    const lane = carrier(true);
+    const resolved = await resolveContinuitySummary({
+      ...inputs(lane.adapter, projectRoot, "th-spent"),
+      credentialProfile: accountB,
+      processing: { processing: receiptFromA, processing_allow_paid: false },
+      quotaSnapshots: () => [spentOnB(["grok-4.7-medium"])],
+    });
+    expect(resolved).toBeNull();
+    expect(lane.prepared).toHaveLength(1);
+    expect(lane.sent).toEqual([]);
+    // A window on a's member (High) does not judge b's Medium.
+    const other = carrier(true);
+    const ok = await resolveContinuitySummary({
+      ...inputs(other.adapter, projectRoot, "th-sibling"),
+      credentialProfile: accountB,
+      processing: { processing: receiptFromA, processing_allow_paid: false },
+      quotaSnapshots: () => [spentOnB(["grok-4.7-high"])],
+    });
+    expect(ok?.text).toBe("S");
+    expect(other.sent).toEqual([
+      { model: "family/grok-4.7", native: "grok-4.7-medium", profile: "b" },
+    ]);
+  });
+
+  it("a native id is prepared here at the attempt's level, never sent on a caller's receipt", async () => {
+    const native = carrier(true);
+    await summarizeThreadPrefix({
+      ...params(native.adapter, { model: "grok-4.7-high", effort: "low" }),
+      processing: { processing: receiptFromA },
+    });
+    expect(native.prepared).toEqual([{ model: "grok-4.7-high", effort: "low" }]);
+    // The fixture's own preparation for this send, not the caller's receipt (a's).
+    expect(native.sent).toEqual([{ model: "grok-4.7-high", native: "grok-4.7-high-fast" }]);
+  });
+
+  it("cancelled during the member's catalog read: that read is told, nothing is admitted or sent", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+    const lane = carrier(true);
+    const controller = new AbortController();
+    const signals: Array<AbortSignal | undefined> = [];
+    const prepare = lane.adapter.prepareProcessing!;
+    lane.adapter.prepareProcessing = async (spec) => {
+      signals.push(spec.abortSignal);
+      controller.abort();
+      return prepare(spec);
+    };
+    const resolved = await resolveContinuitySummary({
+      ...inputs(lane.adapter, projectRoot, "th-cancel"),
+      signal: controller.signal,
+    });
+    expect(resolved).toBeNull();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(lane.sent).toEqual([]);
+  });
+});
+
+describe("the summary send names the current attempt's model and effort (W2 item 7)", () => {
+  const family = { ...manifestFor("carrier"), effortParameter: "--model" } as HarnessAdapter;
+  const run = { models: { carrier: "grok-4.7-high" }, effort: "high" };
+
+  it("a fallback from the run's native id to a family names the family at the attempt's level", () => {
+    expect(
+      continuitySummaryModel(family, run, "carrier", {
+        model_hint: "family/grok-4.7",
+        effort_hint: "low",
+      }),
+    ).toEqual({ model: "family/grok-4.7", effort: "low" });
+  });
+
+  it("a fallback from the run's family to a native id names that id at the attempt's level", () => {
+    const familyRun = { models: { carrier: "family/grok-4.7" }, effort: "high" };
+    expect(
+      continuitySummaryModel(family, familyRun, "carrier", {
+        model_hint: "grok-4.7-low",
+        effort_hint: "high",
+      }),
+    ).toEqual({ model: "grok-4.7-low", effort: "high" });
+    // Without the attempt's own facts the run's request still stands.
+    expect(continuitySummaryModel(family, familyRun, "carrier")).toEqual({
+      model: "family/grok-4.7",
+      effort: "high",
+    });
   });
 });

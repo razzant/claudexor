@@ -12,7 +12,13 @@ import {
 } from "./profile.js";
 
 export type CursorEnvMap = Record<string, string | null | undefined>;
-export type CursorModelLister = (env?: CursorEnvMap, cwd?: string) => Promise<HarnessModel[]>;
+/** `abortSignal` (optional) ends the read and its process; a cancelled read is
+ * the adapter contract's [] (unknown), never a confirmed empty catalog. */
+export type CursorModelLister = (
+  env?: CursorEnvMap,
+  cwd?: string,
+  abortSignal?: AbortSignal,
+) => Promise<HarnessModel[]>;
 
 type CursorModelRuntimeDeps = CursorProfileRuntimeDeps & {
   cursorApiKey: (env?: CursorEnvMap) => string | null;
@@ -35,14 +41,20 @@ export async function queryCursorModels(
   bin: string,
   env: CursorEnvMap = { ...providerScrubEnv() },
   cwd?: string,
+  abortSignal?: AbortSignal,
 ): Promise<HarnessModel[]> {
+  // A cancelled read is unknown: never started, and never answered from bytes
+  // its process printed before it ended (even on a cooperative exit 0).
+  if (abortSignal?.aborted) return [];
   try {
     const r = await runCapture(bin, [...(CURSOR_PROGRAM.childUpdateArgs ?? []), "--list-models"], {
       env,
       ...(cwd ? { cwd } : {}),
       timeoutMs: 30_000,
+      // A cancel ends the read's process now, not at its own limit.
+      ...(abortSignal ? { abortSignal } : {}),
     });
-    if (r.code !== 0) return [];
+    if (r.code !== 0 || abortSignal?.aborted) return [];
     return parseCursorModelList(r.stdout);
   } catch {
     return [];
@@ -76,9 +88,17 @@ async function listCursorModelsForProfile(
   );
   if ("refusal" in resolved) return [];
   if (resolved.route === "local_session")
-    return deps.listCursorModels({ ...resolved.env, CURSOR_API_KEY: null }, spec.cwd);
+    return deps.listCursorModels(
+      { ...resolved.env, CURSOR_API_KEY: null },
+      spec.cwd,
+      spec.abortSignal,
+    );
   if (resolved.route === "api_key" && resolved.key)
-    return deps.listCursorModels({ ...resolved.env, CURSOR_API_KEY: resolved.key }, spec.cwd);
+    return deps.listCursorModels(
+      { ...resolved.env, CURSOR_API_KEY: resolved.key },
+      spec.cwd,
+      spec.abortSignal,
+    );
   return [];
 }
 
@@ -89,6 +109,10 @@ export async function listCursorModelsFromReadyRoute(
   resolveAuthRoute: ResolveCursorAuthRoute,
   smokeApiKey: SmokeCursorApiKey,
 ): Promise<HarnessModel[]> {
+  // After a cancel no read starts: an empty first answer is then unknown, not
+  // a reason for a second catalog read.
+  const cancelled = () => spec?.abortSignal?.aborted === true;
+  if (cancelled()) return [];
   if (spec?.credentialProfile)
     return listCursorModelsForProfile(
       deps,
@@ -98,7 +122,8 @@ export async function listCursorModelsFromReadyRoute(
 
   // The inventory must run in the eventual run's working directory because
   // cursor-agent resolves account/workspace state relative to it.
-  const modelsFrom = (env: CursorEnvMap) => deps.listCursorModels(env, spec?.cwd);
+  const modelsFrom = async (env: CursorEnvMap) =>
+    cancelled() ? [] : deps.listCursorModels(env, spec?.cwd, spec?.abortSignal);
   const catalogOnly = () =>
     modelsFrom({ ...providerScrubEnv(), CURSOR_API_KEY: deps.cursorApiKey(spec?.env) ?? null });
   if (spec?.env || spec?.authPreference || spec?.fresh) {

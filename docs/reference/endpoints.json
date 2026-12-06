@@ -385,6 +385,18 @@
           "description": "Restrict the accounts view to this exact enabled credential profile."
         },
         {
+          "name": "includeModelFamilies",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "With view=accounts, add each account catalog's `modelFamilies` (the `family/<key>` selectors its live list offers) from the same catalog read; omitted or false preserves the earlier account-view shape. Rejected without view=accounts."
+        },
+        {
           "name": "route",
           "in": "query",
           "required": false,

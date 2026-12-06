@@ -9,7 +9,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareHarnessProcessing, runCapture } from "@claudexor/core";
 import type { HarnessAdapter, ProcessingAdmission } from "@claudexor/core";
 import {
@@ -528,5 +528,44 @@ describe("[INV-137] a Codex summary pass names no model and keeps ordinary servi
     expect(prepared).toBe(1);
     expect(cancelled).toEqual({ text: null, admitted: [], dispatched: 0 });
     expect(lane.launches).toHaveLength(1);
+  });
+
+  it("a cancellation during the send's own account admission marks and dispatches nothing", async () => {
+    const lane = codexLane(fastOnly);
+    const captured = await laneTurn(lane, "ultrafast", true);
+    const run = new AbortController();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let verifying = 0;
+    let dispatched = 0;
+    const pending = summarizeThreadPrefix({
+      adapter: lane.adapter,
+      turns: [{ id: "t1", prompt: "decision", outputText: "state" }],
+      cwd: "/fixture",
+      env: {},
+      credentialProfile: lane.profile,
+      authPreference: "auto",
+      envInheritance: "clean",
+      signal: run.signal,
+      processing: captured,
+      billingVerificationForProfile: async () => {
+        verifying += 1;
+        await held;
+        return "passed" as const;
+      },
+      physicalDispatchStarted: () => {
+        dispatched += 1;
+      },
+    });
+    await vi.waitFor(() => expect(verifying).toBe(1));
+    run.abort();
+    release();
+    expect(await pending).toBeNull();
+    expect(dispatched).toBe(0);
+    expect(lane.launches).toHaveLength(1);
+    // Control: the same admission, not cancelled, marks its one send and sends it.
+    const sent = await summary(lane, captured);
+    expect(sent.dispatched).toBe(1);
+    expect(lane.launches).toHaveLength(2);
   });
 });

@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HarnessAdapter, HarnessModelSpec } from "@claudexor/core";
 import { createFakeHarness } from "@claudexor/harness-fake";
-import { CredentialProfile, GlobalConfig, type HarnessModel } from "@claudexor/schema";
+import {
+  ControlHarnessAccountModelsResponse,
+  CredentialProfile,
+  GlobalConfig,
+  type HarnessModel,
+} from "@claudexor/schema";
 import { accountObservations } from "./account-observations.js";
 
 beforeEach(() => accountObservations.invalidate());
@@ -237,4 +242,43 @@ it("uses API-key manifest provenance while native accounts retain their own live
     problem: { code: "model_catalog_unavailable" },
   });
   expect(failed.accounts[1].catalog?.source).toBe("manifest");
+});
+
+describe("account catalogs publish the family selectors the spawn can resolve", () => {
+  it("a model-id effort carrier publishes each live account's families; hints and other harnesses publish none", async () => {
+    const f = fixture();
+    const live = (ids: string[]): HarnessModel[] =>
+      ids.map((id) => ({ id, label: null, context_window: null, routes: null, origin: "live" }));
+    f.models.mockImplementation(async (spec) =>
+      spec?.credentialProfile?.profile_id === "a"
+        ? live(["grok-4.7-low", "grok-4.7-high", "grok-4.7-high-fast", "composer-2"])
+        : [{ id: "grok-4.7-low", label: null, context_window: null, routes: null, origin: "hint" }],
+    );
+    const plain = ControlHarnessAccountModelsResponse.parse(await harnessAccountModels(f.input));
+    expect(plain.accounts.map((row) => row.catalog?.modelFamilies)).toEqual([undefined, undefined]);
+
+    accountObservations.invalidate();
+    Object.assign(f.adapter, { effortParameter: "--model" });
+    const carrier = ControlHarnessAccountModelsResponse.parse(await harnessAccountModels(f.input));
+    expect(carrier.accounts[0]?.catalog?.modelFamilies).toEqual([
+      {
+        selector: "family/grok-4.7",
+        label: null,
+        effortLevels: ["low", "high"],
+        members: [
+          { effort: "low", id: "grok-4.7-low" },
+          { effort: "high", id: "grok-4.7-high" },
+        ],
+      },
+    ]);
+    // Native rows stay exactly as listed beside the families.
+    expect(carrier.accounts[0]?.catalog?.models.map((row) => row.id)).toEqual([
+      "grok-4.7-low",
+      "grok-4.7-high",
+      "grok-4.7-high-fast",
+      "composer-2",
+    ]);
+    expect(carrier.accounts[1]?.catalog).toMatchObject({ source: "manifest" });
+    expect(carrier.accounts[1]?.catalog?.modelFamilies).toBeUndefined();
+  });
 });

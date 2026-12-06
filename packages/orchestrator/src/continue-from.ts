@@ -27,6 +27,7 @@ import { join, resolve } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
+  isModelFamilySelector,
   type RunResumable,
   type HarnessRunSpec,
   type ContinuationSources,
@@ -242,14 +243,14 @@ export async function openContinuity(
         diffStat: facts.diffStat,
       };
     });
-  const model =
-    !deps.explicitModel &&
-    from.inheritModel &&
-    pred.observedModel &&
-    deps.route &&
-    (await routeListsModel(deps.route, spec, pred.observedModel))
-      ? pred.observedModel
-      : spec.model_hint;
+  const route = deps.route;
+  const model = await continuationModel({
+    explicitModel: Boolean(deps.explicitModel),
+    inheritModel: Boolean(from.inheritModel),
+    requested: spec.model_hint,
+    observed: pred.observedModel,
+    listed: route ? (observed) => routeListsModel(route, spec, observed) : null,
+  });
   const callerText = deps.workOrder;
   const workOrder = [pred.workOrder.trim(), callerText.trim()].filter(Boolean).join("\n\n");
   await store.writeTextAsync(join(deps.runDir, WORK_ORDER_FILE), `${workOrder}\n`);
@@ -419,4 +420,24 @@ export async function openContinuity(
     }),
     spec: composed,
   };
+}
+
+/**
+ * The successor's model: an inherited native hint is pinned to the predecessor's
+ * attested model when the route still lists it. An inherited `family/<key>`
+ * selector keeps its meaning: the successor's own account preparation picks the
+ * member for the successor's effective effort (or refuses before the task is sent); it is
+ * never pinned to the predecessor's member, and no listing is read for it.
+ */
+export async function continuationModel(input: {
+  explicitModel: boolean;
+  inheritModel: boolean;
+  requested: string | null | undefined;
+  observed: string | null;
+  listed: ((observed: string) => Promise<boolean>) | null;
+}): Promise<string | null | undefined> {
+  if (input.explicitModel || !input.inheritModel) return input.requested;
+  if (isModelFamilySelector(input.requested)) return input.requested;
+  if (!input.observed || !input.listed) return input.requested;
+  return (await input.listed(input.observed)) ? input.observed : input.requested;
 }

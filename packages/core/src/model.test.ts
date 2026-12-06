@@ -539,3 +539,86 @@ describe("a route that must name a model (#395)", () => {
     expect(missingRouteModel({ id: "cli" }, null)).toBeNull();
   });
 });
+
+describe("validateModel judges a family/<key> selector as a selector, never as a forwarded id", () => {
+  const live = ["grok-4.7-low", "grok-4.7-high", "grok-4.7-high-fast", "composer-2"];
+  const rows = live.map((id) => HarnessModel.parse({ id, origin: "live" }));
+  const family = { familySelectors: true, catalogRead: true, listedRows: rows } as const;
+
+  it("admits a family the account lists, on an advisory carrier as on an authoritative one", () => {
+    for (const absence of ["advisory", "authoritative"] as const)
+      expect(validateModel("family/grok-4.7", live, "api", absence, family)).toEqual({
+        status: "ok",
+        message: null,
+      });
+  });
+
+  it("refuses an unlisted family even where an unknown native id is forwarded (advisory)", () => {
+    expect(validateModel("grok-9-high", live, "api", "advisory", family)).toMatchObject({
+      status: "ok",
+      unverified: true,
+    });
+    const check = validateModel("family/grok-9", live, "api", "advisory", family);
+    expect(check.status).toBe("rejected");
+    expect(check.message).toContain("refused, never forwarded");
+    // A bare id is not a family member.
+    expect(validateModel("family/composer-2", live, "api", "advisory", family).status).toBe(
+      "rejected",
+    );
+  });
+
+  it("only live rows count: hint rows and fail-soft ids leave the spawn to decide", () => {
+    const hints = live.map((id) => HarnessModel.parse({ id, origin: "hint" }));
+    const fromHints = validateModel("family/grok-4.7", live, "api", "advisory", {
+      familySelectors: true,
+      listedRows: hints,
+    });
+    expect(fromHints).toMatchObject({ status: "ok", unverified: true });
+    expect(fromHints.message).toContain("not the running account's own live catalog read");
+    expect(fromHints.message).toContain("refused there before the task is sent");
+    // Ids alone (an unscoped listing, a fail-soft answer) never judge a family.
+    expect(
+      validateModel("family/grok-9", live, "api", "advisory", {
+        familySelectors: true,
+        catalogRead: true,
+      }),
+    ).toMatchObject({ status: "ok", unverified: true });
+    expect(
+      validateModel("family/grok-4.7", live, "api", "authoritative", { familySelectors: true })
+        .status,
+    ).toBe("rejected");
+    expect(
+      validateModel("family/grok-4.7", [], "api", "advisory", { familySelectors: true }).message,
+    ).toContain("the harness returned no model list");
+    expect(
+      validateModel("family/grok-4.7", live, "manifest", "advisory", { familySelectors: true })
+        .message,
+    ).toContain("manifest hints never resolve a family selector");
+  });
+
+  it("an unread catalog leaves the selector to the spawn's own read (advisory) or refuses it", () => {
+    const failure = { cause: "timeout" as const, httpStatus: null, detail: "slow" };
+    expect(
+      validateModelOnUnreadCatalog("family/grok-4.7", failure, "advisory", {
+        familySelectors: true,
+      }),
+    ).toMatchObject({ status: "ok", unverified: true });
+    expect(
+      validateModelOnUnreadCatalog("family/grok-4.7", failure, "authoritative", {
+        familySelectors: true,
+      }).status,
+    ).toBe("rejected");
+  });
+
+  it("a harness without selector support keeps the legacy native-id path byte for byte", () => {
+    expect(
+      validateModel("family/grok-4.7", live, "api", "advisory", { catalogRead: true }),
+    ).toEqual({
+      status: "ok",
+      unverified: true,
+      message:
+        "model \"family/grok-4.7\" is not in this account's listed models; this harness's list " +
+        "cannot prove a model is absent, so the request is forwarded to the vendor",
+    });
+  });
+});

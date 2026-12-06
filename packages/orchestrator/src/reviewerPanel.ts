@@ -35,22 +35,27 @@ import {
   HarnessUnavailableError,
   ModelCatalogUnavailableError,
   hasModelInventoryForRoute,
+  supportsModelFamilySelectors,
   validateModel,
   validateModelOnUnreadCatalog,
 } from "@claudexor/core";
 import { WorkspaceManager } from "@claudexor/workspace";
 import { CANNOT_READ_EVIDENCE, admitFileReader, type ReviewerSpec } from "@claudexor/review";
 import { reviewerEffortVerdict } from "./reviewerEffort.js";
-import {
-  listModelIdsWithRetry,
-  readAutoModelInventory,
-  type AutoModelInventory,
-} from "./reviewerInventory.js";
+import { autoModelInventoryForRoute, listModelIdsWithRetry } from "./reviewerInventory.js";
 import { safeErrorMessage } from "./runSupport.js";
+import {
+  catalogExhaustion,
+  reviewerFamilyEffort,
+  reviewerFamilyRefusal,
+} from "./reviewer-family-effort.js";
+import { isFamilyUnservedRefusal } from "./family-account-admission.js";
 
 interface PanelHarnessSettings {
   enabled?: boolean;
   default_model?: string | null;
+  /** The harness's configured effort: a `family/<key>` reviewer's last inherited level. */
+  effort?: string | null;
 }
 
 export interface ReviewerPanelDeps {
@@ -70,6 +75,14 @@ export interface ReviewerPanelDeps {
    * knob-less reviewer omits (either panel) or the auto panel dropped.
    * Optional: neither outcome depends on a listener being wired. */
   onIgnoredSetting?: (detail: string) => void;
+  /** The run's own effective effort for a harness (its per-harness map, then
+   * its scalar). Read ONLY for a `family/<key>` reviewer that names no effort of
+   * its own: such a selector takes its level from the run, exactly as a lane does.
+   * A native-id reviewer keeps its own effort (or none) as before. */
+  runEffortFor?: (harnessId: string) => string | null | undefined;
+  /** The run's seat admission (`prepareReviewerProcessing`): an explicit seat's
+   * refusal fails the panel; the auto panel omits a family no account serves. */
+  admitSeat?: (spec: ReviewerSpec) => Promise<ReviewerSpec>;
 }
 
 function credentialProfileAuthRoute(profile: CredentialProfile): "local_session" | "api_key" {
@@ -120,22 +133,46 @@ export async function resolveExplicitReviewerPanel(
       }
       const authPreference = deps.authPreferenceFor(entry.harness);
       const requestedModel = entry.model ?? harnessSettings[entry.harness]?.default_model ?? null;
+      // A family reviewer whose selector or effort no account could place is
+      // refused here, before any account, doctor or catalog read and before
+      // candidate work.
+      const familyEffort = reviewerFamilyEffort(
+        deps,
+        adapter,
+        entry.harness,
+        requestedModel,
+        entry.effort ?? null,
+      );
+      if (familyEffort.refusal)
+        throw reviewerFamilyRefusal(
+          entry.harness,
+          requestedModel,
+          null,
+          `before any candidate work: ${familyEffort.refusal}`,
+        );
       if (entry.credentialProfileId && !deps.resolveReviewerProfile) {
         throw new HarnessUnavailableError(
           `reviewer credential profile "${entry.credentialProfileId}" cannot be resolved because the account-pool owner is unavailable`,
         );
       }
       const profilePinned = Boolean(entry.credentialProfileId);
-      const excludedProfileIds = new Set<string>();
+      // Accounts whose own read lacked the model, with that read's reason.
+      const excluded = new Map<string, string | null>();
       for (;;) {
         const credentialProfile = deps.resolveReviewerProfile
-          ? await deps.resolveReviewerProfile({
-              harnessId: entry.harness,
-              model: requestedModel,
-              authPreference,
-              credentialProfileId: entry.credentialProfileId ?? null,
-              ...(excludedProfileIds.size > 0 ? { excludedProfileIds } : {}),
-            })
+          ? await deps
+              .resolveReviewerProfile({
+                harnessId: entry.harness,
+                model: requestedModel,
+                authPreference,
+                credentialProfileId: entry.credentialProfileId ?? null,
+                ...(excluded.size > 0 ? { excludedProfileIds: new Set(excluded.keys()) } : {}),
+              })
+              .catch((error: unknown) => {
+                throw familyEffort.family
+                  ? catalogExhaustion(error, entry.harness, requestedModel, excluded)
+                  : error;
+              })
           : null;
         if (entry.credentialProfileId && !credentialProfile) {
           throw new HarnessUnavailableError(
@@ -229,13 +266,23 @@ export async function resolveExplicitReviewerPanel(
               knownModelIdsForRoute(manifest.capabilities.known_models, route),
               "manifest",
               manifest.capabilities.model_inventory_absence ?? "authoritative",
-              { refusedVariants: manifest.capabilities.model_refused_variants ?? [] },
+              {
+                refusedVariants: manifest.capabilities.model_refused_variants ?? [],
+                familySelectors: supportsModelFamilySelectors(adapter),
+              },
             );
             if (check.status !== "ok") {
               if (!entry.credentialProfileId && credentialProfile && deps.resolveReviewerProfile) {
-                excludedProfileIds.add(credentialProfile.profile_id);
+                excluded.set(credentialProfile.profile_id, check.message);
                 continue;
               }
+              if (familyEffort.family)
+                throw reviewerFamilyRefusal(
+                  entry.harness,
+                  requestedModel,
+                  credentialProfile,
+                  check.message,
+                );
               throw new HarnessUnavailableError(
                 `reviewer harness '${entry.harness}' refused requested model '${requestedModel}': ${check.message}; run \`claudexor models --harness ${entry.harness}\``,
               );
@@ -267,11 +314,15 @@ export async function resolveExplicitReviewerPanel(
               "failure" in inventory
                 ? validateModelOnUnreadCatalog(requestedModel, inventory.failure, absence, {
                     refusedVariants,
+                    familySelectors: supportsModelFamilySelectors(adapter),
                   })
                 : validateModel(requestedModel, [...inventory.ids], "api", absence, {
                     catalogRead: inventory.catalogRead,
                     routingVariants: manifest.capabilities.model_routing_variants ?? [],
                     refusedVariants,
+                    familySelectors: supportsModelFamilySelectors(adapter),
+                    // This reviewer's own account read judges a family selector.
+                    listedRows: inventory.rows,
                   });
             // A reviewer spawn skips the per-spawn gate: its preflight event says it.
             if (check.status === "ok" && check.unverified && check.message)
@@ -280,12 +331,21 @@ export async function resolveExplicitReviewerPanel(
               );
             if (check.status !== "ok") {
               if (!entry.credentialProfileId && credentialProfile && deps.resolveReviewerProfile) {
-                excludedProfileIds.add(credentialProfile.profile_id);
+                excluded.set(credentialProfile.profile_id, check.message);
                 continue;
               }
               const refusal = `reviewer harness '${entry.harness}' refused requested model '${requestedModel}': ${check.message}`;
               if (check.catalogFailure)
                 throw new ModelCatalogUnavailableError(refusal, check.catalogFailure);
+              // The pinned account's own read decided the family: keep that
+              // typed selection refusal and its account, not a list of ids.
+              if (familyEffort.family)
+                throw reviewerFamilyRefusal(
+                  entry.harness,
+                  requestedModel,
+                  credentialProfile,
+                  check.message,
+                );
               if ("failure" in inventory || check.refusedVariant)
                 throw new HarnessUnavailableError(refusal);
               const models = inventory.ids;
@@ -297,7 +357,8 @@ export async function resolveExplicitReviewerPanel(
             }
           }
         }
-        const requestedEffort = entry.effort ?? null;
+        // A family reviewer carries its inherited level; a native id keeps its own.
+        const requestedEffort = familyEffort.effort;
         // Native effort adapters resolve after the final account/model is bound.
         const effort = adapter.effortParameter
           ? ({ kind: "kept" } as const)
@@ -326,7 +387,7 @@ export async function resolveExplicitReviewerPanel(
   } finally {
     await reviewModelHome.current?.dispose();
   }
-  return specs;
+  return deps.admitSeat ? Promise.all(specs.map(deps.admitSeat)) : specs;
 }
 
 export interface AutoReviewerPanelOverrides {
@@ -384,6 +445,20 @@ export async function resolveAutoReviewerPanel(
         overrides.reviewerModels?.[m.provider_family] ??
         harnessSettings[adapter.id]?.default_model ??
         null;
+      // A family reviewer inherits the run's effort (then the harness setting);
+      // a selector or level no account could place is skipped at zero cost,
+      // never admitted to fail after the candidates have spent.
+      const familyEffort = reviewerFamilyEffort(
+        deps,
+        adapter,
+        adapter.id,
+        requestedModel,
+        overrides.reviewerEfforts?.[m.provider_family] ?? null,
+      );
+      if (familyEffort.refusal) {
+        discloseAutoSkip(deps, adapter.id, `model '${requestedModel}': ${familyEffort.refusal}`);
+        continue;
+      }
       let credentialProfile: CredentialProfile | null = null;
       const excludedProfileIds = new Set<string>();
       for (;;) {
@@ -437,31 +512,12 @@ export async function resolveAutoReviewerPanel(
           const route = credentialProfile
             ? credentialProfileAuthRoute(credentialProfile)
             : estimateEffectiveAuthRoute(authPreference, report.auth_sources);
-          const inventory: AutoModelInventory = hasModelInventoryForRoute(
-            adapter,
-            m.capabilities.model_inventory_routes,
-            route,
-          )
-            ? await readAutoModelInventory(adapter, {
-                cwd,
-                env: reviewHome.env,
-                authPreference,
-                ...(credentialProfile ? { credentialProfile } : {}),
-              })
-            : (() => {
-                const ids = knownModelIdsForRoute(m.capabilities.known_models, route);
-                return ids.length > 0
-                  ? {
-                      status: "available" as const,
-                      ids: new Set(ids),
-                      source: "manifest" as const,
-                      catalogRead: false,
-                    }
-                  : {
-                      status: "unknown" as const,
-                      reason: "manifest model inventory unavailable",
-                    };
-              })();
+          const inventory = await autoModelInventoryForRoute(adapter, m.capabilities, route, {
+            cwd,
+            env: reviewHome.env,
+            authPreference,
+            ...(credentialProfile ? { credentialProfile } : {}),
+          });
           if (inventory.status === "unknown") {
             discloseAutoSkip(deps, adapter.id, inventory.reason);
             continue familyLoop;
@@ -477,6 +533,10 @@ export async function resolveAutoReviewerPanel(
               catalogRead: inventory.catalogRead,
               routingVariants: m.capabilities.model_routing_variants ?? [],
               refusedVariants: m.capabilities.model_refused_variants ?? [],
+              familySelectors: supportsModelFamilySelectors(adapter),
+              // Only this account's own live read can show a family; manifest
+              // hints carry no rows, so a selector there stays skipped.
+              ...(inventory.rows ? { listedRows: inventory.rows } : {}),
             },
           );
           if (check.status !== "ok") {
@@ -495,7 +555,7 @@ export async function resolveAutoReviewerPanel(
         // Preserve native preferences through final-account resolution. A
         // knob-less reviewer keeps the requested preference in its receipt
         // (omitted, disclosed); only a word its ladder cannot place is dropped.
-        let requestedEffort = overrides.reviewerEfforts?.[m.provider_family] ?? null;
+        let requestedEffort = familyEffort.effort;
         const effort = adapter.effortParameter
           ? ({ kind: "kept" } as const)
           : reviewerEffortVerdict(adapter.id, requestedEffort, m.capabilities, requestedModel);
@@ -504,15 +564,23 @@ export async function resolveAutoReviewerPanel(
           deps.onIgnoredSetting?.(`reviewer effort dropped: ${effort.message}`);
           requestedEffort = null;
         }
-        seen.add(m.provider_family);
-        specs.push({
+        const spec: ReviewerSpec = {
           adapter,
           providerFamily: m.provider_family,
           requestedModel,
           requestedEffort,
           authPreference,
           ...(deps.resolveReviewerProfile ? { credentialProfile, profilePinned: false } : {}),
-        });
+        };
+        try {
+          specs.push(deps.admitSeat ? await deps.admitSeat(spec) : spec);
+        } catch (error) {
+          // Like any other unavailable family here: omitted, said, next family.
+          if (!isFamilyUnservedRefusal(error)) throw error;
+          discloseAutoSkip(deps, adapter.id, safeErrorMessage(error));
+          continue familyLoop;
+        }
+        seen.add(m.provider_family);
         break;
       }
       if (specs.length >= 2) break;
