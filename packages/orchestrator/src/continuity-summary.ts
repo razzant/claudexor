@@ -23,6 +23,7 @@ import {
 import {
   AnswerAssembly,
   observeCredentialExecution,
+  prepareHarnessProcessing,
   type CredentialExecutionObserverFactory,
   type HarnessAdapter,
   type ProcessingAdmission,
@@ -184,6 +185,38 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
         markPhysicalDispatchStarted: params.physicalDispatchStarted,
       },
     });
+    // Ultrafast requested, Fast submitted, no explicit native choice: Codex takes
+    // that step for a named model only (#806). This pass names none, so it keeps the
+    // ordinary service the request had before that step, prepared and priced for
+    // this account; every other captured receipt, an exact tier's included, is kept.
+    const lane = spec.processing;
+    if (
+      !spec.model_hint &&
+      lane?.requested === "ultrafast" &&
+      lane.submitted === "fast" &&
+      lane.reason !== "native_explicit"
+    ) {
+      const ordinary = await prepareHarnessProcessing(params.adapter, {
+        preference: "standard",
+        model: null,
+        effort: spec.effort_hint,
+        credentialProfile: spec.credential_profile,
+        cwd: spec.cwd,
+        env: spec.env,
+        authPreference: spec.auth_preference,
+        allowPaid: spec.processing_allow_paid,
+        ...(params.diagnosticGeneration === "forbidden"
+          ? { diagnosticGeneration: "forbidden" as const }
+          : {}),
+      });
+      if (abort.signal.aborted) return null;
+      spec.processing = {
+        ...ordinary.receipt,
+        requested: lane.requested,
+        reason: "model_unnamed; ordinary_service_requested",
+      };
+      spec.processing_cost_basis = ordinary.costBasis;
+    }
     await admitCurrentProfileDispatch(params, spec);
     for await (const raw of observeCredentialExecution(
       params.adapter.id,

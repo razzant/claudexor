@@ -124,6 +124,7 @@ export function codexProcessingMethods(
             undefined,
             input.allowPaid,
             subscription,
+            Boolean(input.model),
           )!
         : retained
           ? retainCodexProcessing(retained, capability)
@@ -161,6 +162,8 @@ export function codexProcessingArgs(
       catalog?.processing?.[spec.model_hint ?? catalog?.defaultModel ?? ""],
       undefined,
       spec.processing_allow_paid,
+      null,
+      Boolean(spec.model_hint),
     );
   // A managed-config receipt lets Codex read its own setting; every tier the
   // engine chose, including a retained intent, is sent explicitly.
@@ -189,6 +192,7 @@ export function applyCodexRunProcessing(
           inheritedTier,
           spec.processing_allow_paid,
           subscription,
+          Boolean(spec.model_hint),
         )
       : inheritedTier
         ? legacyCodexProcessing(inheritedTier)

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { BudgetLedger, rankHarnesses, RoutingPreflightError } from "@claudexor/budget";
 import {
   CredentialProfile,
@@ -67,7 +67,10 @@ function fixture() {
           id: "model",
           isDefault: true,
           supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-          serviceTiers: [{ id: env?.CODEX_HOME?.endsWith("/second") ? "ultrafast" : "priority" }],
+          serviceTiers:
+            basename(env?.CODEX_HOME ?? "") === "third"
+              ? []
+              : [{ id: basename(env?.CODEX_HOME ?? "") === "second" ? "ultrafast" : "priority" }],
         },
       ]),
     runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
@@ -319,7 +322,7 @@ describe("Codex Fast retains existing admission restrictions", () => {
   });
 });
 
-describe("An Ultrafast request no route offers continues on ordinary service with its reason", () => {
+describe("An Ultrafast request no route offers continues without Ultrafast, with its reason", () => {
   const governed = (adapter: HarnessAdapter, account: CredentialProfile | null) => ({
     adapter,
     knownModels: [],
@@ -352,20 +355,20 @@ describe("An Ultrafast request no route offers continues on ordinary service wit
     return events;
   };
 
-  it("Codex: no tier on the wire where the account lacks it; the advertising account sends it", async () => {
+  it("Codex: advertised Fast where the account lacks Ultrafast, ordinary where it lists neither", async () => {
     const f = fixture();
     await drain(
       f.adapter,
       ultra({ model_hint: "model", effort_hint: "high", credential_profile: profile("first") }),
     );
     expect(f.launches).toHaveLength(1);
-    expect(f.args[0]).toContain('service_tier="default"');
+    expect(f.args[0]).toContain('service_tier="priority"');
     expect(f.args[0].join(" ")).not.toContain("ultrafast");
     expect(f.launches[0]?.processing).toMatchObject({
       requested: "ultrafast",
-      submitted: "standard",
-      submittedNative: "default",
-      reason: "requested_mode_not_advertised; ordinary_service_requested",
+      submitted: "fast",
+      submittedNative: "priority",
+      reason: "ultrafast_unavailable; fast_selected",
     });
     await drain(
       f.adapter,
@@ -376,6 +379,32 @@ describe("An Ultrafast request no route offers continues on ordinary service wit
       requested: "ultrafast",
       submitted: "ultrafast",
       submittedNative: "ultrafast",
+    });
+    await drain(
+      f.adapter,
+      ultra({ model_hint: "model", effort_hint: "high", credential_profile: profile("third") }),
+    );
+    expect(f.args[2]).toContain('service_tier="default"');
+    expect(f.args[2].join(" ")).not.toContain("ultrafast");
+    expect(f.launches[2]?.processing).toMatchObject({
+      requested: "ultrafast",
+      submitted: "standard",
+      submittedNative: "default",
+      reason: "requested_mode_not_advertised; ordinary_service_requested",
+    });
+  });
+
+  it("Codex: a session naming no model keeps ordinary service on a Fast account", async () => {
+    const f = fixture();
+    await drain(f.adapter, ultra({ effort_hint: "high", credential_profile: profile("first") }));
+    expect(f.launches).toHaveLength(1);
+    expect(f.args[0]).not.toContain("-m");
+    expect(f.args[0]).toContain('service_tier="default"');
+    expect(f.launches[0]?.processing).toMatchObject({
+      requested: "ultrafast",
+      submitted: "standard",
+      submittedNative: "default",
+      reason: "requested_mode_not_advertised; ordinary_service_requested",
     });
   });
 
@@ -468,7 +497,7 @@ describe("An Ultrafast request no route offers continues on ordinary service wit
     expect(launches).toHaveLength(2);
   });
 
-  it("reviewer preparation keeps ordinary service with its reason where the account lacks the tier", async () => {
+  it("reviewer preparation applies the same Ultrafast, Fast, Standard order per account", async () => {
     const f = fixture();
     const review = (account: CredentialProfile) =>
       prepareReviewerRunSpec(
@@ -485,11 +514,15 @@ describe("An Ultrafast request no route offers continues on ordinary service wit
         }),
       );
     expect((await review(profile("first"))).spec.processing).toMatchObject({
-      submittedNative: "default",
-      reason: "requested_mode_not_advertised; ordinary_service_requested",
+      submittedNative: "priority",
+      reason: "ultrafast_unavailable; fast_selected",
     });
     expect((await review(profile("second"))).spec.processing).toMatchObject({
       submittedNative: "ultrafast",
+    });
+    expect((await review(profile("third"))).spec.processing).toMatchObject({
+      submittedNative: "default",
+      reason: "requested_mode_not_advertised; ordinary_service_requested",
     });
   });
 });

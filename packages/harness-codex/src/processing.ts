@@ -53,13 +53,18 @@ export function codexProcessingCapability(
   };
 }
 
-/** Exact native options win; ordinary fallback never selects a premium tier. */
+/** Exact native options win. Explicit Ultrafast prefers advertised, permitted Fast
+ * over ordinary service for a named model; ordinary fallback itself never selects
+ * a premium tier. */
 export function prepareCodexProcessing(
   preference: ProcessingPreference | undefined,
   capability?: ProcessingCapability,
   nativeOverride?: string,
   allowPaid = true,
   subscription: boolean | null = null,
+  /** False when the session names no model: Codex then starts its configured
+   * model or resumes the thread's own, which `capability` may not describe. */
+  modelNamed = true,
 ): ProcessingReceipt | undefined {
   if (preference === undefined && nativeOverride === undefined && allowPaid) return undefined;
   const requestedTier =
@@ -68,6 +73,20 @@ export function prepareCodexProcessing(
   const listed = capability?.nativeModes.find(
     (entry) => codexTierMode(entry.id) === preference,
   )?.id;
+  if (
+    preference === "ultrafast" &&
+    nativeOverride === undefined &&
+    modelNamed &&
+    (!listed || !allowPaid)
+  ) {
+    const fast = prepareCodexProcessing("fast", capability, undefined, allowPaid, subscription);
+    if (fast?.submitted === "fast") {
+      const reason = listed
+        ? "paid_processing_disallowed; fast_selected"
+        : "ultrafast_unavailable; fast_selected";
+      return { ...fast, requested: preference, reason };
+    }
+  }
   const fallback = preference !== "standard" && !listed;
   const selectedNative = nativeOverride ?? (listed || (fallback ? "default" : requestedTier));
   return codexProcessingForPaidPolicy(

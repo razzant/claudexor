@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { CredentialProfile, HarnessRunSpec } from "@claudexor/schema";
 import { usageAmountKind } from "../../budget/src/usage-evidence.js";
-import { clearCodexEffortCache, createCodexAdapter } from "./index.js";
+import { clearCodexEffortCache, codexExecArgs, createCodexAdapter } from "./index.js";
 import { readModelListEfforts } from "./effort-probe.js";
-import { applyCodexRunProcessing, codexProcessingArgs } from "./processing-session.js";
+import { applyCodexRunProcessing } from "./processing-session.js";
 import { codexProcessingCost, legacyCodexProcessing } from "./processing.js";
 import { codexAppServerThreadParams } from "./app-server-run.js";
+import { codexAppServerThreadRequest } from "./app-server-session.js";
 
 afterEach(() => clearCodexEffortCache());
 
@@ -31,7 +32,8 @@ function adapter(tiers: string[] = ["priority"]) {
           id: "model",
           isDefault: true,
           supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-          serviceTiers: env?.CODEX_HOME?.endsWith("/two") ? [] : tiers.map((id) => ({ id })),
+          serviceTiers:
+            basename(env?.CODEX_HOME ?? "") === "two" ? [] : tiers.map((id) => ({ id })),
         },
       ]),
   });
@@ -80,30 +82,41 @@ describe("Codex subscription allowance is native-mode qualified", () => {
         preference: "ultrafast",
       });
       expect(noPaid.receipt).toMatchObject({
-        submittedNative: "default",
-        reason: "paid_processing_disallowed; ordinary_service_requested",
+        requested: "ultrafast",
+        submittedNative: tier,
+        reason: "paid_processing_disallowed; fast_selected",
       });
-      // Both native transports send the prepared tier unchanged.
-      for (const resume_session_id of [null, "native-thread"]) {
-        const spec = HarnessRunSpec.parse({
-          session_id: "s",
-          intent: "explain",
-          prompt: "test",
-          cwd: "/fixture",
-          model_hint: "model",
-          processing_preference: "ultrafast",
-          processing: ultra.receipt,
-          resume_session_id,
-        });
-        expect(codexProcessingArgs(spec)).toEqual(["-c", 'service_tier="ultrafast"']);
-        expect(codexAppServerThreadParams(spec, "high").config).toMatchObject({
-          service_tier: "ultrafast",
-        });
-      }
+      // Both native transports start or resume with the prepared tier, Fast fallback included.
+      for (const resume_session_id of [null, "native-thread"])
+        for (const [prepared, sent, allowPaid] of [
+          [ultra, "ultrafast", true],
+          [noPaid, tier, false],
+        ] as const) {
+          const spec = HarnessRunSpec.parse({
+            session_id: "s",
+            intent: "explain",
+            prompt: "test",
+            cwd: "/fixture",
+            model_hint: "model",
+            processing_preference: "ultrafast",
+            processing_allow_paid: allowPaid,
+            processing: prepared.receipt,
+            resume_session_id,
+          });
+          const argv = codexExecArgs(spec, { effort: "high" });
+          expect(argv[1] === "resume" ? argv[2] : null).toBe(resume_session_id);
+          expect(argv).toContain(`service_tier="${sent}"`);
+          const [method, params] = codexAppServerThreadRequest(spec, "high");
+          expect([method, params["threadId"] ?? null]).toEqual([
+            resume_session_id ? "thread/resume" : "thread/start",
+            resume_session_id,
+          ]);
+          expect(params["config"]).toMatchObject({ service_tier: sent });
+        }
     },
   );
   it.each([true, false])(
-    "falls back to ordinary service for Ultrafast the account does not advertise (allowPaid=%s)",
+    "uses the selected account catalog for Ultrafast fallback (allowPaid=%s)",
     async (allowPaid) => {
       const native = adapter(["priority"]);
       const input = { model: "model", effort: "high", cwd: "/fixture", allowPaid };
@@ -113,11 +126,14 @@ describe("Codex subscription allowance is native-mode qualified", () => {
           preference: "ultrafast",
           ...(credentialProfile ? { credentialProfile } : {}),
         });
+        const fastAvailable = credentialProfile?.credential_kind === "config_dir_login";
         expect(prepared.receipt).toMatchObject({
           requested: "ultrafast",
-          submitted: "standard",
-          submittedNative: "default",
-          reason: "requested_mode_not_advertised; ordinary_service_requested",
+          submitted: fastAvailable ? "fast" : "standard",
+          submittedNative: fastAvailable ? "priority" : "default",
+          reason: fastAvailable
+            ? "ultrafast_unavailable; fast_selected"
+            : "requested_mode_not_advertised; ordinary_service_requested",
         });
       }
       // The same account still serves an ordinary Fast request.
@@ -127,6 +143,66 @@ describe("Codex subscription allowance is native-mode qualified", () => {
         credentialProfile: profile(),
       });
       expect(fast.receipt.submittedNative).toBe("priority");
+    },
+  );
+  it.each([true, false])(
+    "takes no Fast fallback for an Ultrafast session that names no model (allowPaid=%s)",
+    async (allowPaid) => {
+      // Codex then starts its configured model or resumes the thread's own, which
+      // the account default model's catalog may not describe.
+      const native = adapter(["priority"]);
+      const input = {
+        effort: "high",
+        cwd: "/fixture",
+        preference: "ultrafast" as const,
+        allowPaid,
+        credentialProfile: profile(),
+      };
+      const named = await native.prepareProcessing!({ ...input, model: "model" });
+      expect(named.receipt.submittedNative).toBe("priority");
+      const unnamed = await native.prepareProcessing!({ ...input, model: null });
+      expect(unnamed.receipt).toMatchObject({
+        requested: "ultrafast",
+        submitted: "standard",
+        submittedNative: "default",
+        reason: "requested_mode_not_advertised; ordinary_service_requested",
+      });
+      const catalog = readModelListEfforts([
+        {
+          id: "model",
+          isDefault: true,
+          supportedReasoningEfforts: [],
+          serviceTiers: [{ id: "priority" }],
+        },
+      ])!;
+      for (const resume_session_id of [null, "native-thread"]) {
+        const spec = HarnessRunSpec.parse({
+          session_id: "s",
+          intent: "explain",
+          prompt: "test",
+          cwd: "/fixture",
+          processing_preference: "ultrafast",
+          processing_allow_paid: allowPaid,
+          resume_session_id,
+        });
+        // With no receipt attached, the exec builder prepares its own from the default
+        // model's catalog and still takes no Fast step.
+        expect(codexExecArgs(spec, { effortCatalog: catalog, effort: "high" })).toContain(
+          'service_tier="default"',
+        );
+        // The prepared receipt and the adapter's own preparation send the same tier.
+        for (const sent of [
+          { ...spec, processing: unnamed.receipt },
+          applyCodexRunProcessing(spec, catalog, null, true),
+        ]) {
+          const argv = codexExecArgs(sent, { effort: "high" });
+          expect(argv).not.toContain("-m");
+          expect(argv).toContain('service_tier="default"');
+          const [, params] = codexAppServerThreadRequest(sent, "high");
+          expect(params["model"] ?? null).toBeNull();
+          expect(params["config"]).toMatchObject({ service_tier: "default" });
+        }
+      }
     },
   );
   it.each(["fast", "priority"])(
@@ -195,19 +271,23 @@ describe("Codex subscription allowance is native-mode qualified", () => {
     },
   );
 
-  it("prepares advertised Fast again for each account without borrowing inclusion or catalog", async () => {
+  it("reselects Ultrafast fallback for each account without borrowing inclusion or catalog", async () => {
     const native = adapter();
     const input = {
       model: "model",
       effort: "high",
       cwd: "/fixture",
-      preference: "fast" as const,
+      preference: "ultrafast" as const,
       allowPaid: false,
     };
     const first = await native.prepareProcessing!({ ...input, credentialProfile: profile() });
-    expect(first.receipt.submittedNative).toBe("priority");
+    expect(first.receipt).toMatchObject({ requested: "ultrafast", submittedNative: "priority" });
     expect(first.costBasis.kind).toBe("included");
-    const second = await native.prepareProcessing!({ ...input, credentialProfile: profile("two") });
+    const second = await native.prepareProcessing!({
+      ...input,
+      chosen: first.receipt,
+      credentialProfile: profile("two"),
+    });
     expect(second.receipt).toMatchObject({
       submitted: "standard",
       submittedNative: "default",

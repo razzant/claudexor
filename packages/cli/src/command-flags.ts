@@ -263,7 +263,7 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
   valueFlag(
     "processing",
     `<${ProcessingPreference.options.join("|")}>`,
-    "Advisory processing preference; fallback never introduces Fast or Ultrafast.",
+    "Advisory processing preference; fallback never adds Ultrafast, and only Codex Ultrafast may fall back to Fast.",
   ),
   valueFlag(
     "prompt-cache-ttl",
