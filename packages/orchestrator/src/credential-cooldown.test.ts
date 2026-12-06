@@ -351,10 +351,26 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
     expect(
       profileQuotaBlock(scoped, "cursor", "a", "local_session", "gemini-3.7-flash"),
     ).toBeNull();
-    // Provable containment still blocks (alias ⊂ slug).
+    // cursor_rate_limit scopes one refused run's exact id: an alias never
+    // widens it, the exact id blocks, and a declared prefix still applies.
     const alias = [cooldownSnapshot("a", { applies_to_models: ["gemini"] })];
+    expect(profileQuotaBlock(alias, "cursor", "a", "local_session", "gemini-3.7-flash")).toBeNull();
+    const exact = [cooldownSnapshot("a", { applies_to_models: ["gemini-3.7-flash"] })];
     expect(
-      profileQuotaBlock(alias, "cursor", "a", "local_session", "gemini-3.7-flash"),
+      profileQuotaBlock(exact, "cursor", "a", "local_session", "gemini-3.7-flash"),
+    ).not.toBeNull();
+    expect(profileQuotaBlock(exact, "cursor", "a", "local_session", "gemini-3.7-pro")).toBeNull();
+    const prefixed = [cooldownSnapshot("a", { applies_to_model_prefixes: ["gemini-3.7-"] })];
+    expect(
+      profileQuotaBlock(prefixed, "cursor", "a", "local_session", "gemini-3.7-flash"),
+    ).not.toBeNull();
+    expect(profileQuotaBlock(prefixed, "cursor", "a", "local_session", "grok-4.6")).toBeNull();
+    // A source without exactModelScope keeps provable containment (alias ⊂ slug).
+    const legacy = [
+      { ...cooldownSnapshot("a", { applies_to_models: ["gemini"] }), source: "grok_rate_limit" },
+    ] satisfies QuotaSnapshot[];
+    expect(
+      profileQuotaBlock(legacy, "cursor", "a", "local_session", "gemini-3.7-flash"),
     ).not.toBeNull();
   });
 

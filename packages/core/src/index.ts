@@ -3,6 +3,7 @@ export * from "./adapter.js";
 export * from "./attachment-integrity.js";
 export * from "./effort.js";
 export * from "./effort-variants.js";
+export * from "./model-families.js";
 export * from "./processing.js";
 export * from "./model.js";
 export * from "./model-adapter.js";

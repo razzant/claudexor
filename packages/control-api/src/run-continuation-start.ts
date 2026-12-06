@@ -11,8 +11,9 @@ import {
   continuationRefusalError,
   continuedRunOf,
   assertDeferredReservation,
+  isModelFamilySelector,
 } from "@claudexor/schema";
-import { paramsRecord, type DaemonFacadeClient } from "./run-record.js";
+import { paramsRecord, readFrozenRouting, type DaemonFacadeClient } from "./run-record.js";
 
 /** What a continuation needs to find its carrier and workspace: the work's
  * kind, project and execution tree, harness and model, the strict-model routing
@@ -73,7 +74,7 @@ export async function readContinuationBody(
 /** Internal capture can inherit a queued handle without granting public
  * admission. The ordinary continuation refusal still rejects live work. */
 export function inheritContinuationBody(
-  predecessor: { id: string; runId?: string; params?: unknown },
+  predecessor: { id: string; runId?: string; runDir?: string; params?: unknown },
   raw: Record<string, unknown>,
 ): Record<string, unknown> {
   const inherited = paramsRecord(predecessor);
@@ -88,8 +89,76 @@ export function inheritContinuationBody(
     }
   }
   // Preserve caller intent through durable request normalization and settings defaults.
-  resolved["continueModelInherited"] = !("model" in raw || "models" in raw);
+  const modelInherited = !("model" in raw || "models" in raw);
+  resolved["continueModelInherited"] = modelInherited;
+  if (!modelInherited) return resolved;
+  // An inherited family lane keeps the selector that governed it, even one a
+  // since-changed Settings default chose, TOGETHER with its effective level.
+  const lanes = familyLanes(predecessor, inherited);
+  if (!lanes) return resolved;
+  if (Object.keys(lanes.models).length > 0)
+    resolved["models"] = { ...lanes.models, ...record(resolved["models"]) };
+  // A scalar effort governs every lane; an `efforts` entry wins only for its
+  // harness. A malformed `efforts` (an array, a scalar) stays as sent, for the
+  // request parser to refuse.
+  const named = raw["efforts"];
+  if (
+    !("effort" in raw) &&
+    Object.keys(lanes.efforts).length > 0 &&
+    (named === undefined || isRecord(named))
+  )
+    resolved["efforts"] = { ...lanes.efforts, ...record(named) };
   return resolved;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
+/**
+ * Each inherited `family/<key>` lane: its selector and effective effort. A
+ * selector names no level, so a successor that inherits it without its level
+ * would refuse or run another level; and one a Settings default chose is in no
+ * request, so a later Settings change would silently re-route it. Read from the
+ * predecessor's frozen contract (routing_models / routing_efforts, the values
+ * that governed it), else from its accepted request (a queued handle has no
+ * contract yet). Native lanes are never touched. Null = no family lane.
+ */
+function familyLanes(
+  predecessor: { runDir?: string },
+  params: Record<string, unknown>,
+): { models: Record<string, string>; efforts: Record<string, string> } | null {
+  const models: Record<string, string> = {};
+  const efforts: Record<string, string> = {};
+  const named = record(params["efforts"]);
+  const scalar = typeof params["effort"] === "string" ? params["effort"] : undefined;
+  let family = false;
+  const lane = (harness: string, model: unknown, effort: unknown, fromContract = false) => {
+    if (!isModelFamilySelector(model as string)) return;
+    family = true;
+    // The request already carries its own selectors; the contract adds the
+    // ones a Settings default chose.
+    if (fromContract) models[harness] = model as string;
+    if (typeof effort === "string") efforts[harness] = effort;
+  };
+  for (const [harness, model] of Object.entries(record(params["models"])))
+    lane(harness, model, named[harness] ?? scalar);
+  const harnesses = Array.isArray(params["harnesses"]) ? params["harnesses"] : [];
+  const primary =
+    typeof params["primaryHarness"] === "string"
+      ? params["primaryHarness"]
+      : harnesses.length === 1 && typeof harnesses[0] === "string"
+        ? harnesses[0]
+        : undefined;
+  if (primary && !(primary in efforts)) lane(primary, params["model"], named[primary] ?? scalar);
+  const frozen = readFrozenRouting(predecessor);
+  for (const [harness, model] of Object.entries(frozen.models ?? {}))
+    lane(harness, model, frozen.efforts?.[harness] ?? efforts[harness], true);
+  return family ? { models, efforts } : null;
 }
 
 /** Throw the typed admission refusal (with its context) for a continuation

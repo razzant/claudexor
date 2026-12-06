@@ -1,12 +1,18 @@
 import {
   QuotaAvailability,
   quotaSnapshotIdentity,
+  quotaSourceTraits,
   quotaConstraintAppliesToRequestKind,
   type QuotaSnapshot,
   type QuotaRequestKind,
   type QuotaModelScopedExhaustion,
   type ControlQuotaResponse,
 } from "./quota.js";
+import {
+  effortVariantFamily,
+  isModelFamilySelector,
+  modelFamilySelectorKey,
+} from "./model-family.js";
 
 /** Millisecond instant of a still-future ISO timestamp, else null. */
 function futureMs(iso: string | null, now: number): number | null {
@@ -25,6 +31,29 @@ export function quotaModelPrefixMatches(
   return prefixes?.some((prefix) => prefix.length > 0 && model.startsWith(prefix)) === true;
 }
 
+/**
+ * How a model-scoped quota window applies to a `family/<key>` selector that has
+ * not chosen its member yet (null when `model` is not a selector). The selector
+ * has not committed to any listed id, so an exact id list never applies through
+ * family membership: a window spent on `<key>`'s High member must not refuse a
+ * Low request (and a Fast key never reaches a Standard one). Only a window that
+ * names the selector itself or a producer-declared prefix of the key governs it;
+ * a malformed selector is governed by no scoped window (it is refused before any
+ * spawn anyway). Admission judges the resolved member by its own native id
+ * wherever the running account's preparation has chosen one. Shared by display
+ * and admission so both answer the same question.
+ */
+export function quotaFamilySelectorScopeApplies(
+  model: string,
+  scopedModels: readonly string[] | null | undefined,
+  prefixes: readonly string[] | undefined,
+): boolean | null {
+  if (!isModelFamilySelector(model)) return null;
+  const key = modelFamilySelectorKey(model);
+  if (key === null) return false;
+  return scopedModels?.includes(model) === true || quotaModelPrefixMatches(prefixes, key);
+}
+
 /** API-parameter model matching, deliberately looser than the router's exact
  * `quotaConstraintAppliesToModel` (@claudexor/budget): consumers pass whatever
  * model string they route with ("claude-fable-5", "fable", a bracketed
@@ -39,9 +68,20 @@ function modelScopeMatches(scope: readonly string[] | null | undefined, model: s
     return (
       candidate !== "" &&
       target !== "" &&
-      (candidate.includes(target) || target.includes(candidate))
+      (candidate === target ||
+        (!distinctLevelVariants(candidate, target) &&
+          (candidate.includes(target) || target.includes(candidate))))
     );
   });
+}
+
+/** Two different ids that each name their own effort level are two listed
+ * variants, never aliases of each other: a window on `…-high-fast` is not one
+ * on `…-high` (or the reverse). Aliases without a level keep containment. */
+function distinctLevelVariants(a: string, b: string): boolean {
+  return (
+    a !== b && Boolean(effortVariantFamily(a)?.level) && Boolean(effortVariantFamily(b)?.level)
+  );
 }
 
 /** Derive one snapshot's typed model-aware availability — a pure projection
@@ -54,16 +94,20 @@ function modelScopeMatches(scope: readonly string[] | null | undefined, model: s
  * model_scoped_exhaustions and leave state available — including a spent
  * scoped window whose reset is UNKNOWN (disclosed with resets_at null, never
  * blocking); one whose reset ELAPSED is provably released and not disclosed.
- * With `model`, scoped windows matching it block too.
+ * With `model`, scoped windows matching it block too (exactly, for a source
+ * whose traits say its scope is one run's exact id).
  * Full-coverage inference ("every model is
  * covered by some spent scoped window") is deliberately not attempted: the
  * model universe is unknowable here, so that case stays available + disclosed. */
 export function quotaSnapshotAvailability(
-  snapshot: Pick<QuotaSnapshot, "constraints">,
+  snapshot: Pick<QuotaSnapshot, "constraints"> & Partial<Pick<QuotaSnapshot, "source">>,
   opts: { now?: Date; model?: string | null; requestKind?: QuotaRequestKind } = {},
 ): QuotaAvailability {
   const now = (opts.now ?? new Date()).getTime();
   const model = opts.model ?? null;
+  // A source scoped to one run's exact id has no aliases to widen (its traits).
+  const exactIds =
+    snapshot.source !== undefined && quotaSourceTraits(snapshot.source).exactModelScope;
   const blocking: string[] = [];
   const scopedExhaustions: QuotaModelScopedExhaustion[] = [];
   let sawExhausted = false;
@@ -117,8 +161,11 @@ export function quotaSnapshotAvailability(
       (model === null
         ? constraint.applies_to_unspecified_model !== true
         : !(
-            quotaModelPrefixMatches(prefixes, model) ||
-            (scope !== null && scope.length > 0 && modelScopeMatches(scope, model))
+            quotaFamilySelectorScopeApplies(model, scope, prefixes) ??
+            (quotaModelPrefixMatches(prefixes, model) ||
+              (scope !== null &&
+                scope.length > 0 &&
+                (exactIds ? scope.includes(model) : modelScopeMatches(scope, model))))
           ))
     )
       continue;

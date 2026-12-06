@@ -1,0 +1,404 @@
+/**
+ * Quota and catalog fit of a `family/<key>` request on ONE account (owner
+ * decision 2026-12-03, W1 residuals 1 and 4). The selector names no native id,
+ * so no account choice can judge it before the account's own preparation: the
+ * one resolver (`selectModelFamilyVariant`, via `prepareHarnessProcessing`)
+ * chooses the member from that account's list, and only then is the member
+ * judged against that account's quota windows (the local projection, never a
+ * provider call). Two existing seams act on the verdict, with no second
+ * resolver or state machine:
+ *
+ * - admission (`prepareRoutedProcessing`): an unpinned lane whose prepared
+ *   member is spent, or whose read list lacks the family, is moved to the next
+ *   account by the ordinary account choice with that account excluded, and
+ *   re-prepared there;
+ * - the spawn gate (`runModelGovernedRoute`): the same verdict is an
+ *   account-scoped dispatch refusal, which the attempt records as the try's
+ *   pre-progress death, so the existing structural rotation tries the next
+ *   account and its own preparation (`recordAccountRefusal`).
+ *
+ * A malformed selector, an effort no account can place, an unread list, a pin,
+ * a `fail` limit policy or an empty pool stay terminal with their typed code.
+ * The family, its key (Fast stays Fast) and the level placement never change.
+ */
+import { ModelFamilyUnresolvedError, type PreparedHarnessProcessing } from "@claudexor/core";
+import {
+  REOPENING_UNKNOWN_REFUSAL_CODE,
+  isModelFamilySelector,
+  type CredentialProfile,
+  type HarnessRunSpec,
+  type QuotaSnapshot,
+} from "@claudexor/schema";
+import type { ReviewCandidateInput, ReviewerSpec } from "@claudexor/review";
+import { quotaConstraintAppliesToModel } from "@claudexor/budget";
+import {
+  credentialPoolExhausted,
+  poolCauseRow,
+  poolRefusalRows,
+  profileQuotaBlock,
+  type PoolExhaustionCandidate,
+} from "./credential-cooldown.js";
+import { limitSubjectRoute } from "./credential-profile-rotation.js";
+import { quotaRefusalBasis, quotaRefusalWithScope } from "./quota-refusal-scope.js";
+import { classifyAdapterThrow } from "./transientClassify.js";
+import type { AttemptTelemetry } from "./attemptTelemetry.js";
+import type { LaneAccountSubject } from "./lane-admission.js";
+import type { RoutedAdapter } from "./orchestrator.js";
+import type {
+  OrchestratorCredentials,
+  ReviewerProfileResolutionInput,
+} from "./orchestrator-credentials.js";
+
+/** A refusal before any send that only the RUNNING account caused. */
+export type AccountScopedRefusal = Error & { accountScoped: true; code?: string };
+
+export function isAccountScopedRefusal(err: unknown): err is AccountScopedRefusal {
+  return err instanceof Error && (err as { accountScoped?: unknown }).accountScoped === true;
+}
+
+/** This account's quota verdict on the member a family selector resolved to;
+ * null = available. The member is a listed id, so a window applies to it by the
+ * router's canonical exact predicate (`quotaConstraintAppliesToModel`, the rule
+ * routing judged that member by), never by consumer-alias containment: a window
+ * on a sibling level or on the other speed (`…-high-fast` vs `…-high`) does not. */
+export type FamilyMemberBlock = (
+  profile: CredentialProfile | null,
+  member: string,
+) => AccountScopedRefusal | null;
+
+export function familyMemberBlock(
+  snapshots: () => readonly QuotaSnapshot[],
+  harnessId: string,
+  defaultRoute: "local_session" | "api_key" | null,
+): FamilyMemberBlock {
+  return (profile, member) => {
+    const subject = profile?.profile_id ?? null;
+    const route = limitSubjectRoute(profile, defaultRoute);
+    const exact = snapshots().map((snapshot) => ({
+      ...snapshot,
+      constraints: snapshot.constraints.filter((c) => quotaConstraintAppliesToModel(c, member)),
+    }));
+    const block = profileQuotaBlock(exact, harnessId, subject, route, member);
+    if (!block) return null;
+    const who = subject ? `credential profile "${subject}"` : "the default credentials";
+    const error = new Error(
+      `${who} (${harnessId}) cannot send "${member}", the member its family selector resolved to: ` +
+        `${block.kind === "exhausted" ? "an observed vendor window is spent" : "a vendor cooldown is active"} ` +
+        `(${block.constraint_id ?? "cooldown"}${block.resets_at ? `; resets ${block.resets_at}` : ""}); the task was not sent`,
+    );
+    const typed = Object.assign(error, {
+      accountScoped: true as const,
+      // A refusal with no reopening time never wears a code a timer heals (#558).
+      code:
+        block.reopening === "unknown"
+          ? REOPENING_UNKNOWN_REFUSAL_CODE
+          : "subscription_window_exhausted",
+      category: "harness_unavailable",
+      resetsAt: block.resets_at,
+      quotaRefusal: quotaRefusalBasis(null, block),
+    });
+    quotaRefusalWithScope(typed, {
+      harness: harnessId,
+      profileId: subject,
+      model: member,
+      constraintId: block.constraint_id,
+    });
+    return typed;
+  };
+}
+
+/** The family-account seam a run's admission hands its routes. */
+export interface FamilyAccountAdmission {
+  memberBlock(
+    harnessId: string,
+    defaultRoute: "local_session" | "api_key" | null,
+  ): FamilyMemberBlock;
+  /** The ordinary account choice for this lane with `excluded` left out, or
+   * null when the lane is pinned, profile-less, or no other account admits. */
+  reselect(
+    harnessId: string,
+    model: string | null,
+    defaultRoute: "local_session" | "api_key" | null,
+    excluded: ReadonlySet<string>,
+  ): Promise<CredentialProfile | null>;
+  /** The lane re-admitted whole on `profile` (`admitLaneAccount`): route,
+   * verification, pin and that account's own readiness, nothing of the last. */
+  subject(route: RoutedAdapter, profile: CredentialProfile): Promise<LaneAccountSubject>;
+  /** Records the pool verdict the family decision reached over the accounts it
+   * tried and the rest (`route.account.pool_exhausted`), in place of the one
+   * `reselect` reached over the rest alone. */
+  poolExhausted?(harnessId: string, verdict: Error & { resetsAt?: string | null }): void;
+}
+
+/**
+ * Prepare a family request on its admitted account; when that account cannot
+ * serve it (its prepared member is spent, or its read list lacks the family),
+ * let the ordinary account choice pick the next one and prepare there, each
+ * account once. `admit` re-admits the request on the chosen account as one
+ * subject (its route, verification and readiness, `admitLaneAccount`).
+ *
+ * When no account serves, the accounts it tried decide, with no second policy:
+ * - only absent families: the first account stands with no prepared result, so
+ *   the spawn gate states the typed catalog refusal (`unserved: "refuse"`, a
+ *   reviewer panel that must refuse before any candidate spends, throws it);
+ * - a spent member on the one account it may use (pinned, profile-less, or no
+ *   other admits): that account's own quota refusal, code and reset kept;
+ * - several accounts with a spent member among them, or a cause on the
+ *   accounts the ordinary choice itself refused (its typed pool rows, e.g. an
+ *   account-wide cooldown or an account not ready): the ordinary pool verdict
+ *   over all of them (`credentialPoolExhausted`: earliest reset of its members
+ *   or unknown; an account without the family is model-incompatible, never
+ *   quota evidence, and a not-ready one's windows promise no reopening).
+ * Any other error of that choice is rethrown, never read as "no account".
+ * Quota refusals are thrown so the caller treats them exactly like an ordinary
+ * account preflight refusal. Every refusal it throws is `familyUnserved`.
+ * An unread or empty list is no known blocker: it stays deferred either way.
+ */
+export async function prepareFamilyAccount<A extends { profile: CredentialProfile | null }>(args: {
+  harnessId: string;
+  model: string | null;
+  defaultRoute: "local_session" | "api_key" | null;
+  admission: () => A;
+  admit: (profile: CredentialProfile) => Promise<void>;
+  restore: (admission: A) => void;
+  prepare: () => Promise<PreparedHarnessProcessing>;
+  seam: Pick<FamilyAccountAdmission, "memberBlock" | "reselect" | "poolExhausted"> | undefined;
+  unserved?: "defer" | "refuse";
+}): Promise<PreparedHarnessProcessing | undefined> {
+  const tried: TriedAccount[] = [];
+  // null = this account refused it (recorded in `tried`); undefined = no
+  // known blocker (an unread list), deferred to the spawn gate.
+  const tryAccount = async (): Promise<PreparedHarnessProcessing | undefined | null> => {
+    const profile = args.admission().profile;
+    try {
+      const prepared = await args.prepare();
+      const member = prepared.receipt.submittedNative ?? prepared.model;
+      const blocked =
+        isModelFamilySelector(args.model) && member && !isModelFamilySelector(member)
+          ? args.seam?.memberBlock(args.harnessId, args.defaultRoute)(profile, member)
+          : null;
+      if (!blocked) return prepared;
+      tried.push({ profile, blocker: blocked });
+      return null;
+    } catch (error) {
+      // An unresolvable selector is refused by the lane's own spawn gate, as
+      // that attempt's typed failure; every other error is rethrown.
+      if (!(error instanceof ModelFamilyUnresolvedError)) throw error;
+      if (!error.accountScoped) return undefined;
+      tried.push({ profile, blocker: error });
+      return null;
+    }
+  };
+  const first = args.admission();
+  const served = await tryAccount();
+  if (served !== null) return served;
+  const excluded = new Set(first.profile ? [first.profile.profile_id] : []);
+  // The ordinary choice's own rows for the accounts it refused before any
+  // preparation (e.g. an account-wide cooldown): the rest of the pool.
+  let rest: readonly PoolExhaustionCandidate[] = [];
+  while (args.seam && first.profile) {
+    let next: CredentialProfile | null;
+    try {
+      next = await args.seam.reselect(args.harnessId, args.model, args.defaultRoute, excluded);
+    } catch (error) {
+      // The rows of a pool refusal, or of a readiness refusal of an Ask, that
+      // judged only the accounts left after `excluded`.
+      const rows = poolRefusalRows(error);
+      if (!rows) throw error;
+      rest = rows.filter((row) => !excluded.has(row.profile_id));
+      break;
+    }
+    if (!next || excluded.has(next.profile_id)) break;
+    excluded.add(next.profile_id);
+    await args.admit(next);
+    const attempt = await tryAccount();
+    if (attempt !== null) return attempt;
+  }
+  // No account serves it: the first account stands (routing keeps judging the
+  // selector, not a spent member) and the tried accounts state why.
+  args.restore(first);
+  // The rest joins only when one of its accounts states a cause (a limit, or
+  // not ready: `poolCauseRow`); disabled or incompatible accounts leave the
+  // tried accounts' own verdict (e.g. an absent family) standing.
+  if (!rest.some(poolCauseRow)) rest = [];
+  const pooled = rest.length > 0 || tried.some(({ blocker }) => "quotaRefusal" in blocker);
+  if (tried.length === 0 || !(pooled || args.unserved === "refuse")) return undefined;
+  const refusal = familyAccountsRefusal(args.harnessId, args.model, tried, rest);
+  if (poolRefusalRows(refusal)) args.seam?.poolExhausted?.(args.harnessId, refusal);
+  throw Object.assign(refusal, { familyUnserved: true as const });
+}
+
+/** A refusal `prepareFamilyAccount` threw because no account could serve the
+ * family request (quota or catalog), as distinct from any other failure. */
+export function isFamilyUnservedRefusal(err: unknown): boolean {
+  return err instanceof Error && (err as { familyUnserved?: unknown }).familyUnserved === true;
+}
+
+type TriedAccount = {
+  profile: CredentialProfile | null;
+  blocker: Error & { code?: string; resetsAt?: string | null; quotaRefusal?: unknown };
+};
+
+/** The tried accounts' one verdict: only absent families → the first account's
+ * catalog refusal; one account alone → its own refusal; a spent member among
+ * several, or a cause from the rest of the pool (`rest`, the ordinary choice's
+ * own rows) → the ordinary pool verdict over all of them. */
+function familyAccountsRefusal(
+  harnessId: string,
+  model: string | null,
+  tried: readonly TriedAccount[],
+  rest: readonly PoolExhaustionCandidate[],
+): Error {
+  const quota = tried.find(({ blocker }) => "quotaRefusal" in blocker);
+  if (rest.length === 0 && (!quota || tried.length === 1)) return (quota ?? tried[0]!).blocker;
+  return credentialPoolExhausted({
+    harnessId,
+    model,
+    profileId: tried[0]!.profile?.profile_id ?? null,
+    reason: "profile_headroom_preflight",
+    subjectLimit: null,
+    candidates: tried
+      .map(({ profile, blocker }): PoolExhaustionCandidate => {
+        const spent = "quotaRefusal" in blocker;
+        const unknown = blocker.code === REOPENING_UNKNOWN_REFUSAL_CODE;
+        return {
+          profile_id: profile?.profile_id ?? "default",
+          // An account whose list lacks the family is no quota evidence.
+          rejected: spent ? "cooldown" : "model_incompatible",
+          headroom: null,
+          cooldown: spent
+            ? {
+                resets_at: blocker.resetsAt ?? null,
+                ...(unknown ? { reopening: "unknown" as const } : {}),
+              }
+            : null,
+        };
+      })
+      .concat(rest),
+  });
+}
+
+/**
+ * A dispatch refusal is terminal, except one only THIS account caused: the
+ * attempt records it as the try's pre-progress, non-retryable death, so the
+ * existing structural rotation may move the same request to the next account
+ * (a pin, a `fail` policy, an acted try or an empty pool keep it terminal).
+ * Its category is never `auth_failed`/`capability_refused`: those make the
+ * rotation's differential verdict record the credential as unusable for the
+ * requested selector, which would keep this account off every level of the
+ * family (a spent High would block its Low). A spent member reads as a limit,
+ * an absent family as this account's configuration. Returns whether the try
+ * goes on to that decision.
+ */
+export function recordAccountRefusal(
+  telemetry: Pick<AttemptTelemetry, "transientFailures">,
+  err: unknown,
+): boolean {
+  if (!isAccountScopedRefusal(err)) return false;
+  telemetry.transientFailures.push({
+    ...classifyAdapterThrow({ errorName: null }),
+    category: "quotaRefusal" in err ? "rate_limited" : "config_error",
+    retryable: false,
+    adapterCode: err.code ?? "account_scoped_refusal",
+  });
+  return true;
+}
+
+/** The limit route a profile-less send's auth preference states (a named row
+ * states its own, `limitSubjectRoute`). */
+export function preferenceRoute(
+  auth: string | null | undefined,
+): "local_session" | "api_key" | null {
+  return auth === "api_key" ? "api_key" : auth === "subscription" ? "local_session" : null;
+}
+
+/** What a reviewer panel's preparation and dispatch read for the same verdict. */
+export interface ReviewerFamilyAccounts {
+  snapshots: () => readonly QuotaSnapshot[];
+  /** The ordinary reviewer account choice (`reviewerProfileResolver`). */
+  resolve: (
+    input: Omit<ReviewerProfileResolutionInput, "repoRoot" | "signal">,
+  ) => Promise<CredentialProfile | null>;
+}
+
+/** A run's reviewer family accounts: the quota projection the lanes read and
+ * the ordinary reviewer account choice (`reviewerProfileResolver`'s call). */
+export function reviewerFamilies(
+  credentials: Pick<OrchestratorCredentials, "preflightReviewerProfile">,
+  snapshots: (() => readonly QuotaSnapshot[]) | undefined,
+  run: { repoRoot: string; signal?: AbortSignal },
+): ReviewerFamilyAccounts {
+  return {
+    snapshots: () => snapshots?.() ?? [],
+    resolve: (input) =>
+      credentials.preflightReviewerProfile({
+        repoRoot: run.repoRoot,
+        signal: run.signal,
+        ...input,
+      }),
+  };
+}
+
+/** The family-account seam for ONE reviewer seat: the member its account's
+ * preparation chose is judged by that account's quota, and an unpinned seat is
+ * moved by the ordinary reviewer account choice with the refused accounts
+ * excluded. A pinned seat never moves. */
+export function reviewerFamilySeam(
+  families: ReviewerFamilyAccounts,
+  reviewer: Pick<ReviewerSpec, "authPreference" | "profilePinned">,
+): Pick<FamilyAccountAdmission, "memberBlock" | "reselect"> & {
+  route: ReturnType<typeof preferenceRoute>;
+} {
+  return {
+    route: preferenceRoute(reviewer.authPreference),
+    memberBlock: (harnessId, defaultRoute) =>
+      familyMemberBlock(families.snapshots, harnessId, defaultRoute),
+    reselect: async (harnessId, model, _route, excluded) =>
+      reviewer.profilePinned === false
+        ? families.resolve({
+            harnessId,
+            model,
+            authPreference: reviewer.authPreference ?? "auto",
+            credentialProfileId: null,
+            excludedProfileIds: excluded,
+          })
+        : null,
+  };
+}
+
+/**
+ * The reviewer's spawn gate for the same verdict: at each actual dispatch the
+ * member that dispatch's own preparation chose (`prepareReviewerRunSpec`, on
+ * the account that runs) is judged against THAT account's quota; a spent member
+ * refuses the seat before the task is sent. The verdict never reads an earlier
+ * account's member, and the panel's own admission (budget lease) runs after it
+ * unchanged. Panels with no family seat are returned as given.
+ */
+export function withReviewerFamilyGate<
+  I extends Pick<ReviewCandidateInput, "reviewers" | "onBeforeDispatch">,
+>(input: I, snapshots: (() => readonly QuotaSnapshot[]) | undefined): I {
+  if (!snapshots || !input.reviewers.some((r) => isModelFamilySelector(r.requestedModel)))
+    return input;
+  const next = input.onBeforeDispatch;
+  return {
+    ...input,
+    onBeforeDispatch: async (index: number, actual: HarnessRunSpec) => {
+      const reviewer = input.reviewers[index];
+      const member = actual.processing?.submittedNative;
+      if (
+        reviewer &&
+        isModelFamilySelector(actual.model_hint) &&
+        member &&
+        !isModelFamilySelector(member)
+      ) {
+        const blocked = familyMemberBlock(
+          snapshots,
+          reviewer.adapter.id,
+          preferenceRoute(actual.auth_preference),
+        )(actual.credential_profile ?? null, member);
+        if (blocked) throw blocked;
+      }
+      await next?.(index, actual);
+    },
+  };
+}

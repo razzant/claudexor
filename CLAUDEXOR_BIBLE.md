@@ -793,7 +793,11 @@ invariant or operator decision before proceeding.
   presence still admits while absence decides nothing: on a model-id effort
   carrier (Cursor, Antigravity), an effort preference selects the listed level
   variant of the requested id's family from the running account's list (owner
-  decision 2026-10-05 «2. B»); otherwise the EXPLICIT model is forwarded
+  decision 2026-10-05 «2. B»), and a `family/<key>` selector is no vendor id:
+  it takes the run's effort and resolves to a member that account lists, or is
+  refused with the reason before the task is sent (an inventory read may
+  already have run), never forwarded or sent bare (owner decision 2026-12-03
+  «2»); otherwise the EXPLICIT model is forwarded
   byte-identical. The vendor accepts or refuses it, and the consumer
   that admitted it says so once — the settings read-back carries `notes`, the
   readiness row carries the note in its detail, the per-spawn gate discloses a
@@ -849,7 +853,9 @@ invariant or operator decision before proceeding.
   covers max_turns, tool lists, and effort (an empty declared ladder), except
   that on a model-id effort carrier (Cursor, Antigravity) an effort preference
   selects the listed level variant of the requested id's family from the running
-  account's list (owner decision 2026-10-05 «2. B»); otherwise the setting is
+  account's list (owner decision 2026-10-05 «2. B»), and a `family/<key>`
+  selector without an effort, or with a word outside the shared order, is
+  refused (INV-104); otherwise the setting is
   recorded as before. An explicit MODEL reaches a route only where its truth
   source could not refuse it (INV-104), and then the run says so: the per-spawn
   gate discloses the

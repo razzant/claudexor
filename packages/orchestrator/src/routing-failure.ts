@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import type { EventLog } from "@claudexor/event-log";
 import {
+  isModelFamilySelector,
   makeOutcomeFacts,
   type RunFailure,
   type QuotaRefusal,
@@ -113,15 +114,29 @@ export async function writeReviewerPreflightFailure(
   store: ArtifactStore,
   paths: ReturnType<ArtifactStore["runPaths"]>,
   log: EventLog,
-  run: { runId: string; mode: string; message: string },
+  run: { runId: string; mode: string; message: string; err?: unknown },
 ): Promise<void> {
   await store.writeTextAsync(
     join(paths.contextDir, "context_error.md"),
     `# Reviewer Panel Error\n\n${run.message}\n`,
   );
+  // A reviewer whose chosen model needs a selection it cannot get (a pinned
+  // account listing no member of its `family/<key>`, an effort the family
+  // cannot take) keeps the lane's own typed refusal, not a generic outage; one
+  // whose resolved member is already spent keeps its typed quota refusal, and
+  // one whose every account's member is spent keeps the pool's earliest reset.
+  const declared = declaredFailure(run.err);
+  const selection = declared.code === "model_selection_required";
+  const quota = !selection && declared.quotaRefusal ? declared : null;
+  const pool = declared.code === "credential_pool_exhausted" ? declared : null;
   writeFailure(store, paths, {
     phase: "review_preflight",
-    category: "harness_unavailable",
+    category: selection ? "config_error" : "harness_unavailable",
+    ...(selection ? { code: "model_selection_required" as const } : {}),
+    ...(quota
+      ? { code: quota.code, resetsAt: quota.resetsAt, quotaRefusal: quota.quotaRefusal }
+      : {}),
+    ...(pool ? { code: pool.code, resetsAt: pool.resetsAt } : {}),
     safeMessage: run.message,
     runDir: paths.root,
   });
@@ -138,4 +153,16 @@ export async function writeReviewerPreflightFailure(
     error: run.message,
     failure_ref: "final/failure.yaml",
   });
+}
+
+/** A `family/<key>` model this lane chose (its routing model, else the harness
+ * default) was refused before the task was sent: no configured fallback model or later
+ * harness stands in for the chosen family (a runtime failure keeps its fallback). */
+export function familySelectionRefused(
+  failure: { code: string | null } | undefined,
+  routingModels: Record<string, string | null | undefined>,
+  routed: { adapter: { id: string }; settings?: { defaultModel: string | null } | null },
+): boolean {
+  const model = routingModels[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
+  return failure?.code === "model_selection_required" && isModelFamilySelector(model);
 }

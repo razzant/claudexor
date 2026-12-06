@@ -93,7 +93,10 @@ export function profileQuotaBlock(
         availability.blocking_constraints.includes(constraint.id),
     );
     if (refusal) {
-      const recheck = quotaSnapshotAvailability({ constraints: [refusal] }, opts).resets_at;
+      const recheck = quotaSnapshotAvailability(
+        { constraints: [refusal], source: snapshot.source },
+        opts,
+      ).resets_at;
       return {
         blocked: true,
         constraint_id: refusal.id,
@@ -111,7 +114,10 @@ export function profileQuotaBlock(
       .filter((constraint) => availability.blocking_constraints.includes(constraint.id))
       .map((constraint) => ({
         id: constraint.id,
-        own: quotaSnapshotAvailability({ constraints: [constraint] }, opts),
+        own: quotaSnapshotAvailability(
+          { constraints: [constraint], source: snapshot.source },
+          opts,
+        ),
       }))
       .find(({ own }) => own.resets_at === availability.resets_at);
     dated = {
@@ -177,6 +183,41 @@ export function poolMemberEvidence(candidate: PoolExhaustionCandidate): boolean 
     candidate.cooldown !== null ||
     (candidate.unusable ?? null) !== null
   );
+}
+
+/** Rejections of an account that no quota window or login could make serve
+ * this request (disabled, model-incompatible, outside the rotation policy, the
+ * wrong credential kind): such a row states no cause of the pool's refusal. */
+const NO_CAUSE_REJECTIONS = new Set([
+  "disabled",
+  "model_incompatible",
+  "not_in_rotation_policy",
+  "credential_kind_mismatch",
+]);
+
+/** Whether one exhaustion row states a cause of the pool's refusal
+ * (`poolCauses`): every other row does, a `not_ready` one too (unavailable),
+ * though only pool members' windows ever shape its reset. */
+export function poolCauseRow(candidate: PoolExhaustionCandidate): boolean {
+  return !NO_CAUSE_REJECTIONS.has(candidate.rejected);
+}
+
+const POOL_ROWS = Symbol("credentialPoolRows");
+
+/** The candidate rows a pool decision judged, or null for any other error. */
+export function poolRefusalRows(err: unknown): readonly PoolExhaustionCandidate[] | null {
+  return err instanceof Error
+    ? ((err as { [POOL_ROWS]?: readonly PoolExhaustionCandidate[] })[POOL_ROWS] ?? null)
+    : null;
+}
+
+/** Attach the rows a pool decision judged to its refusal (not serialized), so
+ * a later decision over a wider set of accounts refolds them (`poolRefusalRows`). */
+export function withPoolRefusalRows<E extends Error>(
+  error: E,
+  rows: readonly PoolExhaustionCandidate[],
+): E {
+  return Object.defineProperty(error, POOL_ROWS, { value: rows });
 }
 
 /**
@@ -253,27 +294,17 @@ export function credentialPoolExhausted(args: {
   // Disabled/model-incompatible rows cannot become usable by quota or login.
   const poolCauses = [
     ...new Set(
-      args.candidates
-        .filter(
-          (candidate) =>
-            ![
-              "disabled",
-              "model_incompatible",
-              "not_in_rotation_policy",
-              "credential_kind_mismatch",
-            ].includes(candidate.rejected),
-        )
-        .map((candidate) =>
-          candidate.unusable?.code === "auth_revoked"
-            ? "auth"
-            : !candidate.unusable &&
-                POOL_MEMBER_REJECTIONS.has(candidate.rejected) &&
-                (candidate.headroom || candidate.cooldown) &&
-                // A refusal of unknown nature (#558) is not known to be quota.
-                candidate.cooldown?.reopening !== "unknown"
-              ? "quota"
-              : "unavailable",
-        ),
+      args.candidates.filter(poolCauseRow).map((candidate) =>
+        candidate.unusable?.code === "auth_revoked"
+          ? "auth"
+          : !candidate.unusable &&
+              POOL_MEMBER_REJECTIONS.has(candidate.rejected) &&
+              (candidate.headroom || candidate.cooldown) &&
+              // A refusal of unknown nature (#558) is not known to be quota.
+              candidate.cooldown?.reopening !== "unknown"
+            ? "quota"
+            : "unavailable",
+      ),
     ),
   ];
   if (args.subjectUnusable?.code === "auth_revoked" && !poolCauses.includes("auth"))
@@ -291,7 +322,7 @@ export function credentialPoolExhausted(args: {
         : "") +
       (resetsAt ? `; earliest pool reset ${resetsAt}` : ""),
   );
-  return Object.assign(error, {
+  return Object.assign(withPoolRefusalRows(error, args.candidates), {
     code: "credential_pool_exhausted",
     // Not `internal`: nothing malfunctioned. No account in the pool can
     // serve this run until a window reopens (harness_unavailable).

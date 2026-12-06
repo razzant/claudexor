@@ -17,19 +17,23 @@
  */
 import {
   HarnessRunSpec,
+  isModelFamilySelector,
   type CredentialProfile,
   type HarnessEvent as HarnessEventType,
+  type QuotaSnapshot,
 } from "@claudexor/schema";
 import {
   AnswerAssembly,
   observeCredentialExecution,
   prepareHarnessProcessing,
+  supportsModelFamilySelectors,
   type CredentialExecutionObserverFactory,
   type HarnessAdapter,
   type ProcessingAdmission,
 } from "@claudexor/core";
 import { noFinalAnswerText, tailBytes, type ContinuityTurn } from "./continuity.js";
 import { admitCurrentProfileDispatch, type ModelGovernedRoute } from "./modelGovernance.js";
+import { familyMemberBlock, preferenceRoute } from "./family-account-admission.js";
 
 /** Default wall-clock ceiling for one inline summary pass. */
 export const SUMMARY_TIMEOUT_MS = 60_000;
@@ -54,9 +58,14 @@ export interface SummaryRunParams {
   inputFileDir?: string | null;
   /** Scoped lane-home env so the pass authenticates on the lane's own account. */
   env: Record<string, string>;
-  /** The lane's own model on a route whose request must name one (#395); otherwise
-   * absent, and the vendor chooses for this side computation. */
+  /** The current attempt's model on a route whose request must name one (#395)
+   * or whose id carries the level (`--model`: a native id or a `family/<key>`
+   * selector, resolved for this send, never replaced by a vendor default);
+   * otherwise absent, and the vendor chooses for this side computation. */
   model?: string;
+  /** The attempt's effective effort, read only on a route whose id carries the
+   * level: its member is chosen by this level exactly as the lane's own send is. */
+  effort?: string | null;
   /** Resolved credential profile for the lane (null = engine default ladder). */
   credentialProfile: CredentialProfile | null;
   authPreference: "subscription" | "api_key" | "auto";
@@ -82,6 +91,8 @@ export interface SummaryRunParams {
    * own send gate by its own strict spec (`admitCurrentProfileDispatch`). */
   diagnosticGeneration?: ModelGovernedRoute["diagnosticGeneration"];
   quotaAdmission?: ModelGovernedRoute["quotaAdmission"];
+  /** The quota projection a `family/<key>` member is judged by on this send's account. */
+  quotaSnapshots?: () => readonly QuotaSnapshot[];
   credentialObserverFactory?: CredentialExecutionObserverFactory;
 }
 
@@ -142,6 +153,53 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
   timer.unref?.();
   const answer = new AnswerAssembly();
   try {
+    // On a route whose id carries the level, the receipt names the id the vendor
+    // receives, so it is prepared here, on this (cache-miss) send only, for the
+    // attempt's own model and level on the summary's OWN account: a caller's
+    // receipt may come from another account (an earlier try, a rotation) or an
+    // earlier model (a fallback), and its member is never sent here. A family
+    // member is then judged by this account's quota. An unresolvable family or a
+    // spent member throws and the caller keeps the mechanical collapse: nothing
+    // is sent on a vendor default or a spent window.
+    const family = isModelFamilySelector(params.model);
+    const carried = family || (!!params.model && supportsModelFamilySelectors(params.adapter));
+    let processing = params.processing;
+    if (carried) {
+      const prepared = await prepareHarnessProcessing(params.adapter, {
+        preference: processing?.processing_preference,
+        model: params.model ?? null,
+        effort: params.effort ?? null,
+        cwd: params.cwd,
+        env: params.env,
+        credentialProfile: params.credentialProfile,
+        authPreference: params.authPreference,
+        // The catalog read ends with the pass (outer cancel or its timeout).
+        abortSignal: abort.signal,
+        ...(processing?.processing_allow_paid !== undefined
+          ? { allowPaid: processing.processing_allow_paid }
+          : {}),
+        // The catalog read obeys the run's paid policy as the lane's own did.
+        ...(params.diagnosticGeneration === "forbidden"
+          ? { diagnosticGeneration: "forbidden" as const }
+          : {}),
+      });
+      processing = {
+        ...processing,
+        processing: processing?.processing_preference
+          ? prepared.receipt
+          : { ...prepared.receipt, requested: null },
+        processing_cost_basis: prepared.costBasis,
+      };
+      const member = prepared.receipt.submittedNative ?? prepared.model;
+      if (family && member && !isModelFamilySelector(member)) {
+        const spent = familyMemberBlock(
+          params.quotaSnapshots ?? (() => []),
+          params.adapter.id,
+          preferenceRoute(params.authPreference),
+        )(params.credentialProfile, member);
+        if (spent) throw spent;
+      }
+    }
     const spec = HarnessRunSpec.parse({
       session_id: `continuity-summary-${Date.now()}`,
       intent: "explain",
@@ -152,7 +210,7 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
       external_context_policy: "off",
       tool_permission_policy: { web: "off", allow: [], deny: [] },
       model_hint: params.model ?? null,
-      effort_hint: null,
+      effort_hint: carried ? (params.effort ?? null) : null,
       max_turns: 1,
       auth_preference: params.authPreference === "auto" ? undefined : params.authPreference,
       credential_profile: params.credentialProfile,
@@ -164,20 +222,18 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
       attachments: [],
       browser: null,
       stream_deltas: false,
-      ...(params.processing?.processing_preference !== undefined
-        ? { processing_preference: params.processing.processing_preference }
+      ...(processing?.processing_preference !== undefined
+        ? { processing_preference: processing.processing_preference }
         : {}),
-      ...(params.processing?.processing !== undefined
-        ? { processing: params.processing.processing }
+      ...(processing?.processing !== undefined ? { processing: processing.processing } : {}),
+      ...(processing?.processing_cost_basis !== undefined
+        ? { processing_cost_basis: processing.processing_cost_basis }
         : {}),
-      ...(params.processing?.processing_cost_basis !== undefined
-        ? { processing_cost_basis: params.processing.processing_cost_basis }
+      ...(processing?.processing_allow_paid !== undefined
+        ? { processing_allow_paid: processing.processing_allow_paid }
         : {}),
-      ...(params.processing?.processing_allow_paid !== undefined
-        ? { processing_allow_paid: params.processing.processing_allow_paid }
-        : {}),
-      ...(params.processing?.prompt_cache_ttl !== undefined
-        ? { prompt_cache_ttl: params.processing.prompt_cache_ttl }
+      ...(processing?.prompt_cache_ttl !== undefined
+        ? { prompt_cache_ttl: processing.prompt_cache_ttl }
         : {}),
       extra: {
         abortSignal: abort.signal,
@@ -217,7 +273,11 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
       };
       spec.processing_cost_basis = ordinary.costBasis;
     }
+    // Cancelled while preparing: nothing is admitted or sent.
+    if (abort.signal.aborted) return null;
     await admitCurrentProfileDispatch(params, spec);
+    // Cancelled during that admission: unmarked (above) and never sent.
+    if (abort.signal.aborted) return null;
     for await (const raw of observeCredentialExecution(
       params.adapter.id,
       spec,

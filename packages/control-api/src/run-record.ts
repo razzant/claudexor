@@ -11,7 +11,11 @@ import type {
   DeferredMessageProjection,
   DeferredMessageStopReport,
 } from "@claudexor/schema";
-import { delegatedParentOf } from "@claudexor/schema";
+import { delegatedParentOf, TaskContract } from "@claudexor/schema";
+import type { EffortHint, ProcessingPreference, PromptCacheTtl } from "@claudexor/schema";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
 
 export interface DaemonRunRecord {
   promptPreview?: string;
@@ -114,4 +118,44 @@ export function delegatedDescendantsFromRecords(
     }
   }
   return out;
+}
+
+/** QA-035: read the model/effort the engine froze into the source run's
+ * TaskContract (a `continueFrom` successor also reads a family lane's effort
+ * here). Exact Retry injects these as the immutable route so a settings
+ * change between runs cannot silently re-resolve the model or drop the effort.
+ * The efforts are replayed as the WHOLE per-lane map (not a single primary-lane
+ * scalar) so a non-primary lane keeps its own frozen effort. A missing/old/
+ * unreadable contract yields nothing — retry then behaves exactly as before. */
+export function readFrozenRouting(source: Pick<DaemonRunRecord, "runDir">): {
+  models?: Record<string, string>;
+  efforts?: Record<string, EffortHint>;
+  processingPreference?: ProcessingPreference;
+  promptCacheTtl?: PromptCacheTtl;
+} {
+  if (!source.runDir) return {};
+  let contract: TaskContract;
+  try {
+    contract = TaskContract.parse(
+      parseYaml(readFileSync(join(source.runDir, "context", "task.yaml"), "utf8")),
+    );
+  } catch {
+    return {};
+  }
+  const models =
+    Object.keys(contract.routing_models).length > 0 ? contract.routing_models : undefined;
+  const efforts =
+    Object.keys(contract.routing_efforts).length > 0
+      ? (contract.routing_efforts as Record<string, EffortHint>)
+      : undefined;
+  return {
+    ...(models ? { models } : {}),
+    ...(efforts ? { efforts } : {}),
+    ...(contract.processing_preference !== undefined
+      ? { processingPreference: contract.processing_preference }
+      : {}),
+    ...(contract.prompt_cache_ttl !== undefined
+      ? { promptCacheTtl: contract.prompt_cache_ttl }
+      : {}),
+  };
 }

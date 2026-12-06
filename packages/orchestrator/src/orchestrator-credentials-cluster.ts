@@ -2,8 +2,8 @@ import type {
   AuthVerification,
   CredentialProfile,
   CredentialProfileStatus,
-  CredentialUnusableObservation,
   HarnessRunSpec,
+  RunEventType,
 } from "@claudexor/schema";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -22,7 +22,7 @@ import type { EventLog } from "@claudexor/event-log";
 import type { BudgetLedger } from "@claudexor/budget";
 import { accountPoolRows } from "./account-pool.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
-import { profileQuotaBlock } from "./credential-cooldown.js";
+import { poolRefusalRows, profileQuotaBlock } from "./credential-cooldown.js";
 import { limitSubjectRoute, profileHeadroomBreach } from "./credential-profile-rotation.js";
 import { quotaRefusalBasis, quotaRefusalResetsAt } from "./quota-refusal-scope.js";
 import {
@@ -32,6 +32,12 @@ import {
   type RecentAskSelection,
 } from "./account-admission-probes.js";
 import { PoolRouteFlags, resolveAccountForRun } from "./account-resolution.js";
+import {
+  admitRouteRows,
+  type RouteRowAdmission,
+  type RouteRowAdmissionArgs,
+} from "./route-row-admission.js";
+import { familyMemberBlock, type FamilyAccountAdmission } from "./family-account-admission.js";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { profileBillingVerification } from "./auth-route-classification.js";
 import {
@@ -43,7 +49,6 @@ import {
   probeCredentialProfileStatus,
   profileStatusAdmits,
   resolveCredentialProfile,
-  selectedProfileAvailability,
   type ProfilePolicy,
   type VendorQuotaObservations,
 } from "./credential-profiles.js";
@@ -59,6 +64,9 @@ import type {
   CredentialResolutionHost,
   ReviewerProfileResolutionInput,
 } from "./orchestrator-credentials.js";
+/** Where account resolution records its events: the run's log, or a filter over it. */
+type AccountEventSink = { emit(type: RunEventType, payload: Record<string, unknown>): unknown };
+
 export class OrchestratorCredentials {
   /** Q3=A explicit paid-route flags, keyed per run input (see PoolRouteFlags). */
   private readonly poolApiKeyRoutes = new PoolRouteFlags();
@@ -238,77 +246,10 @@ export class OrchestratorCredentials {
     }
   }
 
-  /**
-   * Row admission for one harness lane (INV-135): an explicit pin is judged
-   * alone (bounded stale LKG allowed, a last positive after a timeout not);
-   * otherwise, when the default login is not ready, the bound row and then
-   * every enabled pool row are judged on their OWN readiness until one admits
-   * (only the bound row may consume stale LKG; any unpinned row may consume a
-   * last positive after a timeout, #363). When unpinned rows exist and
-   * none admits, `unreadyRows` names each row with what its probe observed —
-   * the default login's doctor advice never speaks for registered rows (#363).
-   * Every probe runs under the run's cancellation; the pin's probe also carries
-   * the pin fact, so a slow native sign-in check is awaited, never guessed,
-   * while unpinned rows keep the ordinary probe budget (#532).
-   */
-  async admitRouteRows(args: {
-    input: RunInput;
-    harnessId: string;
-    defaultReady: boolean;
-    model: string | null;
-    quota: VendorQuotaObservations;
-    unusable: readonly CredentialUnusableObservation[];
-    probe: ProfileProbe | undefined;
-  }): Promise<{ admitted: boolean; pinVerdict: string | null; unreadyRows: string | null }> {
-    const { input, harnessId } = args;
-    const registry = this.host.config(input.repoRoot)?.global.credential_profiles ?? [];
-    const explicitPin = this.effectiveProfileId(input, harnessId);
-    const bound = input.threadAccountBindings?.[harnessId] ?? null;
-    const candidateIds: string[] = [];
-    if (explicitPin) {
-      candidateIds.push(explicitPin);
-    } else if (!args.defaultReady) {
-      const pool = accountPoolRows(registry, harnessId);
-      candidateIds.push(
-        ...(bound && pool.some((row) => row.profile_id === bound) ? [bound] : []),
-        ...pool.map((row) => row.profile_id).filter((rowId) => rowId !== bound),
-      );
-    }
-    const verdicts: string[] = [];
-    let lastVerdict: string | null = null;
-    const adapterProbe = args.probe;
-    const pinned = explicitPin ? { pinned: true } : undefined;
-    const probe =
-      adapterProbe && ((profile: CredentialProfile) => adapterProbe(profile, input.signal, pinned));
-    for (const candidateId of candidateIds) {
-      const verdict = await selectedProfileAvailability({
-        registry,
-        profileId: candidateId,
-        harnessId,
-        probe,
-        // `verification: passed` from the local store only means a login file
-        // is present. The poller's authenticated vendor call is the only
-        // liveness evidence; admission must act on it or dispatch may use a revoked token.
-        quota: args.quota,
-        unusable: args.unusable,
-        model: args.model,
-        // Only an explicit/bound route may consume bounded stale LKG evidence;
-        // only an unpinned one may consume a last positive after a timeout.
-        allowStale: explicitPin !== null || bound === candidateId,
-        unpinned: explicitPin === null,
-      });
-      if (verdict === "available") return { admitted: true, pinVerdict: null, unreadyRows: null };
-      lastVerdict = verdict;
-      verdicts.push(`${candidateId}: ${verdict ?? "not ready"}`);
-    }
-    return {
-      admitted: false,
-      pinVerdict: explicitPin ? lastVerdict : null,
-      unreadyRows:
-        !explicitPin && verdicts.length > 0
-          ? `${harnessId} has no ready account (${verdicts.join("; ")})`
-          : null,
-    };
+  /** Row admission for one harness lane (route-row-admission.ts). */
+  async admitRouteRows(args: RouteRowAdmissionArgs): Promise<RouteRowAdmission> {
+    const registry = this.host.config(args.input.repoRoot)?.global.credential_profiles ?? [];
+    return admitRouteRows(registry, this.effectiveProfileId(args.input, args.harnessId), args);
   }
 
   /** Resolve one reviewer slot through the ordinary account-pool owner. */
@@ -396,17 +337,74 @@ export class OrchestratorCredentials {
     });
   }
 
+  /** The family-account seam of one admission pass (family-account-admission.ts):
+   * the ordinary account choice, with candidates excluded, for an unpinned lane. */
+  familyAccounts(
+    input: RunInput,
+    log: EventLog | undefined,
+    diagnosticGeneration: DiagnosticGeneration | undefined,
+    probes: AdmissionProfileProbes | undefined,
+    ledger?: BudgetLedger,
+  ): Omit<FamilyAccountAdmission, "subject"> {
+    // A `reselect` pool event judged only the accounts left after the excluded
+    // ones; when its refusal goes back to the family decision, that decision
+    // records the pool it states (`poolExhausted`), keeping this event's facts.
+    const withheld = new Map<string, Record<string, unknown>>();
+    return {
+      memberBlock: (harnessId, defaultRoute) =>
+        familyMemberBlock(() => this.host.quotaSnapshots(), harnessId, defaultRoute),
+      reselect: async (harnessId, model, defaultRoute, excluded) => {
+        if (this.effectiveProfileId(input, harnessId) !== null) return null;
+        const held: Array<Record<string, unknown>> = [];
+        const flush = () => {
+          for (const payload of held.splice(0)) log?.emit("route.account.pool_exhausted", payload);
+        };
+        const sink: AccountEventSink | undefined = log && {
+          emit: (type, payload) =>
+            type === "route.account.pool_exhausted" ? held.push(payload) : log.emit(type, payload),
+        };
+        try {
+          const profile = await this.preflightProfile(
+            input,
+            harnessId,
+            model,
+            sink,
+            defaultRoute,
+            diagnosticGeneration,
+            probes,
+            ledger,
+            excluded,
+          );
+          flush();
+          return profile;
+        } catch (error) {
+          if (!poolRefusalRows(error)) flush();
+          else if (held.length > 0) withheld.set(harnessId, held.at(-1)!);
+          throw error;
+        }
+      },
+      poolExhausted: (harnessId, verdict) =>
+        log?.emit("route.account.pool_exhausted", {
+          ...(withheld.get(harnessId) ?? { reason: "exhausted", fallback: null }),
+          harness_id: harnessId,
+          resets_at: verdict.resetsAt ?? null,
+        }),
+    };
+  }
+
   async preflightProfile(
     input: RunInput,
     harnessId: string,
     model: string | null,
-    log: EventLog | undefined,
+    log: AccountEventSink | undefined,
     defaultRoute: "local_session" | "api_key" | null,
     /** The probe mode its run's admission sampled once (readiness-probe.ts), also for a later
      * send's fresh choice: only a withheld $0 Ask's unbound pool choice reads it. */
     diagnosticGeneration?: DiagnosticGeneration,
     probes?: AdmissionProfileProbes,
     ledger?: BudgetLedger,
+    /** Accounts this lane's family request already found unable to serve it. */
+    excludedProfileIds?: ReadonlySet<string>,
   ): Promise<CredentialProfile | null> {
     const adapter = this.host.registry().get(harnessId);
     const registry = this.host.config(input.repoRoot)?.global.credential_profiles ?? [];
@@ -428,6 +426,7 @@ export class OrchestratorCredentials {
       lastService: this.host.preProgressRefusals()?.services,
       probe,
       pinnedProfile: this.resolveCredentialProfile(input, harnessId),
+      ...(excludedProfileIds ? { excludedProfileIds } : {}),
       boundProfileId: input.threadAccountBindings?.[harnessId] ?? null,
       threadId: input.threadId ?? null,
       model,

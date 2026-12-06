@@ -11,7 +11,9 @@ import { join } from "node:path";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
   RunContinuityReceipt as RunContinuityReceiptSchema,
+  isModelFamilySelector,
   type ContinuityIdentityCheck,
+  type HarnessEvent,
   type HarnessRunSpec,
   type ResumableCause,
   type RunContinuityReceipt,
@@ -268,6 +270,49 @@ export function uncertainInputFor(
   return parts.length ? parts.join("\n\n") : null;
 }
 
+/**
+ * The model a continued try's observation is compared with. A `family/<key>`
+ * selector is engine vocabulary the vendor never received: it is compared
+ * through the listed member this try's own preparation submitted, and without
+ * that receipt the comparison stays unknown (null), never a false mismatch. A
+ * native id is compared as requested, exactly as before.
+ */
+export function continuityComparedModel(
+  requested: string | null,
+  submittedNative: string | null,
+): string | null {
+  return isModelFamilySelector(requested) ? submittedNative : requested;
+}
+
+/** One try's model evidence: its request, the native id its own preparation
+ * submitted and the first observed model, as that try's events carry them. */
+export class TryModels {
+  private requested: string | null = null;
+  private submitted: string | null = null;
+  observed: string | null = null;
+  /** The listed id the per-spawn gate proved for `observed`, from the SAME
+   * event (its account catalog's exact label match); null = no proof. */
+  observedCatalogId: string | null = null;
+  begin(requested: string | null): void {
+    this.requested = requested;
+    this.submitted = null;
+    this.observed = null;
+    this.observedCatalogId = null;
+  }
+  observe(ev: HarnessEvent): void {
+    if (this.observed === null && ev.observed_model) {
+      this.observed = ev.observed_model;
+      const match = ev.observed_model_catalog_match;
+      this.observedCatalogId = match?.label === ev.observed_model ? match.id : null;
+    }
+    this.submitted ??= ev.processing?.submittedNative || null;
+  }
+  /** What the observation is compared with (`continuityComparedModel`). */
+  get compared(): string | null {
+    return continuityComparedModel(this.requested, this.submitted);
+  }
+}
+
 /** The receipt of a continued try (per-try model attestation, never borrowed). */
 export function continuityReceipt(input: {
   deps: InRunContinuityDeps;
@@ -275,6 +320,8 @@ export function continuityReceipt(input: {
   tryIndex: number;
   requestedModel: string | null;
   observedModel: string | null;
+  /** The catalog-proven id of `observedModel` (same event), compared instead of the label. */
+  observedCatalogId?: string | null;
   nativeRejected: boolean;
   identity: ContinuityIdentityCheck;
   reingestedTokens: number | null;
@@ -296,7 +343,10 @@ export function continuityReceipt(input: {
     instructions: "as_sent",
     reingestedTokens: input.reingestedTokens,
     observedModel: observed,
-    modelMismatch: requested !== null && observed !== null ? requested !== observed : null,
+    modelMismatch:
+      requested !== null && observed !== null
+        ? requested !== (input.observedCatalogId ?? observed)
+        : null,
     identityCheck: continued.carrier === "packet" ? "not_applicable" : input.identity,
     inputDelivery: continued.inputDelivery,
     ...(continued.sourceRetirement ? { sourceRetirement: continued.sourceRetirement } : {}),

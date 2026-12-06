@@ -247,6 +247,72 @@
         },
         "provenance": {
           "$ref": "#/definitions/ControlHarnessAccountCatalog/properties/models/items/properties/processing/properties/nativeModes/items/properties/id"
+        },
+        "modelFamilies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "selector": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S",
+                "description": "The value to store as the model: `family/<key>`. The engine resolves it per spawn against the running account's live list and never sends it to the vendor."
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Human name shared by every member label once its own level word is removed; null when the labels do not agree or are missing."
+              },
+              "effortLevels": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32,
+                  "pattern": "^[a-z0-9]+(?:[_-][a-z0-9]+)*$",
+                  "description": "Cross-harness reasoning-effort level as a lowercase slug (open vocabulary, mirroring the vendor contract); adapters advertise the levels they accept per model, ordered weakest to strongest by the vendor itself, and a shared normalizer passes advertised levels through, clamps inside the vendor order, places a word the vendor order lacks by the shared preference order (none < minimal < low < medium < high < xhigh < max < ultra) onto an advertised level, and refuses words neither order places."
+                },
+                "minItems": 2,
+                "description": "Levels this account lists for the family, weakest to strongest by the shared preference order (which claims no vendor support)."
+              },
+              "members": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "effort": {
+                      "$ref": "#/definitions/ControlHarnessAccountCatalog/properties/modelFamilies/items/properties/effortLevels/items"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "description": "The listed native id this level submits."
+                    }
+                  },
+                  "required": [
+                    "effort",
+                    "id"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 2,
+                "description": "One listed native id per level, in effortLevels order."
+              }
+            },
+            "required": [
+              "selector",
+              "label",
+              "effortLevels",
+              "members"
+            ],
+            "additionalProperties": false,
+            "description": "An unambiguous effort family of listed native ids with two or more levels on this account; known non-effort metadata (window, routes, modalities) agrees across members."
+          },
+          "description": "Effort families this account's LIVE list offers, published only when the request opts in with `includeModelFamilies=true` (view=accounts), and only by a harness whose effort rides the model id (Cursor, Antigravity) and supports `family/<key>` selectors; omitted otherwise, by other harnesses, by manifest-hint rows and by engines that predate selectors. Present (even empty) = the engine resolves `family/<key>` for this account."
         }
       },
       "required": [

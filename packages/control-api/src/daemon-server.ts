@@ -102,6 +102,7 @@ import {
 import { runExecutionWorkspaceRoot } from "./run-execution-root.js";
 import { bearerCredential } from "./authorization.js";
 import { assertOnlyQueryParams, singleQuery } from "./query.js";
+import { parseHarnessModelsQuery } from "./harness-models-route.js";
 import {
   parseCredentialProfilesSnapshotQuery,
   parseHarnessListQuery,
@@ -124,7 +125,6 @@ import {
   ControlApplyRequest,
   AgentCapabilityCatalog,
   ControlHarnessListResponse,
-  ControlHarnessModelsQueryResponse,
   ControlSetupJob,
   ControlSetupJobCreateRequest,
   ControlSetupJobInputRequest,
@@ -161,7 +161,6 @@ import {
   ControlThreadUpdateRequest,
   ControlThreadDetail,
   DecisionRecord,
-  Id,
   needsDecision,
   needsOperatorAttention,
   CONTROL_CAPABILITIES_HEADER,
@@ -1410,27 +1409,9 @@ export class DaemonControlApiServer {
     const harnessModelsMatch = /^\/harnesses\/([^/]+)\/models$/.exec(path);
     if (method === "GET" && harnessModelsMatch) {
       try {
-        assertOnlyQueryParams(url, ["route", "view", "credentialProfileId"]);
-        const view = singleQuery(url, "view");
-        if (view !== undefined && view !== "accounts") throw new Error("view must be accounts");
-        const profile = singleQuery(url, "credentialProfileId");
-        if (profile !== undefined && view !== "accounts")
-          throw new Error("credentialProfileId requires view=accounts");
-        const routeParam = url.searchParams.get("route");
-        if (routeParam !== null && routeParam !== "local_session" && routeParam !== "api_key") {
-          throw new Error("route must be exactly local_session or api_key");
-        }
-        return this.service(
-          res,
-          "harnessModels",
-          {
-            harnessId: decodeURIComponent(harnessModelsMatch[1] as string),
-            ...(routeParam ? { route: routeParam } : {}),
-            ...(view ? { view } : {}),
-            ...(profile !== undefined ? { credentialProfileId: Id.parse(profile) } : {}),
-          },
-          ControlHarnessModelsQueryResponse,
-        );
+        const id = decodeURIComponent(harnessModelsMatch[1] as string);
+        const query = parseHarnessModelsQuery(url, id);
+        return this.service(res, "harnessModels", query.input, query.response);
       } catch (error) {
         return this.requestError(res, error);
       }

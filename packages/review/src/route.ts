@@ -1,5 +1,6 @@
+import { supportsModelFamilySelectors } from "@claudexor/core";
 import type { ProviderFamily, RouteProof } from "@claudexor/schema";
-import { RouteProof as RouteProofSchema } from "@claudexor/schema";
+import { RouteProof as RouteProofSchema, isModelFamilySelector } from "@claudexor/schema";
 
 export interface RouteRequested {
   harness_id: string;
@@ -68,10 +69,17 @@ export function buildRouteProof(
  * but distinct requested model hints within one family must still be flagged if
  * the native CLI reports the same observed model for all of them.
  */
-export function classifyDiversity(proofs: RouteProof[]): RouteProof[] {
+export function classifyDiversity(
+  proofs: RouteProof[],
+  /** Per proof index, the model the seat actually submitted (`acceptedModelArgument`):
+   * a `family/<key>` request is compared by the member it resolved to, so a
+   * family seat and a native seat that asked for that same member are one model,
+   * not a collapse. The proofs keep their original requests. */
+  submitted: readonly (string | undefined)[] = [],
+): RouteProof[] {
   const familiesByObservedModel = new Map<string, Set<ProviderFamily>>();
   const requestedHintsByObservedModel = new Map<string, Set<string>>();
-  for (const p of proofs) {
+  for (const [index, p] of proofs.entries()) {
     if (p.status === "verified" && p.observed.model_id) {
       const families =
         familiesByObservedModel.get(p.observed.model_id) ?? new Set<ProviderFamily>();
@@ -79,7 +87,9 @@ export function classifyDiversity(proofs: RouteProof[]): RouteProof[] {
       familiesByObservedModel.set(p.observed.model_id, families);
       const requestedHints =
         requestedHintsByObservedModel.get(p.observed.model_id) ?? new Set<string>();
-      requestedHints.add(p.requested.model_hint ?? "");
+      // A selector whose member is unknown names no comparable model.
+      const hint = submitted[index] ?? p.requested.model_hint ?? "";
+      if (!isModelFamilySelector(hint)) requestedHints.add(hint);
       requestedHintsByObservedModel.set(p.observed.model_id, requestedHints);
     }
   }
@@ -92,4 +102,43 @@ export function classifyDiversity(proofs: RouteProof[]): RouteProof[] {
         (requestedHintsByObservedModel.get(observedModel)?.size ?? 0) > 1);
     return collapsed ? { ...p, status: "same_model_fallback" as const } : p;
   });
+}
+
+/**
+ * The `--model` argument a completed reviewer attempt proves was accepted: the
+ * native id its own preparation submitted, else the requested id. A
+ * `family/<key>` selector is engine vocabulary the vendor never received, so it
+ * proves nothing (undefined).
+ *
+ * The native argument is the MODEL only on a model-id effort carrier: the
+ * adapter declares `effortParameter: "--model"` (Cursor, Antigravity), so its
+ * level is a token of the submitted id. Codex submits a service tier
+ * (`service_tier=priority`) and Claude a fast-mode control
+ * (`fastMode=true`); a service control is not a model, so on those carriers
+ * only the requested id — the `--model` argument the CLI did receive —
+ * remains.
+ */
+export function acceptedModelArgument(
+  reviewer: {
+    requestedModel?: string | null;
+    adapter?: { readonly effortParameter?: string } | null;
+  },
+  spec: { processing?: { submittedNative?: string | null } | null },
+): string | undefined {
+  const native = spec.processing?.submittedNative ?? null;
+  const nativeIsModelId = supportsModelFamilySelectors(reviewer.adapter);
+  const accepted = nativeIsModelId ? (native ?? reviewer.requestedModel) : reviewer.requestedModel;
+  return accepted && !isModelFamilySelector(accepted) ? accepted : undefined;
+}
+
+/** A reviewer attempt's route model and evidence: the stream's observation,
+ * else the accepted `--model` argument as metadata. */
+export function reviewerRouteObservation(out: {
+  observedModel?: string;
+  observedSource: RouteProof["observed"]["evidence_source"];
+  acceptedModel?: string;
+}): { routeModel?: string; routeSource: RouteProof["observed"]["evidence_source"] } {
+  if (out.observedModel || !out.acceptedModel)
+    return { routeModel: out.observedModel, routeSource: out.observedSource };
+  return { routeModel: out.acceptedModel, routeSource: "metadata" };
 }

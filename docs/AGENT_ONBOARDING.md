@@ -258,8 +258,11 @@ Every mutating result carries a `runId`. The decision tree:
    `GET /v2/runs/:id` — a usage limit, a crash, a cancel, a daemon restart, a
    question for you) → continue it, never restart it: `POST /v2/runs`
    `{continueFrom: <runId>, prompt: "<what next, may be empty>"}` (MCP:
-   `claudexor_run_continue`; restate access, web, account, effort, budget, time
-   and review controls the successor must keep). The engine resumes the same
+   `claudexor_run_continue`, which takes no model; an inherited `family/<key>`
+   lane keeps its frozen selector and effort unless the request names an effort
+   for it, while an HTTP `model`/`models` replaces the whole model group; restate
+   access, web, account, a native lane's effort, budget, time and review
+   controls the successor must keep). The engine resumes the same
    vendor session when it can and briefs a new one with the evidence otherwise;
    the receipt says which.
 5. Lost the handle? `claudexor inspect <runId>`, `claudexor follow <runId>`,

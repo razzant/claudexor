@@ -41,13 +41,21 @@ describe("quotaSnapshotAvailability", () => {
       vendorAuthenticated: false,
       refreshDemandHarness: null,
       producedByRefresher: true,
+      exactModelScope: false,
     });
     expect(QUOTA_SOURCE_TRAITS.claude_api_retry).toEqual({
       snapshotMode: "full",
       vendorAuthenticated: false,
       refreshDemandHarness: null,
       producedByRefresher: false,
+      exactModelScope: false,
     });
+    // Only the source scoped to one refused run's exact id is exact.
+    expect(
+      Object.entries(QUOTA_SOURCE_TRAITS).flatMap(([source, t]) =>
+        t.exactModelScope ? [source] : [],
+      ),
+    ).toEqual(["cursor_rate_limit"]);
   });
 
   it("a model-scoped exhaustion alone keeps state available and is disclosed", () => {
@@ -138,6 +146,26 @@ describe("quotaSnapshotAvailability", () => {
     const other = quotaSnapshotAvailability({ constraints }, { now: NOW, model: "gpt-5.6-sol" });
     expect(other.state).toBe("available");
     expect(other.model_scoped_exhaustions).toHaveLength(1);
+  });
+
+  it("two listed level variants are never aliases: High and High-Fast windows stay apart", () => {
+    const cooling = (models: string[]) => [
+      constraint({
+        id: `cooldown:model:${models}`,
+        applies_to_models: models,
+        cooldown_until: FUTURE,
+      }),
+    ];
+    const state = (models: string[], model: string) =>
+      quotaSnapshotAvailability({ constraints: cooling(models) }, { now: NOW, model }).state;
+    // A Cursor family member's window, either direction, and a sibling level.
+    expect(state(["grok-4.7-high-fast"], "grok-4.7-high")).toBe("available");
+    expect(state(["grok-4.7-high"], "grok-4.7-high-fast")).toBe("available");
+    expect(state(["grok-4.7-high"], "grok-4.7-low")).toBe("available");
+    // The member itself, any case, stays blocked.
+    expect(state(["grok-4.7-high"], "GROK-4.7-HIGH")).toBe("cooldown");
+    // An id without its own level keeps the declared alias containment.
+    expect(state(["grok-4.7"], "grok-4.7-high")).toBe("cooldown");
   });
 
   it("a scoped spent window with an unknown reset is disclosed but never blocks", () => {

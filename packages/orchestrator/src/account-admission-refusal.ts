@@ -140,20 +140,28 @@ export function poolExhaustionCandidates(
         ) ?? (vendor?.outcome === "revoked" ? { code: "auth_revoked" } : null);
       // Label precedence mirrors PR-A's rotationExhaustionCandidates: a
       // not-ready row is not a POOL MEMBER, so its windows never join the
-      // earliest-reset fold (an unready row's reset promises no reopen).
+      // earliest-reset fold (an unready row's reset promises no reopen). A row
+      // outside a non-empty rotation list is never probed, so it is labelled as
+      // such, not as unready; the thread's bound row keeps its own verdict.
+      const outsidePolicy =
+        policy.rotation_eligible.length > 0 &&
+        !policy.rotation_eligible.includes(row.profile_id) &&
+        row.profile_id !== ctx.boundProfileId;
       const rejected = ctx.excludedProfileIds?.has(row.profile_id)
         ? "model_incompatible"
         : !row.enabled
           ? "disabled"
-          : dead
-            ? "credential_unusable"
-            : !ready.has(row.profile_id)
-              ? "not_ready"
-              : breach
-                ? "headroom_exceeded"
-                : block
-                  ? "cooldown"
-                  : "not_selected";
+          : outsidePolicy
+            ? "not_in_rotation_policy"
+            : dead
+              ? "credential_unusable"
+              : !ready.has(row.profile_id)
+                ? "not_ready"
+                : breach
+                  ? "headroom_exceeded"
+                  : block
+                    ? "cooldown"
+                    : "not_selected";
       return {
         profile_id: row.profile_id,
         rejected,

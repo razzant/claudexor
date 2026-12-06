@@ -16,9 +16,17 @@ import { describe, expect, it } from "vitest";
 import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
 import { claudexorOwnedRoot } from "@claudexor/util";
 import type { CliRunLoopOptions } from "@claudexor/core";
-import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
+import {
+  HarnessRunSpec,
+  quotaSnapshotAvailability,
+  type HarnessEvent,
+  type QuotaSnapshot,
+} from "@claudexor/schema";
 import { QuotaRegistry } from "./quota-registry.js";
+import { reactiveCooldownSnapshot } from "./quota-registry-support.js";
 import { createCursorAdapter } from "../../harness-cursor/src/index.js";
+// The router's reader of the same constraint (cross-package, like the adapter above).
+import { quotaConstraintAppliesToModel } from "../../budget/src/quota-model-scope.js";
 
 const INCIDENT =
   "ActionRequiredError: You've hit your usage limit. " +
@@ -28,7 +36,9 @@ function withRegistry(fn: (registry: QuotaRegistry) => void): void {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "cursor-route-ingest-")));
   const journal = new DurableJournal({ rootDir: root, partition: "global" });
   try {
-    fn(new QuotaRegistry(journal));
+    // Read before the incident's own reset day (9/12/2026, its cooldown end):
+    // a registry on today's clock rightly retires that ended cooldown.
+    fn(new QuotaRegistry(journal, [], () => new Date("2026-09-01T00:00:00.000Z")));
   } finally {
     journal.close();
     rmSync(root, { recursive: true, force: true });
@@ -38,6 +48,7 @@ function withRegistry(fn: (registry: QuotaRegistry) => void): void {
 /** Run the real adapter over an injected run loop and collect its events. */
 async function adapterEvents(
   replay: (opts: CliRunLoopOptions) => AsyncGenerator<HarnessEvent>,
+  model = "gemini-3.7-flash-high",
 ): Promise<HarnessEvent[]> {
   const adapter = createCursorAdapter({
     nativeAuthOk: async () => ({ kind: "authenticated" }) as const,
@@ -49,7 +60,7 @@ async function adapterEvents(
     intent: "implement",
     cwd: "/tmp",
     prompt: "x",
-    model_hint: "gemini-3.7-flash-high",
+    model_hint: model,
     auth_preference: "subscription",
     // Unified account model (D-U3): every native cursor identity is a registry
     // row — a profile-less subscription run has nothing routable, so the
@@ -126,5 +137,148 @@ describe("cursor rate-limit ingestion with adapter-real events (route stamping)"
       expect(cooldown).toBeTruthy();
       expect(cooldown?.subject.credential_route).toBe("vendor_native");
     });
+  });
+});
+
+describe("per-member Cursor cooldowns: producer, registry and both readers (W2 item 4)", () => {
+  const limitedOn = (model: string) =>
+    adapterEvents(async function* (opts) {
+      const event = opts.parseStderrFailure?.(INCIDENT, opts.spec.session_id);
+      if (event) yield event;
+    }, model);
+
+  it("High's and Low's limits on one account both survive; High-Fast and Medium stay healthy", async () => {
+    const high = await limitedOn("grok-4.7-high");
+    const low = await limitedOn("grok-4.7-low");
+    expect(high[0]?.rate_limit?.applies_to_models).toEqual(["grok-4.7-high"]);
+    withRegistry((registry) => {
+      for (const event of [...high, ...low]) registry.ingest("cursor", event);
+      const snapshot = registry
+        .read()
+        .snapshots.find((candidate) => candidate.source === "cursor_rate_limit");
+      const cooling = (snapshot?.constraints ?? []).filter((c) => c.cooldown_until !== null);
+      // Low's later limit did not replace High's: one constraint per member scope.
+      expect(cooling.map((c) => c.applies_to_models)).toEqual(
+        expect.arrayContaining([["grok-4.7-high"], ["grok-4.7-low"]]),
+      );
+      expect(new Set(cooling.map((c) => c.id)).size).toBe(cooling.length);
+      const verdict = (model: string) => ({
+        // Read before the incident's own reset day (9/12/2026, its cooldown_until).
+        accounts: quotaSnapshotAvailability(snapshot!, { model, now: new Date("2026-09-01") })
+          .state,
+        router: cooling.some((c) => quotaConstraintAppliesToModel(c, model)),
+      });
+      expect(verdict("grok-4.7-high")).toEqual({ accounts: "cooldown", router: true });
+      expect(verdict("grok-4.7-low")).toEqual({ accounts: "cooldown", router: true });
+      // A different listed variant at the same level, and a healthy sibling.
+      expect(verdict("grok-4.7-high-fast")).toEqual({ accounts: "available", router: false });
+      expect(verdict("grok-4.7-medium")).toEqual({ accounts: "available", router: false });
+    });
+  });
+});
+
+describe("an expired member cooldown leaves the renewed Cursor snapshot (reactive scoped expiry)", () => {
+  const T0 = Date.parse("2026-09-01T00:00:00.000Z");
+  const at = (minutes: number) => new Date(T0 + minutes * 60_000);
+  const limit = (
+    minutes: number,
+    rateLimit: NonNullable<HarnessEvent["rate_limit"]>,
+  ): HarnessEvent =>
+    ({
+      type: "status",
+      ts: at(minutes).toISOString(),
+      session_id: "ses",
+      credential_profile_id: "a",
+      rate_limit: rateLimit,
+    }) as HarnessEvent;
+  const member = (model: string) => ({
+    resets_at: null,
+    retry_delay_ms: null,
+    applies_to_models: [model],
+  });
+  const ingest = (events: Array<[number, HarnessEvent]>) => {
+    let current: QuotaSnapshot[] = [];
+    for (const [minutes, event] of events)
+      current = [
+        reactiveCooldownSnapshot(
+          {
+            harness: "cursor",
+            credentialRoute: "vendor_native",
+            event,
+            source: "cursor_rate_limit",
+            current,
+          },
+          at(minutes),
+        ),
+      ];
+    return current[0]!.constraints;
+  };
+
+  it("High's computed cooldown ended: Low's later limit renews the snapshot without it", () => {
+    // Cursor names no reset: the registry's bounded cooldown (5 min) is High's only end.
+    const kept = ingest([
+      [0, limit(0, member("grok-4.7-high"))],
+      [10, limit(10, member("grok-4.7-low"))],
+    ]);
+    expect(kept.map((c) => c.applies_to_models)).toEqual([["grok-4.7-low"]]);
+  });
+
+  it("a still-active sibling, a live cooldown past its reset and an unknown reopening are kept", () => {
+    const kept = ingest([
+      [0, limit(0, member("grok-4.7-high"))],
+      [0, limit(0, { ...member("grok-4.7-medium"), reopening: "unknown" })],
+      [1, limit(1, { ...member("grok-4.7-xhigh"), retry_delay_ms: 60 * 60_000 })],
+      [2, limit(2, member("grok-4.7-low"))],
+      [20, limit(20, { ...member("grok-4.7-max"), resets_at: at(21).toISOString() })],
+    ]);
+    // High (ended at 5) is gone; xhigh's hour and max's own reset are live; the
+    // refusal with no reopening keeps its evidence; Low (ended at 7) is gone.
+    expect(kept.map((c) => c.id).sort()).toEqual(
+      [
+        "cooldown:model:grok-4.7-max",
+        "cooldown:model:grok-4.7-xhigh",
+        "cooldown:reopening_unknown",
+      ].sort(),
+    );
+  });
+
+  it("a passed reset never ends a cooldown whose own end is still ahead", () => {
+    const kept = ingest([
+      [0, limit(0, member("grok-4.7-high"))],
+      [10, limit(10, member("grok-4.7-low"))],
+    ]);
+    const live = {
+      id: "cooldown:model:grok-4.7-xhigh",
+      label: "Cooldown",
+      applies_to_models: ["grok-4.7-xhigh"],
+      used_ratio: null,
+      window_seconds: null,
+      resets_at: at(5).toISOString(),
+      cooldown_until: at(30).toISOString(),
+    };
+    const renewed = reactiveCooldownSnapshot(
+      {
+        harness: "cursor",
+        credentialRoute: "vendor_native",
+        event: limit(12, member("grok-4.7-medium")),
+        source: "cursor_rate_limit",
+        current: [
+          {
+            subject: {
+              harness: "cursor",
+              credential_route: "vendor_native",
+              plan_label: null,
+              subject_id: "a",
+            },
+            source: "cursor_rate_limit",
+            observed_at: at(10).toISOString(),
+            freshness: "fresh",
+            constraints: [...kept, live],
+          } as QuotaSnapshot,
+        ],
+      },
+      at(12),
+    );
+    expect(renewed.constraints.map((c) => c.id)).toContain(live.id);
   });
 });

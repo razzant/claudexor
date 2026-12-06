@@ -2,6 +2,7 @@ import { HarnessProgramIdentity } from "./harness-program.js";
 import { z } from "zod/v3";
 import { Id, IsoTimestamp, NonBlankString } from "./primitives.js";
 import { HarnessModel, ModelRoutingVariants } from "./harness-model.js";
+import { HarnessModelFamily } from "./model-family.js";
 import { AccountCatalogAvailability } from "./model-operation.js";
 import { ControlProblem } from "./problem.js";
 
@@ -55,6 +56,12 @@ export const ControlHarnessAccountCatalog = ControlHarnessModelsResponse.omit({
       "Original account catalog observation, or null for manifest hints whose observation time is unknown.",
     ),
     provenance: NonBlankString,
+    modelFamilies: z
+      .array(HarnessModelFamily)
+      .optional()
+      .describe(
+        "Effort families this account's LIVE list offers, published only when the request opts in with `includeModelFamilies=true` (view=accounts), and only by a harness whose effort rides the model id (Cursor, Antigravity) and supports `family/<key>` selectors; omitted otherwise, by other harnesses, by manifest-hint rows and by engines that predate selectors. Present (even empty) = the engine resolves `family/<key>` for this account.",
+      ),
   })
   .strict();
 export type ControlHarnessAccountCatalog = z.infer<typeof ControlHarnessAccountCatalog>;

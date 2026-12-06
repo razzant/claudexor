@@ -1,5 +1,7 @@
 import {
   hasModelInventoryForRoute,
+  listModelFamilies,
+  supportsModelFamilySelectors,
   modelCatalogFailureRetryable,
   modelCatalogFailureText,
   readModelCatalog,
@@ -127,6 +129,8 @@ export type HarnessModelTruth = {
   catalogRead?: boolean;
   routingVariants?: readonly ModelRoutingVariant[];
   refusedVariants?: readonly RefusedModelVariant[];
+  /** The harness resolves `family/<key>` selectors instead of forwarding them. */
+  familySelectors?: boolean;
 };
 
 /** The control-API face of a failed read; the typed cause stays in context. */
@@ -165,6 +169,7 @@ export async function harnessModelTruth(
   const adapter = buildRegistry({ includeFakes }).get(harnessId);
   if (!adapter) return { response: none, absence: "authoritative" };
   const manifest = await adapter.discover();
+  const families = supportsModelFamilySelectors(adapter) ? { familySelectors: true } : {};
   const absence = manifest.capabilities.model_inventory_absence ?? "authoritative";
   const routingVariants = manifest.capabilities.model_routing_variants ?? [];
   const refusedVariants = manifest.capabilities.model_refused_variants ?? [];
@@ -194,6 +199,7 @@ export async function harnessModelTruth(
       return {
         response: { ...response, problem },
         absence,
+        ...families,
         failure: read.failure,
         refusedVariants,
       };
@@ -205,7 +211,7 @@ export async function harnessModelTruth(
     // A harness whose subscription accounts are all named rows has no account
     // for this profile-less query, so an empty answer read no catalog (INV-104).
     if (rows.length === 0 && route !== "api_key" && !harnessHasDefaultCredentialStore(harnessId))
-      return { response: none, absence };
+      return { response: none, absence, ...families };
     const hintsOnly = answeredOnlyHints(rows);
     return {
       response: {
@@ -217,6 +223,7 @@ export async function harnessModelTruth(
         ...declared,
       },
       absence,
+      ...families,
       catalogRead: !read.failSoft,
       routingVariants,
       refusedVariants,
@@ -227,7 +234,7 @@ export async function harnessModelTruth(
     // is every-route; an annotated entry must include the requested route.
     typeof entry === "string" ? true : route === undefined || entry.routes.includes(route),
   );
-  if (known.length === 0) return { response: none, absence };
+  if (known.length === 0) return { response: none, absence, ...families };
   return {
     response: {
       harnessId,
@@ -242,6 +249,7 @@ export async function harnessModelTruth(
       ...declared,
     },
     absence,
+    ...families,
     routingVariants,
     refusedVariants,
   };
@@ -276,7 +284,10 @@ export async function harnessModels(
 export function checkHarnessModelTruth(truth: HarnessModelTruth, model: string): ModelCheck {
   const refusedVariants = truth.refusedVariants ?? [];
   if (truth.failure)
-    return validateModelOnUnreadCatalog(model, truth.failure, truth.absence, { refusedVariants });
+    return validateModelOnUnreadCatalog(model, truth.failure, truth.absence, {
+      refusedVariants,
+      familySelectors: truth.familySelectors === true,
+    });
   return validateModel(
     model,
     truth.response.models.map((entry) => entry.id),
@@ -286,6 +297,7 @@ export function checkHarnessModelTruth(truth: HarnessModelTruth, model: string):
       catalogRead: truth.catalogRead === true,
       routingVariants: truth.routingVariants ?? [],
       refusedVariants,
+      familySelectors: truth.familySelectors === true,
     },
   );
 }
@@ -374,6 +386,10 @@ export async function harnessAccountModels(
           // models() may reuse a provider-owned cache and carries no observation receipt.
           observedAt: null,
           provenance: hintsOnly ? "manifest" : "adapter_models",
+          // Selectors resolve from live rows only, so hint rows publish none.
+          ...(supportsModelFamilySelectors(adapter) && !hintsOnly
+            ? { modelFamilies: listModelFamilies(models) }
+            : {}),
         };
       }
       const known = manifest.capabilities.known_models.filter(

@@ -61,6 +61,10 @@ export interface ReviewerOutput {
   observedModel?: string;
   observedCredentialProfileId?: string;
   observedSource: RouteProof["observed"]["evidence_source"];
+  /** The `--model` argument THIS completed attempt proves was accepted (its
+   * prepared native id, else the requested id; never a `family/<key>`
+   * selector); route metadata, never an observation. */
+  acceptedModel?: string;
   costUsd: number;
   costEstimated: boolean;
   cashUsd: number;

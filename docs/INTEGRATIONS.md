@@ -99,7 +99,18 @@ same word selects the listed variant of the requested model's family from the
 running account's inventory: read the requested id from the model hint, the
 final id from the processing receipt's `submittedNative`, and the level from
 the effort receipt (`parameter: --model`); an id that cannot be placed stays
-unchanged with an `omitted` receipt. The
+unchanged with an `omitted` receipt. To choose the family and the level
+separately, store the model `family/<key>` with an effort: each spawn resolves
+it to the member its account lists or refuses with `model_selection_required`.
+A bare `continueFrom` successor keeps each family lane's frozen selector and
+effective effort, even when Settings chose them and has changed since, unless the
+caller sends `effort` or an `efforts` entry for that lane. A `model` or `models` in
+the request replaces the whole inherited model group: no lane keeps a frozen selector
+or level then. The MCP `claudexor_run_continue` takes no model.
+`GET /v2/harnesses/:id/models` with `view=accounts&includeModelFamilies=true`
+lists `accounts[].catalog.modelFamilies` (`selector`, `label`, `effortLevels`,
+`members[{effort, id}]`); without the flag the account view keeps its earlier
+strict shape, and the flag without `view=accounts` is a 400. The
 [effort contract](ARCHITECTURE.md#4-routing) specifies existing result/artifact
 locations, omission versus explicit `none`, and independent provider observation.
 Raw model clients discover `captureEffortEvidence` (and, the same way,
@@ -1788,7 +1799,8 @@ change `strictModel` or the lifetime; an explicit `strictModel: false` on a raw 
 successor opts out. Another lifetime, Default included, needs a new run. Every other control takes its ordinary
 new-run default, not the predecessor's value, unless restated: `access`, `web`
 or `externalContextPolicy`, `credentialProfileId`, `effort` and `efforts` (an
-`efforts` entry wins for its harness), `paidBudget`, `maxSeconds` and
+`efforts` entry wins for its harness; an inherited `family/<key>` lane keeps its
+frozen selector and level per lane), `paidBudget`, `maxSeconds` and
 `timeLimitMode`, `review`, `reviewerPanel`, `reviewerModels`,
 `reviewerEfforts`, and `continueCarrier` (`auto` or `packet`). A successor of a
 `readonly` Agent run therefore resolves the project's default access, normally

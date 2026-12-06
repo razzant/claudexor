@@ -16,7 +16,11 @@ import { basename, dirname, join } from "node:path";
 import { getDefaultHighWaterMark } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { reviewUsageCostSettlement } from "@claudexor/budget";
-import { credentialProfileUnpinned, type HarnessAdapter } from "@claudexor/core";
+import {
+  credentialProfileUnpinned,
+  selectModelFamilyVariant,
+  type HarnessAdapter,
+} from "@claudexor/core";
 import type { CredentialProfile, ProviderFamily } from "@claudexor/schema";
 import { orderedAppender } from "@claudexor/util";
 import {
@@ -39,9 +43,19 @@ import {
 import { buildTestCommandGrant, gatesPassed, runGate } from "./gates.js";
 import { ReadinessLedger, failureSignature } from "./readiness.js";
 import { revalidateFindings } from "./revalidate.js";
-import { type ReviewerProgressEvent, type ReviewerSpec, reviewCandidate } from "./reviewEngine.js";
+import {
+  type ReviewCandidateResult,
+  type ReviewerProgressEvent,
+  type ReviewerSpec,
+  reviewCandidate,
+} from "./reviewEngine.js";
 import { SEALED_REVIEW_OUTPUT_SCHEMA } from "./reviewPrompt.js";
-import { buildRouteProof, classifyDiversity } from "./route.js";
+import {
+  acceptedModelArgument,
+  buildRouteProof,
+  classifyDiversity,
+  reviewerRouteObservation,
+} from "./route.js";
 import { rmSync as __rmSyncReap } from "node:fs";
 import { afterAll as __afterAllReap } from "vitest";
 
@@ -5036,5 +5050,375 @@ describe("reviewer files on the ordered appender (#688)", () => {
       .filter(Boolean);
     expect(stream).toHaveLength(11);
     expect(readFileSync(transcriptPath, "utf8")).toBe(`${messages.join("\n")}\n[]\n`);
+  });
+});
+
+describe("reviewer dispatch resolves a family/<key> selector through the same engine resolver", () => {
+  const LISTED = ["grok-4.7-low", "grok-4.7-high", "grok-4.7-xhigh", "grok-4.7-high-fast"].map(
+    (id) => ({ id, label: null, context_window: null, routes: null, origin: "live" as const }),
+  );
+  function familyReviewer(sent: string[], observe = true): HarnessAdapter {
+    return {
+      id: "family-reviewer",
+      effortParameter: "--model",
+      async discover() {
+        return readerManifest("family-reviewer");
+      },
+      async doctor() {
+        throw new Error("not used");
+      },
+      async prepareProcessing(spec) {
+        const level = selectModelFamilyVariant(spec.effort, spec.model ?? "", LISTED);
+        return {
+          model: level.model,
+          receipt: {
+            requested: null,
+            submitted: null,
+            submittedNative: level.model,
+            observed: "unknown",
+            observedNative: [],
+            reason: null,
+            source: "fixture_account_inventory",
+          },
+          costBasis: { nativeMode: level.model, kind: "unknown", source: "fixture" },
+          effort: level.effort,
+        };
+      },
+      async *run(spec) {
+        sent.push(spec.processing?.submittedNative ?? spec.model_hint ?? "");
+        const ts = new Date().toISOString();
+        yield {
+          type: "started",
+          session_id: spec.session_id,
+          ts,
+          ...(observe ? { observed_model: "grok-4.7-xhigh" } : {}),
+        };
+        yield { type: "message", session_id: spec.session_id, ts, text: "[]" };
+        yield { type: "completed", session_id: spec.session_id, ts };
+      },
+    };
+  }
+
+  it.each([
+    ["family/grok-4.7", "max", ["grok-4.7-xhigh"], null],
+    ["family/grok-9", "max", [], "refused before the task was sent"],
+  ] as const)("%s + %s", async (model, effort, expectedSent, refusal) => {
+    const { cwd, evidenceDir } = makeReviewWorkspace("claudexor-review-family-");
+    const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-family-artifacts-"));
+    initGitFixture(cwd);
+    const sent: string[] = [];
+    try {
+      const outcome = await reviewCandidate({
+        candidateLabel: "Family candidate",
+        diff: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        evidenceDir,
+        artifactsDir,
+        cwd,
+        reviewers: [
+          {
+            adapter: familyReviewer(sent),
+            providerFamily: "cursor",
+            requestedModel: model,
+            requestedEffort: effort,
+          },
+        ],
+      }).catch((error: unknown) => error);
+      expect(sent).toEqual(expectedSent);
+      const metadata = JSON.parse(
+        readFileSync(join(artifactsDir, "01-family-reviewer", "metadata.json"), "utf8"),
+      ) as Record<string, unknown>;
+      expect(metadata["requested_model"]).toBe(model);
+      if (refusal) {
+        expect(metadata["status"]).toBe("failed");
+        expect(String(metadata["error"])).toContain(refusal);
+      } else {
+        expect(outcome).not.toBeInstanceOf(Error);
+        expect(metadata["effort_resolution"]).toMatchObject({
+          requested: "max",
+          submitted: "xhigh",
+          resolution: "downward",
+          parameter: "--model",
+        });
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(artifactsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("without an observed model the proof names the submitted member, never the selector", async () => {
+    const { cwd, evidenceDir } = makeReviewWorkspace("claudexor-review-family-proof-");
+    const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-family-proof-artifacts-"));
+    initGitFixture(cwd);
+    const sent: string[] = [];
+    try {
+      const outcome = await reviewCandidate({
+        candidateLabel: "Family candidate",
+        diff: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        evidenceDir,
+        artifactsDir,
+        cwd,
+        reviewers: [
+          {
+            adapter: familyReviewer(sent, false),
+            providerFamily: "cursor",
+            requestedModel: "family/grok-4.7",
+            requestedEffort: "low",
+          },
+        ],
+      });
+      expect(sent).toEqual(["grok-4.7-low"]);
+      expect(outcome.routeProofs).toHaveLength(1);
+      // The selector stays the request; the accepted argument is the member sent.
+      expect(outcome.routeProofs[0]).toMatchObject({
+        requested: { model_hint: "family/grok-4.7" },
+        observed: { model_id: "grok-4.7-low", evidence_source: "metadata" },
+        status: "accepted_model_arg",
+      });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(artifactsDir, { recursive: true, force: true });
+    }
+  });
+});
+
+/** One reviewer whose preparation submits the given native argument. */
+function processingReviewer(options: {
+  id: string;
+  family: ProviderFamily;
+  effortParameter?: string;
+  submittedNative: string | null;
+  model?: string | null;
+  /** The model the stream reports, when the fixture reports one. */
+  observed?: string;
+}): { spec: ReviewerSpec; sent: string[] } {
+  const sent: string[] = [];
+  const adapter: HarnessAdapter = {
+    id: options.id,
+    ...(options.effortParameter ? { effortParameter: options.effortParameter } : {}),
+    async discover() {
+      return readerManifest(options.id);
+    },
+    async doctor() {
+      throw new Error("not used");
+    },
+    async prepareProcessing(spec) {
+      return {
+        model: options.model ?? spec.model,
+        receipt: {
+          requested: null,
+          submitted: null,
+          submittedNative: options.submittedNative,
+          observed: "unknown" as const,
+          observedNative: [],
+          reason: null,
+          source: "fixture_processing",
+        },
+        costBasis: {
+          nativeMode: options.submittedNative,
+          kind: "unknown" as const,
+          source: "fixture",
+        },
+      };
+    },
+    async *run(spec) {
+      sent.push(spec.processing?.submittedNative ?? spec.model_hint ?? "");
+      const ts = new Date().toISOString();
+      yield {
+        type: "started",
+        session_id: spec.session_id,
+        ts,
+        ...(options.observed ? { observed_model: options.observed } : {}),
+      };
+      yield { type: "message", session_id: spec.session_id, ts, text: "[]" };
+      yield { type: "completed", session_id: spec.session_id, ts };
+    },
+  };
+  return { spec: { adapter, providerFamily: options.family }, sent };
+}
+
+async function reviewWithProcessing(reviewerSpec: ReviewerSpec): Promise<ReviewCandidateResult> {
+  const { cwd, evidenceDir } = makeReviewWorkspace("claudexor-review-identity-");
+  const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-identity-artifacts-"));
+  return reviewCandidate({
+    candidateLabel: "Identity candidate",
+    diff: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+    evidenceDir,
+    artifactsDir,
+    cwd,
+    reviewers: [reviewerSpec],
+  });
+}
+
+/**
+ * The accepted `--model` argument of a reviewer attempt. A native processing
+ * argument is the MODEL only on a model-id effort carrier (the adapter
+ * declares `effortParameter: "--model"`): Codex submits a service tier and
+ * Claude a fast-mode control, and neither is a model id.
+ */
+describe("acceptedModelArgument", () => {
+  it("takes the native id of a model-id effort carrier as the model", () => {
+    expect(
+      acceptedModelArgument(
+        { requestedModel: "grok-4.7", adapter: { effortParameter: "--model" } },
+        { processing: { submittedNative: "grok-4.7-low" } },
+      ),
+    ).toBe("grok-4.7-low");
+  });
+
+  it("never takes a service tier as the model", () => {
+    expect(
+      acceptedModelArgument(
+        { requestedModel: "gpt-5.6-sol", adapter: { effortParameter: "model_reasoning_effort" } },
+        { processing: { submittedNative: "priority" } },
+      ),
+    ).toBe("gpt-5.6-sol");
+  });
+
+  it("never takes a fast-mode control as the model", () => {
+    expect(
+      acceptedModelArgument(
+        { requestedModel: "claude-sonnet-5-5", adapter: { effortParameter: "--effort" } },
+        { processing: { submittedNative: "fastMode=true" } },
+      ),
+    ).toBe("claude-sonnet-5-5");
+  });
+
+  it("proves nothing when only a selector was requested", () => {
+    expect(
+      acceptedModelArgument(
+        { requestedModel: "family/grok-4.7", adapter: { effortParameter: "--model" } },
+        { processing: { submittedNative: null } },
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe("reviewerRouteObservation", () => {
+  it("keeps the stream's observed model over the accepted argument", () => {
+    expect(
+      reviewerRouteObservation({
+        observedModel: "grok-4.7-xhigh",
+        observedSource: "stream_event",
+        acceptedModel: "grok-4.7-low",
+      }),
+    ).toEqual({ routeModel: "grok-4.7-xhigh", routeSource: "stream_event" });
+  });
+
+  it("names the accepted argument as metadata only when nothing was observed", () => {
+    expect(
+      reviewerRouteObservation({ observedSource: "unavailable", acceptedModel: "grok-4.7-low" }),
+    ).toEqual({ routeModel: "grok-4.7-low", routeSource: "metadata" });
+    expect(reviewerRouteObservation({ observedSource: "unavailable" })).toEqual({
+      routeModel: undefined,
+      routeSource: "unavailable",
+    });
+  });
+});
+
+describe("the review outcome path", () => {
+  it("names the requested model, not the codex service tier", async () => {
+    const { spec, sent } = processingReviewer({
+      id: "codex-tier-reviewer",
+      family: "openai",
+      effortParameter: "model_reasoning_effort",
+      submittedNative: "priority",
+    });
+    spec.requestedModel = "gpt-5.6-sol";
+    const outcome = await reviewWithProcessing(spec);
+    expect(sent).toEqual(["priority"]);
+    expect(outcome.routeProofs).toHaveLength(1);
+    expect(outcome.routeProofs[0]).toMatchObject({
+      requested: { model_hint: "gpt-5.6-sol" },
+      observed: { model_id: "gpt-5.6-sol", evidence_source: "metadata" },
+      status: "accepted_model_arg",
+    });
+  });
+
+  it("names the requested model, not the claude fast-mode control", async () => {
+    const { spec, sent } = processingReviewer({
+      id: "claude-control-reviewer",
+      family: "anthropic",
+      effortParameter: "--effort",
+      submittedNative: "fastMode=true",
+    });
+    spec.requestedModel = "claude-sonnet-5-5";
+    const outcome = await reviewWithProcessing(spec);
+    expect(sent).toEqual(["fastMode=true"]);
+    expect(outcome.routeProofs).toHaveLength(1);
+    expect(outcome.routeProofs[0]).toMatchObject({
+      requested: { model_hint: "claude-sonnet-5-5" },
+      observed: { model_id: "claude-sonnet-5-5", evidence_source: "metadata" },
+      status: "accepted_model_arg",
+    });
+  });
+});
+
+describe("classifyDiversity with submitted members", () => {
+  // A family seat and a native seat that both ran the member `grok-4.7-low`.
+  const proofs = () => [
+    buildRouteProof(
+      { harness_id: "cursor", provider_family: "cursor", model_hint: "family/grok-4.7" },
+      { model_id: "grok-4.7-low", evidence_source: "stream_event" },
+    ),
+    buildRouteProof(
+      { harness_id: "cursor", provider_family: "cursor", model_hint: "grok-4.7-low" },
+      { model_id: "grok-4.7-low", evidence_source: "stream_event" },
+    ),
+  ];
+  it("compares a family seat by the member it submitted, keeping the request", () => {
+    const classified = classifyDiversity(proofs(), ["grok-4.7-low", "grok-4.7-low"]);
+    expect(classified.map((p) => p.status)).toEqual(["verified", "verified"]);
+    expect(classified[0]!.requested.model_hint).toBe("family/grok-4.7");
+  });
+  it("names no comparable model for a selector whose member is unknown", () => {
+    expect(classifyDiversity(proofs()).map((p) => p.status)).toEqual(["verified", "verified"]);
+  });
+  it("still flags distinct submitted members that collapse to one observed model", () => {
+    expect(
+      classifyDiversity(proofs(), ["grok-4.7-high", "grok-4.7-low"]).map((p) => p.status),
+    ).toEqual(["same_model_fallback", "same_model_fallback"]);
+  });
+
+  it("the review outcome compares each seat by the member it actually submitted", async () => {
+    // Two Cursor seats (one provider family): only their models can collapse.
+    const review = async (seats: Array<[string, string, string]>) => {
+      const { cwd, evidenceDir } = makeReviewWorkspace("claudexor-review-diversity-");
+      return reviewCandidate({
+        candidateLabel: "Diversity candidate",
+        diff: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        evidenceDir,
+        artifactsDir: reapMk(join(tmpdir(), "claudexor-review-diversity-artifacts-")),
+        cwd,
+        reviewers: seats.map(([id, requestedModel, submitted]) => ({
+          ...processingReviewer({
+            id,
+            family: "cursor",
+            effortParameter: "--model",
+            submittedNative: submitted,
+            model: submitted,
+            // Both streams report the first seat's member.
+            observed: seats[0]![2],
+          }).spec,
+          requestedModel,
+        })),
+      });
+    };
+    // A family seat that submitted High and a native High seat: one model, healthy.
+    const same = await review([
+      ["rev-a", "family/grok-4.7", "grok-4.7-high"],
+      ["rev-b", "grok-4.7-high", "grok-4.7-high"],
+    ]);
+    expect(same.routeProofs.map((p) => p.status)).toEqual(["verified", "verified"]);
+    expect(same.routeProofs[0]!.requested.model_hint).toBe("family/grok-4.7");
+    // A family seat that submitted High and a native Low seat, one observed model: a collapse.
+    const collapsed = await review([
+      ["rev-a", "family/grok-4.7", "grok-4.7-high"],
+      ["rev-b", "grok-4.7-low", "grok-4.7-low"],
+    ]);
+    expect(collapsed.routeProofs.map((p) => p.status)).toEqual([
+      "same_model_fallback",
+      "same_model_fallback",
+    ]);
   });
 });

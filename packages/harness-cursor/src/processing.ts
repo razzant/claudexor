@@ -1,12 +1,23 @@
-import { selectEffortVariant, type HarnessAdapter, type HarnessModelSpec } from "@claudexor/core";
+import {
+  ModelFamilyUnresolvedError,
+  abortSignalFromSpec,
+  assertSendableNativeModel,
+  selectEffortVariant,
+  assertFamilyEffortPlaceable,
+  selectModelFamilyVariant,
+  type HarnessAdapter,
+  type HarnessModelSpec,
+} from "@claudexor/core";
 import type { HarnessRunSpec, HarnessEvent } from "@claudexor/schema";
+import { nowIso } from "@claudexor/util";
 import type { CursorModelLister, CursorEnvMap } from "./models.js";
 import type { CursorEventParser } from "./parse.js";
-import type {
-  HarnessModel,
-  ProcessingCostBasis,
-  ProcessingPreference,
-  ProcessingReceipt,
+import {
+  isModelFamilySelector,
+  type HarnessModel,
+  type ProcessingCostBasis,
+  type ProcessingPreference,
+  type ProcessingReceipt,
 } from "@claudexor/schema";
 
 /** Only a pair actually listed by this account authorizes a same-effort variant. */
@@ -41,7 +52,9 @@ export function cursorProcessingModels(models: HarnessModel[]): HarnessModel[] {
  * fast/standard). The existing fast/standard pair and the paid policy then run
  * on that selected id exactly as before. `model`, `receipt.submittedNative`
  * and the `--model` argument are the same value; `effort` is the receipt of the
- * level choice (`parameter: --model`).
+ * level choice (`parameter: --model`). A `family/<key>` selector picks a LISTED
+ * member (never the bare key, which may mean Fast or saved parameters) or
+ * throws before the task is sent, and its fast pair may not change a known window.
  */
 export function prepareCursorProcessing(
   preference: ProcessingPreference | undefined,
@@ -50,12 +63,16 @@ export function prepareCursorProcessing(
   allowPaid = true,
   effort: string | null = null,
 ) {
-  const level = selectEffortVariant(
-    effort,
-    requestedModel,
-    models.map((item) => item.id),
-    "the account's `cursor-agent --list-models` answer was empty",
-  );
+  const empty = "the account's `cursor-agent --list-models` answer was empty";
+  const family = isModelFamilySelector(requestedModel);
+  const level = family
+    ? selectModelFamilyVariant(effort, requestedModel, models, empty)
+    : selectEffortVariant(
+        effort,
+        requestedModel,
+        models.map((item) => item.id),
+        empty,
+      );
   const model = level.model;
   const catalog = cursorProcessingModels(models);
   const entry = catalog.find((item) => item.id === model);
@@ -64,6 +81,7 @@ export function prepareCursorProcessing(
   const desired = allowPaid && (nativeFast || preference === "fast") ? "fast" : "standard";
   const variant = entry?.processing?.nativeModes.find((item) => item.mode === desired)?.id;
   const selected = preference === undefined && allowPaid ? model : (variant ?? model);
+  if (family) assertSameKnownWindow(requestedModel!, model!, selected!, catalog);
   const receipt: ProcessingReceipt = {
     requested: preference ?? null,
     submitted: nativeFast && allowPaid ? "fast" : variant ? desired : null,
@@ -92,18 +110,57 @@ export function prepareCursorProcessing(
   return { model: selected, receipt, costBasis, effort: level.effort };
 }
 
+/** A family member's fast/standard pair may not silently change a KNOWN window
+ * (an unknown one stays unknown and is not a refusal). */
+function assertSameKnownWindow(
+  selector: string,
+  member: string,
+  selected: string,
+  catalog: HarnessModel[],
+): void {
+  if (selected === member) return;
+  const window = (id: string) => catalog.find((item) => item.id === id)?.context_window ?? null;
+  const [from, to] = [window(member), window(selected)];
+  if (from !== null && to !== null && from !== to)
+    throw new ModelFamilyUnresolvedError(
+      `model family selector "${selector}" was refused before the task was sent: its member "${member}" ` +
+        `(context window ${from}) would run as the processing variant "${selected}" (context window ${to})`,
+    );
+}
+
+/** Prepares the run's processing and adds its `--model` to `args`; a Stop during
+ * the catalog read instead returns the run's cancelled terminal (`cancelled`). */
 export async function applyCursorRunProcessing(
   spec: HarnessRunSpec,
   listModels: CursorModelLister,
   env: CursorEnvMap,
+  args: string[],
 ) {
   let processing = spec.processing;
   let nativeModel = processing?.submittedNative ?? spec.model_hint;
   if (
     !processing &&
-    (spec.processing_preference || spec.effort_hint || spec.model_hint?.endsWith("-fast"))
+    (spec.processing_preference ||
+      spec.effort_hint ||
+      spec.model_hint?.endsWith("-fast") ||
+      isModelFamilySelector(spec.model_hint))
   ) {
-    const models = await listModels(env, spec.cwd);
+    if (isModelFamilySelector(spec.model_hint))
+      assertFamilyEffortPlaceable(spec.model_hint, spec.effort_hint);
+    const signal = abortSignalFromSpec(spec);
+    const models = await listModels(env, spec.cwd, signal);
+    // A read ended by Stop is unknown, never a catalog to choose from: the run
+    // ends as the run loop ends a cancelled run (no model-selection fault, no spawn).
+    if (signal?.aborted) {
+      const ts = nowIso();
+      const event: HarnessEvent = {
+        type: "completed",
+        session_id: spec.session_id,
+        ts,
+        aborted: true,
+      };
+      return { cancelled: [event] };
+    }
     const prepared = prepareCursorProcessing(
       spec.processing_preference,
       spec.model_hint ?? null,
@@ -121,8 +178,29 @@ export async function applyCursorRunProcessing(
       processing_cost_basis: prepared.costBasis,
     };
   }
-  return { spec, nativeModel };
+  assertSendableNativeModel(nativeModel);
+  if (nativeModel) args.push("--model", nativeModel);
+  return {
+    spec,
+    nativeModel,
+    limitScopeModel: cursorLimitScopeModel(spec.model_hint, nativeModel),
+  };
 }
+/**
+ * The model a vendor limit observed on this run is scoped to. A `family/<key>`
+ * selector is engine vocabulary: its limit names the listed member the vendor
+ * actually received (never the selector), so admission of a later request for
+ * that member, or for the family once it resolves there, sees it, and a sibling
+ * level or the other speed does not. A native id keeps its requested-id scope,
+ * which its own admission is asked with (unchanged legacy matching).
+ */
+export function cursorLimitScopeModel(
+  requested: string | null,
+  submittedNative: string | null,
+): string | null {
+  return isModelFamilySelector(requested) ? submittedNative : requested;
+}
+
 export function cursorProcessingParser(
   parser: CursorEventParser,
   spec: HarnessRunSpec,
@@ -144,6 +222,8 @@ export function cursorProcessingMethods(
   return {
     models: async (spec) => cursorProcessingModels(await modelsFor(spec)),
     prepareProcessing: async (spec) => {
+      // An effort no account could place refuses a family before the catalog read.
+      if (isModelFamilySelector(spec.model)) assertFamilyEffortPlaceable(spec.model, spec.effort);
       const models = await modelsFor(spec);
       return {
         ...prepareCursorProcessing(

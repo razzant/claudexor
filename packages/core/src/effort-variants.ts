@@ -1,4 +1,9 @@
-import { EFFORT_PREFERENCE_ORDER, type EffortHint, type EffortResolution } from "@claudexor/schema";
+import {
+  EFFORT_PREFERENCE_ORDER,
+  effortVariantFamily,
+  type EffortHint,
+  type EffortResolution,
+} from "@claudexor/schema";
 import { effortReceipt, resolveEffort } from "./effort.js";
 
 /**
@@ -21,7 +26,9 @@ import { effortReceipt, resolveEffort } from "./effort.js";
  *
  * Nothing here refuses. A word outside the shared order, an id without a
  * family, an empty or unread account list, a missing model: each leaves the id
- * unchanged with an `omitted` receipt whose reason says why.
+ * unchanged with an `omitted` receipt whose reason says why. That is the
+ * contract of a NATIVE id; an explicit `family/<key>` selector is a separate
+ * contract that refuses instead (`model-families.ts`).
  *
  * ONE result: the preparation that returns this selection also puts `model`
  * into `ProcessingReceipt.submittedNative`, the id authority every transport
@@ -30,24 +37,8 @@ import { effortReceipt, resolveEffort } from "./effort.js";
  * carrier and `submitted` is the level token.
  */
 
-export interface EffortVariantFamily {
-  /** The id with its single level token removed; the id itself when it carries none. */
-  key: string;
-  /** The level token the id carries; null for a bare id. */
-  level: EffortHint | null;
-}
-
-/** `null` = ambiguous (two or more shared-order tokens): never guessed. */
-export function effortVariantFamily(id: string): EffortVariantFamily | null {
-  const tokens = id.split("-");
-  const levelAt = tokens.flatMap((token, index) =>
-    EFFORT_PREFERENCE_ORDER.includes(token) ? [index] : [],
-  );
-  if (levelAt.length > 1) return null;
-  if (levelAt.length === 0) return { key: id, level: null };
-  const index = levelAt[0]!;
-  return { key: tokens.filter((_, i) => i !== index).join("-"), level: tokens[index]! };
-}
+// The family key is pure vocabulary shared with quota scoping; it lives in the schema.
+export { effortVariantFamily, type EffortVariantFamily } from "@claudexor/schema";
 
 export interface EffortVariantSelection {
   /** The id to submit: the listed family member the level chose, else the requested id unchanged. */

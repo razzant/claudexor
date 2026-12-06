@@ -52,7 +52,8 @@ import {
   uninspectableFacts,
 } from "./reviewerWorkspace.js";
 export { extractDiffPostimagePaths as __testExtractDiffPostimagePaths } from "./reviewerWorkspace.js";
-import { buildRouteProof, classifyDiversity } from "./route.js";
+import { acceptedModelArgument, buildRouteProof, classifyDiversity } from "./route.js";
+import { reviewerRouteObservation } from "./route.js";
 import { requireReadingReviewers } from "./reviewerFileReading.js";
 import type {
   ReviewerArtifactContext,
@@ -213,6 +214,8 @@ export async function reviewCandidate(input: ReviewCandidateInput): Promise<Revi
       : [];
   const findingsByReviewer: ReviewFinding[][] = input.reviewers.map(() => []);
   const reviewerFamilies = input.reviewers.map((reviewer) => reviewer.providerFamily);
+  /** Per reviewer, the model its attempt actually submitted (diversity reads it). */
+  const submittedModels: (string | undefined)[] = [];
   const routeProofs: RouteProof[] = input.reviewers.map((reviewer, index) =>
     reviewerRouteProof(
       reviewer,
@@ -518,13 +521,9 @@ export async function reviewCandidate(input: ReviewCandidateInput): Promise<Revi
       sealedProjectionError = out.sealedProjectionError ?? null;
       streamObservedModel = out.observedModel;
       streamObservedCredentialProfileId = out.observedCredentialProfileId;
-      routeModel = out.observedModel;
-      routeSource = out.observedSource;
+      ({ routeModel, routeSource } = reviewerRouteObservation(out));
+      submittedModels[index] = out.acceptedModel;
       reviewerSpend.record(index, out);
-      if (!routeModel && reviewer.requestedModel) {
-        routeModel = reviewer.requestedModel;
-        routeSource = "metadata";
-      }
     } catch (err) {
       reviewerError = redactSecrets(err instanceof Error ? err.message : String(err));
       const partial = err as PartialReviewerSpend & {
@@ -664,7 +663,7 @@ export async function reviewCandidate(input: ReviewCandidateInput): Promise<Revi
       (run): run is PromiseRejectedResult => run.status === "rejected",
     );
     if (failedRun) throw failedRun.reason;
-    const classifiedProofs = classifyDiversity(routeProofs);
+    const classifiedProofs = classifyDiversity(routeProofs, submittedModels);
     for (const [index, proof] of classifiedProofs.entries()) {
       const artifact = artifacts[index];
       if (artifact) {
@@ -1001,6 +1000,7 @@ async function collectReviewerOutput(
       text,
       ...(sealedProjectionError ? { sealedProjectionError } : {}),
       observedModel: attemptObservedModel,
+      acceptedModel: acceptedModelArgument(reviewer, runSpec),
       ...((attemptObservedCredentialProfileId ?? observedCredentialProfileId)
         ? {
             observedCredentialProfileId:

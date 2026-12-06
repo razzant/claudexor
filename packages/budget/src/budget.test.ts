@@ -5,6 +5,7 @@ import {
   quotaConstraintAppliesToModel,
   routeCostEvidence,
 } from "./ledger.js";
+import { quotaSnapshotAvailability } from "@claudexor/schema";
 import { observationsFromEvent } from "./observe.js";
 import {
   attemptUsageCostSettlement,
@@ -1518,4 +1519,170 @@ it("quota admission matches declared families without guessing unknown ids", () 
   expect(
     quotaConstraintAppliesToModel({ ...scope, applies_to_unspecified_model: true }, null),
   ).toBe(true);
+});
+
+it("a family/<key> selector is scoped as the members it may run", () => {
+  const gemini = { applies_to_model_prefixes: ["gemini-"] };
+  const other = { applies_to_model_prefixes: ["claude-", "gpt-"] };
+  expect(quotaConstraintAppliesToModel(gemini, "family/gemini-4-neon")).toBe(true);
+  expect(quotaConstraintAppliesToModel(other, "family/gemini-4-neon")).toBe(false);
+  expect(quotaConstraintAppliesToModel(other, "family/claude-opus-5-5")).toBe(true);
+  // An exact window on ONE member never governs the unresolved selector: a
+  // high-only cooldown must not block an available low (admission judges the
+  // resolved member by its native id; see the router's quotaModel).
+  const exact = { applies_to_models: ["gemini-3.7-flash-high"] };
+  expect(quotaConstraintAppliesToModel(exact, "family/gemini-3.7-flash")).toBe(false);
+  expect(quotaConstraintAppliesToModel(exact, "gemini-3.7-flash-high")).toBe(true);
+  expect(quotaConstraintAppliesToModel(exact, "gemini-3.7-flash-low")).toBe(false);
+  // A window naming the selector itself governs it.
+  const selector = { applies_to_models: ["family/gemini-3.7-flash"] };
+  expect(quotaConstraintAppliesToModel(selector, "family/gemini-3.7-flash")).toBe(true);
+  // Fast never cools Standard, and Standard never cools Fast (exact native ids).
+  const fast = { applies_to_models: ["grok-4.7-high-fast"] };
+  expect(quotaConstraintAppliesToModel(fast, "grok-4.7-high")).toBe(false);
+  expect(quotaConstraintAppliesToModel(fast, "grok-4.7-high-fast")).toBe(true);
+  // A malformed selector names no key and no window governs it.
+  expect(quotaConstraintAppliesToModel(gemini, "family/")).toBe(false);
+  expect(quotaConstraintAppliesToModel(gemini, "family/gemini a")).toBe(false);
+  // Legacy native ids keep exact-or-prefix matching byte for byte.
+  expect(quotaConstraintAppliesToModel(gemini, "gemini-3.7-flash-high")).toBe(true);
+  expect(quotaConstraintAppliesToModel(exact, "gemini-3.7-flash")).toBe(false);
+});
+
+it("display and admission answer the same question for selectors and exact native ids", () => {
+  const cases: [Record<string, string[]>, string][] = [
+    [{ applies_to_models: ["grok-4.7-high"] }, "family/grok-4.7"],
+    [{ applies_to_models: ["grok-4.7-high"] }, "grok-4.7-high"],
+    [{ applies_to_models: ["grok-4.7-high"] }, "grok-4.7-low"],
+    // (A native id's DISPLAY keeps its documented looser alias match, so an exact
+    // Fast window is not compared here: the legacy native path is unchanged.)
+    [{ applies_to_models: ["family/grok-4.7"] }, "family/grok-4.7"],
+    [{ applies_to_models: ["grok-4.7"] }, "family/grok-4.7"],
+    [{ applies_to_model_prefixes: ["gemini-"] }, "family/gemini-4-neon"],
+    [{ applies_to_model_prefixes: ["gemini-"] }, "family/claude-opus-5-5"],
+    [{ applies_to_model_prefixes: ["gemini-"] }, "family/"],
+  ];
+  for (const [scope, model] of cases) {
+    const admission = quotaConstraintAppliesToModel(scope, model);
+    const display = quotaSnapshotAvailability(
+      {
+        constraints: [
+          {
+            id: "w",
+            kind: "window",
+            used_ratio: 1,
+            resets_at: "2099-01-01T00:00:00.000Z",
+            ...scope,
+          },
+        ],
+      } as unknown as Parameters<typeof quotaSnapshotAvailability>[0],
+      { model },
+    ).state;
+    expect({ scope, model, display: display !== "available" }).toEqual({
+      scope,
+      model,
+      display: admission,
+    });
+  }
+});
+
+describe("a family/<key> route is admitted at its resolved member (RouterCandidate.quotaModel)", () => {
+  const cooled = (models: string[]) => {
+    const led = new BudgetLedger();
+    led.observeQuotaSnapshot({
+      subject: {
+        harness: "cursor",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: "a",
+      },
+      constraints: [
+        {
+          id: "member-limit",
+          label: "member limit",
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: null,
+          cooldown_until: new Date(Date.now() + 600_000).toISOString(),
+          applies_to_models: models,
+        },
+      ],
+      source: "cursor_rate_limit",
+      observed_at: new Date().toISOString(),
+      freshness: "fresh",
+    } as never);
+    return led;
+  };
+  const lane = (quotaModel: string | null | undefined): RouterCandidate => ({
+    harnessId: "cursor",
+    available: true,
+    model: "family/grok-4.7",
+    ...(quotaModel !== undefined ? { quotaModel } : {}),
+    effort: "high",
+    credentialRoute: "vendor_native",
+    credentialSubjectId: "a",
+  });
+  const ranked = (led: BudgetLedger, candidate: RouterCandidate) =>
+    rankHarnesses([candidate], routeContext(led, "auto")).map((r) => r.harnessId);
+
+  it("a cooldown on the resolved member excludes the lane; a sibling member's does not", () => {
+    // The same failed native selection cannot bypass its own cooldown...
+    expect(ranked(cooled(["grok-4.7-high"]), lane("grok-4.7-high"))).toEqual([]);
+    // ...a High-only cooldown never blocks an available Low...
+    expect(ranked(cooled(["grok-4.7-high"]), lane("grok-4.7-low"))).toEqual(["cursor"]);
+    // ...and Fast never cools Standard.
+    expect(ranked(cooled(["grok-4.7-high-fast"]), lane("grok-4.7-high"))).toEqual(["cursor"]);
+  });
+
+  it("without a resolved member the selector itself is judged (no family-wide spread)", () => {
+    expect(ranked(cooled(["grok-4.7-high"]), lane(undefined))).toEqual(["cursor"]);
+    expect(ranked(cooled(["family/grok-4.7"]), lane(undefined))).toEqual([]);
+  });
+});
+
+it("a source that scopes a window to one run's exact id is displayed as admission judges it", () => {
+  const snapshot = (source: string, scope: Record<string, unknown>) =>
+    ({
+      source,
+      constraints: [
+        {
+          id: "w",
+          label: "Cooldown",
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: null,
+          cooldown_until: "2099-01-01T00:00:00.000Z",
+          ...scope,
+        },
+      ],
+    }) as unknown as Parameters<typeof quotaSnapshotAvailability>[0];
+  const display = (snap: Parameters<typeof quotaSnapshotAvailability>[0], model: string) =>
+    quotaSnapshotAvailability(snap, { model }).state !== "available";
+  // Cursor scopes its limit to one refused run's exact id (cursorLimitScopeModel).
+  const member = { applies_to_models: ["grok-4.7-high-fast"] };
+  const cursor = snapshot("cursor_rate_limit", member);
+  for (const model of [
+    "grok-4.7-high-fast",
+    "grok-4.7-high",
+    "grok-4.7",
+    "family/grok-4.7",
+    "family/grok-4.7-fast",
+    "gpt-5.5",
+  ]) {
+    expect({ model, display: display(cursor, model) }).toEqual({
+      model,
+      display: quotaConstraintAppliesToModel(member, model),
+    });
+  }
+  expect(display(cursor, "grok-4.7-high-fast")).toBe(true);
+  // A producer-declared prefix still widens that source's scope.
+  const prefixed = { applies_to_model_prefixes: ["grok-4.7-"] };
+  expect(display(snapshot("cursor_rate_limit", prefixed), "grok-4.7-high")).toBe(true);
+  expect(quotaConstraintAppliesToModel(prefixed, "grok-4.7-high")).toBe(true);
+  // A surviving Claude alias scope keeps the consumer-facing alias match.
+  const alias = snapshot("claude_api_retry", { applies_to_models: ["fable"] });
+  expect(display(alias, "claude-fable-5")).toBe(true);
+  // A projection handed no source keeps the alias match too.
+  const { source: _unsourced, ...bare } = cursor as { source: string };
+  expect(display(bare as never, "grok-4.7")).toBe(true);
 });

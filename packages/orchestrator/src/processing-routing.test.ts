@@ -1,9 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
-import { processingCostEvidence, prepareReviewerProcessing } from "./processing-routing.js";
+import {
+  processingCostEvidence,
+  prepareReviewerProcessing,
+  prepareRoutedProcessing,
+  quotaAdmissionModel,
+  quotaJudgedModel,
+} from "./processing-routing.js";
 import { BudgetLedger, rankHarnesses } from "@claudexor/budget";
-import type { PreparedHarnessProcessing } from "@claudexor/core";
+import {
+  ModelFamilyUnresolvedError,
+  prepareHarnessProcessing,
+  selectModelFamilyVariant,
+  type HarnessProcessingSpec,
+  type PreparedHarnessProcessing,
+} from "@claudexor/core";
 import { GlobalConfig } from "@claudexor/schema";
-import type { RunInput } from "./orchestrator.js";
+import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import type { ReviewerSpec } from "@claudexor/review";
 
 const prepared = (
@@ -143,4 +155,254 @@ describe("processing cost before ranking and reserve", () => {
       );
     },
   );
+});
+
+describe("routing-time preparation leaves an unresolved family selector to the spawn gate", () => {
+  const unresolved = () =>
+    vi.fn(async () => {
+      throw new ModelFamilyUnresolvedError('model family selector "family/x" was refused');
+    });
+  const config = GlobalConfig.parse({});
+  const budget = { kind: "finite" as const, maxUsd: 1 };
+
+  it("a run route keeps no routing-time receipt instead of failing the run start", async () => {
+    const route = {
+      adapter: { id: "agy", prepareProcessing: unresolved() },
+      quotaAdmission: { model: "family/x", profile: null },
+      settings: null,
+    } as unknown as RoutedAdapter;
+    const input = { repoRoot: "/fixture", effort: "high" } as unknown as RunInput;
+    await prepareRoutedProcessing([route], input, "/fixture", config, budget, undefined, "allowed");
+    expect(route.processing).toBeUndefined();
+    expect(route.processingIntent).toBeUndefined();
+  });
+
+  it("a deferred reviewer keeps the preference and paid policy its dispatch prepares under", async () => {
+    const reviewer = {
+      adapter: { id: "cursor", prepareProcessing: unresolved() },
+      providerFamily: "cursor",
+      requestedModel: "family/x",
+    } as unknown as ReviewerSpec;
+    const input = { repoRoot: "/fixture", processingPreference: "fast" } as RunInput;
+    expect(await prepareReviewerProcessing([reviewer], input, config, budget)).toEqual([
+      { ...reviewer, processingPreference: "fast", processingAllowPaid: true },
+    ]);
+  });
+
+  /** A Cursor-shaped carrier: a family member, then its listed `-fast` pair only
+   * when paid work is allowed and Fast was asked for (harness-cursor's rule). */
+  const recovering = () => {
+    const reads: string[][] = [[], ["grok-4.7-high", "grok-4.7-high-fast", "grok-4.7-low"]];
+    let read = 0;
+    const prepareProcessing = vi.fn(async (spec: HarnessProcessingSpec) => {
+      const ids = reads[Math.min(read++, reads.length - 1)]!;
+      const rows = ids.map((id) => ({
+        id,
+        label: null,
+        context_window: null,
+        routes: null,
+        origin: "live" as const,
+      }));
+      const member = selectModelFamilyVariant(spec.effort, spec.model!, rows, "empty list").model!;
+      const fast =
+        spec.allowPaid !== false && spec.preference === "fast" && ids.includes(`${member}-fast`);
+      const submittedNative = fast ? `${member}-fast` : member;
+      return {
+        model: submittedNative,
+        receipt: {
+          requested: spec.preference ?? null,
+          submitted: fast ? ("fast" as const) : ("standard" as const),
+          submittedNative,
+          observed: "unknown" as const,
+          observedNative: [],
+          reason: null,
+          source: "fixture",
+        },
+        costBasis: { nativeMode: submittedNative, kind: "unknown" as const, source: "fixture" },
+      };
+    });
+    return prepareProcessing;
+  };
+  /** The dispatch preparation, field for field as review's prepareReviewerRunSpec builds it. */
+  const dispatch = (reviewer: ReviewerSpec) =>
+    prepareHarnessProcessing(reviewer.adapter, {
+      preference: reviewer.processingPreference,
+      model: reviewer.requestedModel ?? null,
+      effort: reviewer.requestedEffort ?? null,
+      cwd: "/fixture",
+      credentialProfile: null,
+      allowPaid: reviewer.processingAllowPaid,
+    });
+
+  it.each([
+    ["paid_fallback never keeps Standard", "never", "grok-4.7-high"],
+    ["an explicit Fast stays Fast", "allowed", "grok-4.7-high-fast"],
+  ] as const)(
+    "empty catalog at routing, recovered at dispatch: %s",
+    async (_name, paidFallback, sent) => {
+      const prepareProcessing = recovering();
+      const reviewer = {
+        adapter: { id: "cursor", prepareProcessing },
+        providerFamily: "cursor",
+        requestedModel: "family/grok-4.7",
+        requestedEffort: "high",
+      } as unknown as ReviewerSpec;
+      const input = { repoRoot: "/fixture", processingPreference: "fast" } as RunInput;
+      const routingConfig = GlobalConfig.parse(
+        paidFallback === "never" ? { routing: { paid_fallback: "never" } } : {},
+      );
+      const [deferred] = await prepareReviewerProcessing([reviewer], input, routingConfig, budget);
+      // Empty first read: no routing-time receipt, the policy is still carried.
+      expect(deferred?.processing).toBeUndefined();
+      expect(deferred?.processingPreference).toBe("fast");
+      expect(deferred?.processingAllowPaid).toBe(paidFallback !== "never");
+      const final = await dispatch(deferred!);
+      expect(prepareProcessing).toHaveBeenCalledTimes(2);
+      expect(final.receipt.submittedNative).toBe(sent);
+    },
+  );
+
+  it("every other preparation failure still propagates", async () => {
+    const reviewer = {
+      adapter: {
+        id: "cursor",
+        prepareProcessing: vi.fn(async () => {
+          throw new Error("catalog crashed");
+        }),
+      },
+      providerFamily: "cursor",
+    } as unknown as ReviewerSpec;
+    await expect(
+      prepareReviewerProcessing([reviewer], { repoRoot: "/fixture" } as RunInput, config, budget),
+    ).rejects.toThrow("catalog crashed");
+  });
+});
+
+describe("the model quota windows judge a request by", () => {
+  it("is the prepared member of a family selector, else the request as given", () => {
+    expect(quotaJudgedModel("family/grok-4.7", "grok-4.7-high")).toBe("grok-4.7-high");
+    // Unprepared (or a receipt that is itself a selector): the selector stays.
+    expect(quotaJudgedModel("family/grok-4.7", null)).toBe("family/grok-4.7");
+    expect(quotaJudgedModel("family/grok-4.7", "family/grok-4.7")).toBe("family/grok-4.7");
+    // A native id is judged as requested, even when a fast variant was submitted.
+    expect(quotaJudgedModel("grok-4.7-high", "grok-4.7-high-fast")).toBe("grok-4.7-high");
+    expect(quotaJudgedModel(undefined, "m1")).toBe(undefined);
+    const route = (model: string | null, submittedNative: string | null) =>
+      ({
+        quotaAdmission: { model },
+        processing: submittedNative ? { receipt: { submittedNative } } : undefined,
+      }) as unknown as Parameters<typeof quotaAdmissionModel>[0];
+    expect(quotaAdmissionModel(route("family/grok-4.7", "grok-4.7-low"))).toBe("grok-4.7-low");
+    expect(quotaAdmissionModel(route("m1", "m1-fast"))).toBe("m1");
+    expect(quotaAdmissionModel(route(null, null))).toBe(null);
+  });
+});
+
+describe("a family lane moved to another account carries that account's whole subject", () => {
+  const config = GlobalConfig.parse({});
+  const budget = { kind: "finite" as const, maxUsd: 1 };
+  const profile = (id: string) =>
+    ({ profile_id: id, credential_kind: "config_dir_login" }) as never;
+  /** Account a's admission: a dated login with its one-attempt Ask readiness. */
+  const lane = () => {
+    const readinessA = vi.fn(async () => undefined);
+    const billingA = vi.fn(async () => "passed" as const);
+    const route = {
+      adapter: {
+        id: "cursor",
+        prepareProcessing: vi.fn(async (spec: HarnessProcessingSpec) => ({
+          model: `member-on-${spec.credentialProfile?.profile_id}`,
+          receipt: {
+            requested: null,
+            submitted: null,
+            submittedNative: `member-on-${spec.credentialProfile?.profile_id}`,
+            observed: "unknown" as const,
+            observedNative: [],
+            reason: null,
+            source: "fixture",
+          },
+          costBasis: { nativeMode: null, kind: "unknown" as const, source: "fixture" },
+        })),
+      },
+      quotaAdmission: {
+        model: "family/x",
+        profile: profile("a"),
+        route: "vendor_native",
+        recentTimeout: true,
+      },
+      paidFallback: "allowed",
+      billingVerificationForProfile: billingA,
+      assertCurrentAskReadiness: readinessA,
+      authRouteEstimate: "local_session",
+      settings: null,
+    } as unknown as RoutedAdapter;
+    return { route, readinessA, billingA };
+  };
+  const spent = (ids: string[]) => (p: { profile_id: string } | null) =>
+    p && ids.includes(p.profile_id)
+      ? Object.assign(new Error(`spent on ${p.profile_id}`), { quotaRefusal: {}, resetsAt: null })
+      : null;
+  const accounts = (spentIds: string[]) => {
+    const billingB = vi.fn(async () => "passed" as const);
+    return {
+      billingB,
+      seam: {
+        memberBlock: () => spent(spentIds),
+        reselect: vi.fn(
+          async (_h: string, _m: string | null, _r: unknown, excluded: ReadonlySet<string>) =>
+            excluded.has("b") ? null : profile("b"),
+        ),
+        // b's own admission: no dated login, so no readiness callback.
+        subject: vi.fn(async (route: RoutedAdapter, next: never) => ({
+          quotaAdmission: { ...route.quotaAdmission, profile: next, recentTimeout: undefined },
+          paidFallback: "allowed" as const,
+          billingVerificationForProfile: billingB,
+          assertCurrentAskReadiness: undefined,
+        })),
+      } as never,
+    };
+  };
+  const input = { repoRoot: "/fixture", effort: "high" } as unknown as RunInput;
+
+  it("a's spent member moves the lane to b: b's billing and no stale a readiness", async () => {
+    const { route, readinessA } = lane();
+    const { seam, billingB } = accounts(["a"]);
+    const refused = await prepareRoutedProcessing(
+      [route],
+      input,
+      "/f",
+      config,
+      budget,
+      undefined,
+      "allowed",
+      seam,
+    );
+    expect(refused).toEqual([]);
+    expect(route.quotaAdmission.profile?.profile_id).toBe("b");
+    expect(route.processing?.receipt.submittedNative).toBe("member-on-b");
+    expect(route.assertCurrentAskReadiness).toBeUndefined();
+    expect(route.billingVerificationForProfile).toBe(billingB);
+    expect(readinessA).not.toHaveBeenCalled();
+  });
+
+  it("no account serves: a's whole subject is restored and the refusal is returned", async () => {
+    const { route, readinessA, billingA } = lane();
+    const { seam } = accounts(["a", "b"]);
+    const refused = await prepareRoutedProcessing(
+      [route],
+      input,
+      "/f",
+      config,
+      budget,
+      undefined,
+      "allowed",
+      seam,
+    );
+    expect(refused).toHaveLength(1);
+    expect((refused[0]!.error as { code?: string }).code).toBe("credential_pool_exhausted");
+    expect(route.quotaAdmission.profile?.profile_id).toBe("a");
+    expect(route.assertCurrentAskReadiness).toBe(readinessA);
+    expect(route.billingVerificationForProfile).toBe(billingA);
+    expect(route.processing).toBeUndefined();
+  });
 });

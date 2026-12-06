@@ -25,7 +25,11 @@ import {
 } from "@claudexor/core";
 import { billingKnowledgeForAuthRoute } from "@claudexor/budget";
 import { profileBillingVerification } from "./auth-route-classification.js";
-import { credentialPoolExhausted, profileQuotaBlock } from "./credential-cooldown.js";
+import {
+  credentialPoolExhausted,
+  profileQuotaBlock,
+  withPoolRefusalRows,
+} from "./credential-cooldown.js";
 import { readyProfilesForRotation } from "./credential-differential.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
 import { preflightDefaultSubject } from "./credential-preflight.js";
@@ -525,7 +529,21 @@ export async function resolveAccountForRun(
     });
     return chosen;
   }
-  if (recentAsk) refuseUnavailableAskRows(harnessId, observed, select);
+  const candidates = () =>
+    poolExhaustionCandidates(
+      { ...ctx, ...poolEvidence, snapshots: poolSnapshots },
+      readyProfileIds,
+    );
+  if (recentAsk) {
+    try {
+      refuseUnavailableAskRows(harnessId, observed, select);
+    } catch (error) {
+      // Unchanged refusal; the rows it judged travel with it (poolRefusalRows), so a
+      // decision over more accounts than this one saw (a family request's tried
+      // accounts, excluded here) refolds them with its own.
+      throw error instanceof Error ? withPoolRefusalRows(error, candidates()) : error;
+    }
+  }
   // Pool empty/exhausted (owner Q3=A, superseding Q2=A): the PRIMARY verdict
   // is the typed `credential_pool_exhausted` TERMINAL carrying the pool's
   // earliest known reset — an unpinned run under `auto` (and under explicit
@@ -550,10 +568,7 @@ export async function resolveAccountForRun(
     // decision); a fresh unbound run has no subject of its own.
     profileId: boundId,
     reason: "profile_headroom_preflight",
-    candidates: poolExhaustionCandidates(
-      { ...ctx, ...poolEvidence, snapshots: poolSnapshots },
-      readyProfileIds,
-    ),
+    candidates: candidates(),
     subjectLimit: null,
   });
 }

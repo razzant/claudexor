@@ -214,7 +214,8 @@ export function createCursorAdapter(deps: Partial<CursorRuntimeDeps> = {}): Harn
     // Row-store probes are shared and briefly reused process-wide (#363).
     nativeAuthOk: coordinatedCursorNativeAuth,
     cursorApiKey,
-    listCursorModels: (env, cwd) => queryCursorModels(resolveCursorBin(), env, cwd),
+    listCursorModels: (env, cwd, abortSignal) =>
+      queryCursorModels(resolveCursorBin(), env, cwd, abortSignal),
     smokeIsolatedApiKey,
     apiSmokeCache: new Map(),
     apiSmokeCacheTtlMs: CURSOR_API_SMOKE_CACHE_TTL_MS,
@@ -424,9 +425,9 @@ async function* runCursor(
     yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
     return;
   }
-  const prepared = await applyCursorRunProcessing(spec, deps.listCursorModels, env);
+  const prepared = await applyCursorRunProcessing(spec, deps.listCursorModels, env, args);
+  if (prepared.cancelled) return yield* prepared.cancelled;
   spec = prepared.spec;
-  if (prepared.nativeModel) args.push("--model", prepared.nativeModel);
   // Engine-owned MCP injection (delegation belt): reconcile the lane's
   // mcp.json and approve MCPs headlessly, or refuse loudly (mcp-config.ts).
   const injection = prepareCursorMcpInjection(env, spec.extra_mcp_servers ?? []);
@@ -457,7 +458,7 @@ async function* runCursor(
     credentialSource,
     spec.intent === "plan",
     false,
-    spec.model_hint,
+    prepared.limitScopeModel,
   );
   yield* deps.runCliHarness({
     program: CURSOR_PROGRAM,
@@ -473,7 +474,7 @@ async function* runCursor(
     // stamps as stream events (mirrors harness-codex): without the route the
     // quota registry would drop the typed limit on the floor.
     parseStderrFailure: (m, s) => {
-      const event = parseCursorStderrFailure(m, s, spec.model_hint, profile);
+      const event = parseCursorStderrFailure(m, s, prepared.limitScopeModel, profile);
       if (event) {
         event.credential_route = credentialRoute;
         event.credential_source = credentialSource;
