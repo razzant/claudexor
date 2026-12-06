@@ -1,5 +1,6 @@
 import { CONTINUATION_INHERITED_KEYS } from "@claudexor/control-api";
 import {
+  CONTROL_CAPTURE_PROVENANCE_HEADER,
   DEFERRED_MESSAGE_CONTROL_KEYS,
   DeferredMessageCall,
   DeferredMessageDetail,
@@ -39,7 +40,8 @@ export async function deferredMessageQuery(
     connection.addr,
     path,
     read
-      ? { method: "GET", signal }
+      ? // This reader splits inherited family-lane efforts by their capture provenance.
+        { method: "GET", signal, headers: { [CONTROL_CAPTURE_PROVENANCE_HEADER]: "1" } }
       : {
           method: "POST",
           signal,
@@ -84,10 +86,23 @@ function capturedControls(detail: DeferredMessageDetail): DeferredMessageCapture
     Object.fromEntries(
       keys.filter((key) => captured[key] !== undefined).map((key) => [key, captured[key]]),
     );
+  const inherited = pick(CONTINUATION_INHERITED_KEYS);
+  const resolved = pick([...DEFERRED_MESSAGE_CONTROL_KEYS, "routingGoal"]);
+  // An inherited family lane's effort is reported with its selector, by the
+  // provenance recorded at capture; other efforts stay as captured.
+  const fromPredecessor = new Set(detail.capturedStart?.inheritedEfforts ?? []);
+  const efforts = Object.entries(detail.capturedStart?.efforts ?? {});
+  const lanes = efforts.filter(([harness]) => fromPredecessor.has(harness));
+  if (lanes.length > 0) {
+    inherited["efforts"] = Object.fromEntries(lanes);
+    const own = efforts.filter(([harness]) => !fromPredecessor.has(harness));
+    if (own.length > 0) resolved["efforts"] = Object.fromEntries(own);
+    else delete resolved["efforts"];
+  }
   return {
     capturedAt: detail.capturedAt,
-    inherited: pick(CONTINUATION_INHERITED_KEYS),
-    resolved: pick([...DEFERRED_MESSAGE_CONTROL_KEYS, "routingGoal"]),
+    inherited,
+    resolved,
     settings: detail.capturedStart?.deferredDefaults ?? null,
   };
 }

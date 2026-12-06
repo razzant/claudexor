@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  CONTROL_CAPTURE_PROVENANCE_HEADER,
   DeferredMessageMutation,
   DeferredMessageReceipt,
   DeferredMessageDetail,
@@ -26,8 +27,17 @@ export async function handleDeferredMessageRoute(
     if (draftMatch) {
       if (!ctx.daemon.deferredMessageRead) throw unavailable();
       const draft = await ctx.daemon.deferredMessageRead(decodeURIComponent(draftMatch[1]!));
+      res.setHeader("Vary", CONTROL_CAPTURE_PROVENANCE_HEADER);
       if (!draft) ctx.json(res, 404, { code: "draft_unknown", error: "no such deferred message" });
-      else ctx.json(res, 200, DeferredMessageDetail.parse(draft));
+      else
+        ctx.json(
+          res,
+          200,
+          forReader(
+            DeferredMessageDetail.parse(draft),
+            req.headers[CONTROL_CAPTURE_PROVENANCE_HEADER] === "1",
+          ),
+        );
     } else {
       if (!ctx.daemon.deferredMessage) throw unavailable();
       const body = (await ctx.readBody(req)) as Record<string, unknown>;
@@ -47,6 +57,16 @@ export async function handleDeferredMessageRoute(
     ctx.requestError(res, error);
   }
   return true;
+}
+/** A released (6.6.3) reader parses `capturedStart` strictly, so the two keys it
+ * does not know, `strictModel` and `inheritedEfforts`, are opt-in on this read.
+ * The stored capture retains both; its request passes strictModel and the effort values. */
+function forReader(detail: DeferredMessageDetail, optIn: boolean): DeferredMessageDetail {
+  const start = detail.capturedStart;
+  if (optIn || !start || (start.strictModel === undefined && start.inheritedEfforts === undefined))
+    return detail;
+  const { strictModel: _strict, inheritedEfforts: _provenance, ...capturedStart } = start;
+  return { ...detail, capturedStart };
 }
 function unavailable() {
   return Object.assign(new Error("deferred messages are unavailable on this engine"), {

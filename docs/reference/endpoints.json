@@ -1664,7 +1664,19 @@
       "summary": "Read one exact deferred draft and its existing predecessor result and successor handles",
       "auth": "loopback_bearer",
       "request_schema": null,
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-capture-provenance",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `capturedStart.strictModel` and `capturedStart.inheritedEfforts` (the harnesses whose captured effort is an inherited family-lane level). Omission keeps the released response shape. The draft retains both fields; the successor receives strictModel and the effort values, without inheritedEfforts."
+        }
+      ],
       "response_schema": "DeferredMessageDetail",
       "error_schema": "ControlProblem"
     },
@@ -2005,17 +2017,6 @@
           ],
           "schema_ref": null,
           "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
-        },
-        {
-          "name": "x-claudexor-route-receipt",
-          "in": "header",
-          "required": false,
-          "repeatable": false,
-          "enum": [
-            "1"
-          ],
-          "schema_ref": null,
-          "description": "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape."
         }
       ],
       "response_schema": "ControlThreadDetail",

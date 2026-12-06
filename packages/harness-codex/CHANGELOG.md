@@ -1,5 +1,38 @@
 # @claudexor/harness-codex
 
+## 6.6.4
+
+### Patch Changes
+
+- 2ce6d58: Stop further Codex account picks and catalog reads after a proven DNS failure
+  of the shared catalog endpoint. Keep the retryable `catalog_unavailable`
+  reason and any already established account causes, including a locally confirmed
+  missing login. Already-read fallbacks retain their order, live recheck and probe reservation. Account-specific failures keep their existing
+  failover.
+- An explicit Codex `processingPreference: ultrafast` for a named model now takes the selected account's advertised and permitted ordinary Fast (`fast`/`priority`) when Ultrafast is unavailable, and ordinary service only when neither is. This applies when the request is prepared from that account's catalog, as for HTTP model calls and native sessions on a registered sign-in account; account rotation and retry apply the same order to each account's own catalog. A native session that names no model keeps its previous behavior, and preparation without an account catalog (an API key, or a native run with no registered account) still uses Standard, even when a later catalog lists Fast. The paid policy is unchanged: without paid processing, Fast is chosen only where a verified ChatGPT subscription includes it. Omission, an exact native `serviceTier`, Fast and Economy keep their behavior. A response reporting a lower tier than the one sent is recorded as the observed tier; Claudexor does not repeat that generation. Thanks to @LeoTechPro (#807).
+- 2ce6d58: Explain required Codex app-server RPC refusals with the selected executable, its observed version when available, and inspection and update guidance on the engine host. Method Not Found is a capability miss; Invalid Request alone proves neither missing capability nor exhausted quota and does not trigger a fallback sign-in. Do not offer the legacy macOS Terminal fallback based on the client platform. No minimum Codex version or installer selection policy changes.
+- 1345ad7: Managed Codex app-server runs request the larger context window when the native catalog advertises it for the exact model and the effective configuration does not already set a window. Inspect reports the raw override and the usable window reported by the run's own current root turn separately; a resumed thread's earlier turn never supplies it, and it stays unknown when a resumed turn's start reply does not name the turn. Missing evidence stays unknown; the auto-compaction setting is unchanged.
+
+  A timed-out Codex catalog read can report unconfirmed teardown without waiting for a stuck direct child or claiming it exited. Ordinary capture still waits for close. A Windows whole-tree proof limitation does not hide the original protocol error.
+
+- 37b41a7: `GET /v2/runs/:id?includeTimelineFacts=true` adds the typed facts of harness timeline rows: event type, tool status and exit code, and the context signal. Each fact appears only when the journal reports it. A command shows `ok` only with an observed end: an exit code, a typed exited outcome, or Claude's typed report that a foreground Bash or PowerShell call ended (its task completed, or its synchronous result arrived). A background handoff or an older record without that evidence shows no `ok` and no exit code. Omission or `false` keeps the released row shape.
+
+  Managed Codex app-server runs journal a completed context compaction of the run's own root turns as a typed status observation without token counts. It does not extend the inactivity window.
+
+- 182bf91: Expose a recognized error class in `problem.context.diagnosticVendorType` when an unknown, non-empty `code` hides the `type` in generic Codex diagnostics. For example, a 429 with an unknown code and type `usage_limit_reached` reports that type while the generic problem stays `rate_limited` and retryable. The new key never selects an account, tariff or retry. The existing content-refusal rule for failed inference still ends the request when the provider marks it explicitly. Unrecognized strings remain private.
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies [1345ad7]
+- Updated dependencies [9eb0dde]
+- Updated dependencies [37b41a7]
+  - @claudexor/core@6.6.4
+  - @claudexor/schema@6.6.4
+  - @claudexor/secrets@6.6.4
+  - @claudexor/util@6.6.4
+
 ## 6.6.3
 
 ### Patch Changes

@@ -188,7 +188,19 @@ import Testing
         #expect(group.cooldownUntil == nil)
         #expect(group.windows.first?.label == "Image generation (images)")
         #expect(group.windows.first?.appliesToText == false)
-        #expect(group.windows.first?.resetsAt == "2026-07-16T12:30:00Z")
+        // Only a retry delay is known: that is the engine's cooldown, not a
+        // vendor reset, so the row never says "Resets".
+        #expect(group.windows.first?.resetsAt == nil)
+        #expect(group.windows.first?.cooldownUntil == "2026-07-16T12:30:00Z")
+        #expect(group.nextResetAt == nil)
+        // A vendor-reported reset stays the reset; the equal cooldown is not repeated.
+        var imageWithReset = image
+        imageWithReset["resets_at"] = "2026-07-16T13:00:00Z"
+        imageWithReset["cooldown_until"] = "2026-07-16T13:00:00Z"
+        let resetSnapshot = try snapshot(harness: "codex", source: "codex_image_response", constraints: [imageWithReset])
+        let reset = try #require(QuotaPresentation.groups(from: [resetSnapshot], now: now).first?.windows.first)
+        #expect(reset.resetsAt == "2026-07-16T13:00:00Z")
+        #expect(reset.cooldownUntil == nil)
         #expect(imageSnapshot.constraints.first?.appliesToRequestKinds == ["image"])
         let textSnapshot = try snapshot(harness: "codex", constraints: [text])
         #expect(imageSnapshot.constraints.first?.presentationID != textSnapshot.constraints.first?.presentationID)
@@ -196,6 +208,73 @@ import Testing
         #expect(combined.windows.count == 2)
         #expect(Set(combined.windows.map(\.appliesToText)) == [false, true])
         #expect(combined.cooldownUntil == "2026-07-16T12:30:00Z")
+    }
+
+    @Test func memberCooldownIsItsScopedRowNotTheAccountBadge() throws {
+        // The daemon names a cooldown on one Cursor member `cooldown:model:<ids>`.
+        let member = try snapshot(
+            harness: "cursor", source: "cursor_rate_limit",
+            constraints: [
+                window("cooldown:model:grok-4.7-high", label: "Cooldown", used: nil,
+                       cooldownUntil: "2026-07-16T12:30:00Z", appliesToModels: ["grok-4.7-high"]),
+            ]
+        )
+        let group = try #require(QuotaPresentation.groups(from: [member], now: now).first)
+        #expect(group.cooldownUntil == nil)
+        #expect(group.windows.count == 1)
+        #expect(group.windows.first?.appliesToModels == ["grok-4.7-high"])
+        // Cursor's vendor limit reports no reset (resets_at null); the engine's
+        // own recheck time is the row's cooldown, never a vendor reset.
+        #expect(group.windows.first?.resetsAt == nil)
+        #expect(group.windows.first?.cooldownUntil == "2026-07-16T12:30:00Z")
+        #expect(group.nextResetAt == nil)
+        // An account-wide cooldown beside it is still the account's badge.
+        let wide = try snapshot(
+            harness: "cursor", source: "cursor_rate_limit",
+            constraints: [window("cooldown", label: "Cooldown", used: nil, cooldownUntil: "2026-07-16T12:40:00Z")]
+        )
+        let both = try #require(QuotaPresentation.groups(from: [member, wide], now: now).first)
+        #expect(both.cooldownUntil == "2026-07-16T12:40:00Z")
+        #expect(both.windows.count == 1)
+        #expect(both.windows.first?.cooldownUntil == "2026-07-16T12:30:00Z")
+    }
+
+    @Test func memberCooldownNeverBecomesTheNearestVendorReset() throws {
+        // A real vendor window resets at 14:00; a member cools down until 12:30.
+        // The chip's nearest reset must stay the vendor's 14:00.
+        let usage = try snapshot(harness: "cursor", source: "cursor_usage", constraints: [
+            window("monthly", label: "Month", used: 0.4, resetsAt: "2026-07-16T14:00:00Z"),
+        ])
+        let member = try snapshot(harness: "cursor", source: "cursor_rate_limit", constraints: [
+            window("cooldown:model:grok-4.7-high", label: "Cooldown", used: nil,
+                   cooldownUntil: "2026-07-16T12:30:00Z", appliesToModels: ["grok-4.7-high"]),
+        ])
+        let group = try #require(QuotaPresentation.groups(from: [usage, member], now: now).first)
+        #expect(group.nextResetAt == "2026-07-16T14:00:00Z")
+        #expect(group.windows.first { $0.id == usage.constraints[0].presentationID }?.cooldownUntil == nil)
+    }
+
+    @Test func memberCooldownWithAVendorResetShowsTheResetOnly() throws {
+        // When the vendor names the reset, the engine cools down exactly until it:
+        // the row says "Resets" and does not repeat the same instant as a cooldown.
+        let member = try snapshot(harness: "cursor", source: "cursor_rate_limit", constraints: [
+            window("cooldown:model:grok-4.7-high", label: "Cooldown", used: nil,
+                   resetsAt: "2026-07-16T12:30:00Z", cooldownUntil: "2026-07-16T12:30:00Z",
+                   appliesToModels: ["grok-4.7-high"]),
+        ])
+        let row = try #require(QuotaPresentation.groups(from: [member], now: now).first?.windows.first)
+        #expect(row.resetsAt == "2026-07-16T12:30:00Z")
+        #expect(row.cooldownUntil == nil)
+    }
+
+    @Test func expiredMemberCooldownLeavesNoDateOnItsRow() throws {
+        let member = try snapshot(harness: "cursor", source: "cursor_rate_limit", constraints: [
+            window("cooldown:model:grok-4.7-high", label: "Cooldown", used: nil,
+                   cooldownUntil: "2026-07-16T11:00:00Z", appliesToModels: ["grok-4.7-high"]),
+        ])
+        let row = try #require(QuotaPresentation.groups(from: [member], now: now).first?.windows.first)
+        #expect(row.resetsAt == nil)
+        #expect(row.cooldownUntil == nil)
     }
 
     @Test func expiredCooldownIsHidden() throws {

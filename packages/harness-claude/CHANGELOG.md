@@ -1,5 +1,26 @@
 # @claudexor/harness-claude
 
+## 6.6.4
+
+### Patch Changes
+
+- 37b41a7: `GET /v2/runs/:id?includeTimelineFacts=true` adds the typed facts of harness timeline rows: event type, tool status and exit code, and the context signal. Each fact appears only when the journal reports it. A command shows `ok` only with an observed end: an exit code, a typed exited outcome, or Claude's typed report that a foreground Bash or PowerShell call ended (its task completed, or its synchronous result arrived). A background handoff or an older record without that evidence shows no `ok` and no exit code. Omission or `false` keeps the released row shape.
+
+  Managed Codex app-server runs journal a completed context compaction of the run's own root turns as a typed status observation without token counts. It does not extend the inactivity window.
+
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies [1345ad7]
+- Updated dependencies [9eb0dde]
+- Updated dependencies [37b41a7]
+  - @claudexor/core@6.6.4
+  - @claudexor/schema@6.6.4
+  - @claudexor/secrets@6.6.4
+  - @claudexor/util@6.6.4
+
 ## 6.6.3
 
 ### Patch Changes

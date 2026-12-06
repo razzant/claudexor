@@ -342,6 +342,27 @@ describe("POST /v2/runs continueFrom: a family lane keeps its effective effort (
     expect(none).not.toHaveProperty("efforts");
     expect(none).not.toHaveProperty("effort");
   });
+
+  it("a native models entry for the primary wins over a scalar family: no level is inherited", async () => {
+    const root = tempDir();
+    const record = predecessor(root, {
+      params: {
+        prompt: "p",
+        mode: "agent",
+        scope: { kind: "project", root },
+        execution: { isolation: "live", delegated: true, workspaceRoot: root },
+        harnesses: ["cursor"],
+        model: "family/grok-4.7",
+        models: { cursor: "grok-4.7-high" },
+        effort: "low",
+      },
+    });
+    const successor = await continueWith(record, {});
+    expect(successor["models"]).toEqual({ cursor: "grok-4.7-high" });
+    // A native lane inherits no effort, as when the scalar names no family.
+    expect(successor).not.toHaveProperty("efforts");
+    expect(successor).not.toHaveProperty("effort");
+  });
 });
 
 describe("POST /v2/runs continueFrom: a Settings-chosen family lane stays frozen (W2 item 6)", () => {

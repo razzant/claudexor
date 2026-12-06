@@ -1,16 +1,23 @@
 import { defineHarnessProgram } from "@claudexor/core";
-import type { HarnessProgramPlatform } from "@claudexor/schema";
+import type { HarnessNewestSource, HarnessProgramPlatform } from "@claudexor/schema";
+
+/**
+ * The published OpenCode 1 pointer that the vendor's V1 installer reads first:
+ * `opencode-ai` carries only 1.x (2.x ships as `@opencode/cli`), whereas GitHub's
+ * Latest release may be 2.x. One HTTPS metadata read; nothing runs through npm.
+ * It does not prove every platform asset is published yet.
+ */
+const OPENCODE_V1_NEWEST: HarnessNewestSource = {
+  url: "https://registry.npmjs.org/opencode-ai/latest",
+  pick: {
+    kind: "json",
+    field: "version",
+  },
+};
 
 const posix: HarnessProgramPlatform = {
   launcherDirs: ["{home}/.local/bin", "{home}/.opencode/bin"],
-  newest: {
-    url: "https://api.github.com/repos/anomalyco/opencode/releases/latest",
-    pick: {
-      kind: "json",
-      field: "tag_name",
-      stripPrefix: "v",
-    },
-  },
+  newest: OPENCODE_V1_NEWEST,
   update: {
     kind: "exec",
     command: "{program}",
@@ -39,7 +46,7 @@ export const OPENCODE_PROGRAM = defineHarnessProgram({
     },
   ],
   versionScheme: "semver",
-  releaseNotesUrl: "https://github.com/anomalyco/opencode/releases/latest",
+  releaseNotesUrl: "https://github.com/anomalyco/opencode/releases",
   overrideEnv: "CLAUDEXOR_OPENCODE_BIN",
   installationEnv: ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"],
   legacyNpmPackage: "opencode-ai",
@@ -53,14 +60,7 @@ export const OPENCODE_PROGRAM = defineHarnessProgram({
         "{home}/.opencode/bin",
         "{localAppData}/Microsoft/WinGet/Links",
       ],
-      newest: {
-        url: "https://api.github.com/repos/anomalyco/opencode/releases/latest",
-        pick: {
-          kind: "json",
-          field: "tag_name",
-          stripPrefix: "v",
-        },
-      },
+      newest: OPENCODE_V1_NEWEST,
       update: {
         kind: "exec",
         command: "{program}",

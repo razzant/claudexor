@@ -404,7 +404,9 @@ export async function resolveAccountForRun(
         )
       : null;
     if (ctx.excludedProfileIds?.has(boundId)) {
-      boundSwitchReason = "the bound account does not support the requested model";
+      // Excluded because its list lacks the model, or because the member a
+      // family resolved to there is spent: neither cause is claimed here.
+      boundSwitchReason = "this request already found the bound account unable to serve its model";
     } else if (bound && dead) {
       boundSwitchReason = `the bound account's credential is unusable (${dead.code})`;
     } else if (bound) {

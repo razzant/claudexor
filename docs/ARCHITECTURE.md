@@ -777,6 +777,10 @@ the ordinary pool verdict over all of them (`credential_pool_exhausted`,
 earliest reset or unknown; a not-ready account, also one an Ask's readiness
 rule refused, is a cause whose windows set no reset; an absent family is no
 quota cause), recorded once as `route.account.pool_exhausted` with that reset.
+When the ordinary choice refused an Ask because an account's sign-in check was
+inconclusive, that retryable readiness refusal stands instead (INV-135): no
+reset and no pool event, its message naming each tried account's own cause.
+Stop ends the choice with no verdict.
 Like an ordinary preflight refusal, an implicit multi-harness pool omits that
 lane and an explicit pool refuses.
 The spawn gate (`runModelGovernedRoute`) re-judges the member it prepared: the
@@ -2027,7 +2031,10 @@ uses this block, labelled as a profile recheck after a prior invoice refusal. A
 late invoice holds after a login change only on the same unchanged registration.
 The refused operation ends without retry, rotation or model fallback; the recheck
 names no payment or reopening date. Other typed billing failures keep their own
-billing remedy, not an invoice claim or a Cursor hold. Mixed terminal diagnostics
+billing remedy, not an invoice claim or a Cursor hold, and also end the operation
+without retry, account rotation or model fallback: a typed `billing_error` status
+(in practice Claude's credit or payment refusal) moves no work to another paid
+account. No further ban is placed on the account. Mixed terminal diagnostics
 keep each failed attempt's guidance without advising a blanket replay.
 No transport retry replays the refused account,
 a reviewer seat's included, even when the refusal's words also read as a broken

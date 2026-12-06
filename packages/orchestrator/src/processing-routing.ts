@@ -1,8 +1,11 @@
 import {
+  type AdapterRegistry,
+  assertFamilyEffortPlaceable,
   type DiagnosticGeneration,
   ModelFamilyUnresolvedError,
   prepareHarnessProcessing,
   type PreparedHarnessProcessing,
+  supportsModelFamilySelectors,
 } from "@claudexor/core";
 import { billingKnowledgeForAuthRoute, processingBillingKnowledge } from "@claudexor/budget";
 import {
@@ -24,6 +27,33 @@ import {
   type FamilyAccountAdmission,
   type ReviewerFamilyAccounts,
 } from "./family-account-admission.js";
+
+/** A lane's run effort: its harness's (`efforts[id]`), else the run's, else the setting. */
+function laneEffort(
+  input: Pick<RunInput, "efforts" | "effort">,
+  harnessId: string,
+  setting: string | null | undefined,
+): string | null {
+  return input.efforts?.[harnessId] ?? input.effort ?? setting ?? null;
+}
+
+/** An explicitly selected lane whose `family/<key>` request no account could
+ * place (its grammar, then its level) is refused before any readiness,
+ * account or catalog read (`assertFamilyEffortPlaceable`); a placeable one is
+ * still resolved by each account's own read. */
+export function assertExplicitFamilyLanesPlaceable(
+  input: Pick<RunInput, "harnesses" | "models" | "efforts" | "effort">,
+  registry: AdapterRegistry,
+  settings: GlobalConfig["harnesses"],
+): void {
+  for (const id of input.harnesses ?? []) {
+    const setting = settings[id];
+    if (setting?.enabled === false || !supportsModelFamilySelectors(registry.get(id))) continue;
+    const model = input.models?.[id] ?? setting?.default_model ?? null;
+    if (isModelFamilySelector(model))
+      assertFamilyEffortPlaceable(model, laneEffort(input, id, setting?.effort));
+  }
+}
 
 export async function prepareRoutedProcessing(
   routes: RoutedAdapter[],
@@ -52,8 +82,10 @@ export async function prepareRoutedProcessing(
         prepareHarnessProcessing(route.adapter, {
           preference: input.processingPreference,
           model: route.quotaAdmission.model,
-          effort: input.efforts?.[harnessId] ?? input.effort ?? route.settings?.effort ?? null,
+          effort: laneEffort(input, harnessId, route.settings?.effort),
           cwd,
+          // Stop ends the account's catalog read now, not at its own limit.
+          ...(input.signal ? { abortSignal: input.signal } : {}),
           env: envFor?.(harnessId),
           credentialProfile: route.quotaAdmission.profile,
           // A lane pinned to its verified native session prepares for that route.
@@ -81,13 +113,21 @@ export async function prepareRoutedProcessing(
             restore: () => void Object.assign(route, first),
             prepare,
             seam: familyAccounts,
+            signal: input.signal,
           }).catch((error: unknown) => {
+            // Stop wins: a verdict over the accounts tried before it is no refusal.
+            if (input.signal?.aborted) return undefined;
             if (!isFamilyUnservedRefusal(error)) throw error;
             refused.push({ routed: route, error });
             return undefined;
           })
-        : await prepare();
-      if (!prepared) return;
+        : await prepare().catch((error: unknown) => {
+            if (input.signal?.aborted) return undefined;
+            throw error;
+          });
+      // A preparation that Stop ended read no catalog: nothing is recorded for
+      // the lane (no intent, no member), and its own dispatch sees the Stop.
+      if (!prepared || input.signal?.aborted) return;
       route.processing = prepared;
       // A withheld $0 Ask reads an "included" class only on the lane's own proof: a named row's
       // vendor verification (the router's own rule) or the verified native pin. The initial lease
@@ -216,7 +256,7 @@ export type ReviewerRun = Pick<
 /** One seat prepared and family-admitted exactly as a whole panel is, so an
  * explicit, automatic or injected seat passes the same admission. */
 export function reviewerSeatAdmission(
-  run: Pick<RunInput, "processingPreference" | "repoRoot">,
+  run: Pick<RunInput, "processingPreference" | "repoRoot" | "signal">,
   config: GlobalConfig,
   budget: PaidBudget,
   families?: ReviewerFamilyAccounts,
@@ -232,7 +272,7 @@ export type SeatPreparationFailure = "refuse" | "per_seat";
 
 export async function prepareReviewerProcessing(
   reviewers: ReviewerSpec[],
-  input: Pick<RunInput, "processingPreference" | "repoRoot">,
+  input: Pick<RunInput, "processingPreference" | "repoRoot" | "signal">,
   config: GlobalConfig,
   budget: PaidBudget,
   /** Moves an unpinned `family/<key>` seat off an account that cannot serve it. */
@@ -256,6 +296,7 @@ export async function prepareReviewerProcessing(
           credentialProfile: reviewer.credentialProfile,
           authPreference: reviewer.authPreference ?? undefined,
           allowPaid,
+          ...(input.signal ? { abortSignal: input.signal } : {}),
         });
       // A family seat is prepared on each account it may run on (the same
       // admission as a lane's); its effort, preference and paid policy never change.
@@ -273,12 +314,17 @@ export async function prepareReviewerProcessing(
               restore: () => (reviewer = original),
               prepare,
               seam,
+              signal: input.signal,
               // A spent member already known here refuses the panel before any
               // candidate spends (resolveReviewersWithArtifacts), not at dispatch.
               unserved: "refuse",
             })
           : prepare().catch(deferFamilyRefusal)
       ).catch((error: unknown) => {
+        if (input.signal?.aborted) {
+          reviewer = original;
+          return undefined;
+        }
         if (ordinaryFailure === "refuse") throw error;
         // Native and family branches alike: the seat keeps its own account and
         // its dispatch re-prepares there.

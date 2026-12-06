@@ -33,6 +33,9 @@ export interface TransientFailureObservation {
   entitlementDenied?: true;
   /** Adapter-proven unpaid invoice, not merely the vendor's generic billing category. */
   cursorUnpaidInvoice?: true;
+  /** The try's own account refused it before any send (`recordAccountRefusal`).
+   * In memory only, for the in-run decision. */
+  accountScoped?: true;
   adapterCode: string | null;
 }
 

@@ -145,7 +145,8 @@ function familyLanes(
     if (fromContract) models[harness] = model as string;
     if (typeof effort === "string") efforts[harness] = effort;
   };
-  for (const [harness, model] of Object.entries(record(params["models"])))
+  const map = record(params["models"]);
+  for (const [harness, model] of Object.entries(map))
     lane(harness, model, named[harness] ?? scalar);
   const harnesses = Array.isArray(params["harnesses"]) ? params["harnesses"] : [];
   const primary =
@@ -154,7 +155,9 @@ function familyLanes(
       : harnesses.length === 1 && typeof harnesses[0] === "string"
         ? harnesses[0]
         : undefined;
-  if (primary && !(primary in efforts)) lane(primary, params["model"], named[primary] ?? scalar);
+  // A `models` entry wins over the scalar model, so a native one leaves the
+  // primary a native lane whatever the scalar names.
+  if (primary && !(primary in map)) lane(primary, params["model"], named[primary] ?? scalar);
   const frozen = readFrozenRouting(predecessor);
   for (const [harness, model] of Object.entries(frozen.models ?? {}))
     lane(harness, model, frozen.efforts?.[harness] ?? efforts[harness], true);

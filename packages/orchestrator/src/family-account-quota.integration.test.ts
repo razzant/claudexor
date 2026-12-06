@@ -15,6 +15,7 @@ import {
   type QuotaSnapshot,
 } from "@claudexor/schema";
 import { Orchestrator } from "./orchestrator.js";
+import { movableStore } from "./continuation-chain.test-support.js";
 
 /**
  * W1 residuals 1 and 4 through a real `Orchestrator.run`: a `family/<key>`
@@ -120,9 +121,21 @@ interface Sent {
   native: string | null;
 }
 
-function carrier(sent: Sent[], reads: string[], id = "carrier"): HarnessAdapter {
+type ReadHook = (
+  profile: string,
+  spec: Parameters<NonNullable<HarnessAdapter["prepareProcessing"]>>[0],
+) => Promise<HarnessModel[] | void>;
+
+function carrier(
+  sent: Sent[],
+  reads: string[],
+  id = "carrier",
+  hooks: { probes?: string[]; onRead?: ReadHook; models?: HarnessAdapter["models"] } = {},
+): HarnessAdapter {
   return {
     id,
+    // The model-truth inventory the run's own gates read (absent unless a case adds it).
+    ...(hooks.models ? { models: hooks.models } : {}),
     effortParameter: "--model",
     discover: async () =>
       HarnessManifest.parse({
@@ -150,6 +163,7 @@ function carrier(sent: Sent[], reads: string[], id = "carrier"): HarnessAdapter 
         ],
       }),
     async probeCredentialProfile(profile) {
+      hooks.probes?.push(profile.profile_id);
       return {
         profile_id: profile.profile_id,
         harness_id: id,
@@ -164,8 +178,9 @@ function carrier(sent: Sent[], reads: string[], id = "carrier"): HarnessAdapter 
       const profile = spec.credentialProfile?.profile_id ?? "default";
       const family = isModelFamilySelector(spec.model) ? spec.model : null;
       if (family) reads.push(profile);
+      const listed = (family && (await hooks.onRead?.(profile, spec))) || rows(profile);
       const level = family
-        ? selectModelFamilyVariant(spec.effort, family, rows(profile), "unread")
+        ? selectModelFamilyVariant(spec.effort, family, listed, "unread")
         : { model: spec.model, effort: undefined };
       return {
         model: level.model,
@@ -205,12 +220,25 @@ async function ask(args: {
   profileless?: boolean;
   /** No harness named: the Auto pool, with a healthy native `sibling` in it. */
   implicit?: boolean;
+  /** The run's Stop, and a hook inside each account's family list read. */
+  signal?: AbortSignal;
+  onRead?: ReadHook;
+  probes?: string[];
+  models?: HarnessAdapter["models"];
+  /** Wraps the carrier (e.g. a first try that acts, then dies). */
+  adapt?: (adapter: HarnessAdapter) => HarnessAdapter;
 }) {
   const { root } = setup(args.pin, !args.profileless);
   const sent: Sent[] = [];
   const siblingSent: Sent[] = [];
   const reads: string[] = [];
-  const adapter = carrier(sent, reads);
+  const probes: string[] = args.probes ?? [];
+  const base = carrier(sent, reads, "carrier", {
+    probes,
+    onRead: args.onRead,
+    models: args.models,
+  });
+  const adapter = args.adapt ? args.adapt(base) : base;
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
   const result = await new Orchestrator({
     registry: new Map([
@@ -230,6 +258,7 @@ async function ask(args: {
     review: false,
     web: "off",
     ...(args.pin ? { credentialProfileId: args.pin } : {}),
+    ...(args.signal ? { signal: args.signal } : {}),
     onEvent: (event) =>
       events.push({ type: event.type, payload: (event.payload ?? {}) as Record<string, unknown> }),
   });
@@ -242,7 +271,7 @@ async function ask(args: {
     expect(isModelFamilySelector(send.native)).toBe(false);
     expect(CATALOGS[send.profile ?? ""] ?? []).toContain(send.native);
   }
-  return { result, sent, siblingSent, reads, events, failure };
+  return { result, sent, siblingSent, reads, probes, events, failure };
 }
 
 describe("a family request is judged by the member each account resolves (W1 residual 1)", () => {
@@ -321,6 +350,41 @@ describe("a family request is judged by the member each account resolves (W1 res
     expect(run.events.map((e) => e.type)).not.toContain("route.profile.credential_unusable");
   });
 
+  it("a member spent after the first try acted stops the attempt: no same-account transport retry", async () => {
+    const tries: string[] = [];
+    const run = await ask({
+      model: "family/grok-4.7",
+      effort: "high",
+      // a's High cools once the first try ran: the next try's spawn gate judges it.
+      snapshots: () => (tries.length > 0 ? [cooled("a", ["grok-4.7-high"])] : []),
+      adapt: (base) => ({
+        ...base,
+        // A native session the same account could resume (`afterTransport`).
+        continuity: movableStore(),
+        async *run(spec, ...rest) {
+          tries.push(spec.credential_profile?.profile_id ?? "default");
+          if (tries.length > 1) return yield* base.run(spec, ...rest);
+          // The first try opens a session and acts, then its stream ends in an untyped error.
+          const store = join(spec.credential_profile!.isolation_locator!, "sessions");
+          mkdirSync(store, { recursive: true });
+          writeFileSync(join(store, "sid-a.jsonl"), "{}\n");
+          const common = { session_id: spec.session_id, ts: new Date().toISOString() };
+          yield { ...common, type: "started", payload: { native_session_id: "sid-a" } };
+          yield { ...common, type: "thinking", text: "reading the repository" };
+          yield { ...common, type: "error", error: "stream ended unexpectedly" };
+        },
+      }),
+    });
+    // a's next try is refused before any send; no backoff retry on a, no other try.
+    expect(tries).toEqual(["a"]);
+    expect(run.reads.filter((id) => id === "a")).toHaveLength(3);
+    expect(run.result.lifecycle).toBe("failed");
+    expect(run.failure()).toMatchObject({ code: "subscription_window_exhausted" });
+    // A typed stop, as for any typed refusal after progress; never a transport death.
+    const failed = run.events.find((e) => e.type === "run.failed")?.payload;
+    expect(failed?.["resumable"]).toMatchObject({ cause: "other" });
+  });
+
   it("a native id keeps its semantics: judged as requested, never re-resolved", async () => {
     const run = await ask({
       model: "grok-4.7-high",
@@ -360,15 +424,169 @@ describe("a family absent from one account's read list moves on (W1 residual 4)"
     expect(run.events.map((e) => e.type)).not.toContain("route.profile.credential_unusable");
   });
 
-  it("a request error (an effort outside the order) stays terminal: one account, no walk", async () => {
+  it("a request error (an effort outside the order) stays terminal: no account is probed or read", async () => {
     const run = await ask({
       model: "family/grok-4.7",
       effort: "bogus",
       snapshots: () => [],
     });
     expect(run.sent).toEqual([]);
-    expect(new Set(run.reads)).toEqual(new Set(["a"]));
+    // Refused before any readiness, account or catalog read (docs/ARCHITECTURE.md).
+    expect(run.reads).toEqual([]);
+    expect(run.probes).toEqual([]);
     expect(run.failure()).toMatchObject({ code: "model_selection_required" });
+    expect(run.result.summary).toContain('effort "bogus" is outside the shared preference order');
+  });
+
+  it("the same request with a placeable effort still probes and reads its account (control)", async () => {
+    const run = await ask({ model: "family/grok-4.7", effort: "high", snapshots: () => [] });
+    expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
+    expect(run.probes.length).toBeGreaterThan(0);
+    expect(run.reads[0]).toBe("a");
+  });
+});
+
+describe("Stop during a family lane's account preparation (#805 release review)", () => {
+  it("a pending list read receives the run's Stop and ends now; no next account, no send", async () => {
+    const stop = new AbortController();
+    let readSignal: AbortSignal | undefined;
+    let ended: "stop" | "own limit" | undefined;
+    const run = await ask({
+      model: "family/grok-5",
+      effort: "high",
+      snapshots: () => [],
+      signal: stop.signal,
+      onRead: async (profile, spec) => {
+        if (profile !== "a" || readSignal) return;
+        readSignal = spec.abortSignal;
+        setTimeout(() => stop.abort(), 10);
+        // A vendor list that answers only when its process is ended (or its own 5 s limit).
+        await new Promise<void>((resolve) => {
+          const limit = setTimeout(() => ((ended = "own limit"), resolve()), 5_000);
+          spec.abortSignal?.addEventListener("abort", () => {
+            clearTimeout(limit);
+            ended = "stop";
+            resolve();
+          });
+        });
+        // A read ended by Stop is unknown: the adapter returns no rows.
+        return spec.abortSignal?.aborted ? ([] as HarnessModel[]) : undefined;
+      },
+    });
+    expect(readSignal?.aborted).toBe(true);
+    expect(ended).toBe("stop");
+    expect(run.reads.filter((id) => id !== "a")).toEqual([]);
+    expect(run.sent).toEqual([]);
+    expect(run.result.lifecycle, run.result.summary).toBe("cancelled");
+  });
+
+  it("Stop while the first account's list lacks the family: the rotation visits no other account", async () => {
+    const stop = new AbortController();
+    let probesAtStop: string[] | undefined;
+    const probes: string[] = [];
+    const run = await ask({
+      probes,
+      model: "family/grok-5",
+      effort: "high",
+      snapshots: () => [],
+      signal: stop.signal,
+      onRead: async (profile) => {
+        // The list was printed (a lacks grok-5) as Stop arrived.
+        if (profile !== "a" || stop.signal.aborted) return;
+        probesAtStop = [...probes];
+        stop.abort();
+      },
+    });
+    // No account is re-admitted (probed) or read after the Stop.
+    expect(run.reads.filter((id) => id !== "a")).toEqual([]);
+    expect(run.probes.slice(0, probesAtStop?.length)).toEqual(probesAtStop);
+    expect(run.probes.slice(probesAtStop?.length ?? 0).filter((id) => id !== "a")).toEqual([]);
+    expect(run.sent).toEqual([]);
+    // Stop wins over the verdict a's refusal alone would have given.
+    expect(run.result.lifecycle, run.result.summary).toBe("cancelled");
+    expect(run.result.summary).not.toContain("model_selection_required");
+  });
+
+  it("Stop beats the pool verdict over the accounts tried before it (a's member spent)", async () => {
+    const stop = new AbortController();
+    const run = await ask({
+      model: "family/grok-4.7",
+      effort: "high",
+      // Only b and c could still serve High; the Stop arrives during a's read.
+      snapshots: () => [cooled("a", ["grok-4.7-high"])],
+      signal: stop.signal,
+      onRead: async (profile) => {
+        if (profile === "a") stop.abort();
+      },
+    });
+    expect(run.reads.filter((id) => id !== "a")).toEqual([]);
+    expect(run.sent).toEqual([]);
+    expect(run.result.lifecycle, run.result.summary).toBe("cancelled");
+    expect(run.result.summary).not.toMatch(/credential pool exhausted|model_selection_required/);
+  });
+
+  it("Stop after two accounts refused records no pool verdict event for the Stopped lane", async () => {
+    const stop = new AbortController();
+    const run = await ask({
+      model: "family/grok-4.7",
+      effort: "high",
+      // a's High and b's Medium are spent; Stop arrives during b's read, before c.
+      snapshots: () => [cooled("a", ["grok-4.7-high"]), cooled("b", ["grok-4.7-medium"])],
+      signal: stop.signal,
+      onRead: async (profile) => {
+        if (profile === "b") stop.abort();
+      },
+    });
+    expect(run.reads.filter((id) => id === "c")).toEqual([]);
+    expect(run.sent).toEqual([]);
+    expect(run.result.lifecycle, run.result.summary).toBe("cancelled");
+    expect(run.events.filter((e) => e.type === "route.account.pool_exhausted")).toEqual([]);
+  });
+
+  it("a pending model-truth read of the run's own gate receives the Stop; nothing else is read or sent", async () => {
+    const stop = new AbortController();
+    const truth: Array<AbortSignal | undefined> = [];
+    let ended: "stop" | "own limit" | undefined;
+    const run = await ask({
+      model: "family/grok-4.7",
+      effort: "high",
+      snapshots: () => [],
+      signal: stop.signal,
+      models: async (spec) => {
+        truth.push(spec?.abortSignal);
+        setTimeout(() => stop.abort(), 10);
+        await new Promise<void>((resolve) => {
+          const limit = setTimeout(() => ((ended = "own limit"), resolve()), 5_000);
+          spec?.abortSignal?.addEventListener("abort", () => {
+            clearTimeout(limit);
+            ended = "stop";
+            resolve();
+          });
+        });
+        return spec?.abortSignal?.aborted ? [] : rows(spec?.credentialProfile?.profile_id ?? "");
+      },
+    });
+    expect(truth).toHaveLength(1);
+    expect(truth[0]?.aborted).toBe(true);
+    expect(ended).toBe("stop");
+    expect(run.sent).toEqual([]);
+    expect(run.result.lifecycle, run.result.summary).toBe("cancelled");
+  });
+
+  it("the same gate without a Stop reads once and serves (control)", async () => {
+    let reads = 0;
+    const run = await ask({
+      model: "family/grok-4.7",
+      effort: "high",
+      snapshots: () => [],
+      models: async (spec) => {
+        reads++;
+        return rows(spec?.credentialProfile?.profile_id ?? "");
+      },
+    });
+    expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
+    expect(reads).toBeGreaterThan(0);
+    expect(run.sent).toHaveLength(1);
   });
 });
 

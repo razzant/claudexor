@@ -39,6 +39,7 @@ import {
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
 import { limitSubjectRoute } from "./credential-profile-rotation.js";
+import { AskReadinessRefusal } from "./account-admission-refusal.js";
 import { quotaRefusalBasis, quotaRefusalWithScope } from "./quota-refusal-scope.js";
 import { classifyAdapterThrow } from "./transientClassify.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
@@ -148,8 +149,11 @@ export interface FamilyAccountAdmission {
  *   account-wide cooldown or an account not ready): the ordinary pool verdict
  *   over all of them (`credentialPoolExhausted`: earliest reset of its members
  *   or unknown; an account without the family is model-incompatible, never
- *   quota evidence, and a not-ready one's windows promise no reopening).
- * Any other error of that choice is rethrown, never read as "no account".
+ *   quota evidence, and a not-ready one's windows promise no reopening);
+ * - except when the ordinary choice refused an Ask because an account's
+ *   sign-in check was inconclusive: its retryable readiness refusal, with no
+ *   reset, naming each tried account's own cause (INV-135).
+ * Stop ends it with no verdict. Any other error of that choice is rethrown, never read as "no account".
  * Quota refusals are thrown so the caller treats them exactly like an ordinary
  * account preflight refusal. Every refusal it throws is `familyUnserved`.
  * An unread or empty list is no known blocker: it stays deferred either way.
@@ -164,6 +168,8 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
   prepare: () => Promise<PreparedHarnessProcessing>;
   seam: Pick<FamilyAccountAdmission, "memberBlock" | "reselect" | "poolExhausted"> | undefined;
   unserved?: "defer" | "refuse";
+  /** The run's Stop: once it fires no further account is chosen, admitted or read. */
+  signal?: AbortSignal | undefined;
 }): Promise<PreparedHarnessProcessing | undefined> {
   const tried: TriedAccount[] = [];
   // null = this account refused it (recorded in `tried`); undefined = no
@@ -196,7 +202,11 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
   // The ordinary choice's own rows for the accounts it refused before any
   // preparation (e.g. an account-wide cooldown): the rest of the pool.
   let rest: readonly PoolExhaustionCandidate[] = [];
-  while (args.seam && first.profile) {
+  // The ordinary choice's retryable "readiness unknown" Ask refusal (INV-135),
+  // as distinct from a definitive one (signed out) or a quota verdict.
+  let readiness: AskReadinessRefusal | null = null;
+  const stopped = () => args.signal?.aborted === true;
+  while (args.seam && first.profile && !stopped()) {
     let next: CredentialProfile | null;
     try {
       next = await args.seam.reselect(args.harnessId, args.model, args.defaultRoute, excluded);
@@ -206,26 +216,52 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
       const rows = poolRefusalRows(error);
       if (!rows) throw error;
       rest = rows.filter((row) => !excluded.has(row.profile_id));
+      if (error instanceof AskReadinessRefusal && error.credentialReadiness?.state === "unknown")
+        readiness = error;
       break;
     }
-    if (!next || excluded.has(next.profile_id)) break;
+    if (!next || excluded.has(next.profile_id) || stopped()) break;
     excluded.add(next.profile_id);
     await args.admit(next);
+    if (stopped()) break;
     const attempt = await tryAccount();
     if (attempt !== null) return attempt;
   }
   // No account serves it: the first account stands (routing keeps judging the
   // selector, not a spent member) and the tried accounts state why.
   args.restore(first);
+  // Stop ended the choice: no verdict, no pool event (the caller states the Stop).
+  if (stopped()) return undefined;
   // The rest joins only when one of its accounts states a cause (a limit, or
   // not ready: `poolCauseRow`); disabled or incompatible accounts leave the
   // tried accounts' own verdict (e.g. an absent family) standing.
   if (!rest.some(poolCauseRow)) rest = [];
   const pooled = rest.length > 0 || tried.some(({ blocker }) => "quotaRefusal" in blocker);
   if (tried.length === 0 || !(pooled || args.unserved === "refuse")) return undefined;
-  const refusal = familyAccountsRefusal(args.harnessId, args.model, tried, rest);
-  if (poolRefusalRows(refusal)) args.seam?.poolExhausted?.(args.harnessId, refusal);
+  // An account whose sign-in check was inconclusive may still serve it: the Ask
+  // stays retryable and promises no pool reset (INV-135), exactly as the same
+  // pool answers a native model; each tried account's own cause and reset stay
+  // in its statement. Otherwise the ordinary pool verdict over all of them.
+  const refusal = readiness
+    ? familyReadinessUnknown(readiness, tried)
+    : familyAccountsRefusal(args.harnessId, args.model, tried, rest);
+  if (!readiness && poolRefusalRows(refusal)) args.seam?.poolExhausted?.(args.harnessId, refusal);
   throw Object.assign(refusal, { familyUnserved: true as const });
+}
+
+/** The ordinary choice's retryable readiness refusal, naming the accounts the
+ * family request already tried and why each could not serve it. */
+function familyReadinessUnknown(
+  readiness: AskReadinessRefusal,
+  tried: readonly TriedAccount[],
+): AskReadinessRefusal {
+  const causes = tried.map(
+    ({ profile, blocker }) => `${profile?.profile_id ?? "default"}: ${blocker.message}`,
+  );
+  return new AskReadinessRefusal(
+    `${readiness.message} Accounts already tried for this family request: ${causes.join("; ")}.`,
+    { credentialReadiness: readiness.credentialReadiness, nextActions: readiness.nextActions },
+  );
 }
 
 /** A refusal `prepareFamilyAccount` threw because no account could serve the
@@ -300,6 +336,7 @@ export function recordAccountRefusal(
     category: "quotaRefusal" in err ? "rate_limited" : "config_error",
     retryable: false,
     adapterCode: err.code ?? "account_scoped_refusal",
+    accountScoped: true,
   });
   return true;
 }

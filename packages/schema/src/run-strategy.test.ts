@@ -8,6 +8,7 @@ import {
   runExecutionWorkspaceViolation,
   runStartRequiresGit,
   runStartStrategyViolations,
+  strictModelViolation,
 } from "./run-strategy.js";
 
 describe("run access and strategy", () => {
@@ -183,4 +184,49 @@ describe("run-control applicability", () => {
       ]);
     },
   );
+});
+
+describe("strictModel completeness", () => {
+  const route = "strictModel requires one explicit harness and one explicit model for that harness";
+  const lanes = "strictModel cannot be combined with a multi-lane strategy";
+  const one = { harnesses: ["codex"] };
+  it.each([
+    ["strict scalar model", { ...one, strictModel: true, model: "gpt-6.2" }, null],
+    ["strict map entry", { ...one, strictModel: true, models: { codex: "gpt-6.2" } }, null],
+    [
+      "strict primary that is the harness",
+      { ...one, strictModel: true, primaryHarness: "codex", model: "gpt-6.2" },
+      null,
+    ],
+    ["strict off", { strictModel: false, model: "auto" }, null],
+    ["strict omitted", { harnesses: ["codex", "claude"] }, null],
+    ["blank model", { ...one, strictModel: true, model: "  " }, route],
+    ["auto model", { ...one, strictModel: true, model: "Auto" }, route],
+    ["no model", { ...one, strictModel: true }, route],
+    [
+      "two harnesses",
+      { harnesses: ["codex", "claude"], strictModel: true, model: "gpt-6.2" },
+      route,
+    ],
+    [
+      "foreign map entry",
+      { ...one, strictModel: true, models: { codex: "gpt-6.2", claude: "opus" } },
+      route,
+    ],
+    [
+      "map disagrees with scalar",
+      { ...one, strictModel: true, model: "gpt-6.2", models: { codex: "gpt-6.1" } },
+      route,
+    ],
+    [
+      "wrong primary",
+      { ...one, strictModel: true, primaryHarness: "claude", model: "gpt-6.2" },
+      route,
+    ],
+    ["n > 1", { ...one, strictModel: true, model: "gpt-6.2", n: 2 }, lanes],
+    ["Council", { ...one, strictModel: true, model: "gpt-6.2", council: true }, lanes],
+    ["Deep Scan", { ...one, strictModel: true, model: "gpt-6.2", deepScan: true }, lanes],
+  ] as const)("%s", (_case, value, expected) => {
+    expect(strictModelViolation(value)).toBe(expected);
+  });
 });

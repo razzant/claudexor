@@ -85,9 +85,11 @@ export function legacyRunOutcomeFacts(
 export { runFactsForReader } from "@claudexor/schema";
 
 export function varyRunFacts(res: ServerResponse, method: string, path: string): void {
-  if (method === "GET" && /^\/(?:runs(?:\/[^/]+)?|threads\/[^/]+)$/.test(path)) {
+  if (method !== "GET") return;
+  // Thread detail has no route or failure for the receipt to change.
+  if (/^\/runs(?:\/[^/]+)?$/.test(path))
     res.setHeader("Vary", `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}`);
-  }
+  else if (/^\/threads\/[^/]+$/.test(path)) res.setHeader("Vary", CONTROL_CAPABILITIES_HEADER);
 }
 
 export function readsRouteReceipt(req: IncomingMessage): boolean {

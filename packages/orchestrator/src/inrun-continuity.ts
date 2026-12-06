@@ -274,8 +274,9 @@ export class InRunContinuity {
     if (facts.singleNativeTry)
       return this.breakWith(facts.sawTypedLimit ? "vendor_limit" : "other");
     if (!this.acted) return this.legacy(facts);
-    // A typed refusal stops, unless the hop's target refused before any work of its own.
-    if (facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category)))
+    // A typed refusal, or the account's own before any send (never a transport retry
+    // it refuses again), stops, unless the hop's target refused before any work of its own.
+    if (facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category) || t.accountScoped))
       return hopRefused ? this.hopWithWork(facts, "other") : this.breakWith("other");
     // A11: a bare backoff frame (a delay, no reset, no constraint) is transport —
     // the same session is simply resumed — when a session exists to resume;

@@ -71,6 +71,11 @@ async function runFixture(
     legacyDisconnect?: boolean;
     managed?: false | "default";
     observed?: unknown;
+    /** A resumed thread's earlier turn starts and reports usage after dispatch, before the reply. */
+    inflight?: boolean;
+    /** This run's own turn starts and reports usage before the reply names it. */
+    earlyOwn?: boolean;
+    refuseTurn?: boolean;
   } = {},
 ) {
   const calls: JsonObject[] = [];
@@ -191,9 +196,26 @@ async function runFixture(
           push(usage(undefined, "turn", 878_000));
           push(usage("root", undefined, 879_000));
           push(usage("root", "turn", "880000"));
+          if (options.inflight) {
+            push({
+              method: "turn/started",
+              params: { threadId: "root", turn: { id: "inflight" } },
+            });
+            push(usage("root", "inflight", 870_000));
+          }
+          const own = () => {
+            push({ method: "turn/started", params: { threadId: "root", turn: { id: "turn" } } });
+            push(
+              usage("root", "turn", options.observed === undefined ? 828_400 : options.observed),
+            );
+          };
+          if (options.earlyOwn) own();
+          if (options.refuseTurn) {
+            push({ id: call["id"], error: { code: -32600, message: "turn refused" } });
+            break;
+          }
           respond({ turn: options.omitTurnReplyId ? {} : { id: "turn" } });
-          push({ method: "turn/started", params: { threadId: "root", turn: { id: "turn" } } });
-          push(usage("root", "turn", options.observed === undefined ? 828_400 : options.observed));
+          if (!options.earlyOwn) own();
           push(usage("root", "previous", 881_000));
           push(usage("root", "turn", 0));
           if (options.disconnect) {
@@ -492,6 +514,72 @@ describe("managed native Codex context window", () => {
       observed_tokens: null,
     });
   });
+
+  it.each([
+    ["after the reply", false],
+    ["before the reply", true],
+  ] as const)(
+    "keeps a resumed predecessor's in-flight usage out of this run's window; own frames %s count",
+    async (_label, earlyOwn) => {
+      const { completed, events } = await runFixture({
+        resume: true,
+        model: "current",
+        inflight: true,
+        earlyOwn,
+      });
+      expect(
+        events
+          .filter(({ type, native_context_window }) => type === "status" && native_context_window)
+          .map(({ native_context_window }) => native_context_window?.observed_tokens),
+      ).toEqual([828_400]);
+      expect(completed.native_context_window).toEqual(WIN);
+    },
+  );
+
+  it.each([false, true])(
+    "a resumed turn the reply does not name keeps the window unknown, the launch unchanged (in-flight predecessor: %s)",
+    async (inflight) => {
+      const { completed, events } = await runFixture({
+        resume: true,
+        model: "current",
+        inflight,
+        omitTurnReplyId: true,
+      });
+      // Legacy launch, unchanged: the first root turn/started names the started
+      // event, here a replayed predecessor turn, so it proves no ownership.
+      expect(events.find(({ type }) => type === "started")?.payload).toMatchObject({
+        native_turn_id: "previous",
+      });
+      expect(
+        events.filter(({ native_context_window }) => native_context_window?.observed_tokens),
+      ).toEqual([]);
+      expect(completed.native_context_window).toEqual({
+        requested_tokens: WIN.requested_tokens,
+        observed_tokens: null,
+      });
+    },
+  );
+
+  it.each([false, true])(
+    "observes nothing when this run's turn/start is refused (own early frames: %s)",
+    async (earlyOwn) => {
+      const { completed, events } = await runFixture({
+        resume: true,
+        model: "current",
+        inflight: true,
+        earlyOwn,
+        refuseTurn: true,
+      });
+      expect(events.some(({ type }) => type === "error")).toBe(true);
+      expect(
+        events.filter(({ native_context_window }) => native_context_window?.observed_tokens),
+      ).toEqual([]);
+      expect(completed.native_context_window).toEqual({
+        requested_tokens: WIN.requested_tokens,
+        observed_tokens: null,
+      });
+    },
+  );
 
   it("reports the request with unknown observation when no current root update carries a number", async () => {
     const { completed } = await runFixture({ observed: null });

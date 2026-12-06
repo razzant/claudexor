@@ -2,7 +2,9 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import { RunFailure, RunTelemetry, type HarnessEvent } from "@claudexor/schema";
+import { RunFailure, RunTelemetry, makeOutcomeFacts, type HarnessEvent } from "@claudexor/schema";
+import { convergenceAuthor } from "./candidateTerminals.js";
+import type { CandidateRun } from "./candidateEvidence.js";
 import { InRunContinuity } from "./inrun-continuity.js";
 import { run } from "./inrun-continuity.test-support.js";
 
@@ -116,6 +118,49 @@ describe("a failure names its author, never a diagnostic stand-in", () => {
     } finally {
       finish.mockRestore();
     }
+  });
+});
+
+describe("the convergence terminal names the last attempt only for its own failure", () => {
+  it("a cancelled Agent convergence names no attempt or harness", async () => {
+    const stop = new AbortController();
+    const o = await run({
+      mode: "agent",
+      profiles: ["a"],
+      input: { attempts: 2, review: false, inPlace: false, signal: stop.signal },
+      script: function* ({ emit }) {
+        yield emit({ type: "started" });
+        stop.abort();
+        yield* broke(emit);
+      },
+    });
+    expect(o.result.lifecycle).toBe("cancelled");
+    const failure = failureOf(o);
+    expect(failure).toMatchObject({ category: "cancelled", attemptId: null, harnessId: null });
+    expect(failure.attemptIsAuthor).toBeUndefined();
+  });
+
+  const last = { attemptId: "a02", harnessId: "fake", errored: true } as CandidateRun;
+  const author = (lifecycle: "failed" | "cancelled", reason: string | null, decision = false) =>
+    convergenceAuthor(
+      last,
+      makeOutcomeFacts(lifecycle, { reason } as never),
+      decision,
+      lifecycle === "failed" ? "stream broke" : null,
+      undefined,
+    );
+
+  it.each([
+    ["budget exhausted", author("failed", "budget_exhausted")],
+    ["budget overshoot", author("failed", "budget_overshoot")],
+    ["cancelled", author("cancelled", "cancelled")],
+    ["needs a decision", author("failed", "not_converged", true)],
+  ])("%s: no attempt is the author", (_case, named) => {
+    expect(named).toEqual({ harnessId: null, attemptId: null });
+  });
+
+  it("the last attempt's own failure keeps its attempt and harness", () => {
+    expect(author("failed", "not_converged")).toEqual({ harnessId: "fake", attemptId: "a02" });
   });
 });
 

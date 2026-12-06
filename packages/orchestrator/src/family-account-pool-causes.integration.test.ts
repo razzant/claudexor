@@ -271,22 +271,53 @@ async function ask(args: {
 }
 
 describe("M1: an Antigravity fresh Ask whose remaining account is not ready", () => {
-  for (const b of ["signed_out", "unknown"] as const) {
-    it(`explicit, b ${b}: the pool verdict keeps a's member reset and both accounts' causes`, async () => {
-      const run = await ask({
-        agy: true,
-        b,
-        model: "family/grok-4.7",
-        snapshots: [cooled("a", ["grok-4.7-high"], SOON)],
-      });
-      expect(run.sent).toEqual([]);
-      expect(run.result.lifecycle).toBe("failed");
-      expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: SOON });
-      // a's spent member is quota; b's readiness is no quota evidence.
-      expect(run.result.summary).toContain("the available accounts cannot serve this request");
-      expect(run.result.summary).not.toContain("has no ready account");
+  it("explicit, b signed out: the pool verdict keeps a's member reset and both accounts' causes", async () => {
+    const run = await ask({
+      agy: true,
+      b: "signed_out",
+      model: "family/grok-4.7",
+      snapshots: [cooled("a", ["grok-4.7-high"], SOON)],
     });
+    expect(run.sent).toEqual([]);
+    expect(run.result.lifecycle).toBe("failed");
+    expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: SOON });
+    expect(run.failure()?.["credentialReadiness"]).toBeUndefined();
+    // a's spent member is quota; b's sign-out is no quota evidence.
+    expect(run.result.summary).toContain("the available accounts cannot serve this request");
+    expect(run.result.summary).not.toContain("has no ready account");
+    expect(run.poolEvents().at(-1)).toMatchObject({ harness_id: "carrier", resets_at: SOON });
+  });
 
+  it("explicit, b unknown: retryable readiness with no pool reset, a's reset and b's cause recorded", async () => {
+    const run = await ask({
+      agy: true,
+      b: "unknown",
+      model: "family/grok-4.7",
+      snapshots: [cooled("a", ["grok-4.7-high"], SOON)],
+    });
+    expect(run.sent).toEqual([]);
+    expect(run.result.lifecycle).toBe("failed");
+    // The same answer the pool gives a native model (INV-135): retry, no reset.
+    const failure = run.failure()!;
+    expect(failure).toMatchObject({
+      category: "harness_unavailable",
+      resetsAt: null,
+      credentialReadiness: { state: "unknown", retryable: true },
+      nextActions: ["Retry when the local sign-in check can respond."],
+    });
+    expect(failure["code"]).not.toBe("credential_pool_exhausted");
+    expect(failure).not.toHaveProperty("quotaRefusal");
+    // The persisted record still names b's inconclusive check and a's spent
+    // member with its own reset; no pool event promises that reset.
+    const said = String(failure["safeMessage"]);
+    expect(said).toContain("carrier sign-in readiness is unknown");
+    expect(said).toContain("b: the sign-in check did not answer");
+    expect(said).toMatch(/a: credential profile "a" \(carrier\) cannot send "grok-4\.7-high"/);
+    expect(said).toContain(`resets ${SOON}`);
+    expect(run.poolEvents()).toEqual([]);
+  });
+
+  for (const b of ["signed_out", "unknown"] as const) {
     it(`implicit Auto, b ${b}: the family lane is omitted and a healthy sibling answers`, async () => {
       const run = await ask({
         agy: true,
@@ -311,17 +342,23 @@ describe("M1: an Antigravity fresh Ask whose remaining account is not ready", ()
     expect(run.sent).toEqual([{ profile: "b", native: "grok-4.7-high" }]);
   });
 
-  it("control: a pinned account keeps its own member refusal and reset", async () => {
-    const run = await ask({
-      agy: true,
-      b: "signed_out",
-      pin: "a",
-      model: "family/grok-4.7",
-      snapshots: [cooled("a", ["grok-4.7-high"], SOON)],
+  for (const b of ["signed_out", "unknown"] as const) {
+    it(`control: a pinned account keeps its own member refusal and reset (b ${b})`, async () => {
+      const run = await ask({
+        agy: true,
+        b,
+        pin: "a",
+        model: "family/grok-4.7",
+        snapshots: [cooled("a", ["grok-4.7-high"], SOON)],
+      });
+      expect(run.sent).toEqual([]);
+      expect(run.failure()).toMatchObject({
+        code: "subscription_window_exhausted",
+        resetsAt: SOON,
+      });
+      expect(run.failure()?.["credentialReadiness"]).toBeUndefined();
     });
-    expect(run.sent).toEqual([]);
-    expect(run.failure()).toMatchObject({ code: "subscription_window_exhausted", resetsAt: SOON });
-  });
+  }
 
   it("control: the first choice still refuses an Ask no account is ready for, naming each row", async () => {
     const run = await ask({

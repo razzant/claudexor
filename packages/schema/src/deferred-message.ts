@@ -192,12 +192,12 @@ export const DeferredMessageCapturedControls = z
     inherited: z
       .record(z.unknown())
       .describe(
-        "Continuation-inherited groups from the predecessor's accepted request (mode, scope, execution, harness and model groups, strictModel, promptCacheTtl); omitted per-harness models were completed from Settings at creation. An explicit strictModel:false opts out of the predecessor's strict routing.",
+        "Continuation-inherited groups from the predecessor's accepted request (mode, scope, execution, harness and model groups, strictModel, promptCacheTtl); omitted per-harness models were completed from Settings at creation. An explicit strictModel:false opts out of the predecessor's strict routing. `efforts` here holds only the levels of inherited family lanes, which keep the predecessor's effective level with their selector; a draft captured before this provenance was recorded reports them under resolved.",
       ),
     resolved: z
       .record(z.unknown())
       .describe(
-        "Create-time controls as captured: explicit draft controls, otherwise ordinary new-run defaults at creation, never the predecessor's value. An omitted access is the project's default access at creation, not the predecessor's.",
+        "Create-time controls as captured: explicit draft controls, otherwise ordinary new-run defaults at creation, never the predecessor's value (except inherited family-lane efforts of a draft captured before their provenance was recorded). An omitted access is the project's default access at creation, not the predecessor's.",
       ),
     settings: RunDefaultsSnapshot.nullable().describe(
       "Settings execution preferences captured at creation (per-harness defaults, eligible and primary harness, auth preference), used at dispatch instead of current values.",

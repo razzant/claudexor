@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { EventLog } from "@claudexor/event-log";
-import type { BudgetLedger } from "@claudexor/budget";
+import { isBudgetTerminal, type BudgetLedger } from "@claudexor/budget";
 import { makeOutcomeFacts, type ModeKind, type RunOutcomeFacts } from "@claudexor/schema";
 import type { OrchestratorResult } from "./orchestrator.js";
 import {
@@ -251,6 +251,29 @@ export function convergenceCause(
   // The attempt's own cause leads; a refused publication of its files follows it.
   const lines = [executor, unpublishedResult(lastRun)?.detail].filter(Boolean);
   return lines.length > 0 ? lines.join("\n") : null;
+}
+
+/**
+ * The convergence terminal names the last attempt (its harness and id, which
+ * `writeFailure` records as the failure's author) only for that attempt's own
+ * failure. A run-wide budget stop, a cancel or a decision is no attempt's: it
+ * names none, and a budget mapping then names the lane it refused itself.
+ */
+export function convergenceAuthor(
+  lastRun: CandidateRun | null | undefined,
+  facts: RunOutcomeFacts,
+  decisionBlock: boolean,
+  cause: string | null,
+  declared: unknown,
+): { harnessId: string | null; attemptId: string | null } {
+  const own =
+    facts.lifecycle === "failed" &&
+    !decisionBlock &&
+    !isBudgetTerminal(facts.reason) &&
+    (cause !== null || declared !== undefined || lastRun?.errored === true);
+  return own && lastRun
+    ? { harnessId: lastRun.harnessId, attemptId: lastRun.attemptId }
+    : { harnessId: null, attemptId: null };
 }
 
 /** Remediation for the last convergence round; the caller still owns budget

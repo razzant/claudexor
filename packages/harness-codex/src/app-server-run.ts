@@ -81,8 +81,7 @@ export async function* runCodexAppServer(
   // Ownership binds a resumed root up front; cancellation RPCs wait for the reply.
   let threadConfirmed = false;
   let threadDispatched = false;
-  let turnDispatched = false;
-  let rootTurn: { id: string; active: boolean; windowEligible: boolean } | null = null;
+  let rootTurn: { id: string; active: boolean } | null = null;
   const activeTurnId = () => (rootTurn?.active ? rootTurn.id : null);
   const ownedCommandItemIds = new Set<string>();
   const subagents = new CodexSubagentThreads();
@@ -153,15 +152,15 @@ export async function* runCodexAppServer(
     if (method === "turn/started") {
       const id = asObject(params?.["turn"])?.["id"];
       if (typeof id === "string" && id) {
-        if (rootTurn?.id !== id) contextWindow.reset(notification);
-        rootTurn = { id, active: true, windowEligible: turnDispatched };
+        contextWindow.turnStarted(notification, id);
+        rootTurn = { id, active: true };
         compaction.turnStarted(id);
       }
     } else if (method === "turn/completed" && rootTurn) {
       const turn = asObject(params?.["turn"]);
       if (!turn || turn["id"] === rootTurn.id) rootTurn.active = false;
-    } else if (method === "thread/tokenUsage/updated" && rootTurn?.windowEligible) {
-      contextWindow.recordUsage(notification, params, nativeThreadId, rootTurn.id);
+    } else if (method === "thread/tokenUsage/updated") {
+      contextWindow.recordUsage(notification, params, nativeThreadId);
     } else if (method === "item/started") {
       const item = asObject(params?.["item"]);
       if (item?.["type"] === "commandExecution" && typeof item["id"] === "string")
@@ -265,7 +264,6 @@ export async function* runCodexAppServer(
       throw new Error("Codex app-server stopped before dispatch");
     const sent = threadRequest ? contextWindow.requestSentHandler(params) : undefined;
     if (threadRequest) threadDispatched = true;
-    if (method === "turn/start") turnDispatched = true;
     return rpc.request(io!, method, params, taint, sent);
   };
   const notify = async (method: string, params: JsonObject | null): Promise<void> => {
@@ -375,7 +373,7 @@ export async function* runCodexAppServer(
     });
     // Explicit auxiliary roots ride only the turn policy (app-server-session.ts).
     const sandboxPolicy = codexTurnSandboxPolicy(input.spec, threadResult["sandbox"]);
-    const started = await startCodexTurn({
+    const { event: started, replyNamedTurn } = await startCodexTurn({
       spec: input.spec,
       threadId,
       sandboxPolicy,
@@ -383,7 +381,9 @@ export async function* runCodexAppServer(
       request,
       nextNotification,
     });
-    yield program.event(contextWindow.start(compaction.anchor(started)));
+    // On a resumed thread only the reply proves which root turn is this run's.
+    const ownTurn = replyNamedTurn || !input.spec.resume_session_id;
+    yield program.event(contextWindow.start(compaction.anchor(started), ownTurn));
     yield* browserStartup.takeEvents(input.spec.session_id);
     if (launchAdvisory) {
       yield {

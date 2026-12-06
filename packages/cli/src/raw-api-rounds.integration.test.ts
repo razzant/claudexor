@@ -1090,6 +1090,13 @@ describe("a refused patch is the attempt's typed failure with its usage kept (#5
       });
       const promptOf = (post: { body: any } | undefined) =>
         post!.body.messages.at(-1).content as string;
+      /** The round that repeated the kept result, as the run's own stall event names it. */
+      const repeatingRound = (runDir: string) =>
+        runEvents(runDir)
+          .filter(
+            (e) => e.type === "finding.revalidated" && e.payload["stuck_no_progress"] === true,
+          )
+          .map((e) => e.payload["attempt_id"]);
 
       it.each([
         ["raw_patch_apply_failed", UNAPPLICABLE, "error: README.md: patch does not apply"],
@@ -1165,6 +1172,10 @@ describe("a refused patch is the attempt's typed failure with its usage kept (#5
         const summary = keepsTheAcceptedRound(repo, base, result);
         expect(summary.outcomeFacts?.reason).toBe("stuck_no_progress");
         expect(summary.failure?.safeMessage).toContain("same candidate result");
+        // The second round repeated the result; the stall over both rounds is neither's own failure.
+        expect(repeatingRound(result.runDir)).toEqual(["a02"]);
+        expect(summary.failure?.attemptId).toBeNull();
+        expect(summary.failure?.attemptIsAuthor).toBeUndefined();
       });
 
       it("a refused round between two identical accepted results resets none of their history", async () => {
@@ -1178,8 +1189,12 @@ describe("a refused patch is the attempt's typed failure with its usage kept (#5
         expect(result.spendUsd).toBeCloseTo(0.6);
         const summary = keepsTheAcceptedRound(repo, base, result);
         expect(summary.outcomeFacts?.reason).toBe("stuck_no_progress");
-        expect(summary.failure?.attemptId).toBe("a03");
         expect(summary.failure?.safeMessage).toContain("same candidate result");
+        // The third round repeated the first one's result; the refused a02 is not the repeat,
+        // and the stall over two accepted rounds names no single attempt as its author.
+        expect(repeatingRound(result.runDir)).toEqual(["a03"]);
+        expect(summary.failure?.attemptId).toBeNull();
+        expect(summary.failure?.attemptIsAuthor).toBeUndefined();
       });
     });
   });

@@ -59,7 +59,11 @@ describe("adapter vendor declarations", () => {
       for (const platform of ["darwin", "linux", "win32"] as const) {
         const data = programPlatform(program, platform)!;
         expect(data.newest?.url).toMatch(/^https:\/\//);
-        expect(data.newest?.url).not.toContain("npmjs");
+        // OpenCode's V1 installer reads this published 1.x pointer first; it is one
+        // HTTPS metadata read, never an npm install or process (see install below).
+        if (program.id === "opencode")
+          expect(data.newest?.url).toBe("https://registry.npmjs.org/opencode-ai/latest");
+        else expect(data.newest?.url).not.toContain("npmjs");
         expect(data.update || data.reasons?.update).toBeTruthy();
         expect(data.install || data.reasons?.install).toBeTruthy();
         expect(
@@ -469,14 +473,18 @@ echo "${id} 1.2.3"
     expect((await runHarnessUpdate("opencode", "2.0.0", selected)).problem?.message).toContain(
       "1.x",
     );
-    expect(
-      await observeNewest(
-        opencode,
-        "darwin",
-        "arm64",
-        async () => new Response('{"tag_name":"v2.0.0"}'),
-      ),
-    ).toMatchObject({ status: "unavailable" });
+    const answer = (body: string) =>
+      observeNewest(opencode, "darwin", "arm64", async () => new Response(body));
+    expect(await answer('{"name":"opencode-ai","version":"1.19.6"}')).toMatchObject({
+      status: "available",
+      source: "https://registry.npmjs.org/opencode-ai/latest",
+      version: "1.19.6",
+    });
+    // A well-formed 2.x answer is refused for its major, not for a missing field.
+    expect(await answer('{"version":"2.0.0"}')).toMatchObject({
+      status: "unavailable",
+      problem: { message: "Vendor source no longer describes the supported 1.x line" },
+    });
   });
   it("picks newest values with one HTTPS read per declaration, including architecture and script extraction", async () => {
     for (const program of programs) {
