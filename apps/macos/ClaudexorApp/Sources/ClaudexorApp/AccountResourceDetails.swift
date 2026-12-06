@@ -258,7 +258,7 @@ struct AccountResourceQuotaWindows: View {
                         if let models = window.appliesToModels, !models.isEmpty {
                             Text(QuotaPresentation.modelScopeLabel(models)).font(.caption2).foregroundStyle(.secondary)
                         }
-                        if let reset = formattedDate(window.resetsAt) { Text("Resets \(reset)").font(.caption2).foregroundStyle(.secondary) }
+                        QuotaWindowTimes(window: window)
                     }
                     .padding(Theme.Spacing.sm)
                     .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.control))

@@ -152,11 +152,7 @@ struct QuotaDetailView: View {
                         Text("Provider did not report usage for this window.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
-                    if let reset = formattedDate(window.resetsAt) {
-                        Text("Resets \(reset)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                    QuotaWindowTimes(window: window)
                 }
                 .padding(Theme.Spacing.sm)
                 .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
@@ -172,6 +168,22 @@ struct QuotaDetailView: View {
     private func windowLabel(_ window: QuotaPresentation.Window) -> String {
         guard let models = window.appliesToModels, !models.isEmpty else { return window.label }
         return "\(window.label) · \(QuotaPresentation.modelScopeLabel(models))"
+    }
+}
+
+/// A window row's two different times: the vendor's reset and the engine's
+/// own cooldown of that model or request kind. Both details render this one
+/// view so the two facts are never shown under the same word.
+struct QuotaWindowTimes: View {
+    let window: QuotaPresentation.Window
+
+    var body: some View {
+        if let reset = formattedDate(window.resetsAt) {
+            Text("Resets \(reset)").font(.caption2).foregroundStyle(.secondary)
+        }
+        if let cooldown = formattedDate(window.cooldownUntil) {
+            Text("Cooling down until \(cooldown)").font(.caption2).foregroundStyle(.secondary)
+        }
     }
 }
 

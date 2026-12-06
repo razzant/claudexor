@@ -33,7 +33,8 @@ on GitHub Releases.
   progress stops the attempt instead of retrying the same account. `claudexor
   quota` names the models of a cooldown on one member (`models=`), and the
   macOS Accounts and quota views show it on that member's row, not as the
-  account's cooldown (`#811`).
+  account's cooldown. Such a row says "Cooling down until" for the engine's
+  recheck and "Resets" only for a reset the provider reported (`#811`).
 
   Also in this release:
   1. **Run receipts and strict routing (`#804`):** Control API callers can

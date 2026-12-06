@@ -21,7 +21,12 @@ public enum QuotaPresentation {
         public let id: String
         public let label: String
         public let usedRatio: Double?
+        /// Vendor-reported reset only; an engine cooldown never fills it.
         public let resetsAt: String?
+        /// This row's ACTIVE engine cooldown end (the engine's recheck of a
+        /// model-scoped or image-only limit), nil when none, expired, equal to
+        /// `resetsAt`, or account-wide text (that one is the group's badge).
+        public let cooldownUntil: String?
         /// Empty/nil is account-wide; a non-empty list is model-scoped.
         public let appliesToModels: [String]?
         /// False for a window scoped away from text (image-only). Text-account
@@ -136,8 +141,9 @@ public enum QuotaPresentation {
                     }
                 }
                 for constraint in snapshot.constraints {
-                    // A cooldown scoped to models (one Cursor member) is that
-                    // scope's row, ending at its reset; never the account's badge.
+                    // A cooldown scoped to models (one Cursor member) or to images
+                    // is that row's own cooldown; never the account's badge, and
+                    // never a vendor reset (Cursor reports `resets_at: null`).
                     let accountWide = constraint.modelScope.isEmpty
                     if constraint.appliesToText, accountWide, let until = constraint.cooldownUntil, let date = parseOffsetTimestamp(until) {
                         if date > now, date > (cooldownEnd ?? .distantPast) {
@@ -150,11 +156,19 @@ public enum QuotaPresentation {
                     // superseded — the ONLY two things this projection hides.
                     if constraint.id == "cooldown" { continue }
                     if !seen.insert(constraint.presentationID).inserted { continue }
+                    let rowCooldown = (constraint.appliesToText && accountWide)
+                        ? nil
+                        : constraint.cooldownUntil.flatMap { until in
+                            parseOffsetTimestamp(until).flatMap { end in
+                                end > now && end != constraint.resetsAt.flatMap(parseOffsetTimestamp) ? until : nil
+                            }
+                        }
                     windows.append(Window(
                         id: constraint.presentationID,
                         label: constraint.appliesToText ? constraint.label : "\(constraint.label) (images)",
                         usedRatio: constraint.usedRatio,
-                        resetsAt: constraint.resetsAt ?? (constraint.appliesToText && accountWide ? nil : constraint.cooldownUntil),
+                        resetsAt: constraint.resetsAt,
+                        cooldownUntil: rowCooldown,
                         appliesToModels: constraint.modelScope.isEmpty ? nil : constraint.modelScope,
                         appliesToText: constraint.appliesToText,
                         freshness: snapshot.freshness
