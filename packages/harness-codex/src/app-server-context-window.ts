@@ -145,10 +145,26 @@ export async function codexDefaultContextWindow(
   }
 }
 
-/** Window evidence for the root turn selected by the run loop. */
+type RootFrame = { notification: JsonObject; turn: string; value?: number };
+
+/**
+ * Window evidence for this run's own root turns: the turn `turn/start`
+ * confirmed (the anchor) and every root turn that started after it, the same
+ * ownership the compaction observer uses. Root frames arrive before the start
+ * reply can name the anchor (a resumed thread's in-flight turn, or this run's
+ * own early frames), so they are held in arrival order and classified once
+ * the anchor is bound; a refused start binds nothing and observes nothing.
+ */
 export class CodexContextWindow {
   requested: number | null = null;
   private observed: number | null = null;
+  /** Latest root turn started, in arrival order and in applied order. */
+  private latestArrived: string | null = null;
+  private latest: string | null = null;
+  /** Null until the anchor is bound; then this run's own root turns. */
+  private owned: Set<string> | null = null;
+  private ownsLater = false;
+  private pending: RootFrame[] = [];
   // The arrival reader can advance past several turns before the stream drains.
   private readonly updates = new WeakMap<
     JsonObject,
@@ -163,30 +179,61 @@ export class CodexContextWindow {
     };
   }
 
-  start(event: HarnessEvent): HarnessEvent {
+  /** Binds the confirmed turn (`native_turn_id` of the started event) and returns its receipt.
+   * An unproven anchor owns no turn: the observation stays unknown for the run. */
+  start(event: HarnessEvent, confirmed = true): HarnessEvent {
+    const anchor = confirmed ? event.payload?.["native_turn_id"] : undefined;
+    const frames = this.pending;
+    const anchorAt = frames.findIndex(
+      (frame) => frame.value === undefined && frame.turn === anchor,
+    );
+    this.owned = new Set(typeof anchor === "string" && anchor ? [anchor] : []);
+    this.ownsLater = anchorAt >= 0;
+    for (const [index, frame] of frames.entries())
+      if (anchorAt >= 0 && index > anchorAt && frame.value === undefined)
+        this.owned.add(frame.turn);
+    this.pending = [];
+    for (const frame of frames) this.apply(frame);
     return {
       ...event,
       native_context_window: { requested_tokens: this.requested, observed_tokens: null },
     };
   }
 
-  reset(notification: JsonObject): void {
-    if (this.observed === null) return;
-    this.observed = null;
-    this.updates.set(notification, this.receipt());
+  /** A root `turn/started`, on arrival. */
+  turnStarted(notification: JsonObject, turn: string): void {
+    if (this.owned && this.ownsLater) this.owned.add(turn);
+    this.accept({ notification, turn });
   }
 
-  recordUsage(
-    notification: JsonObject,
-    params: JsonObject | null,
-    root: string | null,
-    turn: string,
-  ): void {
-    if (!root || !turn || params?.["threadId"] !== root || params["turnId"] !== turn) return;
-    const value = contextWindowTokens(asObject(params["tokenUsage"])?.["modelContextWindow"]);
-    if (value === null || value === this.observed) return;
-    this.observed = value;
-    this.updates.set(notification, this.receipt());
+  /** A root `thread/tokenUsage/updated`, on arrival; only the latest started turn's own number counts. */
+  recordUsage(notification: JsonObject, params: JsonObject | null, root: string | null): void {
+    const turn = params?.["turnId"];
+    const value = contextWindowTokens(asObject(params?.["tokenUsage"])?.["modelContextWindow"]);
+    if (!root || params?.["threadId"] !== root || typeof turn !== "string" || !turn) return;
+    // Whether this was the current turn is a fact of arrival order, not of drain order.
+    if (value === null || turn !== this.latestArrived) return;
+    this.accept({ notification, turn, value });
+  }
+
+  private accept(frame: RootFrame): void {
+    if (frame.value === undefined) this.latestArrived = frame.turn;
+    if (this.owned) this.apply(frame);
+    else this.pending.push(frame);
+  }
+
+  private apply(frame: RootFrame): void {
+    if (frame.value === undefined) {
+      if (frame.turn === this.latest) return;
+      this.latest = frame.turn;
+      if (this.observed === null) return;
+      this.observed = null;
+    } else {
+      if (!this.owned?.has(frame.turn)) return;
+      if (frame.value === this.observed) return;
+      this.observed = frame.value;
+    }
+    this.updates.set(frame.notification, this.receipt());
   }
 
   status(notification: JsonObject, session_id: string): HarnessEvent | undefined {

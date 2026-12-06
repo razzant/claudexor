@@ -7,6 +7,7 @@ import {
   legacyRunOutcomeFacts,
   readFailure,
   runFactsForReader,
+  varyRunFacts,
 } from "./run-card-facts.js";
 import { detailFor } from "./run-projection.js";
 import type { DaemonRunRecord } from "./run-record.js";
@@ -109,5 +110,20 @@ describe("run-deadline/1 facts for this answer's reader", () => {
       outcomeFacts: { lifecycle: "cancelled", reason: "host_cancelled" },
     });
     expect(earlier.outcomeBanner).toBe("Deadline reached");
+  });
+});
+
+describe("Vary names only the headers that change each read", () => {
+  const vary = (method: string, path: string) => {
+    const headers: Record<string, string> = {};
+    varyRunFacts({ setHeader: (k: string, v: string) => (headers[k] = v) } as never, method, path);
+    return headers["Vary"];
+  };
+
+  it("run reads vary on the route receipt; thread detail, which has no route, does not", () => {
+    expect(vary("GET", "/runs")).toBe("x-claudexor-capabilities, x-claudexor-route-receipt");
+    expect(vary("GET", "/runs/run-1")).toBe("x-claudexor-capabilities, x-claudexor-route-receipt");
+    expect(vary("GET", "/threads/thread-1")).toBe("x-claudexor-capabilities");
+    expect(vary("POST", "/runs")).toBeUndefined();
   });
 });

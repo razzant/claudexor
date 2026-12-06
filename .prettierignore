@@ -13,8 +13,9 @@ docs/reference/endpoints.json
 plugins/hermes/mcp.json
 # Immutable published release-attestation bytes (archive-verification fixture; never reformat)
 packages/cli/fixtures/review-attestation-v3.2.0-schema5.json
-# Byte-for-byte released reader schema; works in shallow contributor checkouts.
+# Byte-for-byte released reader schemas; work in shallow contributor checkouts.
 packages/schema/fixtures/thread-history-6.2.0.schema.json
+packages/schema/fixtures/deferred-message-detail-6.6.3.schema.json
 
 # Hash-sealed baseline evidence; only import rewrites are permitted.
 packages/daemon/src/store/test-support/fixtures/legacy

@@ -12,6 +12,7 @@ import { queryParam, resumeHeader, STORE_IDENTITY_HEADER } from "./operation-par
 import {
   CAPABILITIES_HEADER,
   ROUTE_RECEIPT_HEADER,
+  CAPTURE_PROVENANCE_HEADER,
   RUN_APPLICABILITY_REPO_ROOT,
   RUN_DEADLINE_FACTS_HEADER,
 } from "./operation-parameters.js";
@@ -41,6 +42,7 @@ const operations: ControlOperationDescriptor[] = [
   j("GET", "/v2/runs/next-message/:id", "read_only", null, "DeferredMessageDetail", {
     summary:
       "Read one exact deferred draft and its existing predecessor result and successor handles",
+    parameters: [CAPTURE_PROVENANCE_HEADER],
   }),
   ...TASK_GROUP_RUNS_OPERATION_DRAFTS.map(descriptor),
   ...THREAD_HISTORY_OPERATION_DRAFTS.map(descriptor),
@@ -307,7 +309,7 @@ const operations: ControlOperationDescriptor[] = [
     idempotency: "key_required",
   }),
   j("GET", "/v2/threads/:id", "read_only", null, "ControlThreadDetail", {
-    parameters: [RUN_DEADLINE_FACTS_HEADER, ROUTE_RECEIPT_HEADER],
+    parameters: [RUN_DEADLINE_FACTS_HEADER],
   }),
   j("PATCH", "/v2/threads/:id", "mutating", "ControlThreadUpdateRequest", "ControlThread", {
     idempotency: "natural",

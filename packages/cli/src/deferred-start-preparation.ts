@@ -49,14 +49,17 @@ export function createDeferredStartPreparation(deps: {
   };
   return {
     async capture(predecessor, input) {
-      const request = await prepareRunStart(
-        inheritContinuationBody(predecessor, {
-          ...input.controls,
-          prompt: input.prompt,
-          attachments: input.attachments,
-        }),
-        services,
-      );
+      const body = inheritContinuationBody(predecessor, {
+        ...input.controls,
+        prompt: input.prompt,
+        attachments: input.attachments,
+      });
+      // The family-lane efforts the predecessor supplied: the draft named none of these.
+      const sent = input.controls?.efforts ?? {};
+      const inheritedEfforts = Object.keys(
+        body["efforts"] && typeof body["efforts"] === "object" ? body["efforts"] : {},
+      ).filter((harness) => !Object.hasOwn(sent, harness));
+      const request = await prepareRunStart(body, services);
       const root = request.scope.kind === "project" ? request.scope.root : noProjectRepoRoot();
       const config = loadConfig(root);
       const resolved = resolveRunInputDefaults(oneShotRunInput(request), {
@@ -72,8 +75,11 @@ export function createDeferredStartPreparation(deps: {
         primaryHarness: request.primaryHarness,
         model: undefined,
         models: resolved.models,
-        effort: undefined,
+        // An explicit scalar stays the run-wide level (a reviewer outside the
+        // pool takes it, as live); a Settings level is frozen per lane only.
+        effort: request.effort,
         efforts: resolved.efforts,
+        ...(inheritedEfforts.length > 0 ? { inheritedEfforts } : {}),
         routingGoal: resolved.routingGoal,
         access: resolveRunAccess(request, config.trust.access_default).effective,
         web: resolved.web,

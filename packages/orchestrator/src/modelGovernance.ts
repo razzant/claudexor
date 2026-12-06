@@ -55,7 +55,7 @@
  * dispatch that did not come through run admission: nothing is read or sent. When
  * the model it sends is the instance's own choice, the run says where that came from.
  */
-import { RoutingPreflightError, billingKnowledgeForAuthRoute } from "@claudexor/budget";
+import { billingKnowledgeForAuthRoute } from "@claudexor/budget";
 import { modelTruthRefusal } from "./model-truth-refusal.js";
 import type { AuthVerification, EffortResolution, PaidFallback } from "@claudexor/schema";
 import type {
@@ -66,9 +66,7 @@ import type {
   RawRequestCapacity,
 } from "@claudexor/core";
 import {
-  ModelCatalogUnavailableError,
   ModelSelectionRequiredError,
-  RawContextRefusalError,
   abortSignalFromSpec,
   effortResolutionEvent,
   modelCatalogFailureRefuses,
@@ -100,8 +98,6 @@ import {
   type RawContextPacket,
 } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
-import { ProcessingBudgetAdmissionError } from "./processing-dispatch.js";
-import { AskReadinessRefusal } from "./account-admission-refusal.js";
 import { pinnedNativeSpawn, withheldCostBasis } from "./auth-route-classification.js";
 import { routeControlsEvent, type RouteControlSource } from "./routeControls.js";
 import { engineModelHandoff } from "./model-handoff.js";
@@ -197,6 +193,8 @@ async function modelTruthForRoute(
     env?: HarnessRunSpec["env"];
     authPreference?: HarnessRunSpec["auth_preference"];
     profile: CredentialProfile | null;
+    /** The run's Stop: it ends this catalog read, which then proves nothing. */
+    abortSignal?: AbortSignal | undefined;
   },
 ): Promise<ModelTruth> {
   const route = authRouteForProfile(query.profile, routed.authRouteEstimate);
@@ -211,6 +209,7 @@ async function modelTruthForRoute(
       ...(query.authPreference ? { authPreference: query.authPreference } : {}),
       ...(query.profile ? { credentialProfile: query.profile } : {}),
       ...(forbidden ? { diagnosticGeneration: "forbidden" as const } : {}),
+      ...(query.abortSignal ? { abortSignal: query.abortSignal } : {}),
     });
     const profileId = query.profile?.profile_id ?? null;
     // The key this read sent travels with every observation the gate hands
@@ -322,6 +321,7 @@ export async function routeListsModel(
       env: spec.env,
       ...(spec.auth_preference ? { authPreference: spec.auth_preference } : {}),
       profile: spec.credential_profile ?? null,
+      abortSignal: abortSignalFromSpec(spec),
     });
     return truth.list.includes(model.trim());
   } catch {
@@ -336,9 +336,12 @@ export async function assertRouteModelsAllowed(
   /** The mutable state HOME the eventual spawn will receive for this harness,
    * so an account-scoped inventory is read from that same home. */
   routeStateEnvFor?: (harnessId: string) => Record<string, string> | undefined,
+  /** The run's Stop: a read it ends judges nothing, and no further route is read. */
+  abortSignal?: AbortSignal,
 ): Promise<void> {
   const checked = new Set<string>();
   for (const routed of routes) {
+    if (abortSignal?.aborted) return;
     const id = routed.adapter.id;
     if (checked.has(id)) continue;
     checked.add(id);
@@ -363,7 +366,9 @@ export async function assertRouteModelsAllowed(
             cwd,
             ...(routeStateEnv ? { env: routeStateEnv } : {}),
             profile,
+            abortSignal,
           });
+    if (abortSignal?.aborted) return;
     assertModelsAllowed(routed, [{ role: "model", model: resolved }], truth, profile);
   }
 }
@@ -411,30 +416,7 @@ function markProfileDispatchStarted(spec: HarnessRunSpec): void {
   if (typeof markStarted === "function") (markStarted as () => void)();
 }
 
-/** What `runModelGovernedRoute` refuses with BEFORE anything is sent: budget
- * or routing admission, no model on a route that must name one, an unreadable
- * catalog, an undeliverable packet, a family member this account cannot send. An
- * attempt records it as its declared failure, never as a crashed harness. */
-export type DispatchRefusal =
-  | ProcessingBudgetAdmissionError
-  | AskReadinessRefusal
-  | RoutingPreflightError
-  | ModelCatalogUnavailableError
-  | ModelSelectionRequiredError
-  | RawContextRefusalError
-  | familyAccount.AccountScopedRefusal;
-
-export function isDispatchRefusal(err: unknown): err is DispatchRefusal {
-  return (
-    err instanceof ProcessingBudgetAdmissionError ||
-    err instanceof AskReadinessRefusal ||
-    err instanceof RoutingPreflightError ||
-    err instanceof ModelCatalogUnavailableError ||
-    err instanceof ModelSelectionRequiredError ||
-    err instanceof RawContextRefusalError ||
-    familyAccount.isAccountScopedRefusal(err)
-  );
-}
+export { isDispatchRefusal, type DispatchRefusal } from "./dispatch-refusal.js";
 
 /**
  * Authoritative per-spawn model gate. Admission validates the initially routed
@@ -462,6 +444,9 @@ export async function* runModelGovernedRoute(
   let nativeModel: string | null = null;
   let preparedEffort: EffortResolution | undefined;
   let catalog: readonly HarnessModel[] = [];
+  // A read Stop ended proves nothing: the stopped spawn is not dispatched, with
+  // no model fault (the same silent return as every stop check below).
+  const stop = abortSignalFromSpec(spec);
   if (spec.processing_preference || routed.adapter.prepareProcessing) {
     // The lane's own intent (an Exact Retry original included); a copied
     // retry/rotation spec otherwise still carries the first account's choice.
@@ -479,7 +464,12 @@ export async function* runModelGovernedRoute(
         ? { diagnosticGeneration: "forbidden" as const }
         : {}),
       ...(spec.processing_preference === undefined && chosen ? { chosen } : {}),
+      ...(stop ? { abortSignal: stop } : {}),
+    }).catch((error: unknown) => {
+      if (stop?.aborted) return null;
+      throw error;
     });
+    if (!prepared || stop?.aborted) return;
     nativeModel = prepared.model;
     preparedEffort = prepared.effort;
     catalog = prepared.catalog ?? [];
@@ -501,8 +491,10 @@ export async function* runModelGovernedRoute(
           env: spec.env,
           authPreference: spec.auth_preference,
           profile,
+          abortSignal: stop,
         })
       : null;
+  if (stop?.aborted) return;
   // Said before any model note: which read the notes and the packet stand on.
   if (truth?.earlierRead)
     unverified.push(

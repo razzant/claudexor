@@ -31,7 +31,18 @@ export type RunDefaultsSnapshot = z.infer<typeof RunDefaultsSnapshot>;
  * reject deferredDefaults; only engine owners can accept this payload. */
 export const CapturedRunStart = ControlRunStartRequest.extend({
   deferredDefaults: RunDefaultsSnapshot.optional(),
+  inheritedEfforts: z
+    .array(NonBlankString)
+    .optional()
+    .describe(
+      "Server-owned capture provenance: the harnesses whose `efforts` entry is the predecessor's inherited family-lane effort, not a draft control or a Settings default. Absent from drafts captured before it was recorded; never part of the successor's request. `GET /v2/runs/next-message/:id` returns it, and the captured `strictModel`, only to a reader that sends `x-claudexor-capture-provenance: 1`.",
+    ),
 }).strict();
+
+/** Request header that opts a deferred next-message read into the two captured keys a
+ * released client does not know (`capturedStart.strictModel`, `capturedStart.inheritedEfforts`).
+ * Released clients parse that detail strictly, so without it the answer keeps their shape. Value `1`. */
+export const CONTROL_CAPTURE_PROVENANCE_HEADER = "x-claudexor-capture-provenance";
 export type CapturedRunStart = z.infer<typeof CapturedRunStart>;
 
 /** Decode engine-owned accepted bodies, including historical access profiles.

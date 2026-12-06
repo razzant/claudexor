@@ -8,30 +8,66 @@ on GitHub Releases.
   separately from its effort.** A `family/<key>` selector uses the run's effort
   to choose a compatible member from the sending account's catalog. If family
   selection is refused, Claudexor does not send the task to a substitute model
-  or harness. Reviewers and continuations resolve the family at their effective
-  effort on the account that sends. Account catalogs list these families with
+  or harness; an explicit family lane whose effort is missing or outside the
+  shared order is refused before any account or catalog read. Stop ends a
+  lane's account preparation and catalog reads at once: no further account is
+  tried and nothing is sent. Reviewers and continuations resolve the family at
+  their effective effort on the account that sends; a continuity summary on
+  Cursor or Antigravity prepares the current attempt's model, a native id
+  included, on that attempt's own account with one catalog read. A Continue
+  whose predecessor named a native model for its primary harness inherits no
+  effort for it, even beside a family scalar `model`. A deferred next message
+  keeps an explicit run-wide effort for a reviewer outside its pool, and
+  `claudexor_next_message_read` reports an inherited family lane's effort under
+  `inherited`; HTTP readers receive that provenance, and a captured
+  `strictModel`, only with `X-Claudexor-Capture-Provenance: 1`, so the default
+  detail keeps its 6.6.3 shape. The draft records which lanes inherited their
+  effort; the successor receives the effort values and `strictModel`.
+  Account catalogs list these families with
   `includeModelFamilies=true` on `view=accounts`. A Cursor cooldown recorded for
   one exact member does not block other levels or speed variants. Account-wide
-  limits still apply (`#811`).
+  limits still apply. When no account serves a family Ask and another
+  account's sign-in check was inconclusive, the failure is that retryable
+  readiness refusal, with no reset, as for a native model; its message names
+  each tried account's cause. A member found spent after a try already made
+  progress stops the attempt instead of retrying the same account. `claudexor
+  quota` names the models of a cooldown on one member (`models=`), and the
+  macOS Accounts and quota views show it on that member's row, not as the
+  account's cooldown (`#811`).
 
   Also in this release:
   1. **Run receipts and strict routing (`#804`):** Control API callers can
      request `strictModel` routing on a run or thread turn. Opt-in receipts
-     (`X-Claudexor-Route-Receipt: 1`, `includeRouteReceipt: true`, CLI
-     `--include-route-receipt`) separate the requested route, the adapter that
-     took the call and the model it reported; macOS run Details shows them. A
-     failure record names an attempt only when that attempt authored the
-     failure (`attemptIsAuthor`).
+     (`X-Claudexor-Route-Receipt: 1`, `includeRouteReceipt: true`,
+     `claudexor thread history --include-route-receipt`) separate the
+     requested route, the adapter that took the call and the model it
+     reported; macOS run Details shows them. The CLI requests them itself, so
+     its terminal JSON now includes `route` and `routeControls`. The default
+     four-key `route` now
+     takes its reported model, verification and harness only from the deciding
+     try, so a run recorded before this release shows an unknown model unless
+     its record proves which try answered. A failure record names an attempt
+     only when that attempt authored the failure (`attemptIsAuthor`); a
+     run-wide budget stop, cancel or decision names none.
+     Default `route.fallback.*` and `route.primary_diverged` events can carry
+     two new reasons: `account_readiness_unavailable` and `owner_reserve`.
   2. **Account readiness (`#804`):** an inconclusive Antigravity sign-in check
      is no longer treated as exhausted quota in Auto Ask. A proven DNS outage of
      the shared Codex catalog endpoint stops further equivalent catalog reads. A
      Cursor unpaid-invoice refusal holds that profile until a bounded recheck,
-     without claiming a reset. A refused required Codex app-server RPC names the
-     executable, its version when known and the update action.
+     without claiming a reset. A typed billing refusal from any harness (in
+     practice Claude's credit or payment refusal) now ends the try without
+     retry, account rotation or model fallback; the account is not otherwise
+     banned. A refused required Codex app-server RPC names the
+     executable and its version when known; Method Not Found advises an update,
+     and Invalid Request advises one only if a newer version is offered.
   3. **Codex long context window (`#805`):** managed app-server runs request the
      larger window when the account's catalog advertises it for the exact model
      and the configuration sets none. Inspect reports the requested override
-     and the window the root turn reported separately.
+     and the window reported by this run's own root turns separately; a
+     resumed thread's earlier turn never supplies it, and it stays unknown when
+     a resumed turn's start reply does not name the turn. A resume that names
+     no model requests no window override.
   4. **Ultrafast falls back to Fast (`#807`):** an explicit
      `processingPreference: ultrafast` on a named Codex model uses the
      account's advertised and permitted Fast before Standard when Ultrafast is

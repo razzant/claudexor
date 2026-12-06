@@ -168,4 +168,50 @@ describe("quotaCommand", () => {
       `codex: refresh skipped (rate-limit cooldown until ${until})`,
     );
   });
+  it("names the models of a member cooldown; an account-wide one names none", async () => {
+    const constraint = (id: string, models: string[] | null) => ({
+      id,
+      label: "Cooldown",
+      used_ratio: null,
+      window_seconds: null,
+      resets_at: null,
+      cooldown_until: "2026-07-19T12:30:00.000Z",
+      applies_to_models: models,
+    });
+    mocks.controlApiFetch.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          snapshots: [
+            {
+              subject: {
+                harness: "cursor",
+                credential_route: "vendor_native",
+                plan_label: null,
+                subject_id: "work",
+              },
+              constraints: [
+                constraint("cooldown:model:grok-4.7-high", ["grok-4.7-high"]),
+                constraint("cooldown", null),
+              ],
+              source: "cursor_rate_limit",
+              observed_at: "2026-07-19T12:00:00.000Z",
+              freshness: "fresh",
+            },
+          ],
+          absences: [],
+          refreshed_at: null,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    expect(await quotaCommand(parseArgs([]), false)).toBe(0);
+    const lines = mocks.print.mock.calls.map(([line]) => String(line));
+    expect(lines).toContain(
+      "  Cooldown: used=unknown reset=unknown cooldown=2026-07-19T12:30:00.000Z models=grok-4.7-high",
+    );
+    expect(lines).toContain(
+      "  Cooldown: used=unknown reset=unknown cooldown=2026-07-19T12:30:00.000Z",
+    );
+  });
 });

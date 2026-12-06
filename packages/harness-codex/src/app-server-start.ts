@@ -8,7 +8,9 @@ import { notificationArrival } from "./app-server-mcp-startup.js";
 import { ownsNotification } from "./app-server-threads.js";
 import { codexAppServerVersion } from "./missing-capability.js";
 
-/** Start under the run's policy and bind the receipt to the root turn, not a child. */
+/** Start under the run's policy and bind the receipt to the root turn, not a child.
+ * `replyNamedTurn`: the successful reply itself named the started turn; otherwise
+ * the first root `turn/started` stands in (a fresh thread has no other). */
 export async function startCodexTurn(input: {
   spec: HarnessRunSpec;
   threadId: string;
@@ -21,7 +23,7 @@ export async function startCodexTurn(input: {
     accept: (params: JsonObject | null) => boolean,
     consume: boolean,
   ): Promise<JsonObject>;
-}): Promise<HarnessEvent> {
+}): Promise<{ event: HarnessEvent; replyNamedTurn: boolean }> {
   const { spec, threadId, request, nextNotification } = input;
   const turnResult = await request("turn/start", {
     threadId,
@@ -44,7 +46,7 @@ export async function startCodexTurn(input: {
       ? requestedTurnId
       : asObject(asObject(started["params"])?.["turn"])?.["id"];
   if (typeof turnId !== "string") throw new Error("Codex app-server omitted active turn id");
-  return {
+  const event: HarnessEvent = {
     type: "started",
     session_id: spec.session_id,
     ts: nowIso(),
@@ -58,6 +60,7 @@ export async function startCodexTurn(input: {
         : {}),
     },
   };
+  return { event, replyNamedTurn: typeof requestedTurnId === "string" };
 }
 
 /** Initialize the server and record its own version before starting or resuming a thread. */

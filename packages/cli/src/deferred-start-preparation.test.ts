@@ -35,6 +35,7 @@ import { resolveRunInputDefaults } from "../../orchestrator/src/run-input-resolu
 import { oneShotRunInput } from "./one-shot-run-input.js";
 import { createDeferredStartPreparation } from "./deferred-start-preparation.js";
 import { buildRunOrchestrator } from "./run-orchestrator.js";
+import { boundedDeferredMessage } from "./mcp-deferred-message.js";
 import { readContinuationEvidence } from "@claudexor/workspace";
 
 afterEach(() => vi.clearAllMocks());
@@ -139,6 +140,79 @@ describe("canonical production deferred-start preparation", () => {
       registryIds: ["codex", "claude"],
     });
     expect(resolved).toMatchObject({ primaryHarness: "codex", primaryHarnessExplicit: false });
+    // The explicit scalar stays run-wide: claude, outside the frozen pool, has
+    // no lane entry and takes it as a live run's reviewer would (#807).
+    expect(captured.effort).toBe("low");
+    expect(resolved.efforts).toEqual({ codex: "low" });
+    expect(resolved.reviewerEffort).toBe("low");
+  });
+  it("freezes a Settings level per lane only: no run-wide scalar is invented", async () => {
+    const f = fixture();
+    const captured = await f.prep.capture(f.predecessor, f.request);
+    expect(captured.effort).toBeUndefined();
+    const resolved = resolveRunInputDefaults(oneShotRunInput(captured), {
+      config: executionRunConfig(process.cwd(), captured.deferredDefaults),
+      registryIds: ["codex", "claude"],
+    });
+    expect(resolved.reviewerEffort).toBeUndefined();
+    expect(resolved.efforts).toEqual({ codex: "high" });
+  });
+  it("records which efforts an inherited family lane supplied: an explicit equal level stays the draft's", async () => {
+    const f = fixture();
+    const predecessor = {
+      ...f.predecessor,
+      runId: "run-p",
+      params: ControlRunStartRequest.parse({
+        mode: "ask",
+        prompt: "first",
+        harnesses: ["codex", "claude"],
+        primaryHarness: "codex",
+        models: { codex: "family/gpt", claude: "family/opus" },
+        efforts: { codex: "medium", claude: "xhigh" },
+      }),
+    };
+    // claude's level is named by the draft and equals the predecessor's.
+    const captured = await f.prep.capture(predecessor, {
+      ...f.request,
+      controls: { efforts: { claude: "xhigh" } },
+    });
+    expect(captured).toMatchObject({
+      models: { codex: "family/gpt", claude: "family/opus" },
+      efforts: { codex: "medium", claude: "xhigh" },
+      inheritedEfforts: ["codex"],
+    });
+    const detail = {
+      draftId: "draft-1",
+      revision: 2,
+      state: "waiting" as const,
+      predecessorJobId: "job-p",
+      predecessorRunId: "run-p",
+      predecessorResult: "/v2/runs/run-p",
+      hold: null,
+      dispatchedRevision: null,
+      successorJobId: null,
+      successorRunId: null,
+      prompt: "edited after capture",
+      attachments: [],
+      capturedStart: captured,
+      capturedAt: "2026-12-06T10:00:00.000Z",
+    };
+    const { controls } = boundedDeferredMessage(detail);
+    expect(controls!.inherited["efforts"]).toEqual({ codex: "medium" });
+    expect(controls!.resolved["efforts"]).toEqual({ claude: "xhigh" });
+    expect(JSON.stringify(controls)).not.toContain("inheritedEfforts");
+    // A since-changed Settings default changes neither the capsule nor its read.
+    const current = config();
+    current.global.harnesses.codex!.effort = "low";
+    vi.mocked(loadConfig).mockReturnValue(current);
+    expect(boundedDeferredMessage(detail).controls).toEqual(controls);
+    // With no explicit level, both lanes are the predecessor's.
+    const plain = await f.prep.capture(predecessor, f.request);
+    expect(plain.inheritedEfforts).toEqual(["codex", "claude"]);
+    expect(boundedDeferredMessage({ ...detail, capturedStart: plain }).controls).toMatchObject({
+      inherited: { efforts: { codex: "medium", claude: "xhigh" } },
+      resolved: expect.not.objectContaining({ efforts: expect.anything() }),
+    });
   });
   it("rechecks resources and requirements plus the actual orchestrator route owner at dispatch", async () => {
     const f = fixture();

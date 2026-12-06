@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { codexAppServerVersion, missingCodexCapability } from "./missing-capability.js";
+import {
+  codexAppServerVersion,
+  codexInvalidRequestDiagnostic,
+  missingCodexCapability,
+} from "./missing-capability.js";
 
 describe("observed Codex compatibility miss", () => {
   it.each([
@@ -13,6 +17,24 @@ describe("observed Codex compatibility miss", () => {
     expect(message).toContain(`in ${shell}`);
     expect(message).toContain("claudexor harness inspect codex --latest");
     expect(message).toContain("CLAUDEXOR_CODEX_BIN");
+  });
+
+  it("advises an update after Invalid Request only if one is offered", () => {
+    const message = codexInvalidRequestDiagnostic(
+      "turn/start",
+      "refused",
+      "/bin/codex",
+      "9.0.0",
+      "linux",
+    );
+    expect(message).toContain("rejected turn/start (JSON-RPC -32600): refused");
+    expect(message).toContain("claudexor harness inspect codex --latest");
+    expect(message).toContain("If it offers a newer version, use its Update action");
+    expect(message).toContain("Invalid Request alone does not prove a missing method.");
+    expect(message).not.toContain("Use the offered Update action");
+    expect(missingCodexCapability("turn/start", "/bin/codex", "0.1.0", "linux")).toContain(
+      "Use the offered Update action",
+    );
   });
 
   it("reads only the vendor token, leaving unknown observations unknown", () => {

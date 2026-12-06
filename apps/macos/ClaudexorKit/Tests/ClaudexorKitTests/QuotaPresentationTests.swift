@@ -198,6 +198,30 @@ import Testing
         #expect(combined.cooldownUntil == "2026-07-16T12:30:00Z")
     }
 
+    @Test func memberCooldownIsItsScopedRowNotTheAccountBadge() throws {
+        // The daemon names a cooldown on one Cursor member `cooldown:model:<ids>`.
+        let member = try snapshot(
+            harness: "cursor", source: "cursor_rate_limit",
+            constraints: [
+                window("cooldown:model:grok-4.7-high", label: "Cooldown", used: nil,
+                       cooldownUntil: "2026-07-16T12:30:00Z", appliesToModels: ["grok-4.7-high"]),
+            ]
+        )
+        let group = try #require(QuotaPresentation.groups(from: [member], now: now).first)
+        #expect(group.cooldownUntil == nil)
+        #expect(group.windows.count == 1)
+        #expect(group.windows.first?.appliesToModels == ["grok-4.7-high"])
+        #expect(group.windows.first?.resetsAt == "2026-07-16T12:30:00Z")
+        // An account-wide cooldown beside it is still the account's badge.
+        let wide = try snapshot(
+            harness: "cursor", source: "cursor_rate_limit",
+            constraints: [window("cooldown", label: "Cooldown", used: nil, cooldownUntil: "2026-07-16T12:40:00Z")]
+        )
+        let both = try #require(QuotaPresentation.groups(from: [member, wide], now: now).first)
+        #expect(both.cooldownUntil == "2026-07-16T12:40:00Z")
+        #expect(both.windows.count == 1)
+    }
+
     @Test func expiredCooldownIsHidden() throws {
         let cooldown = try snapshot(
             source: "claude_api_retry",

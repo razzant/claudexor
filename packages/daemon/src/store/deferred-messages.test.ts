@@ -8,6 +8,7 @@ import {
   makeOutcomeFacts,
   RunFacts,
   SCHEMA_VERSION,
+  strictModelViolation,
 } from "@claudexor/schema";
 import { EngineStore } from "./store.js";
 import { BlobFiles } from "./blob-files.js";
@@ -220,6 +221,58 @@ describe("SQL reserved deferred message", () => {
         () => {},
       ),
     ).toThrow(/revision/);
+  });
+  it("keeps capture provenance across edits for the read, never in the successor's request", async () => {
+    const f = await fixture();
+    // A strict predecessor's route, inherited: the successor keeps its protection.
+    const captured = {
+      ...f.start,
+      harnesses: ["codex"],
+      strictModel: true,
+      models: { codex: "family/gpt" },
+      efforts: { codex: "medium", claude: "xhigh" },
+      inheritedEfforts: ["codex"],
+    };
+    const draft = f.drafts.mutate(
+      { action: "create", predecessorId: "job-1", prompt: "verify", attachments: [] },
+      "create-provenance",
+      captured,
+    ).draft;
+    f.drafts.mutate(
+      {
+        action: "replace",
+        draftId: draft.draftId,
+        expectedRevision: 1,
+        prompt: "edited",
+        attachments: [],
+      },
+      "edit",
+    );
+    const detail = f.drafts.get(draft.draftId)!;
+    expect(detail.prompt).toBe("edited");
+    expect(detail.capturedStart).toMatchObject({
+      strictModel: true,
+      efforts: { codex: "medium", claude: "xhigh" },
+      inheritedEfforts: ["codex"],
+    });
+    const request = f.drafts.request(draft.draftId);
+    expect(request).not.toHaveProperty("inheritedEfforts");
+    expect(request).toMatchObject({ efforts: { codex: "medium", claude: "xhigh" } });
+    f.settle();
+    const prepared = f.drafts.request(draft.draftId);
+    const promoted = f.drafts.promote(
+      draft.draftId,
+      2,
+      prepared,
+      () => null,
+      () => {},
+    );
+    expect(promoted.record?.params).not.toHaveProperty("inheritedEfforts");
+    expect(promoted.record?.params).toMatchObject({
+      strictModel: true,
+      efforts: { codex: "medium" },
+    });
+    expect(strictModelViolation(promoted.record!.params as never)).toBeNull();
   });
   it("freezes and accepts once; replay survives changed admission and revision", async () => {
     const f = await fixture();

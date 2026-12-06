@@ -3,6 +3,7 @@ import {
   CONTROL_STORE_IDENTITY_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_CAPTURE_PROVENANCE_HEADER,
   QuotaRequestKind,
 } from "@claudexor/schema";
 import type { ControlOperationParameter } from "@claudexor/schema";
@@ -87,6 +88,13 @@ export const ROUTE_RECEIPT_HEADER = headerParam({
   enum: ["1"],
   description:
     "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape.",
+});
+
+export const CAPTURE_PROVENANCE_HEADER = headerParam({
+  name: CONTROL_CAPTURE_PROVENANCE_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to receive `capturedStart.strictModel` and `capturedStart.inheritedEfforts` (the harnesses whose captured effort is an inherited family-lane level). Omission keeps the released response shape. The draft retains both fields; the successor receives strictModel and the effort values, without inheritedEfforts.",
 });
 
 export const REPLY_PROJECTION_HEADER = headerParam({

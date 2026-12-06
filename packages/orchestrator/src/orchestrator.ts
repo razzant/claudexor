@@ -32,6 +32,7 @@ import {
   erroredWinnerFailure,
   failedCandidatesResult,
   failAfterCandidates,
+  convergenceAuthor,
   convergenceCause,
   convergenceFailureGuidance,
   raceStatement,
@@ -214,6 +215,7 @@ import type {
   PreparedHarnessProcessing,
 } from "@claudexor/core";
 import {
+  assertExplicitFamilyLanesPlaceable,
   prepareRoutedProcessing,
   quotaAdmissionModel,
   processingCostEvidence,
@@ -1164,6 +1166,7 @@ export class Orchestrator {
     let ids = input.harnesses;
     const explicitPool = Boolean(ids && ids.length > 0);
     const harnessSettings = this.config(input.repoRoot)?.global.harnesses ?? {};
+    assertExplicitFamilyLanesPlaceable(input, this.deps.registry, harnessSettings);
     const { statuses, diagnosticGeneration } = await probeCandidateStatuses(
       this.gateway,
       this.deps.registry,
@@ -1687,9 +1690,8 @@ export class Orchestrator {
       }
     }
     // Strict pre-run model gate (INV-104) — see modelGovernance.ts.
-    await assertRouteModelsAllowed(out, input.models, this.execRootOf(input), (id) =>
-      routeContext ? (routeContext.envForHarness?.(id) ?? routeContext.env) : undefined,
-    );
+    const envOf = (id: string) => routeContext?.envForHarness?.(id) ?? routeContext?.env;
+    await assertRouteModelsAllowed(out, input.models, this.execRootOf(input), envOf, input.signal);
     return out;
   }
 
@@ -5506,8 +5508,7 @@ export class Orchestrator {
         requestRefusal: convDeclared?.requestRefusal,
         quotaRefusal: convDeclared?.quotaRefusal,
         rawContextShortfall: convDeclared?.rawContextShortfall,
-        harnessId: lastRun?.harnessId,
-        attemptId: lastRun?.attemptId,
+        ...convergenceAuthor(lastRun, facts, convNeedsDecision, convCause, convDeclared),
         vendorFailure: convCause ? lastRun?.telemetry.vendorFailure : null,
         runDir: paths.root,
         nextActions: [...guidance.nextActions, ...inspect],

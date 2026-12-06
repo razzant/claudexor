@@ -96,8 +96,12 @@ function printQuota(value: ReturnType<typeof ControlQuotaResponse.parse>): void 
     for (const constraint of snapshot.constraints) {
       const used =
         constraint.used_ratio === null ? "unknown" : `${(constraint.used_ratio * 100).toFixed(1)}%`;
+      // A limit on exact models (one Cursor member) names them; none = account-wide.
+      const models = constraint.applies_to_models?.length
+        ? ` models=${constraint.applies_to_models.join(",")}`
+        : "";
       print(
-        `  ${constraint.label}: used=${used} reset=${constraint.resets_at ?? "unknown"} cooldown=${constraint.cooldown_until ?? "none"}`,
+        `  ${constraint.label}: used=${used} reset=${constraint.resets_at ?? "unknown"} cooldown=${constraint.cooldown_until ?? "none"}${models}`,
       );
     }
   }

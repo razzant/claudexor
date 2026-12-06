@@ -136,7 +136,10 @@ public enum QuotaPresentation {
                     }
                 }
                 for constraint in snapshot.constraints {
-                    if constraint.appliesToText, let until = constraint.cooldownUntil, let date = parseOffsetTimestamp(until) {
+                    // A cooldown scoped to models (one Cursor member) is that
+                    // scope's row, ending at its reset; never the account's badge.
+                    let accountWide = constraint.modelScope.isEmpty
+                    if constraint.appliesToText, accountWide, let until = constraint.cooldownUntil, let date = parseOffsetTimestamp(until) {
                         if date > now, date > (cooldownEnd ?? .distantPast) {
                             cooldownEnd = date
                             cooldownRaw = until
@@ -151,7 +154,7 @@ public enum QuotaPresentation {
                         id: constraint.presentationID,
                         label: constraint.appliesToText ? constraint.label : "\(constraint.label) (images)",
                         usedRatio: constraint.usedRatio,
-                        resetsAt: constraint.resetsAt ?? (constraint.appliesToText ? nil : constraint.cooldownUntil),
+                        resetsAt: constraint.resetsAt ?? (constraint.appliesToText && accountWide ? nil : constraint.cooldownUntil),
                         appliesToModels: constraint.modelScope.isEmpty ? nil : constraint.modelScope,
                         appliesToText: constraint.appliesToText,
                         freshness: snapshot.freshness

@@ -14,12 +14,13 @@ function selectedCodex(binary: string | null, version: string | null | undefined
   return `Selected Codex ${selected} (${installed})`;
 }
 
-function inspectAndUpdate(platform: NodeJS.Platform): string {
+function inspectAndUpdate(platform: NodeJS.Platform, missProven = true): string {
   const shell = platform === "win32" ? "PowerShell" : "a shell";
-  return (
-    `On the engine host, run \`claudexor harness inspect codex --latest\` in ${shell} under the engine account. ` +
-    `Use the offered Update action or update that program through its installer.`
-  );
+  const inspect = `On the engine host, run \`claudexor harness inspect codex --latest\` in ${shell} under the engine account. `;
+  return missProven
+    ? `${inspect}Use the offered Update action or update that program through its installer.`
+    : `${inspect}If it offers a newer version, use its Update action or update that program through its installer. ` +
+        `Invalid Request alone does not prove a missing method.`;
 }
 
 /** An observed capability miss, not a minimum-version policy. */
@@ -48,6 +49,6 @@ export function codexInvalidRequestDiagnostic(
   const detail = message.length > 200 ? `${message.slice(0, 200)}…` : message;
   return (
     `${selectedCodex(binary, version)} rejected ${method} (JSON-RPC ${CODEX_INVALID_REQUEST}): ${detail}. ` +
-    inspectAndUpdate(platform)
+    inspectAndUpdate(platform, false)
   );
 }

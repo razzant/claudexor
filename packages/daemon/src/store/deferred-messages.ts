@@ -264,8 +264,9 @@ export class SqlDeferredMessages implements DeferredMessageOwner {
     const draft = this.get(id);
     if (!draft?.capturedStart) throw deferredConflict("draft_cleared", "draft was cleared");
     const predecessor = this.requirePredecessor(draft.predecessorJobId);
+    const { inheritedEfforts: _readOnlyProvenance, ...captured } = draft.capturedStart;
     return CapturedRunStart.parse({
-      ...draft.capturedStart,
+      ...captured,
       prompt: draft.prompt,
       attachments: draft.attachments,
       continueFrom: predecessor.runId ?? predecessor.id,

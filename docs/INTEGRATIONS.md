@@ -289,7 +289,7 @@ never proves that no process ran. The run summary projects them as `routeControl
 `none` when completed web tools retrieved nothing) and `web scope` lines. See the
 [route controls receipt](ARCHITECTURE.md#route-controls-receipt).
 Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
-account-readiness fields in HTTP run summaries, run detail and thread reads.
+account-readiness fields in HTTP run summaries, run detail and thread history.
 The default wire shape remains readable by 6.2.0 clients. External MCP clients
 can request the enriched structured result with `includeRouteReceipt: true` on
 `claudexor_run_result`; the ordinary tools can display it as text.
@@ -881,6 +881,12 @@ confirmation before dispatch, its own observation date governs sign-in guidance;
 it cannot extend the expired confirmation's permission to dispatch.
 Only an implicit harness pool may pass over that lane before handoff; an explicit
 list from the request, thread or Settings keeps the refusal.
+A `family/<key>` Ask answers the same way: when one account's chosen member is
+spent and another account's sign-in check is inconclusive, the failure carries
+`credentialReadiness` and no `resetsAt`, and its message names each tried
+account's own cause, including the spent member's reset. A signed-out account
+instead leaves the ordinary pool verdict, `credential_pool_exhausted` with that
+member's `resetsAt`.
 
 When Claude reports `verification_required` on an attempt, admission of that
 pinned profile shows the code alongside `capability_refused`. Other ledger
@@ -1908,7 +1914,12 @@ current settings apply to the editable follow-up.
 
 HTTP uses `POST /v2/runs/next-message` with the mutation body and required
 `Idempotency-Key`, plus addressed `GET /v2/runs/next-message/:id` for full editing
-content. CLI uses `claudexor next-message '<envelope JSON>' --json` and
+content; with `X-Claudexor-Capture-Provenance: 1` its `capturedStart` also carries
+the captured `strictModel` and names the inherited family-lane efforts
+(`inheritedEfforts`), which the MCP read requests. Without the header both are
+omitted from that read only. The draft retains both fields. The successor receives
+`strictModel` and the effort values, without the read-only provenance field.
+CLI uses `claudexor next-message '<envelope JSON>' --json` and
 `claudexor next-message-read <draft-id> --json`. MCP reads bound the prompt to
 4096 UTF-8 bytes and refs to 32, with explicit omission counts and a full detail
 path. Their `controls` show the frozen values by origin: `capturedAt`;
@@ -1988,8 +1999,10 @@ window observed in the current root turn separately. `inspect --json` and the
 `final/telemetry.yaml` run artifact expose `attempts[].native_context_window`
 (under `telemetry` in the JSON command): `requested_tokens: null` means no
 override write or matching RPC reply was confirmed. `observed_tokens: null`
-means the current root turn did not report a usable window. A new root turn
-starts with no observation. Stop and failure retain the latest root receipt,
+means the current root turn did not report a usable window. On a resumed
+thread only this run's own turns count: an earlier turn never supplies the
+observation, and it stays unknown when the turn's start reply does not name the
+turn. A new root turn starts with no observation. Stop and failure retain the latest root receipt,
 including an observation read during Stop cleanup. These facts are in the CLI
 and artifact, not new fields in the Control API/MCP typed terminal reply.
 When `inspect` lists only the candidate attempts, open the review attempt's
