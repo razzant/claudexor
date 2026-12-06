@@ -100,6 +100,7 @@ describe("quota window identity", () => {
         vendorAuthenticated: false,
         refreshDemandHarness: null,
         producedByRefresher: false,
+        exactModelScope: false,
       });
     }
     expect(QuotaWindowObservation.safeParse({ version: 1, snapshot }).success).toBe(true);

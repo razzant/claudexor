@@ -8289,10 +8289,10 @@ Display, budget, routing, pacing and profile headroom share applicability; a spe
 Fable window cannot cool Opus. Each recognised Codex window retains usage, duration,
 reset, provenance and freshness. The global event ledger is authority. Elapsed
 reset marks stale and requests refresh, never zeroes usage; unknown stays `null`.
-The exhaustive schema trait registry classifies sources on four independent axes:
+The exhaustive schema trait registry classifies sources on five independent axes:
 vendor-authenticated credential evidence, primary harness whose absence demands
-refresh, top-level refresher production, and full-inventory versus incremental
-replacement. Refresh demand is per enabled credential subject. Display/routing use
+refresh, top-level refresher production, full-inventory versus incremental
+replacement, and exact native-model scope (`cursor_rate_limit`; other sources keep alias matching). Refresh demand is per enabled credential subject. Display/routing use
 current-time freshness: without an earlier reset, fresh through exactly five minutes,
 stale only afterwards. Display ages the whole snapshot at its first reset; run
 admission, model-operation selection and `next_up` apply the same rule per
