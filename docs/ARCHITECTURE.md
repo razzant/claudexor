@@ -2451,7 +2451,15 @@ is the one staging step on top of it: it writes `betterleaks`, `LICENSE` and
 `provenance.json` into a distribution's `native/` tree. The engine-resource
 build stages darwin-arm64 and darwin-x64 for the universal macOS app and its
 update closure; release builds sign them in place with the other native helpers
-and then record the signed digests. The closure builder accepts only those two
+and then record the signed digests. Before a candidate run uploads release assets,
+`scripts/verify-packaged-publication-scanner.mjs` checks that the signed ZIP and
+the closure carry the same accepted scanners and runs the runner's copy through
+`locateScanner` and `scanPublication` through the shared source TypeScript
+adapter, so the Apple-silicon executables extracted from the ZIP and closure
+run, not the bundled engine JS or a public PR. A clean control stays clean, and
+inert generated credentials in deleted history, a commit message and the PR
+body (inputs of `pr` delivery) and in the tracked tree (a CI scan input) are
+each found by rule and place. The closure builder accepts only those two
 and, with `CLAUDEXOR_REQUIRE_BETTERLEAKS=1` (release and macOS CI), requires
 both. Each per-target SSH runtime archive carries only its own target's build
 under `lib/native/betterleaks/<target>/`, which `verify-remote-runtime-archive.mjs`
@@ -2540,7 +2548,13 @@ already published. An older Git rejects the option and the scan fails
 is copied once into a private file; that copy is both scanned and handed to
 `gh`. Flags are fixed: an explicit default rule config, an empty ignore file,
 `--ignore-gitleaks-allow`, `--validation=false`, `--redact=100`,
-`--exit-code 0` and a JSON report. History is read through a neutral root whose
+`--exit-code 0` and a JSON report. A darwin-arm64 engine adds `--regex-engine
+stdlib` (#810): Mac runs of earlier release bytes ended both clean and
+known-positive Git scans early, one with `CODESIGNING Invalid Page`. RE2's
+run-time-generated Wasm code is the plausible cause, not a proven one. The
+same pinned binary and default rules therefore run on Betterleaks' Go
+standard-library backend, with no new permissions; a scanner that still fails
+is a failed scan, never retried in another mode. History is read through a neutral root whose
 `.git` file points at the repository, so the outgoing worktree's
 `.gitleaksignore`/`.betterleaksignore` is not loaded; `BETTERLEAKS_*` and
 `GITLEAKS_*` environment variables are dropped. Only exit 0 with a JSON list

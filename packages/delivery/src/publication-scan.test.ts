@@ -262,6 +262,46 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
       "/cfg/tools/betterleaks/1.9.0/linux-x64/betterleaks",
     );
   });
+
+  it("passes this platform's regex backend to every scanner run of one publication", async () => {
+    const calls = join(temp("claudexor-scan-argv-"), "calls.jsonl");
+    const scanner = join(temp("claudexor-fake-scanner-"), "betterleaks");
+    // Records its argv, reads history like the real scanner, reports a finding
+    // so the location pass runs too.
+    const report = JSON.stringify([{ RuleID: "github-pat", File: "x.txt", StartLine: 1 }]);
+    writeFileSync(
+      scanner,
+      `#!${process.execPath}\n` +
+        `const a=process.argv;const r=a[a.indexOf("--report-path")+1];` +
+        `require("fs").appendFileSync(${JSON.stringify(calls)},JSON.stringify(a.slice(2))+"\\n");` +
+        `if(a[2]==="git")require("child_process").execFileSync("git",["-C",a[3],"log","-p","-U0",...a[a.indexOf("--log-opts")+1].split(" ")],{stdio:"ignore"});` +
+        `require("fs").writeFileSync(r,${JSON.stringify(report)});\n`,
+    );
+    chmodSync(scanner, 0o755);
+    const root = repo();
+    const result = await scanPublication({
+      scanner,
+      repoRoot: root,
+      logOpts: "HEAD",
+      treeish: "HEAD",
+      metadata: [{ label: "pull request body", text: "body\n" }],
+    });
+    expect(result.status).toBe("findings");
+    const runs = readFileSync(calls, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    // history, tree, metadata (body + commit message) and locations
+    expect(runs.map((argv) => argv[0])).toEqual(["git", "dir", "dir", "dir"]);
+    // #810: only Apple silicon selects the standard-library backend.
+    const appleSilicon = process.platform === "darwin" && process.arch === "arm64";
+    const engine = appleSilicon ? ["--regex-engine", "stdlib"] : [];
+    for (const argv of runs) {
+      const at = argv.indexOf("--regex-engine");
+      if (engine.length) expect(argv.slice(at, at + 2)).toEqual(engine);
+      else expect(at).toBe(-1);
+    }
+  });
 });
 
 /** What the pinned scanner sees in an outgoing range, merges included (#555

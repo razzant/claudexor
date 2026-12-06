@@ -452,7 +452,10 @@ jobs:
           codesign --verify --verbose=2 "$dmg"
           xcrun stapler validate "$dmg"
           spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
-          zipstage="$(mktemp -d)"
+          # Kept at a stable path for the packaged publication scanner step below.
+          zipstage="$RUNNER_TEMP/candidate-zip-extract"
+          rm -rf "$zipstage"
+          mkdir -p "$zipstage"
           /usr/bin/ditto -x -k "$zip" "$zipstage"
           codesign --verify --strict --verbose=2 "$zipstage/Claudexor.app"
           xcrun stapler validate "$zipstage/Claudexor.app"
@@ -706,6 +709,27 @@ jobs:
             --file "$CLAUDEXOR_WIN32_CONPTY_HELPER" \
             --file "$closure_extract/native/claudexor-conpty-helper.exe" \
             --expected-sha256 "$CLAUDEXOR_WIN32_CONPTY_SHA256"
+
+      # Candidate only (#810): the scanner inside the signed, notarized ZIP (as
+      # extracted by the verification step above) and inside the closure must be
+      # the same bytes, accepted by the runtime locator, and find inert generated
+      # credentials planted in history, a commit message and the PR body (inputs
+      # of `pr` delivery) and in the tracked tree (a CI scan input), while a clean
+      # control stays clean. This runs the real scanners through the shared source
+      # adapter, not an end-to-end public PR or the bundled JS. Failure stops the run
+      # before release asset upload and attestation;
+      # publish promotes these exact bytes only from such a successful run (A-5).
+      - name: Exercise the packaged publication scanner
+        if: needs.prepare.outputs.mode == 'candidate'
+        shell: bash
+        run: |
+          set -euo pipefail
+          signed_app="$RUNNER_TEMP/candidate-zip-extract/Claudexor.app"
+          codesign --verify --strict --verbose=2 "$signed_app"
+          node scripts/verify-packaged-publication-scanner.mjs \
+            --require-host darwin-arm64 \
+            --native "$signed_app/Contents/Resources/native" \
+            --native "$RUNNER_TEMP/runtime-closure-extract/native"
 
       - name: Build (candidate) or promote (publish) all SSH runtime targets
         shell: bash
