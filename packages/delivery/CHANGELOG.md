@@ -1,5 +1,25 @@
 # @claudexor/delivery
 
+## 6.6.4
+
+### Patch Changes
+
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies [2ce6d58]
+- Updated dependencies [1345ad7]
+- Updated dependencies [9eb0dde]
+- Updated dependencies [37b41a7]
+  - @claudexor/core@6.6.4
+  - @claudexor/schema@6.6.4
+  - @claudexor/workspace@6.6.4
+  - @claudexor/review@6.6.4
+  - @claudexor/policy@6.6.4
+  - @claudexor/util@6.6.4
+
 ## 6.6.3
 
 ### Patch Changes

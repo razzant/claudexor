@@ -4,6 +4,61 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.6.4** (2026-12-06) — **Choose a Cursor or Antigravity model family
+  separately from its effort.** A `family/<key>` selector uses the run's effort
+  to choose a compatible member from the sending account's catalog. If family
+  selection is refused, Claudexor does not send the task to a substitute model
+  or harness. Reviewers and continuations resolve the family at their effective
+  effort on the account that sends. Account catalogs list these families with
+  `includeModelFamilies=true` on `view=accounts`. A Cursor cooldown recorded for
+  one exact member does not block other levels or speed variants. Account-wide
+  limits still apply (`#811`).
+
+  Also in this release:
+  1. **Run receipts and strict routing (`#804`):** Control API callers can
+     request `strictModel` routing on a run or thread turn. Opt-in receipts
+     (`X-Claudexor-Route-Receipt: 1`, `includeRouteReceipt: true`, CLI
+     `--include-route-receipt`) separate the requested route, the adapter that
+     took the call and the model it reported; macOS run Details shows them. A
+     failure record names an attempt only when that attempt authored the
+     failure (`attemptIsAuthor`).
+  2. **Account readiness (`#804`):** an inconclusive Antigravity sign-in check
+     is no longer treated as exhausted quota in Auto Ask. A proven DNS outage of
+     the shared Codex catalog endpoint stops further equivalent catalog reads. A
+     Cursor unpaid-invoice refusal holds that profile until a bounded recheck,
+     without claiming a reset. A refused required Codex app-server RPC names the
+     executable, its version when known and the update action.
+  3. **Codex long context window (`#805`):** managed app-server runs request the
+     larger window when the account's catalog advertises it for the exact model
+     and the configuration sets none. Inspect reports the requested override
+     and the window the root turn reported separately.
+  4. **Ultrafast falls back to Fast (`#807`):** an explicit
+     `processingPreference: ultrafast` on a named Codex model uses the
+     account's advertised and permitted Fast before Standard when Ultrafast is
+     unavailable. Thanks to @LeoTechPro.
+  5. **Run timeline facts (`#809`):**
+     `GET /v2/runs/:id?includeTimelineFacts=true` adds the typed event type,
+     tool status, exit code and context signal of timeline rows where the
+     journal reports them. Managed Codex runs journal completed compactions of
+     their root turns.
+  6. **Codex diagnostics (`#808`):** a recognized error class hidden behind an
+     unknown `code` appears as `problem.context.diagnosticVendorType`; it never
+     selects an account, tariff or retry.
+  7. **Evidence (`#804`):** raw API usage keeps each valid counter when another
+     is malformed, and a failed Git step before review reports its observed
+     outcome.
+  8. **OpenCode newest version:** inventory and the release freshness gate read
+     the published OpenCode 1 pointer (`opencode-ai` on the npm registry)
+     instead of GitHub's Latest release, which is now 2.x. OpenCode stays on 1.x
+     (`#668`); installation, Update and the Windows limitation are unchanged.
+
+  Model families in account catalogs, extended route receipts and detailed
+  timeline facts are opt-in. The Codex diagnostic field above appears
+  automatically when applicable. Control protocol major 3 and engine store
+  schema 8 (`ENGINE_SCHEMA_VERSION = 8`) are unchanged, with no data migration,
+  and the runtime app floor stays 6.2.0. As after every release, older engines
+  refuse a data root served by `6.6.4` (`root_authority_floor_regression`).
+
 - **v6.6.3** (2026-12-02) — **First published release of the 6.6.1–6.6.3
   line.** Ships off-thread retention inventory, 24-hour settled `model` cleanup
   (`INV-064`), ~25 ms self-pacing `pruneHistory` slices, fast `#683` pre-join

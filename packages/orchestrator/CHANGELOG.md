@@ -1,5 +1,78 @@
 # @claudexor/orchestrator
 
+## 6.6.4
+
+### Patch Changes
+
+- 2ce6d58: Distinguish an inconclusive Antigravity sign-in check from exhausted quota in a regular Auto Ask. Selection and routing use the same local quota state after the sign-in checks. Prefer a fresh eligible profile; if a local probe times out without a verdict, one native attempt may use that same profile's recent verification, disclosed as stale. A subsequent confirmed sign-out is aged from its own observation, without extending dispatch permission. An implicit harness pool may use a ready sibling; an explicit pool keeps the pre-dispatch refusal. Account pins and quota keep their existing rules.
+- 2ce6d58: Stop further Codex account picks and catalog reads after a proven DNS failure
+  of the shared catalog endpoint. Keep the retryable `catalog_unavailable`
+  reason and any already established account causes, including a locally confirmed
+  missing login. Already-read fallbacks retain their order, live recheck and probe reservation. Account-specific failures keep their existing
+  failover.
+- An explicit Codex `processingPreference: ultrafast` for a named model now takes the selected account's advertised and permitted ordinary Fast (`fast`/`priority`) when Ultrafast is unavailable, and ordinary service only when neither is. This applies when the request is prepared from that account's catalog, as for HTTP model calls and native sessions on a registered sign-in account; account rotation and retry apply the same order to each account's own catalog. A native session that names no model keeps its previous behavior, and preparation without an account catalog (an API key, or a native run with no registered account) still uses Standard, even when a later catalog lists Fast. The paid policy is unchanged: without paid processing, Fast is chosen only where a verified ChatGPT subscription includes it. Omission, an exact native `serviceTier`, Fast and Economy keep their behavior. A response reporting a lower tier than the one sent is recorded as the observed tier; Claudexor does not repeat that generation. Thanks to @LeoTechPro (#807).
+- 2ce6d58: Treat Cursor's explicit unpaid-invoice refusal as a temporary account-wide
+  billing block without a claimed reset. End the refused operation without an automatic retry.
+  Further requests respect the existing
+  recheck interval, including pins. Invoice mentions in other errors do not
+  establish a billing block. A failed Ask, Plan, Scan or Agent run refused this
+  way points to the invoice instead of the harness install; when other attempts
+  failed for another reason, their own guidance follows the billing step without a
+  blanket retry. Other vendor billing refusals do not claim an unpaid invoice.
+  Readiness labels the hold as a profile recheck after a prior invoice refusal, not
+  a debt of whoever is signed in now. A login change keeps a recorded hold until its
+  recheck; a late invoice holds only while the profile's registration is unchanged.
+- 2ce6d58: Let Control API callers request strict model routing on a run or thread turn. The run receipt separates the original choice, the deciding adapter handoff and its reported model; ordinary fallback remains available and names what it replaced, even without an explicit primary, apart from a race winner and from a vendor-reported mismatch. A model override the catalog cannot prove different stays unproven but visible. Inspect retains recorded fallback even offline. Ordinary and fallback runs show the receipt in macOS Details; older daemon responses do not credit an earlier model for the final answer. Restricted-access labels describe the recorded mechanism without claiming operating-system enforcement.
+
+  Enriched HTTP route receipts require `X-Claudexor-Route-Receipt: 1`; MCP run results and thread history use `includeRouteReceipt: true` (CLI history: `--include-route-receipt`). The default responses retain their released shapes. Runs recorded before this release name the reported model only when the record proves which try answered; otherwise it is unknown. Continue pins an older run’s model only when its records tie that report to the last try; otherwise it keeps the inherited request or default. History turns from older daemons keep their request and final harness. macOS shows the submitted and reported labels without treating a spelling difference as a model substitution.
+
+- A failure record names an attempt only when that attempt is the failure's
+  author, marked by `attemptIsAuthor: true`. A race in which several candidates
+  failed, or a scan in which several scouts failed, names none; the first
+  candidate's attempt record stays linked for diagnostics, and a lone scout now
+  names itself. Older records bind their attempt to the run's route only when it
+  was the run's sole attempt. Route health finds the scout that produced a scan's
+  report. An Ask attempt whose session handoff failed to settle ends as that
+  attempt's failure with its recorded route, instead of a run error without one.
+  The new field appears only with `X-Claudexor-Route-Receipt: 1` or
+  `includeRouteReceipt: true`.
+- 1345ad7: Managed Codex app-server runs request the larger context window when the native catalog advertises it for the exact model and the effective configuration does not already set a window. Inspect reports the raw override and the usable window reported by the current root turn separately. Missing evidence stays unknown; the auto-compaction setting is unchanged.
+
+  A timed-out Codex catalog read can report unconfirmed teardown without waiting for a stuck direct child or claiming it exited. Ordinary capture still waits for close. A Windows whole-tree proof limitation does not hide the original protocol error.
+
+- 9eb0dde: Cursor and Antigravity accept a `family/<key>` model that chooses the model family separately from the effort level. Every spawn, reviewer dispatch, continuity summary and continuation resolves it to the member its own account lists for the effective effort, or refuses it with `model_selection_required` before the task is sent to any model (an inventory read may already have run). A refused family does not fall back to another model or harness. Family reviewers inherit the run's effort (its scalar effort too when the reviewer's harness is outside the candidate pool); an explicit seat effort and per-harness efforts keep their priority. A `continueFrom` successor that inherits a family lane keeps that lane's frozen selector, also one Settings chose and later changed, and its effective effort unless the caller names an effort for that lane (`effort`, or that lane's `efforts` entry); an HTTP `model` or `models` replaces the whole inherited model group, and `claudexor_run_continue` takes no model. Each account's quota judges the member that account resolves, so a cooldown on one level does not block another level and a Fast window does not block Standard. An unpinned run whose account has that member spent, or does not list the family, moves to the next account and is re-admitted there as that account (its billing verification and Ask readiness); when no account can send the member, the run refuses like any account preflight: the account's own quota code and reset, or for several accounts `credential_pool_exhausted` with the earliest reset, and an implicit multi-harness pool omits that lane instead. A pinned run refuses with the typed code. Cursor cooldowns scoped to one member are kept per member, so a High limit does not replace a Low one or block High-Fast or Standard. Reviewer seats (explicit, automatic, standalone and sealed diff review) and continuity summaries are judged the same way on the account that actually sends, with quota evidence only from an injected reader (the standalone `claudexor review` keeps its independent process boundary and reads none): an unpinned reviewer moves to another account when its list lacks the family or its member is spent; when a pinned reviewer's member, or every account's, is already known to be spent, an explicit panel is refused before any candidate work, while an automatic panel discloses and skips that family and tries the next; and a summary keeps the mechanical collapse instead of sending a spent member. Convergence (`--attempts`, `--until-clean`) stops on a family selection refusal like Ask and Plan. Native model ids keep their routing and admission. Changes they can observe are intentional: on Cursor and Antigravity a reviewer's route proof without a stream observation now records the native id that preparation submitted (the level-bearing id) as the accepted model argument, instead of the requested id; reviewer diversity compares each seat by the member it submitted, so a family seat and a native seat that sent the same member are one requested model, while distinct submitted members that streams report as one observed model are still flagged as a same-model fallback; a continuity summary on Cursor or Antigravity names the current attempt's model, native or family, and prepares its id on the summary's own account at the attempt's effort, so after a configured model fallback it never sends the member of an earlier attempt's receipt; and the quota projection (`/v2/quota?model=`, Accounts) applies a Cursor rate-limit window only to the exact id it was observed on, as admission already did. A pool refusal folds in accounts refused account-wide as well as member-scoped ones: the reset is the earliest reopening, or unknown when any refused account's reopening is unknown. A remaining account that is signed out or whose readiness is unknown (also on an Antigravity Ask under `auto`) joins that verdict as a cause, never as a reset, instead of replacing it with a readiness refusal or a catalog refusal; the run records one `route.account.pool_exhausted` event with the verdict's reset. A malformed `family/` selector is refused before any catalog read, also on an explicit or automatic reviewer seat (before its account, doctor or catalog read). An expired per-member Cursor cooldown is removed when fresh observations renew the snapshot, while a still-active sibling and an unknown reopening stay. A summary cancelled while its send is admitted is neither marked as a physical send nor sent, and a cancel during a Cursor catalog read (a summary's, a run's own or `models()`) ends that `--list-models` process instead of waiting for its 30 s limit. Diff review (standalone and sealed) applies the run's existing paid policy (`routing.paid_fallback` and the paid budget) to each seat's preparation and send (`processing_allow_paid`), as Agent review already did under the documented contract; no setting is added. This is not an unconditional Fast-to-Standard step: Cursor needs a listed pair, and ordinary native Codex Fast may be included on its subscription route. A diff-review seat, native or `family/<key>`, whose panel preparation fails with an ordinary error keeps its own account and waits for its own dispatch preparation: only an error that persists there makes it that seat's incomplete evidence (INSUFFICIENT_EVIDENCE), a seat that recovers answers, and another seat answers either way; a typed quota, budget or configuration refusal still refuses the panel, and Agent review still refuses before candidate work.
+
+  Account catalogs list `modelFamilies` only when requested with `includeModelFamilies=true` on `view=accounts`. Earlier requests receive the previous strict shape from the same observation; `includeModelFamilies` (true or false) without `view=accounts` is a 400.
+
+- 37b41a7: `GET /v2/runs/:id?includeTimelineFacts=true` adds the typed facts of harness timeline rows: event type, tool status and exit code, and the context signal. Each fact appears only when the journal reports it. A command shows `ok` only with an observed end: an exit code, a typed exited outcome, or Claude's typed report that a foreground Bash or PowerShell call ended (its task completed, or its synchronous result arrived). A background handoff or an older record without that evidence shows no `ok` and no exit code. Omission or `false` keeps the released row shape.
+
+  Managed Codex app-server runs journal a completed context compaction of the run's own root turns as a typed status observation without token counts. It does not extend the inactivity window.
+
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies [2ce6d58]
+- Updated dependencies [1345ad7]
+- Updated dependencies [9eb0dde]
+- Updated dependencies [37b41a7]
+  - @claudexor/budget@6.6.4
+  - @claudexor/core@6.6.4
+  - @claudexor/schema@6.6.4
+  - @claudexor/workspace@6.6.4
+  - @claudexor/review@6.6.4
+  - @claudexor/context@6.6.4
+  - @claudexor/delivery@6.6.4
+  - @claudexor/gateway@6.6.4
+  - @claudexor/arbitration@6.6.4
+  - @claudexor/config@6.6.4
+  - @claudexor/event-log@6.6.4
+  - @claudexor/policy@6.6.4
+  - @claudexor/synthesis@6.6.4
+  - @claudexor/artifact-store@6.6.4
+  - @claudexor/util@6.6.4
+
 ## 6.6.3
 
 ### Patch Changes

@@ -1,5 +1,23 @@
 # @claudexor/harness-raw-api
 
+## 6.6.4
+
+### Patch Changes
+
+- 2ce6d58: Keep each valid raw API usage counter when another counter is malformed. Report the observed outcome of a failed Git step before review, keeping its step and output rather than guessing an exit status.
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies
+- Updated dependencies [2ce6d58]
+- Updated dependencies [1345ad7]
+- Updated dependencies [9eb0dde]
+- Updated dependencies [37b41a7]
+  - @claudexor/core@6.6.4
+  - @claudexor/schema@6.6.4
+  - @claudexor/secrets@6.6.4
+  - @claudexor/util@6.6.4
+
 ## 6.6.3
 
 ### Patch Changes
