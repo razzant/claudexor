@@ -88,6 +88,20 @@ on GitHub Releases.
      the published OpenCode 1 pointer (`opencode-ai` on the npm registry)
      instead of GitHub's Latest release, which is now 2.x. OpenCode stays on 1.x
      (`#668`); installation, Update and the Windows limitation are unchanged.
+  9. **Publication scan on Apple silicon (`#810`):** in Mac runs of the earlier
+     release bytes, the signed scanner bundled in the app and update closure was
+     killed by macOS: clean and known-positive Git scans both ended early, one
+     with `CODESIGNING Invalid Page`. When a scan fails, `pr` delivery refuses
+     with `publication_scan_failed` and sends nothing. RE2's run-time-generated
+     Wasm code is a plausible cause, not a proven one. `darwin/arm64` now runs
+     the same pinned binary and default rules with Betterleaks' standard-library
+     regex backend (`--regex-engine stdlib`) and no new permissions; other
+     platforms are unchanged. Before release assets are uploaded, the release
+     candidate runs the real scanners extracted from its signed ZIP and update
+     closure through the shared source TypeScript adapter, not the bundled
+     engine JS or a public PR. It checks a clean control and inert credentials
+     in history, a commit message and the PR body (inputs of `pr` delivery),
+     and in the tracked tree (a CI scan input).
 
   Model families in account catalogs, extended route receipts and detailed
   timeline facts are opt-in. The Codex diagnostic field above appears

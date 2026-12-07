@@ -1,14 +1,12 @@
 /**
- * The publication scanner: pinned Betterleaks over exactly what would leave
- * this machine (INV-146). It is the ONE content check in Claudexor and runs only
- * at the public boundary — `pr` delivery and the repository's own CI — never on
- * private working content.
- *
- * Self-contained on purpose (Node built-ins, erasable TypeScript only): CI runs
- * this same source with Node's type stripping before dependencies are
- * installed, so delivery and CI cannot drift into two detectors. Which binary
- * runs (the release pin and its location) is `publication-scanner-pin.ts`.
- * It launches through `launch` (delivery: the run-owned launch point; CI: spawn).
+ * The publication scanner: pinned Betterleaks over exactly what would leave this
+ * machine (INV-146). It is the ONE content check in Claudexor and runs only at the
+ * public boundary — `pr` delivery and the repository's own CI — never on private
+ * working content. Self-contained on purpose (Node built-ins, erasable TypeScript
+ * only): CI runs this same source with Node's type stripping before dependencies
+ * are installed, so delivery and CI cannot drift into two detectors. Which binary
+ * runs (the release pin and its location) is `publication-scanner-pin.ts`. It
+ * launches through `launch` (delivery: the run-owned launch point; CI: spawn).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
@@ -25,7 +23,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { arch, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 
 /** Text that leaves with the push but is not file content (commit messages,
@@ -65,6 +63,8 @@ const FLAGS = [
   "--redact=100",
   "--exit-code",
 ].concat("0 --report-format json --no-banner --no-color --log-level error".split(" "));
+// #810: Mac runs of earlier release bytes were killed in default RE2 mode; its Wasm JIT is a plausible, unproven cause.
+if (platform() === "darwin" && arch() === "arm64") FLAGS.push("--regex-engine", "stdlib");
 
 /** What every scanner run of one publication shares: the pinned binary, its
  * flags (explicit config and empty ignore file), environment, bound and

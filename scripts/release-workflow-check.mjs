@@ -100,6 +100,42 @@ for (const [label, mutated] of [
   if (mutated === release || programFreshnessFindings(mutated).length === 0)
     errors.push(`release-workflow-check self-test: failed to reject ${label}`);
 }
+// #810: the packaged Apple-silicon scanner is exercised in candidate runs only,
+// on the signed ZIP's extraction and the closure, before upload/attestation.
+const scannerGateName = "Exercise the packaged publication scanner";
+const scannerGateIf = "        if: needs.prepare.outputs.mode == 'candidate'\n";
+errors.push(...packagedScannerGateFindings(release));
+for (const [label, mutated] of [
+  [
+    "a dropped packaged scanner gate",
+    release.replace(stepBody(packageMacosJob, scannerGateName), ""),
+  ],
+  [
+    "a packaged scanner gate that also runs in publish",
+    release.replace(
+      `      - name: ${scannerGateName}\n${scannerGateIf}`,
+      `      - name: ${scannerGateName}\n`,
+    ),
+  ],
+  [
+    "a packaged scanner gate on the unsigned staging bundle",
+    release.replace(
+      'signed_app="$RUNNER_TEMP/candidate-zip-extract/Claudexor.app"',
+      'signed_app="apps/macos/dist/bundle.noindex/Claudexor.app"',
+    ),
+  ],
+  [
+    "a signed ZIP extracted to a throwaway path",
+    release.replace('zipstage="$RUNNER_TEMP/candidate-zip-extract"', 'zipstage="$(mktemp -d)"'),
+  ],
+  [
+    "a packaged scanner gate without the closure",
+    release.replace('--native "$RUNNER_TEMP/runtime-closure-extract/native"', ""),
+  ],
+]) {
+  if (mutated === release || packagedScannerGateFindings(mutated).length === 0)
+    errors.push(`release-workflow-check self-test: failed to reject ${label}`);
+}
 const publishNpmJob = jobBody(release, "publish-npm");
 const publishReleaseJob = jobBody(release, "publish-release");
 errors.push(...windowsPrLegFindings(ci));
@@ -1643,4 +1679,35 @@ function replaceLastOccurrence(text, needle, replacement) {
   return index < 0
     ? text
     : `${text.slice(0, index)}${replacement}${text.slice(index + needle.length)}`;
+}
+
+function packagedScannerGateFindings(workflow) {
+  const section = jobSection(workflow, "package-macos");
+  const gate = stepBody(section, scannerGateName);
+  const verify = stepBody(section, "Verify signed and notarized artifacts");
+  const at = (name) => section.indexOf(`      - name: ${name}\n`);
+  const after = [
+    "Verify signed and notarized artifacts",
+    "Build (candidate) or promote (publish) the engine runtime closure",
+  ];
+  const app = '"$RUNNER_TEMP/candidate-zip-extract/Claudexor.app"';
+  if (
+    !gate ||
+    !gate.startsWith(`      - name: ${scannerGateName}\n${scannerGateIf}`) ||
+    /^ {8}continue-on-error:/m.test(gate) ||
+    !verify.includes('zipstage="$RUNNER_TEMP/candidate-zip-extract"') ||
+    !verify.includes('/usr/bin/ditto -x -k "$zip" "$zipstage"') ||
+    !gate.includes(`signed_app=${app}`) ||
+    !gate.includes('codesign --verify --strict --verbose=2 "$signed_app"') ||
+    !gate.includes("node scripts/verify-packaged-publication-scanner.mjs") ||
+    !gate.includes("--require-host darwin-arm64") ||
+    !gate.includes('--native "$signed_app/Contents/Resources/native"') ||
+    !gate.includes('--native "$RUNNER_TEMP/runtime-closure-extract/native"') ||
+    after.some((name) => at(name) < 0 || at(name) > section.indexOf(gate)) ||
+    section.indexOf(gate) > at("Upload immutable candidate assets")
+  )
+    return [
+      "release.yml: candidate runs must exercise the signed ZIP's and the closure's publication scanner after signing and before upload; publish must not run it",
+    ];
+  return [];
 }
