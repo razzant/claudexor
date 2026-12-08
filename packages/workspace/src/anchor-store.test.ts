@@ -5,13 +5,14 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GIT_OBJECTS_V1, type GitDeliveryPair } from "@claudexor/schema";
 import { projectRuntimeDir } from "@claudexor/util";
@@ -155,6 +156,20 @@ describe("a pair revert anchor", () => {
 
     expect(await reuse).toBe(id);
     expect(existsSync(anchor)).toBe(true);
+    expect(readRevertPair(repo, id)).toEqual(pair);
+  });
+
+  it("removed with its emptied directory while custody is pending is published again", async () => {
+    const { repo, pair } = delivered();
+    const id = await createPairRevertAnchor(repo, pair);
+    const anchor = join(projectRuntimeDir(repo), "anchors", "objects", `${id.slice(7)}.pair`);
+
+    const reuse = createPairRevertAnchor(repo, pair);
+    // A second pass removes the directory the first pass's unlink left empty.
+    unlinkSync(anchor);
+    rmdirSync(dirname(anchor));
+
+    expect(await reuse).toBe(id);
     expect(readRevertPair(repo, id)).toEqual(pair);
   });
 });

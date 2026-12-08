@@ -52,9 +52,8 @@ export async function createPairRevertAnchor(
   const text = `${JSON.stringify(parsed)}\n`;
   const id = sha256(text);
   const target = pairPath(projectRoot, id);
-  mkdirSync(dirname(target), { recursive: true });
-  // A reuse claims the anchor before its first await, so retention's synchronous
-  // age check cannot unlink it during the Git I/O below; a gone anchor is published anew.
+  // A reuse claims the anchor before its first await; a gone anchor is published anew.
+  // If retention removes it during the Git I/O below, it is published again after custody.
   const created = !touch(target);
   if (created) publishPair(target, text);
   try {
@@ -79,6 +78,8 @@ export async function createPairRevertAnchor(
 }
 
 function publishPair(target: string, text: string): void {
+  // Retention may remove the emptied directory too: a publication never depends on it.
+  mkdirSync(dirname(target), { recursive: true });
   const temp = `${target}.tmp-${process.pid}-${randomUUID()}`;
   writeFileSync(temp, text, { mode: 0o600 });
   renameSync(temp, target);
