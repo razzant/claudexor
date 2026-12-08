@@ -2943,7 +2943,19 @@ not to an unobserved whole source tree. Null preimages mean proven absence;
 `unknown` cannot authorize overwriting an existing target. Copied inputs remain
 available for fresh verification, and new outputs outside the initial selection
 are retained. The artifact endpoint streams exact manifest-referenced bytes;
-bounded previews are not delivery payloads. Apply uses the existing command authority,
+bounded previews are not delivery payloads. Each artifact lookup reads the current
+WorkProduct and checks the UTF-8 manifest text against its recorded SHA-256.
+After full schema validation the bulk worker may retain one digest-keyed lookup
+of exact artifact paths, hashes and sizes. Its limits are one million unique
+paths and 256 MiB of accounting (UTF-16 strings and per-path overhead). If the
+index would exceed either limit, the worker retains only the digest. Later
+requests for that digest fully validate and scan the manifest without trying to
+build the index again. A different digest evicts the slot, so alternating results
+can require a full parse on each lookup.
+Each lookup resolves the current artifact address through the run-root path
+checks. The serving request checks the open file's size and full digest before
+sending 200.
+Apply uses the existing command authority,
 target mutation lease, verifier and per-file preimage checks against the original
 source root. File contents, modes, directory entries and symlink targets retain
 their filesystem meaning; special entries or unsupported filesystem operations
@@ -5344,6 +5356,9 @@ undetected. Identity changes, shortening below the offset or changed guards
 refold from byte 0, as do eviction and oversized state. An unterminated record
 counts for that answer only. Decision, telemetry, answer, reviews, task contract,
 artifacts and live fields stay fresh per request; no complete raw log is kept.
+Directory-result artifact lookups have a separate retained slot beyond the
+event-prefix budget. See [directory execution](#directory-execution) for its
+index limits and fresh verification requirements.
 Per-run SSE replay, bounded thread history, interrupted-output preparation and
 continuation-ancestry recovery retain their separate direct reads.
 Timeline projection validates only the
