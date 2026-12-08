@@ -6,11 +6,10 @@ import { parse } from "yaml";
 import type { GcHold } from "@claudexor/schema";
 import type { RetentionDeps, RetentionProject } from "./retention.js";
 
-/** Namespace deferral and its install-wide anchor consequence share one disclosure. */
+/** A held namespace keeps its own anchors too; the name scan still reads its runs. */
 export function retentionDeferral(
   deps: Pick<RetentionDeps, "deferredRuntimes" | "heldRuntimes" | "onTruncated">,
   holds: GcHold[],
-  proofCurrent: () => boolean,
 ) {
   // A namespace whose registration changed during this pass keeps everything (#503).
   const heldNamespaces = new Set<string>();
@@ -29,30 +28,7 @@ export function retentionDeferral(
     }
     return true;
   };
-  let anchorDeferral = false;
-  const anchorsCurrent = () => {
-    if (!proofCurrent()) return false;
-    if (!deps.deferredRuntimes?.().size) return true;
-    // Listed namespaces already disclose their hold and request continuation.
-    // A newly registered namespace can veto anchors without appearing in that list.
-    if (!heldNamespaces.size && !anchorDeferral) {
-      anchorDeferral = true;
-      holds.push({
-        class: "references_changed",
-        count: 1,
-        example: "anchors kept: a registration changed during this pass",
-      });
-      deps.onTruncated?.();
-    }
-    return false;
-  };
-  return {
-    deferred,
-    anchorsCurrent,
-    get anchorDeferral() {
-      return anchorDeferral;
-    },
-  };
+  return deferred;
 }
 
 const ID = /^sha256:[0-9a-f]{64}$/;

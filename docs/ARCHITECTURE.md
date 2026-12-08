@@ -6259,10 +6259,12 @@ Private revert/exact-patch anchors are run-owned. After run retirement,
 `runs_max_age_days`; only when due anchor objects exist does the pass scan
 `meta.revert_anchor_id`, `meta.exact_patch_object` and delivery-state
 `revertAnchorId` across surviving runs in `survivingAnchorIds`. Unreadable
-metadata or any skipped/held namespace preserves every anchor for that pass:
-anchors are held install-wide by any held namespace. A deferred namespace absent
-from the opening inventory still reports a `references_changed` anchor hold and
-requests a truncated receipt. `pruneProjectObjectStore` runs immediately for
+metadata, a blocked inventory or a protected/unreadable namespace preserves every
+anchor for that pass. A namespace whose registration changed during the pass, or
+whose delivery is unsettled, keeps only its own anchors: its runs still join the
+name scan, and every other namespace unlinks its unnamed due anchors. A namespace
+created after the listing can name only anchors published, and so touched, during
+the pass. `pruneProjectObjectStore` runs immediately for
 projects that retired runs in this pass and sweeps at most 50 cold `git-store`
 repositories per pass round-robin (without advancing the cursor on dry runs). An unnamed anchor is unlinked
 only beyond `runs_max_age_days`, using a fresh mtime
@@ -6319,8 +6321,10 @@ session capsule, and every retained run's typed resumable record protect their
 native session IDs across all homes of that harness. Archived threads and pinned
 account continuations retain that protection. Missing artifacts have no reference;
 malformed or unreadable references, linked artifact directories, unavailable
-project bindings, pending recovery, uncertain command ownership, or active/unconfirmed setup work prevent
-native pruning. SQL rows and filesystem inventory yield to admission. Active and
+project bindings, pending recovery, a command in an unrecognized state, or active/unconfirmed setup work prevent
+native pruning. Running work whose run directory is not bound yet holds nothing:
+no harness runs before the binding, its predecessors are referenced and a
+session younger than the age window is kept. SQL rows and filesystem inventory yield to admission. Active and
 queued product work protects its named sessions and continuation sources, without
 holding unrelated cold sessions. The pass rereads changed SQL owners and each active
 or newly changed command's output files before unlink; this includes a capsule
