@@ -143,4 +143,18 @@ describe("a pair revert anchor", () => {
     expect(await reuse).toBe(id);
     expect(readRevertPair(repo, id)).toEqual(pair);
   });
+
+  it("removed while its custody is pending is published again with its handle", async () => {
+    const { repo, pair } = delivered();
+    const id = await createPairRevertAnchor(repo, pair);
+    const anchor = join(projectRuntimeDir(repo), "anchors", "objects", `${id.slice(7)}.pair`);
+
+    const reuse = createPairRevertAnchor(repo, pair);
+    // A prune whose cutoff passed the claim (a suspend longer than the age window).
+    unlinkSync(anchor);
+
+    expect(await reuse).toBe(id);
+    expect(existsSync(anchor)).toBe(true);
+    expect(readRevertPair(repo, id)).toEqual(pair);
+  });
 });

@@ -6177,7 +6177,7 @@ summary still supplies its finish time. `gc --last` prints both history fields s
 repeated failures cannot look like fresh successful cleanup.
 A clean observed pass clears holds; previews never replace it. A listed namespace
 whose registration or delivery changes mid-pass keeps everything it holds, and the
-pass asks to be continued; a namespace that appears only after the listing holds
+receipt is marked truncated (the hourly revisit picks it up); a namespace that appears only after the listing holds
 nothing back in this pass. Such truncation preserves the streak rather than incrementing it; a later clean pass
 clears the history. A one-pass registration hold is not by itself a stuck loop.
 A queued pass cancelled before it enters the runner writes nothing. A pass that
@@ -6271,7 +6271,8 @@ repositories per pass round-robin (without advancing the cursor on dry runs). An
 only beyond `runs_max_age_days`, using a fresh mtime
 check immediately before synchronous unlink. Every anchor publication, create or
 reuse, touches its mtime, and a reuse claims the anchor this way before its Git
-I/O; unlinking a sibling does not renew its age. Patch-cache
+I/O; a pair file removed while its custody was pending is published again in the
+synchronous continuation after custody succeeds; unlinking a sibling does not renew its age. Patch-cache
 names are then pruned at their last link; bytes count only when the inode loses
 its last link. Empty engine containers are removed bottom-up with `rmdir`: the
 namespace, `runs/` and its `.retiring/` container, `patches/`, `anchors/objects/`,

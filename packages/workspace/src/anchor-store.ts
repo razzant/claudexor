@@ -56,11 +56,7 @@ export async function createPairRevertAnchor(
   // A reuse claims the anchor before its first await, so retention's synchronous
   // age check cannot unlink it during the Git I/O below; a gone anchor is published anew.
   const created = !touch(target);
-  if (created) {
-    const temp = `${target}.tmp-${process.pid}-${randomUUID()}`;
-    writeFileSync(temp, text, { mode: 0o600 });
-    renameSync(temp, target);
-  }
+  if (created) publishPair(target, text);
   try {
     const boundary = await storeBoundaryCommit(repo, parsed.pre_commit);
     await retainInObjectStore({
@@ -76,9 +72,16 @@ export async function createPairRevertAnchor(
     if (created) rmSync(target, { force: true });
     throw error;
   }
-  const now = new Date();
-  utimesSync(target, now, now);
+  // Custody holds; a prune whose cutoff passed the claim meanwhile removed the file. Publish
+  // it again in this synchronous continuation, before a prune can read its roots unowned.
+  if (!touch(target)) publishPair(target, text);
   return id;
+}
+
+function publishPair(target: string, text: string): void {
+  const temp = `${target}.tmp-${process.pid}-${randomUUID()}`;
+  writeFileSync(temp, text, { mode: 0o600 });
+  renameSync(temp, target);
 }
 
 /** Refresh an existing anchor's mtime; false when it does not exist. */
