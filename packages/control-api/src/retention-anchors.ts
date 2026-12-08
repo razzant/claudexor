@@ -22,7 +22,7 @@ export function retentionDeferral(
       holds.push({
         class: "references_changed",
         count: 1,
-        example: `namespace ${project.root} kept: its registration changed during this pass`,
+        example: `namespace ${project.root} kept: its registration or delivery changed during this pass`,
       });
       deps.onTruncated?.();
     }

@@ -121,7 +121,7 @@ it("keeps only a changed namespace's own anchors while the others prune", async 
     {
       class: "references_changed",
       count: 1,
-      example: `namespace ${f.other} kept: its registration changed during this pass`,
+      example: `namespace ${f.other} kept: its registration or delivery changed during this pass`,
     },
   ]);
   expect(onTruncated).toHaveBeenCalledTimes(1);

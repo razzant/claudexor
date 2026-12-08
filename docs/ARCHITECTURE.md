@@ -6175,9 +6175,10 @@ completion. A failed durability barrier preserves the preceding completion and c
 as a failure. Older saved summaries default the history fields; a prior completed
 summary still supplies its finish time. `gc --last` prints both history fields so
 repeated failures cannot look like fresh successful cleanup.
-A clean observed pass clears holds; previews never replace it. A registration that
-arrives mid-pass defers its namespaces and schedules a fresh, truncated pass. Such
-truncation preserves the streak rather than incrementing it; a later clean pass
+A clean observed pass clears holds; previews never replace it. A listed namespace
+whose registration or delivery changes mid-pass keeps everything it holds, and the
+pass asks to be continued; a namespace that appears only after the listing holds
+nothing back in this pass. Such truncation preserves the streak rather than incrementing it; a later clean pass
 clears the history. A one-pass registration hold is not by itself a stuck loop.
 A queued pass cancelled before it enters the runner writes nothing. A pass that
 starts but obtains no inventory preserves the preceding holds, held counts and
@@ -6269,7 +6270,8 @@ projects that retired runs in this pass and sweeps at most 50 cold `git-store`
 repositories per pass round-robin (without advancing the cursor on dry runs). An unnamed anchor is unlinked
 only beyond `runs_max_age_days`, using a fresh mtime
 check immediately before synchronous unlink. Every anchor publication, create or
-reuse, touches its mtime; unlinking a sibling does not renew its age. Patch-cache
+reuse, touches its mtime, and a reuse claims the anchor this way before its Git
+I/O; unlinking a sibling does not renew its age. Patch-cache
 names are then pruned at their last link; bytes count only when the inode loses
 its last link. Empty engine containers are removed bottom-up with `rmdir`: the
 namespace, `runs/` and its `.retiring/` container, `patches/`, `anchors/objects/`,
@@ -6323,8 +6325,8 @@ account continuations retain that protection. Missing artifacts have no referenc
 malformed or unreadable references, linked artifact directories, unavailable
 project bindings, pending recovery, a command in an unrecognized state, or active/unconfirmed setup work prevent
 native pruning. Running work whose run directory is not bound yet holds nothing:
-no harness runs before the binding, its predecessors are referenced and a
-session younger than the age window is kept. SQL rows and filesystem inventory yield to admission. Active and
+its predecessors are referenced without a run directory, every retained run's
+capsules and resumables are read, and a session younger than the age window is kept. SQL rows and filesystem inventory yield to admission. Active and
 queued product work protects its named sessions and continuation sources, without
 holding unrelated cold sessions. The pass rereads changed SQL owners and each active
 or newly changed command's output files before unlink; this includes a capsule

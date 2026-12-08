@@ -53,7 +53,9 @@ export async function createPairRevertAnchor(
   const id = sha256(text);
   const target = pairPath(projectRoot, id);
   mkdirSync(dirname(target), { recursive: true });
-  const created = !existsSync(target);
+  // A reuse claims the anchor before its first await, so retention's synchronous
+  // age check cannot unlink it during the Git I/O below; a gone anchor is published anew.
+  const created = !touch(target);
   if (created) {
     const temp = `${target}.tmp-${process.pid}-${randomUUID()}`;
     writeFileSync(temp, text, { mode: 0o600 });
@@ -77,6 +79,18 @@ export async function createPairRevertAnchor(
   const now = new Date();
   utimesSync(target, now, now);
   return id;
+}
+
+/** Refresh an existing anchor's mtime; false when it does not exist. */
+function touch(path: string): boolean {
+  const now = new Date();
+  try {
+    utimesSync(path, now, now);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 export async function createPairRevertAnchorOrNull(
