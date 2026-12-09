@@ -3527,8 +3527,13 @@ deciding stderr record carries its live observation instant onto both derived
 the verbatim `vendor_failure` record, and registers a reactive `agy_rate_limit`
 cooldown (checked against the profile's scoped credential-binding epoch and
 registration when credential generation moved; unrelated logins and
-metadata-only edits preserve it, while a managed AGY login or binding change
-durably retires prior reactive cooldowns on the replaced store). `Third-party quota reached` carries
+metadata-only edits preserve it; an explicit binding change (`!keepsBinding`)
+durably retires prior reactive cooldowns on the replaced store, whereas a
+started, verified managed AGY login (whose probes expose no account identity)
+preserves them and requests a fresh `/quota` (`agy_command_usage`) read rather
+than assuming an account switch (permit-only, failed, cancelled or not-started
+logins neither clear refusals nor refresh; a stderr quota line older than a
+later non-quota step is not the try's cause). `Third-party quota reached` carries
 the third-party model-group scope (`claude-*`, `gpt-*`, leaving Gemini available on
 the same profile, while unspecified-model runs inherit the selected group from
 existing `/model`-scoped `agy_command_usage` snapshots); `Individual quota reached`

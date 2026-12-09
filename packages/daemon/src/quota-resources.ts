@@ -1,16 +1,24 @@
 import type { EventLedger } from "./store-contracts.js";
-import { RESOURCES_OBSERVED } from "./quota-registry-replay.js";
+import { RESOURCES_OBSERVED, WINDOW_SUPERSEDED } from "./quota-registry-replay.js";
 import { sha256 } from "@claudexor/util";
 import {
   activeQuotaSnapshots,
   activeQuotaSnapshotsWithConstraintFreshness,
   observationStaleAt,
+  quotaSnapshotRecords,
+  reactiveCooldownRetirement,
+  reconcileQuotaSnapshot,
+  sameQuotaEvidence,
+  snapshotKey,
   staleAt,
+  type ReactiveCooldownReplacementScope,
 } from "./quota-registry-support.js";
+import { applyQuotaSnapshot, applyQuotaWindowSupersession } from "./quota-reactive-cooldown.js";
 import {
   ACCOUNT_RESOURCE_FACETS,
   AccountResourceSnapshot,
   ControlQuotaFreshnessResponse,
+  QuotaSnapshot as QuotaSnapshotSchema,
   emptyResourceFacet,
   type AccountResourceObservation,
   type AccountResourceTarget,
@@ -241,17 +249,96 @@ export function recordAccountResourceObservation(
   resources.set(key, snapshot);
 }
 
+export interface QuotaProjectionState {
+  resources: Map<string, AccountResourceSnapshot>;
+  resourceCutoffs: Map<string, string>;
+  supersededWindows: Map<string, QuotaWindowSupersession>;
+  snapshots: Map<string, QuotaSnapshot>;
+  cooldownObservedAt: Map<string, Map<string, number>>;
+}
+
+function commitSnapshotBatch(
+  journal: EventLedger,
+  state: Pick<QuotaProjectionState, "snapshots" | "supersededWindows" | "cooldownObservedAt">,
+  updates: readonly QuotaSnapshot[],
+  supersessions: readonly QuotaWindowSupersession[],
+  observedAtFor: (snapshot: QuotaSnapshot) => ReadonlyMap<string, number> | undefined,
+): void {
+  const records = [
+    ...updates.flatMap(quotaSnapshotRecords),
+    ...supersessions.map((payload) => ({ type: WINDOW_SUPERSEDED, payload })),
+  ];
+  if (records.length === 1) journal.append(records[0]!.type, records[0]!.payload);
+  else journal.appendBatch(records);
+  for (const update of updates) {
+    applyQuotaSnapshot(
+      state.snapshots,
+      state.supersededWindows,
+      state.cooldownObservedAt,
+      update,
+      observedAtFor(update),
+    );
+  }
+  for (const supersession of supersessions) {
+    applyQuotaWindowSupersession(state.supersededWindows, state.snapshots, supersession);
+  }
+}
+
+/** Durably retire affected reactive cooldowns and record their replacement cutoff. */
+export function retireReactiveCooldowns(
+  journal: EventLedger,
+  state: Pick<QuotaProjectionState, "snapshots" | "supersededWindows" | "cooldownObservedAt">,
+  scope: ReactiveCooldownReplacementScope,
+  retiredAt: string,
+): boolean {
+  const { updates, supersessions } = reactiveCooldownRetirement(state.snapshots, scope, retiredAt);
+  if (updates.length === 0) return false;
+  // One atomic fact: the emptied record AND its replacement cutoff.
+  commitSnapshotBatch(journal, state, updates, supersessions, () => new Map());
+  return true;
+}
+
+/** Persist and apply a quota snapshot or reconciled incremental window update. */
+export function recordQuotaUpsert(
+  journal: EventLedger,
+  state: Pick<QuotaProjectionState, "snapshots" | "supersededWindows" | "cooldownObservedAt">,
+  value: QuotaSnapshot,
+  now: Date,
+  incomingConstraintObservedAt?: ReadonlyMap<string, number>,
+): void {
+  const valueSnapshot = QuotaSnapshotSchema.parse(value);
+  const key = snapshotKey(valueSnapshot);
+  const cutoff = state.supersededWindows.get(key);
+  if (cutoff && Date.parse(cutoff.observed_at) > Date.parse(valueSnapshot.observed_at)) return;
+  const current = state.snapshots.get(key);
+  if (current && Date.parse(current.observed_at) > Date.parse(valueSnapshot.observed_at)) return;
+  const { snapshot, updates, supersessions, reconciled } = reconcileQuotaSnapshot(
+    valueSnapshot,
+    [...state.snapshots.values()],
+    now,
+    state.cooldownObservedAt,
+    incomingConstraintObservedAt,
+  );
+  if (!reconciled && current && sameQuotaEvidence(current, snapshot)) {
+    applyQuotaSnapshot(
+      state.snapshots,
+      state.supersededWindows,
+      state.cooldownObservedAt,
+      snapshot,
+      incomingConstraintObservedAt,
+    );
+    return;
+  }
+  commitSnapshotBatch(journal, state, updates, supersessions, (update) =>
+    snapshotKey(update) === key ? incomingConstraintObservedAt : undefined,
+  );
+}
+
 export function removeQuotaSubject(
   harness: string,
   subjectId: string | null,
   removeResources: boolean,
-  state: {
-    resources: Map<string, AccountResourceSnapshot>;
-    resourceCutoffs: Map<string, string>;
-    supersededWindows: Map<string, QuotaWindowSupersession>;
-    snapshots: Map<string, QuotaSnapshot>;
-    cooldownObservedAt: Map<string, Map<string, number>>;
-  },
+  state: QuotaProjectionState,
 ): number {
   if (subjectId !== null && removeResources) {
     state.resources.delete(resourceKey({ harness, profile_id: subjectId }));

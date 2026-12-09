@@ -1841,8 +1841,8 @@ starts a fresh vendor session with a continuation packet. `claudexor profiles lo
 <harness> <id>` runs the vendor login in the named binding's exact scoped
 environment: codex rides the SAME durable device-code setup job as the default
 login (D-17), Cursor runs the vendor command in this terminal through a
-`client_pty` setup job and the `setup attach` owner, and Claude/AGY keep their
-direct scoped terminal flow (see the profile-login note under
+`client_pty` setup job and the `setup attach` owner (so do Grok Build and AGY),
+while Claude keeps its direct scoped terminal flow (see the profile-login note under
 [Design constraints](#design-constraints)).
 Credential custody stays an effective platform fact: a scoped HOME
 may select Claudexor-owned vendor state without representing a separate OS-user
@@ -8648,10 +8648,22 @@ account-wide and third-party refusals coexist independently; their
 AGY `Individual` cooldowns hold until reset or a newer authoritative `/quota`
 read measuring every AGY model group; unspecified-model runs inherit the
 profile's selected group from existing `/model`-scoped `agy_command_usage`
-snapshots. Replacing an AGY credential via managed login or binding change
-durably retires affected `agy_rate_limit` cooldowns while preserving them
-across metadata-only edits and unrelated logins; credential-binding epochs stay
-scoped to logins that can mutate that profile's store.
+snapshots. A stderr quota line is the try's cause only while no later
+non-quota step or terminal error followed it in observed time; cancelled,
+killed or zero-exit tries without a reliable result never read a past line as
+quota, and a genuine later 429 keeps its stated term. Replacing an AGY binding (`!keepsBinding`)
+durably retires affected `agy_rate_limit` cooldowns via `quota.window.superseded`.
+Because AGY CLI/quota probes expose no account identity, a started and verified
+managed AGY login confirms only completed sign-in — never an account change —
+so it preserves `agy_rate_limit` refusals and triggers a fresh `/quota` read
+(`agy_command_usage`) for that scope (dated `Individual` holds retire if
+all AGY groups measure healthy; `Third-party` and `reopening: unknown` holds
+keep their stated term). Permit issuance and failed, cancelled or not-started
+logins keep refusals without refreshing. An ordinary empty `/quota` read is a
+measurement, not a replacement: a late independent third-party refusal of an
+unconfirmed window survives it in either delivery order, and only events observed before the cutoff are excluded.
+Metadata-only edits and unrelated logins preserve cooldowns; credential-binding
+epochs stay scoped to logins that can mutate that profile's store.
 Claude's failed stdout result with the exact `oauth_not_allowed_for_organization`
 or `verification_required` code adds the typed account denial (`status`
 `error_category` `oauth_org_not_allowed` / `verification_required`,
@@ -10849,8 +10861,9 @@ code touching one of these areas must honor it or change it explicitly here.
   The CLI reads the registered binding, creates its job and uses the sealed
   manifest, one-use attachment and built runner. Vendor state remains in the
   binding's scoped store; Claudexor neither reads nor copies credentials.
-  Claude/AGY profile login keeps its direct vendor terminal path, including
-  its known delayed-observation limitation (BACKLOG W-f). Non-Codex
+  Grok Build and AGY profile login use the same job; Claude keeps its direct
+  vendor terminal path, including its known delayed-observation limitation
+  (BACKLOG W-f). Non-Codex
   `profiles login --json` refuses before preparing or starting a login.
   Codex retains its durable device-code flow; GUI/non-interactive login uses
   the existing setup API.

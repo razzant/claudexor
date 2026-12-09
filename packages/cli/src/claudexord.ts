@@ -39,7 +39,7 @@ import { AuthReadinessService } from "@claudexor/gateway";
 import { bindCredentialMutationWindow } from "@claudexor/core";
 import { buildGateway } from "./registry.js";
 import { createSetupJobManager } from "./setup-jobs.js";
-import { bustLoginCredentialState } from "./credential-status-invalidation.js";
+import { setupLoginObserver } from "./credential-status-invalidation.js";
 import { SetupLifecycleBinding } from "./setup-lifecycle-binding.js";
 import { SqlSetupLifecycleSlot } from "./sql-setup-lifecycle.js";
 import { DaemonRuntimeShutdown, productionDaemonStop } from "./daemon-runtime-shutdown.js";
@@ -99,8 +99,7 @@ export async function main(): Promise<void> {
       createSetupJobManager({
         rootDir: daemonDir(),
         store,
-        onCredentialStateMayHaveChanged: (h, p) =>
-          bustLoginCredentialState(() => value.quota, value.accounts, readiness, h, p),
+        onCredentialStateMayHaveChanged: setupLoginObserver(value, readiness, log),
       }),
     );
   }

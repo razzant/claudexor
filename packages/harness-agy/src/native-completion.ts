@@ -63,6 +63,17 @@ function stderrErrorEvent(
   };
 }
 
+/** A structured non-quota step observed AFTER the stderr quota line is the
+ * later fact: the quota line was past by then (retried, or overtaken by a
+ * different failure), so it is not the cause of this try's end. Both instants
+ * are real observation times (a tail replay dates its line at completion). */
+function supersedesStderrQuota(step: HarnessEvent, stderrQuota: HarnessEvent): boolean {
+  if (step.rate_limit) return false;
+  const stepAt = Date.parse(step.ts);
+  const lineAt = Date.parse(stderrQuota.ts);
+  return Number.isFinite(stepAt) && Number.isFinite(lineAt) && stepAt > lineAt;
+}
+
 export interface AgyTerminalSelection {
   finalError: HarnessEvent | undefined;
   missingResultError: HarnessEvent | undefined;
@@ -124,7 +135,11 @@ export function selectAgyTerminalError(input: {
       // Interruption prevented terminal confirmation: preserve the diagnostic
       // without publishing an actionable rate-limit cooldown.
       finalError = withoutActionableLimit(stepError);
-    } else if (input.failed && input.stderrQuota) {
+    } else if (
+      input.failed &&
+      input.stderrQuota &&
+      !supersedesStderrQuota(stepError, input.stderrQuota)
+    ) {
       // The final vendor record decides scope and reset; the earlier step
       // only fills a missing reset of the same scope.
       finalError = input.stderrQuota;

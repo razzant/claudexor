@@ -19,6 +19,7 @@ import {
   bustGlobalCredentialStatusCaches,
   bustLoginCredentialState,
 } from "./credential-status-invalidation.js";
+import { observedUpdate } from "./setup-credential-window.js";
 import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
 
 // Select the offline fixture for every dynamic program observation.
@@ -258,5 +259,262 @@ describe("AGY reactive cooldowns stay intact across unrelated secret mutations (
         .snapshots.find((s) => s.source === "agy_rate_limit" && s.subject.subject_id === id)
         ?.constraints.length ?? 0) > 0;
     expect([active("acct-a"), active("acct-b")]).toEqual([true, true]);
+  });
+});
+
+describe("an AGY login preserves known refusals unless binding changes or fresh /quota confirms availability (#819)", () => {
+  const T0 = Date.parse("2026-12-09T12:00:00.000Z");
+  let cfgDir: string;
+  let prevCfgDir: string | undefined;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    cfgDir = mkdtempSync(join(tmpdir(), "claudexor-819-login-"));
+    prevCfgDir = process.env.CLAUDEXOR_CONFIG_DIR;
+    process.env.CLAUDEXOR_CONFIG_DIR = cfgDir;
+  });
+  afterEach(() => {
+    if (prevCfgDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
+    else process.env.CLAUDEXOR_CONFIG_DIR = prevCfgDir;
+    rmSync(cfgDir, { recursive: true, force: true });
+    vi.useRealTimers();
+  });
+
+  const job = (
+    state: string,
+    nativeCommand: { commandStarted: boolean; permitIssuedAt: string | null } | undefined,
+  ) =>
+    ({
+      harness: "agy",
+      profileId: "acct-a",
+      state,
+      execution: { permitIssuedAt: new Date(T0).toISOString() },
+      nativeCommand,
+    }) as never;
+  const started = { commandStarted: true, permitIssuedAt: new Date(T0).toISOString() };
+  const notStarted = { commandStarted: false, permitIssuedAt: new Date(T0).toISOString() };
+  const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  async function runLoginTransition(options: {
+    closing: ReturnType<typeof job>;
+    refusal?: "third-party" | "individual-dated" | "individual-unknown";
+    quotaConstraints?: Array<{
+      id: string;
+      label: string;
+      applies_to_models: string[];
+      applies_to_model_prefixes: string[];
+      used_ratio: number | null;
+      window_seconds: number | null;
+      resets_at: string | null;
+      cooldown_until: string | null;
+    }>;
+  }) {
+    const refreshCalls: Array<unknown> = [];
+    const refresher = options.quotaConstraints
+      ? [
+          {
+            vendor: "agy",
+            refresh: async (cycle?: { target?: unknown }) => {
+              refreshCalls.push(cycle?.target ?? null);
+              return {
+                snapshots: [
+                  {
+                    subject: {
+                      harness: "agy",
+                      credential_route: "vendor_native" as const,
+                      plan_label: null,
+                      subject_id: "acct-a",
+                    },
+                    source: "agy_command_usage" as const,
+                    observed_at: new Date().toISOString(),
+                    freshness: "fresh" as const,
+                    constraints: options.quotaConstraints!,
+                  },
+                ],
+                absences: [],
+              };
+            },
+          },
+        ]
+      : [];
+    const reg = new QuotaRegistry(
+      memoryEventLedger(new Date(T0).toISOString()),
+      refresher,
+      () => new Date(),
+    );
+    const kind = options.refusal ?? "third-party";
+    reg.ingest("agy", {
+      type: "error",
+      session_id: "s-old",
+      ts: new Date(T0).toISOString(),
+      credential_route: "vendor_native",
+      credential_profile_id: "acct-a",
+      error:
+        kind === "third-party"
+          ? "Third-party quota reached"
+          : kind === "individual-dated"
+            ? "Individual quota reached. Resets in 1h."
+            : "Individual quota reached.",
+      rate_limit:
+        kind === "third-party"
+          ? {
+              applies_to_models: ["claude-opus-4-6-thinking"],
+              applies_to_model_prefixes: ["claude-", "gpt-"],
+              resets_at: new Date(T0 + 3_600_000).toISOString(),
+              retry_delay_ms: 3_600_000,
+            }
+          : kind === "individual-dated"
+            ? {
+                resets_at: new Date(T0 + 3_600_000).toISOString(),
+                retry_delay_ms: 3_600_000,
+              }
+            : {
+                resets_at: null,
+                retry_delay_ms: null,
+                reopening: "unknown" as const,
+              },
+    });
+    const ev = createAccountEvidence();
+    const opening = job("queued", undefined);
+    let current = { ...(opening as object), execution: undefined } as never;
+    const store = {
+      status: () => current,
+      update: (_id: string, next: unknown) => (current = next as never),
+    };
+    const update = observedUpdate(
+      store as never,
+      {
+        onCredentialStateMayHaveChanged: (h, p, loginCompleted) =>
+          bustLoginCredentialState(() => reg, ev, { invalidate() {} }, h, p, loginCompleted),
+      },
+      () => {},
+    );
+    vi.setSystemTime(T0 + 2_000);
+    (update as (id: string, patch: unknown) => unknown)("j", opening);
+    vi.setSystemTime(T0 + 3_000);
+    (update as (id: string, patch: unknown) => unknown)("j", options.closing);
+    await flushAsync();
+    const constraints =
+      reg
+        .read()
+        .snapshots.find((s) => s.source === "agy_rate_limit" && s.subject.subject_id === "acct-a")
+        ?.constraints.length ?? 0;
+    return { reg, ev, refreshCalls, refusalSurvives: constraints > 0 };
+  }
+
+  const healthyAgyQuota = [
+    {
+      id: "gemini-5h",
+      label: "5-hour",
+      applies_to_models: ["gemini-3.1-pro-high"],
+      applies_to_model_prefixes: ["gemini-"],
+      used_ratio: 0,
+      window_seconds: 18_000,
+      resets_at: null,
+      cooldown_until: null,
+    },
+    {
+      id: "3p-5h",
+      label: "5-hour",
+      applies_to_models: ["claude-opus-4-6-thinking", "gpt-oss-120b-medium"],
+      applies_to_model_prefixes: ["claude-", "gpt-"],
+      used_ratio: 0,
+      window_seconds: 18_000,
+      resets_at: null,
+      cooldown_until: null,
+    },
+  ];
+
+  it("keeps refusals without triggering quota refresh when login is still open, did not start, failed, or cancelled", async () => {
+    for (const closing of [
+      job("running", started),
+      job("succeeded", notStarted),
+      job("failed", started),
+      job("cancelled", started),
+    ]) {
+      const result = await runLoginTransition({
+        closing,
+        refusal: "individual-dated",
+        quotaConstraints: healthyAgyQuota,
+      });
+      expect(result.refreshCalls).toEqual([]);
+      expect(result.refusalSurvives).toBe(true);
+    }
+  });
+
+  it("preserves Third-party and unknown-reopening refusals across a completed login without assuming account change", async () => {
+    const thirdParty = await runLoginTransition({
+      closing: job("succeeded", started),
+      refusal: "third-party",
+      quotaConstraints: healthyAgyQuota,
+    });
+    expect(thirdParty.refreshCalls).toEqual([{ harness: "agy", profile_id: "acct-a" }]);
+    expect(thirdParty.refusalSurvives).toBe(true);
+
+    const unknownReopening = await runLoginTransition({
+      closing: job("succeeded", started),
+      refusal: "individual-unknown",
+      quotaConstraints: healthyAgyQuota,
+    });
+    expect(unknownReopening.refreshCalls).toEqual([{ harness: "agy", profile_id: "acct-a" }]);
+    expect(unknownReopening.refusalSurvives).toBe(true);
+  });
+
+  it("resolves dated Individual holds only when post-login /quota confirms full coverage, and keeps them on unavailable or incomplete /quota", async () => {
+    // + control: completed login refreshes /quota -> all groups available -> retires dated Individual.
+    const healthy = await runLoginTransition({
+      closing: job("succeeded", started),
+      refusal: "individual-dated",
+      quotaConstraints: healthyAgyQuota,
+    });
+    expect(healthy.refreshCalls).toEqual([{ harness: "agy", profile_id: "acct-a" }]);
+    expect(healthy.refusalSurvives).toBe(false);
+
+    // - control: same/exhausted/unknown /quota preserves dated Individual.
+    const unknownUsage = await runLoginTransition({
+      closing: job("succeeded", started),
+      refusal: "individual-dated",
+      quotaConstraints: [healthyAgyQuota[0]!, { ...healthyAgyQuota[1]!, used_ratio: null }],
+    });
+    expect(unknownUsage.refusalSurvives).toBe(true);
+
+    // - control: unavailable refresher (no /quota source) preserves dated Individual without throwing.
+    const noRefresher = await runLoginTransition({
+      closing: job("succeeded", started),
+      refusal: "individual-dated",
+    });
+    expect(noRefresher.refusalSurvives).toBe(true);
+  });
+
+  it("retires AGY refusals on an explicit binding replacement but keeps them on keepsBinding edits", async () => {
+    const result = await runLoginTransition({
+      closing: job("succeeded", started),
+      refusal: "third-party",
+    });
+    expect(result.refusalSurvives).toBe(true);
+
+    bustCredentialStatusCaches(() => result.reg, result.ev, {
+      harnessId: "agy",
+      profileId: "acct-a",
+      keepsBinding: true,
+    });
+    expect(
+      (result.reg
+        .read()
+        .snapshots.find((s) => s.source === "agy_rate_limit" && s.subject.subject_id === "acct-a")
+        ?.constraints.length ?? 0) > 0,
+    ).toBe(true);
+
+    bustCredentialStatusCaches(() => result.reg, result.ev, {
+      harnessId: "agy",
+      profileId: "acct-a",
+    });
+    expect(
+      result.reg
+        .read()
+        .snapshots.find((s) => s.source === "agy_rate_limit" && s.subject.subject_id === "acct-a")
+        ?.constraints ?? [],
+    ).toEqual([]);
   });
 });

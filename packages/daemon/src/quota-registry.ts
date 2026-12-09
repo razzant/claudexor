@@ -9,7 +9,6 @@ import {
   RESOURCES_INVALIDATED,
   REMOVED,
   PROJECTION_UPDATED,
-  WINDOW_SUPERSEDED,
 } from "./quota-registry-replay.js";
 import type { EventLedger } from "./store-contracts.js";
 import {
@@ -30,14 +29,7 @@ import {
   type QuotaSnapshot,
   type QuotaSubject,
 } from "@claudexor/schema";
-import {
-  quotaSnapshotRecords,
-  reconcileQuotaSnapshot,
-  retireReactiveCooldowns,
-  sameQuotaEvidence,
-  snapshotKey,
-  type ReactiveCooldownReplacementScope,
-} from "./quota-registry-support.js";
+import { type ReactiveCooldownReplacementScope } from "./quota-registry-support.js";
 import {
   applyQuotaSnapshot,
   applyQuotaWindowSupersession,
@@ -66,12 +58,15 @@ import { quotaSubjectIdentity } from "./quota-refresh-demand.js";
 import {
   applyResourceObservation,
   recordAccountResourceObservation,
+  recordQuotaUpsert,
   removeQuotaSubject,
   resourceSnapshots,
   resourceQuotaSnapshots,
   quotaFreshnessRead,
   quotaProjectionSignature,
   retireAccountResourceEvidence,
+  retireReactiveCooldowns,
+  type QuotaProjectionState,
 } from "./quota-resources.js";
 /** The registered subject UNIVERSE: every subject the daemon expects to hear
  * about, so a subject with neither snapshot nor a source claim still surfaces
@@ -396,8 +391,9 @@ export class QuotaRegistry {
     for (const lane of this.refresherLanes.lanes) lane.pacer.noteCredentialChange();
     if (!replacementScope) return;
     const at = this.now().toISOString();
-    if (retireReactiveCooldowns(this.journal, this.quotaState(), replacementScope, at))
+    if (retireReactiveCooldowns(this.journal, this.quotaState(), replacementScope, at)) {
       this.appendProjectionMarker("direct_mutation", at);
+    }
   }
 
   /** Background official-source refresh for per-subject primary demand. One
@@ -475,33 +471,13 @@ export class QuotaRegistry {
     value: QuotaSnapshot,
     incomingConstraintObservedAt?: ReadonlyMap<string, number>,
   ): void {
-    const valueSnapshot = QuotaSnapshotSchema.parse(value);
-    const key = snapshotKey(valueSnapshot);
-    const cutoff = this.supersededWindows.get(key);
-    if (cutoff && Date.parse(cutoff.observed_at) > Date.parse(valueSnapshot.observed_at)) return;
-    const current = this.snapshots.get(key);
-    if (current && Date.parse(current.observed_at) > Date.parse(valueSnapshot.observed_at)) return;
-    const { snapshot, updates, supersessions, reconciled } = reconcileQuotaSnapshot(
-      valueSnapshot,
-      [...this.snapshots.values()],
+    recordQuotaUpsert(
+      this.journal,
+      this.quotaState(),
+      value,
       this.now(),
-      this.cooldownObservedAt,
       incomingConstraintObservedAt,
     );
-    if (!reconciled && current && sameQuotaEvidence(current, snapshot)) {
-      this.apply(snapshot, incomingConstraintObservedAt);
-      return;
-    }
-    const records = [
-      ...updates.flatMap(quotaSnapshotRecords),
-      ...supersessions.map((payload) => ({ type: WINDOW_SUPERSEDED, payload })),
-    ];
-    if (records.length === 1) this.journal.append(records[0]!.type, records[0]!.payload);
-    else this.journal.appendBatch(records);
-    for (const update of updates) {
-      this.apply(update, snapshotKey(update) === key ? incomingConstraintObservedAt : undefined);
-    }
-    for (const supersession of supersessions) this.applyWindowSupersession(supersession);
   }
 
   /** `subjectId: null` retires a harness's legacy default/native subject —
@@ -560,6 +536,7 @@ export class QuotaRegistry {
       event,
       this.snapshots,
       this.cooldownObservedAt,
+      this.supersededWindows,
       this.now(),
     );
     if (!merged.accepted) return;
@@ -581,7 +558,7 @@ export class QuotaRegistry {
     applyQuotaWindowSupersession(this.supersededWindows, this.snapshots, value);
   }
 
-  private quotaState() {
+  private quotaState(): QuotaProjectionState {
     return {
       resources: this.resources,
       resourceCutoffs: this.resourceCutoffs,

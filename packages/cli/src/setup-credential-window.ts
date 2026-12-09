@@ -27,6 +27,7 @@ type WindowFacts = Pick<
   ControlSetupJob,
   "state" | "execution" | "outcome" | "terminationReconciliation"
 >;
+type ControlSetupJobFacts = Pick<ControlSetupJob, "nativeCommand">;
 
 /** Whether this permitted login is unfinished or its termination is unproven. */
 export function credentialMutationWindowOpenFor(job: WindowFacts): boolean {
@@ -56,10 +57,27 @@ export function open(
   });
 }
 
+/** `loginCompleted` is true only on the CLOSING edge of a login whose native
+ * command actually started and whose verification succeeded: this establishes a
+ * completed sign-in attempt, NOT that a different account logged in or that
+ * quota was replenished (AGY CLI probes do not expose account identity).
+ * Opening the window (permit issued) and every login that never started, failed
+ * or was cancelled report `false`. */
 export type CredentialStateChangeCallback = (
   harness: ControlHarnessSetupHarness,
   profileId: string | null,
+  loginCompleted: boolean,
 ) => void;
+
+/** A started, verified login that has now closed its credential-mutation window. */
+function completedStartedLogin(before: WindowFacts, after: WindowFacts & ControlSetupJobFacts) {
+  return (
+    credentialMutationWindowOpenFor(before) &&
+    !credentialMutationWindowOpenFor(after) &&
+    after.state === "succeeded" &&
+    after.nativeCommand?.commandStarted === true
+  );
+}
 
 export function mutationOpen(
   store: Pick<SetupJobStorePort, "some">,
@@ -89,7 +107,7 @@ export function observedUpdate(
       credentialMutationWindowOpenFor(before) !== credentialMutationWindowOpenFor(after)
     ) {
       try {
-        onChange(after.harness, after.profileId ?? null);
+        onChange(after.harness, after.profileId ?? null, completedStartedLogin(before, after));
       } catch (error) {
         log(
           jobId,

@@ -23,7 +23,6 @@ import {
 import { hashJson } from "@claudexor/util";
 import {
   MAX_SNAPSHOT_AGE_MS,
-  applyQuotaSnapshot,
   isExpiredScopedCooldown,
   reactiveCooldownSnapshot,
   retiredReactiveCooldownSnapshots,
@@ -403,35 +402,26 @@ export function quotaSnapshotDueAt(snapshot: QuotaSnapshot): number {
   return Math.min(observed + QUOTA_FRESHNESS_TTL_MS, ...resets);
 }
 
-/** Durably retire affected reactive cooldowns on credential replacement. */
-export function retireReactiveCooldowns(
-  journal: {
-    append(type: string, payload: unknown): unknown;
-    appendBatch(records: Array<{ type: string; payload: unknown }>): unknown;
-  },
-  state: {
-    snapshots: Map<string, QuotaSnapshot>;
-    supersededWindows: ReadonlyMap<string, QuotaWindowSupersession>;
-    cooldownObservedAt: Map<string, Map<string, number>>;
-  },
+/** What a credential replacement durably retires: the affected reactive
+ * cooldown records plus, per record, an explicit replacement cutoff (the same
+ * `quota.window.superseded` fact a measured window uses). The cutoff, not an
+ * empty record, is what later rejects an event from before the replacement:
+ * a record emptied by an ordinary measurement carries no such fact. */
+export function reactiveCooldownRetirement(
+  snapshots: ReadonlyMap<string, QuotaSnapshot>,
   scope: ReactiveCooldownReplacementScope,
   retiredAt: string,
-): boolean {
-  const updates = retiredReactiveCooldownSnapshots(state.snapshots, scope, retiredAt);
-  if (updates.length === 0) return false;
-  const records = updates.flatMap(quotaSnapshotRecords);
-  if (records.length === 1) journal.append(records[0]!.type, records[0]!.payload);
-  else journal.appendBatch(records);
-  for (const update of updates) {
-    applyQuotaSnapshot(
-      state.snapshots,
-      state.supersededWindows,
-      state.cooldownObservedAt,
-      update,
-      new Map(),
-    );
-  }
-  return true;
+): { updates: QuotaSnapshot[]; supersessions: QuotaWindowSupersession[] } {
+  const updates = retiredReactiveCooldownSnapshots(snapshots, scope, retiredAt);
+  return {
+    updates,
+    supersessions: updates.map((update) => ({
+      version: 1,
+      subject: update.subject,
+      snapshot_id: snapshotKey(update),
+      observed_at: update.observed_at,
+    })),
+  };
 }
 
 export function withoutExpiredScopedCooldowns(

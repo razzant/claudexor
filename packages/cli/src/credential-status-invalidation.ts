@@ -6,7 +6,7 @@
  * and secret set/delete each void exactly the verdicts about the credential
  * they touched), while the whole-ledger clear stays with the login
  * lifecycle: claudexord's setup jobs, including Cursor profile login, at each
- * opening/closing transition. Direct Claude/AGY profile login retains its
+ * opening/closing transition. Direct Claude profile login retains its
  * documented observation gap. Clearing is
  * fail-open by contract: over-clearing costs at most one attempt rediscovering
  * a refusal. The model-substitution and pre-progress refusal ledgers clear at
@@ -33,6 +33,7 @@ import type { AuthReadinessService } from "@claudexor/gateway";
 import { noProjectRepoRoot } from "@claudexor/util";
 import { forgetClaudeOauthRejections } from "./claude-oauth-usage.js";
 import { invalidateStatusProjections } from "./status-projection-cache.js";
+import type { CredentialStateChangeCallback } from "./setup-credential-window.js";
 
 /** The credential a control-API mutation touched: one registered profile
  * (`keepsBinding`: its kind, locator, secret name and creation are unchanged),
@@ -44,7 +45,6 @@ export function bustCredentialStatusCaches(
   quotaRegistry: () => QuotaRegistry,
   accounts: AccountEvidence,
   subject?: CredentialMutationSubject,
-  replacementScope?: { harnessId: string; profileId?: string | null },
 ): void {
   // Auth-status keeps a short process-local LKG only to survive a transient
   // probe transport error. Any explicit credential mutation must invalidate it
@@ -63,14 +63,14 @@ export function bustCredentialStatusCaches(
   forgetClaudeOauthRejections();
   invalidateDoctorCache();
   invalidateStatusProjections();
-  let agyReplacementScope = replacementScope;
+  let agyReplacementScope: { harnessId: string; profileId?: string | null } | undefined;
   if (subject && "harnessId" in subject) {
     const { harnessId, profileId, keepsBinding } = subject;
     accounts.unusable.clearSubject(harnessId, profileId, keepsBinding);
     accounts.substitutions.clearSubject(harnessId, profileId);
     accounts.refusals.clearSubject(harnessId, profileId, keepsBinding);
     if (!keepsBinding && harnessId === "agy") {
-      agyReplacementScope ??= { harnessId: "agy", profileId };
+      agyReplacementScope = { harnessId: "agy", profileId };
     }
   } else if (subject) {
     // A secret names its subjects indirectly: profiles whose secret_ref IS this
@@ -114,15 +114,21 @@ export function bustGlobalCredentialStatusCaches(
 /** A setup job's credential-mutation window opened or closed (#363): the
  * native login may have changed the credential, whatever its exit — the
  * process-wide observations plus that harness's auth-readiness projection.
- * Credential-binding epochs and AGY reactive-cooldown retirement stay scoped to
- * the harness/profile that login could actually replace. */
+ * Credential-binding epochs stay scoped to the harness/profile that login could
+ * replace. Because AGY CLI/doctor/quota interfaces do not distinguish accounts,
+ * a completed started AGY login never declares an account replacement or retires
+ * known `agy_rate_limit` refusals directly; instead it keeps existing blocks
+ * and triggers a fresh authoritative `/quota` (`agy_command_usage`) read for
+ * the applicable scope. */
 export function bustLoginCredentialState(
   quotaRegistry: () => QuotaRegistry,
   accounts: AccountEvidence,
   authReadiness: Pick<AuthReadinessService, "invalidate">,
   harness: string,
   profileId: string | null = null,
+  loginCompleted = false,
   platform: NodeJS.Platform = process.platform,
+  onRefreshError?: (error: unknown) => void,
 ): void {
   const loginScope =
     harness === "agy" && platform === "win32"
@@ -132,10 +138,31 @@ export function bustLoginCredentialState(
   accounts.unusable.noteCredentialChange(loginScope);
   accounts.substitutions.noteCredentialChange();
   accounts.refusals.noteCredentialChange(loginScope);
-  bustCredentialStatusCaches(
-    quotaRegistry,
-    accounts,
-    undefined,
-    harness === "agy" ? loginScope : undefined,
-  );
+  bustCredentialStatusCaches(quotaRegistry, accounts);
+  if (harness === "agy" && loginCompleted && profileId) {
+    void quotaRegistry()
+      .refresh({ harness: "agy", profile_id: profileId }, true)
+      .catch((error) => {
+        onRefreshError?.(error);
+      });
+  }
+}
+
+/** Bind one daemon graph. A failure to refresh keeps the known quota in force. */
+export function setupLoginObserver(
+  graph: { quota: QuotaRegistry; accounts: AccountEvidence },
+  readiness: Pick<AuthReadinessService, "invalidate">,
+  log: (message: string) => void,
+): CredentialStateChangeCallback {
+  return (harness, profile, completed) =>
+    bustLoginCredentialState(
+      () => graph.quota,
+      graph.accounts,
+      readiness,
+      harness,
+      profile,
+      completed,
+      process.platform,
+      () => log("Post-login quota refresh failed; existing evidence is unchanged."),
+    );
 }

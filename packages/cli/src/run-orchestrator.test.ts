@@ -338,6 +338,7 @@ describe("late AGY reactive quota and the dispatched registration (#819)", () =>
         readiness,
         loginHarness,
         loginProfile,
+        false,
         platform,
       );
       observer.observe(agyQuota429());

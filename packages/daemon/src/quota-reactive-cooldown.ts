@@ -30,6 +30,10 @@ interface ReactiveCooldownInput {
   current: Iterable<QuotaSnapshot>;
   /** Per-constraint real observation times (`constraint.id -> ms`) for `existing`. */
   constraintObservedAt?: ReadonlyMap<string, number>;
+  /** Instant (ms) of this subject's last credential replacement. It is the only
+   * fact that excludes a late event as "from before the replacement"; an
+   * ordinary measurement that happened to leave the record empty is not one. */
+  replacedAt?: number;
 }
 
 /** Ended when every end the window states has passed: its effective release is
@@ -133,11 +137,10 @@ function mergeReactiveCooldown(
   const incomingStaleForScope =
     Number.isFinite(priorObservedAt) && Number.isFinite(incomingTs) && incomingTs < priorObservedAt;
   const retiredBefore =
-    existing !== undefined &&
-    existing.constraints.length === 0 &&
-    Number.isFinite(existingTs) &&
+    input.replacedAt !== undefined &&
+    Number.isFinite(input.replacedAt) &&
     Number.isFinite(incomingTs) &&
-    incomingTs < existingTs;
+    incomingTs < input.replacedAt;
   if (existing && (incomingStaleForScope || retiredBefore)) {
     return { snapshot: existing, existing, accepted: false, observedAt: nextObservedAt };
   }
@@ -205,6 +208,7 @@ export function mergeSubjectReactiveCooldown(
   event: HarnessEvent,
   snapshots: ReadonlyMap<string, QuotaSnapshot>,
   cooldownObservedAt: ReadonlyMap<string, Map<string, number>>,
+  supersededWindows: ReadonlyMap<string, QuotaWindowSupersession>,
   now: Date,
 ) {
   const source = REACTIVE_COOLDOWN_SOURCE[harness] ?? "codex_rollout";
@@ -227,6 +231,9 @@ export function mergeSubjectReactiveCooldown(
       source,
       current: existing ? [existing] : [],
       constraintObservedAt: cooldownObservedAt.get(key),
+      ...(supersededWindows.has(key)
+        ? { replacedAt: Date.parse(supersededWindows.get(key)!.observed_at) }
+        : {}),
     },
     now,
   );
@@ -303,7 +310,9 @@ function isReactiveCooldownConstraint(constraint: QuotaConstraint): boolean {
 /** Build durable empty-cooldown retirement snapshots for reactive cooldown
  * records affected by a credential replacement (login or binding change).
  * Non-cooldown constraints stay intact and `observed_at` advances to the
- * replacement instant so replay and late pre-replacement events stay retired. */
+ * replacement instant; the registry journals that instant as the record's
+ * replacement cutoff (`reactiveCooldownRetirement`), which alone rejects late
+ * pre-replacement events. */
 export function retiredReactiveCooldownSnapshots(
   snapshots: ReadonlyMap<string, QuotaSnapshot>,
   scope: ReactiveCooldownReplacementScope,
@@ -322,8 +331,9 @@ export function retiredReactiveCooldownSnapshots(
     ) {
       continue;
     }
+    // A record with no cooldown left (an ordinary measurement emptied it) still
+    // takes the cutoff: a late event of the replaced account must not revive it.
     const remaining = snapshot.constraints.filter((c) => !isReactiveCooldownConstraint(c));
-    if (remaining.length === snapshot.constraints.length) continue;
     const prevMs = Date.parse(snapshot.observed_at);
     const observed_at =
       Number.isFinite(prevMs) && (!Number.isFinite(retiredMs) || prevMs > retiredMs)

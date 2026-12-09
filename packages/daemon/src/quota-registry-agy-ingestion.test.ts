@@ -883,6 +883,109 @@ describe("AGY reactive quota ingestion (`agy_rate_limit`) through the real adapt
     }
   });
 
+  it("gives one answer for one set of observations in every delivery order; only a real replacement excludes older events", () => {
+    const T0 = Date.parse("2026-12-09T12:00:00.000Z");
+    const subject = {
+      harness: "agy",
+      credential_route: "vendor_native" as const,
+      plan_label: null,
+      subject_id: "acct-a",
+    };
+    const refusal = (ts: number, scope: "third_party" | "individual") => ({
+      type: "error" as const,
+      session_id: `s-${scope}-${ts}`,
+      ts: new Date(ts).toISOString(),
+      credential_route: "vendor_native" as const,
+      credential_profile_id: "acct-a",
+      error: scope === "third_party" ? THIRD_PARTY_ERR : "Individual quota reached.",
+      rate_limit: {
+        ...(scope === "third_party"
+          ? {
+              applies_to_models: ["claude-opus-4-6-thinking"],
+              applies_to_model_prefixes: ["claude-", "gpt-"],
+            }
+          : {}),
+        resets_at: new Date(T0 + 3 * 3600_000).toISOString(),
+        retry_delay_ms: 3 * 3600_000,
+      },
+    });
+    const window = (id: string, prefix: string) => ({
+      id,
+      label: "5-hour",
+      applies_to_models: [`${prefix}model`],
+      applies_to_model_prefixes: [prefix],
+      used_ratio: 0.1,
+      window_seconds: 18_000,
+      resets_at: null,
+      cooldown_until: null,
+    });
+    // T+1s Third-party, T+2s Individual, T+3s healthy full /quota (every group measured).
+    const observations: Array<(registry: QuotaRegistry) => void> = [
+      (r) => r.ingest("agy", refusal(T0 + 1_000, "third_party")),
+      (r) => r.ingest("agy", refusal(T0 + 2_000, "individual")),
+      (r) =>
+        r.upsert({
+          subject,
+          source: "agy_command_usage",
+          observed_at: new Date(T0 + 3_000).toISOString(),
+          freshness: "fresh",
+          constraints: [
+            window("gemini-5h", "gemini-"),
+            window("claude-5h", "claude-"),
+            window("gpt-5h", "gpt-"),
+          ],
+        }),
+    ];
+    const orders = [
+      [0, 1, 2],
+      [0, 2, 1],
+      [1, 0, 2],
+      [1, 2, 0],
+      [2, 0, 1],
+      [2, 1, 0],
+    ];
+    const reactive = (registry: QuotaRegistry) =>
+      registry.read().snapshots.find((s) => s.source === "agy_rate_limit")?.constraints;
+    const journals: Array<InstanceType<typeof DurableJournal>> = [];
+    try {
+      const results = orders.map((order, index) => {
+        const journal = new DurableJournal({
+          rootDir: tempDir(`agy-order-${index}-`),
+          partition: "global",
+        });
+        journals.push(journal);
+        const registry = new QuotaRegistry(journal, [], () => new Date(T0 + 4_000));
+        for (const step of order) observations[step]!(registry);
+        return reactive(registry);
+      });
+      // The /quota read measured no Third-party window of the refusal's own
+      // identity, so that refusal stays in force; the superseded Individual
+      // one is gone: the same answer however the three observations arrive.
+      for (const constraints of results) {
+        expect(constraints?.map((c) => c.id)).toEqual(["cooldown:model:claude-opus-4-6-thinking"]);
+        expect(constraints).toEqual(results[0]);
+      }
+
+      // A real replacement (and only it) excludes older events, across a restart.
+      const journal = journals[4]!;
+      let clockMs = T0 + 10_000;
+      const registry = new QuotaRegistry(journal, [], () => new Date(clockMs));
+      for (const step of orders[4]!) observations[step]!(registry);
+      registry.noteCredentialChange({ harnessId: "agy", profileId: "acct-a" });
+      expect(reactive(registry)).toEqual([]);
+      registry.ingest("agy", refusal(T0 + 5_000, "third_party"));
+      expect(reactive(registry)).toEqual([]);
+      const replayed = new QuotaRegistry(journal, [], () => new Date(clockMs + 1_000));
+      replayed.ingest("agy", refusal(T0 + 6_000, "third_party"));
+      expect(reactive(replayed)).toEqual([]);
+      clockMs = T0 + 20_000;
+      registry.ingest("agy", refusal(T0 + 20_000, "third_party"));
+      expect(reactive(registry)).toHaveLength(1);
+    } finally {
+      for (const journal of journals) journal.close();
+    }
+  });
+
   it("drops an earlier stderr Individual refusal (12:00:00) superseded by a healthy full /quota (12:00:01) even when ingested at exit (12:00:02)", () => {
     const T0 = Date.parse("2026-12-09T12:00:00.000Z");
     const journalDir = tempDir("agy-stderr-order-");

@@ -2,8 +2,8 @@ import { interpretedCommand } from "@claudexor/core";
 /**
  * Credential surfaces: the managed secret store and INV-135 credential
  * profiles. Thin clients — the daemon owns storage and doctor probes; the
- * Cursor profile login uses the daemon setup lifecycle in this terminal;
- * Claude/AGY retain their direct scoped vendor login. Codex uses device code.
+ * Cursor, Grok Build and AGY profile login use the daemon setup lifecycle in
+ * this terminal; Claude retains its direct scoped vendor login. Codex uses device code.
  */
 import { spawnSync } from "node:child_process";
 import { registerConfigDirProfile } from "./profile-registration.js";
@@ -36,7 +36,6 @@ import { controlApiFetch } from "./live.js";
 import { daemonGet } from "./ops-commands.js";
 import { type ProfileLoginAttachDeps, profileLoginViaSetupJob } from "./profile-login-attach.js";
 import { nativeLoginEnv, nativeLoginSpec } from "./native-login.js";
-import { isAgyProfileKeychainUnsafe, prepareAgyProfileKeychain } from "@claudexor/harness-agy";
 import { credentialProfilePolicyProblem, credentialProfilePolicyState } from "@claudexor/core";
 import { buildRegistry } from "./registry.js";
 import { CliError, renderCliFailure } from "./cli-error.js";
@@ -127,7 +126,6 @@ export interface ProfilesCommandDeps extends Partial<ProfileLoginAttachDeps> {
   daemonGet?: typeof daemonGet;
   spawnSync?: typeof spawnSync;
   platform?: NodeJS.Platform;
-  prepareAgyProfileKeychain?: (home: string) => void;
 }
 
 /** Injectable only at the process/vendor boundary so policy ordering has a
@@ -256,9 +254,12 @@ export async function profilesCommandWithDeps(
       print(`codex/${profileId} login was not started: ${job.message}`);
       return 1;
     }
-    // Cursor and Grok share the setup owner and its cache invalidation. Other
-    // interactive profile-login paths retain their existing vendor terminal.
-    if (harness === "cursor" || harness === "grok") {
+    // Cursor, Grok and Antigravity share the setup owner and its invalidation:
+    // the daemon observes the login's permit, start and verified completion so
+    // auth readiness updates immediately and a completed AGY sign-in triggers a
+    // fresh `/quota` measurement without presuming an account switch. Claude
+    // retains its direct vendor terminal (BACKLOG W-f).
+    if (harness === "cursor" || harness === "grok" || harness === "agy") {
       return profileLoginViaSetupJob(
         {
           harness,
@@ -282,20 +283,6 @@ export async function profilesCommandWithDeps(
       return printUsageError(json, `no native login command for harness "${harness}"`);
     }
     const configDir = canonicalProfileLoginDir(harness, profile.isolation_locator ?? "");
-    if (harness === "agy") {
-      try {
-        (
-          deps.prepareAgyProfileKeychain ??
-          ((home: string) => prepareAgyProfileKeychain(home, { platform: deps.platform }))
-        )(configDir);
-      } catch (error) {
-        if (isAgyProfileKeychainUnsafe(error)) {
-          return printUsageError(json, error instanceof Error ? error.message : String(error));
-        }
-        // A custom operational seam may model a recoverable security-tool
-        // miss; path and identity failures remain unsafe above.
-      }
-    }
     if (spec.launchAdvisory) print(spec.launchAdvisory);
     print(`running ${spec.displayCommand} into ${configDir}`);
     const invocation = interpretedCommand(

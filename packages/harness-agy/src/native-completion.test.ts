@@ -966,6 +966,56 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
     },
   );
 
+  it("a past stderr quota line is not the cause once a later non-quota step ended the try; a genuine later 429 still is", async () => {
+    vi.useFakeTimers();
+    const quotaLine = record(`RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY} Resets in 3h.`);
+    const run = async (
+      lineAtSec: number,
+      stepAtSec: number | null,
+      exit: Partial<HarnessEvent>,
+    ) => {
+      const at = (sec: number) => new Date(Date.UTC(2026, 11, 9, 12, 0, sec));
+      vi.setSystemTime(at(0));
+      const completion = createAgyNativeCompletion();
+      vi.setSystemTime(at(lineAtSec));
+      completion.observeStderr(quotaLine);
+      const events: HarnessEvent[] = [];
+      if (stepAtSec !== null) {
+        vi.setSystemTime(at(stepAtSec));
+        events.push(...step("connection reset by peer"));
+      }
+      vi.setSystemTime(at(30));
+      events.push(event({ ts: at(30).toISOString(), ...exit }));
+      const out: HarnessEvent[] = [];
+      for await (const e of completion.wrap(
+        (async function* () {
+          yield* events;
+        })(),
+      ))
+        out.push(EventSchema.parse(e));
+      return out;
+    };
+    const failed = {
+      payload: { exit_code: 1, harness_reported_error: true, stderr_tail: quotaLine },
+    };
+
+    // Quota line first, later non-quota step: the step is the cause, no cooldown.
+    const overtaken = await run(1, 5, failed);
+    expect(overtaken.filter((e) => e.rate_limit)).toEqual([]);
+    expect(overtaken.find((e) => e.type === "error")?.error).toBe("connection reset by peer");
+    // Positive control: the quota line observed AFTER the step is the genuine late 429.
+    const late = await run(9, 5, failed);
+    expect(limitOf(late).retry_delay_ms).toBe(3 * 3600_000);
+    // Cancellation and a zero-exit end with no reliable result never read a past line as quota.
+    const cancelled = await run(1, null, {
+      aborted: true,
+      payload: { exit_code: 0, stderr_tail: quotaLine },
+    });
+    expect(cancelled.filter((e) => e.rate_limit)).toEqual([]);
+    const zeroExit = await run(1, null, { payload: { exit_code: 0, stderr_tail: quotaLine } });
+    expect(zeroExit.filter((e) => e.rate_limit)).toEqual([]);
+  });
+
   it("preserves live stderr observation timestamp on stderr-only parseStderrFailure", () => {
     vi.useFakeTimers();
     const line = record("RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.");
