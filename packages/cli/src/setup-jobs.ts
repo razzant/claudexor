@@ -13,7 +13,6 @@ import {
   type AuthSourceReadiness,
   type AuthCapabilityBinding,
   type AuthCapabilityReceipt,
-  type ControlHarnessSetupHarness,
   ControlSetupJobCreateRequest,
   type CredentialProfileStatus,
   SetupNativeCommandReceipt,
@@ -107,7 +106,7 @@ export interface SetupJobManagerOptions {
     }): Promise<AuthCapabilityReceipt>;
     cleanup(attemptId: string): void;
   };
-  onCredentialStateMayHaveChanged?: (harness: ControlHarnessSetupHarness) => void;
+  onCredentialStateMayHaveChanged?: CredentialWindow.CredentialStateChangeCallback;
   launcherTimeoutMs?: number;
   loginTimeoutMs?: number;
   verifyTimeoutMs?: number;
@@ -1509,7 +1508,7 @@ export function createSetupJobManager(opts: SetupJobManagerOptions) {
       armDeviceCodeDisclosureWatcher(jobId);
       return extended;
     },
-    credentialMutationOpen: (harness?: string) => CredentialWindow.open(store, harness),
+    credentialMutationOpen: CredentialWindow.mutationOpen(store, platform),
     _store: store,
     _supervisorHealth: () => supervisor.health(),
   };

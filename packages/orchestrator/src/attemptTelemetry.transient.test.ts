@@ -7,6 +7,7 @@ import {
 } from "./attemptTelemetry.js";
 import { RunTelemetry, type HarnessEvent } from "@claudexor/schema";
 import { beginNativeRetry } from "./native-retry-telemetry.js";
+import { dominantHarnessFailureCategory } from "./harnessFailure.js";
 
 // GH #31: the typed harness-failure taxonomy classifies every adapter/stream
 // transient failure at the adapter→orchestrator boundary. These tests pin the
@@ -417,5 +418,122 @@ describe("the try's voiced vendor failure (evidence, never a transient)", () => 
       observeAttemptTelemetry(t, ev({ type: "completed", payload }));
       expect(t.vendorFailure, JSON.stringify(payload)).toBeNull();
     }
+  });
+});
+
+describe("a voiced exit after a quota refusal of the same try (#819)", () => {
+  const vendor = { code: "RESOURCE_EXHAUSTED", message: "quota refusal", source: "agy_stderr" };
+  const voicedExit3 = (vendor_failure: unknown = vendor) =>
+    ev({
+      type: "completed",
+      payload: { exit_code: 3, harness_reported_error: true, vendor_failure },
+    });
+  const refusal = (rate_limit: Record<string, unknown>) =>
+    ev({ type: "error", error: "quota refusal", rate_limit });
+  const DATED = { resets_at: "2026-12-09T15:00:00.000Z", retry_delay_ms: 10_800_000 };
+  const UNDATED = { resets_at: null, retry_delay_ms: null, reopening: "unknown" };
+
+  it.each([
+    ["a dated refusal", DATED],
+    ["an undated refusal", UNDATED],
+  ])("keeps %s as the try's category", (_label, rateLimit) => {
+    const t = fresh();
+    observeAttemptTelemetry(t, refusal(rateLimit));
+    observeAttemptTelemetry(t, voicedExit3());
+    expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("rate_limited");
+  });
+
+  it("does not lend the refusal to an exit that carries no vendor failure of its own", () => {
+    const t = fresh();
+    observeAttemptTelemetry(t, refusal(DATED));
+    observeAttemptTelemetry(
+      t,
+      ev({ type: "completed", payload: { exit_code: 3, harness_reported_error: true } }),
+    );
+    expect(t.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
+  });
+
+  it("does not lend a bare backoff to the exit", () => {
+    const t = fresh();
+    observeAttemptTelemetry(t, refusal({ resets_at: null, retry_delay_ms: 1000 }));
+    observeAttemptTelemetry(t, voicedExit3());
+    expect(t.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
+  });
+
+  it("does not lend an earlier try's refusal to a later try's generic voiced exit", () => {
+    const t = fresh();
+    observeAttemptTelemetry(t, refusal(DATED));
+    observeAttemptTelemetry(t, voicedExit3());
+    beginNativeRetry(t);
+    observeAttemptTelemetry(t, voicedExit3());
+    expect(t.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
+    expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("unknown_harness_error");
+  });
+
+  it("a silent exit and a signal kill stay crashes after a refusal", () => {
+    const t = fresh();
+    observeAttemptTelemetry(t, refusal(DATED));
+    observeAttemptTelemetry(t, ev({ type: "completed", payload: { exit_code: 3 } }));
+    expect(t.transientFailures.at(-1)!.category).toBe("process_crash");
+    const killed = fresh();
+    observeAttemptTelemetry(killed, refusal(DATED));
+    observeAttemptTelemetry(
+      killed,
+      ev({ type: "completed", payload: { exit_signal: "SIGKILL", harness_reported_error: true } }),
+    );
+    expect(killed.transientFailures.at(-1)!.category).toBe("process_crash");
+  });
+
+  it("clears the quota-refusal flag when a later typed non-quota terminal arrives in the same try", () => {
+    const api500 = fresh();
+    observeAttemptTelemetry(api500, refusal(DATED));
+    observeAttemptTelemetry(
+      api500,
+      ev({ type: "error", error: "upstream failed", payload: { api_error_status: 500 } }),
+    );
+    observeAttemptTelemetry(api500, voicedExit3());
+    expect(api500.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
+    expect(dominantHarnessFailureCategory(api500.transientFailures)).toBe("unknown_harness_error");
+
+    const reqRefusal = fresh();
+    observeAttemptTelemetry(reqRefusal, refusal(DATED));
+    observeAttemptTelemetry(
+      reqRefusal,
+      ev({
+        type: "error",
+        error: "not retryable",
+        request_refusal: { kind: "vendor_not_retryable", source: "agy_stderr", error_id: null },
+      }),
+    );
+    observeAttemptTelemetry(reqRefusal, voicedExit3());
+    expect(reqRefusal.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
+
+    const bareBackoff = fresh();
+    observeAttemptTelemetry(bareBackoff, refusal(DATED));
+    observeAttemptTelemetry(bareBackoff, refusal({ resets_at: null, retry_delay_ms: 1000 }));
+    observeAttemptTelemetry(bareBackoff, voicedExit3());
+    expect(bareBackoff.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
+  });
+
+  it("re-arms the flag when another quota refusal follows a non-quota terminal in the same try", () => {
+    const t = fresh();
+    observeAttemptTelemetry(t, refusal(DATED));
+    observeAttemptTelemetry(
+      t,
+      ev({ type: "error", error: "upstream failed", payload: { api_error_status: 500 } }),
+    );
+    observeAttemptTelemetry(t, refusal(UNDATED));
+    observeAttemptTelemetry(t, voicedExit3());
+    expect(t.transientFailures.at(-1)!.category).toBe("rate_limited");
+    expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("rate_limited");
+  });
+
+  it("does not inherit a completed try's refusal even before beginNativeRetry runs", () => {
+    const t = fresh();
+    observeAttemptTelemetry(t, refusal(DATED));
+    observeAttemptTelemetry(t, voicedExit3());
+    observeAttemptTelemetry(t, voicedExit3());
+    expect(t.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
+    expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("unknown_harness_error");
   });
 });

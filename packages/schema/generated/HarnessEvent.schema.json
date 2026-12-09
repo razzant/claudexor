@@ -1334,6 +1334,7 @@
                 "claude_api_retry",
                 "claude_oauth_usage",
                 "agy_command_usage",
+                "agy_rate_limit",
                 "cursor_rate_limit",
                 "grok_rate_limit",
                 "claude_rate_limit_event",
@@ -1569,7 +1570,7 @@
               "enum": [
                 "unknown"
               ],
-              "description": "unknown: the vendor's own typed code refused further usage on this account and named no reopening time, and the refusal is not known to be a timed window (Codex usage_limit_exceeded, AGY's structured `Individual quota reached` and Cursor's unpaid-invoice refusal also cover refusals whose scope is not a timed window). Cursor's signal comes from the vendor's refusal prose on a failure channel only — its stderr fatal, its stream error frame or its non-success result — never from ordinary content. No reset is derived from it; the vendor's original failure evidence remains alongside the signal. Admission/continuation consumers decide whether the account is retried, and a typed refusal must not be mistaken for a transport failure. Absent: resets_at, retry_delay_ms and the vendor's window say when to come back, as before."
+              "description": "unknown: the vendor's own typed code refused further usage on this account and named no reopening time, and the refusal is not known to be a timed window (Codex usage_limit_exceeded, AGY's structured `Individual quota reached` / `Third-party quota reached` when no `Resets in` duration is reported, and Cursor's unpaid-invoice refusal also cover refusals whose scope is not a timed window). Cursor's signal comes from the vendor's refusal prose on a failure channel only — its stderr fatal, its stream error frame or its non-success result — never from ordinary content. No reset is derived when the vendor names no duration; when AGY explicitly reports `Resets in <duration>`, the adapter sets `retry_delay_ms` and derives `resets_at` (observation time + duration) instead of `reopening: \"unknown\"`. The vendor's original failure evidence remains alongside the signal. Admission/continuation consumers decide whether the account is retried, and a typed refusal must not be mistaken for a transport failure. Absent: resets_at, retry_delay_ms and the vendor's window say when to come back, as before."
             }
           },
           "additionalProperties": false,

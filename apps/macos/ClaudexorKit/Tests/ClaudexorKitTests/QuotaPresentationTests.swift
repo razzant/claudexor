@@ -376,6 +376,68 @@ import Testing
         #expect(legacy.constraints.first?.presentationID != claude.constraints.first?.presentationID)
     }
 
+    @Test func agyRateLimitFoldsIntoAgyGroupAndPreservesTruthfulSource() throws {
+        var thirdParty = window(
+            "cooldown:prefix:claude-,gpt-", label: "Cooldown", used: nil,
+            resetsAt: "2026-07-16T13:00:00Z", cooldownUntil: "2026-07-16T13:00:00Z",
+            appliesToModels: []
+        )
+        thirdParty["applies_to_model_prefixes"] = ["claude-", "gpt-"]
+        let individual = window(
+            "cooldown", label: "Cooldown", used: nil,
+            resetsAt: "2026-07-16T14:00:00Z", cooldownUntil: "2026-07-16T14:00:00Z"
+        )
+        var gemini = window("gemini-5h", label: "Gemini 5h", used: 0.25, appliesToModels: [])
+        gemini["applies_to_model_prefixes"] = ["gemini-"]
+        let usage = try snapshot(
+            harness: "agy", source: "agy_command_usage", observedAt: "2026-07-16T11:55:00Z",
+            subjectId: "acct-a", constraints: [gemini]
+        )
+        let rateLimit = try snapshot(
+            harness: "agy", source: "agy_rate_limit", observedAt: "2026-07-16T11:59:00Z",
+            subjectId: "acct-a", constraints: [individual, thirdParty]
+        )
+        let group = try #require(QuotaPresentation.groups(from: [usage, rateLimit], now: now).first)
+        #expect(group.harness == "agy")
+        #expect(group.subjectId == "acct-a")
+        #expect(group.cooldownUntil == "2026-07-16T14:00:00Z")
+        #expect(Set(group.sources.map(\.source)) == ["agy_command_usage", "agy_rate_limit"])
+        #expect(group.windows.contains { $0.resetsAt == "2026-07-16T13:00:00Z" })
+    }
+
+    @Test func unknownReopeningCooldownKeepsFoldedAvailabilityResetNil() throws {
+        var dated = try snapshot(
+            harness: "agy", source: "agy_command_usage", observedAt: "2026-07-16T11:58:00Z",
+            subjectId: "acct-a",
+            constraints: [window("w5h", label: "5h", used: 1.0, resetsAt: "2026-07-16T15:00:00Z")]
+        )
+        var unknown = try snapshot(
+            harness: "agy", source: "agy_rate_limit", observedAt: "2026-07-16T11:59:00Z",
+            subjectId: "acct-a",
+            constraints: [window("cooldown:reopening_unknown", label: "Cooldown", used: nil, cooldownUntil: "2026-07-16T12:05:00Z")]
+        )
+        let decodeWithAvailability: (QuotaSnapshot, [String: Any]) throws -> QuotaSnapshot = { base, availability in
+            var obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(base)) as! [String: Any]
+            obj["availability"] = availability
+            return try JSONDecoder().decode(QuotaSnapshot.self, from: JSONSerialization.data(withJSONObject: obj))
+        }
+        dated = try decodeWithAvailability(dated, [
+            "state": "exhausted",
+            "blocking_constraints": ["w5h"],
+            "resets_at": "2026-07-16T15:00:00Z",
+            "model_scoped_exhaustions": [],
+        ])
+        unknown = try decodeWithAvailability(unknown, [
+            "state": "cooldown",
+            "blocking_constraints": ["cooldown:reopening_unknown"],
+            "resets_at": NSNull(),
+            "model_scoped_exhaustions": [],
+        ])
+        let group = try #require(QuotaPresentation.groups(from: [dated, unknown], now: now).first)
+        #expect(group.availability?.resetsAt == nil)
+        #expect(group.cooldownUntil == "2026-07-16T12:05:00Z")
+    }
+
     @Test func credentialRouteHumanizerCoversEveryWireValueAndDegradesHonestly() {
         #expect(humanizeCredentialRoute("vendor_native") == "Subscription")
         #expect(humanizeCredentialRoute("managed_api_key") == "API key")

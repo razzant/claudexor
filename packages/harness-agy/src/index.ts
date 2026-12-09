@@ -101,21 +101,7 @@ async function detectVersion(): Promise<string | null> {
   ).versionOutput;
 }
 
-/** The vendor names these two quota groups explicitly. Declare known family
- * prefixes alongside historical ids so newly enumerated siblings keep their
- * actual quota without assigning arbitrary unknown ids to either group. */
-export const AGY_QUOTA_MODEL_GROUPS = {
-  gemini: {
-    applies_to_models: AGY_KNOWN_MODELS.filter((id) => id.startsWith("gemini-")),
-    applies_to_model_prefixes: ["gemini-"],
-  },
-  thirdParty: {
-    applies_to_models: AGY_KNOWN_MODELS.filter(
-      (id) => id.startsWith("claude-") || id.startsWith("gpt-"),
-    ),
-    applies_to_model_prefixes: ["claude-", "gpt-"],
-  },
-};
+export { AGY_QUOTA_MODEL_GROUPS } from "./quota-signal.js";
 
 /** One manifest-owned declaration of the managed login's stdin contract. */
 export const AGY_MANAGED_LOGIN = { stdin: "terminal" } as const;
@@ -524,6 +510,16 @@ async function* runAgy(
   // The version-dependent decisions above hold only for the program they were made on.
   if (cli && !(yield* confirmAgyWorkspaceWriteProgram(spec, route.env, cli))) return;
 
+  const stampProfile = (ev: HarnessEvent): HarnessEvent => {
+    ev.credential_route = "vendor_native";
+    ev.credential_source = "native_session";
+    ev.credential_profile_id = profile.profile_id;
+    if (spec.processing) {
+      ev.processing = spec.processing;
+      ev.processing_cost_basis = spec.processing_cost_basis;
+    }
+    return ev;
+  };
   const completion = createAgyNativeCompletion();
   const run = (settingsArgs: string[]) =>
     runCliHarness({
@@ -537,29 +533,24 @@ async function* runAgy(
       label: "agy",
       redact: redactSecrets,
       observeStderr: completion.observeStderr,
-      parseStderrFailure: completion.parseStderrFailure,
+      parseStderrFailure: (tail, sessionId) => {
+        const out = completion.parseStderrFailure(tail, sessionId);
+        return out ? stampProfile(out) : null;
+      },
       parseEvent: (obj, sessionId) => {
         const out = parseAgyEvent(obj, sessionId);
-        if (out) {
-          for (const ev of out) {
-            ev.credential_route = "vendor_native";
-            ev.credential_source = "native_session";
-            ev.credential_profile_id = profile.profile_id;
-            if (spec.processing) {
-              ev.processing = spec.processing;
-              ev.processing_cost_basis = spec.processing_cost_basis;
-            }
-          }
-        }
+        if (out) for (const ev of out) stampProfile(ev);
         return out;
       },
     });
-  yield* completion.wrap(
+  for await (const ev of completion.wrap(
     withAgySessionSettings(settings, spec.session_id, run, {
       access: spec.access === "workspace_write" ? "workspace_write" : "readonly",
       required: access.settingsRequired,
       written: () =>
         access.terminalRequested ? [agyWorkspaceWritePolicyEvent(spec.session_id)] : [],
     }),
-  );
+  )) {
+    yield ev.rate_limit && !ev.credential_route ? stampProfile(ev) : ev;
+  }
 }

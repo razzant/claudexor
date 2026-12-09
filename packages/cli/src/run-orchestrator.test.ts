@@ -1,14 +1,16 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DurableJournal } from "../../daemon/src/store/test-support/fixtures/legacy/journal/index.js";
 import { QuotaRegistry, createAccountEvidence } from "@claudexor/daemon";
-import type {
-  CredentialExecutionObserverFactory,
-  CredentialExecutionSubject,
+import {
+  bindCredentialMutationWindow,
+  type CredentialExecutionObserverFactory,
+  type CredentialExecutionSubject,
 } from "@claudexor/core";
 import type { CredentialProfile, HarnessEvent } from "@claudexor/schema";
+import { bustLoginCredentialState } from "./credential-status-invalidation.js";
 import { buildRunOrchestrator } from "./run-orchestrator.js";
 
 // The store graph's evidence, injected like the daemon does.
@@ -17,6 +19,7 @@ const credentialUnusableLedger = accounts.unusable;
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
+  bindCredentialMutationWindow(null);
   for (const close of cleanup.splice(0).reverse()) close();
   credentialUnusableLedger.noteCredentialChange();
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
@@ -216,5 +219,158 @@ describe("a late Cursor invoice and the dispatched registration (#318)", () => {
     observer.observe(cooldown("vendor_native"));
     expect(quota.read().snapshots).toMatchObject([{ subject: { subject_id: "work" } }]);
     expect(held(quota)).not.toContain(HOLD);
+  });
+});
+
+describe("late AGY reactive quota and the dispatched registration (#819)", () => {
+  const agyRow: CredentialProfile = {
+    profile_id: "acct-a",
+    harness_id: "agy",
+    display_name: "acct-a",
+    credential_kind: "config_dir_login",
+    isolation_locator: "/fixture/profiles/agy-acct-a",
+    secret_ref: null,
+    enabled: true,
+    created_at: STAMP,
+  };
+  const agyDispatched = (created_at: string | null = STAMP): CredentialExecutionSubject => ({
+    harnessId: "agy",
+    profileId: "acct-a",
+    route: "vendor_native",
+    requestedModel: "claude-opus-5-5-high",
+    registration: {
+      credential_kind: "config_dir_login",
+      secret_ref: null,
+      isolation_locator: agyRow.isolation_locator,
+      created_at,
+    },
+  });
+  const agyQuota429 = (): HarnessEvent => ({
+    type: "error",
+    session_id: "fixture-agy",
+    ts: new Date().toISOString(),
+    error: "Third-party quota reached. Resets in 3h32m4s.",
+    credential_route: "vendor_native",
+    rate_limit: {
+      applies_to_models: ["claude-opus-4-6-thinking"],
+      applies_to_model_prefixes: ["claude-", "gpt-"],
+      resets_at: new Date(Date.now() + 3 * 3600_000).toISOString(),
+      retry_delay_ms: 3 * 3600_000,
+    },
+  });
+
+  it("ingests AGY reactive 429 on current generation without reading registry, and across binding-preserving edits while registration is unchanged", () => {
+    const { quota: q1, factory: f1 } = fixture(unreadable);
+    f1(agyDispatched(null)).observe(agyQuota429());
+    expect(q1.read().snapshots).toMatchObject([
+      { subject: { harness: "agy", subject_id: "acct-a" }, source: "agy_rate_limit" },
+    ]);
+
+    const { quota: q2, factory: f2 } = fixture(() => [
+      { ...agyRow, display_name: "renamed", enabled: false },
+    ]);
+    const obs2 = f2(agyDispatched());
+    // Enabled toggle / metadata edit keeps the credential binding (`keepsBinding: true`).
+    credentialUnusableLedger.clearSubject("agy", "acct-a", true);
+    obs2.observe(agyQuota429());
+    expect(q2.read().snapshots).toMatchObject([
+      { subject: { harness: "agy", subject_id: "acct-a" }, source: "agy_rate_limit" },
+    ]);
+  });
+
+  it("drops a late AGY 429 after login or binding invalidation even when the profile registration row is unchanged", () => {
+    // Re-authenticating a different vendor account into the same profile slot keeps
+    // created_at / isolation_locator intact while firing noteCredentialChange().
+    const { quota: afterLogin, factory: loginFactory } = fixture(() => [agyRow]);
+    const loginObserver = loginFactory(agyDispatched());
+    credentialUnusableLedger.noteCredentialChange();
+    loginObserver.observe(agyQuota429());
+    expect(afterLogin.read().snapshots).toEqual([]);
+
+    // A binding-invalidating subject mutation (`keepsBinding: false`) also drops it.
+    const { quota: afterBindingReset, factory: resetFactory } = fixture(() => [agyRow]);
+    const resetObserver = resetFactory(agyDispatched());
+    credentialUnusableLedger.clearSubject("agy", "acct-a", false);
+    resetObserver.observe(agyQuota429());
+    expect(afterBindingReset.read().snapshots).toEqual([]);
+  });
+
+  it.each<[string, () => readonly CredentialProfile[], string | null]>([
+    ["was deleted", () => [], STAMP],
+    [
+      "was deleted and re-registered under the same profile_id",
+      () => [{ ...agyRow, created_at: "2026-11-02T00:00:00.000Z" }],
+      STAMP,
+    ],
+    [
+      "now points at a different locator",
+      () => [{ ...agyRow, isolation_locator: "/fixture/other" }],
+      STAMP,
+    ],
+    ["has no creation stamp", () => [{ ...agyRow, created_at: null }], null],
+    ["cannot be read", unreadable, STAMP],
+  ])(
+    "drops a late AGY 429 after a binding-preserving edit when the registration %s",
+    (_label, registered, created) => {
+      const { quota, factory } = fixture(registered);
+      const observer = factory(agyDispatched(created));
+      credentialUnusableLedger.clearSubject("agy", "acct-a", true);
+      observer.observe(agyQuota429());
+      expect(quota.read().snapshots).toEqual([]);
+    },
+  );
+
+  it.each<[string, string, string | null, NodeJS.Platform, boolean]>([
+    ["unrelated codex login", "codex", "cx-1", "darwin", true],
+    ["sibling AGY profile login on darwin", "agy", "acct-b", "darwin", true],
+    ["same-profile AGY login", "agy", "acct-a", "darwin", false],
+    ["unscoped AGY login", "agy", null, "darwin", false],
+    ["sibling AGY login on win32 os_user store", "agy", "acct-b", "win32", false],
+  ])(
+    "scopes late AGY 429 retention across %s (retained=%s)",
+    (_label, loginHarness, loginProfile, platform, expectedRetained) => {
+      const { quota, factory } = fixture(() => [agyRow]);
+      const observer = factory(agyDispatched());
+      const readiness = { invalidate: vi.fn() };
+      bustLoginCredentialState(
+        () => quota,
+        accounts,
+        readiness,
+        loginHarness,
+        loginProfile,
+        platform,
+      );
+      observer.observe(agyQuota429());
+      expect(quota.read().snapshots.length > 0).toBe(expectedRetained);
+    },
+  );
+
+  it("skips mutation-window/bindingGeneration checks on message deltas and non-AGY observer creation", () => {
+    const windowChecks = vi.fn(() => false);
+    bindCredentialMutationWindow(windowChecks);
+    const { factory } = fixture(() => [agyRow]);
+    const agyObs = factory(agyDispatched());
+    const codexObs = factory({
+      harnessId: "codex",
+      profileId: "cx-1",
+      route: "vendor_native",
+      requestedModel: null,
+    });
+    // bind() (2 harnesses) + AGY's single initial bindingGeneration() check.
+    expect(windowChecks).toHaveBeenCalledTimes(3);
+    windowChecks.mockClear();
+
+    for (let i = 0; i < 50; i += 1) {
+      const delta: HarnessEvent = {
+        type: "message",
+        session_id: "s-delta",
+        ts: new Date().toISOString(),
+        text: `chunk-${i}`,
+        payload: { delta: true },
+      };
+      agyObs.observe(delta);
+      codexObs.observe(delta);
+    }
+    expect(windowChecks).not.toHaveBeenCalled();
   });
 });

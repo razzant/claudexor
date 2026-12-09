@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { HarnessEvent as EventSchema } from "@claudexor/schema";
 import { parseAgyEvent } from "./parse.js";
+import { AGY_QUOTA_MODEL_GROUPS, parseAgyResetDurationMs } from "./quota-signal.js";
 
 const SID = "ses-test";
 
@@ -82,8 +84,33 @@ describe("parseAgyEvent", () => {
     expect(out![0]).toMatchObject({ type: "error", error: "authentication failed or timed out" });
   });
 
-  it("turns AGY's structured inference-quota refusal into unknown reopening evidence", () => {
+  it("derives reset and retry delay from AGY's dated individual-quota refusal (#658/#819)", () => {
     const error = "Individual quota reached. Resets in 68h48m15s.";
+    const out = parseAgyEvent(
+      { event: "result", result: { status: "ERROR", response: "", error } },
+      SID,
+    )!;
+    const ev = out.find((e) => e.type === "error")!;
+    const expectedDelayMs = (68 * 3600 + 48 * 60 + 15) * 1000;
+    const expectedReset = new Date(Date.parse(ev.ts) + expectedDelayMs).toISOString();
+    expect(ev).toMatchObject({
+      type: "error",
+      error,
+      rate_limit: { resets_at: expectedReset, retry_delay_ms: expectedDelayMs },
+      payload: {
+        vendor_failure: { code: "ERROR", message: error, source: "agy_result" },
+      },
+    });
+    // Account-wide: no model scope, no invented constraint_id, no reopening: "unknown".
+    expect(ev.rate_limit?.constraint_id).toBeUndefined();
+    expect(ev.rate_limit?.reopening).toBeUndefined();
+    expect(ev.rate_limit?.applies_to_models).toBeUndefined();
+    expect(ev.rate_limit?.applies_to_model_prefixes).toBeUndefined();
+  });
+
+  it("keeps durationless AGY individual-quota refusals as unknown reopening (#658)", () => {
+    const error =
+      "Individual quota reached. Please upgrade your subscription to increase your limits.";
     const out = parseAgyEvent(
       { event: "result", result: { status: "ERROR", response: "", error } },
       SID,
@@ -98,6 +125,154 @@ describe("parseAgyEvent", () => {
         },
       }),
     );
+  });
+
+  it.each([
+    [
+      "5h third-party refusal with truncation suffix",
+      "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h44m33s. (response may be truncated)",
+      (3 * 3600 + 44 * 60 + 33) * 1000,
+    ],
+    [
+      "weekly third-party refusal",
+      "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 141h45m8s.",
+      (141 * 3600 + 45 * 60 + 8) * 1000,
+    ],
+  ])(
+    "scopes AGY %s to third-party models without inventing constraint_id",
+    (_label, error, delayMs) => {
+      const out = parseAgyEvent(
+        { event: "result", result: { status: "ERROR", response: "", error } },
+        SID,
+      )!;
+      const ev = EventSchema.parse(out.find((e) => e.type === "error")!);
+      const expectedReset = new Date(Date.parse(ev.ts) + delayMs).toISOString();
+      expect(ev.rate_limit).toEqual({
+        applies_to_models: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_models,
+        applies_to_model_prefixes: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_model_prefixes,
+        resets_at: expectedReset,
+        retry_delay_ms: delayMs,
+      });
+      expect(ev.rate_limit?.constraint_id).toBeUndefined();
+      expect(ev.payload).toEqual({
+        vendor_failure: { code: "ERROR", message: error, source: "agy_result" },
+      });
+    },
+  );
+
+  it("derives exact reset timestamp and delay for Third-party quota reached. Resets in 162h28m53s (#819)", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-09T02:26:00Z"));
+      const error = "Third-party quota reached. Resets in 162h28m53s";
+      const out = parseAgyEvent(
+        { event: "result", result: { status: "ERROR", response: "", error } },
+        SID,
+      )!;
+      const ev = EventSchema.parse(out.find((e) => e.type === "error")!);
+      expect(ev.ts).toBe("2026-12-09T02:26:00.000Z");
+      expect(ev.rate_limit).toEqual({
+        applies_to_models: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_models,
+        applies_to_model_prefixes: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_model_prefixes,
+        resets_at: "2026-12-15T20:54:53.000Z",
+        retry_delay_ms: 584_933_000,
+      });
+      expect(ev.rate_limit?.constraint_id).toBeUndefined();
+      expect(ev.rate_limit?.reopening).toBeUndefined();
+      expect(ev.payload).toEqual({
+        vendor_failure: { code: "ERROR", message: error, source: "agy_result" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps durationless third-party quota refusals scoped with reopening: unknown", () => {
+    const error = "Third-party quota reached. Please switch to Gemini models.";
+    const out = parseAgyEvent(
+      { event: "result", result: { status: "ERROR", response: "", error } },
+      SID,
+    )!;
+    expect(out[0]?.rate_limit).toEqual({
+      applies_to_models: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_models,
+      applies_to_model_prefixes: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_model_prefixes,
+      resets_at: null,
+      retry_delay_ms: null,
+      reopening: "unknown",
+    });
+  });
+
+  it("classifies a non-tool error step carrying quota refusal, but never tool steps or prose", () => {
+    const quotaError =
+      "Third-party quota reached. Please switch to Gemini models. Resets in 4h0m5s.";
+    const errorStep = parseAgyEvent(
+      {
+        event: "step_update",
+        step_update: { step_index: 2, step_type: "error", state: "ERROR", error: quotaError },
+      },
+      SID,
+    )!;
+    expect(errorStep).toHaveLength(1);
+    expect(errorStep[0]).toMatchObject({
+      type: "error",
+      rate_limit: {
+        applies_to_model_prefixes: ["claude-", "gpt-"],
+        retry_delay_ms: (4 * 3600 + 5) * 1000,
+      },
+      payload: { vendor_failure: { code: "ERROR", message: quotaError, source: "agy_step" } },
+    });
+
+    // Decoy 1: a tool error step quoting the exact phrase must stay an ordinary tool_result.
+    const toolStep = parseAgyEvent(
+      {
+        event: "step_update",
+        step_update: {
+          step_index: 3,
+          step_type: "tool",
+          state: "ERROR",
+          tool_info: { name: "run_command", error: quotaError },
+        },
+      },
+      SID,
+    )!;
+    expect(toolStep.some((e) => e.rate_limit)).toBe(false);
+    expect(toolStep[0]?.type).toBe("tool_result");
+
+    // Decoy 2: model prose quoting the phrase in text_delta or SUCCESS response.
+    const delta = parseAgyEvent(
+      {
+        event: "step_update",
+        step_update: { step_index: 4, step_type: "agent_response", text_delta: quotaError },
+      },
+      SID,
+    )!;
+    expect(delta.some((e) => e.rate_limit)).toBe(false);
+    const success = parseAgyEvent(
+      { event: "result", result: { status: "SUCCESS", response: quotaError } },
+      SID,
+    )!;
+    expect(success.some((e) => e.rate_limit)).toBe(false);
+  });
+
+  it("parses valid AGY relative reset durations and rejects malformed, zero, or duplicate units", () => {
+    expect(parseAgyResetDurationMs("Resets in 3h44m33s.")).toBe((3 * 3600 + 44 * 60 + 33) * 1000);
+    expect(parseAgyResetDurationMs("Resets in 4h0m5s")).toBe((4 * 3600 + 5) * 1000);
+    expect(parseAgyResetDurationMs("Resets in 2d 3h 4m.")).toBe(
+      (2 * 86400 + 3 * 3600 + 4 * 60) * 1000,
+    );
+    expect(parseAgyResetDurationMs("Resets in 500ms")).toBe(500);
+    expect(parseAgyResetDurationMs("Resets in 1.5h")).toBe(5_400_000);
+    for (const bad of [
+      "Resets in 0s",
+      "Resets in 5min",
+      "Resets in 3h 5min",
+      "Resets in 3h2h",
+      "Resets in 2m3h",
+      "No reset named here",
+      "Resets in 999999999999999999d",
+    ]) {
+      expect(parseAgyResetDurationMs(bad), bad).toBeNull();
+    }
   });
 
   it("types text_delta as an exact non-final fragment: whitespace-only and repeated frames kept", () => {
@@ -505,5 +680,45 @@ describe("tool targets are the agent's own actions, kept exact (INV-146)", () =>
       "s1",
     );
     expect(out?.[0]?.tool?.target).toBe(`/w/${token}.txt`);
+  });
+});
+
+describe("non-tool error step preservation (#819)", () => {
+  it("emits provisional agy_step errors for non-quota error steps while tool errors stay tool_result", () => {
+    const nonQuota = parseAgyEvent(
+      {
+        event: "step_update",
+        step_update: {
+          step_index: 2,
+          step_type: "error",
+          state: "ERROR",
+          error: "connection reset by peer",
+        },
+      },
+      SID,
+    )!;
+    expect(nonQuota).toHaveLength(1);
+    expect(nonQuota[0]).toMatchObject({
+      type: "error",
+      error: "connection reset by peer",
+      payload: {
+        vendor_failure: { code: "ERROR", message: "connection reset by peer", source: "agy_step" },
+      },
+    });
+    expect(nonQuota[0]?.rate_limit).toBeUndefined();
+
+    const toolErr = parseAgyEvent(
+      {
+        event: "step_update",
+        step_update: {
+          step_index: 3,
+          step_type: "tool",
+          state: "ERROR",
+          tool_info: { name: "run_command", error: "exit 1" },
+        },
+      },
+      SID,
+    )!;
+    expect(toolErr.map((e) => e.type)).toEqual(["tool_result"]);
   });
 });

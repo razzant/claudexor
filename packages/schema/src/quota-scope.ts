@@ -35,13 +35,28 @@ const CLAUDE_FAMILY_SOURCES = new Set<QuotaSnapshot["source"]>([
   "claude_api_retry",
 ]);
 
+/** Untouched AGY `/quota` windows report a zero-value sentinel (`1970-01-01T00:00:00Z`
+ * or Go zero time `0001-01-01T00:00:00Z`, i.e. timestamp <= 0 ms since Unix epoch)
+ * instead of null. Normalize already-journaled AGY snapshots on restore so they
+ * read as "no reset scheduled" rather than perpetually expired. */
+function isNonPositiveReset(resetsAt: string | null): boolean {
+  if (resetsAt === null) return false;
+  const parsed = Date.parse(resetsAt);
+  return Number.isFinite(parsed) && parsed <= 0;
+}
+
 /** Current scope of one restored constraint; null retires an unknown scope. */
 function currentConstraint(snapshot: QuotaSnapshot, constraint: QuotaConstraint) {
   const scoped =
     !!constraint.applies_to_models?.length || !!constraint.applies_to_model_prefixes?.length;
   // Only an unrecognized AGY group (or an unnamed OAuth weekly_scoped limit)
   // was ever written without model scope by these sources.
-  if (snapshot.source === "agy_command_usage") return scoped ? constraint : null;
+  if (snapshot.source === "agy_command_usage") {
+    if (!scoped) return null;
+    return isNonPositiveReset(constraint.resets_at)
+      ? { ...constraint, resets_at: null }
+      : constraint;
+  }
   if (snapshot.source === "claude_oauth_usage" && constraint.id === "weekly_scoped:scoped")
     return scoped ? constraint : null;
   const family = retiredClaudeAliasFamily(constraint);
@@ -54,11 +69,13 @@ function currentConstraint(snapshot: QuotaSnapshot, constraint: QuotaConstraint)
  * Restore a journaled snapshot in the current scope representation. Only
  * source-proven retired shapes change: a Claude family alias list (measured,
  * OAuth or reactive cooldown) becomes the family prefix scope with its usage,
- * reset, cooldown and observation time intact, and an unknown AGY group or
- * unnamed OAuth weekly_scoped limit stops being account-wide. Every other
- * harness, source, window, route, subject and request kind is returned as is.
- * Null means a single-window record whose only window had an unknown scope; a
- * full reading left with no window keeps its identity with `freshness: unknown`.
+ * reset, cooldown and observation time intact, an unknown AGY group or unnamed
+ * OAuth weekly_scoped limit stops being account-wide, and a non-positive AGY
+ * reset sentinel (`1970-01-01T00:00:00Z` / Go zero time `0001-01-01T00:00:00Z`)
+ * normalizes to `resets_at: null`. Every other harness, source, window, route,
+ * subject and request kind is returned as is. Null means a single-window record
+ * whose only window had an unknown scope; a full reading left with no window
+ * keeps its identity with `freshness: unknown`.
  */
 export function withCurrentQuotaScopes(snapshot: QuotaSnapshot): QuotaSnapshot | null {
   const relevant =

@@ -17,6 +17,7 @@ import {
   type AccountTarget,
   type QuotaAbsence,
   type QuotaSnapshot,
+  type QuotaWindowSupersession,
 } from "@claudexor/schema";
 
 export const resourceKey = (target: AccountResourceTarget) =>
@@ -238,4 +239,36 @@ export function recordAccountResourceObservation(
   const snapshot = mergeResources(resources.get(key), observation);
   journal.append(RESOURCES_OBSERVED, { version: 1, observation: snapshot });
   resources.set(key, snapshot);
+}
+
+export function removeQuotaSubject(
+  harness: string,
+  subjectId: string | null,
+  removeResources: boolean,
+  state: {
+    resources: Map<string, AccountResourceSnapshot>;
+    resourceCutoffs: Map<string, string>;
+    supersededWindows: Map<string, QuotaWindowSupersession>;
+    snapshots: Map<string, QuotaSnapshot>;
+    cooldownObservedAt: Map<string, Map<string, number>>;
+  },
+): number {
+  if (subjectId !== null && removeResources) {
+    state.resources.delete(resourceKey({ harness, profile_id: subjectId }));
+    state.resourceCutoffs.delete(resourceKey({ harness, profile_id: subjectId }));
+  }
+  for (const [key, value] of state.supersededWindows) {
+    if (value.subject.harness === harness && value.subject.subject_id === subjectId) {
+      state.supersededWindows.delete(key);
+    }
+  }
+  let removed = 0;
+  for (const [key, snapshot] of state.snapshots) {
+    if (snapshot.subject.harness === harness && snapshot.subject.subject_id === subjectId) {
+      state.snapshots.delete(key);
+      state.cooldownObservedAt.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
 }

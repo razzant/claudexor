@@ -5,10 +5,12 @@
  * behind a profile can change while the binary identity, the other half of the
  * cache key, stays the same. No vendor binary, account, keychain or network.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createAccountEvidence, type QuotaRegistry } from "@claudexor/daemon";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { updateGlobalConfig } from "@claudexor/config";
+import { QuotaRegistry, createAccountEvidence } from "@claudexor/daemon";
 import { createClaudeAdapter } from "@claudexor/harness-claude";
 import type { CredentialProfile } from "@claudexor/schema";
 import { CLAUDE_INIT_REQUEST_ID } from "../../harness-claude/src/interactive.js";
@@ -17,6 +19,7 @@ import {
   bustGlobalCredentialStatusCaches,
   bustLoginCredentialState,
 } from "./credential-status-invalidation.js";
+import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
 
 // Select the offline fixture for every dynamic program observation.
 const stub = vi.hoisted(() => {
@@ -139,5 +142,121 @@ describe("a credential change the daemon observes voids the cached Claude picker
     // The probe after the change caches normally.
     expect(await picker(profile)).toEqual(["second-account"]);
     expect(spawns()).toBe(spawned + 1);
+  });
+});
+
+describe("AGY reactive cooldowns stay intact across unrelated secret mutations (#819)", () => {
+  const T0 = Date.parse("2026-12-09T12:00:00.000Z");
+  let cfgDir: string;
+  let prevCfgDir: string | undefined;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    cfgDir = mkdtempSync(join(tmpdir(), "claudexor-819-agy-"));
+    prevCfgDir = process.env.CLAUDEXOR_CONFIG_DIR;
+    process.env.CLAUDEXOR_CONFIG_DIR = cfgDir;
+  });
+
+  afterEach(() => {
+    if (prevCfgDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
+    else process.env.CLAUDEXOR_CONFIG_DIR = prevCfgDir;
+    rmSync(cfgDir, { recursive: true, force: true });
+    vi.useRealTimers();
+  });
+
+  it("preserves valid config_dir_login AGY cooldowns when bare or unrelated secrets change while still clearing other evidence", () => {
+    const profiles: CredentialProfile[] = [
+      {
+        profile_id: "acct-a",
+        harness_id: "agy",
+        display_name: "acct-a",
+        credential_kind: "config_dir_login",
+        isolation_locator: join(cfgDir, "profiles", "agy-acct-a"),
+        secret_ref: null,
+        enabled: true,
+        created_at: null,
+      },
+      {
+        profile_id: "acct-b",
+        harness_id: "agy",
+        display_name: "acct-b",
+        credential_kind: "config_dir_login",
+        isolation_locator: join(cfgDir, "profiles", "agy-acct-b"),
+        secret_ref: null,
+        enabled: true,
+        created_at: null,
+      },
+      {
+        profile_id: "solo",
+        harness_id: "codex",
+        display_name: "Solo",
+        credential_kind: "api_key",
+        isolation_locator: null,
+        secret_ref: "openai:solo",
+        enabled: true,
+        created_at: null,
+      },
+    ];
+    updateGlobalConfig((cfg) => ({ ...cfg, credential_profiles: profiles }));
+
+    const ev = createAccountEvidence();
+    const reg = new QuotaRegistry(
+      memoryEventLedger(new Date(T0).toISOString()),
+      [],
+      () => new Date(T0 + 1_000),
+    );
+    for (const id of ["acct-a", "acct-b"]) {
+      reg.ingest("agy", {
+        type: "error",
+        session_id: `s-${id}`,
+        ts: new Date(T0).toISOString(),
+        credential_route: "vendor_native",
+        credential_profile_id: id,
+        error: "Third-party quota reached",
+        rate_limit: {
+          applies_to_models: ["claude-opus-4-6-thinking"],
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          resets_at: new Date(T0 + 3_600_000).toISOString(),
+          retry_delay_ms: 3_600_000,
+        },
+      });
+    }
+    ev.unusable.record({
+      harness_id: "cursor",
+      profile_id: null,
+      model: null,
+      code: "auth_revoked",
+      source: "attempt_stream",
+      detail: null,
+      observed_at: new Date(T0).toISOString(),
+      expires_at: new Date(T0 + 60_000).toISOString(),
+    });
+    ev.unusable.record({
+      harness_id: "codex",
+      profile_id: "solo",
+      model: null,
+      code: "auth_revoked",
+      source: "attempt_stream",
+      detail: null,
+      observed_at: new Date(T0).toISOString(),
+      expires_at: new Date(T0 + 60_000).toISOString(),
+    });
+
+    bustCredentialStatusCaches(() => reg, ev, { secretName: "openai" });
+    bustCredentialStatusCaches(() => reg, ev, { secretName: "agy" });
+    expect(ev.unusable.live().map((obs) => [obs.harness_id, obs.profile_id])).toEqual([
+      ["codex", "solo"],
+    ]);
+
+    bustCredentialStatusCaches(() => reg, ev, { secretName: "openai:solo" });
+    expect(ev.unusable.live()).toEqual([]);
+
+    const active = (id: string) =>
+      (reg
+        .read()
+        .snapshots.find((s) => s.source === "agy_rate_limit" && s.subject.subject_id === id)
+        ?.constraints.length ?? 0) > 0;
+    expect([active("acct-a"), active("acct-b")]).toEqual([true, true]);
   });
 });

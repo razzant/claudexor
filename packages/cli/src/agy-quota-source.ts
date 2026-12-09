@@ -43,10 +43,12 @@ export async function refreshAgyQuota(
     platform?: NodeJS.Platform;
     prepareProfileKeychain?: (home: string) => void;
     diagnostic?: QuotaDiagnosticSink;
+    now?: () => Date;
   } = {},
   cycle?: QuotaRefreshCycle,
 ): Promise<QuotaRefreshResult> {
   const bin = options.bin ?? AGY_BIN();
+  const now = options.now ?? (() => new Date());
   const snapshots: QuotaSnapshot[] = [];
   const report = agyQuotaReporter(options.diagnostic, cycle);
   const { due, absences } = selectAgyCycleCandidates(
@@ -92,6 +94,11 @@ export async function refreshAgyQuota(
         };
         const beforeQuota = prepareFailure();
         if (beforeQuota) return { absence: beforeQuota };
+        // Capture acquisition time before invoking `/quota` (and strictly
+        // before the follow-up `/model` read), matching Claude/Codex sources
+        // so a reactive 429 arriving while `/quota` or `/model` is in flight
+        // is never falsely superseded by an earlier `/quota` snapshot.
+        const quotaObservedAt = now().toISOString();
         const parsed = await readAgyQuota(bin, env, options.platform);
         if (parsed.kind === "auth_revoked")
           return { absence: agyAbsence(candidate.subjectId, "auth_revoked", parsed.detail) };
@@ -124,7 +131,7 @@ export async function refreshAgyQuota(
             },
             constraints: scopeUnspecifiedModel(parsed.constraints, selected),
             source: "agy_command_usage" as const,
-            observed_at: new Date().toISOString(),
+            observed_at: quotaObservedAt,
             freshness: "fresh" as const,
           },
         };
@@ -458,7 +465,8 @@ async function readAgyQuota(
  * 5-hour windows — PLAN §1.2a), so a missing window is normal, never an error.
  * Each of the two vendor GROUPS ("Gemini Models", "Claude and GPT models")
  * becomes constraints tagged with its group's model slugs, so a spent Claude
- * window can never block Gemini routing (INV-136 model scope; roast E2/grok).
+ * window can never block Gemini routing (`modelsForGroup` /
+ * `AGY_QUOTA_MODEL_GROUPS`; roast E2/grok).
  */
 export function parseAgyQuotaEnvelope(raw: string): AgyQuotaParse {
   const classified = classifyAgyPrintResult({
@@ -540,12 +548,20 @@ function nonBlank(value: unknown): string | undefined {
   return undefined;
 }
 
-/** The vendor's reset stamp only when it really is a date; a garbage string
- * would otherwise fail the schema's datetime check and drop the batch. */
+const NUMERIC_LITERAL_RE = /^[+-]?\d+(?:\.\d+)?$/;
+
+/** The vendor's reset stamp only when it represents a real post-epoch date.
+ * Untouched AGY buckets report a zero-value sentinel (`1970-01-01T00:00:00Z`,
+ * Go zero time `0001-01-01T00:00:00Z`, or `0`) meaning "no reset scheduled",
+ * and plain numeric strings (`"0"`, `"-1"`) must be rejected before `Date.parse`
+ * because V8 parses them as year 2000; garbage strings would otherwise fail the
+ * schema's datetime check and drop the batch. */
 function isoOrNull(value: unknown): string | null {
-  if (typeof value !== "string" || !value.trim()) return null;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || NUMERIC_LITERAL_RE.test(trimmed)) return null;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 ? new Date(parsed).toISOString() : null;
 }
 
 const WINDOW_SECONDS: Record<string, number> = {

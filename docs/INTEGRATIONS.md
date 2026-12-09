@@ -3498,7 +3498,12 @@ vendor's own stderr record of that failure, `AGY_ERROR: {json}` (agy then exits
 3), is read for one fact: when a try voiced its failure and its last record says
 exactly `retryable: false`, the try carries the `vendor_not_retryable` request
 refusal with the record's `error_id`, so the run fails without a retry, an in-run
-continuation or an account rotation. Any other record or value, malformed JSON,
+continuation or an account rotation — except when the try's reconciled terminal
+failure is a classified inference-quota limit (`Third-party quota reached` /
+`Individual quota reached`), which takes precedence over `vendor_not_retryable`
+so rotation and cooldown still apply (an earlier quota step superseded by an
+independent non-quota terminal error retains `vendor_not_retryable`). Any other
+record or value, malformed JSON,
 the same line in model text or a warning without a voiced failure decides
 nothing.
 Only the native `jetski` headless auto-denial stderr diagnostic establishes
@@ -3506,11 +3511,46 @@ Only the native `jetski` headless auto-denial stderr diagnostic establishes
 final it is a typed warning, not failed output (INV-044). No retry or access
 elevation is inferred. A zero-exit login timeout instead carries `ERROR` and
 failure text (`fixtures/error-auth.jsonl`). `usage` carries input/output/cache-read
-tokens; `thinking_tokens` is dropped, never folded into output. When AGY's structured
-`result.error` says `Individual quota reached`, the adapter emits the existing typed
-`rate_limit` signal with `reopening: "unknown"` and no reset or retry delay, while
-retaining the exact `vendor_failure` record. This is evidence for the continuation
-consumer; it does not infer a reopening time. The CLI has no config-dir env var
+tokens; `thinking_tokens` is dropped, never folded into output. When AGY's failure
+channels (`result.error`, non-tool `step_update` error steps, or the terminal
+stderr error line / `AGY_ERROR`, never stale warnings)
+report `Third-party quota reached` or `Individual quota reached`, the adapter
+reconciles the try's records once on `completed`: an explicit non-quota
+`result.error` stays verbatim over any older stderr quota line (stderr explains
+only an undecisive generic result or enriches a matching refusal), a later
+non-quota error step supersedes an earlier quota step on exit without `result`
+while `SUCCESS` clears both, an interrupted provisional step (`aborted` or
+`exit_signal`) keeps its diagnostic without publishing an actionable
+`rate_limit`, an empty `SUCCESS` yields to a classified quota record, and a
+deciding stderr record carries its live observation instant onto both derived
+`resets_at` and event `ts`; it then emits a typed `rate_limit` signal alongside
+the verbatim `vendor_failure` record, and registers a reactive `agy_rate_limit`
+cooldown (checked against the profile's scoped credential-binding epoch and
+registration when credential generation moved; unrelated logins and
+metadata-only edits preserve it, while a managed AGY login or binding change
+durably retires prior reactive cooldowns on the replaced store). `Third-party quota reached` carries
+the third-party model-group scope (`claude-*`, `gpt-*`, leaving Gemini available on
+the same profile, while unspecified-model runs inherit the selected group from
+existing `/model`-scoped `agy_command_usage` snapshots); `Individual quota reached`
+stays account-wide and holds until reset or a newer `/quota` read measuring every
+AGY model group. Neither phrase distinguishes 5h from weekly windows, so
+`constraint_id` is omitted. When the vendor names `Resets in <duration>`,
+`retry_delay_ms` and `resets_at` (`observed_at + duration`) are derived; when no
+duration is named, `reopening: "unknown"` preserves the undated refusal contract
+with scope-qualified cooldown ids (`availability.resets_at` and scoped
+`resets_at` stay `null`, keeping engine rechecks on `cooldown_until`) so
+account-wide and third-party undated refusals coexist independently. On the Control API, `agy_rate_limit` requires
+`x-claudexor-quota-sources: 1` (`Vary`); older clients receive `claude_api_retry`
+with constraints, model scope and availability intact. On rollback to a
+pre-`agy_rate_limit` engine, journal replay falls back to the unscoped
+`claude_api_retry` base record, temporarily cooling Gemini alongside third-party
+models until the cooldown expires or replays on a current runtime. In `/quota`
+snapshots (`agy_command_usage`), untouched windows whose vendor `reset_time` is a
+zero-value sentinel (`1970-01-01T00:00:00Z`, Go zero time `0001-01-01T00:00:00Z`,
+or non-positive numeric markers at parse time; non-positive ISO timestamps `<= 0`
+on journal replay) normalize to `resets_at: null` so free untouched accounts stay
+fresh for their TTL.
+The CLI has no config-dir env var
 (upstream #155), so a named identity is a Claudexor-owned `HOME` — which also
 relocates the vendor's conversation and cache state, so one profile HOME holds
 every thread's vendor state. Credential custody is platform-shaped: on Linux

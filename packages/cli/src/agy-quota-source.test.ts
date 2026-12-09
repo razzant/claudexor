@@ -17,6 +17,7 @@ import {
   quotaSnapshotAvailability,
 } from "@claudexor/schema";
 import { BudgetLedger } from "../../budget/src/ledger.js";
+import { withoutSupersededQuotaConstraints } from "../../daemon/src/quota-registry-support.js";
 import { parseAgyQuotaEnvelope, refreshAgyQuota } from "./agy-quota-source.js";
 
 const FIXTURES = fileURLToPath(new URL("./__fixtures__", import.meta.url));
@@ -73,6 +74,120 @@ describe("parseAgyQuotaEnvelope", () => {
     expect(parseAgyQuotaEnvelope("not json").kind).toBe("failed");
     expect(parseAgyQuotaEnvelope("{}").kind).toBe("failed");
     expect(parseAgyQuotaEnvelope('{"command":{"data":{"groups":[]}}}').kind).toBe("failed");
+  });
+
+  it("normalizes Unix epoch, Go zero-time, and numeric reset sentinels on untouched windows to null (#819)", () => {
+    const envelope = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "quota",
+        data: {
+          groups: [
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                {
+                  id: "3p-epoch",
+                  name: "5-hour",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: "1970-01-01T00:00:00Z",
+                },
+                {
+                  id: "3p-go-zero",
+                  name: "Weekly",
+                  window: "weekly",
+                  remaining_fraction: 1,
+                  reset_time: "0001-01-01T00:00:00Z",
+                },
+                {
+                  id: "3p-pre-epoch",
+                  name: "Pre-epoch",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: "1969-12-31T23:59:59Z",
+                },
+                {
+                  id: "3p-str-zero",
+                  name: "StrZero",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: "0",
+                },
+                {
+                  id: "3p-str-neg",
+                  name: "StrNeg",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: "-1",
+                },
+                {
+                  id: "3p-num-zero",
+                  name: "NumZero",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: 0,
+                },
+                {
+                  id: "3p-num-neg",
+                  name: "NumNeg",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: -1,
+                },
+              ],
+            },
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-expired-2026",
+                  name: "5-hour",
+                  window: "5h",
+                  remaining_fraction: 0.5,
+                  reset_time: "2026-01-15T10:00:00Z",
+                },
+                {
+                  id: "gemini-future",
+                  name: "Weekly",
+                  window: "weekly",
+                  remaining_fraction: 0.75,
+                  reset_time: "2026-12-15T10:00:00Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const out = parseAgyQuotaEnvelope(envelope);
+    expect(out.kind).toBe("constraints");
+    if (out.kind !== "constraints") return;
+    const byId = Object.fromEntries(out.constraints.map((c) => [c.id, c]));
+    for (const id of [
+      "3p-epoch",
+      "3p-go-zero",
+      "3p-pre-epoch",
+      "3p-str-zero",
+      "3p-str-neg",
+      "3p-num-zero",
+      "3p-num-neg",
+    ]) {
+      expect(byId[id]?.used_ratio, id).toBe(0);
+      expect(byId[id]?.resets_at, id).toBeNull();
+      expect(byId[id]?.applies_to_model_prefixes, id).toEqual(["claude-", "gpt-"]);
+    }
+    // Genuinely expired and future positive timestamps remain intact under Gemini scope.
+    expect(byId["gemini-expired-2026"]).toMatchObject({
+      used_ratio: 0.5,
+      resets_at: "2026-01-15T10:00:00.000Z",
+      applies_to_model_prefixes: ["gemini-"],
+    });
+    expect(byId["gemini-future"]).toMatchObject({
+      used_ratio: 0.25,
+      resets_at: "2026-12-15T10:00:00.000Z",
+      applies_to_model_prefixes: ["gemini-"],
+    });
   });
 });
 
@@ -623,6 +738,110 @@ describe("refreshAgyQuota bare-route scoping", () => {
       "gemini-weekly": false,
       "3p-weekly": false,
     });
+  });
+
+  it("timestamps /quota at acquisition before awaiting /model so an in-flight Individual 429 is not falsely cleared", async () => {
+    const root = mkdtempSync(join(tmpdir(), "claudexor-agy-ts-"));
+    roots.push(root);
+    process.env.CLAUDEXOR_CONFIG_DIR = root;
+    const home = join(root, "profiles", "agy-prof-a");
+    mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    writeFileSync(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "t", {
+      mode: 0o600,
+    });
+    writeFileSync(
+      join(root, "config.yaml"),
+      [
+        "version: 1",
+        "credential_profiles:",
+        "  - profile_id: prof-a",
+        "    harness_id: agy",
+        "    display_name: A",
+        "    credential_kind: config_dir_login",
+        `    isolation_locator: ${home}`,
+        "    enabled: true",
+        "",
+      ].join("\n"),
+    );
+    const quota = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", name: "W", window: "weekly", remaining_fraction: 1 },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [{ id: "3p-weekly", name: "W", window: "weekly", remaining_fraction: 1 }],
+            },
+          ],
+        },
+      },
+    });
+    const model = JSON.stringify({
+      status: "SUCCESS",
+      command: { name: "model", data: { id: "claude-opus-4-6-thinking" } },
+    });
+    const bin = join(root, "fake-agy");
+    writeFileSync(
+      bin,
+      `#!/bin/sh\ncase "$2" in\n"/model") echo '${model}' ;;\n*) cat <<'JSON'\n${quota}\nJSON\n;;\nesac\n`,
+    );
+    chmodSync(bin, 0o755);
+
+    const T0 = Date.parse("2026-10-12T10:00:00.000Z");
+    const T1 = T0 + 2_000;
+    const T2 = T0 + 5_000;
+    let clockMs = T0;
+    let prepares = 0;
+    const out = await refresh({
+      bin,
+      now: () => new Date(clockMs),
+      prepareProfileKeychain: () => {
+        prepares += 1;
+        // Second prepare runs right before /model (after /quota finished): advance clock past T1.
+        if (prepares === 2) clockMs = T2;
+      },
+    });
+    const snapshot = out.snapshots[0]!;
+    expect(prepares).toBe(2);
+    expect(snapshot.observed_at).toBe(new Date(T0).toISOString());
+    const weekly = snapshot.constraints.find((c) => c.id === "3p-weekly");
+    expect(weekly?.applies_to_unspecified_model).toBe(true);
+
+    // An Individual dated 429 that fired at T1 (between /quota and /model) must survive.
+    const individualHold = {
+      subject: snapshot.subject,
+      source: "agy_rate_limit" as const,
+      observed_at: new Date(T1).toISOString(),
+      freshness: "fresh" as const,
+      constraints: [
+        {
+          id: "cooldown",
+          label: "Cooldown",
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: new Date(T1 + 2 * 3600_000).toISOString(),
+          cooldown_until: new Date(T1 + 2 * 3600_000).toISOString(),
+        },
+      ],
+    };
+    expect(
+      withoutSupersededQuotaConstraints(individualHold, snapshot, new Date(T2)).constraints,
+    ).toHaveLength(1);
+
+    // A later /quota refresh acquired at T2 > T1 clears the dated Individual hold.
+    clockMs = T2;
+    const later = await refresh({ bin, now: () => new Date(clockMs) });
+    expect(later.snapshots[0]!.observed_at).toBe(new Date(T2).toISOString());
+    expect(
+      withoutSupersededQuotaConstraints(individualHold, later.snapshots[0]!, new Date(T2))
+        .constraints,
+    ).toEqual([]);
   });
 });
 

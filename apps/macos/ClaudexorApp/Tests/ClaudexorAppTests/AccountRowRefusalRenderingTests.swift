@@ -62,6 +62,7 @@ private final class AccountsWireProtocol: URLProtocol {
     nonisolated(unsafe) private static var wire: AccountsWire?
     nonisolated(unsafe) private static var evidence = EngineEvidence.optIn
     nonisolated(unsafe) private static var recorded: [String] = []
+    nonisolated(unsafe) private static var quotaSourcesHeaders: [String?] = []
     static let evidencePath = "/v2/accounts/routing-evidence"
 
     static func install(_ wire: AccountsWire, _ evidence: EngineEvidence) {
@@ -69,14 +70,18 @@ private final class AccountsWireProtocol: URLProtocol {
             Self.wire = wire
             Self.evidence = evidence
             recorded = []
+            quotaSourcesHeaders = []
         }
     }
 
     static var requested: [String] { lock.withLock { recorded } }
+    static var recordedQuotaSourcesHeaders: [String?] { lock.withLock { quotaSourcesHeaders } }
 
-    private static func answer(_ url: URL) -> (Int, Data) {
-        lock.withLock {
+    private static func answer(_ request: URLRequest) -> (Int, Data) {
+        let url = request.url!
+        return lock.withLock {
             recorded.append(url.path + (url.query.map { "?\($0)" } ?? ""))
+            quotaSourcesHeaders.append(request.value(forHTTPHeaderField: "X-Claudexor-Quota-Sources"))
             let refused = { (code: String, message: String) in
                 Data(#"{"code":"\#(code)","message":"\#(message)","retryable":false}"#.utf8)
             }
@@ -101,7 +106,7 @@ private final class AccountsWireProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let url = request.url!
-        let (status, body) = Self.answer(url)
+        let (status, body) = Self.answer(request)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status,
             httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: body)
@@ -175,6 +180,8 @@ struct AccountRowRefusalRenderingTests {
         let model = try await hydrated(.optIn, now: now)
         #expect(AccountsWireProtocol.requested.contains(
             AccountsWireProtocol.evidencePath + "?includeCredentialUnusable=true"))
+        #expect(!AccountsWireProtocol.recordedQuotaSourcesHeaders.isEmpty)
+        #expect(AccountsWireProtocol.recordedQuotaSourcesHeaders.allSatisfy { $0 == "1" })
         let rows = AccountsPresentation.rows(model: model)
         expectGenericRows(rows)
         #expect(rows[0].credentialUnusable.map(\.model) == ["claude-opus-5-5"])

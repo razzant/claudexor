@@ -99,8 +99,8 @@ export async function main(): Promise<void> {
       createSetupJobManager({
         rootDir: daemonDir(),
         store,
-        onCredentialStateMayHaveChanged: (harness) =>
-          bustLoginCredentialState(() => value.quota, value.accounts, readiness, harness),
+        onCredentialStateMayHaveChanged: (h, p) =>
+          bustLoginCredentialState(() => value.quota, value.accounts, readiness, h, p),
       }),
     );
   }
@@ -236,9 +236,9 @@ export async function main(): Promise<void> {
       },
     });
     Object.assign(services, recovery);
-    bindCredentialMutationWindow((harness) => {
+    bindCredentialMutationWindow((harness, profileId) => {
       if (!setup) throw recoveryOnlyRefusal("setup");
-      return setup.current().credentialMutationOpen(harness);
+      return setup.current().credentialMutationOpen(harness, profileId);
     });
     let address: { host: string; port: number } | null = null;
     let controlStarting: Promise<void> | null = null;

@@ -5628,6 +5628,7 @@ export class Orchestrator {
       billingKnowledge: (input, harnessId, routed) =>
         this.routeBillingKnowledge(input, harnessId, routed),
       inactivityTimeoutMs: (repoRoot) => harnessInactivityTimeoutMs(this.config(repoRoot)),
+      profilePolicy: (repoRoot, harnessId) => this.credentials.profilePolicy(repoRoot, harnessId),
       quotaEventSink: this.deps.quotaEventSink,
       prepare: async (args, processingAdmission, physicalDispatchStarted) => {
         const { input, contract, taskId, runId, log, store, paths, routed, attemptId } = args;

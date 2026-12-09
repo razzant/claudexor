@@ -44,6 +44,7 @@ export function bustCredentialStatusCaches(
   quotaRegistry: () => QuotaRegistry,
   accounts: AccountEvidence,
   subject?: CredentialMutationSubject,
+  replacementScope?: { harnessId: string; profileId?: string | null },
 ): void {
   // Auth-status keeps a short process-local LKG only to survive a transient
   // probe transport error. Any explicit credential mutation must invalidate it
@@ -62,15 +63,22 @@ export function bustCredentialStatusCaches(
   forgetClaudeOauthRejections();
   invalidateDoctorCache();
   invalidateStatusProjections();
+  let agyReplacementScope = replacementScope;
   if (subject && "harnessId" in subject) {
     const { harnessId, profileId, keepsBinding } = subject;
     accounts.unusable.clearSubject(harnessId, profileId, keepsBinding);
     accounts.substitutions.clearSubject(harnessId, profileId);
     accounts.refusals.clearSubject(harnessId, profileId, keepsBinding);
+    if (!keepsBinding && harnessId === "agy") {
+      agyReplacementScope ??= { harnessId: "agy", profileId };
+    }
   } else if (subject) {
     // A secret names its subjects indirectly: profiles whose secret_ref IS this
     // name, and — for a bare managed name — the engine-default slot of whichever
     // harness reads it (adapter knowledge the daemon does not duplicate).
+    // Valid agy profiles are config_dir_login only (schema forbids secret_ref)
+    // and agy has no default slot, so secret mutations never retire AGY
+    // reactive cooldowns.
     for (const profile of loadConfig(noProjectRepoRoot()).global.credential_profiles) {
       if (profile.secret_ref !== subject.secretName) continue;
       accounts.unusable.clearSubject(profile.harness_id, profile.profile_id);
@@ -79,11 +87,15 @@ export function bustCredentialStatusCaches(
       // secret neither records nor clears a mark or service fact about the new one (#363).
       accounts.refusals.clearSubject(profile.harness_id, profile.profile_id);
     }
-    if (!subject.secretName.includes(":")) accounts.unusable.clearDefaultSubjects();
+    if (!subject.secretName.includes(":")) {
+      accounts.unusable.clearDefaultSubjects();
+    }
   }
   // Last: the quota registry read can fail while its global generation awaits
   // recovery, so it must not skip the invalidations above.
-  quotaRegistry().noteCredentialChange();
+  const quota = quotaRegistry();
+  if (agyReplacementScope) quota.noteCredentialChange(agyReplacementScope);
+  else quota.noteCredentialChange();
 }
 
 /** Clear the process-wide observations after a daemon-observed login lifecycle.
@@ -101,13 +113,29 @@ export function bustGlobalCredentialStatusCaches(
 
 /** A setup job's credential-mutation window opened or closed (#363): the
  * native login may have changed the credential, whatever its exit — the
- * process-wide observations plus that harness's auth-readiness projection. */
+ * process-wide observations plus that harness's auth-readiness projection.
+ * Credential-binding epochs and AGY reactive-cooldown retirement stay scoped to
+ * the harness/profile that login could actually replace. */
 export function bustLoginCredentialState(
   quotaRegistry: () => QuotaRegistry,
   accounts: AccountEvidence,
   authReadiness: Pick<AuthReadinessService, "invalidate">,
   harness: string,
+  profileId: string | null = null,
+  platform: NodeJS.Platform = process.platform,
 ): void {
+  const loginScope =
+    harness === "agy" && platform === "win32"
+      ? { harnessId: "agy", profileId: null }
+      : { harnessId: harness, profileId };
   authReadiness.invalidate(harness);
-  bustGlobalCredentialStatusCaches(quotaRegistry, accounts);
+  accounts.unusable.noteCredentialChange(loginScope);
+  accounts.substitutions.noteCredentialChange();
+  accounts.refusals.noteCredentialChange(loginScope);
+  bustCredentialStatusCaches(
+    quotaRegistry,
+    accounts,
+    undefined,
+    harness === "agy" ? loginScope : undefined,
+  );
 }

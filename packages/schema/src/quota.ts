@@ -12,6 +12,7 @@ export const QuotaSource = z
     "claude_api_retry",
     "claude_oauth_usage",
     "agy_command_usage",
+    "agy_rate_limit",
     "cursor_rate_limit",
     "grok_rate_limit",
     "claude_rate_limit_event",
@@ -91,6 +92,18 @@ export const QUOTA_SOURCE_TRAITS = {
     producedByRefresher: true,
     exactModelScope: false,
   },
+  agy_rate_limit: {
+    snapshotMode: "full",
+    // Reactive spool evidence classified from agy's inference-quota 429
+    // refusals (individual or third-party): like cursor_rate_limit and
+    // grok_rate_limit, no refresher produces it, and third-party limits carry
+    // the third-party model-group scope (exactModelScope: false, parity with
+    // agy_command_usage so declared prefixes apply to new sibling ids).
+    vendorAuthenticated: false,
+    refreshDemandHarness: null,
+    producedByRefresher: false,
+    exactModelScope: false,
+  },
   cursor_rate_limit: {
     snapshotMode: "full",
     // Reactive spool evidence classified from cursor-agent's vendor-limit
@@ -140,13 +153,13 @@ export function quotaSourceTraits(source: QuotaSource): QuotaSourceTraits {
 
 /** Harness → source label for reactive `rate_limit` cooldown evidence. This
  * map IS the daemon's cooldown-ingest allowlist and its expiry-predicate
- * scope: agy stays deliberately absent because its adapter emits no
- * `rate_limit` event, and a branch with no producer is a dead knob
- * (INV-022/023) — a harness joins in the same change that makes its adapter
- * emit one (cursor joined with the A1 retry-signals classifier). */
+ * scope: a harness joins in the same change that makes its adapter emit a
+ * typed `rate_limit` event (cursor joined with the A1 retry-signals
+ * classifier; agy joined for inference quota refusals). */
 export const REACTIVE_COOLDOWN_SOURCE: Partial<Record<string, QuotaSource>> = {
   codex: "codex_rollout",
   claude: "claude_api_retry",
+  agy: "agy_rate_limit",
   cursor: "cursor_rate_limit",
   grok: "grok_rate_limit",
 };
@@ -161,6 +174,20 @@ export const REACTIVE_COOLDOWN_SOURCE: Partial<Record<string, QuotaSource>> = {
  * refused usage or credits returned, so only that recheck ends the block. */
 export const REOPENING_UNKNOWN_COOLDOWN_ID = "cooldown:reopening_unknown";
 
+/** True for both the unscoped `cooldown:reopening_unknown` and any
+ * scope-qualified form (`cooldown:reopening_unknown:...`), so readers
+ * recognize legacy and scoped unknown-reopening refusals identically. */
+export function isReopeningUnknownCooldownId(id: string): boolean {
+  return id === REOPENING_UNKNOWN_COOLDOWN_ID || id.startsWith(`${REOPENING_UNKNOWN_COOLDOWN_ID}:`);
+}
+
+/** Request header opting quota-bearing control responses into post-6.6.4
+ * `QuotaSource` names (`agy_rate_limit`). Without it, `agy_rate_limit`
+ * snapshots travel on the wire as `claude_api_retry` (same reactive traits,
+ * valid in 6.6.4's closed enum) with their subject, constraints, model scope
+ * and availability intact. Value `1`. */
+export const CONTROL_QUOTA_SOURCES_HEADER = "x-claudexor-quota-sources";
+
 /** What that refusal travels under: the engine's existing name for a typed
  * vendor limit, in `ControlProblem.code` and `resumable.limitCode` (free
  * strings). Deliberately NOT a `RunFailureCode`: the run record keeps `code: null`,
@@ -169,15 +196,18 @@ export const REOPENING_UNKNOWN_COOLDOWN_ID = "cooldown:reopening_unknown";
 export const REOPENING_UNKNOWN_REFUSAL_CODE = "vendor_limit_rejected";
 
 /** Durable-journal source label the strict v3.2.0 rollback runtime can parse.
- * `cursor_rate_limit` postdates that enum, so a base upsert record carrying it
- * would crash a rolled-back engine's replay; the base record carries the
- * nearest v3.2.0 vocabulary instead (claude_api_retry has the same
- * reactive-spool trait row), while the paired scoped-prepare record preserves
- * the true source for current runtimes. `agy_command_usage` also postdates
- * v3.2.0 but predates this mapping: remapping it now would orphan its already
- * journaled prepare/commit hashes, so it stays a disclosed rollback residual. */
+ * `cursor_rate_limit`, `grok_rate_limit` and `agy_rate_limit` postdate that
+ * enum, so a base upsert record carrying one would crash a rolled-back engine's
+ * replay; the base record carries the nearest v3.2.0 vocabulary instead
+ * (claude_api_retry has the same reactive-spool trait row), while the paired
+ * scoped-prepare record preserves the true source for current runtimes.
+ * `agy_command_usage` also postdates v3.2.0 but predates this mapping:
+ * remapping it now would orphan its already journaled prepare/commit hashes,
+ * so it stays a disclosed rollback residual. */
 export function legacyV320QuotaSource(source: QuotaSource): QuotaSource {
-  return source === "cursor_rate_limit" || source === "grok_rate_limit"
+  return source === "cursor_rate_limit" ||
+    source === "grok_rate_limit" ||
+    source === "agy_rate_limit"
     ? "claude_api_retry"
     : source;
 }
@@ -505,5 +535,6 @@ export {
   quotaFamilySelectorScopeApplies,
   quotaModelPrefixMatches,
   quotaSnapshotAvailability,
+  withInheritedUnspecifiedModelScope,
   withQuotaAvailability,
 } from "./quota-availability.js";

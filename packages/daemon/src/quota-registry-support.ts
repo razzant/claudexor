@@ -7,7 +7,7 @@
 import {
   QUOTA_FRESHNESS_TTL_MS,
   REACTIVE_COOLDOWN_SOURCE,
-  REOPENING_UNKNOWN_COOLDOWN_ID,
+  isReopeningUnknownCooldownId,
   legacyV320QuotaSource,
   quotaWindowFreshness,
   quotaSourceTraits,
@@ -15,112 +15,22 @@ import {
   quotaConstraintIdentity,
   type QuotaWindowSupersession,
   QuotaWindowObservation,
-  vendorResetDayCooldownEnd,
-  type CredentialRoute,
-  type HarnessEvent,
   type QuotaConstraint,
   type ControlQuotaFreshnessSnapshot,
   type QuotaSnapshot,
   type QuotaSource,
 } from "@claudexor/schema";
 import { hashJson } from "@claudexor/util";
+import {
+  MAX_SNAPSHOT_AGE_MS,
+  applyQuotaSnapshot,
+  isExpiredScopedCooldown,
+  reactiveCooldownSnapshot,
+  retiredReactiveCooldownSnapshots,
+  type ReactiveCooldownReplacementScope,
+} from "./quota-reactive-cooldown.js";
 
-/** The reactive vendor-limit cooldown snapshot for a harness event: the
- * existing subject's constraints minus the superseded/expired cooldown, plus
- * the new bounded cooldown window. Pure: it only reads the snapshots it is handed. */
-export function reactiveCooldownSnapshot(
-  input: {
-    harness: string;
-    credentialRoute: CredentialRoute;
-    event: HarnessEvent;
-    source: QuotaSource;
-    /** The registry's current snapshots; this subject's own cooldown record is extended. */
-    current: Iterable<QuotaSnapshot>;
-  },
-  now: Date,
-): QuotaSnapshot {
-  const { harness, credentialRoute, event, source } = input;
-  // The event's profile stamp scopes the cooldown to ITS subject (round-11):
-  // a profiled limit never cools the default subject down (or vice versa).
-  const profileId = event.credential_profile_id ?? null;
-  const existing = [...input.current].find(
-    (snapshot) =>
-      snapshot.subject.harness === harness &&
-      snapshot.subject.credential_route === credentialRoute &&
-      (snapshot.subject.subject_id ?? null) === profileId &&
-      snapshot.source === source,
-  );
-  const reset = event.rate_limit?.resets_at ?? null;
-  const delay = event.rate_limit?.retry_delay_ms ?? null;
-  // A day-granular vendor reset (A1 payload) bounds the cooldown at end-of-day UTC.
-  const cooldownUntil =
-    reset ??
-    vendorResetDayCooldownEnd(event.payload) ??
-    new Date(now.getTime() + (typeof delay === "number" ? delay : 5 * 60_000)).toISOString();
-  // #558: a usage refusal with no reopening time keeps its provenance in the
-  // cooldown's own engine-owned identity: no usage or reset is invented for it.
-  // An unnamed limit scoped to exact models is identified by that scope, so a
-  // limit on one member (Cursor's High) never replaces another member's (Low).
-  const models = event.rate_limit?.applies_to_models;
-  const constraintId =
-    event.rate_limit?.reopening === "unknown"
-      ? REOPENING_UNKNOWN_COOLDOWN_ID
-      : event.rate_limit?.constraint_id
-        ? `cooldown:${event.rate_limit.constraint_id}`
-        : models?.length
-          ? `cooldown:model:${[...models].sort().join(",")}`
-          : "cooldown";
-  return {
-    subject: existing?.subject ?? {
-      harness,
-      credential_route: credentialRoute,
-      plan_label: null,
-      subject_id: event.credential_profile_id ?? null,
-    },
-    source,
-    observed_at: event.ts,
-    freshness: "fresh",
-    constraints: [
-      ...(existing?.constraints.filter(
-        (constraint) =>
-          constraint.id !== constraintId &&
-          !isExpiredScopedCooldown(source, constraint, now.getTime()),
-      ) ?? []),
-      {
-        id: constraintId,
-        // #318: a Cursor billing refusal names itself in the readiness display
-        // during the bounded recheck interval (quota-command and the app's
-        // QuotaPresentation render the label). It says what happened on the
-        // profile (a prior attempt got an invoice refusal), not that whoever is
-        // signed in there now owes it. Additive: only the Cursor billing
-        // classifier sets this payload flag, so every other provider's cooldown
-        // keeps the generic label and the constraint id / reset / cooldown
-        // semantics are unchanged.
-        label:
-          event.payload?.["cursor_billing_refusal"] === true
-            ? "Profile recheck (prior Cursor invoice refusal)"
-            : "Cooldown",
-        ...(event.rate_limit?.applies_to_models !== undefined
-          ? { applies_to_models: event.rate_limit.applies_to_models }
-          : {}),
-        ...(event.rate_limit?.applies_to_model_prefixes
-          ? { applies_to_model_prefixes: event.rate_limit.applies_to_model_prefixes }
-          : {}),
-        ...(event.rate_limit?.applies_to_request_kinds
-          ? { applies_to_request_kinds: event.rate_limit.applies_to_request_kinds }
-          : {}),
-        used_ratio: null,
-        window_seconds: null,
-        resets_at: reset,
-        cooldown_until: cooldownUntil,
-      },
-    ],
-  };
-}
-
-/** Snapshots older than this are pruned from every projection read (W17):
- * a day-old observation is not quota truth, just footer clutter. */
-const MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60_000;
+export { reactiveCooldownSnapshot, type ReactiveCooldownReplacementScope };
 
 /** Freshness-annotated snapshots with expired (>24h) observations pruned.
  * An old observation whose constraint still EXTENDS into the future (a
@@ -187,8 +97,11 @@ export function withoutSupersededQuotaConstraints(
   existing: QuotaSnapshot,
   observation: QuotaSnapshot,
   now: Date,
+  constraintObservedAt?: ReadonlyMap<string, number>,
 ): QuotaSnapshot {
   const traits = quotaSourceTraits(observation.source);
+  const existingObservedMs = Date.parse(existing.observed_at);
+  const observationObservedMs = Date.parse(observation.observed_at);
   if (
     !traits.vendorAuthenticated ||
     traits.refreshDemandHarness !== observation.subject.harness ||
@@ -197,25 +110,32 @@ export function withoutSupersededQuotaConstraints(
     existing.subject.harness !== observation.subject.harness ||
     existing.subject.credential_route !== observation.subject.credential_route ||
     existing.subject.subject_id !== observation.subject.subject_id ||
-    !(Date.parse(observation.observed_at) > Date.parse(existing.observed_at))
+    !Number.isFinite(observationObservedMs)
   ) {
     return existing;
   }
   const constraints = existing.constraints.filter((constraint) => {
+    const constraintObservedMs = constraintObservedAt?.get(constraint.id) ?? existingObservedMs;
+    if (!(observationObservedMs > constraintObservedMs)) return true;
     // A usage refusal with no reopening time (#558) outlives every read
     // (#318): an empty, unknown or measured window does not show that the
     // refused usage or credits returned. Only its own bounded recheck
     // (`cooldown_until`, which no read moves) ends the block.
-    if (constraint.id === REOPENING_UNKNOWN_COOLDOWN_ID) return true;
-    // A generic refusal retained no window identity. A successful recognized
-    // read permits the next requested attempt, including unknown/empty quota;
-    // it does not promise that the provider will accept that attempt. Its
-    // request-kind scope narrows what it blocks, not which read retires it.
+    if (isReopeningUnknownCooldownId(constraint.id)) return true;
+    // A generic refusal retained no window identity. For AGY, `/quota` only
+    // measures per-model-group windows (Gemini and Third-party), so a partial
+    // read (e.g. Gemini only) does not confirm recovery for the rest of the
+    // affected account; require measured coverage across all AGY groups before
+    // retiring an unscoped dated `Individual quota reached` cooldown. Other
+    // harnesses keep their existing account-wide recovery contract.
     if (
       constraint.id === "cooldown" &&
       !constraint.applies_to_models?.length &&
       !constraint.applies_to_model_prefixes?.length
     ) {
+      if (existing.source === "agy_rate_limit") {
+        return !agyPrimaryCoversAllGroups(observation, now.getTime());
+      }
       return false;
     }
     // Independently identified windows require a measured replacement of the
@@ -230,6 +150,33 @@ export function withoutSupersededQuotaConstraints(
   return constraints.length === existing.constraints.length
     ? existing
     : { ...existing, constraints };
+}
+
+const AGY_REQUIRED_GROUP_PREFIXES = ["gemini-", "claude-", "gpt-"] as const;
+
+/** True when a returned AGY window either establishes remaining usage
+ * (`used_ratio < 1`) or supplies its own active replacement block (future
+ * `cooldown_until`, or spent `used_ratio >= 1` backed by a future `resets_at`). */
+function agyWindowMeasuredOrBlocking(constraint: QuotaConstraint, nowMs: number): boolean {
+  if (constraint.used_ratio !== null && constraint.used_ratio < 1) return true;
+  const cooldownAt = constraint.cooldown_until ? Date.parse(constraint.cooldown_until) : Number.NaN;
+  if (Number.isFinite(cooldownAt) && cooldownAt > nowMs) return true;
+  if (constraint.used_ratio !== null && constraint.used_ratio >= 1) {
+    const resetAt = constraint.resets_at ? Date.parse(constraint.resets_at) : Number.NaN;
+    return Number.isFinite(resetAt) && resetAt > nowMs;
+  }
+  return false;
+}
+
+/** True when a newer AGY `/quota` observation covers every known AGY model
+ * group (`gemini-`, `claude-`, `gpt-`) and every returned window either
+ * establishes remaining usage or supplies its own active replacement block. */
+function agyPrimaryCoversAllGroups(observation: QuotaSnapshot, nowMs: number): boolean {
+  return (
+    AGY_REQUIRED_GROUP_PREFIXES.every((prefix) =>
+      observation.constraints.some((c) => c.applies_to_model_prefixes?.includes(prefix)),
+    ) && observation.constraints.every((c) => agyWindowMeasuredOrBlocking(c, nowMs))
+  );
 }
 
 function sameQuotaWindow(source: QuotaSource, oldId: string, newId: string): boolean {
@@ -315,13 +262,20 @@ export function reconcileQuotaSnapshot(
   value: QuotaSnapshot,
   existing: readonly QuotaSnapshot[],
   now: Date,
+  constraintObservedAt?: ReadonlyMap<string, ReadonlyMap<string, number>>,
+  incomingConstraintObservedAt?: ReadonlyMap<string, number>,
 ) {
   let snapshot = value;
   const witnesses: QuotaSnapshot[] = [];
   const supersessions: QuotaWindowSupersession[] = [];
   for (const observation of existing) {
     const atObservation = new Date(observation.observed_at);
-    const reduced = withoutSupersededQuotaConstraints(snapshot, observation, atObservation);
+    const reduced = withoutSupersededQuotaConstraints(
+      snapshot,
+      observation,
+      atObservation,
+      incomingConstraintObservedAt,
+    );
     const supersession = windowSupersession(snapshot, observation, atObservation);
     if (reduced !== snapshot || supersession) witnesses.push(observation);
     if (supersession) supersessions.push(supersession);
@@ -330,7 +284,12 @@ export function reconcileQuotaSnapshot(
   const retired = existing.flatMap((prior) => {
     const supersession = windowSupersession(prior, snapshot, now);
     if (supersession) supersessions.push(supersession);
-    const next = withoutSupersededQuotaConstraints(prior, snapshot, now);
+    const next = withoutSupersededQuotaConstraints(
+      prior,
+      snapshot,
+      now,
+      constraintObservedAt?.get(snapshotKey(prior)),
+    );
     return next === prior ? [] : [next];
   });
   return {
@@ -444,32 +403,35 @@ export function quotaSnapshotDueAt(snapshot: QuotaSnapshot): number {
   return Math.min(observed + QUOTA_FRESHNESS_TTL_MS, ...resets);
 }
 
-/** Ended when every end the window states has passed: its effective release is
- * the LATER of `resets_at` and `cooldown_until` (`quotaSnapshotAvailability`:
- * a window blocks until every active condition lifts), whether or not it blocks
- * now. A window that states no end is unknown, never ended, and so is a refusal
- * with no reopening (#558): it stays as evidence, as no read retires it either
- * (`withoutSupersededQuotaConstraints`). */
-function released(constraint: QuotaConstraint, now: number): boolean {
-  if (constraint.id === REOPENING_UNKNOWN_COOLDOWN_ID) return false;
-  const ends = [constraint.resets_at, constraint.cooldown_until].flatMap((at) =>
-    at ? [Date.parse(at)] : [],
-  );
-  return ends.length > 0 && ends.every((at) => Number.isFinite(at) && at <= now);
-}
-
-export function isExpiredScopedCooldown(
-  source: QuotaSnapshot["source"],
-  constraint: QuotaConstraint,
-  now: number,
+/** Durably retire affected reactive cooldowns on credential replacement. */
+export function retireReactiveCooldowns(
+  journal: {
+    append(type: string, payload: unknown): unknown;
+    appendBatch(records: Array<{ type: string; payload: unknown }>): unknown;
+  },
+  state: {
+    snapshots: Map<string, QuotaSnapshot>;
+    supersededWindows: ReadonlyMap<string, QuotaWindowSupersession>;
+    cooldownObservedAt: Map<string, Map<string, number>>;
+  },
+  scope: ReactiveCooldownReplacementScope,
+  retiredAt: string,
 ): boolean {
-  // Every reactive cooldown source (the upsertCooldown producers), not a claude-only
-  // name check: an expired scoped sibling never hides a newer active one (Q24 generalized).
-  return (
-    Object.values(REACTIVE_COOLDOWN_SOURCE).includes(source) &&
-    constraint.id.startsWith("cooldown:") &&
-    released(constraint, now)
-  );
+  const updates = retiredReactiveCooldownSnapshots(state.snapshots, scope, retiredAt);
+  if (updates.length === 0) return false;
+  const records = updates.flatMap(quotaSnapshotRecords);
+  if (records.length === 1) journal.append(records[0]!.type, records[0]!.payload);
+  else journal.appendBatch(records);
+  for (const update of updates) {
+    applyQuotaSnapshot(
+      state.snapshots,
+      state.supersededWindows,
+      state.cooldownObservedAt,
+      update,
+      new Map(),
+    );
+  }
+  return true;
 }
 
 export function withoutExpiredScopedCooldowns(

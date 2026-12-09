@@ -270,3 +270,87 @@ describe("vendor failure without OS exit evidence (#414)", () => {
     },
   );
 });
+
+describe("a later typed non-quota failure retires the try's earlier quota signal", () => {
+  const nativeFailure = (emit: Emit) => [
+    emit({ type: "error", error: "upstream failed", payload: { api_error_status: 500 } }),
+    emit({ type: "completed", payload: { exit_code: 1, harness_reported_error: true } }),
+  ];
+  const quotaFrame = (emit: Emit) => limit(emit)[0]!;
+  const afterProgress = (finish: (emit: Emit) => HarnessEvent[]) =>
+    run({
+      mode: "agent",
+      profiles: ["a"],
+      limitAction: "fail",
+      maxRetries: 0,
+      script: function* ({ emit }) {
+        yield emit({ type: "started", payload: { native_session_id: "sid-retire" } });
+        yield progress(emit);
+        yield* finish(emit);
+      },
+    });
+
+  it("an HTTP 500 after the quota frame is not explained by that quota's reset", async () => {
+    const o = await afterProgress((emit) => [quotaFrame(emit), ...nativeFailure(emit)]);
+    expect(o.resumable?.cause).toBe("transport");
+    expect(o.resumable?.resetsAt ?? null).toBeNull();
+  });
+
+  it("an HTTP 500 after a quota frame classifies the voiced exit as unknown_harness_error, not rate_limited", async () => {
+    const o = await afterProgress((emit) => [
+      quotaFrame(emit),
+      emit({ type: "error", error: "upstream failed", payload: { api_error_status: 500 } }),
+      emit({
+        type: "completed",
+        payload: { exit_code: 3, harness_reported_error: true, vendor_failure: OVERLOADED },
+      }),
+    ]);
+    expect(o.resumable?.cause).toBe("transport");
+    expect(o.resumable?.resetsAt ?? null).toBeNull();
+    expect(failureOf(o).poolAttempts.map((row) => row.category)).toEqual(["unknown_harness_error"]);
+  });
+
+  it("a rotated second try that ends on a non-quota refusal does not inherit the first try's vendor_limit", async () => {
+    const o = await run({
+      mode: "agent",
+      profiles: ["a", "b"],
+      script: function* ({ emit, profile, spec }) {
+        if (profile === "a") seedSession(spec.cwd, "a", "sid-hop");
+        yield emit({ type: "started", payload: { native_session_id: `sid-${profile}` } });
+        if (profile === "a") {
+          yield progress(emit);
+          yield* limit(emit);
+        } else {
+          yield emit({
+            type: "error",
+            error: "bad request",
+            request_refusal: { kind: "vendor_not_retryable", source: "agy_stderr", error_id: null },
+          });
+          yield emit({
+            type: "completed",
+            payload: { exit_code: 3, harness_reported_error: true },
+          });
+        }
+      },
+    });
+    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
+    expect(o.resumable?.cause).toBe("other");
+    expect(o.resumable?.resetsAt ?? null).toBeNull();
+  });
+
+  it("a quota frame observed again after the failure re-arms it", async () => {
+    const o = await afterProgress((emit) => [
+      quotaFrame(emit),
+      emit({ type: "error", error: "upstream failed", payload: { api_error_status: 500 } }),
+      quotaFrame(emit),
+      emit({ type: "error", error: "usage limit reached" }),
+      emit({ type: "completed" }),
+    ]);
+    expect(o.resumable).toMatchObject({ cause: "vendor_limit", resetsAt: RESET });
+  });
+
+  it("control: the quota refusal alone keeps its cause and reset", async () => {
+    const o = await afterProgress((emit) => limit(emit));
+    expect(o.resumable).toMatchObject({ cause: "vendor_limit", resetsAt: RESET });
+  });
+});

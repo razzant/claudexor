@@ -53,6 +53,7 @@ import {
 } from "./reviewerWorkspace.js";
 export { extractDiffPostimagePaths as __testExtractDiffPostimagePaths } from "./reviewerWorkspace.js";
 import { acceptedModelArgument, buildRouteProof, classifyDiversity } from "./route.js";
+import { createReviewerRateLimitTracker } from "./reviewerRateLimit.js";
 import { reviewerRouteObservation } from "./route.js";
 import { requireReadingReviewers } from "./reviewerFileReading.js";
 import type {
@@ -794,8 +795,7 @@ async function collectReviewerOutput(
     const partialPrefix = partialText;
     const reviewerText = new ReviewerTextProjection();
     let sawTransient = false;
-    // #558: a typed refusal naming no reopening time is never replayed on the same account.
-    let refusedAccount = false;
+    const rateLimits = createReviewerRateLimitTracker();
     let sawError = false;
     let lastError: string | null = null;
     let attemptObservedModel: string | undefined;
@@ -816,7 +816,7 @@ async function collectReviewerOutput(
       if (ev.effort_resolution)
         updateReviewerMetadata(artifact, { effort_resolution: ev.effort_resolution });
       if (ev.transient) sawTransient = true;
-      if (ev.rate_limit?.reopening === "unknown") refusedAccount = true;
+      rateLimits.observe(ev);
       if (ev.type === "error") {
         sawError = true;
         lastError = redactSecrets(ev.error ?? ev.text ?? "reviewer emitted an error event");
@@ -924,7 +924,7 @@ async function collectReviewerOutput(
     }
     if (
       sawTransient &&
-      !refusedAccount &&
+      !rateLimits.blocksRetry(attemptObservedModel ?? runSpec.model_hint ?? null) &&
       text.trim() === "" &&
       nativeTry < transientRetryPolicy.maxRetries &&
       !timedOut &&

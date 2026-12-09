@@ -630,3 +630,151 @@ describe("last-served tie-break (INV-135: only among otherwise-equal unknown hea
     ).toEqual(["b", "a"]);
   });
 });
+
+describe("AGY untouched windows after epoch-reset normalization (#819)", () => {
+  const agyRow = (id: string) =>
+    row(id, {
+      harness_id: "agy",
+      isolation_locator: `/tmp/claudexor-test/profiles/agy-${id}`,
+    });
+  const agySnap = (
+    subjectId: string,
+    usedRatio: number,
+    resetsAt: string | null,
+  ): QuotaSnapshot => ({
+    subject: {
+      harness: "agy",
+      credential_route: "vendor_native",
+      plan_label: null,
+      subject_id: subjectId,
+    },
+    source: "agy_command_usage",
+    observed_at: "2026-08-18T00:00:00Z",
+    freshness: "fresh",
+    constraints: [
+      {
+        id: "3p-5h",
+        label: "5-hour",
+        applies_to_models: ["claude-opus-4-6-thinking", "claude-sonnet-4-6", "gpt-oss-120b-medium"],
+        applies_to_model_prefixes: ["claude-", "gpt-"],
+        used_ratio: usedRatio,
+        window_seconds: 18_000,
+        resets_at: resetsAt,
+        cooldown_until: null,
+      },
+    ],
+  });
+
+  it("ranks a free untouched AGY profile (resets_at: null) as fresh_headroom above a partly used one", () => {
+    const ranked = rankAccountPool({
+      ...baseArgs,
+      harnessId: "agy",
+      model: "claude-opus-5-5-high",
+      registry: [agyRow("partly-used"), agyRow("untouched"), agyRow("genuinely-expired")],
+      snapshots: [
+        agySnap("partly-used", 0.5, "2026-08-18T05:00:00Z"),
+        // Untouched window: normalized from 1970-01-01T00:00:00Z to null.
+        agySnap("untouched", 0, null),
+        // Genuinely expired positive reset (before current fake clock 2026-08-18T00:01:00Z).
+        agySnap("genuinely-expired", 0.1, "2026-08-17T23:59:00Z"),
+      ],
+      readyProfileIds: new Set(["partly-used", "untouched", "genuinely-expired"]),
+    });
+    expect(ranked.map((entry) => [entry.profile.profile_id, entry.verdict])).toEqual([
+      ["untouched", { kind: "fresh_headroom", headroom: 1 }],
+      ["partly-used", { kind: "fresh_headroom", headroom: 0.5 }],
+      ["genuinely-expired", { kind: "unknown" }],
+    ]);
+  });
+
+  it("blocks unspecified-model runs on a Claude-selected AGY profile under 3p cooldown while keeping Gemini-selected profiles and explicit Gemini available", () => {
+    const future = "2026-08-18T05:00:00Z";
+    const usageWithSelected = (subjectId: string, selected: "3p" | "gemini"): QuotaSnapshot => ({
+      subject: {
+        harness: "agy",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: subjectId,
+      },
+      source: "agy_command_usage",
+      observed_at: "2026-08-18T00:00:00Z",
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "3p-5h",
+          label: "5-hour",
+          applies_to_models: ["claude-opus-4-6-thinking", "gpt-oss-120b-medium"],
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          applies_to_unspecified_model: selected === "3p",
+          used_ratio: 0.2,
+          window_seconds: 18_000,
+          resets_at: future,
+          cooldown_until: null,
+        },
+        {
+          id: "gemini-5h",
+          label: "5-hour",
+          applies_to_models: ["gemini-3.1-pro-high"],
+          applies_to_model_prefixes: ["gemini-"],
+          applies_to_unspecified_model: selected === "gemini",
+          used_ratio: 0,
+          window_seconds: 18_000,
+          resets_at: null,
+          cooldown_until: null,
+        },
+      ],
+    });
+    const thirdPartyCooldown = (subjectId: string): QuotaSnapshot => ({
+      subject: {
+        harness: "agy",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: subjectId,
+      },
+      source: "agy_rate_limit",
+      observed_at: "2026-08-18T00:00:30Z",
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "cooldown:model:claude-opus-4-6-thinking,gpt-oss-120b-medium",
+          label: "Cooldown",
+          applies_to_models: ["claude-opus-4-6-thinking", "gpt-oss-120b-medium"],
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: future,
+          cooldown_until: future,
+        },
+      ],
+    });
+    const snapshots = [
+      usageWithSelected("claude-default", "3p"),
+      thirdPartyCooldown("claude-default"),
+      usageWithSelected("gemini-default", "gemini"),
+      thirdPartyCooldown("gemini-default"),
+    ];
+    // Unspecified model (`model: null`): claude-default is exhausted; gemini-default stays selectable!
+    const unspecified = rankAccountPool({
+      ...baseArgs,
+      harnessId: "agy",
+      model: null,
+      registry: [agyRow("claude-default"), agyRow("gemini-default")],
+      snapshots,
+      readyProfileIds: new Set(["claude-default", "gemini-default"]),
+    });
+    expect(unspecified.map((c) => [c.profile.profile_id, c.verdict.kind])).toEqual([
+      ["gemini-default", "fresh_headroom"],
+      ["claude-default", "exhausted"],
+    ]);
+    // Explicit Gemini: claude-default is STILL selectable for Gemini!
+    const explicitGemini = rankAccountPool({
+      ...baseArgs,
+      harnessId: "agy",
+      model: "gemini-4-carbon-high",
+      registry: [agyRow("claude-default")],
+      snapshots,
+      readyProfileIds: new Set(["claude-default"]),
+    });
+    expect(explicitGemini[0]?.verdict).toEqual({ kind: "fresh_headroom", headroom: 1 });
+  });
+});

@@ -37,13 +37,35 @@ export function credentialMutationWindowOpenFor(job: WindowFacts): boolean {
 }
 
 /** The daemon's projection for `credentialMutationWindowOpen` (core): any job of
- * `harness` (every harness when undefined) with an open window. The store scan
- * throws while the setup journal requires recovery. */
-export function open(store: Pick<SetupJobStorePort, "some">, harness?: string): boolean {
-  return store.some(
-    (job) =>
-      (harness === undefined || job.harness === harness) && credentialMutationWindowOpenFor(job),
-  );
+ * `harness` (every harness when undefined) whose open window can mutate
+ * `profileId` (every profile when undefined/null, or OS-user-scoped Windows AGY).
+ * The store scan throws while the setup journal requires recovery. */
+export function open(
+  store: Pick<SetupJobStorePort, "some">,
+  harness?: string,
+  profileId?: string | null,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return store.some((job) => {
+    if (harness !== undefined && job.harness !== harness) return false;
+    if (!credentialMutationWindowOpenFor(job)) return false;
+    if (profileId === undefined || profileId === null) return true;
+    if (job.profileId == null) return true;
+    if (job.harness === "agy" && platform === "win32") return true;
+    return job.profileId === profileId;
+  });
+}
+
+export type CredentialStateChangeCallback = (
+  harness: ControlHarnessSetupHarness,
+  profileId: string | null,
+) => void;
+
+export function mutationOpen(
+  store: Pick<SetupJobStorePort, "some">,
+  platform: NodeJS.Platform = process.platform,
+): (harness?: string, profileId?: string | null) => boolean {
+  return (harness, profileId) => open(store, harness, profileId, platform);
 }
 
 /**
@@ -55,7 +77,7 @@ export function open(store: Pick<SetupJobStorePort, "some">, harness?: string): 
  */
 export function observedUpdate(
   store: Pick<SetupJobStorePort, "status" | "update">,
-  options: { onCredentialStateMayHaveChanged?: (harness: ControlHarnessSetupHarness) => void },
+  options: { onCredentialStateMayHaveChanged?: CredentialStateChangeCallback },
   log: (jobId: string, line: string) => void,
 ): SetupJobStorePort["update"] {
   return (jobId, patch, idempotency) => {
@@ -67,7 +89,7 @@ export function observedUpdate(
       credentialMutationWindowOpenFor(before) !== credentialMutationWindowOpenFor(after)
     ) {
       try {
-        onChange(after.harness);
+        onChange(after.harness, after.profileId ?? null);
       } catch (error) {
         log(
           jobId,

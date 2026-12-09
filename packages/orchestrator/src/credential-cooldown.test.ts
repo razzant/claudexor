@@ -385,6 +385,142 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
     ];
     expect(profileQuotaBlock(governing, "cursor", "a", "local_session", null)).not.toBeNull();
   });
+
+  it("recognizes scope-qualified reopening_unknown cooldowns alongside unscoped ones (#819)", () => {
+    const scopedId = `${REOPENING_UNKNOWN_COOLDOWN_ID}:model:claude-opus-4-6-thinking`;
+    const onlyThirdParty = cooldownSnapshot("a", {
+      id: scopedId,
+      applies_to_models: ["claude-opus-4-6-thinking"],
+      applies_to_model_prefixes: ["claude-", "gpt-"],
+      resets_at: null,
+      cooldown_until: FUTURE,
+    });
+    expect(
+      profileQuotaBlock([onlyThirdParty], "cursor", "a", "local_session", "claude-opus-5-5-high"),
+    ).toMatchObject({
+      blocked: true,
+      constraint_id: scopedId,
+      resets_at: null,
+      reopening: "unknown",
+      recheck_at: FUTURE,
+    });
+    expect(
+      profileQuotaBlock([onlyThirdParty], "cursor", "a", "local_session", "gemini-4-carbon-high"),
+    ).toBeNull();
+  });
+
+  it("inherits same-subject unspecified-model scope from raw primary snapshots without scanning unrelated profiles", () => {
+    const primary = (
+      profileId: string,
+      route: "vendor_native" | "managed_api_key" = "vendor_native",
+    ): QuotaSnapshot => ({
+      subject: {
+        harness: "agy",
+        credential_route: route,
+        plan_label: null,
+        subject_id: profileId,
+      },
+      source: "agy_command_usage",
+      observed_at: "2026-10-12T10:00:00.000Z",
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "3p-5h",
+          label: "5-hour",
+          applies_to_models: ["claude-opus-4-6-thinking", "gpt-oss-120b-medium"],
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          applies_to_unspecified_model: true,
+          used_ratio: 0.2,
+          window_seconds: 18_000,
+          resets_at: FUTURE,
+          cooldown_until: null,
+        },
+        {
+          id: "gemini-5h",
+          label: "5-hour",
+          applies_to_models: ["gemini-3.1-pro-high"],
+          applies_to_model_prefixes: ["gemini-"],
+          applies_to_unspecified_model: false,
+          used_ratio: 0,
+          window_seconds: 18_000,
+          resets_at: null,
+          cooldown_until: null,
+        },
+      ],
+    });
+    const reactive = (
+      profileId: string,
+      route: "vendor_native" | "managed_api_key" = "vendor_native",
+    ): QuotaSnapshot => ({
+      subject: {
+        harness: "agy",
+        credential_route: route,
+        plan_label: null,
+        subject_id: profileId,
+      },
+      source: "agy_rate_limit",
+      observed_at: "2026-10-12T10:01:00.000Z",
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "cooldown:prefix:claude-,gpt-",
+          label: "Cooldown",
+          applies_to_models: ["claude-opus-4-6-thinking", "gpt-oss-120b-medium"],
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: FUTURE,
+          cooldown_until: FUTURE,
+        },
+      ],
+    });
+
+    // Same-subject / same-route raw snapshots inherit unspecified-model scope;
+    // explicit non-matching model (Gemini) stays available, and another subject/route never bleeds.
+    const raw = [primary("a", "vendor_native"), reactive("a", "vendor_native"), reactive("b")];
+    expect(profileQuotaBlock(raw, "agy", "a", "local_session", null)).toMatchObject({
+      blocked: true,
+      constraint_id: "cooldown:prefix:claude-,gpt-",
+      resets_at: FUTURE,
+      kind: "cooldown",
+    });
+    expect(profileQuotaBlock(raw, "agy", "a", "local_session", "gemini-4-carbon-high")).toBeNull();
+    expect(profileQuotaBlock(raw, "agy", "b", "local_session", null)).toBeNull();
+    // Different credential route on the same profile_id must not bleed when subjectRoute is null.
+    const crossRoute = [primary("a", "vendor_native"), reactive("a", "managed_api_key")];
+    expect(profileQuotaBlock(crossRoute, "agy", "a", null, null)).toBeNull();
+
+    // Linear scan check across a 64-profile pool (128 snapshots): calling profileQuotaBlock
+    // for every profile must never touch unrelated profiles' constraints (O(N), not O(N^2)).
+    let constraintReads = 0;
+    const instrument = (snapshot: QuotaSnapshot): QuotaSnapshot => {
+      const constraints = snapshot.constraints;
+      return Object.defineProperty({ ...snapshot }, "constraints", {
+        enumerable: true,
+        get() {
+          constraintReads += 1;
+          return constraints;
+        },
+      });
+    };
+    const pool = Array.from({ length: 64 }, (_, i) => `p-${i}`);
+    const snapshots = pool.flatMap((id) => [instrument(primary(id)), instrument(reactive(id))]);
+
+    constraintReads = 0;
+    for (const id of pool) {
+      expect(
+        profileQuotaBlock(snapshots, "agy", id, "local_session", "gemini-4-carbon-high"),
+      ).toBeNull();
+    }
+    expect(constraintReads).toBe(128);
+
+    constraintReads = 0;
+    for (const id of pool) {
+      expect(profileQuotaBlock(snapshots, "agy", id, "local_session", null)?.blocked).toBe(true);
+    }
+    // Each profile reads its own primary + reactive constraints (never the other 63 profiles).
+    expect(constraintReads).toBeLessThanOrEqual(400);
+  });
 });
 
 describe("A4 wiring: rotation and preflight see observed live blocks", () => {

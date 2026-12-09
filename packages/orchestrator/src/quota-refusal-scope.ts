@@ -6,7 +6,13 @@ import {
   type QuotaRequestKind,
 } from "@claudexor/schema";
 import type { QuotaBlock } from "./credential-cooldown.js";
-import type { HeadroomBreach } from "./credential-profile-rotation.js";
+import {
+  effectiveLimitAction,
+  limitSubjectRoute,
+  type HeadroomBreach,
+  type ProfilePolicy,
+} from "./credential-profile-rotation.js";
+import type { CredentialProfile } from "@claudexor/schema";
 
 /**
  * Why quota admission refused an account. A provider block (spent window with
@@ -64,58 +70,96 @@ function pinnedUsageRefusal(message: string, quotaRefusal: QuotaRefusal | null):
   });
 }
 
+type StoppedLimitEvidence = {
+  resetsAt: string | null;
+  constraintId?: string | null;
+  reopening?: "unknown" | null;
+} | null;
+
+function stoppedTypedLimit(
+  profileId: string,
+  harnessId: string,
+  limit: StoppedLimitEvidence,
+  stopDetail: { unknown: string; dated: string },
+  afterProgress = false,
+): QuotaRefusalError {
+  const after = afterProgress ? " after progress" : "";
+  const quotaRefusal: QuotaRefusal = {
+    basis: "provider_cooldown",
+    constraintId: limit?.constraintId ?? null,
+    usedRatio: null,
+    threshold: null,
+  };
+  if (limit?.reopening === "unknown") {
+    return pinnedUsageRefusal(
+      `credential profile "${profileId}" (${harnessId}) was refused further usage by the vendor` +
+        `${after}, with no reopening time named${stopDetail.unknown}`,
+      quotaRefusal,
+    );
+  }
+  const resetsAt = limit?.resetsAt ?? null;
+  return Object.assign(
+    new Error(
+      `credential profile "${profileId}" (${harnessId}) hit a typed vendor limit` +
+        `${after}${stopDetail.dated}${resetsAt ? `; resets ${resetsAt}` : ""}`,
+    ),
+    {
+      code: "subscription_window_exhausted",
+      category: "harness_unavailable",
+      resetsAt,
+      quotaRefusal,
+    },
+  );
+}
+
 /** A typed provider limit observed on a pinned subject's own try (Agent, Ask or
  * Plan): a pin never rotates, so the try's own limit is the typed terminal,
  * with the window the vendor named when it named one. */
 export function pinnedTypedLimit(
   profileId: string,
   harnessId: string,
-  limit: {
-    resetsAt: string | null;
-    constraintId?: string | null;
-    reopening?: "unknown" | null;
-  } | null,
+  limit: StoppedLimitEvidence,
   afterProgress = false,
 ): QuotaRefusalError {
-  if (limit?.reopening === "unknown")
-    return pinnedUsageRefusal(
-      `credential profile "${profileId}" (${harnessId}) was refused further usage by the vendor` +
-        `${afterProgress ? " after progress" : ""}, with no reopening time named; a pinned account never rotates`,
-      {
-        basis: "provider_cooldown",
-        constraintId: limit.constraintId ?? null,
-        usedRatio: null,
-        threshold: null,
-      },
-    );
-  const resetsAt = limit?.resetsAt ?? null;
-  return Object.assign(
-    new Error(
-      `credential profile "${profileId}" (${harnessId}) hit a typed vendor limit` +
-        `${afterProgress ? " after progress" : ""} and a pinned account never rotates` +
-        `${resetsAt ? `; resets ${resetsAt}` : ""}`,
-    ),
-    {
-      code: "subscription_window_exhausted",
-      category: "harness_unavailable",
-      resetsAt,
-      quotaRefusal: {
-        basis: "provider_cooldown" as const,
-        constraintId: limit?.constraintId ?? null,
-        usedRatio: null,
-        threshold: null,
-      },
-    },
+  return stoppedTypedLimit(
+    profileId,
+    harnessId,
+    limit,
+    { unknown: "; a pinned account never rotates", dated: " and a pinned account never rotates" },
+    afterProgress,
+  );
+}
+
+/** A typed provider limit stopped by `limit_action: fail | ask` (before or
+ * after progress): no rotation and no futile same-profile replay, with the
+ * vendor's reset instant preserved machine-readably on both failure and
+ * resumable records. */
+export function policyStoppedTypedLimit(
+  profileId: string,
+  harnessId: string,
+  limit: StoppedLimitEvidence,
+  limitAction: "fail" | "ask",
+  afterProgress = false,
+): QuotaRefusalError {
+  const note = ` (stopped by limit_action=${limitAction})`;
+  return stoppedTypedLimit(
+    profileId,
+    harnessId,
+    limit,
+    { unknown: note, dated: note },
+    afterProgress,
   );
 }
 
 /** A later event that retires a pending typed limit as the explanation of a
  * try's end: the adapter's typed native API failure (`api_error_status`) with a
- * status other than 429 is the vendor's own non-quota terminal (authentication,
- * billing, invalid request, server error). A 429, an untyped error, limit prose
- * and a crash keep the limit; a limit observed afterwards re-arms it. */
+ * status other than 429 or a typed `request_refusal` is the vendor's own
+ * non-quota terminal (authentication, billing, invalid request, server error).
+ * A 429, an untyped error, limit prose and a crash keep the limit; a limit
+ * observed afterwards re-arms it. */
 export function endsPendingLimit(ev: HarnessEvent): boolean {
   if (ev.type !== "error" || ev.rate_limit) return false;
+  if (ev.request_refusal) return true;
   const status = ev.payload?.["api_error_status"];
   return Number.isInteger(status) && status !== 429;
 }
@@ -221,4 +265,53 @@ export function quotaRefusalWithScope(
     },
   });
   return typed;
+}
+
+/** Build a scoped typed limit terminal when a strict pin or (`policyTerminal`)
+ * `limit_action: fail | ask` stops the try; `error: null` is a stop with no
+ * typed terminal (the harness keeps its plain break); null when `rotate` applies. */
+export function nonRotatingTypedLimitError(args: {
+  harness: string;
+  profile: Pick<CredentialProfile, "profile_id" | "credential_kind"> | null;
+  defaultRouteWasVendorNative?: boolean;
+  policy: Pick<ProfilePolicy, "limit_action">;
+  pinned?: boolean;
+  policyTerminal: boolean;
+  model?: string | null;
+  limit: {
+    resetsAt: string | null;
+    constraintId?: string | null;
+    reopening?: "unknown" | null;
+  } | null;
+  afterProgress: boolean;
+}): { cause: "pinned_limit" | "vendor_limit"; error: Error | null } | null {
+  const reason = args.pinned
+    ? ("pinned" as const)
+    : effectiveLimitAction(
+        args.policy,
+        limitSubjectRoute(args.profile, args.defaultRouteWasVendorNative ? "local_session" : null),
+      );
+  if (reason === "rotate") return null;
+  if (reason !== "pinned" && !args.policyTerminal) return { cause: "vendor_limit", error: null };
+  const profileId = args.profile?.profile_id ?? null;
+  const error =
+    reason === "pinned"
+      ? pinnedTypedLimit(profileId ?? "default", args.harness, args.limit, args.afterProgress)
+      : policyStoppedTypedLimit(
+          profileId ?? "default",
+          args.harness,
+          args.limit,
+          reason,
+          args.afterProgress,
+        );
+  return {
+    cause: reason === "pinned" ? "pinned_limit" : "vendor_limit",
+    error: quotaRefusalWithScope(error, {
+      harness: args.harness,
+      profileId,
+      model: args.model,
+      requestKind: "text",
+      constraintId: args.limit?.constraintId,
+    }),
+  };
 }

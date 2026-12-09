@@ -15,6 +15,7 @@ import {
   HarnessManifest,
   RunFailure,
   type HarnessEvent,
+  type QuotaSnapshot,
   type RunEvent,
 } from "@claudexor/schema";
 import { ArtifactStore } from "@claudexor/artifact-store";
@@ -132,6 +133,14 @@ async function run(
   mode: "agent" | "ask" | "plan",
   tries: unknown[][],
   successor?: { root: string; continuation: RunInput["continuation"] },
+  options?: {
+    profiles?: string[];
+    pinnedProfileId?: string;
+    limitAction?: "auto" | "rotate" | "fail" | "ask";
+    model?: string;
+    quotaSnapshots?: () => QuotaSnapshot[];
+    recentTimeout?: boolean;
+  },
 ) {
   const root = successor?.root ?? repository();
   fixture.files = tries.map((frames, index) => {
@@ -140,22 +149,26 @@ async function run(
     return file;
   });
   const configDir = process.env.CLAUDEXOR_CONFIG_DIR!;
-  const home = join(configDir, "profiles", "agy-a");
-  mkdirSync(home, { recursive: true });
+  const profileIds = options?.profiles ?? ["a"];
+  const profiles = profileIds.map((id) => {
+    const home = join(configDir, "profiles", `agy-${id}`);
+    mkdirSync(home, { recursive: true });
+    return CredentialProfile.parse({
+      profile_id: id,
+      display_name: id,
+      harness_id: "agy",
+      credential_kind: "config_dir_login",
+      isolation_locator: home,
+    });
+  });
   writeFileSync(
     join(configDir, "config.yaml"),
     JSON.stringify({
       runtime: { transient_retry: { max_retries: 2, initial_delay_ms: 1, max_delay_ms: 2 } },
-      credential_profiles: [
-        CredentialProfile.parse({
-          profile_id: "a",
-          display_name: "a",
-          harness_id: "agy",
-          credential_kind: "config_dir_login",
-          isolation_locator: home,
-        }),
-      ],
-      harnesses: { agy: { profile_policy: { limit_action: "rotate" } } },
+      credential_profiles: profiles,
+      harnesses: {
+        agy: { profile_policy: { limit_action: options?.limitAction ?? "rotate" } },
+      },
     }),
   );
   const native = createAgyAdapter({ prepareProfileKeychain: () => undefined });
@@ -190,7 +203,29 @@ async function run(
         ],
       });
     },
-    async probeCredentialProfile(profile) {
+    ...(options?.recentTimeout
+      ? {
+          recentAskReadinessMaxAgeMs: 60_000,
+          credentialProfileIdentity: async (p: CredentialProfile) => `id-${p.profile_id}`,
+        }
+      : {}),
+    async probeCredentialProfile(profile, _signal, probeOptions) {
+      if (options?.recentTimeout) {
+        if (probeOptions?.allowRecentAfterTimeout) {
+          probeOptions.onRecentAfterTimeout?.(async () => true);
+        }
+        return {
+          profile_id: profile.profile_id,
+          harness_id: "agy",
+          availability: "unknown",
+          verification: "not_run",
+          verification_source: "local_store",
+          last_verified_at: new Date().toISOString(),
+          stale: true,
+          stale_basis: "last_positive_after_timeout",
+          stale_age_ms: 1_000,
+        };
+      }
       return {
         profile_id: profile.profile_id,
         harness_id: "agy",
@@ -201,7 +236,17 @@ async function run(
       };
     },
     async models() {
-      return [];
+      return options?.model
+        ? [
+            {
+              id: options.model,
+              label: options.model,
+              context_window: null,
+              routes: [],
+              source: "live" as const,
+            },
+          ]
+        : [];
     },
   };
   const events: RunEvent[] = [];
@@ -209,13 +254,15 @@ async function run(
   const result = await new Orchestrator({
     registry: new Map([["agy", adapter]]),
     reviewers: [],
-    quotaSnapshots: () => [],
+    quotaSnapshots: options?.quotaSnapshots ?? (() => []),
   }).run({
     repoRoot: root,
     mode,
     ...(mode === "agent" ? { inPlace: true } : {}),
     prompt: "Review the fixture notes and report.",
     harnesses: ["agy"],
+    ...(options?.model ? { model: options.model } : {}),
+    ...(options?.pinnedProfileId ? { credentialProfileId: options.pinnedProfileId } : {}),
     review: false,
     web: "auto",
     ...(successor ? { continuation: successor.continuation } : {}),
@@ -241,6 +288,7 @@ async function run(
       RunFailure.parse(new ArtifactStore(result.runDir).readYaml(final("failure.yaml"))),
     completed: events.filter((e) => e.type === "harness.completed"),
     prompts: fixture.spawns.map((spawn) => spawn.spec.prompt),
+    profiles: fixture.spawns.map((spawn) => spawn.spec.credential_profile?.profile_id ?? null),
     conversations: fixture.spawns.map((spawn) => {
       const at = spawn.args.indexOf("--conversation");
       return at < 0 ? null : spawn.args[at + 1];
@@ -292,14 +340,31 @@ describe("AGY failed terminal after streamed text (actual consumer boundary)", (
         ],
       });
       // With the fixture's sole profile and the existing rotate policy, the
-      // typed refusal ends at the rotation boundary. The important contract is
-      // that no native continuation is started and the reset remains unknown.
-      expect(out.terminal?.payload["resumable"]).toMatchObject({
-        cause: "pool_exhausted",
-        resetsAt: null,
-      });
+      // typed refusal ends at the rotation boundary without starting a native
+      // continuation, carrying the derived absolute reset instant (#819).
+      const resumable = out.terminal?.payload["resumable"] as {
+        cause?: string;
+        resetsAt?: string | null;
+      };
+      expect(resumable).toMatchObject({ cause: "pool_exhausted" });
+      expect(typeof resumable?.resetsAt).toBe("string");
+      expect(Date.parse(resumable!.resetsAt!)).toBeGreaterThan(Date.now() + 68 * 3600_000);
     },
   );
+
+  it("ask: durationless individual-quota refusal preserves unknown reopening (resetsAt: null)", async () => {
+    const undated = "Individual quota reached. Please upgrade your subscription.";
+    const out = await run("ask", [
+      [init("conv-1"), ...viewTool(1), ...fragments(FIRST), failedResult("ERROR", undated)],
+      [init("conv-1"), succeededResult("must not retry")],
+    ]);
+    expect(fixture.spawns).toHaveLength(1);
+    expect(out.conversations).toEqual([null]);
+    expect(out.terminal?.payload["resumable"]).toMatchObject({
+      cause: "pool_exhausted",
+      resetsAt: null,
+    });
+  });
 
   it.each(["agent", "ask"] as const)(
     "%s: native continuations keep each try's exact text as evidence, never as a final",
@@ -706,5 +771,408 @@ describe("AGY's explicit not-retryable record (stderr `AGY_ERROR`, exit 3)", () 
     ]);
     expect(out.conversations).toEqual([null, "conv-1"]);
     expect(out.result.lifecycle).toBe("succeeded");
+  });
+});
+
+describe("AGY third-party quota rotation, pinned refusal, limit_action, and cross-run cooldown (#819)", () => {
+  const THIRD_PARTY_5H =
+    "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h44m33s. (response may be truncated)";
+  const THIRD_PARTY_UNDATED = "Third-party quota reached. Please switch to Gemini models.";
+  const agyError = (fields: Record<string, unknown>) => ({
+    __stderr: `AGY_ERROR: ${JSON.stringify(fields)}`,
+  });
+  const answer =
+    'Done on second profile.\n\n```json\n{"work_report":{"state":"completed","required_inputs":[]}}\n```';
+
+  it.each([
+    ["auto", true],
+    ["rotate", true],
+    ["rotate", false],
+  ] as const)(
+    "unpinned limit_action=%s (AGY_ERROR retryable=%s): rotates a -> b via afterLimit after progress instead of replaying conv-1",
+    async (limitAction, retryable) => {
+      const out = await run(
+        "ask",
+        [
+          [
+            init("conv-1"),
+            ...viewTool(1),
+            ...fragments(FIRST),
+            failedResult("ERROR", THIRD_PARTY_5H),
+            agyError({
+              short_error: `RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY_5H}`,
+              status: "RESOURCE_EXHAUSTED",
+              error_code: 429,
+              retryable,
+              error_id: "fx-3p-rotate",
+            }),
+            { __exit: 3 },
+          ],
+          [init("conv-2"), succeededResult(answer)],
+        ],
+        undefined,
+        { profiles: ["a", "b"], limitAction, model: "claude-opus-5-5-high" },
+      );
+      expect(out.result.lifecycle).toBe("succeeded");
+      expect(out.profiles).toEqual(["a", "b"]);
+      // Must NOT resume conv-1 on profile a via backoffOnly/afterTransport.
+      expect(out.conversations).toEqual([null, null]);
+      expect(out.receipts[0]).toMatchObject({ cause: "vendor_limit", carrier: "packet" });
+      expect(out.read("answer.md")).toContain("Done on second profile.");
+    },
+  );
+
+  it("pinned profile after progress fails with typed subscription_window_exhausted and derived resetsAt (no rotation, no conv-1 replay)", async () => {
+    const out = await run(
+      "ask",
+      [
+        [
+          init("conv-1"),
+          ...viewTool(1),
+          ...fragments(FIRST),
+          failedResult("ERROR", THIRD_PARTY_5H),
+          agyError({
+            short_error: `RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY_5H}`,
+            retryable: false,
+          }),
+          { __exit: 3 },
+        ],
+        [init("conv-2"), succeededResult("must never run")],
+      ],
+      undefined,
+      {
+        profiles: ["a", "b"],
+        pinnedProfileId: "a",
+        limitAction: "rotate",
+        model: "claude-opus-5-5-high",
+      },
+    );
+    expect(out.result.lifecycle).toBe("failed");
+    expect(out.profiles).toEqual(["a"]);
+    expect(out.conversations).toEqual([null]);
+    expect(out.failure().code).toBe("subscription_window_exhausted");
+    const resumable = out.terminal?.payload["resumable"] as {
+      cause?: string;
+      resetsAt?: string | null;
+    };
+    expect(resumable?.cause).toBe("pinned_limit");
+    expect(typeof resumable?.resetsAt).toBe("string");
+    expect(Date.parse(resumable!.resetsAt!)).toBeGreaterThan(Date.now() + 3 * 3600_000);
+  });
+
+  it.each(["fail", "ask"] as const)(
+    "unpinned limit_action=%s after progress stops with vendor_limit and preserves resetsAt in both resumable and failure.yaml",
+    async (limitAction) => {
+      const out = await run(
+        "ask",
+        [
+          [
+            init("conv-1"),
+            ...viewTool(1),
+            ...fragments(FIRST),
+            failedResult("ERROR", THIRD_PARTY_5H),
+            { __exit: 3 },
+          ],
+          [init("conv-2"), succeededResult("must never run")],
+        ],
+        undefined,
+        { profiles: ["a", "b"], limitAction, model: "claude-opus-5-5-high" },
+      );
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.profiles).toEqual(["a"]);
+      expect(out.conversations).toEqual([null]);
+      const resumable = out.terminal?.payload["resumable"] as {
+        cause?: string;
+        resetsAt?: string | null;
+      };
+      expect(resumable?.cause).toBe("vendor_limit");
+      expect(typeof resumable?.resetsAt).toBe("string");
+      const failure = out.failure();
+      expect(failure.code).toBe("subscription_window_exhausted");
+      expect(failure.category).toBe("harness_unavailable");
+      expect(failure.resetsAt).toBe(resumable.resetsAt);
+      expect(failure.poolAttempts[0]).toMatchObject({
+        profileId: "a",
+        category: "rate_limited",
+        vendorFailure: { source: "agy_result" },
+      });
+    },
+  );
+
+  it.each(["fail", "ask"] as const)(
+    "unpinned limit_action=%s BEFORE progress stops on one try with typed resetsAt in failure.yaml (no same-profile retries)",
+    async (limitAction) => {
+      const out = await run(
+        "ask",
+        [
+          [init("conv-1"), failedResult("ERROR", THIRD_PARTY_5H), { __exit: 3 }],
+          [init("conv-2"), succeededResult("must never run")],
+        ],
+        undefined,
+        { profiles: ["a", "b"], limitAction, model: "claude-opus-5-5-high" },
+      );
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.profiles).toEqual(["a"]);
+      const resumable = out.terminal?.payload["resumable"] as {
+        cause?: string;
+        resetsAt?: string | null;
+      };
+      expect(resumable?.cause).toBe("vendor_limit");
+      expect(typeof resumable?.resetsAt).toBe("string");
+      const failure = out.failure();
+      expect(failure.code).toBe("subscription_window_exhausted");
+      expect(failure.resetsAt).toBe(resumable.resetsAt);
+      expect(failure.poolAttempts[0]).toMatchObject({
+        profileId: "a",
+        category: "rate_limited",
+        vendorFailure: { source: "agy_result" },
+      });
+    },
+  );
+
+  it("stderr-only AGY 429 exit 3 preserves rate_limited category and vendorFailure in poolAttempts and failure.yaml", async () => {
+    const out = await run(
+      "ask",
+      [
+        [
+          agyError({
+            short_error: `RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY_5H}`,
+            status: "RESOURCE_EXHAUSTED",
+            error_code: 429,
+            retryable: false,
+            error_id: "fx-stderr-only-429",
+          }),
+          { __exit: 3 },
+        ],
+      ],
+      undefined,
+      { profiles: ["a"], limitAction: "fail", model: "claude-opus-5-5-high" },
+    );
+    expect(out.result.lifecycle).toBe("failed");
+    expect(out.profiles).toEqual(["a"]);
+    const failure = out.failure();
+    expect(failure.code).toBe("subscription_window_exhausted");
+    expect(typeof failure.resetsAt).toBe("string");
+    expect(failure.vendorFailure).toMatchObject({
+      code: "RESOURCE_EXHAUSTED",
+      source: "agy_stderr",
+    });
+    expect(failure.poolAttempts[0]).toMatchObject({
+      profileId: "a",
+      category: "rate_limited",
+      vendorFailure: { code: "RESOURCE_EXHAUSTED", source: "agy_stderr" },
+    });
+  });
+
+  it("exhausted 2-profile pool fails with credential_pool_exhausted and derived resetsAt", async () => {
+    const out = await run(
+      "ask",
+      [
+        [
+          init("conv-1"),
+          ...viewTool(1),
+          ...fragments(FIRST),
+          failedResult("ERROR", THIRD_PARTY_5H),
+          { __exit: 3 },
+        ],
+        [init("conv-2"), failedResult("ERROR", THIRD_PARTY_5H), { __exit: 3 }],
+      ],
+      undefined,
+      { profiles: ["a", "b"], limitAction: "rotate", model: "claude-opus-5-5-high" },
+    );
+    expect(out.result.lifecycle).toBe("failed");
+    expect(out.profiles).toEqual(["a", "b"]);
+    expect(out.failure().code).toBe("credential_pool_exhausted");
+    const resumable = out.terminal?.payload["resumable"] as {
+      cause?: string;
+      resetsAt?: string | null;
+    };
+    expect(resumable?.cause).toBe("pool_exhausted");
+    expect(typeof resumable?.resetsAt).toBe("string");
+  });
+
+  it("durationless third-party refusal rotates unpinned pool and stays undated when exhausted", async () => {
+    const rotated = await run(
+      "ask",
+      [
+        [
+          init("conv-1"),
+          ...viewTool(1),
+          ...fragments(FIRST),
+          failedResult("ERROR", THIRD_PARTY_UNDATED),
+          { __exit: 3 },
+        ],
+        [init("conv-2"), succeededResult(answer)],
+      ],
+      undefined,
+      { profiles: ["a", "b"], limitAction: "rotate", model: "claude-opus-5-5-high" },
+    );
+    expect(rotated.result.lifecycle).toBe("succeeded");
+    expect(rotated.profiles).toEqual(["a", "b"]);
+
+    fixture.spawns.length = 0;
+    const exhausted = await run(
+      "ask",
+      [
+        [
+          init("conv-1"),
+          ...viewTool(1),
+          ...fragments(FIRST),
+          failedResult("ERROR", THIRD_PARTY_UNDATED),
+          { __exit: 3 },
+        ],
+      ],
+      undefined,
+      { profiles: ["a"], limitAction: "rotate", model: "claude-opus-5-5-high" },
+    );
+    expect(exhausted.result.lifecycle).toBe("failed");
+    expect(exhausted.terminal?.payload["resumable"]).toMatchObject({
+      cause: "pool_exhausted",
+      resetsAt: null,
+    });
+  });
+
+  it("cross-run agy_rate_limit cooldown skips cooled profile a for Claude while keeping a available for Gemini", async () => {
+    const nowIsoStr = new Date().toISOString();
+    const resetsAt = new Date(Date.now() + 3 * 3600_000).toISOString();
+    const cooldown: QuotaSnapshot = {
+      subject: {
+        harness: "agy",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: "a",
+      },
+      source: "agy_rate_limit",
+      observed_at: nowIsoStr,
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "cooldown:model:claude-opus-4-6-thinking,claude-sonnet-4-6,gpt-oss-120b-medium",
+          label: "Cooldown",
+          applies_to_models: [
+            "claude-opus-4-6-thinking",
+            "claude-sonnet-4-6",
+            "gpt-oss-120b-medium",
+          ],
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: resetsAt,
+          cooldown_until: resetsAt,
+        },
+      ],
+    };
+
+    const claudeRun = await run("ask", [[init("conv-b"), succeededResult(answer)]], undefined, {
+      profiles: ["a", "b"],
+      limitAction: "rotate",
+      model: "claude-opus-5-5-high",
+      quotaSnapshots: () => [cooldown],
+    });
+    expect(claudeRun.result.lifecycle).toBe("succeeded");
+    expect(claudeRun.profiles).toEqual(["b"]);
+
+    fixture.spawns.length = 0;
+    const geminiRun = await run("ask", [[init("conv-a"), succeededResult(answer)]], undefined, {
+      profiles: ["a", "b"],
+      limitAction: "rotate",
+      model: "gemini-4-carbon-high",
+      quotaSnapshots: () => [cooldown],
+    });
+    expect(geminiRun.result.lifecycle).toBe("succeeded");
+    expect(geminiRun.profiles).toEqual(["a"]);
+  });
+
+  it("strict pin BEFORE progress with a healthy sibling reports pinned_limit and retains vendor reset", async () => {
+    const out = await run(
+      "ask",
+      [
+        [init("conv-1"), failedResult("ERROR", THIRD_PARTY_5H), { __exit: 3 }],
+        [init("conv-2"), succeededResult("must never rotate to b")],
+      ],
+      undefined,
+      {
+        profiles: ["a", "b"],
+        pinnedProfileId: "a",
+        limitAction: "rotate",
+        model: "claude-opus-5-5-high",
+      },
+    );
+    expect(out.result.lifecycle).toBe("failed");
+    expect(out.profiles).toEqual(["a"]);
+    const failure = out.failure();
+    expect(failure.code).toBe("subscription_window_exhausted");
+    expect(typeof failure.resetsAt).toBe("string");
+    expect(out.terminal?.payload["resumable"]).toMatchObject({
+      cause: "pinned_limit",
+      resetsAt: failure.resetsAt,
+    });
+  });
+
+  it("unpinned solo AGY Plan under limit_action=fail records subscription_window_exhausted with resetsAt (rotate keeps harness_error)", async () => {
+    const failPlan = await run(
+      "plan",
+      [[init("conv-1"), failedResult("ERROR", THIRD_PARTY_5H), { __exit: 3 }]],
+      undefined,
+      { profiles: ["a"], limitAction: "fail", model: "claude-opus-5-5-high" },
+    );
+    expect(failPlan.result.lifecycle).toBe("failed");
+    expect(failPlan.profiles).toEqual(["a"]);
+    const failRecord = failPlan.failure();
+    expect(failRecord.category).toBe("harness_unavailable");
+    expect(failRecord.code).toBe("subscription_window_exhausted");
+    expect(typeof failRecord.resetsAt).toBe("string");
+
+    fixture.spawns.length = 0;
+    const rotatePlan = await run(
+      "plan",
+      [[init("conv-1"), failedResult("ERROR", THIRD_PARTY_5H), { __exit: 3 }]],
+      undefined,
+      { profiles: ["a"], limitAction: "rotate", model: "claude-opus-5-5-high" },
+    );
+    expect(rotatePlan.result.lifecycle).toBe("failed");
+    expect(rotatePlan.failure().category).toBe("harness_error");
+  });
+
+  it("single-native-try AGY Ask after readiness timeout preserves subscription_window_exhausted and resetsAt under limit_action=fail while keeping 1 dispatch", async () => {
+    const failAsk = await run(
+      "ask",
+      [
+        [init("conv-1"), failedResult("ERROR", THIRD_PARTY_5H), { __exit: 3 }],
+        [init("conv-2"), succeededResult("must never dispatch a second try")],
+      ],
+      undefined,
+      {
+        profiles: ["a", "b"],
+        limitAction: "fail",
+        model: "claude-opus-5-5-high",
+        recentTimeout: true,
+      },
+    );
+    expect(failAsk.result.lifecycle).toBe("failed");
+    expect(failAsk.profiles).toEqual(["a"]);
+    const failRecord = failAsk.failure();
+    expect(failRecord.category).toBe("harness_unavailable");
+    expect(failRecord.code).toBe("subscription_window_exhausted");
+    expect(typeof failRecord.resetsAt).toBe("string");
+
+    // Positive control: under rotate, single-native-try still enforces the 1-dispatch bound.
+    fixture.spawns.length = 0;
+    const rotateAsk = await run(
+      "ask",
+      [
+        [init("conv-1"), failedResult("ERROR", THIRD_PARTY_5H), { __exit: 3 }],
+        [init("conv-2"), succeededResult("must never rotate on singleNativeTry")],
+      ],
+      undefined,
+      {
+        profiles: ["a", "b"],
+        limitAction: "rotate",
+        model: "claude-opus-5-5-high",
+        recentTimeout: true,
+      },
+    );
+    expect(rotateAsk.result.lifecycle).toBe("failed");
+    expect(rotateAsk.profiles).toEqual(["a"]);
   });
 });

@@ -24,6 +24,7 @@ import {
   QuotaWindowSupersession,
   REACTIVE_COOLDOWN_SOURCE,
   quotaSourceTraits,
+  withInheritedUnspecifiedModelScope,
   type CredentialRoute,
   type QuotaAbsence,
   type QuotaSnapshot,
@@ -32,10 +33,17 @@ import {
 import {
   quotaSnapshotRecords,
   reconcileQuotaSnapshot,
-  reactiveCooldownSnapshot,
+  retireReactiveCooldowns,
   sameQuotaEvidence,
   snapshotKey,
+  type ReactiveCooldownReplacementScope,
 } from "./quota-registry-support.js";
+import {
+  applyQuotaSnapshot,
+  applyQuotaWindowSupersession,
+  mergeSubjectReactiveCooldown,
+  quotaEventSnapshot,
+} from "./quota-reactive-cooldown.js";
 import {
   buildRefresherLanes,
   derivePollPacedRows,
@@ -56,9 +64,9 @@ import { QuotaRefreshCoordinator } from "./quota-refresh-coordinator.js";
 import { quotaSubjectIdentity } from "./quota-refresh-demand.js";
 
 import {
-  resourceKey,
   applyResourceObservation,
   recordAccountResourceObservation,
+  removeQuotaSubject,
   resourceSnapshots,
   resourceQuotaSnapshots,
   quotaFreshnessRead,
@@ -76,6 +84,7 @@ export class QuotaRegistry {
   private readonly resources = new Map<string, AccountResourceSnapshot>();
   private refreshSerial = 0;
   private readonly snapshots = new Map<string, QuotaSnapshot>();
+  private readonly cooldownObservedAt = new Map<string, Map<string, number>>();
   private readonly supersededWindows = new Map<string, QuotaWindowSupersession>();
   /** Ephemeral typed-absence state, recomputed each refresh/poll cycle — NOT
    * journaled: an absence is a live derivation of "who reported nothing this
@@ -134,7 +143,7 @@ export class QuotaRegistry {
 
   /** Admission read: windows age individually at the deciding reader (quotaWindowFreshness). */
   readAdmission(now = this.now().getTime()) {
-    return { snapshots: this.activeSnapshots(now, true) };
+    return { snapshots: withInheritedUnspecifiedModelScope(this.activeSnapshots(now, true)) };
   }
 
   /** Opt-in display read, never used for routing, demand, or journal signatures. */
@@ -300,7 +309,7 @@ export class QuotaRegistry {
       response,
       quotaEventCursor,
       resources,
-      admission: { snapshots: this.activeSnapshots(now, true) },
+      admission: this.readAdmission(now),
       scopeVendor: scope?.vendor ?? null,
       target,
       serial,
@@ -380,14 +389,15 @@ export class QuotaRegistry {
     return rows.concat(derivePollPacedRows(lanes, subjects, rows, freshCovered, now));
   }
 
-  /** Credential or routability state changed (login/profile/native/settings):
-   * drop the credential-demand backoff so the next poll observes the new
-   * subject universe instead of waiting out up to 15 minutes of old-state
-   * pacing. Each lane's vendor rate-limit floor deliberately survives — a
-   * login does not un-rate-limit the vendor endpoint. */
-  noteCredentialChange(): void {
+  /** Credential/routability change: drop demand backoff and, when scoped to a
+   * replaced binding, durably retire its reactive cooldowns. */
+  noteCredentialChange(replacementScope?: ReactiveCooldownReplacementScope): void {
     this.refreshCoordinator.retireCredentialGeneration();
     for (const lane of this.refresherLanes.lanes) lane.pacer.noteCredentialChange();
+    if (!replacementScope) return;
+    const at = this.now().toISOString();
+    if (retireReactiveCooldowns(this.journal, this.quotaState(), replacementScope, at))
+      this.appendProjectionMarker("direct_mutation", at);
   }
 
   /** Background official-source refresh for per-subject primary demand. One
@@ -423,7 +433,6 @@ export class QuotaRegistry {
   ingest(harnessId: string, value: unknown): void {
     const event = HarnessEvent.safeParse(value);
     if (!event.success) return;
-    const quota = event.data.quota;
     const credentialRoute = event.data.credential_route;
     if (
       event.data.account_usage &&
@@ -441,25 +450,10 @@ export class QuotaRegistry {
       });
       this.appendProjectionMarker("direct_mutation", this.now().toISOString());
     }
-    if (quota && credentialRoute) {
-      this.upsert({
-        subject: {
-          harness: harnessId,
-          credential_route: credentialRoute,
-          plan_label: quota.plan_label,
-          // Reconcile the subject with the event's Claudexor profile stamp
-          // (round-17 #2): a profiled run's quota must never register as the
-          // engine-default subject just because the vendor record carries no
-          // subject of its own. The profile stamp is the binding key used for
-          // routing and quota attribution, not a claim about physical custody.
-          subject_id: event.data.credential_profile_id ?? quota.subject_id ?? null,
-        },
-        constraints: quota.constraints,
-        source: quota.source,
-        observed_at: event.data.ts,
-        freshness: "fresh",
-      });
-    }
+    const eventSnapshot = credentialRoute
+      ? quotaEventSnapshot(harnessId, credentialRoute, event.data)
+      : null;
+    if (eventSnapshot) this.upsert(eventSnapshot);
     if (event.data.rate_limit && credentialRoute && harnessId in REACTIVE_COOLDOWN_SOURCE) {
       this.upsertCooldown(harnessId, credentialRoute, event.data);
     }
@@ -477,7 +471,10 @@ export class QuotaRegistry {
     this.appendProjectionMarker("direct_mutation", this.now().toISOString());
   }
 
-  private recordUpsert(value: QuotaSnapshot): void {
+  private recordUpsert(
+    value: QuotaSnapshot,
+    incomingConstraintObservedAt?: ReadonlyMap<string, number>,
+  ): void {
     const valueSnapshot = QuotaSnapshotSchema.parse(value);
     const key = snapshotKey(valueSnapshot);
     const cutoff = this.supersededWindows.get(key);
@@ -488,9 +485,11 @@ export class QuotaRegistry {
       valueSnapshot,
       [...this.snapshots.values()],
       this.now(),
+      this.cooldownObservedAt,
+      incomingConstraintObservedAt,
     );
     if (!reconciled && current && sameQuotaEvidence(current, snapshot)) {
-      this.apply(snapshot);
+      this.apply(snapshot, incomingConstraintObservedAt);
       return;
     }
     const records = [
@@ -499,7 +498,9 @@ export class QuotaRegistry {
     ];
     if (records.length === 1) this.journal.append(records[0]!.type, records[0]!.payload);
     else this.journal.appendBatch(records);
-    for (const update of updates) this.apply(update);
+    for (const update of updates) {
+      this.apply(update, snapshotKey(update) === key ? incomingConstraintObservedAt : undefined);
+    }
     for (const supersession of supersessions) this.applyWindowSupersession(supersession);
   }
 
@@ -553,45 +554,44 @@ export class QuotaRegistry {
     credentialRoute: CredentialRoute,
     event: ReturnType<typeof HarnessEvent.parse>,
   ): void {
-    const source = REACTIVE_COOLDOWN_SOURCE[harness] ?? "codex_rollout";
-    const current = this.snapshots.values();
-    this.upsert(
-      reactiveCooldownSnapshot({ harness, credentialRoute, event, source, current }, this.now()),
+    const merged = mergeSubjectReactiveCooldown(
+      harness,
+      credentialRoute,
+      event,
+      this.snapshots,
+      this.cooldownObservedAt,
+      this.now(),
+    );
+    if (!merged.accepted) return;
+    this.recordUpsert(merged.snapshot, merged.observedAt);
+    this.appendProjectionMarker("direct_mutation", this.now().toISOString());
+  }
+
+  private apply(snapshot: QuotaSnapshot, constraintObservedAt?: ReadonlyMap<string, number>): void {
+    applyQuotaSnapshot(
+      this.snapshots,
+      this.supersededWindows,
+      this.cooldownObservedAt,
+      snapshot,
+      constraintObservedAt,
     );
   }
 
-  private apply(snapshot: QuotaSnapshot): void {
-    const key = snapshotKey(snapshot);
-    const cutoff = this.supersededWindows.get(key);
-    if (!cutoff || Date.parse(snapshot.observed_at) >= Date.parse(cutoff.observed_at))
-      this.snapshots.set(key, snapshot);
+  private applyWindowSupersession(value: QuotaWindowSupersession): void {
+    applyQuotaWindowSupersession(this.supersededWindows, this.snapshots, value);
   }
 
-  private applyWindowSupersession(value: QuotaWindowSupersession): void {
-    const current = this.supersededWindows.get(value.snapshot_id);
-    if (current && Date.parse(current.observed_at) >= Date.parse(value.observed_at)) return;
-    this.supersededWindows.set(value.snapshot_id, value);
-    const snapshot = this.snapshots.get(value.snapshot_id);
-    if (snapshot && Date.parse(snapshot.observed_at) < Date.parse(value.observed_at))
-      this.snapshots.delete(value.snapshot_id);
+  private quotaState() {
+    return {
+      resources: this.resources,
+      resourceCutoffs: this.resourceCutoffs,
+      supersededWindows: this.supersededWindows,
+      snapshots: this.snapshots,
+      cooldownObservedAt: this.cooldownObservedAt,
+    };
   }
 
   private remove(harness: string, subjectId: string | null, removeResources = true): number {
-    if (subjectId !== null && removeResources) {
-      this.resources.delete(resourceKey({ harness, profile_id: subjectId }));
-      this.resourceCutoffs.delete(resourceKey({ harness, profile_id: subjectId }));
-    }
-    for (const [key, value] of this.supersededWindows) {
-      if (value.subject.harness === harness && value.subject.subject_id === subjectId)
-        this.supersededWindows.delete(key);
-    }
-    let removed = 0;
-    for (const [key, snapshot] of this.snapshots) {
-      if (snapshot.subject.harness === harness && snapshot.subject.subject_id === subjectId) {
-        this.snapshots.delete(key);
-        removed += 1;
-      }
-    }
-    return removed;
+    return removeQuotaSubject(harness, subjectId, removeResources, this.quotaState());
   }
 }

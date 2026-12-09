@@ -12,7 +12,6 @@
 import { CONTINUITY_IDENTITY_MISMATCH_CODE, acceptedTryOutput } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
-  engineClockAbortReason,
   type ContinuityIdentityCheck,
   type HarnessEvent,
   type HarnessRunSpec,
@@ -29,18 +28,14 @@ import {
   composeContinuedTry,
   TryModels,
   continuityReceipt,
+  pinnedPreProgressLimitApplies,
   relocateCapsule,
   resumableBlock,
+  rotateAttemptProfile,
   uncertainInputFor,
   type ContinuedTry,
   type LimitEvidenceState,
 } from "./inrun-continuity-carrier.js";
-import {
-  effectiveLimitAction,
-  limitSubjectRoute,
-  rotateSpecOnTypedLimit,
-  type EmitFn,
-} from "./credential-profile-rotation.js";
 import { TYPED_REFUSALS, inRunRotationArgs, refusedBeforeOwnWork } from "./rotation-predicate.js";
 import { emitTransientRetryPlan } from "./laneStreamEvents.js";
 import { rotatedSpecInLaneHome } from "./orchestrator-credentials.js";
@@ -49,15 +44,15 @@ import { readSessionCapsule, writeSessionCapsule } from "./session-capsule.js";
 
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { discloseContinuedTry } from "./inrun-continuity-thread.js";
-import type { ContinuityTerminalFacts } from "./continuity-terminal.js";
+import { finishResumableCause, type ContinuityTerminalFacts } from "./continuity-terminal.js";
 import { RetainedAttemptOutput } from "./inrun-retained-output.js";
 import { undeliveredInputs, type UncertainInput } from "./continuation-input.js";
 import {
   noteRefusedBeforeProgress,
   type PreProgressRefusalSubject,
 } from "./pre-progress-refusal.js";
-import { PoolAttemptEvidence, withRotationAttempts } from "./pool-attempt-evidence.js";
-import { pinnedTypedLimit, quotaRefusalWithScope } from "./quota-refusal-scope.js";
+import { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
+import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
 
 export class InRunContinuity {
   private capsule: SessionCapsule | null;
@@ -67,6 +62,8 @@ export class InRunContinuity {
   private sameAccountTries = 0;
   private lastCause: ResumableCause | null = null;
   private limit: LimitEvidenceState | null = null;
+  /** A later typed non-quota failure of this try retired its quota signal. */
+  private limitRetired = false;
   private terminalCode: string | null = null;
   private permissionDenied = false;
   // Per-try state.
@@ -117,6 +114,8 @@ export class InRunContinuity {
     const { runId, attemptId } = this.deps;
     this.refusal = this.deps.bindRefusal(runSpec, { runId, attemptId, tryIndex: nativeTry });
     this.limit = null;
+    this.limitRetired = false;
+    this.lastCause = null;
     this.terminalCode = null;
     this.permissionDenied = false;
     this.tryIndex = nativeTry;
@@ -158,6 +157,11 @@ export class InRunContinuity {
         constraintId: ev.rate_limit.constraint_id ?? null,
         reopening: ev.rate_limit.reopening ?? null,
       };
+      this.limitRetired = false;
+    } else if (endsPendingLimit(ev)) {
+      // The vendor's own typed non-quota failure ends the try for its cause.
+      this.limit = null;
+      this.limitRetired = true;
     }
     if (ev.type === "usage" && this.expectedSessionId && this.tryFirstInputTokens === null) {
       const input = ev.usage?.input_token_usage?.total_tokens ?? ev.usage?.input_tokens ?? null;
@@ -232,8 +236,11 @@ export class InRunContinuity {
   }
 
   /** Decide what the attempt does after a settled try. */
-  async afterTry(facts: TryFacts & { singleNativeTry?: true }): Promise<AfterTryVerdict> {
-    this.poolEvidence.settle(facts);
+  async afterTry(settled: TryFacts & { singleNativeTry?: true }): Promise<AfterTryVerdict> {
+    this.poolEvidence.settle(settled);
+    const facts = this.limitRetired
+      ? { ...settled, sawTypedLimit: false, lastLimit: null }
+      : settled;
     this.retainedOutput.add(facts.runSpec.session_id, facts.answer, this.tryIdentity);
     const accepted = acceptedTryOutput(facts.answer, facts.harnessErrored);
     this.acted ||=
@@ -271,8 +278,13 @@ export class InRunContinuity {
     if (this.permissionDenied) return this.breakWith("permission_denied");
     if (facts.telemetry.contextExhausted) return this.breakWith("context_exhausted");
     if (facts.telemetry.turnLimitReached) return this.breakWith("turn_limit"); // #299
-    if (facts.singleNativeTry)
+    if (facts.singleNativeTry) {
+      if (facts.sawTypedLimit && (this.deps.pinned || this.agyActionableLimit(facts))) {
+        const stopped = this.nonRotatingTerminal(facts, this.acted);
+        if (stopped) return stopped;
+      }
       return this.breakWith(facts.sawTypedLimit ? "vendor_limit" : "other");
+    }
     if (!this.acted) return this.legacy(facts);
     // A typed refusal, or the account's own before any send (never a transport retry
     // it refuses again), stops, unless the hop's target refused before any work of its own.
@@ -305,27 +317,12 @@ export class InRunContinuity {
     // `afterTry` (a processing refusal) still owes its receipt.
     this.emitReceipt(input.runSpec);
     await this.relocate(input.runSpec);
-    const vetoed =
-      input.workState?.state === "needs_input" || input.workState?.state === "incomplete";
-    if (
-      !input.errored &&
-      !input.aborted &&
-      !vetoed &&
-      (!input.nonSuccess || (!this.acted && !this.capsule))
-    )
-      return null;
-    const cause: ResumableCause = vetoed
-      ? input.workState?.state === "needs_input"
-        ? "input_required"
-        : "other"
-      : input.aborted
-        ? engineClockAbortReason(input.cancelReason)
-          ? "wall_clock"
-          : "cancelled"
-        : input.errored
-          ? (this.lastCause ?? "other")
-          : "other";
-    return this.resumable(cause);
+    const cause = finishResumableCause({
+      ...input,
+      hasSessionOrWork: this.acted || this.capsule !== null,
+      lastCause: this.lastCause,
+    });
+    return cause ? this.resumable(cause) : null;
   }
 
   /** Snapshot for gates/review/arbitration failing later; a capture refusal skips those. */
@@ -367,9 +364,50 @@ export class InRunContinuity {
     return { kind: "break" };
   }
 
+  private resolvedLimit(facts: TryFacts): LimitEvidenceState | null {
+    return (
+      this.limit ??
+      (facts.sawTypedLimit && facts.lastLimit ? { ...facts.lastLimit, constraintId: null } : null)
+    );
+  }
+
+  /** A strict pin, or AGY under `limit_action: fail | ask`, stops on its typed
+   * limit; other harnesses under `fail | ask` keep the plain break. Null: rotate. */
+  private nonRotatingTerminal(facts: TryFacts, afterProgress: boolean): AfterTryVerdict | null {
+    const limit = this.resolvedLimit(facts);
+    if (limit && !this.limit) this.limit = limit;
+    const stopped = nonRotatingTypedLimitError({
+      harness: this.deps.adapter.id,
+      profile: facts.runSpec.credential_profile ?? null,
+      defaultRouteWasVendorNative: this.deps.defaultRouteWasVendorNative,
+      policy: this.deps.policy,
+      pinned: this.deps.pinned,
+      policyTerminal: this.deps.adapter.id === "agy",
+      model: facts.runSpec.model_hint,
+      limit,
+      afterProgress,
+    });
+    if (!stopped) return null;
+    this.lastCause = stopped.cause;
+    if (!stopped.error) return { kind: "break" };
+    this.terminalCode = errorCode(stopped.error) ?? null;
+    return { kind: "terminal", error: stopped.error };
+  }
+
+  private agyActionableLimit(facts: TryFacts): boolean {
+    const limit = this.resolvedLimit(facts);
+    return (
+      this.deps.adapter.id === "agy" && Boolean(limit?.resetsAt || limit?.reopening === "unknown")
+    );
+  }
+
   /** Today's rules for an attempt that did not act: typed-limit / structural
    * rotation onto a fresh session, then the same-profile transient gate. */
   private async legacy(facts: TryFacts): Promise<AfterTryVerdict> {
+    if (pinnedPreProgressLimitApplies(this.deps, facts)) {
+      const stopped = this.nonRotatingTerminal(facts, false);
+      if (stopped) return stopped;
+    }
     const rotated = await this.rotate(facts, false);
     if (rotated && "poolExhausted" in rotated) {
       return this.poolTerminal(rotated.poolExhausted);
@@ -378,6 +416,10 @@ export class InRunContinuity {
       this.hopped(rotated);
       return { kind: "continue", spec: this.inLaneHome(facts.runSpec, rotated), delayMs: 0 };
     }
+    // AGY only: a refusal with a vendor window (or none ever) is not cured by a
+    // same-account replay, so `fail`/`ask` end it here, typed.
+    if (facts.sawTypedLimit && this.agyActionableLimit(facts))
+      return this.nonRotatingTerminal(facts, false) ?? this.breakWith("vendor_limit");
     this.lastCause = facts.sawTypedLimit ? "vendor_limit" : "transport";
     if (
       !facts.sawRetryable ||
@@ -405,32 +447,8 @@ export class InRunContinuity {
 
   /** A typed vendor limit ended a try that acted: hop with the session (2A) or a packet (1B). */
   private async afterLimit(facts: TryFacts): Promise<AfterTryVerdict> {
-    const route = limitSubjectRoute(
-      facts.runSpec.credential_profile ?? null,
-      this.deps.defaultRouteWasVendorNative ? "local_session" : null,
-    );
-    if (this.deps.pinned) {
-      this.lastCause = "pinned_limit";
-      const error = quotaRefusalWithScope(
-        pinnedTypedLimit(
-          facts.runSpec.credential_profile?.profile_id ?? "default",
-          this.deps.adapter.id,
-          this.limit,
-          true,
-        ),
-        {
-          harness: this.deps.adapter.id,
-          profileId: facts.runSpec.credential_profile?.profile_id ?? null,
-          model: facts.runSpec.model_hint,
-          requestKind: "text",
-          constraintId: this.limit?.constraintId,
-        },
-      );
-      this.terminalCode = errorCode(error) ?? null;
-      return { kind: "terminal", error };
-    }
-    if (effectiveLimitAction(this.deps.policy, route) !== "rotate")
-      return this.breakWith("vendor_limit");
+    const stopped = this.nonRotatingTerminal(facts, true);
+    if (stopped) return stopped;
     const rotated = await this.rotate(facts, true);
     if (rotated && "poolExhausted" in rotated) {
       return this.poolTerminal(rotated.poolExhausted);
@@ -490,36 +508,14 @@ export class InRunContinuity {
     return this.prepareContinuedTry(facts, this.inLaneHome(facts.runSpec, rotated), cause, 0);
   }
 
-  private async rotate(
-    facts: TryFacts,
-    forceEligible: boolean,
-  ): Promise<Awaited<ReturnType<typeof rotateSpecOnTypedLimit>>> {
-    if (!this.deps.rotationEnabled) return null;
-    const { runSpec } = facts;
-    return rotateSpecOnTypedLimit({
-      spec: runSpec,
-      harnessId: this.deps.adapter.id,
-      attemptId: this.deps.attemptId,
-      policy: this.deps.policy,
-      registry: this.deps.registry,
-      quotaSnapshots: this.deps.quotaSnapshots,
-      probeReadyProfiles: () => this.deps.probeReadyProfiles(runSpec, this.triedProfiles),
-      ...this.deps.rotationObservations(runSpec, facts.newTransients, facts.refusal),
+  private rotate(facts: TryFacts, forceEligible: boolean) {
+    return rotateAttemptProfile({
+      deps: this.deps,
+      facts,
       triedProfiles: this.triedProfiles,
-      ...inRunRotationArgs(facts, forceEligible),
-      // This try's own limit (with the window it named) when it saw one.
-      lastLimit: this.limit ?? (facts.sawTypedLimit ? facts.lastLimit : null),
-      // An in-run exhaustion names each account's own failed tries (settled first).
-      emit: ((type, payload) =>
-        this.deps.emit(
-          type,
-          type === "route.profile.rotation_exhausted"
-            ? withRotationAttempts(payload, this.poolEvidence.snapshot())
-            : payload,
-        )) as EmitFn,
-      newSessionId: this.deps.newSessionId,
-      defaultRouteWasVendorNative: this.deps.defaultRouteWasVendorNative,
-      pinned: this.deps.pinned,
+      limit: this.limit,
+      poolEvidence: this.poolEvidence,
+      forceEligible,
     });
   }
 

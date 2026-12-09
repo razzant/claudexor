@@ -18,6 +18,7 @@ export function beginNativeRetry(t: AttemptTelemetry): void {
   t.observedModelCatalogMatch = null;
   t.lastNativeModel = null;
   t.vendorFailure = null;
+  t.tryQuotaRefusal = false;
   t.browser.startup = null;
   delete t.nativeContextWindow;
 }

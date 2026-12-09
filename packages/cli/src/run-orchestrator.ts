@@ -109,6 +109,13 @@ export function buildRunOrchestrator(args: {
     quotaAbsences: () => quotaStore().read().absences,
     credentialObserverFactory: (subject) => {
       const binding = credentialUnusableLedger.bind(subject);
+      const agyBindingGeneration =
+        subject.harnessId === "agy"
+          ? credentialUnusableLedger.credentials.bindingGeneration(
+              subject.harnessId,
+              subject.profileId,
+            )
+          : Number.NaN;
       const observer = createCredentialExecutionObserver(credentialUnusableLedger, binding);
       const maintain = (operation: () => void) => {
         try {
@@ -125,12 +132,15 @@ export function buildRunOrchestrator(args: {
           maintain(() => {
             observer.observe(event);
             // Keep existing usage/quota observations across managed login changes.
-            // An invoice is about the dispatched credential, not the profile slot:
-            // after its generation moved it installs the profile's recheck only
-            // while the dispatched registration is provably the same row. A moved
-            // generation names no other payer, and a reconnect does not pay the
-            // invoice, but a removed or re-created row must not inherit it. The
-            // attempt keeps its own vendor diagnostic either way.
+            // An invoice (Cursor) or reactive AGY 429 refusal belongs to the
+            // dispatched credential, not the profile slot name: once the
+            // credential generation moved, ingest a Cursor billing refusal only
+            // while the registration row is unchanged, and ingest an AGY 429
+            // only while BOTH the credential-binding epoch (no login/re-auth or
+            // binding invalidation affecting this credential) AND the
+            // registration row are unchanged so a different vendor account
+            // logged into the same profile slot never inherits the prior
+            // account's refusal.
             const sameProfile =
               event.credential_profile_id === undefined ||
               event.credential_profile_id === subject.profileId;
@@ -138,13 +148,20 @@ export function buildRunOrchestrator(args: {
               subject.route === null ||
               event.credential_route === undefined ||
               event.credential_route === subject.route;
-            if (
-              sameProfile &&
-              sameRoute &&
-              (event.payload?.["cursor_billing_refusal"] !== true ||
-                credentialUnusableLedger.current(binding) ||
-                sameRegistration(subject, registered))
-            ) {
+            if (!sameProfile || !sameRoute) return;
+            const isCursorBilling = event.payload?.["cursor_billing_refusal"] === true;
+            const isAgyRateLimit = subject.harnessId === "agy" && Boolean(event.rate_limit);
+            const allowedRefusal =
+              (!isCursorBilling && !isAgyRateLimit) ||
+              credentialUnusableLedger.current(binding) ||
+              (isCursorBilling && sameRegistration(subject, registered)) ||
+              (isAgyRateLimit &&
+                credentialUnusableLedger.credentials.bindingGeneration(
+                  subject.harnessId,
+                  subject.profileId,
+                ) === agyBindingGeneration &&
+                sameRegistration(subject, registered));
+            if (allowedRefusal) {
               quotaStore().ingest(subject.harnessId, {
                 ...event,
                 ...(subject.profileId !== null ? { credential_profile_id: subject.profileId } : {}),

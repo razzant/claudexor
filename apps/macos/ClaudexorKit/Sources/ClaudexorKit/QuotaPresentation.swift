@@ -175,12 +175,15 @@ public enum QuotaPresentation {
                     ))
                 }
             }
+            let hasUnknownReopening = blockingConstraints.contains {
+                $0 == "cooldown:reopening_unknown" || $0.hasPrefix("cooldown:reopening_unknown:")
+            }
             let foldedAvailability: Availability? = availabilityStates.isEmpty ? nil : Availability(
                 state: availabilityStates.contains("exhausted")
                     ? "exhausted"
                     : availabilityStates.contains("cooldown") ? "cooldown" : "available",
                 blockingConstraints: blockingConstraints.sorted(),
-                resetsAt: availabilityResets.min { $0.1 < $1.1 }?.0)
+                resetsAt: hasUnknownReopening ? nil : availabilityResets.min { $0.1 < $1.1 }?.0)
             return Group(
                 harness: subject.harness,
                 credentialRoute: subject.credentialRoute,

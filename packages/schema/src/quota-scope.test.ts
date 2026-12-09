@@ -109,6 +109,72 @@ describe("withCurrentQuotaScopes (restore-only compatibility)", () => {
       constraints: [{ id: "five_hour" }],
     });
   });
+
+  it("normalizes epoch and Go zero-time resets on journaled agy_command_usage snapshots (#819)", () => {
+    const agySubject = {
+      harness: "agy",
+      credential_route: "vendor_native" as const,
+      plan_label: null,
+      subject_id: "acct-a",
+    };
+    const thirdPartyScope = {
+      applies_to_models: ["claude-opus-4-6-thinking", "claude-sonnet-4-6", "gpt-oss-120b-medium"],
+      applies_to_model_prefixes: ["claude-", "gpt-"],
+    };
+    const sentinels = snapshot(
+      [
+        {
+          id: "3p-5h",
+          ...thirdPartyScope,
+          used_ratio: 0,
+          window_seconds: 18000,
+          resets_at: "1970-01-01T00:00:00Z",
+        },
+        {
+          id: "3p-weekly",
+          ...thirdPartyScope,
+          used_ratio: 0,
+          window_seconds: 604800,
+          resets_at: "0001-01-01T00:00:00Z",
+        },
+        {
+          id: "gemini-5h",
+          applies_to_models: ["gemini-3.1-pro-high"],
+          applies_to_model_prefixes: ["gemini-"],
+          used_ratio: 0,
+          window_seconds: 18000,
+          resets_at: "1969-12-31T23:59:59Z",
+        },
+        {
+          id: "gemini-weekly",
+          applies_to_models: ["gemini-3.1-pro-high"],
+          applies_to_model_prefixes: ["gemini-"],
+          used_ratio: 0.4,
+          window_seconds: 604800,
+          resets_at: "2026-10-28T10:00:00.000Z",
+        },
+      ],
+      { subject: agySubject, source: "agy_command_usage" },
+    );
+    const restored = withCurrentQuotaScopes(sentinels);
+    expect(restored?.freshness).toBe("fresh");
+    expect(restored?.constraints.map((c) => [c.id, c.used_ratio, c.resets_at])).toEqual([
+      ["3p-5h", 0, null],
+      ["3p-weekly", 0, null],
+      ["gemini-5h", 0, null],
+      // A genuinely expired positive timestamp is preserved as-is.
+      ["gemini-weekly", 0.4, "2026-10-28T10:00:00.000Z"],
+    ]);
+
+    // Already-clean AGY snapshots preserve referential identity.
+    expect(withCurrentQuotaScopes(restored!)).toBe(restored);
+
+    // Non-AGY sources are untouched even if they carry an epoch string.
+    const claudeEpoch = snapshot([{ id: "five_hour", resets_at: "1970-01-01T00:00:00Z" }], {
+      source: "claude_oauth_usage",
+    });
+    expect(withCurrentQuotaScopes(claudeEpoch)).toBe(claudeEpoch);
+  });
 });
 
 describe("quotaWindowFreshness", () => {

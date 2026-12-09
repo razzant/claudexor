@@ -31,6 +31,13 @@ import { completeInputPath, type UncertainInput } from "./continuation-input.js"
 import { continuationNotice, packetContinuationPrompt } from "./continuity-notice.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
+import { rotateSpecOnTypedLimit, type EmitFn } from "./credential-profile-rotation.js";
+import {
+  inRunRotationArgs,
+  reactiveRotationEvidence,
+  rotationRetryEligible,
+} from "./rotation-predicate.js";
+import { withRotationAttempts, type PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import {
   registryProfile,
   relocateSessionCapsule,
@@ -407,4 +414,60 @@ export async function relocateCapsule(
   if (located.located !== true) return capsule;
   writeSessionCapsule(deps.attemptDir, located.capsule);
   return located.capsule;
+}
+
+/** True when a strict pin hit a rotation-eligible typed vendor limit before
+ * progress, so `legacy()` resolves it via `nonRotatingTerminal` (`pinned_limit`
+ * + scoped error) instead of routing through `poolTerminal` (`pool_exhausted`). */
+export function pinnedPreProgressLimitApplies(
+  deps: Pick<InRunContinuityDeps, "rotationEnabled" | "pinned">,
+  facts: TryFacts,
+): boolean {
+  return Boolean(
+    deps.rotationEnabled &&
+    deps.pinned &&
+    facts.runSpec.credential_profile &&
+    facts.sawTypedLimit &&
+    rotationRetryEligible(reactiveRotationEvidence(inRunRotationArgs(facts, false))),
+  );
+}
+
+/** Select the next ready profile when rotation is enabled; attach per-try
+ * account failures if the pool is exhausted. */
+export async function rotateAttemptProfile(input: {
+  deps: InRunContinuityDeps;
+  facts: TryFacts;
+  triedProfiles: Set<string>;
+  limit: LimitEvidenceState | null;
+  poolEvidence: PoolAttemptEvidence;
+  forceEligible: boolean;
+}): Promise<Awaited<ReturnType<typeof rotateSpecOnTypedLimit>>> {
+  const { deps, facts, triedProfiles, limit, poolEvidence, forceEligible } = input;
+  if (!deps.rotationEnabled) return null;
+  const { runSpec } = facts;
+  return rotateSpecOnTypedLimit({
+    spec: runSpec,
+    harnessId: deps.adapter.id,
+    attemptId: deps.attemptId,
+    policy: deps.policy,
+    registry: deps.registry,
+    quotaSnapshots: deps.quotaSnapshots,
+    probeReadyProfiles: () => deps.probeReadyProfiles(runSpec, triedProfiles),
+    ...deps.rotationObservations(runSpec, facts.newTransients, facts.refusal),
+    triedProfiles,
+    ...inRunRotationArgs(facts, forceEligible),
+    // This try's own limit (with the window it named) when it saw one.
+    lastLimit: limit ?? (facts.sawTypedLimit ? facts.lastLimit : null),
+    // An in-run exhaustion names each account's own failed tries (settled first).
+    emit: ((type, payload) =>
+      deps.emit(
+        type,
+        type === "route.profile.rotation_exhausted"
+          ? withRotationAttempts(payload, poolEvidence.snapshot())
+          : payload,
+      )) as EmitFn,
+    newSessionId: deps.newSessionId,
+    defaultRouteWasVendorNative: deps.defaultRouteWasVendorNative,
+    pinned: deps.pinned,
+  });
 }
