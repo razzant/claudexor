@@ -434,6 +434,7 @@ export async function reviewCandidate(input: ReviewCandidateInput): Promise<Revi
       bindCredentialExecutionObserverFactory(spec, input.credentialObserverFactory);
       if (input.onBeforeDispatch)
         spec.extra["processingAdmission"] = async (actual: HarnessRunSpec) => {
+          if (reviewerSignal.aborted) return;
           // Billing follows the prepared route, including profile rotation.
           actual.extra["routeBillingKnowledge"] = (resolved: HarnessRunSpec) => {
             const profileKind = resolved.credential_profile?.credential_kind;
@@ -779,10 +780,9 @@ async function collectReviewerOutput(
     recordPreparedEffort(artifact, runSpec.session_id, prepared.effort, ignoredSettings, runSpec);
     if (isCancelled()) throw new Error("Reviewer cancelled before dispatch");
     await admitPreparedProcessing(runSpec);
-    const markPhysicalDispatchStarted = runSpec.extra["markPhysicalDispatchStarted"];
-    if (typeof markPhysicalDispatchStarted === "function")
-      (markPhysicalDispatchStarted as () => void)();
     if (isCancelled()) throw new Error("Reviewer cancelled before dispatch");
+    if (typeof runSpec.extra["markPhysicalDispatchStarted"] === "function")
+      (runSpec.extra["markPhysicalDispatchStarted"] as () => void)();
     currentAuthMode = null;
     costKnowledge.startAttempt(runSpec);
     const iter = observeCredentialExecution(
@@ -882,7 +882,7 @@ async function collectReviewerOutput(
         appendTranscript(artifact.transcriptPath, chunk.transcript);
         if (!sealed) {
           text = chunk.parsed;
-          partialText = partialPrefix + text;
+          partialText = partialPrefix + chunk.settled;
         }
       }
       if (ev.observed_model) {

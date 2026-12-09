@@ -275,7 +275,8 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
     }
     // Cancelled while preparing: nothing is admitted or sent.
     if (abort.signal.aborted) return null;
-    await admitCurrentProfileDispatch(params, spec);
+    // Summary is a bounded side computation (`max_turns: 1`): enforce one native send.
+    await admitCurrentProfileDispatch({ ...params, singleNativeDispatch: true }, spec);
     // Cancelled during that admission: unmarked (above) and never sent.
     if (abort.signal.aborted) return null;
     for await (const raw of observeCredentialExecution(

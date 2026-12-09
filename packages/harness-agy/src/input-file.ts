@@ -13,12 +13,20 @@ import { nowIso, redactSecrets } from "@claudexor/util";
  * #653). The margin keeps every inline input clear of that cut.
  */
 export const AGY_INLINE_INPUT_MAX_BYTES = 128 * 1024;
+/** Ceiling for inline stdin including engine notes, still well below agy's 192,000-byte cut. */
+const AGY_INLINE_WITH_NOTES_MAX_BYTES = 160 * 1024;
 /** The vendor file tool pages by lines; bounded parts keep each file short. */
 export const AGY_INPUT_PART_MAX_BYTES = 32 * 1024;
 
 export type AgyInputDelivery =
   | { kind: "inline"; input: string }
-  | { kind: "files"; input: string; status: HarnessEvent }
+  | {
+      kind: "files";
+      input: string;
+      status: HarnessEvent;
+      /** Rebuild the short bootstrap with replacement engine notes without re-splitting, re-hashing, or touching disk. */
+      withNotes: (notes: readonly string[]) => string | null;
+    }
   | { kind: "refused"; error: string };
 
 interface Section {
@@ -49,12 +57,21 @@ export function agyInputDelivery(args: {
   sessionId: string;
 }): AgyInputDelivery {
   const callerInstructions = args.instructions?.trim() ?? "";
+  const callerInput = promptWithInstructions({
+    prompt: args.prompt,
+    instructions: callerInstructions || undefined,
+  });
+  const callerSize = Buffer.byteLength(callerInput, "utf8");
   const input = promptWithInstructions({
     prompt: args.prompt,
     instructions: [callerInstructions, ...args.notes].filter(Boolean).join("\n\n"),
   });
   const size = Buffer.byteLength(input, "utf8");
-  if (size <= AGY_INLINE_INPUT_MAX_BYTES) return { kind: "inline", input };
+  // Engine notes (e.g. readonly / workspace_write access notes) do not shrink
+  // the caller's 128 KiB inline allowance, while keeping total stdin clear of
+  // agy's 192,000-byte cut.
+  if (callerSize <= AGY_INLINE_INPUT_MAX_BYTES && size <= AGY_INLINE_WITH_NOTES_MAX_BYTES)
+    return { kind: "inline", input };
   const over = `agy input is ${size} bytes, over the ${AGY_INLINE_INPUT_MAX_BYTES}-byte limit for its standard input`;
   if (!args.dir)
     return {
@@ -98,19 +115,31 @@ export function agyInputDelivery(args: {
     ...ranges,
     "Each range is numbered without gaps, and the parts of one section follow each other directly: a part that does not end with a line break continues in the next part. Your file tool shows a limited number of lines per call and tells you how many lines a file has, so keep reading the following lines until the last line of each file.",
   ].join("\n");
-  const bootstrap = promptWithInstructions({
-    prompt:
-      "The complete input of this run is in the files named in the system instructions above. Read all of them completely, then carry out the task they contain.",
-    instructions: [carrierNote, ...args.notes].join("\n\n"),
-  });
+  const composeBootstrap = (notes: readonly string[]): string | null => {
+    const text = promptWithInstructions({
+      prompt:
+        "The complete input of this run is in the files named in the system instructions above. Read all of them completely, then carry out the task they contain.",
+      instructions: [carrierNote, ...notes].join("\n\n"),
+    });
+    return Buffer.byteLength(text, "utf8") <= AGY_INLINE_INPUT_MAX_BYTES ? text : null;
+  };
+  const bootstrap = composeBootstrap(args.notes);
   // A directory and two ranges keep the bootstrap at a few kilobytes whatever
   // the input size; it is still checked, because stdin past the bound is cut.
-  const bootstrapBytes = Buffer.byteLength(bootstrap, "utf8");
-  if (bootstrapBytes > AGY_INLINE_INPUT_MAX_BYTES)
+  if (bootstrap === null) {
+    const bootstrapBytes = Buffer.byteLength(
+      promptWithInstructions({
+        prompt:
+          "The complete input of this run is in the files named in the system instructions above. Read all of them completely, then carry out the task they contain.",
+        instructions: [carrierNote, ...args.notes].join("\n\n"),
+      }),
+      "utf8",
+    );
     return {
       kind: "refused",
       error: `${over}, and even its file bootstrap would be ${bootstrapBytes} bytes; nothing was sent`,
     };
+  }
   try {
     publish(directory, files);
   } catch (error) {
@@ -123,6 +152,7 @@ export function agyInputDelivery(args: {
   return {
     kind: "files",
     input: bootstrap,
+    withNotes: composeBootstrap,
     status: {
       type: "status",
       session_id: args.sessionId,

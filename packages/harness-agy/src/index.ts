@@ -1,9 +1,13 @@
 import { composeBaseEnv, resolveSelectedProgramAsync } from "@claudexor/core";
-import { AGY_PROGRAM, AGY_WINDOWS_CONSOLE } from "./program.js";
+import {
+  AGY_CAPABILITY_PROFILE,
+  AGY_MANAGED_LOGIN,
+  AGY_PROGRAM,
+  AGY_WINDOWS_CONSOLE,
+} from "./program.js";
 import type {
   AccessProfile,
   ConformanceReport,
-  HarnessCapabilityProfile,
   HarnessEvent,
   HarnessManifest,
   HarnessModel,
@@ -13,11 +17,11 @@ import {
   ConformanceReport as ConformanceReportSchema,
   credentialProfilePolicyForPlatform,
   credentialTransportsForPlatform,
-  HarnessCapabilityProfile as HarnessCapabilityProfileSchema,
   HarnessManifest as HarnessManifestSchema,
 } from "@claudexor/schema";
 import type { DoctorSpec, HarnessAdapter, HarnessModelSpec } from "@claudexor/core";
 import {
+  abortSignalFromSpec,
   formatNativeArgs,
   HarnessUnavailableError,
   harnessPlatform,
@@ -26,8 +30,8 @@ import {
   runCliHarness,
 } from "@claudexor/core";
 import { CLAUDEXOR_VERSION, nowIso, redactSecrets } from "@claudexor/util";
-import { parseAgyEvent } from "./parse.js";
-import { createAgyNativeCompletion } from "./native-completion.js";
+import { runAgyWithPermissionContinuation } from "./permission-continuation.js";
+import { createAgyUsageStore, type AgyUsageStore } from "./permission-continuation-turn.js";
 import { isAgyProfileKeychainUnsafe, prepareAgyProfileKeychain } from "./keychain.js";
 import {
   AGY_BIN,
@@ -47,7 +51,7 @@ import { listAgyModels } from "./models.js";
 import { AGY_KNOWN_MODELS } from "./known-models.js";
 import { applyAgyRunProcessing, prepareAgyProcessing } from "./processing.js";
 import { prepareAgyRunInput } from "./run-input.js";
-import { agyWorkspaceWritePolicyEvent, withAgySessionSettings } from "./session-policy.js";
+import { withAgyTurnSessionPolicy, type AgyTurnSessionPolicyHandle } from "./session-policy.js";
 import {
   confirmAgyWorkspaceWriteProgram,
   observeAgyWorkspaceWriteCli,
@@ -102,72 +106,7 @@ async function detectVersion(): Promise<string | null> {
 }
 
 export { AGY_QUOTA_MODEL_GROUPS } from "./quota-signal.js";
-
-/** One manifest-owned declaration of the managed login's stdin contract. */
-export const AGY_MANAGED_LOGIN = { stdin: "terminal" } as const;
-
-/**
- * Static auth/profile policy. Windows Credential Manager is scoped to the OS
- * user, not the profile HOME, so only one enabled binding is honest there.
- * Darwin keeps both the vendor file fallback and its private profile-local
- * keychain; Linux retains the legacy profile-scoped file route.
- */
-export const AGY_CAPABILITY_PROFILE: HarnessCapabilityProfile =
-  HarnessCapabilityProfileSchema.parse({
-    auth: {
-      supported_sources: ["native_session"],
-      preferred_source: "native_session",
-      credential_transports: [
-        {
-          source: "native_session",
-          kind: "config_file",
-          relocatable_by: ["HOME"],
-          platforms: ["linux"],
-        },
-        {
-          source: "native_session",
-          kind: "config_file",
-          relocatable_by: ["HOME"],
-          platforms: ["darwin"],
-        },
-        {
-          source: "native_session",
-          kind: "os_keychain",
-          relocatable_by: ["HOME"],
-          platforms: ["darwin"],
-        },
-        {
-          source: "native_session",
-          kind: "os_keychain",
-          relocatable_by: [],
-          platforms: ["win32"],
-        },
-      ],
-      credential_profile_policies: [
-        {
-          source: "native_session",
-          platforms: ["win32"],
-          identity_scope: "os_user",
-          max_enabled_profiles: 1,
-          cleanup_owner: "vendor",
-        },
-      ],
-      managed_login: AGY_MANAGED_LOGIN,
-    },
-    // workspace_write rides the vendor's `--mode accept-edits` permission policy;
-    // on agy >= 1.5.8 its session-only `--settings` also request the vendor's
-    // terminal sandbox (requested, not verified by the engine) — the same
-    // tool_policy class as claude/cursor.
-    access_control: {
-      readonly_mechanism: "permission_deny",
-      write_mechanism: "tool_policy",
-      auxiliary_writable_roots: false,
-    },
-    isolation: {
-      supported_containment: ["env_or_file_injection", "private_per_profile_keychain"],
-    },
-    attachment_inputs: [],
-  });
+export { AGY_CAPABILITY_PROFILE, AGY_MANAGED_LOGIN };
 
 /** Platform disclosure derived from the same transport and effective-policy
  * facts used by admission. Darwin is the one live-proven profile-isolation
@@ -218,6 +157,24 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
       prepareAgyProfileKeychain(home, { platform });
     });
   const listModels = (spec: HarnessModelSpec) => listAgyModels(spec, prepareProfileKeychain);
+  // `cancel` (Stop, the budget guard) of a run in flight: its current vendor
+  // process stops and no continuation process starts after it (#818).
+  const running = new Map<string, AbortController>();
+  const usageStore = createAgyUsageStore();
+  const start = (spec: HarnessRunSpec, review: boolean): AsyncIterable<HarnessEvent> =>
+    (async function* () {
+      const cancel = new AbortController();
+      running.set(spec.session_id, cancel);
+      try {
+        yield* runAgy(spec, prepareProfileKeychain, listModels, {
+          review,
+          cancel: cancel.signal,
+          usageStore,
+        });
+      } finally {
+        if (running.get(spec.session_id) === cancel) running.delete(spec.session_id);
+      }
+    })();
   return {
     nativeHomeLifetime: {
       status: "not_pruned",
@@ -397,11 +354,17 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
     },
 
     run(spec: HarnessRunSpec): AsyncIterable<HarnessEvent> {
-      return runAgy(spec, prepareProfileKeychain, listModels);
+      return start(spec, false);
     },
 
+    // The review parser reads every streamed text: each turn's text is keyed so
+    // a turn agy ended on a refused call can be abandoned (permission-continuation.ts).
     review(spec: HarnessRunSpec): AsyncIterable<HarnessEvent> {
-      return runAgy(spec, prepareProfileKeychain, listModels);
+      return start(spec, true);
+    },
+
+    async cancel(sessionId: string): Promise<void> {
+      running.get(sessionId)?.abort();
     },
 
     // INV-135: pinned routing is admitted by THIS probe (there is no default
@@ -428,6 +391,7 @@ async function* runAgy(
   spec: HarnessRunSpec,
   prepareProfileKeychain: (home: string, platform?: NodeJS.Platform) => void,
   listModels: (spec: HarnessModelSpec) => Promise<HarnessModel[]>,
+  call: { review: boolean; cancel: AbortSignal; usageStore: AgyUsageStore },
 ): AsyncIterable<HarnessEvent> {
   if (!promptWithInstructions(spec)) {
     yield {
@@ -487,15 +451,32 @@ async function* runAgy(
   // after that wait, as close to the launch as they can be.
   const prepared = await applyAgyRunProcessing(spec, listModels);
   spec = prepared.spec;
+  if (call.cancel.aborted || abortSignalFromSpec(spec)?.aborted) {
+    yield { type: "completed", session_id: spec.session_id, ts: nowIso(), aborted: true };
+    return;
+  }
+
+  const stampProfile = (ev: HarnessEvent): HarnessEvent => {
+    if (!ev.credential_route) ev.credential_route = "vendor_native";
+    if (!ev.credential_source) ev.credential_source = "native_session";
+    if (!ev.credential_profile_id) ev.credential_profile_id = profile.profile_id;
+    if (spec.processing) {
+      ev.processing ??= spec.processing;
+      ev.processing_cost_basis ??= spec.processing_cost_basis;
+    }
+    return ev;
+  };
 
   const cli =
-    spec.access === "workspace_write" ? yield* observeAgyWorkspaceWriteCli(spec, route.env) : null;
+    spec.access === "workspace_write"
+      ? yield* observeAgyWorkspaceWriteCli(spec, route.env, call.cancel)
+      : null;
   if (spec.access === "workspace_write" && !cli) return;
 
   // Read grant, session policy (readonly or workspace_write), and inline or file input (#653).
   const access = yield* prepareAgyRunInput(spec, route.home, cli?.facts);
   if (!access) return;
-  const { settings, input } = access;
+  const { settings } = access;
 
   // AGY 1.1.13 selects print mode from piped stdin only without a print/prompt flag.
   const args = ["--output-format", "stream-json"];
@@ -508,49 +489,65 @@ async function* runAgy(
   if (spec.resume_session_id) args.push("--conversation", spec.resume_session_id);
 
   // The version-dependent decisions above hold only for the program they were made on.
-  if (cli && !(yield* confirmAgyWorkspaceWriteProgram(spec, route.env, cli))) return;
+  if (cli && !(yield* confirmAgyWorkspaceWriteProgram(spec, route.env, cli, call.cancel))) return;
 
-  const stampProfile = (ev: HarnessEvent): HarnessEvent => {
-    ev.credential_route = "vendor_native";
-    ev.credential_source = "native_session";
-    ev.credential_profile_id = profile.profile_id;
-    if (spec.processing) {
-      ev.processing = spec.processing;
-      ev.processing_cost_basis = spec.processing_cost_basis;
-    }
-    return ev;
-  };
-  const completion = createAgyNativeCompletion();
-  const run = (settingsArgs: string[]) =>
-    runCliHarness({
-      program: AGY_PROGRAM,
-      bin: AGY_BIN(),
-      args: [...settingsArgs, ...args],
-      input,
+  // Each vendor process gets its own fresh `--settings` file from the immutable
+  // parent snapshot (Turn 0's file is removed on exit; continuations verify the
+  // profile settings revision before spawning, #818).
+  const resumeId = spec.resume_session_id?.trim() || null;
+  const run = async function* (policy: AgyTurnSessionPolicyHandle) {
+    const launch = access.forLaunch(policy.settingsWritten);
+    if (launch.accessNote) yield launch.accessNote;
+    yield* runAgyWithPermissionContinuation({
       spec,
-      env: route.env,
-      windowsConsole: AGY_WINDOWS_CONSOLE,
-      label: "agy",
-      redact: redactSecrets,
-      observeStderr: completion.observeStderr,
-      parseStderrFailure: (tail, sessionId) => {
-        const out = completion.parseStderrFailure(tail, sessionId);
-        return out ? stampProfile(out) : null;
-      },
-      parseEvent: (obj, sessionId) => {
-        const out = parseAgyEvent(obj, sessionId);
-        if (out) for (const ev of out) stampProfile(ev);
-        return out;
-      },
+      args: [...policy.settingsArgs, ...args],
+      input: launch.input,
+      cancelled: call.cancel,
+      speechKeys: call.review,
+      initialUsageBaseline: resumeId ? call.usageStore.get(profile.profile_id, resumeId) : null,
+      onConfirmedUsage: (id, usage) => call.usageStore.set(profile.profile_id, id, usage),
+      confirmPolicy: () => policy.confirmContinuationPolicy(),
+      ...(cli
+        ? {
+            confirmProgram: (signal) =>
+              confirmAgyWorkspaceWriteProgram(spec, route.env, cli, signal),
+          }
+        : {}),
+      launch: (vendor) =>
+        (async function* () {
+          try {
+            yield* runCliHarness({
+              program: AGY_PROGRAM,
+              bin: AGY_BIN(),
+              args: vendor.args,
+              input: vendor.input,
+              spec: vendor.spec,
+              env: route.env,
+              windowsConsole: AGY_WINDOWS_CONSOLE,
+              label: "agy",
+              redact: redactSecrets,
+              observeStderr: vendor.observeStderr,
+              parseStderrFailure: vendor.parseStderrFailure,
+              parseEvent: vendor.parseEvent,
+            });
+          } finally {
+            policy.disposeInitial();
+          }
+        })(),
     });
-  for await (const ev of completion.wrap(
-    withAgySessionSettings(settings, spec.session_id, run, {
+  };
+  for await (const ev of withAgyTurnSessionPolicy(
+    {
+      settings,
+      sessionId: spec.session_id,
       access: spec.access === "workspace_write" ? "workspace_write" : "readonly",
       required: access.settingsRequired,
-      written: () =>
-        access.terminalRequested ? [agyWorkspaceWritePolicyEvent(spec.session_id)] : [],
-    }),
+      terminalRequested: access.terminalRequested,
+      profileHome: route.home,
+      policyRevision: access.policyRevision,
+    },
+    run,
   )) {
-    yield ev.rate_limit && !ev.credential_route ? stampProfile(ev) : ev;
+    yield stampProfile(ev);
   }
 }

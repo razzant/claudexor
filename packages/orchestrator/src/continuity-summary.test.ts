@@ -704,3 +704,27 @@ describe("the summary send names the current attempt's model and effort (W2 item
     });
   });
 });
+
+describe("continuity summary enforces singleNativeDispatch through admitCurrentProfileDispatch", () => {
+  it("sets spec.extra.singleNativeDispatch = true on the summary adapter call", async () => {
+    const seen: boolean[] = [];
+    const adapter: HarnessAdapter = {
+      ...manifestFor("agy"),
+      async *run(spec) {
+        seen.push(spec.extra["singleNativeDispatch"] === true);
+        const ts = new Date().toISOString();
+        yield {
+          type: "message",
+          session_id: spec.session_id,
+          ts,
+          text: "Summary.",
+          final: true,
+        } as never;
+        yield { type: "completed", session_id: spec.session_id, ts } as never;
+      },
+    };
+    const out = await summarizeThreadPrefix(params(adapter));
+    expect(out).toBe("Summary.");
+    expect(seen).toEqual([true]);
+  });
+});

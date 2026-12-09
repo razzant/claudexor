@@ -1,3 +1,4 @@
+import { promptWithInstructions } from "@claudexor/core";
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { agyInputDelivery } from "./input-file.js";
@@ -5,9 +6,12 @@ import {
   agyReadsHeldBySettings,
   ensureAgyReadGrant,
   readAgyProfileSettings,
+  type AgyProfileSettingsRevision,
 } from "./read-grant.js";
 import {
   AGY_READONLY_NOTE,
+  AGY_WORKSPACE_WRITE_ASK_NOTE,
+  AGY_WORKSPACE_WRITE_TERMINAL_NOTE,
   agyReadonlyPolicy,
   agyReadonlyPolicyEvent,
   agyWorkspaceWriteAdminControlsRefusal,
@@ -29,7 +33,11 @@ export type AgyPreparedInput = {
   settingsRequired: boolean;
   /** The file requests the terminal mode: disclosed once it is in place, at launch. */
   terminalRequested: boolean;
+  /** Profile settings content revision after grant preparation, verified before each continuation. */
+  policyRevision: AgyProfileSettingsRevision;
   input: string;
+  /** Stdin and workspace_write access note matched to whether `--settings` was actually written. */
+  forLaunch: (settingsWritten: boolean) => { input: string; accessNote: HarnessEvent | null };
 };
 
 /**
@@ -96,6 +104,15 @@ export function* prepareAgyRunInput(
       `agy did not start, so nothing was sent: ${readGrant.reason}; this run's access decisions came from the earlier settings, so start it again`,
       { code: "agy_profile_settings_changed" },
     );
+  const policyRevision: AgyProfileSettingsRevision =
+    profile.state !== "read"
+      ? { state: "unverifiable", reason: profile.reason }
+      : profile.rules.state !== "valid"
+        ? { state: "unverifiable", reason: profile.rules.reason }
+        : (readGrant.revision ?? {
+            state: "unverifiable",
+            reason: "settings.json revision is unavailable from this snapshot",
+          });
   const readonlyPolicy = spec.access === "readonly" ? agyReadonlyPolicy(readGrant) : null;
   if (readonlyPolicy?.state === "unavailable")
     return yield* refuse(
@@ -128,28 +145,68 @@ export function* prepareAgyRunInput(
     });
   }
   if (terminal && !terminal.requested) yield terminal.status;
+  const terminalRequested = terminal?.requested === true;
+  // What a refused approval does to the turn, in the child's own instructions (#818).
+  // Disclosed and matched at launch once `withAgySessionSettings` knows whether
+  // `--settings` is actually in place (optional settings write failure falls back to ASK note).
+  const writeNote = writing
+    ? terminalRequested
+      ? AGY_WORKSPACE_WRITE_TERMINAL_NOTE
+      : AGY_WORKSPACE_WRITE_ASK_NOTE
+    : null;
+  const writeNoteEvent = (note: string): HarnessEvent =>
+    status("agy workspace_write: the engine appended its access note to the instructions", {
+      code: "agy_workspace_write_access_note",
+      note,
+    });
   const granted = spec.access === "full" || readGrant.state !== "unavailable" || sessionGrantsReads;
+  const unreadable =
+    agyReadsHeldBySettings(profile, spec.access === "full") ??
+    (granted ? null : "the profile read grant is unavailable");
   const delivery = agyInputDelivery({
     prompt: spec.prompt,
     instructions: spec.instructions,
-    notes: sessionPolicy ? [AGY_READONLY_NOTE] : [],
+    notes: sessionPolicy ? [AGY_READONLY_NOTE] : writeNote ? [writeNote] : [],
     dir: spec.input_file_dir,
     // A grant does not make files readable where the snapshot itself declares
     // an ask or denial of every read; full access approves the asking itself.
     // Only those known declarations are checked: no other rule is interpreted.
-    unreadable:
-      agyReadsHeldBySettings(profile, spec.access === "full") ??
-      (granted ? null : "the profile read grant is unavailable"),
+    unreadable,
     sessionId: spec.session_id,
   });
   if (delivery.kind === "refused")
     return yield* refuse(delivery.error, { code: "agy_input_file_delivery_unavailable" });
   if (delivery.kind === "files") yield delivery.status;
-  const terminalRequested = terminal?.requested === true;
+  const callerInstructions = spec.instructions?.trim() ?? "";
+  const forLaunch = (
+    settingsWritten: boolean,
+  ): { input: string; accessNote: HarnessEvent | null } => {
+    if (!writing) return { input: delivery.input, accessNote: null };
+    if (!terminalRequested || settingsWritten) {
+      return { input: delivery.input, accessNote: writeNote ? writeNoteEvent(writeNote) : null };
+    }
+    // Optional session settings could not be written: do not claim a terminal sandbox.
+    const fallbackNote = AGY_WORKSPACE_WRITE_ASK_NOTE;
+    if (delivery.kind === "inline") {
+      return {
+        input: promptWithInstructions({
+          prompt: spec.prompt,
+          instructions: [callerInstructions, fallbackNote].filter(Boolean).join("\n\n"),
+        }),
+        accessNote: writeNoteEvent(fallbackNote),
+      };
+    }
+    const rebuilt = delivery.withNotes([fallbackNote]);
+    return rebuilt !== null
+      ? { input: rebuilt, accessNote: writeNoteEvent(fallbackNote) }
+      : { input: delivery.input, accessNote: writeNote ? writeNoteEvent(writeNote) : null };
+  };
   return {
     settings: sessionPolicy ?? agyWorkspaceWriteSessionSettings(carried, terminalRequested),
     settingsRequired: sessionPolicy !== null || (carried !== null && delivery.kind === "files"),
     terminalRequested,
+    policyRevision,
     input: delivery.input,
+    forLaunch,
   };
 }

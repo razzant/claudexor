@@ -41,9 +41,10 @@ function observeLaunchProgram(
 export async function* observeAgyWorkspaceWriteCli(
   spec: HarnessRunSpec,
   routeEnv: Record<string, string | null | undefined>,
+  cancelled?: AbortSignal,
 ): AsyncGenerator<HarnessEvent, AgyWorkspaceWriteProgram | null> {
   const observation = await observeLaunchProgram(spec, routeEnv);
-  if (abortSignalFromSpec(spec)?.aborted) {
+  if (abortSignalFromSpec(spec)?.aborted || cancelled?.aborted) {
     yield { type: "completed", session_id: spec.session_id, ts: nowIso(), aborted: true };
     return null;
   }
@@ -63,10 +64,11 @@ export async function* confirmAgyWorkspaceWriteProgram(
   spec: HarnessRunSpec,
   routeEnv: Record<string, string | null | undefined>,
   decided: AgyWorkspaceWriteProgram,
+  cancelled?: AbortSignal,
 ): AsyncGenerator<HarnessEvent, boolean> {
   const launch = await observeLaunchProgram(spec, routeEnv);
   const event = { session_id: spec.session_id, ts: nowIso() };
-  if (abortSignalFromSpec(spec)?.aborted) {
+  if (abortSignalFromSpec(spec)?.aborted || cancelled?.aborted) {
     yield { type: "completed", ...event, aborted: true };
     return false;
   }

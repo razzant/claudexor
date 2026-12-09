@@ -139,6 +139,7 @@ async function run(
     limitAction?: "auto" | "rotate" | "fail" | "ask";
     model?: string;
     quotaSnapshots?: () => QuotaSnapshot[];
+    quotaEventSink?: (harnessId: string, event: HarnessEvent) => void;
     recentTimeout?: boolean;
   },
 ) {
@@ -255,6 +256,7 @@ async function run(
     registry: new Map([["agy", adapter]]),
     reviewers: [],
     quotaSnapshots: options?.quotaSnapshots ?? (() => []),
+    ...(options?.quotaEventSink ? { quotaEventSink: options.quotaEventSink } : {}),
   }).run({
     repoRoot: root,
     mode,
@@ -1175,4 +1177,146 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
     expect(rotateAsk.result.lifecycle).toBe("failed");
     expect(rotateAsk.profiles).toEqual(["a"]);
   });
+
+  it.each(["before_init", "after_init"] as const)(
+    "workspace_write continuation hitting third-party quota (%s) preserves quota accounting and stops with permission_denied without rotating to a new account or conversation",
+    async (phase) => {
+      const quotaEvents: HarnessEvent[] = [];
+      const continuationFrames =
+        phase === "before_init"
+          ? [
+              agyError({
+                short_error: `RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY_5H}`,
+                status: "RESOURCE_EXHAUSTED",
+                error_code: 429,
+                retryable: false,
+                error_id: "fx-cont-429-noinit",
+              }),
+              { __exit: 3 },
+            ]
+          : [
+              init("conv-1"),
+              failedResult("ERROR", THIRD_PARTY_5H),
+              agyError({
+                short_error: `RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY_5H}`,
+                status: "RESOURCE_EXHAUSTED",
+                error_code: 429,
+                retryable: false,
+                error_id: "fx-cont-429-afterinit",
+              }),
+              { __exit: 3 },
+            ];
+      const out = await run(
+        "agent",
+        [
+          [
+            init("conv-1"),
+            {
+              event: "step_update",
+              step_update: {
+                step_index: 1,
+                state: "ACTIVE",
+                step_type: "tool",
+                tool_name: "write_to_file",
+                tool_info: { name: "write_to_file", parameters: { TargetFile: "notes.md" } },
+              },
+            },
+            { __write: ["notes.md", "notes from conv-1\n"] },
+            {
+              event: "step_update",
+              step_update: {
+                step_index: 1,
+                state: "DONE",
+                step_type: "tool",
+                tool_name: "write_to_file",
+                tool_info: {
+                  name: "write_to_file",
+                  parameters: { TargetFile: "notes.md" },
+                  output: "wrote notes.md",
+                },
+              },
+            },
+            ...fragments(["Notes written; trying command.\n"]),
+            {
+              event: "step_update",
+              step_update: {
+                step_index: 2,
+                state: "ACTIVE",
+                step_type: "tool",
+                tool_name: "run_command",
+                tool_info: {
+                  name: "run_command",
+                  parameters: { CommandLine: "curl http://127.0.0.1:9" },
+                },
+              },
+            },
+            {
+              event: "step_update",
+              step_update: {
+                step_index: 2,
+                state: "ERROR",
+                step_type: "tool",
+                tool_name: "run_command",
+                tool_info: {
+                  name: "run_command",
+                  parameters: { CommandLine: "curl http://127.0.0.1:9" },
+                  error: { type: "TOOL_ERROR", message: "permission denied" },
+                },
+              },
+            },
+            {
+              event: "result",
+              result: {
+                status: "SUCCESS",
+                response: "Notes written; trying command.\n",
+                denied_actions: [{ action: "command", display_name: "Bash" }],
+                usage,
+              },
+            },
+          ],
+          continuationFrames,
+          [init("conv-2"), succeededResult(answer)],
+        ],
+        undefined,
+        {
+          profiles: ["a", "b"],
+          limitAction: "rotate",
+          model: "claude-opus-5-5-high",
+          quotaEventSink: (_harnessId, ev) => quotaEvents.push(ev),
+        },
+      );
+      expect(fixture.spawns).toHaveLength(2);
+      expect(out.profiles).toEqual(["a", "a"]);
+      expect(out.conversations).toEqual([null, "conv-1"]);
+      expect(fixture.spawns[1]?.input).toMatch(/^ENGINE NOTE \(Claudexor continuation 1 of 2\)/);
+      expect(fixture.spawns[1]?.input).not.toContain("Review the fixture notes and report.");
+      expect(out.events.filter((e) => e.type === "route.profile.rotated")).toEqual([]);
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.exists("answer.md")).toBe(false);
+      expect(out.live.some((e) => e.request_refusal)).toBe(false);
+      const continuedStatus = out.live.find(
+        (e) => e.payload?.["code"] === "agy_permission_denial_continued",
+      );
+      expect(continuedStatus).toMatchObject({
+        credential_route: "vendor_native",
+        credential_profile_id: "a",
+      });
+      const rateLimitEv = quotaEvents.find((e) => e.rate_limit);
+      expect(rateLimitEv).toMatchObject({
+        credential_route: "vendor_native",
+        credential_profile_id: "a",
+        rate_limit: { applies_to_model_prefixes: ["claude-", "gpt-"] },
+      });
+      expect(out.live.filter((e) => e.permission_denial)).toHaveLength(1);
+      expect(out.terminal?.payload["resumable"]).toMatchObject({
+        cause: "permission_denied",
+        carriers: ["native", "packet"],
+        session: { harness: "agy", nativeSessionId: "conv-1", holderProfileId: "a" },
+      });
+      expect(out.read("patch.diff")).toContain("notes from conv-1");
+      expect(out.failure().vendorFailure).toMatchObject({
+        source: phase === "before_init" ? "agy_stderr" : "agy_result",
+      });
+    },
+  );
 });

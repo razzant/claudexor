@@ -1,5 +1,9 @@
 import { defineHarnessProgram } from "@claudexor/core";
-import type { HarnessProgramPlatform } from "@claudexor/schema";
+import {
+  HarnessCapabilityProfile as HarnessCapabilityProfileSchema,
+  type HarnessCapabilityProfile,
+  type HarnessProgramPlatform,
+} from "@claudexor/schema";
 
 const posix: HarnessProgramPlatform = {
   launcherDirs: ["{home}/.local/bin"],
@@ -95,3 +99,69 @@ export const AGY_PROGRAM = defineHarnessProgram({
  * run starts may open windows of their own.
  */
 export const AGY_WINDOWS_CONSOLE = "none";
+
+/** One manifest-owned declaration of the managed login's stdin contract. */
+export const AGY_MANAGED_LOGIN = { stdin: "terminal" } as const;
+
+/**
+ * Static auth/profile policy. Windows Credential Manager is scoped to the OS
+ * user, not the profile HOME, so only one enabled binding is honest there.
+ * Darwin keeps both the vendor file fallback and its private profile-local
+ * keychain; Linux retains the legacy profile-scoped file route.
+ */
+export const AGY_CAPABILITY_PROFILE: HarnessCapabilityProfile =
+  HarnessCapabilityProfileSchema.parse({
+    auth: {
+      supported_sources: ["native_session"],
+      preferred_source: "native_session",
+      credential_transports: [
+        {
+          source: "native_session",
+          kind: "config_file",
+          relocatable_by: ["HOME"],
+          platforms: ["linux"],
+        },
+        {
+          source: "native_session",
+          kind: "config_file",
+          relocatable_by: ["HOME"],
+          platforms: ["darwin"],
+        },
+        {
+          source: "native_session",
+          kind: "os_keychain",
+          relocatable_by: ["HOME"],
+          platforms: ["darwin"],
+        },
+        {
+          source: "native_session",
+          kind: "os_keychain",
+          relocatable_by: [],
+          platforms: ["win32"],
+        },
+      ],
+      credential_profile_policies: [
+        {
+          source: "native_session",
+          platforms: ["win32"],
+          identity_scope: "os_user",
+          max_enabled_profiles: 1,
+          cleanup_owner: "vendor",
+        },
+      ],
+      managed_login: AGY_MANAGED_LOGIN,
+    },
+    // workspace_write rides the vendor's `--mode accept-edits` permission policy;
+    // on agy >= 1.5.8 its session-only `--settings` also request the vendor's
+    // terminal sandbox (requested, not verified by the engine) — the same
+    // tool_policy class as claude/cursor.
+    access_control: {
+      readonly_mechanism: "permission_deny",
+      write_mechanism: "tool_policy",
+      auxiliary_writable_roots: false,
+    },
+    isolation: {
+      supported_containment: ["env_or_file_injection", "private_per_profile_keychain"],
+    },
+    attachment_inputs: [],
+  });

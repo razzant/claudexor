@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -6,6 +7,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,10 +15,12 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AGY_READ_ANYWHERE_RULE,
+  agyProfileSettingsRevisionMatch,
   agyReadsHeldBySettings,
   agySettingsPath,
   ensureAgyReadGrant,
   readAgyProfileSettings,
+  snapshotAgyProfileSettingsRevision,
   type AgyPermissionRules,
   type AgyProfileSettings,
 } from "./read-grant.js";
@@ -39,13 +43,17 @@ function profileHome(settings?: string): string {
 
 const read = (home: string): unknown => JSON.parse(readFileSync(agySettingsPath(home), "utf8"));
 const siblings = (home: string): string[] => readdirSync(dirname(agySettingsPath(home))).sort();
+const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 
 describe("agy profile read grant", () => {
   it("creates private settings with the read rule when the profile has none", () => {
     const home = profileHome();
-    expect(ensureAgyReadGrant(home)).toEqual({
+    const grant = ensureAgyReadGrant(home);
+    const written = readFileSync(agySettingsPath(home), "utf8");
+    expect(grant).toEqual({
       state: "added",
       rules: { allow: [AGY_READ_ANYWHERE_RULE], deny: [], ask: [] },
+      revision: { state: "file", sha256: sha256(written) },
     });
     expect(read(home)).toEqual({ permissions: { allow: [AGY_READ_ANYWHERE_RULE] } });
     expect(statSync(agySettingsPath(home)).mode & 0o777).toBe(0o600);
@@ -59,13 +67,16 @@ describe("agy profile read grant", () => {
         permissions: { allow: ["command(git status)"], deny: ["command(sudo *)"] },
       }),
     );
-    expect(ensureAgyReadGrant(home)).toEqual({
+    const added = ensureAgyReadGrant(home);
+    const before = readFileSync(agySettingsPath(home), "utf8");
+    expect(added).toEqual({
       state: "added",
       rules: {
         allow: ["command(git status)", AGY_READ_ANYWHERE_RULE],
         deny: ["command(sudo *)"],
         ask: [],
       },
+      revision: { state: "file", sha256: sha256(before) },
     });
     const expected = {
       theme: "dark",
@@ -76,10 +87,10 @@ describe("agy profile read grant", () => {
     };
     expect(read(home)).toEqual(expected);
     expect(statSync(agySettingsPath(home)).mode & 0o777).toBe(0o640);
-    const before = readFileSync(agySettingsPath(home), "utf8");
     expect(ensureAgyReadGrant(home)).toEqual({
       state: "present",
       rules: { ...expected.permissions, ask: [] },
+      revision: { state: "file", sha256: sha256(before) },
     });
     expect(readFileSync(agySettingsPath(home), "utf8")).toBe(before);
     expect(siblings(home)).toEqual(["settings.json"]);
@@ -145,6 +156,7 @@ describe("agy profile read grant", () => {
           reason: expect.stringContaining("could not be written"),
           // The rules as read, with the grant, stay known when saving fails.
           rules: { allow: [AGY_READ_ANYWHERE_RULE], deny: [], ask: [] },
+          revision: { state: "absent" },
         });
         expect(readdirSync(dir)).toEqual([]);
       } finally {
@@ -169,15 +181,24 @@ describe("agy profile read grant", () => {
       mode: 0o600,
     };
     const rules = { allow: [AGY_READ_ANYWHERE_RULE], deny: ["command(sudo)"], ask: [] };
-    expect(ensureAgyReadGrant(home, snapshot)).toEqual({ state: "added", rules });
+    const addedGrant = ensureAgyReadGrant(home, snapshot);
+    const granted = readFileSync(agySettingsPath(home), "utf8");
+    expect(addedGrant).toEqual({
+      state: "added",
+      rules,
+      revision: { state: "file", sha256: sha256(granted) },
+    });
     expect(read(home)).toEqual({
       theme: "snapshot",
       permissions: { deny: ["command(sudo)"], allow: [AGY_READ_ANYWHERE_RULE] },
     });
     // The file already holds exactly what this snapshot would write, as after
     // another run saved the same grant from the same settings: left alone.
-    const granted = readFileSync(agySettingsPath(home), "utf8");
-    expect(ensureAgyReadGrant(home, snapshot)).toEqual({ state: "present", rules });
+    expect(ensureAgyReadGrant(home, snapshot)).toEqual({
+      state: "present",
+      rules,
+      revision: { state: "file", sha256: sha256(granted) },
+    });
     expect(readFileSync(agySettingsPath(home), "utf8")).toBe(granted);
     // Settings saved after the snapshot are never replaced by it, and its
     // out-of-date lists are not handed on.
@@ -213,6 +234,76 @@ describe("agy profile read grant", () => {
     });
     expect(readFileSync(agySettingsPath(home), "utf8")).toBe(before);
   });
+
+  it("derives policy revision from read bytes or written grant and fails closed on uncertainty", () => {
+    // Pure in-memory revision comparisons: matching bytes pass; mismatch or unverifiable fail closed.
+    expect(
+      agyProfileSettingsRevisionMatch(
+        { state: "file", sha256: "aaa" },
+        { state: "file", sha256: "aaa" },
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      agyProfileSettingsRevisionMatch(
+        { state: "file", sha256: "aaa" },
+        { state: "file", sha256: "bbb" },
+      ),
+    ).toMatchObject({ ok: false, reason: "policy_changed" });
+    expect(
+      agyProfileSettingsRevisionMatch(
+        { state: "unverifiable", reason: "synthetic unknown" },
+        { state: "file", sha256: "aaa" },
+      ),
+    ).toEqual({ ok: false, reason: "policy_unverifiable", detail: "synthetic unknown" });
+
+    // A synthetic snapshot carrying no byte revision fails closed instead of re-reading disk.
+    const present = JSON.stringify({ permissions: { allow: [AGY_READ_ANYWHERE_RULE] } });
+    const home = profileHome(present);
+    const noRevSnapshot: Extract<AgyProfileSettings, { state: "read" }> = {
+      state: "read",
+      settings: JSON.parse(present),
+      rules: { state: "valid", lists: { allow: [AGY_READ_ANYWHERE_RULE], deny: [], ask: [] } },
+      text: present,
+      mode: 0o600,
+    };
+    expect(ensureAgyReadGrant(home, noRevSnapshot)).toMatchObject({
+      state: "present",
+      revision: { state: "unverifiable" },
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "marks a symlinked settings file unverifiable when not replaced by a regular-file grant write",
+    () => {
+      const home = profileHome();
+      const target = join(home, "target-settings.json");
+      const present = JSON.stringify({ permissions: { allow: [AGY_READ_ANYWHERE_RULE] } });
+      writeFileSync(target, present);
+      const settingsPath = agySettingsPath(home);
+      mkdirSync(dirname(settingsPath), { recursive: true });
+      symlinkSync(target, settingsPath);
+      const profile = readAgyProfileSettings(home);
+      expect(profile).toMatchObject({
+        state: "read",
+        revision: { state: "unverifiable", reason: "settings.json is a symlink" },
+      });
+      const grant = ensureAgyReadGrant(home, profile);
+      expect(grant).toMatchObject({
+        state: "present",
+        revision: { state: "unverifiable", reason: "settings.json is a symlink" },
+      });
+      expect(
+        agyProfileSettingsRevisionMatch(
+          grant.state === "present" ? grant.revision! : { state: "absent" },
+          snapshotAgyProfileSettingsRevision(home),
+        ),
+      ).toEqual({
+        ok: false,
+        reason: "policy_unverifiable",
+        detail: "settings.json is a symlink",
+      });
+    },
+  );
 });
 
 describe("agy profile settings read without writing", () => {
@@ -225,6 +316,7 @@ describe("agy profile settings read without writing", () => {
       rules: none,
       text: null,
       mode: 0o600,
+      revision: { state: "absent" },
     });
     expect(readdirSync(missing)).toEqual([]);
     const empty = profileHome("  \n");
@@ -234,6 +326,7 @@ describe("agy profile settings read without writing", () => {
       rules: none,
       text: "  \n",
       mode: 0o640,
+      revision: { state: "file", sha256: sha256("  \n") },
     });
     expect(readFileSync(agySettingsPath(empty), "utf8")).toBe("  \n");
   });
@@ -254,6 +347,7 @@ describe("agy profile settings read without writing", () => {
       },
       text: saved,
       mode: 0o640,
+      revision: { state: "file", sha256: sha256(saved) },
     });
     expect(readFileSync(agySettingsPath(home), "utf8")).toBe(saved);
     expect(statSync(agySettingsPath(home)).mtimeMs).toBe(before.mtimeMs);
@@ -282,6 +376,7 @@ describe("agy profile settings read without writing", () => {
       rules: { state: "invalid", reason: "settings.json permissions.ask is not a list of rules" },
       text: saved,
       mode: 0o640,
+      revision: { state: "file", sha256: sha256(saved) },
     });
     expect(readFileSync(agySettingsPath(home), "utf8")).toBe(saved);
   });

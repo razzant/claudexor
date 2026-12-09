@@ -9,6 +9,7 @@ import type {
   HarnessProcessingSpec,
   PreparedHarnessProcessing,
 } from "./adapter.js";
+import { abortSignalFromSpec } from "./runloop.js";
 
 /** Shared fallback for adapters without service controls. Never changes model,
  * effort, credential route, or output policy. Native observations stay unknown.
@@ -48,6 +49,7 @@ export async function prepareHarnessProcessing(
 export type ProcessingAdmission = (spec: HarnessRunSpec) => void | Promise<void>;
 
 export async function admitPreparedProcessing(spec: HarnessRunSpec): Promise<void> {
+  if (abortSignalFromSpec(spec)?.aborted) return;
   const admission = spec.extra["processingAdmission"];
   if (typeof admission === "function") await (admission as ProcessingAdmission)(spec);
 }

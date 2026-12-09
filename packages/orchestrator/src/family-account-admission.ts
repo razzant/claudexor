@@ -21,7 +21,12 @@
  * a `fail` limit policy or an empty pool stay terminal with their typed code.
  * The family, its key (Fast stays Fast) and the level placement never change.
  */
-import { ModelFamilyUnresolvedError, type PreparedHarnessProcessing } from "@claudexor/core";
+import {
+  ModelFamilyUnresolvedError,
+  abortSignalFromSpec,
+  type PreparedHarnessProcessing,
+  type ProcessingAdmission,
+} from "@claudexor/core";
 import {
   REOPENING_UNKNOWN_REFUSAL_CODE,
   isModelFamilySelector,
@@ -64,7 +69,8 @@ export function isAccountScopedRefusal(err: unknown): err is AccountScopedRefusa
  * on a sibling level or on the other speed (`…-high-fast` vs `…-high`) does not. */
 export type FamilyMemberBlock = (
   profile: CredentialProfile | null,
-  member: string,
+  member: string | null,
+  options?: { fromFamilySelector?: boolean },
 ) => AccountScopedRefusal | null;
 
 export function familyMemberBlock(
@@ -72,7 +78,7 @@ export function familyMemberBlock(
   harnessId: string,
   defaultRoute: "local_session" | "api_key" | null,
 ): FamilyMemberBlock {
-  return (profile, member) => {
+  return (profile, member, options) => {
     const subject = profile?.profile_id ?? null;
     const route = limitSubjectRoute(profile, defaultRoute);
     const exact = snapshots().map((snapshot) => ({
@@ -82,8 +88,15 @@ export function familyMemberBlock(
     const block = profileQuotaBlock(exact, harnessId, subject, route, member);
     if (!block) return null;
     const who = subject ? `credential profile "${subject}"` : "the default credentials";
+    const fromSelector = options?.fromFamilySelector ?? member !== null;
+    const target =
+      member === null
+        ? "this request"
+        : fromSelector
+          ? `"${member}", the member its family selector resolved to`
+          : `"${member}"`;
     const error = new Error(
-      `${who} (${harnessId}) cannot send "${member}", the member its family selector resolved to: ` +
+      `${who} (${harnessId}) cannot send ${target}: ` +
         `${block.kind === "exhausted" ? "an observed vendor window is spent" : "a vendor cooldown is active"} ` +
         `(${block.constraint_id ?? "cooldown"}${block.resets_at ? `; resets ${block.resets_at}` : ""}); the task was not sent`,
     );
@@ -409,33 +422,87 @@ export function reviewerFamilySeam(
  * the account that runs) is judged against THAT account's quota; a spent member
  * refuses the seat before the task is sent. The verdict never reads an earlier
  * account's member, and the panel's own admission (budget lease) runs after it
- * unchanged. Panels with no family seat are returned as given.
+ * unchanged. Without a quota source or any reviewers the input is returned unchanged.
  */
 export function withReviewerFamilyGate<
   I extends Pick<ReviewCandidateInput, "reviewers" | "onBeforeDispatch">,
 >(input: I, snapshots: (() => readonly QuotaSnapshot[]) | undefined): I {
-  if (!snapshots || !input.reviewers.some((r) => isModelFamilySelector(r.requestedModel)))
-    return input;
+  if (!snapshots || input.reviewers.length === 0) return input;
   const next = input.onBeforeDispatch;
   return {
     ...input,
     onBeforeDispatch: async (index: number, actual: HarnessRunSpec) => {
+      if (abortSignalFromSpec(actual)?.aborted) return;
       const reviewer = input.reviewers[index];
-      const member = actual.processing?.submittedNative;
-      if (
-        reviewer &&
-        isModelFamilySelector(actual.model_hint) &&
-        member &&
-        !isModelFamilySelector(member)
-      ) {
-        const blocked = familyMemberBlock(
-          snapshots,
-          reviewer.adapter.id,
-          preferenceRoute(actual.auth_preference),
-        )(actual.credential_profile ?? null, member);
-        if (blocked) throw blocked;
+      if (reviewer) {
+        const fromFamilySelector = isModelFamilySelector(actual.model_hint);
+        const submitted = actual.processing?.submittedNative?.trim() || null;
+        const member = fromFamilySelector
+          ? submitted && !isModelFamilySelector(submitted)
+            ? submitted
+            : null
+          : submitted || actual.model_hint?.trim() || null;
+        if (!fromFamilySelector || member !== null) {
+          const blocked = familyMemberBlock(
+            snapshots,
+            reviewer.adapter.id,
+            preferenceRoute(actual.auth_preference),
+          )(actual.credential_profile ?? null, member, { fromFamilySelector });
+          if (blocked) throw blocked;
+        }
       }
       await next?.(index, actual);
+    },
+  };
+}
+
+/** Check the resolved `(profile, model)` quota at dispatch and bind the same check for
+ * every in-call continuation process `spec` may start (family selectors and explicit ids). */
+export function admitFamilyMember(
+  spec: HarnessRunSpec,
+  nativeModel: string | null,
+  check: FamilyMemberBlock | undefined,
+): HarnessRunSpec {
+  if (!check) return spec;
+  const fromFamilySelector = isModelFamilySelector(spec.model_hint);
+  const member = fromFamilySelector
+    ? nativeModel && !isModelFamilySelector(nativeModel)
+      ? nativeModel
+      : null
+    : nativeModel?.trim() || spec.model_hint?.trim() || null;
+  if (fromFamilySelector && !member) return spec;
+  const refused = check(spec.credential_profile ?? null, member, { fromFamilySelector });
+  if (refused) throw refused;
+  return bindFamilyMemberAdmission(spec, member, check, { fromFamilySelector });
+}
+
+/** Re-check the resolved `(profile, model)` quota on every native send of `spec`
+ * (including any in-call continuation process an adapter may start). */
+export function bindFamilyMemberAdmission(
+  spec: HarnessRunSpec,
+  member: string | null,
+  check: (
+    profile: CredentialProfile | null,
+    member: string | null,
+    options?: { fromFamilySelector?: boolean },
+  ) => Error | null,
+  options?: { fromFamilySelector?: boolean },
+): HarnessRunSpec {
+  const prior = spec.extra["processingAdmission"];
+  return {
+    ...spec,
+    extra: {
+      ...spec.extra,
+      processingAdmission: async (actual: HarnessRunSpec) => {
+        if (abortSignalFromSpec(actual)?.aborted) return;
+        const refused = check(
+          actual.credential_profile ?? spec.credential_profile ?? null,
+          member,
+          options,
+        );
+        if (refused) throw refused;
+        if (typeof prior === "function") await (prior as ProcessingAdmission)(actual);
+      },
     },
   };
 }

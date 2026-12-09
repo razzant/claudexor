@@ -26,6 +26,7 @@ import {
   agyWorkspaceWriteTerminal,
   agyWorkspaceWriteTerminalPlan,
   withAgySessionSettings,
+  withAgyTurnSessionPolicy,
 } from "./session-policy.js";
 
 const homes: string[] = [];
@@ -305,10 +306,24 @@ describe("agy readonly session policy (#653)", () => {
         });
 
         const terminalOnly = await drain(
-          withAgySessionSettings({ ...AGY_WORKSPACE_WRITE_TERMINAL }, "s", async function* () {}, {
-            access: "workspace_write",
-            written: () => [agyWorkspaceWritePolicyEvent("s")],
-          }),
+          withAgyTurnSessionPolicy(
+            {
+              settings: { ...AGY_WORKSPACE_WRITE_TERMINAL },
+              sessionId: "s",
+              access: "workspace_write",
+              required: false,
+              terminalRequested: true,
+              profileHome: blocked,
+              policyRevision: { state: "absent" },
+            },
+            async function* (policy) {
+              expect(policy.settingsArgs).toEqual([]);
+              expect(policy.confirmContinuationPolicy()).toMatchObject({
+                ok: false,
+                reason: "policy_unverifiable",
+              });
+            },
+          ),
         );
         expect(terminalOnly.map((event) => event.payload?.["code"])).toEqual([
           "agy_workspace_write_session_policy_unwritable",

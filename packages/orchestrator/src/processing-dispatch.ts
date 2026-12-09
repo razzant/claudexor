@@ -4,7 +4,11 @@ import {
   RoutingPreflightError,
   type BudgetLedger,
 } from "@claudexor/budget";
-import type { PreparedHarnessProcessing, ProcessingAdmission } from "@claudexor/core";
+import {
+  abortSignalFromSpec,
+  type PreparedHarnessProcessing,
+  type ProcessingAdmission,
+} from "@claudexor/core";
 import type {
   BillingKnowledge,
   BudgetLease,
@@ -130,6 +134,7 @@ export function processingAdmissionForLease(
   // carry an old included/zero verdict into a newly unknown or metered route.
   const estimate = lease.cost.estimatedUsd;
   return (actual) => {
+    if (abortSignalFromSpec(actual)?.aborted) return;
     const prepared = preparedCost(actual, harnessId);
     if (!prepared) return;
     const cost: CostEvidence =

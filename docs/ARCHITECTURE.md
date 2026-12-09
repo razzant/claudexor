@@ -8690,8 +8690,8 @@ SSE / `--json-stream`), never a verdict axis. Persistence into attempt events
 is guaranteed for consumers that drain the stream to completion; an
 orchestrator-side abort that stops consuming before the terminal event does
 not persist it (bounded residue). AGY observes redacted stderr lines before tail
-eviction, retains only confirmed native denial and projects it as typed run evidence;
-a nonempty typed final remains usable with a warning, never proof of tool success.
+eviction, retains only confirmed native denial and projects it as typed run evidence
+(a turn ended on a native denial is never a success; see In-run continuation below).
 
 Structured output: routes whose manifest declares `json_schema_output`
 receive `HarnessRunSpec.output_schema` — a CALLER-supplied per-run schema the
@@ -8996,9 +8996,14 @@ sticky fact of the attempt (an accepted answer, agent progress, a file change
 or a diff in any try). An attempt that did not act keeps the rotation and
 transient rules above, except typed context exhaustion, the max-turns cap and
 native permission refusal end the attempt rather than replaying the same limitation. AGY's adapter
-recognizes exact native-stderr auto-denial, not empty output or model prose.
-Only a nonempty typed final keeps an answer with that warning; narration
-cannot make the refusal successful. `permission_denial` records
+recognizes headless auto-denial from the result's `denied_actions` on a turn the vendor
+ended there, or the exact native-stderr diagnostic, never empty output or model prose;
+such a turn is never a success, whatever text or typed final it produced. Inside one
+adapter call (run and review alike) the agy adapter normalizes that vendor protocol: a
+native denial that cut the turn leads to a bounded continuation of the same conversation
+without upgrading access, and the refused action is not retried (at most 2 per call, so
+per native try; finite across an attempt's retries). Only when it cannot go on does one
+`permission_denial` leave the adapter; it records
 `capability_refused`/`permission_denied` without upgrading access or retrying.
 A DONE tool without output is diagnostic, not successful read evidence. After progress: a typed vendor limit on an
 unpinned `rotate` route hops to the next eligible account and the next try

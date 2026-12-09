@@ -209,7 +209,16 @@ describe("AGY native permission at the actual consumer boundary", () => {
     "%s/%s/%s: narration + zero exit + native denial is not a final answer or a retry",
     async (mode, final, detail) => {
       const out = await run(mode, final, detail === "evicted" ? longDiagnostic : diagnostic);
-      expect(fixture.spawns).toHaveLength(1);
+      // #818: the adapter continues the same conversation twice (same settings,
+      // the engine note as input), never a fresh replay; every turn is refused again.
+      expect(fixture.spawns).toHaveLength(3);
+      expect(fixture.spawns[0]!.args).not.toContain("--conversation");
+      for (const spawn of fixture.spawns.slice(1)) {
+        expect(spawn.args.slice(0, -2)).toEqual(fixture.spawns[0]!.args);
+        expect(spawn.args.slice(-2)).toEqual(["--conversation", "fixture"]);
+        expect(spawn.input).toContain("ENGINE NOTE (Claudexor continuation");
+      }
+      if (mode === "ask") expect(fixture.spawns[2]!.args).toContain("--settings");
       expect(fixture.spawns[0]!.spec.access).toBe(mode === "ask" ? "readonly" : "workspace_write");
       expect(out.events.filter((event) => event.type === "route.profile.rotated")).toEqual([]);
       expect(out.resumable).toMatchObject({ cause: "permission_denied" });
@@ -226,11 +235,13 @@ describe("AGY native permission at the actual consumer boundary", () => {
       const durable = readFileSync(join(out.result.runDir, "events.jsonl"), "utf8");
       expect(durable).toContain(narration);
       const denial = out.events.find((event) => event.payload["permission_denial"]);
+      expect(out.events.filter((event) => event.payload["permission_denial"])).toHaveLength(1);
       expect(denial?.payload).toMatchObject({
         type: "error",
         permission_denial: { permission: "read_file", source: "agy_native_stderr" },
-        payload: { code: "permission_denied" },
+        payload: { code: "permission_denied", continuations: 2, continuation_stopped: "exhausted" },
       });
+      expect(durable).toContain('"code":"agy_permission_denial_continued"');
       expect(durable).toContain(
         '"permission_denial":{"permission":"read_file","source":"agy_native_stderr"}',
       );
@@ -252,19 +263,21 @@ describe("AGY native permission at the actual consumer boundary", () => {
     },
   );
   it.each(["ask", "agent"] as const)(
-    "%s: a real typed final plus warning stays usable (INV-044)",
+    "%s: a typed final of a turn the native diagnostic says agy ended is not a success (#818)",
     async (mode) => {
       const out = await run(mode, "answer", longDiagnostic);
-      expect(fixture.spawns).toHaveLength(1);
-      expect(out.result.lifecycle).toBe("succeeded");
-      expect(out.resumable).toBeUndefined();
-      expect(readFileSync(join(out.finalDir, "answer.md"), "utf8")).toContain(
-        "Verified fixture answer.",
-      );
-      expect(JSON.stringify(out.result.facts)).not.toContain("capability_refused");
+      expect(fixture.spawns).toHaveLength(3);
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.resumable).toMatchObject({ cause: "permission_denied" });
+      expect(existsSync(join(out.finalDir, "answer.md"))).toBe(false);
+      // The answer text is retained evidence, never the run's answer.
+      const durable = readFileSync(join(out.result.runDir, "events.jsonl"), "utf8");
+      expect(durable).toContain("Verified fixture answer.");
+      expect(durable).toContain('"non_success_result":true');
+      expect(out.events.filter((event) => event.payload["permission_denial"])).toHaveLength(1);
       expect(out.events.find((event) => event.payload["permission_denial"])?.payload).toMatchObject(
         {
-          type: "status",
+          type: "error",
           permission_denial: { permission: "read_file", source: "agy_native_stderr" },
         },
       );
