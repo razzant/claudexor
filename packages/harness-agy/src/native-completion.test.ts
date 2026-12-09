@@ -973,6 +973,7 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
       lineAtSec: number,
       stepAtSec: number | null,
       exit: Partial<HarnessEvent>,
+      result?: Record<string, unknown>,
     ) => {
       const at = (sec: number) => new Date(Date.UTC(2026, 11, 9, 12, 0, sec));
       vi.setSystemTime(at(0));
@@ -983,6 +984,10 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
       if (stepAtSec !== null) {
         vi.setSystemTime(at(stepAtSec));
         events.push(...step("connection reset by peer"));
+      }
+      if (result !== undefined) {
+        vi.setSystemTime(at(20));
+        events.push(...parseAgyEvent({ event: "result", result }, "test")!);
       }
       vi.setSystemTime(at(30));
       events.push(event({ ts: at(30).toISOString(), ...exit }));
@@ -998,14 +1003,57 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
     const failed = {
       payload: { exit_code: 1, harness_reported_error: true, stderr_tail: quotaLine },
     };
+    const genericErrorResult = { status: "ERROR", response: "", error: "" };
 
-    // Quota line first, later non-quota step: the step is the cause, no cooldown.
+    // Quota line first, later non-quota step: the step is the cause, no cooldown,
+    // even when a trailing generic/empty result: ERROR follows.
     const overtaken = await run(1, 5, failed);
     expect(overtaken.filter((e) => e.rate_limit)).toEqual([]);
     expect(overtaken.find((e) => e.type === "error")?.error).toBe("connection reset by peer");
+    const overtakenWithGenericResult = await run(1, 5, failed, genericErrorResult);
+    expect(overtakenWithGenericResult.filter((e) => e.rate_limit)).toEqual([]);
+    expect(overtakenWithGenericResult.find((e) => e.type === "error")?.error).toBe(
+      "connection reset by peer",
+    );
+    expect(overtakenWithGenericResult.at(-1)?.payload?.["vendor_failure"]).toMatchObject({
+      message: "connection reset by peer",
+      source: "agy_step",
+    });
+
     // Positive control: the quota line observed AFTER the step is the genuine late 429.
     const late = await run(9, 5, failed);
     expect(limitOf(late).retry_delay_ms).toBe(3 * 3600_000);
+    const lateWithGenericResult = await run(9, 5, failed, genericErrorResult);
+    expect(limitOf(lateWithGenericResult).retry_delay_ms).toBe(3 * 3600_000);
+    expect(lateWithGenericResult.filter((e) => e.request_refusal)).toEqual([]);
+
+    // Positive control: a successful final clears the earlier step and stderr quota.
+    const recovered = await run(
+      1,
+      5,
+      { payload: { exit_code: 0, harness_reported_error: true, stderr_tail: quotaLine } },
+      { status: "SUCCESS", response: "Recovered answer." },
+    );
+    expect(recovered.filter((e) => e.type === "error")).toEqual([]);
+    expect(recovered.filter((e) => e.rate_limit)).toEqual([]);
+    expect(recovered.find((e) => e.type === "message" && e.final)?.text).toBe("Recovered answer.");
+    expect(recovered.at(-1)?.payload?.["harness_reported_error"]).toBeUndefined();
+
+    // Explicit terminal results (non-quota or quota) still supersede the earlier step.
+    const explicitNonQuota = await run(1, 5, failed, {
+      status: "ERROR",
+      response: "",
+      error: "INVALID_ARGUMENT",
+    });
+    expect(explicitNonQuota.filter((e) => e.rate_limit)).toEqual([]);
+    expect(explicitNonQuota.find((e) => e.type === "error")?.error).toBe("INVALID_ARGUMENT");
+    const explicitQuota = await run(1, 5, failed, {
+      status: "ERROR",
+      response: "",
+      error: `${THIRD_PARTY} Resets in 2h.`,
+    });
+    expect(limitOf(explicitQuota).retry_delay_ms).toBe(2 * 3600_000);
+
     // Cancellation and a zero-exit end with no reliable result never read a past line as quota.
     const cancelled = await run(1, null, {
       aborted: true,

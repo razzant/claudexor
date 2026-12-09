@@ -16,6 +16,7 @@ const PLAIN_STDERR_ERROR_RE =
   /^(?:(?:agy|jetski)\s*:\s*)?(?:error|fatal|resource_exhausted)\s*[:(]/i;
 const GENERIC_RESULT_CODES = new Set(["", "ERROR", "FAILED", "UNKNOWN"]);
 const GENERIC_RESULT_ERROR_RE = /^agy terminal status (?:ERROR|FAILED|unknown)$/i;
+const GENERIC_STEP_ERROR_RE = /^agy reported an error step$/i;
 
 interface TerminalStderrError {
   words: string;
@@ -24,17 +25,34 @@ interface TerminalStderrError {
   observedAt: string;
 }
 
-function isUndecisiveTerminalError(event: HarnessEvent): boolean {
+function isUndecisiveVendorFailure(
+  event: HarnessEvent,
+  expectedSource: "agy_result" | "agy_step",
+): boolean {
+  if (event.rate_limit) return false;
   const vf = event.payload?.["vendor_failure"];
   if (vf && typeof vf === "object" && !Array.isArray(vf)) {
     const rec = vf as Record<string, unknown>;
-    if (rec["source"] !== "agy_result") return false;
+    if (rec["source"] !== expectedSource) return false;
     if (typeof rec["message"] === "string" && rec["message"].trim()) return false;
     const code = typeof rec["code"] === "string" ? rec["code"].trim().toUpperCase() : "";
     return GENERIC_RESULT_CODES.has(code);
   }
   const text = event.error?.trim() ?? "";
-  return text === "" || GENERIC_RESULT_ERROR_RE.test(text);
+  return (
+    text === "" ||
+    (expectedSource === "agy_result"
+      ? GENERIC_RESULT_ERROR_RE.test(text)
+      : GENERIC_STEP_ERROR_RE.test(text))
+  );
+}
+
+function isUndecisiveTerminalError(event: HarnessEvent): boolean {
+  return isUndecisiveVendorFailure(event, "agy_result");
+}
+
+function isMeaningfulStepError(event: HarnessEvent): boolean {
+  return !isUndecisiveVendorFailure(event, "agy_step");
 }
 
 function withoutActionableLimit(event: HarnessEvent): HarnessEvent {
@@ -102,9 +120,16 @@ export function selectAgyTerminalError(input: {
   let sawTerminalResult = input.sawTerminalResult;
   let finalError: HarnessEvent | undefined;
   let missingResultError: HarnessEvent | undefined;
+  const effectiveTerminalError =
+    input.pendingTerminalError &&
+    isUndecisiveTerminalError(input.pendingTerminalError) &&
+    input.pendingStepError &&
+    isMeaningfulStepError(input.pendingStepError)
+      ? undefined
+      : input.pendingTerminalError;
 
-  if (input.pendingTerminalError) {
-    finalError = input.pendingTerminalError;
+  if (effectiveTerminalError) {
+    finalError = effectiveTerminalError;
     if (finalError.rate_limit) {
       if (input.stderrQuota?.rate_limit) {
         const enriched = enrichRateLimit(finalError.rate_limit, input.stderrQuota.rate_limit);
@@ -362,6 +387,15 @@ export function createAgyNativeCompletion() {
           } else {
             pendingStepError = event;
           }
+          continue;
+        }
+        if (
+          isUndecisiveTerminalError(event) &&
+          ((pendingStepError && isMeaningfulStepError(pendingStepError)) ||
+            (pendingTerminalError && !isUndecisiveTerminalError(pendingTerminalError)))
+        ) {
+          pendingEmptySuccess = undefined;
+          sawTerminalResult = true;
           continue;
         }
         if (pendingTerminalError) yield pendingTerminalError;
