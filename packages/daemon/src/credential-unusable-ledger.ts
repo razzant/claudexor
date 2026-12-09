@@ -7,7 +7,7 @@ import {
 } from "@claudexor/core";
 import type { CredentialUnusableObservation } from "@claudexor/schema";
 import { CredentialUnusableObservation as CredentialUnusableObservationSchema } from "@claudexor/schema";
-import { CredentialGeneration } from "./credential-generation.js";
+import { CredentialGeneration, type CredentialBindingScope } from "./credential-generation.js";
 
 /** No observation may outlive this bound, whatever its producer asked for. */
 const MAX_TTL_MS = 24 * 60 * 60_000;
@@ -236,11 +236,11 @@ export class CredentialUnusableLedger implements CredentialEvidenceAuthority {
 
   /** Credential generation changed wholesale (login/logout): every verdict
    * about the old generation is void. */
-  noteCredentialChange(): void {
+  noteCredentialChange(bindingScope: CredentialBindingScope = null): void {
     this.rows.clear();
     this.orders.clear();
     this.successes.clear();
-    this.credentials.noteCredentialChange();
+    this.credentials.noteCredentialChange(bindingScope);
   }
 
   /** ONE subject's credential changed (a control-API profile or profile-secret

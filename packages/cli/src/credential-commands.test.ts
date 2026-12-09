@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -246,7 +246,7 @@ async function withScriptedSetupDaemon<T>(
   script: {
     afterCreate: ScriptedJobState[];
     onCancel?: ScriptedJobState;
-    harness?: "cursor" | "grok";
+    harness?: "cursor" | "grok" | "agy";
   },
   fn: (
     ensureDaemon: () => Promise<{ addr: { baseUrl: string; token: string } }>,
@@ -454,84 +454,14 @@ describe("claudexor profiles login machine output", () => {
     },
   );
 
-  it("prepares an agy profile before the direct vendor login spawn", async () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-agy-login-"));
-    const previous = process.env.CLAUDEXOR_CONFIG_DIR;
-    const previousBin = process.env.CLAUDEXOR_AGY_BIN;
-    process.env.CLAUDEXOR_CONFIG_DIR = root;
-    const fakeAgy = join(root, "agy");
-    writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n");
-    chmodSync(fakeAgy, 0o755);
-    process.env.CLAUDEXOR_AGY_BIN = fakeAgy;
-    const locator = join(root, "profiles", "agy-work");
-    mkdirSync(locator, { recursive: true, mode: 0o700 });
-    const agyRow = row("agy", "work");
-    const listing = {
-      profiles: [{ ...agyRow, profile: { ...agyRow.profile, isolation_locator: locator } }],
-      harnessAccounts: [],
-      accountPools: [],
-    };
-    const order: string[] = [];
-    const spawnSync = vi.fn(() => {
-      order.push("spawn");
-      return { status: 0, signal: null, stdout: "", stderr: "" } as never;
-    });
-    const prepare = vi.fn((home: string) => {
-      expect(home).toBe(realpathSync(locator));
-      expect(order).toEqual([]);
-      order.push("prepare");
-    });
-    let gets = 0;
-    try {
-      const code = await profilesCommandWithDeps(
-        parseArgs(["profiles", "login", "agy", "work"]),
-        false,
-        {
-          daemonGet: async () => {
-            gets += 1;
-            return gets === 1
-              ? listing
-              : {
-                  ...listing,
-                  profiles: [
-                    {
-                      ...listing.profiles[0],
-                      status: {
-                        profile_id: "work",
-                        harness_id: "agy",
-                        availability: "available",
-                        verification: "passed",
-                      },
-                    },
-                  ],
-                };
-          },
-          spawnSync,
-          prepareAgyProfileKeychain: prepare,
-        },
-      );
-      expect(code).toBe(0);
-      expect(order).toEqual(["prepare", "spawn"]);
-      expect(prepare).toHaveBeenCalledOnce();
-      expect(spawnSync).toHaveBeenCalledOnce();
-      // Interactive sign-in stays visible in THIS terminal; only background
-      // helpers hide their Windows console.
-      const [, , loginOptions] = spawnSync.mock.calls[0] as unknown as [string, string[], object];
-      expect(loginOptions).toMatchObject({ stdio: "inherit" });
-      expect(loginOptions).not.toHaveProperty("windowsHide");
-    } finally {
-      if (previous === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previous;
-      if (previousBin === undefined) delete process.env.CLAUDEXOR_AGY_BIN;
-      else process.env.CLAUDEXOR_AGY_BIN = previousBin;
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
   const loginDeps = (
     ensureDaemon: () => Promise<{ addr: { baseUrl: string; token: string } }>,
     order: string[],
-    options: { receipt: boolean; interruptDuringAttach?: boolean; harness?: "cursor" | "grok" },
+    options: {
+      receipt: boolean;
+      interruptDuringAttach?: boolean;
+      harness?: "cursor" | "grok" | "agy";
+    },
   ) => {
     let interrupt: (() => void) | null = null;
     return {
@@ -562,33 +492,38 @@ describe("claudexor profiles login machine output", () => {
     };
   };
 
-  it("Grok profile login uses managed completion and re-reads fresh account status", async () => {
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const order: string[] = [];
-    await withScriptedSetupDaemon(
-      { harness: "grok", afterCreate: ["running", "succeeded"] },
-      async (ensureDaemon, calls, requests) => {
-        expect(
-          await profilesCommandWithDeps(
-            parseArgs(["profiles", "login", "grok", "work"]),
-            false,
-            loginDeps(ensureDaemon, order, { receipt: true, harness: "grok" }),
-          ),
-        ).toBe(0);
-        expect(calls).toEqual(["create", "status", "status"]);
-        expect(requests).toEqual([
-          {
-            harness: "grok",
-            action: "login",
-            authRequest: "subscription",
-            profileId: "work",
-            transport: "client_pty",
-          },
-        ]);
-        expect(order).toEqual(["get", "attach setup-scripted-1", "unsubscribe", "get"]);
-      },
-    );
-  });
+  it.each(["grok", "agy"] as const)(
+    "%s profile login uses managed completion and re-reads fresh account status",
+    async (harness) => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const order: string[] = [];
+      await withScriptedSetupDaemon(
+        { harness, afterCreate: ["running", "succeeded"] },
+        async (ensureDaemon, calls, requests) => {
+          expect(
+            await profilesCommandWithDeps(
+              parseArgs(["profiles", "login", harness, "work"]),
+              false,
+              loginDeps(ensureDaemon, order, { receipt: true, harness }),
+            ),
+          ).toBe(0);
+          expect(calls).toEqual(["create", "status", "status"]);
+          // The daemon's setup owner, not a direct vendor spawn, observes the login:
+          // an AGY credential replacement reaches the quota registry through it.
+          expect(requests).toEqual([
+            {
+              harness,
+              action: "login",
+              authRequest: "subscription",
+              profileId: "work",
+              transport: "client_pty",
+            },
+          ]);
+          expect(order).toEqual(["get", "attach setup-scripted-1", "unsubscribe", "get"]);
+        },
+      );
+    },
+  );
 
   it.each([
     ["succeeded", 0],

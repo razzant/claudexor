@@ -230,8 +230,9 @@ function interactionResolvedVerdict(payload: unknown): FoldVerdict {
 
 /** Both quota slots are keyed by the LEGACY base snapshot, which is the key
  * the committing upsert carries on the wire (sources are harness-specific, so
- * the only legacy remap — cursor_rate_limit to claude_api_retry — never
- * collides with a genuine legacy-source snapshot of the same subject). */
+ * the legacy remaps — cursor_rate_limit, grok_rate_limit and agy_rate_limit to
+ * claude_api_retry — never collide with a genuine legacy-source snapshot of
+ * the same subject). */
 function scopedPreparedKey(payload: unknown): string | null {
   const snapshot = QuotaSnapshotSchema.safeParse(object(payload)?.snapshot);
   return snapshot.success ? snapshotKey(legacyV320Snapshot(snapshot.data)) : null;

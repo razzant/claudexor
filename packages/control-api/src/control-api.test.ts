@@ -880,6 +880,12 @@ describe("DaemonControlApiServer", () => {
           location: "query",
           enum: ["true", "false"],
         }),
+        // #819: post-6.6.4 QuotaSource names (agy_rate_limit) are negotiated.
+        expect.objectContaining({
+          name: "x-claudexor-quota-sources",
+          location: "header",
+          enum: ["1"],
+        }),
       ]);
       expect(credentialProfiles?.responseSchema).toBe("ControlCredentialProfilesQueryResponse");
       const models = ops.find((o) => o.path === "/v2/harnesses/:id/models");
@@ -13099,12 +13105,28 @@ describe("DaemonControlApiServer", () => {
               location: "query",
               enum: ["true", "false"],
             }),
+            // #819: post-6.6.4 QuotaSource names (agy_rate_limit) are negotiated.
+            expect.objectContaining({
+              name: "x-claudexor-quota-sources",
+              location: "header",
+              required: false,
+              repeatable: false,
+              enum: ["1"],
+            }),
           ],
         });
         expect(operations.find((operation) => operation.id === "post:quota")).toMatchObject({
           parameters: [
             expect.objectContaining({ name: "view", enum: ["resources"] }),
             expect.objectContaining({ name: "includeApiKeys", enum: ["true", "false"] }),
+            // #819: post-6.6.4 QuotaSource names (agy_rate_limit) are negotiated.
+            expect.objectContaining({
+              name: "x-claudexor-quota-sources",
+              location: "header",
+              required: false,
+              repeatable: false,
+              enum: ["1"],
+            }),
           ],
         });
         // A service must honor negotiation, never silently downgrade or leak

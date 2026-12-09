@@ -1,11 +1,6 @@
-import type {
-  HarnessEvent,
-  RateLimitSignal,
-  ToolKind,
-  ToolRef,
-  VendorFailureEvidence,
-} from "@claudexor/schema";
+import type { HarnessEvent, ToolKind, ToolRef, VendorFailureEvidence } from "@claudexor/schema";
 import { nowIso, redactSecrets } from "@claudexor/util";
+import { agyInferenceQuotaSignal } from "./quota-signal.js";
 
 type Json = any;
 
@@ -140,6 +135,24 @@ export function parseAgyEvent(obj: Json, sessionId: string): HarnessEvent[] | nu
         text: step.text_delta,
         payload: { delta: true },
       });
+    } else if (stepType === "error" || step.state === "ERROR") {
+      // Non-tool error step (provisional until a terminal `result` or exit).
+      // Emit structured non-quota error steps too so a later non-quota step
+      // supersedes an earlier quota step when the process exits without
+      // `result`, while a subsequent `result: SUCCESS` still clears both.
+      // Tool steps stay in the branch above, and model prose in text_delta
+      // never enters here.
+      const stepError = step.error ?? step.error_message ?? step.error_details;
+      const rateLimit = agyInferenceQuotaSignal(stepError, ts);
+      const stepCode = typeof step.state === "string" && step.state ? step.state : "ERROR";
+      events.push({
+        type: "error",
+        session_id: sessionId,
+        ts,
+        error: summarize(stepError) || "agy reported an error step",
+        payload: { vendor_failure: agyVendorFailure(stepCode, stepError, "agy_step") },
+        ...(rateLimit ? { rate_limit: rateLimit } : {}),
+      });
     }
     // user_input / checkpoint / finish / unknown / future types: recognized
     // lifecycle no-ops. Step usage is deliberately NOT emitted: the recorded
@@ -197,7 +210,7 @@ export function parseAgyEvent(obj: Json, sessionId: string): HarnessEvent[] | nu
       // A non-SUCCESS result is failure evidence, never answer material: the
       // model's own text rides exact, non-final retained evidence; the
       // vendor's status and error ride the error as its typed diagnostic.
-      const rateLimit = agyInferenceQuotaSignal(r.error);
+      const rateLimit = agyInferenceQuotaSignal(r.error, ts);
       events.push(...nonSuccessEvidence(r, sessionId, ts), {
         type: "error",
         session_id: sessionId,
@@ -244,7 +257,11 @@ function nonSuccessEvidence(r: Json, sessionId: string, ts: string): HarnessEven
 
 /** The result's own terminal status (machine-readable, verbatim) and its error
  * words. Opaque evidence: nothing branches on either (VendorFailureEvidence). */
-function agyVendorFailure(status: string, error: unknown): VendorFailureEvidence {
+function agyVendorFailure(
+  status: string,
+  error: unknown,
+  source = "agy_result",
+): VendorFailureEvidence {
   const words =
     typeof error === "string"
       ? error
@@ -254,22 +271,8 @@ function agyVendorFailure(status: string, error: unknown): VendorFailureEvidence
   return {
     code: status && status.length <= 128 ? status : null,
     message: words.trim() ? redactSecrets(words).slice(0, 4000) : null,
-    source: "agy_result",
+    source,
   };
-}
-
-/**
- * AGY puts this refusal in the structured `result.error` field, but the
- * current vendor does not expose a stable machine code or absolute reset
- * timestamp for it. Keep the exact vendor record as evidence and use the
- * existing unknown-reopening contract so the continuation owner will not
- * replay the same native session as if this were a transport interruption.
- */
-function agyInferenceQuotaSignal(error: unknown): RateLimitSignal | undefined {
-  const words =
-    typeof error === "string" ? error : error && typeof error === "object" ? summarize(error) : "";
-  if (!/\bindividual quota reached\b/i.test(words)) return undefined;
-  return { resets_at: null, retry_delay_ms: null, reopening: "unknown" };
 }
 
 /** Tools that MUTATE the workspace. The regex catches the vendor's naming

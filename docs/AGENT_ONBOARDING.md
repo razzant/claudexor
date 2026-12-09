@@ -64,11 +64,11 @@ contract throughout these steps, including repair and connection recovery.
    `claudexor profiles login <harness> <profile-id>` when the harness requires
    a named binding (Antigravity and Grok Build do). Claudexor runs the vendor CLI's own
    login under the effective platform policy; a profile HOME is not a promise
-   of separate credential custody on every OS. Cursor and Grok Build
+   of separate credential custody on every OS. Cursor, Grok Build and AGY
    `profiles login` use a daemon setup job attached to the same terminal;
    `claudexor setup cancel` and `claudexor setup reconcile` expose its existing
    recovery operations.
-   Claude/AGY profile login retains its direct vendor terminal path.
+   Claude profile login retains its direct vendor terminal path.
    Non-Codex `profiles login --json` remains unsupported; it creates no job.
    For codex the default is
    device-auth: the app/CLI shows a URL and one-time code without a Terminal.

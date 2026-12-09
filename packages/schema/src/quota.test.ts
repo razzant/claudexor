@@ -352,3 +352,84 @@ it("declared model prefixes share blocking semantics without inventing unknown f
     },
   ]);
 });
+
+it("keeps availability.resets_at and scoped resets_at null for unknown-reopening refusals (#819)", () => {
+  const recheck5m = "2026-08-18T12:05:00.000Z";
+  const unscoped = quotaSnapshotAvailability(
+    {
+      constraints: [
+        constraint({
+          id: "cooldown:reopening_unknown",
+          used_ratio: null,
+          resets_at: null,
+          cooldown_until: recheck5m,
+        }),
+      ],
+    },
+    { now: NOW },
+  );
+  expect(unscoped).toEqual({
+    state: "cooldown",
+    blocking_constraints: ["cooldown:reopening_unknown"],
+    resets_at: null,
+    model_scoped_exhaustions: [],
+  });
+
+  const scopedId = "cooldown:reopening_unknown:model:claude-opus-4-6-thinking";
+  const scopedSnap = {
+    constraints: [
+      constraint({
+        id: scopedId,
+        applies_to_models: ["claude-opus-4-6-thinking"],
+        applies_to_model_prefixes: ["claude-", "gpt-"],
+        used_ratio: null,
+        resets_at: null,
+        cooldown_until: recheck5m,
+      }),
+    ],
+  };
+  expect(quotaSnapshotAvailability(scopedSnap, { now: NOW, model: "claude-opus-5-5" })).toEqual({
+    state: "cooldown",
+    blocking_constraints: [scopedId],
+    resets_at: null,
+    model_scoped_exhaustions: [
+      {
+        constraint_id: scopedId,
+        applies_to_models: ["claude-opus-4-6-thinking"],
+        applies_to_model_prefixes: ["claude-", "gpt-"],
+        resets_at: null,
+      },
+    ],
+  });
+  expect(quotaSnapshotAvailability(scopedSnap, { now: NOW, model: "gemini-4-carbon" })).toEqual({
+    state: "available",
+    blocking_constraints: [],
+    resets_at: null,
+    model_scoped_exhaustions: [
+      {
+        constraint_id: scopedId,
+        applies_to_models: ["claude-opus-4-6-thinking"],
+        applies_to_model_prefixes: ["claude-", "gpt-"],
+        resets_at: null,
+      },
+    ],
+  });
+
+  // Mixed with a dated window: unknown reopening keeps snapshot resets_at null.
+  const mixed = quotaSnapshotAvailability(
+    {
+      constraints: [
+        constraint({
+          id: "cooldown:reopening_unknown",
+          used_ratio: null,
+          resets_at: null,
+          cooldown_until: recheck5m,
+        }),
+        constraint({ id: "weekly", used_ratio: 1, resets_at: FUTURE, cooldown_until: null }),
+      ],
+    },
+    { now: NOW },
+  );
+  expect(mixed.state).toBe("exhausted");
+  expect(mixed.resets_at).toBeNull();
+});

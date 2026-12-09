@@ -17,7 +17,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { trackRequest } from "./request-timing.js";
 import { parseRunDetailQuery, serveRunDetail } from "./run-detail-route.js";
 import { handleDeferredMessageRoute } from "./deferred-message-routes.js";
-import { handleAccountResourceRoute, type ResourceRead } from "./account-resource-routes.js";
+import {
+  forCredentialProfilesQuotaReader,
+  handleAccountResourceRoute,
+  wantsQuotaSources,
+  type ResourceRead,
+} from "./account-resource-routes.js";
 import { ControlAccountResetRequest } from "@claudexor/schema";
 import { recordedExecutionRoot } from "./run-delivery-state.js";
 import * as objectDelivery from "./run-object-delivery.js";
@@ -164,6 +169,7 @@ import {
   needsDecision,
   needsOperatorAttention,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_QUOTA_SOURCES_HEADER,
   type ControlCapability,
 } from "@claudexor/schema";
 import { resolveControlProtocol, type ControlServingMode } from "./control-protocol.js";
@@ -1617,7 +1623,11 @@ export class DaemonControlApiServer {
     if (method === "GET" && path === "/credential-profiles") {
       try {
         const query = parseCredentialProfilesSnapshotQuery(url);
-        return this.service(res, "credentialProfiles", query.input, query.schema);
+        res.setHeader("Vary", CONTROL_QUOTA_SOURCES_HEADER);
+        const optIn = wantsQuotaSources(req);
+        return this.service(res, "credentialProfiles", query.input, query.schema, (parsed) =>
+          forCredentialProfilesQuotaReader(parsed, optIn),
+        );
       } catch (error) {
         return this.requestError(res, error);
       }
@@ -1728,6 +1738,7 @@ export class DaemonControlApiServer {
     name: keyof NonNullable<DaemonControlApiOptions["services"]>,
     arg?: unknown,
     schema?: { parse(value: unknown): unknown },
+    transform?: (parsed: unknown) => unknown,
   ): Promise<void> {
     const fn = this.opts.services?.[name] as ((arg?: unknown) => Promise<unknown>) | undefined;
     if (!fn) {
@@ -1753,7 +1764,8 @@ export class DaemonControlApiServer {
       );
     }
     try {
-      return this.json(res, 200, schema ? schema.parse(value) : value);
+      const parsed = schema ? schema.parse(value) : value;
+      return this.json(res, 200, transform ? transform(parsed) : parsed);
     } catch {
       return this.problem(
         res,

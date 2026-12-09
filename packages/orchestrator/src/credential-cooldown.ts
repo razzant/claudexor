@@ -1,9 +1,15 @@
-import type { QuotaRequestKind } from "@claudexor/schema";
-import type { CredentialUnusableObservation, QuotaSnapshot } from "@claudexor/schema";
+import type {
+  CredentialUnusableObservation,
+  QuotaConstraint,
+  QuotaRequestKind,
+  QuotaSnapshot,
+} from "@claudexor/schema";
 import {
   ControlProblem,
-  REOPENING_UNKNOWN_COOLDOWN_ID,
+  REACTIVE_COOLDOWN_SOURCE,
+  isReopeningUnknownCooldownId,
   quotaSnapshotAvailability,
+  quotaSourceTraits,
 } from "@claudexor/schema";
 
 /**
@@ -75,12 +81,49 @@ export function profileQuotaBlock(
       : subjectRoute === "api_key"
         ? "managed_api_key"
         : null;
+  const matching = snapshots.filter(
+    (snapshot) =>
+      snapshot.subject.harness === harnessId &&
+      (snapshot.subject.subject_id ?? null) === profileId &&
+      (wantRoute === null || snapshot.subject.credential_route === wantRoute),
+  );
+  if (matching.length === 0) return null;
+  let unspecifiedGroupsByRoute: Map<string, QuotaConstraint[]> | null = null;
+  const unspecifiedGroupsFor = (
+    snapshot: QuotaSnapshot,
+  ): readonly QuotaConstraint[] | undefined => {
+    if (model != null || REACTIVE_COOLDOWN_SOURCE[snapshot.subject.harness] !== snapshot.source) {
+      return undefined;
+    }
+    const route = snapshot.subject.credential_route;
+    let groups = unspecifiedGroupsByRoute?.get(route);
+    if (groups === undefined) {
+      groups = [];
+      for (const candidate of matching) {
+        if (
+          candidate.subject.credential_route !== route ||
+          !quotaSourceTraits(candidate.source).vendorAuthenticated
+        ) {
+          continue;
+        }
+        for (const constraint of candidate.constraints) {
+          if (constraint.applies_to_unspecified_model === true) groups.push(constraint);
+        }
+      }
+      unspecifiedGroupsByRoute ??= new Map();
+      unspecifiedGroupsByRoute.set(route, groups);
+    }
+    return groups.length > 0 ? groups : undefined;
+  };
   let dated: QuotaBlock | null = null;
-  for (const snapshot of snapshots) {
-    if (snapshot.subject.harness !== harnessId) continue;
-    if ((snapshot.subject.subject_id ?? null) !== profileId) continue;
-    if (wantRoute !== null && snapshot.subject.credential_route !== wantRoute) continue;
-    const opts = { now, model: model ?? null, requestKind };
+  for (const snapshot of matching) {
+    const unspecifiedModelGroups = unspecifiedGroupsFor(snapshot);
+    const opts = {
+      now,
+      model: model ?? null,
+      requestKind,
+      ...(unspecifiedModelGroups ? { unspecifiedModelGroups } : {}),
+    };
     const availability = quotaSnapshotAvailability(snapshot, opts);
     if (availability.state === "available") continue;
     // #558: an active, applicable usage refusal with no reopening time decides
@@ -89,14 +132,14 @@ export function profileQuotaBlock(
     // account; the refusal's own cooldown end is a recheck, never a reset.
     const refusal = snapshot.constraints.find(
       (constraint) =>
-        constraint.id === REOPENING_UNKNOWN_COOLDOWN_ID &&
+        isReopeningUnknownCooldownId(constraint.id) &&
         availability.blocking_constraints.includes(constraint.id),
     );
     if (refusal) {
-      const recheck = quotaSnapshotAvailability(
-        { constraints: [refusal], source: snapshot.source },
-        opts,
-      ).resets_at;
+      const recheckAt = refusal.cooldown_until ? Date.parse(refusal.cooldown_until) : Number.NaN;
+      const nowMs = (now ?? new Date()).getTime();
+      const recheck =
+        Number.isFinite(recheckAt) && recheckAt > nowMs ? refusal.cooldown_until : null;
       return {
         blocked: true,
         constraint_id: refusal.id,

@@ -299,4 +299,47 @@ describe("CredentialUnusableLedger (A7 bounded typed evidence)", () => {
     ledger.honorBound(ledger.bind(api), null);
     expect(ledger.live()).toEqual([]);
   });
+
+  it("bindingGeneration stays stable across keepsBinding edits and moves on login or binding invalidation", () => {
+    let mutating = false;
+    const ledger = new CredentialUnusableLedger(
+      () => new Date(T0),
+      () => mutating,
+    );
+    const { credentials } = ledger;
+    const initial = credentials.bindingGeneration("agy", "acct-a");
+    expect(Number.isFinite(initial)).toBe(true);
+
+    // Enabled toggle (`keepsBinding: true`) moves `generation` but preserves `bindingGeneration`.
+    const binding = ledger.bind({
+      harnessId: "agy",
+      profileId: "acct-a",
+      route: "vendor_native",
+      requestedModel: null,
+    });
+    ledger.clearSubject("agy", "acct-a", true);
+    expect(ledger.current(binding)).toBe(false);
+    expect(credentials.bindingGeneration("agy", "acct-a")).toBe(initial);
+
+    // Open mutation window returns NaN (never matches a captured bindingGeneration).
+    mutating = true;
+    expect(Number.isNaN(credentials.bindingGeneration("agy", "acct-a"))).toBe(true);
+    mutating = false;
+
+    // Binding-invalidating subject clear moves `bindingGeneration` only for that subject.
+    const otherInitial = credentials.bindingGeneration("agy", "acct-b");
+    ledger.clearSubject("agy", "acct-a", false);
+    const afterSubjectClear = credentials.bindingGeneration("agy", "acct-a");
+    expect(afterSubjectClear).toBeGreaterThan(initial);
+    expect(credentials.bindingGeneration("agy", "acct-b")).toBe(otherInitial);
+
+    // Global login/credential change invalidates every subject's `bindingGeneration`.
+    ledger.noteCredentialChange();
+    expect(credentials.bindingGeneration("agy", "acct-a")).toBeGreaterThan(afterSubjectClear);
+    expect(credentials.bindingGeneration("agy", "acct-b")).toBeGreaterThan(otherInitial);
+
+    // Retirement invalidates permanently.
+    credentials.retire();
+    expect(Number.isNaN(credentials.bindingGeneration("agy", "acct-a"))).toBe(true);
+  });
 });

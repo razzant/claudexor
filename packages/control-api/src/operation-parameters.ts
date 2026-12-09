@@ -4,6 +4,7 @@ import {
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   CONTROL_CAPTURE_PROVENANCE_HEADER,
+  CONTROL_QUOTA_SOURCES_HEADER,
   QuotaRequestKind,
 } from "@claudexor/schema";
 import type { ControlOperationParameter } from "@claudexor/schema";
@@ -95,6 +96,13 @@ export const CAPTURE_PROVENANCE_HEADER = headerParam({
   enum: ["1"],
   description:
     "Send `1` to receive `capturedStart.strictModel` and `capturedStart.inheritedEfforts` (the harnesses whose captured effort is an inherited family-lane level). Omission keeps the released response shape. The draft retains both fields; the successor receives strictModel and the effort values, without inheritedEfforts.",
+});
+
+export const QUOTA_SOURCES_HEADER = headerParam({
+  name: CONTROL_QUOTA_SOURCES_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved.",
 });
 
 export const REPLY_PROJECTION_HEADER = headerParam({

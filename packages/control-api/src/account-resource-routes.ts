@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  CONTROL_QUOTA_SOURCES_HEADER,
   ControlAccountResourcesResponse,
   ControlAccountRoutingEvidenceResponse,
   ControlQuotaFreshnessResponse,
@@ -9,13 +10,67 @@ import {
   ControlQuotaRefreshRequest,
   ControlAccountResetRequest,
   ControlAccountResetResponse,
+  quotaSnapshotIdentity,
+  type QuotaSnapshot,
 } from "@claudexor/schema";
 import type { DaemonControlApiOptions } from "./daemon-server.js";
 import type { OperationDraft } from "./operation-draft.js";
 import { quotaReadViewQuery, resourceViewQuery } from "./catalog-query.js";
 import { assertOnlyQueryParams, optionalBooleanQuery, singleQuery } from "./query.js";
 import { requiredIdempotencyKey } from "./run-start.js";
-import { queryParam, QUOTA_READ_PARAMETERS } from "./operation-parameters.js";
+import { queryParam, QUOTA_READ_PARAMETERS, QUOTA_SOURCES_HEADER } from "./operation-parameters.js";
+
+/** Whether the caller opted into post-6.6.4 `QuotaSource` names (`agy_rate_limit`). */
+export function wantsQuotaSources(req: IncomingMessage): boolean {
+  return req.headers[CONTROL_QUOTA_SOURCES_HEADER] === "1";
+}
+
+/** Project quota snapshots at the HTTP wire boundary for pre-`agy_rate_limit`
+ * (6.6.4) strict readers: remap `agy_rate_limit` to `claude_api_retry` (same
+ * reactive traits, valid in 6.6.4's closed enum) and recompute `snapshot_id`,
+ * preserving subject, constraints, model scope, resets and availability. */
+export function forQuotaSourceReader<T extends { snapshots: readonly QuotaSnapshot[] }>(
+  payload: T,
+  optIn: boolean,
+): T {
+  if (optIn || !payload.snapshots.some((s) => s.source === "agy_rate_limit")) return payload;
+  return {
+    ...payload,
+    snapshots: payload.snapshots.map((snapshot) => {
+      if (snapshot.source !== "agy_rate_limit") return snapshot;
+      const mapped = { ...snapshot, source: "claude_api_retry" as const };
+      return "snapshot_id" in snapshot && typeof snapshot.snapshot_id === "string"
+        ? { ...mapped, snapshot_id: quotaSnapshotIdentity(mapped) }
+        : mapped;
+    }),
+  };
+}
+
+/** Apply the same wire compatibility rule to `GET /v2/credential-profiles?snapshot=true`. */
+export function forCredentialProfilesQuotaReader(parsed: unknown, optIn: boolean): unknown {
+  if (optIn || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return parsed;
+  const record = parsed as Record<string, unknown>;
+  const quota = record["quota"];
+  if (
+    !quota ||
+    typeof quota !== "object" ||
+    !Array.isArray((quota as { snapshots?: unknown }).snapshots)
+  )
+    return parsed;
+  return {
+    ...record,
+    quota: forQuotaSourceReader(quota as { snapshots: readonly QuotaSnapshot[] }, false),
+  };
+}
+
+function forAccountResetQuotaReader(
+  parsed: ControlAccountResetResponse,
+  optIn: boolean,
+): ControlAccountResetResponse {
+  if (optIn || !parsed.resources) return parsed;
+  const resources = forQuotaSourceReader(parsed.resources, false);
+  return resources === parsed.resources ? parsed : { ...parsed, resources };
+}
 
 /** Selectors a resources route hands its service beside the request body. */
 export interface ResourceRead {
@@ -36,6 +91,7 @@ const parameters = [
     description: "Opt in to typed account resources alongside quota.",
   }),
   INCLUDE_API_KEYS_PARAMETER,
+  QUOTA_SOURCES_HEADER,
 ];
 const readParameters = [
   ...QUOTA_READ_PARAMETERS,
@@ -46,6 +102,7 @@ const readParameters = [
       "Opt in to typed resources, per-constraint freshness, or resources_freshness combining both with an explicit availability_scope echo. Omitted preserves the legacy shape. Does not refresh quota.",
   }),
   INCLUDE_API_KEYS_PARAMETER,
+  QUOTA_SOURCES_HEADER,
 ];
 export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
   {
@@ -91,6 +148,7 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
         description: "Return one fresh server-authored Accounts snapshot epoch.",
       }),
       INCLUDE_API_KEYS_PARAMETER,
+      QUOTA_SOURCES_HEADER,
     ],
   },
   {
@@ -120,6 +178,7 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
     responseSchema: "ControlAccountResetResponse",
     responseKind: "json",
     idempotency: "key_required",
+    parameters: [QUOTA_SOURCES_HEADER],
     summary: "Explicitly consume a native account reset and read back its resources.",
   },
   {
@@ -129,6 +188,7 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
     requestSchema: null,
     responseSchema: "ControlAccountResetResponse",
     responseKind: "json",
+    parameters: [QUOTA_SOURCES_HEADER],
     summary: "Read a durable account reset receipt.",
   },
 ];
@@ -206,7 +266,8 @@ export async function handleAccountResourceRoute(
               ...(view === "resources" ? { view } : {}),
               ...(includeApiKeys ? { includeApiKeys } : {}),
             });
-      ctx.json(res, 200, schema.parse(payload));
+      res.setHeader("Vary", CONTROL_QUOTA_SOURCES_HEADER);
+      ctx.json(res, 200, forQuotaSourceReader(schema.parse(payload), wantsQuotaSources(req)));
       return true;
     }
     if (method === "POST" && path === "/account-resets") {
@@ -217,7 +278,15 @@ export async function handleAccountResourceRoute(
         idempotencyKey,
         clientId: "control-api",
       });
-      ctx.json(res, 200, ControlAccountResetResponse.parse(payload));
+      res.setHeader("Vary", CONTROL_QUOTA_SOURCES_HEADER);
+      ctx.json(
+        res,
+        200,
+        forAccountResetQuotaReader(
+          ControlAccountResetResponse.parse(payload),
+          wantsQuotaSources(req),
+        ),
+      );
       return true;
     }
     const accountResetMatch = /^\/account-resets\/([^/]+)$/.exec(path);
@@ -225,7 +294,15 @@ export async function handleAccountResourceRoute(
       const payload = await required(ctx.services?.accountReset)(
         decodeURIComponent(accountResetMatch[1]!),
       );
-      ctx.json(res, 200, ControlAccountResetResponse.parse(payload));
+      res.setHeader("Vary", CONTROL_QUOTA_SOURCES_HEADER);
+      ctx.json(
+        res,
+        200,
+        forAccountResetQuotaReader(
+          ControlAccountResetResponse.parse(payload),
+          wantsQuotaSources(req),
+        ),
+      );
       return true;
     }
     return false;

@@ -1,8 +1,11 @@
 import {
   QuotaAvailability,
+  REACTIVE_COOLDOWN_SOURCE,
+  isReopeningUnknownCooldownId,
   quotaSnapshotIdentity,
   quotaSourceTraits,
   quotaConstraintAppliesToRequestKind,
+  type QuotaConstraint,
   type QuotaSnapshot,
   type QuotaRequestKind,
   type QuotaModelScopedExhaustion,
@@ -99,9 +102,92 @@ function distinctLevelVariants(a: string, b: string): boolean {
  * Full-coverage inference ("every model is
  * covered by some spent scoped window") is deliberately not attempted: the
  * model universe is unknowable here, so that case stays available + disclosed. */
+/** Two scoped constraints cover overlapping model groups when they share a
+ * model id, share a declared family prefix, or one's prefix matches the other's
+ * model id. Pure helper shared by reactive unspecified-model inheritance. */
+function scopedConstraintsOverlap(a: QuotaConstraint, b: QuotaConstraint): boolean {
+  const aModels = a.applies_to_models ?? [];
+  const bModels = b.applies_to_models ?? [];
+  const aPrefixes = a.applies_to_model_prefixes ?? [];
+  const bPrefixes = b.applies_to_model_prefixes ?? [];
+  return (
+    aModels.some((m) => bModels.includes(m)) ||
+    aPrefixes.some((p) => bPrefixes.includes(p)) ||
+    aModels.some((m) => quotaModelPrefixMatches(bPrefixes, m)) ||
+    bModels.some((m) => quotaModelPrefixMatches(aPrefixes, m))
+  );
+}
+
+function subjectKey(snapshot: Pick<QuotaSnapshot, "subject">): string {
+  return JSON.stringify([
+    snapshot.subject.harness,
+    snapshot.subject.credential_route,
+    snapshot.subject.subject_id ?? null,
+  ]);
+}
+
+/** Collect each subject's primary-source (`vendorAuthenticated`) constraints
+ * that explicitly declare `applies_to_unspecified_model: true` (e.g. AGY
+ * `/model`-scoped group windows). */
+function unspecifiedModelGroupsBySubject(
+  snapshots: readonly QuotaSnapshot[],
+): Map<string, QuotaConstraint[]> {
+  const groups = new Map<string, QuotaConstraint[]>();
+  for (const snapshot of snapshots) {
+    if (!quotaSourceTraits(snapshot.source).vendorAuthenticated) continue;
+    for (const constraint of snapshot.constraints) {
+      if (constraint.applies_to_unspecified_model !== true) continue;
+      const key = subjectKey(snapshot);
+      const list = groups.get(key) ?? [];
+      list.push(constraint);
+      groups.set(key, list);
+    }
+  }
+  return groups;
+}
+
+/** Project reactive cooldown snapshots with `applies_to_unspecified_model: true`
+ * whenever the same subject's authenticated primary snapshot already declares
+ * that an overlapping model group governs unspecified-model runs (e.g. AGY
+ * `/model` confirmed Claude while a third-party `agy_rate_limit` cooldown is
+ * active). Pure and idempotent; does not mutate stored or journaled records. */
+export function withInheritedUnspecifiedModelScope(
+  snapshots: readonly QuotaSnapshot[],
+): QuotaSnapshot[] {
+  const groups = unspecifiedModelGroupsBySubject(snapshots);
+  if (groups.size === 0) return [...snapshots];
+  return snapshots.map((snapshot) => {
+    if (REACTIVE_COOLDOWN_SOURCE[snapshot.subject.harness] !== snapshot.source) return snapshot;
+    const primary = groups.get(subjectKey(snapshot));
+    if (!primary?.length) return snapshot;
+    let changed = false;
+    const constraints = snapshot.constraints.map((constraint) => {
+      const scoped =
+        (constraint.applies_to_models?.length ?? 0) > 0 ||
+        (constraint.applies_to_model_prefixes?.length ?? 0) > 0;
+      if (
+        !scoped ||
+        constraint.applies_to_unspecified_model !== undefined ||
+        !primary.some((group) => scopedConstraintsOverlap(constraint, group))
+      ) {
+        return constraint;
+      }
+      changed = true;
+      return { ...constraint, applies_to_unspecified_model: true };
+    });
+    return changed ? { ...snapshot, constraints } : snapshot;
+  });
+}
+
 export function quotaSnapshotAvailability(
   snapshot: Pick<QuotaSnapshot, "constraints"> & Partial<Pick<QuotaSnapshot, "source">>,
-  opts: { now?: Date; model?: string | null; requestKind?: QuotaRequestKind } = {},
+  opts: {
+    now?: Date;
+    model?: string | null;
+    requestKind?: QuotaRequestKind;
+    /** Same-subject primary constraints declaring `applies_to_unspecified_model: true`. */
+    unspecifiedModelGroups?: readonly QuotaConstraint[];
+  } = {},
 ): QuotaAvailability {
   const now = (opts.now ?? new Date()).getTime();
   const model = opts.model ?? null;
@@ -111,9 +197,11 @@ export function quotaSnapshotAvailability(
   const blocking: string[] = [];
   const scopedExhaustions: QuotaModelScopedExhaustion[] = [];
   let sawExhausted = false;
+  let sawUnknownReopening = false;
   let earliestRelease: { iso: string; at: number } | null = null;
   for (const constraint of snapshot.constraints) {
     if (!quotaConstraintAppliesToRequestKind(constraint, opts.requestKind)) continue;
+    const unknownReopening = isReopeningUnknownCooldownId(constraint.id);
     const resetAt = futureMs(constraint.resets_at, now);
     const cooldownAt = futureMs(constraint.cooldown_until, now);
     const exhausted =
@@ -130,6 +218,9 @@ export function quotaSnapshotAvailability(
     // own release is the LATER of the two; the snapshot-level resets_at below
     // is the EARLIEST such release across blocking constraints. A
     // disclosure-only window (spent, unknown reset) has no release instant.
+    // An unknown-reopening refusal (`cooldown:reopening_unknown*`) keeps its
+    // engine recheck on `constraint.cooldown_until` only, never as a vendor
+    // `resets_at` (#558 / #819).
     const release =
       !exhausted && !cooling
         ? null
@@ -148,7 +239,7 @@ export function quotaSnapshotAvailability(
         constraint_id: constraint.id,
         applies_to_models: [...(scope ?? [])],
         ...(prefixes?.length ? { applies_to_model_prefixes: [...prefixes] } : {}),
-        resets_at: release?.iso ?? null,
+        resets_at: unknownReopening ? null : (release?.iso ?? null),
       });
     }
     if (release === null) continue;
@@ -156,10 +247,16 @@ export function quotaSnapshotAvailability(
     // window that declares it governs the unspecified-model route blocks a
     // bare run, or the Accounts card would read "available" for an account the
     // router is already refusing.
+    const inheritedUnspecified =
+      constraint.applies_to_unspecified_model === undefined &&
+      snapshot.source !== undefined &&
+      !quotaSourceTraits(snapshot.source).vendorAuthenticated &&
+      opts.unspecifiedModelGroups?.some((group) => scopedConstraintsOverlap(constraint, group)) ===
+        true;
     if (
       scoped &&
       (model === null
-        ? constraint.applies_to_unspecified_model !== true
+        ? constraint.applies_to_unspecified_model !== true && !inheritedUnspecified
         : !(
             quotaFamilySelectorScopeApplies(model, scope, prefixes) ??
             (quotaModelPrefixMatches(prefixes, model) ||
@@ -171,14 +268,16 @@ export function quotaSnapshotAvailability(
       continue;
     blocking.push(constraint.id);
     if (exhausted) sawExhausted = true;
-    if (earliestRelease === null || release.at < earliestRelease.at) {
+    if (unknownReopening) {
+      sawUnknownReopening = true;
+    } else if (earliestRelease === null || release.at < earliestRelease.at) {
       earliestRelease = release;
     }
   }
   return QuotaAvailability.parse({
     state: blocking.length === 0 ? "available" : sawExhausted ? "exhausted" : "cooldown",
     blocking_constraints: blocking,
-    resets_at: earliestRelease?.iso ?? null,
+    resets_at: sawUnknownReopening ? null : (earliestRelease?.iso ?? null),
     model_scoped_exhaustions: scopedExhaustions,
   });
 }
@@ -190,12 +289,18 @@ export function withQuotaAvailability(
   response: ControlQuotaResponse,
   opts: { now?: Date; model?: string | null; requestKind?: QuotaRequestKind } = {},
 ): ControlQuotaResponse {
+  const unspecifiedGroups = unspecifiedModelGroupsBySubject(response.snapshots);
   return {
     ...response,
     snapshots: response.snapshots.map((snapshot) => ({
       ...snapshot,
       snapshot_id: quotaSnapshotIdentity(snapshot),
-      availability: quotaSnapshotAvailability(snapshot, opts),
+      availability: quotaSnapshotAvailability(snapshot, {
+        ...opts,
+        ...(REACTIVE_COOLDOWN_SOURCE[snapshot.subject.harness] === snapshot.source
+          ? { unspecifiedModelGroups: unspecifiedGroups.get(subjectKey(snapshot)) }
+          : {}),
+      }),
     })),
   };
 }

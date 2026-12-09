@@ -50,10 +50,10 @@ import {
 } from "./attemptTelemetry.js";
 import { settleGrantedAttemptLease } from "./attemptUsageCost.js";
 import { observeUsageSpend } from "./laneStreamEvents.js";
-import { observeNativeSessionEvent } from "./credential-profiles.js";
+import { observeNativeSessionEvent, type ProfilePolicy } from "./credential-profiles.js";
 import type { BudgetDenial } from "./budgetFailure.js";
 import { declaredFailure, type DeclaredFailure } from "./runTerminalResults.js";
-import { endsPendingLimit, pinnedTypedLimit } from "./quota-refusal-scope.js";
+import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
 import { marksAgentProgress } from "./attemptOutputMarkers.js";
 import { runModelGovernedRoute } from "./modelGovernance.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
@@ -148,6 +148,7 @@ export interface PlannerAttemptDeps {
     routed: RoutedAdapter,
   ): "metered" | "subscription_entitlement" | "unknown";
   inactivityTimeoutMs(repoRoot: string): number | null;
+  profilePolicy?(repoRoot: string, harnessId: string): Pick<ProfilePolicy, "limit_action">;
   quotaEventSink?: (harnessId: string, event: HarnessEvent) => void;
 }
 
@@ -419,33 +420,45 @@ export async function runPlannerAttempt(
     harnessError ??
     (finalized.deliverablePresent ? null : "planner produced no plan text") ??
     (input.signal?.aborted ? "planner cancelled" : null);
-  // A typed vendor limit on a strict pin ends the Plan try typed, like Agent and
-  // Ask: a pin never rotates, and code, reset and basis reach failure.yaml. Only
-  // a limit still unrecovered when the stream itself failed counts. Context
-  // exhaustion, an empty plan, a work_report contract failure, a later typed
-  // request refusal or non-quota API failure, or a thrown terminal keeps its
-  // own cause, and cancellation stays cancellation.
+  // A typed vendor limit on a strict pin — or on AGY under `limit_action:
+  // fail | ask` — ends the Plan try typed, like Agent and Ask, so code, reset
+  // and basis reach failure.yaml while planner dispatch and fallback policy
+  // stay unchanged. Only a limit still unrecovered when the stream itself
+  // failed counts; context exhaustion, contract failures, other typed refusals
+  // and cancellation keep their own cause.
   const pinnedId = input.credentialProfileId;
+  const agyActionableLimit =
+    adapter.id === "agy" && Boolean(lastLimit?.resetsAt || lastLimit?.reopening === "unknown");
   if (
     harnessFailedBeforeReport &&
     !telemetry.contextExhausted &&
     lastLimit &&
-    pinnedId != null &&
+    (pinnedId != null || agyActionableLimit) &&
     !webBlocked &&
     !processingDenial &&
     !telemetry.billingRefused &&
     !telemetry.requestRefusal &&
     !input.signal?.aborted &&
     declared === undefined
-  )
-    declared = declaredFailure(
-      pinnedTypedLimit(
-        spec.credential_profile?.profile_id ?? pinnedId,
-        adapter.id,
-        lastLimit,
-        telemetry.outputMarkers.sawAgentProgress,
-      ),
-    );
+  ) {
+    const profile =
+      spec.credential_profile ??
+      (pinnedId != null
+        ? { profile_id: pinnedId, credential_kind: "config_dir_login" as const }
+        : null);
+    const stopped = nonRotatingTypedLimitError({
+      harness: adapter.id,
+      profile,
+      defaultRouteWasVendorNative: routed.authRouteEstimate === "local_session",
+      policy: deps.profilePolicy?.(input.repoRoot, adapter.id) ?? { limit_action: "rotate" },
+      pinned: pinnedId != null,
+      policyTerminal: agyActionableLimit,
+      model: spec.model_hint,
+      limit: lastLimit,
+      afterProgress: telemetry.outputMarkers.sawAgentProgress,
+    });
+    if (stopped?.error) declared = declaredFailure(stopped.error);
+  }
   setAttemptOutcome(telemetry, {
     deliverablePresent: finalized.deliverablePresent,
     gatesPassed: null,

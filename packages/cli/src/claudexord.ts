@@ -39,7 +39,7 @@ import { AuthReadinessService } from "@claudexor/gateway";
 import { bindCredentialMutationWindow } from "@claudexor/core";
 import { buildGateway } from "./registry.js";
 import { createSetupJobManager } from "./setup-jobs.js";
-import { bustLoginCredentialState } from "./credential-status-invalidation.js";
+import { setupLoginObserver } from "./credential-status-invalidation.js";
 import { SetupLifecycleBinding } from "./setup-lifecycle-binding.js";
 import { SqlSetupLifecycleSlot } from "./sql-setup-lifecycle.js";
 import { DaemonRuntimeShutdown, productionDaemonStop } from "./daemon-runtime-shutdown.js";
@@ -99,8 +99,7 @@ export async function main(): Promise<void> {
       createSetupJobManager({
         rootDir: daemonDir(),
         store,
-        onCredentialStateMayHaveChanged: (harness) =>
-          bustLoginCredentialState(() => value.quota, value.accounts, readiness, harness),
+        onCredentialStateMayHaveChanged: setupLoginObserver(value, readiness, log),
       }),
     );
   }
@@ -236,9 +235,9 @@ export async function main(): Promise<void> {
       },
     });
     Object.assign(services, recovery);
-    bindCredentialMutationWindow((harness) => {
+    bindCredentialMutationWindow((harness, profileId) => {
       if (!setup) throw recoveryOnlyRefusal("setup");
-      return setup.current().credentialMutationOpen(harness);
+      return setup.current().credentialMutationOpen(harness, profileId);
     });
     let address: { host: string; port: number } | null = null;
     let controlStarting: Promise<void> | null = null;

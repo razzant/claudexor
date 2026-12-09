@@ -29,15 +29,7 @@ import { observePromptCacheTtl, type PromptCacheTelemetry } from "./prompt-cache
 import { observeCommandReport, recoverable, type CommandTelemetry } from "./command-telemetry.js";
 import * as routes from "./routeControls.js";
 import * as evidence from "./webEvidence.js";
-import {
-  type TransientFailureObservation,
-  classifyCompletedCrash,
-  classifyRateLimit,
-  classifyPermissionDenial,
-  classifyStatusError,
-  classifyTransientSignal,
-  completionVendorFailure,
-} from "./transientClassify.js";
+import { observeFailureTelemetry, type TransientFailureObservation } from "./transientClassify.js";
 
 export { type TransientFailureObservation, classifyAdapterThrow } from "./transientClassify.js";
 
@@ -125,6 +117,9 @@ export interface AttemptTelemetry
   vendorFailure: VendorFailureEvidence | null;
   /** TYPED vendor rate-limit signals seen this attempt (W5.4): the rotation predicate's input. */
   rateLimits: { retryDelayMs: number | null; resetsAt: string | null }[];
+  /** This try observed a quota refusal that names a reset or none (not a bare
+   * backoff); reset per try, so a later try's exit never borrows it. */
+  tryQuotaRefusal?: boolean;
   /** A2: agent-progress / file-change markers for the structural rotation predicate. */
   outputMarkers: marks.AttemptOutputMarkers;
   /** Delegation-belt runtime readiness (QA-024); requested=false on non-delegate attempts. */
@@ -290,19 +285,7 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, s
   // produced the deliverable.
   if (ev.credential_profile_id) t.profileId = ev.credential_profile_id;
   // The account observer owns the separate, Cursor-specific invoice hold.
-  const statusFailure = classifyStatusError(ev);
-  if (statusFailure?.adapterCode === "billing_error") t.billingRefused = true;
-  if (ev.transient && !t.billingRefused)
-    t.transientFailures.push(classifyTransientSignal(ev.transient));
-  if (ev.permission_denial) t.transientFailures.push(classifyPermissionDenial());
-  if (ev.rate_limit && !t.billingRefused) {
-    t.rateLimits.push({
-      retryDelayMs: ev.rate_limit.retry_delay_ms ?? null,
-      resetsAt: ev.rate_limit.resets_at ?? null,
-    });
-    t.transientFailures.push(classifyRateLimit(ev.rate_limit.retry_delay_ms ?? null));
-  }
-  if (statusFailure) t.transientFailures.push(statusFailure);
+  observeFailureTelemetry(t, ev);
   // D-16 context signal: a terminal capacity_exhausted marks the attempt for the
   // finalizer's interrupted/context_capacity_exhausted mapping. Context signals
   // NEVER enter the transient-retry loop (they are not transient failures).
@@ -332,11 +315,6 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, s
       Number(ev.payload?.["dropped_unparsed_lines"] ?? 0) +
       Number(ev.payload?.["dropped_unrecognized_events"] ?? 0);
     if (Number.isFinite(dropped) && dropped > 0) t.droppedEvents += dropped;
-    // #31 exit evidence: the run loop discloses a non-aborted signal kill, a
-    // non-zero exit, or a spawn failure as TYPED payload fields (never prose).
-    const crash = classifyCompletedCrash(ev.payload);
-    if (crash) t.transientFailures.push(crash);
-    t.vendorFailure = completionVendorFailure(ev);
     return;
   }
   const tool = ev.tool;

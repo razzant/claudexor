@@ -1841,8 +1841,8 @@ starts a fresh vendor session with a continuation packet. `claudexor profiles lo
 <harness> <id>` runs the vendor login in the named binding's exact scoped
 environment: codex rides the SAME durable device-code setup job as the default
 login (D-17), Cursor runs the vendor command in this terminal through a
-`client_pty` setup job and the `setup attach` owner, and Claude/AGY keep their
-direct scoped terminal flow (see the profile-login note under
+`client_pty` setup job and the `setup attach` owner (so do Grok Build and AGY),
+while Claude keeps its direct scoped terminal flow (see the profile-login note under
 [Design constraints](#design-constraints)).
 Credential custody stays an effective platform fact: a scoped HOME
 may select Claudexor-owned vendor state without representing a separate OS-user
@@ -8464,10 +8464,20 @@ family. Each adapter translates numeric units: Claude stream utilization is a
 ratio, Codex `usedPercent` a percentage.
 
 Historical quota payloads remain readable: a scoped snapshot, or one whose
-source postdates v3.2.0's strict enum (`cursor_rate_limit`), is first prepared
+source postdates v3.2.0's strict enum (`cursor_rate_limit`, `grok_rate_limit`,
+`agy_rate_limit`), is first prepared
 under a typed record an older engine ignores, then committed by the established
 upsert with an explicit v3.2.0 field allowlist and the nearest v3.2.0 source label
 in the base, which omits image-only windows rather than widening them to text.
+On rollback to an earlier engine that does not recognize `agy_rate_limit`,
+replay ignores the prepared record and loads the v3.2.0-compatible
+`claude_api_retry` base (which omits model scope), so an active third-party AGY
+cooldown temporarily applies account-wide (including Gemini) until it expires or
+replays on a current runtime. At the HTTP control boundary, `agy_rate_limit`
+snapshots are returned under `agy_rate_limit` only when the client opts in via
+`x-claudexor-quota-sources: 1` (`Vary`); clients that omit it receive
+`claude_api_retry` with subject, constraints, model scope and availability
+preserved.
 Imported journal pairs keep their adjacency and new pairs commit in one SQL event
 transaction; current reducers apply the exact scope and true source only when the
 matching base follows. This encoding does not let an older engine open a migrated
@@ -8573,8 +8583,10 @@ shared CLI run loop marks the terminal `completed` payload
 harness's own stdout frames (the adapter's parse or its session handler) — never
 for a spawn failure, an unconfirmed termination, a stderr-only failure, or the
 loop's own synthesized "exited with code N". The classifier labels such a
-non-zero exit `unknown_harness_error` (neutral next actions) and keeps
-`process_crash` for a signal kill — whatever preceded it — and for a silent
+non-zero exit `unknown_harness_error` (neutral next actions), or `rate_limited`
+when the same try observed a quota refusal naming a reset or none and the
+completion carries that try's own vendor failure (never an earlier try's), and
+keeps `process_crash` for a signal kill — whatever preceded it — and for a silent
 non-zero exit. This is a label, not a policy: retry, account rotation, cooldown
 and credential verdicts read exactly the inputs they read for a crash.
 
@@ -8613,17 +8625,52 @@ a typed refusal keeps its own remedy. The one translation is the adapter's own,
 from the native record it read. Codex's typed usage refusal
 (`usage_limit_exceeded` in the rollout, `usageLimitExceeded` on the app-server
 wire, whichever arrives first, once per try) rides that event as a typed
-`rate_limit` with `reopening: unknown` and no reset. AGY's structured
-`result.error` refusal `Individual quota reached` is translated the same way:
-its original `vendor_failure` (`code`, exact words, `agy_result`) remains beside
-it, while no relative reset phrase is converted into an absolute reopening time.
+`rate_limit` with `reopening: unknown` and no reset. AGY's inference-quota
+refusals (`Individual quota reached`, account-wide; `Third-party quota reached`,
+third-party model group) are reconciled once per try across `result.error`,
+non-tool error steps, and the terminal stderr error record (`AGY_ERROR` or a
+plain error/fatal stderr line, never stale warnings). An explicit non-quota
+`result.error` is preserved verbatim over any older stderr quota line; stderr
+only explains an undecisive generic `result` or fills a missing reset on a
+matching refusal. Non-tool non-quota error steps are retained as provisional
+evidence so a later error step supersedes an earlier quota step on exit without
+`result`, while a subsequent `SUCCESS` clears both. An interrupted provisional
+step (`aborted` / `exit_signal` / stream end without `completed`) preserves its
+diagnostic without emitting an actionable `rate_limit`. An empty `SUCCESS`
+yields to a classified quota record, and nothing follows `completed`. A
+deciding stderr record carries its live observation instant on both derived
+`resets_at` and event `ts` (including generic-result replacement) so registry
+ordering compares real observation times against `/quota`. Durationless
+refusals keep `reopening: unknown` under scope-qualified cooldown identities so
+account-wide and third-party refusals coexist independently; their
+`availability.resets_at` (and `model_scoped_exhaustions[].resets_at`) stay
+`null` while the engine's bounded recheck remains on `cooldown_until`. Dated
+AGY `Individual` cooldowns hold until reset or a newer authoritative `/quota`
+read measuring every AGY model group; unspecified-model runs inherit the
+profile's selected group from existing `/model`-scoped `agy_command_usage`
+snapshots. A stderr quota line is the try's cause only while no later
+non-quota step or terminal error followed it in observed time; cancelled,
+killed or zero-exit tries without a reliable result never read a past line as
+quota, and a genuine later 429 keeps its stated term. Replacing an AGY binding (`!keepsBinding`)
+durably retires affected `agy_rate_limit` cooldowns via `quota.window.superseded`.
+Because AGY CLI/quota probes expose no account identity, a started and verified
+managed AGY login confirms only completed sign-in — never an account change —
+so it preserves `agy_rate_limit` refusals and triggers a fresh `/quota` read
+(`agy_command_usage`) for that scope (dated `Individual` holds retire if
+all AGY groups measure healthy; `Third-party` and `reopening: unknown` holds
+keep their stated term). Permit issuance and failed, cancelled or not-started
+logins keep refusals without refreshing. An ordinary empty `/quota` read is a
+measurement, not a replacement: a late independent third-party refusal of an
+unconfirmed window survives it in either delivery order, and only events observed before the cutoff are excluded.
+Metadata-only edits and unrelated logins preserve cooldowns; credential-binding
+epochs stay scoped to logins that can mutate that profile's store.
 Claude's failed stdout result with the exact `oauth_not_allowed_for_organization`
 or `verification_required` code adds the typed account denial (`status`
 `error_category` `oauth_org_not_allowed` / `verification_required`,
 `entitlement_denied`) beside its unchanged record; a retry frame naming a code
 proves nothing.
 The Codex code covers a spent plan window and a workspace out of credits alike;
-the AGY phrase likewise does not imply a window that a timer reopens. Decisions
+durationless AGY refusals likewise do not imply a timed reopening. Decisions
 read that typed signal (see "In-run continuation" and the quota admission
 rules), never the forwarded code. The app-server run loop keeps
 that code, and the turn's own record (a typed record outranks words alone), on
@@ -8878,7 +8925,12 @@ field is disclosed as unknown; neither is a refusal. Antigravity's own stderr
 machine record of a failed headless turn (`AGY_ERROR: {json}`, printed before
 it exits 3) whose last line in a try that voiced its failure says exactly
 `retryable: false` is the `vendor_not_retryable` request refusal with the
-record's `error_id`. It fails the run as `harness_error` and stops the same
+record's `error_id`, except when the try's reconciled terminal failure is a
+classified inference-quota limit (`Third-party quota reached` or `Individual
+quota reached`), which takes precedence so rotation and cooldown still apply; an
+earlier quota step superseded by an independent non-quota terminal failure
+retains `vendor_not_retryable`. When emitted, `vendor_not_retryable` fails the
+run as `harness_error` and stops the same
 paths and the in-run continuation, after progress too. Any other value, a
 missing field, an unreadable record, the same words in model output, or a
 warning a session continued past is no refusal; the vendor's failure words stay
@@ -8983,7 +9035,17 @@ same-account retry: after progress it is a typed limit (a pin ends with the
 no-timer record described under the quota admission rules; otherwise the
 resolved `limit_action` hops or stops), and before progress it ends the attempt
 whenever rotation does not move it, instead of replaying the work order on the
-same account. On a native carrier
+same account. Strict pins hitting a rotation-eligible typed limit before
+progress resolve through the same non-rotating terminal (`pinned_limit` with
+scope and reset) rather than `pool_exhausted`. For AGY alone, a dated refusal
+(`resets_at`) is treated alike: under `limit_action: fail` / `ask` it ends with
+a typed terminal carrying the vendor's reset across Agent, Ask (including
+single-native-try admission after readiness timeout, preserving the one-dispatch
+limit), and unpinned solo Plan (preserving planner dispatch and fallback policy),
+before and after progress; other harnesses keep their prior dated-limit rules.
+A later typed non-quota failure of the same try (an `api_error_status`
+other than 429) retires that try's quota signal before rotation or retry is
+decided. On a native carrier
 the user prompt is one constant notice ("the previous process stopped …
 continue from where it stopped … a cut-off tool call may or may not have taken
 effect … finish with a self-contained final message") — the original prompt
@@ -10799,8 +10861,9 @@ code touching one of these areas must honor it or change it explicitly here.
   The CLI reads the registered binding, creates its job and uses the sealed
   manifest, one-use attachment and built runner. Vendor state remains in the
   binding's scoped store; Claudexor neither reads nor copies credentials.
-  Claude/AGY profile login keeps its direct vendor terminal path, including
-  its known delayed-observation limitation (BACKLOG W-f). Non-Codex
+  Grok Build and AGY profile login use the same job; Claude keeps its direct
+  vendor terminal path, including its known delayed-observation limitation
+  (BACKLOG W-f). Non-Codex
   `profiles login --json` refuses before preparing or starting a login.
   Codex retains its durable device-code flow; GUI/non-interactive login uses
   the existing setup API.

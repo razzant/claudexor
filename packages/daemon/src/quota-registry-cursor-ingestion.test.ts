@@ -227,17 +227,19 @@ describe("an expired member cooldown leaves the renewed Cursor snapshot (reactiv
     const kept = ingest([
       [0, limit(0, member("grok-4.7-high"))],
       [0, limit(0, { ...member("grok-4.7-medium"), reopening: "unknown" })],
+      [0, limit(0, { resets_at: null, retry_delay_ms: null, reopening: "unknown" })],
       [1, limit(1, { ...member("grok-4.7-xhigh"), retry_delay_ms: 60 * 60_000 })],
       [2, limit(2, member("grok-4.7-low"))],
       [20, limit(20, { ...member("grok-4.7-max"), resets_at: at(21).toISOString() })],
     ]);
-    // High (ended at 5) is gone; xhigh's hour and max's own reset are live; the
-    // refusal with no reopening keeps its evidence; Low (ended at 7) is gone.
+    // High (ended at 5) is gone; xhigh's hour and max's own reset are live; both
+    // scoped and account-wide unknown-reopening refusals keep their evidence; Low (ended at 7) is gone.
     expect(kept.map((c) => c.id).sort()).toEqual(
       [
         "cooldown:model:grok-4.7-max",
         "cooldown:model:grok-4.7-xhigh",
         "cooldown:reopening_unknown",
+        "cooldown:reopening_unknown:model:grok-4.7-medium",
       ].sort(),
     );
   });

@@ -16,8 +16,12 @@
  * generation being replaced) cannot prove the window closed, so it reads open.
  */
 
-/** `harnessId` undefined asks whether ANY harness's window is open. */
-export type CredentialMutationWindowSource = (harnessId?: string) => boolean;
+/** `harnessId` undefined asks whether ANY harness's window is open; `profileId`
+ * narrows the check to logins that can mutate that profile's store. */
+export type CredentialMutationWindowSource = (
+  harnessId?: string,
+  profileId?: string | null,
+) => boolean;
 
 let source: CredentialMutationWindowSource | null = null;
 
@@ -26,12 +30,15 @@ export function bindCredentialMutationWindow(next: CredentialMutationWindowSourc
   source = next;
 }
 
-/** True while a login may be rewriting `harnessId`'s credential store, or when
- * the bound source cannot rule that out. */
-export function credentialMutationWindowOpen(harnessId?: string): boolean {
+/** True while a login may be rewriting `harnessId`'s (or `profileId`'s)
+ * credential store, or when the bound source cannot rule that out. */
+export function credentialMutationWindowOpen(
+  harnessId?: string,
+  profileId?: string | null,
+): boolean {
   if (!source) return false;
   try {
-    return source(harnessId);
+    return source(harnessId, profileId);
   } catch {
     return true;
   }

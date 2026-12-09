@@ -27,6 +27,7 @@ type WindowFacts = Pick<
   ControlSetupJob,
   "state" | "execution" | "outcome" | "terminationReconciliation"
 >;
+type ControlSetupJobFacts = Pick<ControlSetupJob, "nativeCommand">;
 
 /** Whether this permitted login is unfinished or its termination is unproven. */
 export function credentialMutationWindowOpenFor(job: WindowFacts): boolean {
@@ -37,13 +38,52 @@ export function credentialMutationWindowOpenFor(job: WindowFacts): boolean {
 }
 
 /** The daemon's projection for `credentialMutationWindowOpen` (core): any job of
- * `harness` (every harness when undefined) with an open window. The store scan
- * throws while the setup journal requires recovery. */
-export function open(store: Pick<SetupJobStorePort, "some">, harness?: string): boolean {
-  return store.some(
-    (job) =>
-      (harness === undefined || job.harness === harness) && credentialMutationWindowOpenFor(job),
+ * `harness` (every harness when undefined) whose open window can mutate
+ * `profileId` (every profile when undefined/null, or OS-user-scoped Windows AGY).
+ * The store scan throws while the setup journal requires recovery. */
+export function open(
+  store: Pick<SetupJobStorePort, "some">,
+  harness?: string,
+  profileId?: string | null,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return store.some((job) => {
+    if (harness !== undefined && job.harness !== harness) return false;
+    if (!credentialMutationWindowOpenFor(job)) return false;
+    if (profileId === undefined || profileId === null) return true;
+    if (job.profileId == null) return true;
+    if (job.harness === "agy" && platform === "win32") return true;
+    return job.profileId === profileId;
+  });
+}
+
+/** `loginCompleted` is true only on the CLOSING edge of a login whose native
+ * command actually started and whose verification succeeded: this establishes a
+ * completed sign-in attempt, NOT that a different account logged in or that
+ * quota was replenished (AGY CLI probes do not expose account identity).
+ * Opening the window (permit issued) and every login that never started, failed
+ * or was cancelled report `false`. */
+export type CredentialStateChangeCallback = (
+  harness: ControlHarnessSetupHarness,
+  profileId: string | null,
+  loginCompleted: boolean,
+) => void;
+
+/** A started, verified login that has now closed its credential-mutation window. */
+function completedStartedLogin(before: WindowFacts, after: WindowFacts & ControlSetupJobFacts) {
+  return (
+    credentialMutationWindowOpenFor(before) &&
+    !credentialMutationWindowOpenFor(after) &&
+    after.state === "succeeded" &&
+    after.nativeCommand?.commandStarted === true
   );
+}
+
+export function mutationOpen(
+  store: Pick<SetupJobStorePort, "some">,
+  platform: NodeJS.Platform = process.platform,
+): (harness?: string, profileId?: string | null) => boolean {
+  return (harness, profileId) => open(store, harness, profileId, platform);
 }
 
 /**
@@ -55,7 +95,7 @@ export function open(store: Pick<SetupJobStorePort, "some">, harness?: string): 
  */
 export function observedUpdate(
   store: Pick<SetupJobStorePort, "status" | "update">,
-  options: { onCredentialStateMayHaveChanged?: (harness: ControlHarnessSetupHarness) => void },
+  options: { onCredentialStateMayHaveChanged?: CredentialStateChangeCallback },
   log: (jobId: string, line: string) => void,
 ): SetupJobStorePort["update"] {
   return (jobId, patch, idempotency) => {
@@ -67,7 +107,7 @@ export function observedUpdate(
       credentialMutationWindowOpenFor(before) !== credentialMutationWindowOpenFor(after)
     ) {
       try {
-        onChange(after.harness);
+        onChange(after.harness, after.profileId ?? null, completedStartedLogin(before, after));
       } catch (error) {
         log(
           jobId,

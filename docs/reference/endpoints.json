@@ -33,7 +33,19 @@
       "summary": "Explicitly consume a native account reset and read back its resources.",
       "auth": "loopback_bearer",
       "request_schema": "ControlAccountResetRequest",
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-quota-sources",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved."
+        }
+      ],
       "response_schema": "ControlAccountResetResponse",
       "error_schema": "ControlProblem"
     },
@@ -45,7 +57,19 @@
       "summary": "Read a durable account reset receipt.",
       "auth": "loopback_bearer",
       "request_schema": null,
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-quota-sources",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved."
+        }
+      ],
       "response_schema": "ControlAccountResetResponse",
       "error_schema": "ControlProblem"
     },
@@ -153,6 +177,17 @@
           ],
           "schema_ref": null,
           "description": "With a resources view, add API-key rows: each harness's default API-key route (target.profile_id null) and its enabled registered API-key accounts, bound to the key a request would send now. A row read with another key is never shown. Omitted or false preserves account-only resources for strict clients."
+        },
+        {
+          "name": "x-claudexor-quota-sources",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved."
         }
       ],
       "response_schema": "ControlCredentialProfilesQueryResponse",
@@ -1033,6 +1068,17 @@
           ],
           "schema_ref": null,
           "description": "With a resources view, add API-key rows: each harness's default API-key route (target.profile_id null) and its enabled registered API-key accounts, bound to the key a request would send now. A row read with another key is never shown. Omitted or false preserves account-only resources for strict clients."
+        },
+        {
+          "name": "x-claudexor-quota-sources",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved."
         }
       ],
       "response_schema": "ControlQuotaQueryResponse",
@@ -1069,6 +1115,17 @@
           ],
           "schema_ref": null,
           "description": "With a resources view, add API-key rows: each harness's default API-key route (target.profile_id null) and its enabled registered API-key accounts, bound to the key a request would send now. A row read with another key is never shown. Omitted or false preserves account-only resources for strict clients."
+        },
+        {
+          "name": "x-claudexor-quota-sources",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved."
         }
       ],
       "response_schema": "ControlQuotaQueryResponse",

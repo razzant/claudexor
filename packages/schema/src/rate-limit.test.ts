@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  CONTROL_QUOTA_SOURCES_HEADER,
+  isReopeningUnknownCooldownId,
   legacyV320QuotaSource,
   QUOTA_SOURCE_TRAITS,
   REACTIVE_COOLDOWN_SOURCE,
+  REOPENING_UNKNOWN_COOLDOWN_ID,
   vendorResetDayCooldownEnd,
 } from "./index.js";
 
@@ -44,20 +47,34 @@ describe("reactive cooldown source vocabulary (schema-owned, A4)", () => {
     }
   });
 
-  it("agy stays deliberately absent until its adapter emits rate_limit (INV-022/023)", () => {
+  it("maps every reactive harness to its dedicated spool source (INV-022/023)", () => {
     expect(REACTIVE_COOLDOWN_SOURCE).toEqual({
       codex: "codex_rollout",
       claude: "claude_api_retry",
+      agy: "agy_rate_limit",
       cursor: "cursor_rate_limit",
       grok: "grok_rate_limit",
     });
   });
 
   it("maps post-v3.2.0 reactive evidence for rollback base records", () => {
+    expect(legacyV320QuotaSource("agy_rate_limit")).toBe("claude_api_retry");
     expect(legacyV320QuotaSource("grok_rate_limit")).toBe("claude_api_retry");
     expect(legacyV320QuotaSource("cursor_rate_limit")).toBe("claude_api_retry");
     expect(legacyV320QuotaSource("claude_oauth_usage")).toBe("claude_oauth_usage");
     expect(legacyV320QuotaSource("codex_rollout")).toBe("codex_rollout");
     expect(legacyV320QuotaSource("agy_command_usage")).toBe("agy_command_usage");
+  });
+
+  it("recognizes both unscoped and scope-qualified unknown-reopening cooldown ids and exposes the quota-sources opt-in header", () => {
+    expect(isReopeningUnknownCooldownId(REOPENING_UNKNOWN_COOLDOWN_ID)).toBe(true);
+    expect(
+      isReopeningUnknownCooldownId(
+        `${REOPENING_UNKNOWN_COOLDOWN_ID}:model:claude-opus-4-6-thinking`,
+      ),
+    ).toBe(true);
+    expect(isReopeningUnknownCooldownId("cooldown")).toBe(false);
+    expect(isReopeningUnknownCooldownId("cooldown:reopening_unknown_extra")).toBe(false);
+    expect(CONTROL_QUOTA_SOURCES_HEADER).toBe("x-claudexor-quota-sources");
   });
 });

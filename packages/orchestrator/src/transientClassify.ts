@@ -12,6 +12,7 @@ import {
   type HarnessEvent,
   type HarnessFailureCategory,
 } from "@claudexor/schema";
+import { endsPendingLimit } from "./quota-refusal-scope.js";
 
 /**
  * A single classified transient failure. `kind` keeps the fine-grained adapter
@@ -151,10 +152,13 @@ export function classifyStatusError(event: HarnessEvent): TransientFailureObserv
  * carries `retryable: false`. The adapter-attached `vendor_failure` is read by
  * `completionVendorFailure`, with or without exit evidence, and decides
  * nothing here. An aborted completion (our watchdog/cancel) is never a crash.
+ * A voiced exit that follows a vendor quota refusal observed in the SAME try
+ * (`afterQuotaRefusal`) closes that refusal: it stays `rate_limited`.
  * Returns null when the completion carries no exit evidence.
  */
 export function classifyCompletedCrash(
   payload: Record<string, unknown> | undefined,
+  afterQuotaRefusal = false,
 ): TransientFailureObservation | null {
   if (!payload || payload["aborted"]) return null;
   const spawnFailed = payload["spawn_failed"] === true;
@@ -166,10 +170,13 @@ export function classifyCompletedCrash(
   if (signal !== null || (exitCode !== null && exitCode !== 0)) {
     const voiced = payload["harness_reported_error"] === true && signal === null;
     return {
-      ...observation(voiced ? "unknown_harness_error" : "process_crash", {
-        signal,
-        adapterCode: exitCode !== null ? `exit_${exitCode}` : null,
-      }),
+      ...observation(
+        voiced ? (afterQuotaRefusal ? "rate_limited" : "unknown_harness_error") : "process_crash",
+        {
+          signal,
+          adapterCode: exitCode !== null ? `exit_${exitCode}` : null,
+        },
+      ),
       retryable: false,
     };
   }
@@ -193,6 +200,58 @@ export function completionVendorFailure(
     return null;
   const vendor = VendorFailureEvidence.safeParse(payload["vendor_failure"]);
   return vendor.success ? vendor.data : null;
+}
+
+export interface FailureTelemetryState {
+  billingRefused?: true;
+  transientFailures: TransientFailureObservation[];
+  rateLimits: { retryDelayMs: number | null; resetsAt: string | null }[];
+  tryQuotaRefusal?: boolean;
+  vendorFailure: VendorFailureEvidence | null;
+}
+
+/**
+ * Observe failure and quota-refusal signals on one event and classify the
+ * try's `completed` exit against the latest active cause of THAT try.
+ * An authoritative non-quota terminal (typed non-429 API error, request
+ * refusal, deterministic status refusal, permission denial, billing) or a
+ * bare backoff clears an earlier quota refusal flag; a `completed` event
+ * consumes and clears it so neither a subsequent frame nor a later try can
+ * borrow it.
+ */
+export function observeFailureTelemetry(t: FailureTelemetryState, ev: HarnessEvent): void {
+  const statusFailure = classifyStatusError(ev);
+  if (statusFailure?.adapterCode === "billing_error") t.billingRefused = true;
+  if (ev.transient && !t.billingRefused)
+    t.transientFailures.push(classifyTransientSignal(ev.transient));
+  if (ev.permission_denial) t.transientFailures.push(classifyPermissionDenial());
+  if (ev.rate_limit && !t.billingRefused) {
+    t.rateLimits.push({
+      retryDelayMs: ev.rate_limit.retry_delay_ms ?? null,
+      resetsAt: ev.rate_limit.resets_at ?? null,
+    });
+    t.transientFailures.push(classifyRateLimit(ev.rate_limit.retry_delay_ms ?? null));
+    t.tryQuotaRefusal = Boolean(ev.rate_limit.resets_at || ev.rate_limit.reopening === "unknown");
+  }
+  if (
+    endsPendingLimit(ev) ||
+    Boolean(statusFailure) ||
+    Boolean(ev.permission_denial) ||
+    t.billingRefused
+  ) {
+    t.tryQuotaRefusal = false;
+  }
+  if (statusFailure) t.transientFailures.push(statusFailure);
+  if (ev.type === "completed") {
+    const vendorFailure = completionVendorFailure(ev);
+    const crash = classifyCompletedCrash(
+      ev.payload,
+      t.tryQuotaRefusal === true && vendorFailure !== null,
+    );
+    if (crash) t.transientFailures.push(crash);
+    t.vendorFailure = vendorFailure;
+    t.tryQuotaRefusal = false;
+  }
 }
 
 /**

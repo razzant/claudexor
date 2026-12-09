@@ -9,7 +9,13 @@
 import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import { readRunEvents } from "@claudexor/event-log";
-import type { PoolAttemptFailure, ResumableCause, RunResumable } from "@claudexor/schema";
+import {
+  engineClockAbortReason,
+  type PoolAttemptFailure,
+  type ResumableCause,
+  type RunResumable,
+  type WorkState,
+} from "@claudexor/schema";
 import { runExecutionFacts } from "@claudexor/workspace";
 
 export interface ContinuityTerminalFacts {
@@ -76,6 +82,34 @@ export function resumableTerminal(
   if (!resumable) return {};
   store.writeYaml(join(paths.finalDir, "resumable.yaml"), resumable);
   return { resumable };
+}
+
+/** Resolve the terminal `resumable` cause of an attempt, or null when the
+ * attempt completed cleanly with no unfinished work to carry forward. */
+export function finishResumableCause(input: {
+  errored: boolean;
+  nonSuccess?: boolean;
+  aborted: boolean;
+  cancelReason: string | null;
+  workState: WorkState | null | undefined;
+  hasSessionOrWork: boolean;
+  lastCause: ResumableCause | null;
+}): ResumableCause | null {
+  const vetoed =
+    input.workState?.state === "needs_input" || input.workState?.state === "incomplete";
+  if (
+    !input.errored &&
+    !input.aborted &&
+    !vetoed &&
+    (!input.nonSuccess || !input.hasSessionOrWork)
+  ) {
+    return null;
+  }
+  if (vetoed) return input.workState?.state === "needs_input" ? "input_required" : "other";
+  if (input.aborted) {
+    return engineClockAbortReason(input.cancelReason) ? "wall_clock" : "cancelled";
+  }
+  return input.errored ? (input.lastCause ?? "other") : "other";
 }
 
 /**

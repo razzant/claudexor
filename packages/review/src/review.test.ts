@@ -2544,6 +2544,224 @@ describe("reviewEngine", () => {
     ).toContain("transient_retry");
   });
 
+  it("never retries a reviewer on the same profile after a dated AGY third-party quota refusal (#819)", async () => {
+    for (const withTransient of [false, true]) {
+      let calls = 0;
+      const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-agy-quota-"));
+      const adapter: HarnessAdapter = {
+        id: "agy",
+        async discover() {
+          return HarnessManifest.parse({
+            id: "agy",
+            display_name: "AGY fixture",
+            kind: "local_cli",
+            provider_family: "google",
+            capabilities: { review: true, read_files: true, structured_output: true },
+          });
+        },
+        async doctor() {
+          return ConformanceReport.parse({
+            harness_id: "agy",
+            status: "ok",
+            enabled_intents: ["review"],
+          });
+        },
+        async *run(spec) {
+          calls += 1;
+          const ts = new Date().toISOString();
+          yield {
+            type: "started",
+            session_id: spec.session_id,
+            ts,
+            observed_model: "claude-opus-5-5-high",
+          };
+          yield {
+            type: "error",
+            session_id: spec.session_id,
+            ts,
+            error: "Third-party quota reached. Please switch to Gemini models. Resets in 3h44m33s.",
+            rate_limit: {
+              applies_to_models: [
+                "claude-opus-4-6-thinking",
+                "claude-sonnet-4-6",
+                "gpt-oss-120b-medium",
+              ],
+              applies_to_model_prefixes: ["claude-", "gpt-"],
+              resets_at: new Date(Date.parse(ts) + 13_473_000).toISOString(),
+              retry_delay_ms: 13_473_000,
+            },
+            ...(withTransient
+              ? { transient: { kind: "service_unavailable" as const, retry_delay_ms: 0 } }
+              : {}),
+          };
+          yield { type: "completed", session_id: spec.session_id, ts };
+        },
+      };
+      const res = await reviewCandidate({
+        candidateLabel: "Candidate A",
+        diff: "diff --git a a",
+        ...makeReviewWorkspace(),
+        reviewers: [{ adapter, providerFamily: "google" }],
+        artifactsDir,
+        transientRetryPolicy: { maxRetries: 2, initialDelayMs: 0, maxDelayMs: 0 },
+      });
+      expect(calls, `withTransient=${withTransient}`).toBe(1);
+      expect(res.findings).toEqual([
+        expect.objectContaining({
+          status: "insufficient_evidence",
+          claim: expect.stringContaining("Third-party quota reached"),
+        }),
+      ]);
+      expect(readFileSync(join(artifactsDir, "01-agy", "metadata.json"), "utf8")).not.toContain(
+        "transient_retry",
+      );
+    }
+  });
+
+  it("allows transient retry when an earlier Claude rate-limit window has already elapsed or does not apply to the reviewer model (#819)", async () => {
+    const sonnet = { observed: "claude-sonnet-4-6", requested: "claude-sonnet-4-6" };
+    const cases: Array<
+      readonly [
+        string,
+        NonNullable<HarnessEvent["rate_limit"]>,
+        number,
+        { observed: string; requested: string }?,
+      ]
+    > = [
+      [
+        "elapsed window",
+        {
+          resets_at: new Date(Date.now() - 2_000).toISOString(),
+          retry_delay_ms: null,
+        },
+        2,
+      ],
+      [
+        "inapplicable Opus scope on Sonnet reviewer",
+        {
+          applies_to_models: ["opus"],
+          applies_to_model_prefixes: ["claude-opus-"],
+          resets_at: new Date(Date.now() + 3600_000).toISOString(),
+          retry_delay_ms: 3600_000,
+        },
+        2,
+      ],
+      [
+        "active applicable window on Sonnet reviewer",
+        {
+          resets_at: new Date(Date.now() + 3600_000).toISOString(),
+          retry_delay_ms: 3600_000,
+        },
+        1,
+      ],
+      // The refusal names the model the picker actually ran, not the requested hint.
+      [
+        "live Opus refusal on a default picker that ran Opus",
+        {
+          applies_to_models: ["opus"],
+          applies_to_model_prefixes: ["claude-opus-"],
+          resets_at: new Date(Date.now() + 3600_000).toISOString(),
+          retry_delay_ms: 3600_000,
+        },
+        1,
+        { observed: "claude-opus-5-5[1m]", requested: "default" },
+      ],
+      [
+        "expired Opus refusal on a default picker that ran Opus",
+        {
+          applies_to_models: ["opus"],
+          applies_to_model_prefixes: ["claude-opus-"],
+          resets_at: new Date(Date.now() - 2_000).toISOString(),
+          retry_delay_ms: null,
+        },
+        2,
+        { observed: "claude-opus-5-5[1m]", requested: "default" },
+      ],
+      [
+        "live Opus refusal on a default picker that ran Sonnet",
+        {
+          applies_to_models: ["opus"],
+          applies_to_model_prefixes: ["claude-opus-"],
+          resets_at: new Date(Date.now() + 3600_000).toISOString(),
+          retry_delay_ms: 3600_000,
+        },
+        2,
+        { observed: "claude-sonnet-4-6", requested: "default" },
+      ],
+    ];
+    for (const [label, rateLimit, expectedCalls, models = sonnet] of cases) {
+      let calls = 0;
+      const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-elapsed-"));
+      const adapter: HarnessAdapter = {
+        id: "claude",
+        async discover() {
+          return HarnessManifest.parse({
+            id: "claude",
+            display_name: "Claude fixture",
+            kind: "local_cli",
+            provider_family: "anthropic",
+            capabilities: { review: true, read_files: true, structured_output: true },
+          });
+        },
+        async doctor() {
+          return ConformanceReport.parse({
+            harness_id: "claude",
+            status: "ok",
+            enabled_intents: ["review"],
+          });
+        },
+        async *run(spec) {
+          calls += 1;
+          const ts = new Date().toISOString();
+          yield {
+            type: "started",
+            session_id: spec.session_id,
+            ts,
+            observed_model: models.observed,
+          };
+          if (calls === 1) {
+            yield {
+              type: "status",
+              session_id: spec.session_id,
+              ts,
+              text: "rate_limit_event",
+              rate_limit: rateLimit,
+            };
+            yield {
+              type: "error",
+              session_id: spec.session_id,
+              ts,
+              error: "network reset",
+              transient: { kind: "network", retry_delay_ms: 0 },
+            };
+            yield { type: "completed", session_id: spec.session_id, ts };
+            return;
+          }
+          yield {
+            type: "message",
+            session_id: spec.session_id,
+            ts,
+            text: "```json\n[]\n```",
+            final: true,
+          };
+          yield { type: "completed", session_id: spec.session_id, ts };
+        },
+      };
+      const res = await reviewCandidate({
+        candidateLabel: "Candidate A",
+        diff: "diff --git a a",
+        ...makeReviewWorkspace(),
+        reviewers: [{ adapter, providerFamily: "anthropic", requestedModel: models.requested }],
+        artifactsDir,
+        transientRetryPolicy: { maxRetries: 2, initialDelayMs: 0, maxDelayMs: 0 },
+      });
+      expect(calls, label).toBe(expectedCalls);
+      if (expectedCalls === 2) {
+        expect(res.findings, label).toEqual([]);
+      }
+    }
+  });
+
   it("does not carry route proof from a failed transient reviewer try into the successful retry", async () => {
     let calls = 0;
     const adapter: HarnessAdapter = {

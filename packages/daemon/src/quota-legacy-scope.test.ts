@@ -9,9 +9,9 @@
 import { describe, expect, it } from "vitest";
 import { hashJson } from "@claudexor/util";
 import type { QuotaConstraint, QuotaSnapshot } from "@claudexor/schema";
-import { quotaSnapshotAvailability } from "@claudexor/schema";
+import { QUOTA_FRESHNESS_TTL_MS, quotaSnapshotAvailability } from "@claudexor/schema";
 import { QuotaRegistry } from "./quota-registry.js";
-import { legacyV320Snapshot } from "./quota-registry-support.js";
+import { legacyV320Snapshot, quotaSnapshotDueAt, staleAt } from "./quota-registry-support.js";
 import { quotaSubjectIdentity, remainingQuotaRefreshDemand } from "./quota-refresh-demand.js";
 import type { EventLedger } from "./store-contracts.js";
 
@@ -368,5 +368,101 @@ describe("legacy quota scope restore (#394 compatibility)", () => {
     });
     expect(remainingQuotaRefreshDemand(restored, [agySubject], T0 + 60_000).size).toBe(0);
     expect(blocked(restored, "a", "gemini-9-pro")).toBe(true);
+  });
+
+  it("normalizes historical AGY epoch and Go zero-time resets on replay without affecting post-1970 or non-AGY windows (#819)", () => {
+    const journal = memoryLedger();
+    const observedAt = new Date(T0).toISOString();
+    const nowMs = T0 + 60_000;
+    const legacyAgy: QuotaSnapshot = {
+      subject: {
+        harness: "agy",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: "acct-untouched",
+      },
+      source: "agy_command_usage",
+      observed_at: observedAt,
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "3p-5h",
+          label: "5-hour",
+          applies_to_models: [
+            "claude-opus-4-6-thinking",
+            "claude-sonnet-4-6",
+            "gpt-oss-120b-medium",
+          ],
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          used_ratio: 0,
+          window_seconds: 18_000,
+          resets_at: "1970-01-01T00:00:00Z",
+          cooldown_until: null,
+        },
+        {
+          id: "3p-weekly",
+          label: "Weekly",
+          applies_to_models: [
+            "claude-opus-4-6-thinking",
+            "claude-sonnet-4-6",
+            "gpt-oss-120b-medium",
+          ],
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          used_ratio: 0,
+          window_seconds: 604_800,
+          resets_at: "0001-01-01T00:00:00Z",
+          cooldown_until: null,
+        },
+      ],
+    };
+    const expiredAgy: QuotaSnapshot = {
+      ...legacyAgy,
+      subject: { ...legacyAgy.subject, subject_id: "acct-expired" },
+      constraints: [
+        {
+          ...legacyAgy.constraints[0]!,
+          used_ratio: 0.25,
+          resets_at: new Date(T0 - 60_000).toISOString(),
+        },
+      ],
+    };
+    const codexEpoch: QuotaSnapshot = {
+      subject: {
+        harness: "codex",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: "work",
+      },
+      source: "codex_app_server",
+      observed_at: observedAt,
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "codex:primary",
+          label: "5h",
+          used_ratio: 0,
+          window_seconds: 18_000,
+          resets_at: "1970-01-01T00:00:00Z",
+          cooldown_until: null,
+        },
+      ],
+    };
+    // Write raw old-format journal records directly without going through current upsert.
+    journalOld(journal, legacyAgy);
+    journalOld(journal, expiredAgy);
+    journalOld(journal, codexEpoch);
+
+    const restored = new QuotaRegistry(journal, [], () => new Date(nowMs)).read().snapshots;
+    const untouched = restored.find((s) => s.subject.subject_id === "acct-untouched")!;
+    expect(untouched.constraints.map((c) => c.resets_at)).toEqual([null, null]);
+    expect(untouched.freshness).toBe("fresh");
+    expect(staleAt(untouched, nowMs).freshness).toBe("fresh");
+    expect(quotaSnapshotDueAt(untouched)).toBe(T0 + QUOTA_FRESHNESS_TTL_MS);
+
+    const expired = restored.find((s) => s.subject.subject_id === "acct-expired")!;
+    expect(expired.freshness).toBe("stale");
+
+    const codex = restored.find((s) => s.source === "codex_app_server")!;
+    expect(codex.constraints[0]?.resets_at).toBe("1970-01-01T00:00:00Z");
   });
 });

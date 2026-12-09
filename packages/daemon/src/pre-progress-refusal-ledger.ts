@@ -1,7 +1,7 @@
 import { credentialMutationWindowOpen } from "@claudexor/core";
 import type { PreProgressRefusalObservation } from "@claudexor/schema";
 import { PreProgressRefusalObservation as PreProgressRefusalObservationSchema } from "@claudexor/schema";
-import { CredentialGeneration } from "./credential-generation.js";
+import { CredentialGeneration, type CredentialBindingScope } from "./credential-generation.js";
 
 /** Observation retention, not a vendor reset time: the refusal was read from
  * typed attempt evidence, never from prose, so it names no reset. One hour is
@@ -92,9 +92,9 @@ export class PreProgressRefusalLedger {
 
   /** Credential generation changed wholesale (login/logout): every verdict
    * about the old generation is void. */
-  noteCredentialChange(): void {
+  noteCredentialChange(bindingScope: CredentialBindingScope = null): void {
     this.rows.clear();
-    this.credentials.noteCredentialChange();
+    this.credentials.noteCredentialChange(bindingScope);
   }
 
   /** ONE account's credential changed (a control-API profile mutation): only
