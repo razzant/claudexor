@@ -117,5 +117,112 @@ fixtures:
       tool_error_results: 1
       typed_rate_limit: false
 
+  # SANITIZED from recordings (2026-12-08) of agy 1.5.25 (macOS) through the
+  # adapter's argv and session settings (#818): workspace_write
+  # (`--mode accept-edits`, terminal sandbox requested) or readonly (`--mode
+  # plan`, command/write denials), Claude Sonnet 5.5 unless named.
+  # Sanitization replaces live conversation_id values with stable synthetic
+  # UUIDs (identical across turns of the same conversation), scrubs host paths
+  # to /workspace/demo, trims the init tool inventory, and replaces private run
+  # commands/narrations with neutral project-check steps and refusal prose
+  # while preserving event shapes, step ordering, delta splits, denied_actions,
+  # and cumulative token usage.
+  # A first command step exits non-zero, then a command needing approval is
+  # auto-denied by headless agy, which ENDS the turn: SUCCESS with
+  # `denied_actions` and the partial response, no stderr diagnostic. The parser
+  # types the cut turn as one refusal.
+  workspace-write-denied-after-text.jsonl:
+    source: recorded
+    cli_version: 1.5.25
+    recorded_at: "2026-12-08"
+    sanitized: true
+    expectations:
+      final_messages: 0
+      final_is_last_message: false
+      started_events: 1
+      thinking_events: 0
+      delta_messages: 9
+      tool_error_results: 1
+      typed_rate_limit: false
+  # The same arm on Gemini Hydrogen.
+  workspace-write-denied-after-text-gemini.jsonl:
+    source: recorded
+    cli_version: 1.5.25
+    recorded_at: "2026-12-08"
+    sanitized: true
+    expectations:
+      final_messages: 0
+      final_is_last_message: false
+      started_events: 1
+      thinking_events: 0
+      delta_messages: 12
+      tool_error_results: 1
+      typed_rate_limit: false
+  # A command needing approval first, no text: SUCCESS with `denied_actions`,
+  # an empty response and the `jetski:` stderr diagnostic together.
+  workspace-write-denied-no-text.jsonl:
+    source: recorded
+    cli_version: 1.5.25
+    recorded_at: "2026-12-08"
+    sanitized: true
+    expectations:
+      final_messages: 0
+      final_is_last_message: false
+      started_events: 1
+      thinking_events: 0
+      delta_messages: 0
+      tool_error_results: 1
+      typed_rate_limit: false
+  # The continuation of the after-text conversation (`--conversation <id>`,
+  # the engine note as its whole input): the same synthetic conversation_id, no
+  # `denied_actions` of the earlier turn, a real final naming the refused
+  # step, and `usage` CUMULATIVE for the conversation (8758 input tokens =
+  # 7530 of the first turn + 1228 of this one).
+  workspace-write-denial-continued.jsonl:
+    source: recorded
+    cli_version: 1.5.25
+    recorded_at: "2026-12-08"
+    sanitized: true
+    expectations:
+      final_messages: 1
+      final_source: result
+      final_is_last_message: true
+      started_events: 1
+      thinking_events: 0
+      delta_messages: 5
+      typed_rate_limit: false
+  # Third turn of a conversation after an earlier refusal: another command
+  # needing approval is refused again; `denied_actions` names only this turn's
+  # refusal (per turn, not accumulated).
+  workspace-write-second-denial.jsonl:
+    source: recorded
+    cli_version: 1.5.25
+    recorded_at: "2026-12-08"
+    sanitized: true
+    expectations:
+      final_messages: 0
+      final_is_last_message: false
+      started_events: 1
+      thinking_events: 0
+      delta_messages: 0
+      tool_error_results: 1
+      typed_rate_limit: false
+  # readonly on 1.5.25: a deny rule fails the call (ERROR step), the model goes
+  # on and answers; the result has NO `denied_actions` (#653 holds on 1.5.25).
+  readonly-deny-continue-1-5-25.jsonl:
+    source: recorded
+    cli_version: 1.5.25
+    recorded_at: "2026-12-08"
+    sanitized: true
+    expectations:
+      final_messages: 1
+      final_source: result
+      final_is_last_message: true
+      started_events: 1
+      thinking_events: 0
+      delta_messages: 14
+      tool_error_results: 2
+      typed_rate_limit: false
+
 # Already-normalized historical events live separately under
 # src/test-support/normalized with their own provenance, not a vendor stream pin.

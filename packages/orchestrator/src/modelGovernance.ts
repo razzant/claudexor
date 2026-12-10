@@ -139,7 +139,7 @@ export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> 
   authRouteEstimate: "local_session" | "api_key" | null;
   /** Effective account after profile preflight/rotation. Model truth must come
    * from this same identity, never the default credential store. */
-  quotaAdmission: { profile: CredentialProfile | null; pinnedNative?: true };
+  quotaAdmission: { profile: CredentialProfile | null; pinnedNative?: true; recentTimeout?: true };
   billingVerificationForProfile?: (profile: CredentialProfile) => Promise<AuthVerification>;
   assertCurrentAskReadiness?: (spec: HarnessRunSpec) => Promise<void>;
   /** This account's quota verdict on a family selector's resolved member (family-account-admission.ts). */
@@ -376,7 +376,9 @@ export async function assertRouteModelsAllowed(
 /** Refresh account evidence and admit one send without replacing captured Processing. */
 export async function admitCurrentProfileDispatch(
   routed: Pick<ModelGovernedRoute, "billingVerificationForProfile" | "paidFallback"> &
-    Partial<Pick<ModelGovernedRoute, "diagnosticGeneration" | "quotaAdmission">>,
+    Partial<Pick<ModelGovernedRoute, "diagnosticGeneration" | "quotaAdmission">> & {
+      singleNativeDispatch?: boolean;
+    },
   spec: HarnessRunSpec,
   deferDispatchMarker = false,
 ): Promise<void> {
@@ -406,6 +408,10 @@ export async function admitCurrentProfileDispatch(
       );
   }
   spec.extra["paidFallback"] = routed.paidFallback;
+  // A readiness-timeout or single-send admission spends its one native send here (agy continuation, #818).
+  if (routed.quotaAdmission?.recentTimeout || routed.singleNativeDispatch)
+    spec.extra["singleNativeDispatch"] = true;
+  else delete spec.extra["singleNativeDispatch"];
   await admitPreparedProcessing(spec);
   // A run cancelled during the awaits above is not sent: no physical-send mark.
   if (!deferDispatchMarker && !abortSignalFromSpec(spec)?.aborted) markProfileDispatchStarted(spec);
@@ -474,10 +480,8 @@ export async function* runModelGovernedRoute(
     preparedEffort = prepared.effort;
     catalog = prepared.catalog ?? [];
     spec = { ...spec, processing: prepared.receipt, processing_cost_basis: prepared.costBasis };
-    const member = isModelFamilySelector(spec.model_hint) ? nativeModel : null; // its quota here
-    const refused = member && routed.familyMemberBlock?.(spec.credential_profile ?? null, member);
-    if (refused) throw refused;
   }
+  spec = familyAccount.admitFamilyMember(spec, nativeModel, routed.familyMemberBlock);
   const model = spec.model_hint?.trim();
   const unverified: string[] = [];
   const instanceChoice = routed.adapter.modelRequirement?.instanceChoice;

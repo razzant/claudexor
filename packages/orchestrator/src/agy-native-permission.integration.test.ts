@@ -22,6 +22,8 @@ const fixture = vi.hoisted(() => ({
   frames: [] as unknown[],
   stderr: "",
   spawns: [] as CliRunLoopOptions[],
+  /** Per-spawn witness files the synthetic vendor writes when it starts. */
+  witnessDir: "",
 }));
 vi.mock("@claudexor/core", async (original) => {
   const actual = await original<typeof import("@claudexor/core")>();
@@ -34,14 +36,23 @@ vi.mock("@claudexor/core", async (original) => {
       key: "fixture",
     }),
     runCliHarness: (options: CliRunLoopOptions) => {
-      fixture.spawns.push(options);
+      const index = fixture.spawns.push(options) - 1;
+      const at = options.args.indexOf("--settings");
+      const settings = at === -1 ? null : (options.args[at + 1] ?? null);
+      // The vendor stand-in records the session-settings bytes it could read at
+      // its own start: the policy that process actually ran under.
+      const witness = `${fixture.witnessDir}/${index}.json`;
       return actual.runCliHarness({
         ...options,
         bin: process.execPath,
         args: [
           "-e",
           `
-      require('node:fs').readFileSync(0);
+      const fs = require('node:fs');
+      fs.readFileSync(0);
+      const settings = ${JSON.stringify(settings)};
+      const bytes = settings !== null && fs.existsSync(settings) ? fs.readFileSync(settings, 'utf8') : null;
+      fs.writeFileSync(${JSON.stringify(witness)}, JSON.stringify({ settings, bytes }));
       for (const frame of ${JSON.stringify(fixture.frames)}) console.log(JSON.stringify(frame));
       process.stderr.write(${JSON.stringify(fixture.stderr)});
     `,
@@ -50,6 +61,18 @@ vi.mock("@claudexor/core", async (original) => {
     },
   };
 });
+
+/** argv without its `--settings <file>` pair, plus what the vendor read from that file. */
+function launched(index: number) {
+  const args = [...fixture.spawns[index]!.args];
+  const at = args.indexOf("--settings");
+  if (at !== -1) args.splice(at, 2);
+  const seen = JSON.parse(readFileSync(join(fixture.witnessDir, `${index}.json`), "utf8")) as {
+    settings: string | null;
+    bytes: string | null;
+  };
+  return { args, ...seen };
+}
 
 const narration = "I will read the requested file.";
 const diagnostic =
@@ -71,6 +94,9 @@ async function run(
 ) {
   const root = mkdtempSync(join(tmpdir(), "cx-agy-permission-"));
   roots.push(root);
+  // Outside the repository: an in-place Agent turn must not see witness files in its diff.
+  fixture.witnessDir = mkdtempSync(join(tmpdir(), "cx-agy-witness-"));
+  roots.push(fixture.witnessDir);
   execFileSync("git", ["init", "-b", "main"], { cwd: root, stdio: "pipe" });
   writeFileSync(join(root, "README.md"), "fixture\n");
   execFileSync("git", ["add", "README.md"], { cwd: root });
@@ -209,7 +235,31 @@ describe("AGY native permission at the actual consumer boundary", () => {
     "%s/%s/%s: narration + zero exit + native denial is not a final answer or a retry",
     async (mode, final, detail) => {
       const out = await run(mode, final, detail === "evicted" ? longDiagnostic : diagnostic);
-      expect(fixture.spawns).toHaveLength(1);
+      // #818: the adapter continues the same conversation twice (unchanged permissions,
+      // the engine note as input), never a fresh replay; every turn is refused again.
+      expect(fixture.spawns).toHaveLength(3);
+      expect(fixture.spawns[0]!.args).not.toContain("--conversation");
+      const first = launched(0);
+      if (mode === "ask") expect(first.settings).not.toBeNull();
+      // A settings file named on argv existed with content when its process started.
+      if (first.settings !== null) expect(first.bytes).toBeTruthy();
+      const settingsFiles = new Set([first.settings]);
+      for (const [index, spawn] of fixture.spawns.entries()) {
+        if (index === 0) continue;
+        const next = launched(index);
+        // Every other argument as before, in order, then the confirmed conversation.
+        expect(next.args.slice(0, -2)).toEqual(first.args);
+        expect(next.args.slice(-2)).toEqual(["--conversation", "fixture"]);
+        // Equivalent permissions: exactly the bytes Turn 0 ran under, from a fresh
+        // private file, never the previous child's (removed when that child exits).
+        expect(next.settings === null).toBe(first.settings === null);
+        expect(next.bytes).toBe(first.bytes);
+        if (next.settings !== null) expect(settingsFiles.has(next.settings)).toBe(false);
+        settingsFiles.add(next.settings);
+        expect(spawn.input).toContain("ENGINE NOTE (Claudexor continuation");
+      }
+      // No session-settings file outlives the call.
+      for (const file of settingsFiles) if (file !== null) expect(existsSync(file)).toBe(false);
       expect(fixture.spawns[0]!.spec.access).toBe(mode === "ask" ? "readonly" : "workspace_write");
       expect(out.events.filter((event) => event.type === "route.profile.rotated")).toEqual([]);
       expect(out.resumable).toMatchObject({ cause: "permission_denied" });
@@ -226,11 +276,13 @@ describe("AGY native permission at the actual consumer boundary", () => {
       const durable = readFileSync(join(out.result.runDir, "events.jsonl"), "utf8");
       expect(durable).toContain(narration);
       const denial = out.events.find((event) => event.payload["permission_denial"]);
+      expect(out.events.filter((event) => event.payload["permission_denial"])).toHaveLength(1);
       expect(denial?.payload).toMatchObject({
         type: "error",
         permission_denial: { permission: "read_file", source: "agy_native_stderr" },
-        payload: { code: "permission_denied" },
+        payload: { code: "permission_denied", continuations: 2, continuation_stopped: "exhausted" },
       });
+      expect(durable).toContain('"code":"agy_permission_denial_continued"');
       expect(durable).toContain(
         '"permission_denial":{"permission":"read_file","source":"agy_native_stderr"}',
       );
@@ -252,19 +304,21 @@ describe("AGY native permission at the actual consumer boundary", () => {
     },
   );
   it.each(["ask", "agent"] as const)(
-    "%s: a real typed final plus warning stays usable (INV-044)",
+    "%s: a typed final of a turn the native diagnostic says agy ended is not a success (#818)",
     async (mode) => {
       const out = await run(mode, "answer", longDiagnostic);
-      expect(fixture.spawns).toHaveLength(1);
-      expect(out.result.lifecycle).toBe("succeeded");
-      expect(out.resumable).toBeUndefined();
-      expect(readFileSync(join(out.finalDir, "answer.md"), "utf8")).toContain(
-        "Verified fixture answer.",
-      );
-      expect(JSON.stringify(out.result.facts)).not.toContain("capability_refused");
+      expect(fixture.spawns).toHaveLength(3);
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.resumable).toMatchObject({ cause: "permission_denied" });
+      expect(existsSync(join(out.finalDir, "answer.md"))).toBe(false);
+      // The answer text is retained evidence, never the run's answer.
+      const durable = readFileSync(join(out.result.runDir, "events.jsonl"), "utf8");
+      expect(durable).toContain("Verified fixture answer.");
+      expect(durable).toContain('"non_success_result":true');
+      expect(out.events.filter((event) => event.payload["permission_denial"])).toHaveLength(1);
       expect(out.events.find((event) => event.payload["permission_denial"])?.payload).toMatchObject(
         {
-          type: "status",
+          type: "error",
           permission_denial: { permission: "read_file", source: "agy_native_stderr" },
         },
       );

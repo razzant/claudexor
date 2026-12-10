@@ -351,8 +351,8 @@ export class OrchestratorCredentials {
     // records the pool it states (`poolExhausted`), keeping this event's facts.
     const withheld = new Map<string, Record<string, unknown>>();
     return {
-      memberBlock: (harnessId, defaultRoute) =>
-        familyMemberBlock(() => this.host.quotaSnapshots(), harnessId, defaultRoute),
+      memberBlock: (harnessId, defaultRoute, declared) =>
+        familyMemberBlock(() => this.host.quotaSnapshots(), harnessId, defaultRoute, declared),
       reselect: async (harnessId, model, defaultRoute, excluded) => {
         if (this.effectiveProfileId(input, harnessId) !== null) return null;
         const held: Array<Record<string, unknown>> = [];

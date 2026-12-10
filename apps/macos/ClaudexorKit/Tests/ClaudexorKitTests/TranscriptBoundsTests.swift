@@ -414,6 +414,39 @@ import Testing
         #expect(messageTexts(r) == ["turn one partial", "Done."])
     }
 
+    /// AGY permission continuation (#818): `native_turn_started` resets
+    /// per-turn message state so a continued turn's final with the same text as
+    /// an earlier partial never removes the earlier turn's text.
+    @Test func agyPermissionContinuationBoundaryPreservesEarlierPartial() throws {
+        var r = TranscriptReducer()
+        let agy: (Int, [String: JSONValue]) -> BusEnvelope = { seq, extra in
+            var payload: [String: JSONValue] = [
+                "harness_id": .string("agy"),
+                "attempt_id": .string("a01"),
+                "session_id": .string("ses-agy-1"),
+                "ts": .string("2026-12-09T00:00:0\(seq)Z"),
+            ]
+            for (k, v) in extra { payload[k] = v }
+            return BusEnvelope(seq: seq, kind: "harness.event", event: .object([
+                "type": .string("harness.event"),
+                "payload": .object(payload),
+            ]))
+        }
+        r.apply(agy(1, ["type": .string("message"), "text": .string("Checked the file."),
+                        "payload": .object(["delta": .bool(true)])]))
+        r.apply(agy(2, ["type": .string("status"), "text": .string("agy continuation 1 resumed conversation c1"),
+                        "payload": .object([
+                            "code": .string("native_turn_started"),
+                            "turn": .number(2),
+                            "continuation": .number(1),
+                            "native_session_id": .string("c1"),
+                            "reason": .string("agy_permission_continuation"),
+                        ])]))
+        r.apply(agy(3, ["type": .string("message"), "text": .string("Checked the file."),
+                        "final": .bool(true), "payload": .object(["final_source": .string("result")])]))
+        #expect(messageTexts(r) == ["Checked the file."])
+    }
+
     // MARK: speech identity: an abandoned speech keeps its text; a completion replaces only its own
 
     /// Journal rows exactly as the actual Claude parser (`createClaudeParser`)

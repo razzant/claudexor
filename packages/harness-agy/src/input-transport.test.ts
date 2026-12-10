@@ -17,6 +17,10 @@ import type { CliRunLoopOptions, SpawnOptions } from "@claudexor/core";
 import { claudexorOwnedRoot } from "@claudexor/util";
 import { createAgyAdapter } from "./index.js";
 import { agySettingsPath } from "./read-grant.js";
+import {
+  AGY_WORKSPACE_WRITE_ASK_NOTE,
+  AGY_WORKSPACE_WRITE_TERMINAL_NOTE,
+} from "./session-policy.js";
 
 const observed = vi.hoisted(() => ({
   version: "1.1.13",
@@ -97,7 +101,9 @@ vi.mock("@claudexor/core", async (original) => {
       // The session settings exist while the child runs.
       const at = args.indexOf('--settings');
       const settings = at < 0 ? null : JSON.parse(fs.readFileSync(args[at + 1], 'utf8'));
-      console.log(JSON.stringify({event:'init', conversation_id:'fixture', init:{
+      const cAt = args.indexOf('--conversation');
+      const cid = cAt < 0 ? 'fixture' : args[cAt + 1];
+      console.log(JSON.stringify({event:'init', conversation_id:cid, init:{
         model:'gemini-fixture', cwd:process.cwd(), tools:[], permission_mode:'plan'
       }}));
       console.log(JSON.stringify({event:'result', result:{status:'SUCCESS', response:JSON.stringify({
@@ -456,8 +462,9 @@ describe("AGY native raw stdin selection", () => {
     const events = await collect(input);
     const options = observed.options[0]!;
     expect(options.input).toBe(
-      "[SYSTEM INSTRUCTIONS]\ncaller instructions\n[END SYSTEM INSTRUCTIONS]\n\nFix it.",
+      `[SYSTEM INSTRUCTIONS]\ncaller instructions\n\n${AGY_WORKSPACE_WRITE_TERMINAL_NOTE}\n[END SYSTEM INSTRUCTIONS]\n\nFix it.`,
     );
+    expect(codesOf(events)).toContain("agy_workspace_write_access_note");
     expect(
       options.args.slice(options.args.indexOf("--mode"), options.args.indexOf("--mode") + 2),
     ).toEqual(["--mode", "accept-edits"]);
@@ -596,9 +603,17 @@ describe("AGY native raw stdin selection", () => {
         });
         // Never announced: the request never reached a launch.
         expect(codesOf(large)).not.toContain("agy_workspace_write_session_policy");
+        expect(codesOf(large)).not.toContain("agy_workspace_write_access_note");
         const small = await collect(input);
         expect(observed.options).toHaveLength(1);
         expect(observed.options[0]!.args).not.toContain("--settings");
+        // Without --settings, stdin and access-note status must NOT claim the terminal sandbox.
+        expect(observed.options[0]!.input).toContain(AGY_WORKSPACE_WRITE_ASK_NOTE);
+        expect(observed.options[0]!.input).not.toContain(AGY_WORKSPACE_WRITE_TERMINAL_NOTE);
+        expect(
+          small.find((event) => event.payload?.["code"] === "agy_workspace_write_access_note")
+            ?.payload?.["note"],
+        ).toBe(AGY_WORKSPACE_WRITE_ASK_NOTE);
         const lacks = small.find(
           (event) => event.payload?.["code"] === "agy_workspace_write_session_policy_unwritable",
         );

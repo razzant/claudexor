@@ -3,7 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso, redactSecrets } from "@claudexor/util";
-import type { AgyPermissionRules, AgyProfileSettings, AgyReadGrant } from "./read-grant.js";
+import {
+  agyProfileSettingsRevisionMatch,
+  snapshotAgyProfileSettingsRevision,
+  type AgyPermissionRules,
+  type AgyProfileSettings,
+  type AgyProfileSettingsRevision,
+  type AgyReadGrant,
+} from "./read-grant.js";
+import type { AgyPolicyConfirmation } from "./permission-continuation.js";
 import {
   AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION,
   AGY_WORKSPACE_WRITE_MIN_CLI_VERSION,
@@ -42,6 +50,18 @@ const AGY_TOOL_PERMISSIONS = ["request-review", "proceed-in-sandbox", "strict", 
 /** The readonly capability delta, disclosed in the child's own instructions. */
 export const AGY_READONLY_NOTE =
   "ENGINE NOTE (read-only Antigravity run): Your file tools may read files and folders outside the workspace as well as inside it, except where the profile's own rules deny or ask about a read or its strict mode prompts for one. Shell commands and file writes are denied in this run: such a call returns a permission error instead of running, so do not retry it and inspect files with your file tools instead.";
+
+/** A workspace_write run that requested the terminal sandbox, in the child's
+ * own instructions (#818): a request to leave the sandbox asks for an approval
+ * a headless run cannot give, and agy ends the turn on it. Recorded on 1.5.25:
+ * a sandboxed loopback request fails, its retry outside the sandbox is refused. */
+export const AGY_WORKSPACE_WRITE_TERMINAL_NOTE =
+  "ENGINE NOTE (Antigravity workspace_write run): Shell commands run in Antigravity's terminal sandbox unless the profile's own rules allow them; inside it a command cannot reach the network, 127.0.0.1 included, or write outside the workspace and temporary folders. A command that needs to leave the sandbox (a retry with BypassSandbox, for example) asks for an approval this headless run cannot give: it is refused and ends your turn, so do not request it. If part of the task cannot be done without such a command, finish everything else and name in your final answer what was not done and why.";
+
+/** A workspace_write run without the terminal request (a profile's strict or
+ * request-review setting, or an agy older than 1.5.8): any command that asks ends the turn. */
+export const AGY_WORKSPACE_WRITE_ASK_NOTE =
+  "ENGINE NOTE (Antigravity workspace_write run): A shell command or other tool call that needs confirmation asks for an approval this headless run cannot give: it is refused and ends your turn. If part of the task cannot be done without such a call, finish everything else and name in your final answer what was not done and why.";
 
 /**
  * A run's session file. A readonly one carries the three permission lists with
@@ -306,10 +326,60 @@ export function agyWorkspaceWriteNoTerminalEvent(
  * workspace_write run whose input files only the file's read grant lets agy
  * read. Any other workspace_write run starts without it and says what it lacks.
  */
+function materializeSettingsJson(
+  settingsJson: string,
+): { ok: true; path: string; dispose: () => void } | { ok: false; detail: string } {
+  let directory: string | undefined;
+  try {
+    directory = mkdtempSync(join(tmpdir(), "claudexor-agy-settings-"));
+    const path = join(directory, "session-settings.json");
+    writeFileSync(path, settingsJson, { encoding: "utf8", mode: 0o600 });
+    let disposed = false;
+    const dir = directory;
+    return {
+      ok: true,
+      path,
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        rmSync(dir, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    if (directory) rmSync(directory, { recursive: true, force: true });
+    return {
+      ok: false,
+      detail: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300),
+    };
+  }
+}
+
+function unwritableWorkspaceWriteStatus(
+  settings: AgySessionSettings,
+  sessionId: string,
+  detail: string,
+): HarnessEvent {
+  const lacks = [
+    settings.toolPermission
+      ? "it requests no terminal sandbox (a shell command agy would ask about is denied without asking)"
+      : null,
+    settings.permissions
+      ? "it carries no read grant in place of the one the profile could not save (agy may refuse reads outside the workspace)"
+      : null,
+  ].filter(Boolean);
+  return {
+    type: "status",
+    session_id: sessionId,
+    ts: nowIso(),
+    text: `agy workspace_write runs without session settings, so ${lacks.join(", and ")}: the settings file could not be written: ${detail}`,
+    payload: { code: "agy_workspace_write_session_policy_unwritable" },
+  };
+}
+
 export async function* withAgySessionSettings(
   settings: AgySessionSettings | null,
   sessionId: string,
-  run: (settingsArgs: string[]) => AsyncIterable<HarnessEvent>,
+  run: (settingsArgs: string[], dispose: () => void) => AsyncIterable<HarnessEvent>,
   options?: {
     access?: "readonly" | "workspace_write";
     required?: boolean;
@@ -317,54 +387,104 @@ export async function* withAgySessionSettings(
   },
 ): AsyncGenerator<HarnessEvent> {
   if (!settings) {
-    yield* run([]);
+    yield* run([], () => {});
     return;
   }
   const access = options?.access === "workspace_write" ? "workspace_write" : "readonly";
-  let directory: string | undefined;
-  try {
-    let path: string;
-    try {
-      directory = mkdtempSync(join(tmpdir(), "claudexor-agy-settings-"));
-      path = join(directory, "session-settings.json");
-      writeFileSync(path, `${JSON.stringify(settings)}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-    } catch (error) {
-      const detail = redactSecrets(error instanceof Error ? error.message : String(error));
-      if (access === "workspace_write" && options?.required !== true) {
-        const lacks = [
-          settings.toolPermission
-            ? "it requests no terminal sandbox (a shell command agy would ask about is denied without asking)"
-            : null,
-          settings.permissions
-            ? "it carries no read grant in place of the one the profile could not save (agy may refuse reads outside the workspace)"
-            : null,
-        ].filter(Boolean);
-        yield {
-          type: "status",
-          session_id: sessionId,
-          ts: nowIso(),
-          text: `agy workspace_write runs without session settings, so ${lacks.join(", and ")}: the settings file could not be written: ${detail.slice(0, 300)}`,
-          payload: { code: "agy_workspace_write_session_policy_unwritable" },
-        };
-        yield* run([]);
-        return;
-      }
-      yield {
-        type: "error",
-        session_id: sessionId,
-        ts: nowIso(),
-        error: `agy ${access} session settings could not be written, so nothing was sent: ${detail.slice(0, 300)}`,
-        payload: { code: `agy_${access}_session_policy_unwritable` },
-      };
-      yield { type: "completed", session_id: sessionId, ts: nowIso() };
+  const written = materializeSettingsJson(`${JSON.stringify(settings)}\n`);
+  if (!written.ok) {
+    if (access === "workspace_write" && options?.required !== true) {
+      yield unwritableWorkspaceWriteStatus(settings, sessionId, written.detail);
+      yield* run([], () => {});
       return;
     }
-    yield* options?.written?.() ?? [];
-    yield* run(["--settings", path]);
-  } finally {
-    if (directory) rmSync(directory, { recursive: true, force: true });
+    yield {
+      type: "error",
+      session_id: sessionId,
+      ts: nowIso(),
+      error: `agy ${access} session settings could not be written, so nothing was sent: ${written.detail}`,
+      payload: { code: `agy_${access}_session_policy_unwritable` },
+    };
+    yield { type: "completed", session_id: sessionId, ts: nowIso() };
+    return;
   }
+  try {
+    yield* options?.written?.() ?? [];
+    yield* run(["--settings", written.path], written.dispose);
+  } finally {
+    written.dispose();
+  }
+}
+
+export type AgyTurnSessionPolicyHandle = {
+  settingsArgs: string[];
+  settingsWritten: boolean;
+  /** Delete Turn 0's temp settings directory immediately when Turn 0 ends. */
+  disposeInitial: () => void;
+  /** Verify profile settings revision and materialize a fresh `--settings` file from the parent snapshot. */
+  confirmContinuationPolicy: () => AgyPolicyConfirmation;
+};
+
+/**
+ * Per-launch session-settings lifecycle for multi-turn permission continuation (#818).
+ * Turn 0's `--settings` file is deleted immediately after Turn 0 exits; every
+ * continuation verifies the profile `settings.json` revision and writes a fresh
+ * private `--settings` file from the parent's snapshot. No subsequent launch
+ * reads session settings back from a previous child's file.
+ */
+export async function* withAgyTurnSessionPolicy(
+  options: {
+    settings: AgySessionSettings | null;
+    sessionId: string;
+    access: "readonly" | "workspace_write";
+    required: boolean;
+    terminalRequested: boolean;
+    profileHome: string;
+    policyRevision: AgyProfileSettingsRevision;
+  },
+  run: (policy: AgyTurnSessionPolicyHandle) => AsyncIterable<HarnessEvent>,
+): AsyncGenerator<HarnessEvent> {
+  const settingsJson = options.settings ? `${JSON.stringify(options.settings)}\n` : null;
+  const confirmContinuationPolicy = (settingsWritten: boolean): AgyPolicyConfirmation => {
+    const check = agyProfileSettingsRevisionMatch(
+      options.policyRevision,
+      snapshotAgyProfileSettingsRevision(options.profileHome),
+    );
+    if (!check.ok) return check;
+    if (settingsJson === null) return { ok: true, settingsArgs: [] };
+    if (!settingsWritten)
+      return {
+        ok: false,
+        reason: "policy_unverifiable",
+        detail: "the initial launch had no session settings file",
+      };
+    const fresh = materializeSettingsJson(settingsJson);
+    if (!fresh.ok) {
+      return {
+        ok: false,
+        reason: "policy_unverifiable",
+        detail: `continuation session settings could not be written: ${fresh.detail}`,
+      };
+    }
+    return { ok: true, settingsArgs: ["--settings", fresh.path], dispose: fresh.dispose };
+  };
+  yield* withAgySessionSettings(
+    options.settings,
+    options.sessionId,
+    (settingsArgs, disposeInitial) => {
+      const settingsWritten = settingsArgs.length !== 0;
+      return run({
+        settingsArgs,
+        settingsWritten,
+        disposeInitial,
+        confirmContinuationPolicy: () => confirmContinuationPolicy(settingsWritten),
+      });
+    },
+    {
+      access: options.access,
+      required: options.required,
+      written: () =>
+        options.terminalRequested ? [agyWorkspaceWritePolicyEvent(options.sessionId)] : [],
+    },
+  );
 }

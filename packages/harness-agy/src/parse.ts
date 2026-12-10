@@ -4,6 +4,37 @@ import { agyInferenceQuotaSignal } from "./quota-signal.js";
 
 type Json = any;
 
+type AgyFailedToolStep = {
+  name: string;
+  kind: ToolKind;
+  isWrite: boolean;
+  seq: number;
+};
+
+/**
+ * What one vendor turn's `result` decision needs from the steps before it:
+ * whether the model made progress (a new tool call or non-blank text) after
+ * the last failed tool step matching each action in `result.denied_actions`.
+ * Recorded on agy 1.5.25: a call that needed an approval nobody can give ends
+ * in an ERROR step and the result follows at once, with `denied_actions`; a
+ * call a deny rule refused also ends in ERROR, but the turn goes on (and a
+ * later unrelated tool ERROR such as `read_file` on a directory does not erase
+ * progress after the refused action).
+ */
+export type AgyTurnState = {
+  progressSeq: number;
+  failedTools: AgyFailedToolStep[];
+};
+export function newAgyTurnState(): AgyTurnState {
+  return { progressSeq: 0, failedTools: [] };
+}
+
+/** One parser per vendor process: the state lives exactly one turn. */
+export function createAgyTurnParser(): (obj: Json, sessionId: string) => HarnessEvent[] | null {
+  const turn = newAgyTurnState();
+  return (obj, sessionId) => parseAgyEvent(obj, sessionId, turn);
+}
+
 /**
  * Map an Antigravity CLI (`agy --output-format stream-json`, piped stdin) ND-JSON event
  * to normalized events. Field shapes are pinned by RECORDED fixtures captured
@@ -12,8 +43,14 @@ type Json = any;
  * (user_input | agent_response | tool | checkpoint | finish | unknown | …).
  * Unknown step types are recognized no-ops (empty array, never a drop);
  * unknown TOP-LEVEL events return `null` so the run loop counts them.
+ * Without a turn state (a single frame) a result with `denied_actions` is
+ * judged as a turn that ended on the refusal.
  */
-export function parseAgyEvent(obj: Json, sessionId: string): HarnessEvent[] | null {
+export function parseAgyEvent(
+  obj: Json,
+  sessionId: string,
+  turn: AgyTurnState = newAgyTurnState(),
+): HarnessEvent[] | null {
   const ts = nowIso();
   // A non-string `event` must not be COERCED: an object whose `toString` is
   // not callable throws, and the run loop would report a mid-stream parse
@@ -60,6 +97,15 @@ export function parseAgyEvent(obj: Json, sessionId: string): HarnessEvent[] | nu
         target,
       };
       const state = typeof step.state === "string" ? step.state : "";
+      if (state === "ACTIVE") turn.progressSeq += 1;
+      if (state === "ERROR") {
+        turn.failedTools.push({
+          name,
+          kind: tool.kind,
+          isWrite: isWriteTool(name),
+          seq: turn.progressSeq,
+        });
+      }
       if (state === "ACTIVE") {
         // ACTIVE/DONE arrive as a pair per call (fixture-pinned): ACTIVE is
         // the call, DONE the result.
@@ -124,6 +170,7 @@ export function parseAgyEvent(obj: Json, sessionId: string): HarnessEvent[] | nu
       // completed tool call — and, for a write-named tool, a file change that
       // never happened (Ф0 review #1).
     } else if (typeof step.text_delta === "string" && step.text_delta) {
+      if (step.text_delta.trim()) turn.progressSeq += 1;
       // agent_response text is a stream FRAGMENT: across recorded tries every
       // typed final equals the exact concatenation of its narration frames,
       // across steps and tools, whitespace-only and repeated frames included.
@@ -167,8 +214,22 @@ export function parseAgyEvent(obj: Json, sessionId: string): HarnessEvent[] | nu
     const status = typeof r.status === "string" ? r.status : "";
     const events: HarnessEvent[] = [];
     const usage = stepUsage(r.usage);
+    const denied = status === "SUCCESS" ? deniedActionNames(r.denied_actions) : [];
 
-    if (status === "SUCCESS") {
+    if (denied.length > 0 && !survivedDeniedActions(denied, turn)) {
+      // The vendor ended this turn on an approval nobody could give (#818):
+      // decided before any final, so the partial response never becomes one.
+      events.push(...nonSuccessEvidence(r, sessionId, ts), {
+        type: "error",
+        session_id: sessionId,
+        ts,
+        error: `agy headless tool permission refused: ${denied.join(", ")}`,
+        permission_denial: { permission: denied.join(","), source: AGY_RESULT_DENIAL_SOURCE },
+        payload: { code: "permission_denied", denied_actions: denied },
+      });
+    } else if (status === "SUCCESS") {
+      if (denied.length > 0)
+        events.push(refusedActionsNote(sessionId, ts, denied, "the model continued and answered"));
       // Л-20: with a schema envelope the parsed object rides
       // `structured_output` while `response` concatenates prose AND the JSON;
       // serialize the parsed object as the typed final (codex model) instead
@@ -194,6 +255,7 @@ export function parseAgyEvent(obj: Json, sessionId: string): HarnessEvent[] | nu
           final: true,
           payload: {
             final_source: structured !== null ? "structured_output" : "result",
+            ...(denied.length > 0 ? { refused_actions: denied } : {}),
           },
         });
       } else {
@@ -225,6 +287,85 @@ export function parseAgyEvent(obj: Json, sessionId: string): HarnessEvent[] | nu
   }
 
   return null;
+}
+
+/** The `permission_denial.source` of a turn the vendor ended on a refusal. */
+export const AGY_RESULT_DENIAL_SOURCE = "agy_result_denied_actions";
+
+/** Match a `result.denied_actions` entry to a failed tool step by typed tool
+ * kind/name only (INV-049: never by parsing error prose). Unknown action labels
+ * match any failed step conservatively so an unrecognized refusal fails closed. */
+function matchesDeniedAction(action: string, step: AgyFailedToolStep): boolean {
+  const a = action.toLowerCase();
+  const n = step.name.toLowerCase();
+  if (a === n) return true;
+  if (a === "command" || a === "run_command" || a === "shell" || a === "bash" || a === "terminal")
+    return step.kind === "command";
+  if (
+    a === "write_file" ||
+    a === "edit_file" ||
+    a === "write" ||
+    a === "edit" ||
+    a === "file_write"
+  )
+    return step.isWrite;
+  if (a === "read_file" || a === "read" || a === "file_read" || a === "list_dir" || a === "search")
+    return (step.kind === "file" && !step.isWrite) || step.kind === "search";
+  if (a === "mcp" || a.startsWith("mcp_") || a.startsWith("mcp:") || a.startsWith("mcp/"))
+    return step.kind === "mcp" || step.kind === "other";
+  if (
+    a === "read_url" ||
+    a === "execute_url" ||
+    a === "web" ||
+    a === "browser" ||
+    a === "fetch_url"
+  )
+    return step.kind === "web";
+  return true;
+}
+
+/** True only when every listed denied action has a matching failed tool step in
+ * this turn AND the model made progress (a later tool call or non-blank text)
+ * after that action's last matching failed step. */
+function survivedDeniedActions(denied: readonly string[], turn: AgyTurnState): boolean {
+  return denied.every((action) => {
+    let lastSeq = -1;
+    for (const step of turn.failedTools) {
+      if (matchesDeniedAction(action, step)) lastSeq = step.seq;
+    }
+    return lastSeq >= 0 && turn.progressSeq > lastSeq;
+  });
+}
+
+/** The action names of `result.denied_actions`, read defensively, unique. */
+function deniedActionNames(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const names = raw.map((item) => {
+    const record = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
+    for (const key of ["action", "display_name"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim()) return value.trim().slice(0, 64);
+    }
+    return "unknown";
+  });
+  return [...new Set(names)];
+}
+
+/** A non-error note naming actions agy refused in a run that still answered. */
+export function refusedActionsNote(
+  sessionId: string,
+  ts: string,
+  denied: readonly string[],
+  how: string,
+  extra: Record<string, unknown> = {},
+): HarnessEvent {
+  return {
+    type: "status",
+    session_id: sessionId,
+    ts,
+    text: `agy refused ${denied.join(", ")} in this run (not executed); ${how} without it`,
+    payload: { code: "agy_permission_refused_actions", denied_actions: [...denied], ...extra },
+  };
 }
 
 /** The `response` and object `structured_output` of a non-SUCCESS result,
@@ -322,6 +463,10 @@ function primaryToolTarget(parameters: unknown): string | undefined {
  * total_tokens}. `thinking_tokens` has no schema home and is deliberately
  * DROPPED (disclosed absence), never folded into output (PLAN R-9).
  */
+export function parseAgyUsage(raw: unknown): HarnessEvent["usage"] | null {
+  return stepUsage(raw);
+}
+
 function stepUsage(raw: unknown): HarnessEvent["usage"] | null {
   if (!raw || typeof raw !== "object") return null;
   const u = raw as Record<string, unknown>;

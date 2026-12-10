@@ -14,7 +14,8 @@ import {
   type HarnessProcessingSpec,
   type PreparedHarnessProcessing,
 } from "@claudexor/core";
-import { GlobalConfig } from "@claudexor/schema";
+import { GlobalConfig, type QuotaSnapshot } from "@claudexor/schema";
+import { familyMemberBlock } from "./family-account-admission.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import type { ReviewerSpec } from "@claudexor/review";
 
@@ -404,5 +405,194 @@ describe("a family lane moved to another account carries that account's whole su
     expect(route.assertCurrentAskReadiness).toBe(readinessA);
     expect(route.billingVerificationForProfile).toBe(billingA);
     expect(route.processing).toBeUndefined();
+  });
+});
+
+describe("a profile-less family member is judged on the route its explicit preference names (#121)", () => {
+  const budget = { kind: "finite" as const, maxUsd: 1 };
+  type Mode = "local_session" | "api_key";
+  const both: Mode[] = ["local_session", "api_key"];
+  const cooled = (route: "vendor_native" | "managed_api_key"): QuotaSnapshot => ({
+    subject: { harness: "agy", credential_route: route, plan_label: null, subject_id: null },
+    source: "codex_app_server",
+    observed_at: new Date().toISOString(),
+    freshness: "fresh",
+    constraints: [
+      {
+        id: "cooldown",
+        label: "Cooldown",
+        used_ratio: null,
+        window_seconds: null,
+        resets_at: null,
+        cooldown_until: new Date(Date.now() + 60_000).toISOString(),
+        applies_to_models: ["x-high"],
+      },
+    ],
+  });
+  const adapter = () => ({
+    id: "agy",
+    prepareProcessing: vi.fn(async () => ({
+      ...prepared("standard", "unknown"),
+      model: "x-high",
+      receipt: { ...prepared("standard", "unknown").receipt, submittedNative: "x-high" },
+    })),
+  });
+  /** Each case: cooled route, declared modes, the send's preference, served? */
+  const cases = [
+    [
+      "a declared key route is not held by the session's cooldown",
+      "vendor_native",
+      both,
+      "api_key",
+      true,
+    ],
+    ["the key's own cooldown still refuses it", "managed_api_key", both, "api_key", false],
+    [
+      "an unknown declaration keeps every route's limit",
+      "vendor_native",
+      undefined,
+      "api_key",
+      false,
+    ],
+    [
+      "a preference the lane cannot accept names no route",
+      "managed_api_key",
+      ["api_key"],
+      "subscription",
+      false,
+    ],
+  ] as const;
+
+  it.each(cases)(
+    "lane before start: %s",
+    async (_name, cooledRoute, declared, preference, served) => {
+      const snapshots = [cooled(cooledRoute)];
+      const route = {
+        adapter: adapter(),
+        quotaAdmission: { model: "family/x", profile: null },
+        authRouteEstimate: null,
+        authModes: declared && [...declared],
+        settings: null,
+      } as unknown as RoutedAdapter;
+      const seam = {
+        memberBlock: (h: string, d: Mode | null, modes?: Mode[]) =>
+          familyMemberBlock(() => snapshots, h, d, modes),
+        reselect: async () => null,
+        subject: async () => ({}),
+      } as never;
+      // The preference rides the lane's config, exactly as its sends resolve it.
+      const config = GlobalConfig.parse({ harnesses: { agy: { auth_preference: preference } } });
+      const input = { repoRoot: "/fixture", effort: "high" } as unknown as RunInput;
+      const refused = await prepareRoutedProcessing(
+        [route],
+        input,
+        "/f",
+        config,
+        budget,
+        undefined,
+        "allowed",
+        seam,
+      );
+      expect(refused).toHaveLength(served ? 0 : 1);
+      expect(route.processing?.receipt.submittedNative).toBe(served ? "x-high" : undefined);
+    },
+  );
+
+  it.each(cases)("reviewer seat: %s", async (_name, cooledRoute, declared, preference, served) => {
+    const reviewer = {
+      adapter: adapter(),
+      providerFamily: "google",
+      requestedModel: "family/x",
+      requestedEffort: "high",
+      authPreference: preference,
+      authModes: declared && [...declared],
+      credentialProfile: null,
+      profilePinned: false,
+    } as unknown as ReviewerSpec;
+    const families = { snapshots: () => [cooled(cooledRoute)], resolve: async () => null };
+    const input = { repoRoot: "/fixture" } as RunInput;
+    const prepare = prepareReviewerProcessing(
+      [reviewer],
+      input,
+      GlobalConfig.parse({}),
+      budget,
+      families,
+    );
+    if (served) expect((await prepare)[0]?.processing?.receipt.submittedNative).toBe("x-high");
+    else await expect(prepare).rejects.toThrow(/the default credentials \(agy\) cannot send/);
+  });
+});
+
+describe("a lane's catalog is read on the source its send's preference names", () => {
+  const budget = { kind: "finite" as const, maxUsd: 1 };
+  /** A Cursor-shaped catalog: an explicit subscription reads the session's own
+   * list; any other preference reads the API key's list (harness-cursor's rule
+   * for a lane whose key is present), which lacks this family. */
+  const catalogs = { subscription: ["x-high"], key: ["x-low"] };
+  const adapter = () => ({
+    id: "cursor",
+    prepareProcessing: vi.fn(async (spec: HarnessProcessingSpec) => {
+      const source = spec.authPreference === "subscription" ? "subscription" : "key";
+      const member = catalogs[source].find((id) => id.endsWith(`-${spec.effort}`));
+      if (!member)
+        throw new ModelFamilyUnresolvedError(`the ${source} catalog lists no "${spec.model}"`);
+      return {
+        ...prepared("standard", "unknown"),
+        model: member,
+        receipt: { ...prepared("standard", "unknown").receipt, submittedNative: member },
+      };
+    }),
+  });
+  // [case, run preference, harness preference, admission, the send's preference]
+  const cases = [
+    [
+      "the harness setting under an unset run preference",
+      undefined,
+      "subscription",
+      {},
+      "subscription",
+    ],
+    ["the harness setting under a thread turn's auto", "auto", "subscription", {}, "subscription"],
+    [
+      "the run's explicit choice over the harness setting",
+      "api_key",
+      "subscription",
+      {},
+      "api_key",
+    ],
+    [
+      "a verified native pin over the run's key",
+      "api_key",
+      null,
+      { pinnedNative: true },
+      "subscription",
+    ],
+    [
+      "the pool key a profileless admission chose",
+      undefined,
+      "subscription",
+      { route: "managed_api_key" },
+      "api_key",
+    ],
+  ] as const;
+
+  it.each(cases)("%s", async (_name, run, harness, admission, sent) => {
+    const route = {
+      adapter: adapter(),
+      quotaAdmission: { model: "family/x", profile: null, route: "vendor_native", ...admission },
+      authRouteEstimate: "local_session",
+      settings: null,
+    } as unknown as RoutedAdapter;
+    const config = GlobalConfig.parse(
+      harness ? { harnesses: { cursor: { auth_preference: harness } } } : {},
+    );
+    const input = { repoRoot: "/fixture", effort: "high", authPreference: run } as RunInput;
+    await prepareRoutedProcessing([route], input, "/f", config, budget, undefined, "allowed");
+    const read = route.adapter.prepareProcessing as ReturnType<typeof adapter>["prepareProcessing"];
+    expect(read.mock.calls.map(([spec]) => spec.authPreference)).toEqual([sent]);
+    // The member is the one the send's own catalog lists, or none when that list lacks it.
+    expect(route.processing?.receipt.submittedNative).toBe(
+      sent === "subscription" ? "x-high" : undefined,
+    );
   });
 });

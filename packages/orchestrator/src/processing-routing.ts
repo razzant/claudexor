@@ -18,6 +18,7 @@ import {
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import type { ReviewerSpec } from "@claudexor/review";
 import { withheldCostBasis } from "./auth-route-classification.js";
+import { admittedLaneAuthPreference } from "./credential-profiles.js";
 import { isDispatchRefusal } from "./modelGovernance.js";
 import type { LaneAccountSubject } from "./lane-admission.js";
 import {
@@ -72,12 +73,20 @@ export async function prepareRoutedProcessing(
     routes.map(async (route) => {
       const harnessId = route.adapter.id;
       if (familyAccounts)
-        route.familyMemberBlock = familyAccounts.memberBlock(harnessId, route.authRouteEstimate);
+        route.familyMemberBlock = familyAccounts.memberBlock(
+          harnessId,
+          route.authRouteEstimate,
+          route.authModes,
+        );
       if (!input.processingPreference && !route.adapter.prepareProcessing) return;
       route.processingAllowPaid =
         config.routing.paid_fallback !== "never" &&
         !(paidBudget.kind === "finite" && paidBudget.maxUsd === 0) &&
         diagnosticGeneration !== "forbidden";
+      // The preference this lane's send carries, read from its current account
+      // admission (a family move re-admits it): its catalog is read for that route.
+      const sendAuthPreference = () =>
+        admittedLaneAuthPreference(route.quotaAdmission, input.authPreference, config, harnessId);
       const prepare = () =>
         prepareHarnessProcessing(route.adapter, {
           preference: input.processingPreference,
@@ -88,8 +97,8 @@ export async function prepareRoutedProcessing(
           ...(input.signal ? { abortSignal: input.signal } : {}),
           env: envFor?.(harnessId),
           credentialProfile: route.quotaAdmission.profile,
-          // A lane pinned to its verified native session prepares for that route.
-          authPreference: route.quotaAdmission.pinnedNative ? "subscription" : input.authPreference,
+          // Read at each call: a native pin or the pool key is the route its send rides.
+          authPreference: sendAuthPreference(),
           allowPaid: route.processingAllowPaid,
           diagnosticGeneration,
           // Exact Retry keeps its source's inherited intent, like a later try does.
@@ -107,6 +116,8 @@ export async function prepareRoutedProcessing(
             harnessId,
             model: route.quotaAdmission.model,
             defaultRoute: route.authRouteEstimate,
+            authPreference: sendAuthPreference,
+            declared: route.authModes,
             admission: () => route.quotaAdmission,
             admit: async (profile) =>
               void Object.assign(route, await familyAccounts!.subject(route, profile)),
@@ -306,7 +317,9 @@ export async function prepareReviewerProcessing(
           ? prepareFamilyAccount({
               harnessId: reviewer.adapter.id,
               model: reviewer.requestedModel,
-              defaultRoute: seam.route,
+              defaultRoute: null,
+              authPreference: reviewer.authPreference,
+              declared: reviewer.authModes,
               admission: () => ({ profile: reviewer.credentialProfile ?? null }),
               admit: async (profile) => {
                 reviewer = { ...reviewer, credentialProfile: profile, profilePinned: false };

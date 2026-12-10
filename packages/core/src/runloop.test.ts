@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { processTiming } from "@claudexor/util";
 import { runCliHarness, type CloseStdinIf } from "./runloop.js";
+import { defineHarnessProgram } from "./program-registry.js";
 import { spawnProcess, type ChildStdin, type SpawnOptions } from "./proc.js";
 
 const spec = (): HarnessRunSpec =>
@@ -806,6 +807,81 @@ it.each([true, false])("retains fallback provenance with native-start=%s", async
       expect(events.at(-1)?.payload?.launch_advisory).toContain(working);
     }
     expect(events.at(-1)?.payload?.exit_code).toBe(started ? 0 : 17);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("checks Stop right before spawn (including after async prepareNativeProgram) without spawning", async () => {
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const s1 = spec();
+  s1.extra["abortSignal"] = preAborted.signal;
+  let spawnCount = 0;
+  const events1: HarnessEvent[] = [];
+  for await (const event of runCliHarness({
+    bin: process.execPath,
+    args: ["-e", "process.exit(0)"],
+    input: "must never be written",
+    spec: s1,
+    parseEvent: () => null,
+    spawn: async function* () {
+      spawnCount += 1;
+    },
+  })) {
+    events1.push(event);
+  }
+  expect(spawnCount).toBe(0);
+  expect(events1).toHaveLength(1);
+  expect(events1[0]).toMatchObject({
+    type: "completed",
+    aborted: true,
+    payload: { aborted: true },
+  });
+
+  // Abort firing DURING prepareNativeProgram must also prevent spawn.
+  const ac = new AbortController();
+  const s2 = spec();
+  s2.extra["abortSignal"] = ac.signal;
+  const program = defineHarnessProgram({
+    id: "fixture-stop",
+    overrideEnv: "CLAUDEXOR_TEST_STOP_BIN",
+    launchers: [{ name: "fixture-stop" }],
+    installationEnv: [],
+    platforms: {},
+  });
+  let programSpawns = 0;
+  const events2: HarnessEvent[] = [];
+  const root = mkdtempSync(join(tmpdir(), "runloop-stop-prep-"));
+  try {
+    const fakeBin = join(root, process.platform === "win32" ? "fixture-stop.cmd" : "fixture-stop");
+    symlinkSync(process.execPath, fakeBin);
+    const iter = runCliHarness({
+      program,
+      bin: fakeBin,
+      args: ["-e", "process.exit(0)"],
+      input: "must never reach spawn",
+      spec: s2,
+      parseEvent: () => null,
+      spawn: async function* () {
+        programSpawns += 1;
+      },
+    });
+    // Start generator: passes pre-check and suspends inside await prepareNativeProgram(...).
+    const firstPromise = iter.next();
+    ac.abort();
+    const first = await firstPromise;
+    if (!first.done) events2.push(first.value);
+    for await (const rest of iter) events2.push(rest);
+    expect(programSpawns).toBe(0);
+    expect(events2).toHaveLength(1);
+    expect(events2[0]).toMatchObject({
+      type: "completed",
+      aborted: true,
+      payload: { aborted: true },
+    });
+    // Proves prepareNativeProgram actually completed before the post-prep Stop check fired.
+    expect(events2[0]?.program).toBeDefined();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

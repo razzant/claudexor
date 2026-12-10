@@ -110,7 +110,21 @@ export interface CliRunLoopOptions {
   reap?: (opts: ReapProcessTreeOptions) => Promise<ProcessTreeTerminationOutcome>;
 }
 
+function preSpawnAbortedCompleted(sessionId: string): HarnessEvent {
+  return {
+    type: "completed",
+    session_id: sessionId,
+    ts: new Date().toISOString(),
+    aborted: true,
+    payload: { aborted: true },
+  };
+}
+
 export async function* runCliHarness(opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
+  if (abortSignalFromSpec(opts.spec)?.aborted) {
+    yield preSpawnAbortedCompleted(opts.spec.session_id);
+    return;
+  }
   if (!opts.program) {
     yield* runCliHarnessObserved(opts);
     return;
@@ -122,6 +136,10 @@ export async function* runCliHarness(opts: CliRunLoopOptions): AsyncGenerator<Ha
     opts.env,
     !!opts.programVersion,
   );
+  if (abortSignalFromSpec(opts.spec)?.aborted) {
+    yield program.event(preSpawnAbortedCompleted(opts.spec.session_id));
+    return;
+  }
   for await (const event of runCliHarnessObserved({ ...opts, bin: program.bin }, program))
     yield program.event(event);
 }
@@ -173,6 +191,10 @@ async function* runCliHarnessObserved(
     unresolved: Array<{ pgid: number; reason: string }>;
   } | null = null;
   const abortSignal = abortSignalFromSpec(spec);
+  if (abortSignal?.aborted) {
+    yield preSpawnAbortedCompleted(spec.session_id);
+    return;
+  }
 
   const stderrTail = (): string => redact(stderrRing.join("\n")).slice(-STDERR_DETAIL_MAX).trim();
 

@@ -18,6 +18,7 @@ import {
   HarnessManifest,
   HarnessRunSpec,
   type HarnessEvent,
+  type QuotaSnapshot,
 } from "@claudexor/schema";
 import { readThreadSummary } from "@claudexor/workspace";
 import { clearCodexEffortCache, createCodexAdapter } from "../../harness-codex/src/index.js";
@@ -568,4 +569,138 @@ describe("[INV-137] a Codex summary pass names no model and keeps ordinary servi
     expect(sent.dispatched).toBe(1);
     expect(lane.launches).toHaveLength(2);
   });
+});
+
+describe("[INV-137] a Plan or Agent turn's summary judges its family member on the lane's own route", () => {
+  /** A family carrier on its native session: its member's only window is a cooldown
+   * on the API-key route, which this lane's sends never ride. */
+  function familyLane(id: string, summaries: string[]): HarnessAdapter {
+    return {
+      id,
+      effortParameter: "--model",
+      async discover() {
+        return HarnessManifest.parse({
+          id,
+          display_name: id,
+          kind: "local_cli",
+          provider_family: "cursor",
+          capabilities: {
+            implement: true,
+            plan: true,
+            read_files: true,
+            explain: true,
+            audit: true,
+            model_inventory_absence: "advisory",
+            effort_levels: [],
+          },
+          auth_modes: ["local_session"],
+          access_profiles_supported: ["readonly", "workspace_write"],
+        });
+      },
+      async doctor() {
+        return ConformanceReport.parse({
+          harness_id: id,
+          status: "ok",
+          enabled_intents: ["implement", "plan", "explain", "audit"],
+          auth_sources: [
+            { source: "native_session", availability: "available", verification: "passed" },
+          ],
+        });
+      },
+      prepareProcessing: async () => ({
+        model: "grok-4.7-high",
+        receipt: {
+          requested: null,
+          submitted: null,
+          submittedNative: "grok-4.7-high",
+          observed: "unknown",
+          observedNative: [],
+          reason: null,
+          source: "fixture",
+        },
+        costBasis: { nativeMode: null, kind: "unknown", source: "fixture" },
+      }),
+      async *run(spec) {
+        const ts = new Date().toISOString();
+        const summary = spec.prompt.includes("successor agent");
+        if (summary) summaries.push(String(spec.model_hint));
+        const text = summary ? SUMMARY_MARKER : "carrier answer";
+        yield { type: "message", session_id: spec.session_id, ts, text, final: true } as never;
+        yield { type: "completed", session_id: spec.session_id, ts } as never;
+      },
+    };
+  }
+  const keyCooldown: QuotaSnapshot = {
+    subject: {
+      harness: "carrier",
+      credential_route: "managed_api_key",
+      plan_label: null,
+      subject_id: null,
+    },
+    source: "codex_app_server",
+    observed_at: new Date().toISOString(),
+    freshness: "fresh",
+    constraints: [
+      {
+        id: "cooldown",
+        label: "Cooldown",
+        used_ratio: null,
+        window_seconds: null,
+        resets_at: null,
+        cooldown_until: new Date(Date.now() + 3_600_000).toISOString(),
+        applies_to_models: ["grok-4.7-high"],
+      },
+    ],
+  };
+
+  it.each(["plan", "agent"] as const)(
+    "%s: the key route's cooldown does not withhold a native lane's summary",
+    async (mode) => {
+      const repo = await initRepo();
+      const summaries: string[] = [];
+      const registry = new Map<string, HarnessAdapter>([
+        ["lane-a", bigAnswerLane("lane-a", "native-a")],
+        ["carrier", familyLane("carrier", summaries)],
+      ]);
+      const priorTurns: Array<{ id: string; prompt: string; runId: string | null }> = [];
+      const checkpoints: Array<{ harness: string; profileId: string | null; turnId: string }> = [];
+      const disclosures: Record<string, ContinuityDisclosureResult> = {};
+      const turn = async (turnId: string, harness: string, turnMode: "ask" | typeof mode) => {
+        const result = await new Orchestrator({
+          registry,
+          reviewers: [],
+          quotaSnapshots: () => [keyCooldown],
+        }).run({
+          repoRoot: repo,
+          prompt: `${turnId} prompt`,
+          mode: turnMode,
+          harnesses: [harness],
+          ...(harness === "carrier" ? { models: { carrier: "family/grok-4.7" } } : {}),
+          effort: "high",
+          review: false,
+          threadId: "th-route",
+          threadContinuity: {
+            turnId,
+            profileId: null,
+            priorTurns: [...priorTurns],
+            laneCheckpoints: checkpoints.map((c) => ({ ...c })),
+          },
+          onSessionObserved: (h, _nid, _model, profileId) => {
+            checkpoints.push({ harness: h, profileId: profileId ?? null, turnId });
+          },
+          onContinuityResolved: (tid, disclosure) => {
+            disclosures[tid] = disclosure;
+          },
+        });
+        priorTurns.push({ id: turnId, prompt: `${turnId} prompt`, runId: result.runId });
+        return result;
+      };
+      for (let i = 1; i <= 6; i += 1) await turn(`t${i}`, "lane-a", "ask");
+      const switched = await turn("t7", "carrier", mode);
+      // The switched lane collapses the long delta under a summary its own route allows.
+      expect(disclosures["t7"]?.kind, switched.summary).toBe("packet");
+      expect(disclosures["t7"]?.summarized, switched.summary).toBe(true);
+      expect(summaries).toEqual(["family/grok-4.7"]);
+    },
+  );
 });

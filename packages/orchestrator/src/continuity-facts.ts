@@ -198,6 +198,8 @@ export interface ContinuitySummaryInputs {
   diagnosticGeneration?: import("./modelGovernance.js").ModelGovernedRoute["diagnosticGeneration"];
   quotaAdmission?: import("./modelGovernance.js").ModelGovernedRoute["quotaAdmission"];
   quotaSnapshots?: () => readonly import("@claudexor/schema").QuotaSnapshot[];
+  authRouteEstimate?: import("./modelGovernance.js").ModelGovernedRoute["authRouteEstimate"];
+  authModes?: import("./family-account-admission.js").DeclaredAuthModes;
 }
 
 /**
@@ -242,6 +244,8 @@ export async function resolveContinuitySummary(
       diagnosticGeneration: inputs.diagnosticGeneration,
       quotaAdmission: inputs.quotaAdmission,
       quotaSnapshots: inputs.quotaSnapshots,
+      authRouteEstimate: inputs.authRouteEstimate,
+      authModes: inputs.authModes,
     });
     if (!text) return null;
     writeThreadSummary(projectRoot, threadId, upToTurnId, text);
@@ -252,22 +256,23 @@ export async function resolveContinuitySummary(
 }
 
 /** The lane facts a summary send is judged by at its own gate: an Ask's
- * withheld-$0 mode and pin, and the quota projection for a family member. */
+ * withheld-$0 mode and pin, and the quota projection for a family member
+ * keyed by the lane's own route estimate and declared modes. */
 export function summaryRouteFacts(
-  route:
-    | Pick<
-        import("./modelGovernance.js").ModelGovernedRoute,
-        "diagnosticGeneration" | "quotaAdmission"
-      >
-    | undefined,
+  route: SummaryRoute | undefined,
   quotaSnapshots: ContinuitySummaryInputs["quotaSnapshots"],
-): Pick<ContinuitySummaryInputs, "diagnosticGeneration" | "quotaAdmission" | "quotaSnapshots"> {
+): Pick<ContinuitySummaryInputs, SummaryRouteFact | "quotaSnapshots"> {
   return {
     diagnosticGeneration: route?.diagnosticGeneration,
     quotaAdmission: route?.quotaAdmission,
+    authRouteEstimate: route?.authRouteEstimate,
+    authModes: route?.authModes,
     quotaSnapshots,
   };
 }
+type SummaryRouteFact =
+  "diagnosticGeneration" | "quotaAdmission" | "authRouteEstimate" | "authModes";
+type SummaryRoute = Pick<import("./orchestrator.js").RoutedAdapter, SummaryRouteFact>;
 
 /** The model (and, on a route whose id carries the level, its effort) a thread
  * summary send names: the CURRENT attempt's effective model and effort when the

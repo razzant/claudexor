@@ -29,9 +29,11 @@ import {
   ConformanceReport,
   CredentialProfile,
   HarnessManifest,
+  type QuotaSnapshot,
   type RunEvent,
 } from "@claudexor/schema";
 import { createAgyAdapter } from "../../harness-agy/src/index.js";
+import { agyPermissionContinuationNote } from "../../harness-agy/src/permission-continuation.js";
 import { Orchestrator } from "./orchestrator.js";
 
 const fixture = vi.hoisted(() => ({
@@ -39,6 +41,8 @@ const fixture = vi.hoisted(() => ({
   version: "1.5.14",
   scenario: {} as Record<string, unknown>,
   spawns: [] as CliRunLoopOptions[],
+  onFirstSpawnFinished: null as (() => void) | null,
+  priorSettingsExistedAtSecondSpawn: null as boolean | null,
 }));
 vi.mock("@claudexor/core", async (original) => {
   const actual = await original<typeof import("@claudexor/core")>();
@@ -50,12 +54,29 @@ vi.mock("@claudexor/core", async (original) => {
       key: "fixture",
     }),
     runCliHarness: (options: CliRunLoopOptions) => {
+      const spawnIndex = fixture.spawns.length;
+      if (spawnIndex === 1) {
+        const prevArgs = fixture.spawns[0]!.args;
+        const prevAt = prevArgs.indexOf("--settings");
+        fixture.priorSettingsExistedAtSecondSpawn =
+          prevAt >= 0 ? existsSync(prevArgs[prevAt + 1]!) : null;
+      }
       fixture.spawns.push(options);
-      return actual.runCliHarness({
+      const stream = actual.runCliHarness({
         ...options,
         bin: process.execPath,
         args: [fixture.script, JSON.stringify(options.args), JSON.stringify(fixture.scenario)],
       });
+      if (spawnIndex !== 0 || !fixture.onFirstSpawnFinished) return stream;
+      const hook = fixture.onFirstSpawnFinished;
+      fixture.onFirstSpawnFinished = null;
+      return (async function* () {
+        try {
+          yield* stream;
+        } finally {
+          hook();
+        }
+      })();
     },
   };
 });
@@ -87,6 +108,30 @@ const softDeny = (permission) => {
 };
 emit({ event: 'init', conversation_id: 'fixture', init: { model: 'gemini-fixture', tools: [] } });
 const seen = { mode: args[args.indexOf('--mode') + 1], session };
+if (scenario.refuse) {
+  // #818, the recorded 1.5.25 shape: an edit, text, then a command that must
+  // leave the sandbox; headless agy auto-denies it and ends the turn with
+  // SUCCESS + denied_actions. A continuation (--conversation) does the rest.
+  const continued = args.includes('--conversation');
+  const said = (text) => emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: text } });
+  if (!continued || scenario.refuse === 'always') {
+    tool(1, 'ACTIVE', 'write_to_file', { TargetFile: 'notes.md' });
+    fs.writeFileSync(path.join(process.cwd(), 'notes.md'), 'edited by the fixture\n');
+    tool(1, 'DONE', 'write_to_file', { TargetFile: 'notes.md' }, { output: 'wrote notes.md' });
+    said('Notes written; now fetching the page.\n');
+    const command = 'curl -s http://127.0.0.1:9/page';
+    tool(2, 'ACTIVE', 'run_command', { CommandLine: command });
+    tool(2, 'ERROR', 'run_command', { CommandLine: command }, { error: { type: 'TOOL_ERROR', message: 'permission check failed for unsandboxed: user denied permission to run command' } });
+    emit({ event: 'result', result: { status: 'SUCCESS', response: 'Notes written; now fetching the page.\n', denied_actions: [{ action: 'command', display_name: 'Bash' }], usage: { input_tokens: continued ? 20 : 10, output_tokens: 1 } } });
+    process.exit(0);
+  }
+  seen.note = input.startsWith('ENGINE NOTE (Claudexor continuation 1 of 2)');
+  tool(3, 'ACTIVE', 'write_to_file', { TargetFile: 'after.md' });
+  fs.writeFileSync(path.join(process.cwd(), 'after.md'), 'finished without the page\n');
+  tool(3, 'DONE', 'write_to_file', { TargetFile: 'after.md' }, { output: 'wrote after.md' });
+  emit({ event: 'result', result: { status: 'SUCCESS', response: JSON.stringify({ ...seen, refused: 'curl' }) + report, usage: { input_tokens: 25, output_tokens: 2 } } });
+  process.exit(0);
+}
 if (scenario.large) {
   // The bootstrap names the directory on the line after this one.
   const lines = input.split('\n');
@@ -135,6 +180,8 @@ const roots: string[] = [];
 afterEach(() => {
   fixture.spawns.length = 0;
   fixture.version = "1.5.14";
+  fixture.onFirstSpawnFinished = null;
+  fixture.priorSettingsExistedAtSecondSpawn = null;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
@@ -178,7 +225,7 @@ function sandbox(profileSettings?: unknown) {
   return { repo, settingsPath };
 }
 
-function adapter(): HarnessAdapter {
+function adapter(model?: string): HarnessAdapter {
   const native = createAgyAdapter({ prepareProfileKeychain: () => undefined });
   return {
     ...native,
@@ -220,7 +267,9 @@ function adapter(): HarnessAdapter {
       };
     },
     async models() {
-      return [];
+      return model
+        ? [{ id: model, label: model, context_window: null, routes: [], source: "live" as const }]
+        : [];
     },
   };
 }
@@ -230,19 +279,21 @@ async function agent(
   prompt: string,
   scenario: Record<string, unknown>,
   inPlace = true,
+  opts?: { model?: string; quotaSnapshots?: () => QuotaSnapshot[] },
 ) {
   fixture.scenario = scenario;
   const events: RunEvent[] = [];
   const result = await new Orchestrator({
-    registry: new Map([["agy", adapter()]]),
+    registry: new Map([["agy", adapter(opts?.model)]]),
     reviewers: [],
-    quotaSnapshots: () => [],
+    quotaSnapshots: opts?.quotaSnapshots ?? (() => []),
   }).run({
     repoRoot: repo,
     mode: "agent",
     ...(inPlace ? { inPlace: true } : {}),
     prompt,
     harnesses: ["agy"],
+    ...(opts?.model ? { models: { agy: opts.model } } : {}),
     review: false,
     web: "auto",
     onEvent: (event) => events.push(event),
@@ -275,6 +326,180 @@ const changed = (repo: string) =>
     .sort();
 const savedProfile = (settingsPath: string): unknown =>
   JSON.parse(readFileSync(settingsPath, "utf8"));
+
+describe("AGY workspace_write: a step agy refuses (#818)", () => {
+  it("continues the same conversation without it; the rest is done and the final names it", async () => {
+    const { repo } = sandbox();
+    // The suite's config sets transient_retry.max_retries to 0: the bound is the adapter's own.
+    const out = await agent(repo, "Add notes.md, fetch the page, then add after.md.", {
+      refuse: true,
+    });
+    expect(fixture.spawns).toHaveLength(2);
+    const firstArgs = fixture.spawns[0]!.args;
+    const secondArgs = fixture.spawns[1]!.args;
+    const firstSettings = firstArgs[firstArgs.indexOf("--settings") + 1];
+    const secondSettings = secondArgs[secondArgs.indexOf("--settings") + 1];
+    expect(firstSettings).toBeTruthy();
+    expect(secondSettings).toBeTruthy();
+    // Continuation gets a freshly materialized --settings path; Turn 0's file is already gone.
+    expect(secondSettings).not.toBe(firstSettings);
+    expect(fixture.priorSettingsExistedAtSecondSpawn).toBe(false);
+    expect(secondArgs).toEqual([
+      "--settings",
+      secondSettings,
+      "--output-format",
+      "stream-json",
+      "--add-dir",
+      repo,
+      "--mode",
+      "accept-edits",
+      "--conversation",
+      "fixture",
+    ]);
+    expect(fixture.spawns[1]!.input).toBe(agyPermissionContinuationNote(1, ["command"]));
+    expect(out.result.lifecycle).toBe("succeeded");
+    expect(out.seen).toMatchObject({
+      mode: "accept-edits",
+      session: TERMINAL,
+      note: true,
+      refused: "curl",
+    });
+    expect(changed(repo)).toEqual(["?? after.md", "?? notes.md"]);
+    expect(out.journal).toContain('"code":"agy_permission_denial_continued"');
+    expect(out.journal).toContain('"refused_actions":["command"]');
+    // No refusal flag on a run that finished: no capability_refused in its facts.
+    expect(out.journal).not.toContain('"permission_denial"');
+    expect(JSON.stringify(out.result.facts)).not.toContain("capability_refused");
+    // agy's usage is cumulative per conversation: 10 then 25 is 10 + 15.
+    const inputs = out.journal
+      .split("\n")
+      .filter((line) => line.includes('"type":"usage"'))
+      .map((line) => JSON.stringify(JSON.parse(line)).match(/"input_tokens":(\d+)/)?.[1]);
+    expect(inputs.filter(Boolean)).toEqual(["10", "15"]);
+  });
+
+  it("stops continuation with the saved denial when the profile settings revision changes between turns", async () => {
+    const { repo, settingsPath } = sandbox();
+    fixture.onFirstSpawnFinished = () => {
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({ theme: "changed-revision", permissions: { allow: [GRANT] } }),
+      );
+    };
+    const out = await agent(repo, "Add notes.md, fetch the page, then add after.md.", {
+      refuse: true,
+    });
+    expect(fixture.spawns).toHaveLength(1);
+    expect(out.result.lifecycle).toBe("failed");
+    expect(out.resumable).toMatchObject({ cause: "permission_denied" });
+    expect(out.journal).toContain('"code":"agy_permission_continuation_policy_changed"');
+    expect(out.journal).toContain('"continuation_stopped":"policy_changed"');
+    expect(changed(repo)).toEqual(["?? notes.md"]);
+  });
+
+  it("re-checks live quota for explicit models before continuation: blocks cooled claude while free Gemini and another profile continue", async () => {
+    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    const cooldownOn = (profileId: string): QuotaSnapshot => ({
+      subject: {
+        harness: "agy",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: profileId,
+      },
+      source: "agy_rate_limit",
+      observed_at: new Date().toISOString(),
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "cooldown:third-party",
+          label: "Third-party quota",
+          applies_to_models: null,
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: resetsAt,
+          cooldown_until: resetsAt,
+        },
+      ],
+    });
+
+    // 1. Explicit claude-sonnet-5-5-high on profile "fixture": parallel 429 lands after Turn 0 -> stops at 1 spawn.
+    const cooledRepo = sandbox().repo;
+    let parallel429 = false;
+    fixture.onFirstSpawnFinished = () => {
+      parallel429 = true;
+    };
+    const blocked = await agent(
+      cooledRepo,
+      "Add notes.md, fetch the page, then add after.md.",
+      { refuse: true },
+      true,
+      {
+        model: "claude-sonnet-5-5-high",
+        quotaSnapshots: () => (parallel429 ? [cooldownOn("fixture")] : []),
+      },
+    );
+    expect(fixture.spawns).toHaveLength(1);
+    expect(blocked.result.lifecycle).toBe("failed");
+    expect(blocked.resumable).toMatchObject({ cause: "permission_denied" });
+    expect(blocked.journal).toContain('"code":"agy_permission_continuation_admission_refused"');
+    expect(blocked.journal).toContain('"continuation_stopped":"admission_refused"');
+
+    // 2. Positive control: free Gemini on the same cooled profile continues (2 spawns).
+    fixture.spawns.length = 0;
+    const geminiRepo = sandbox().repo;
+    let geminiParallel429 = false;
+    fixture.onFirstSpawnFinished = () => {
+      geminiParallel429 = true;
+    };
+    const geminiOk = await agent(
+      geminiRepo,
+      "Add notes.md, fetch the page, then add after.md.",
+      { refuse: true },
+      true,
+      {
+        model: "gemini-4-carbon-high",
+        quotaSnapshots: () => (geminiParallel429 ? [cooldownOn("fixture")] : []),
+      },
+    );
+    expect(fixture.spawns).toHaveLength(2);
+    expect(geminiOk.result.lifecycle).toBe("succeeded");
+
+    // 3. Positive control: cooldown on another profile does not block claude-sonnet-5-5-high on "fixture" (2 spawns).
+    fixture.spawns.length = 0;
+    const otherProfileRepo = sandbox().repo;
+    let otherParallel429 = false;
+    fixture.onFirstSpawnFinished = () => {
+      otherParallel429 = true;
+    };
+    const otherOk = await agent(
+      otherProfileRepo,
+      "Add notes.md, fetch the page, then add after.md.",
+      { refuse: true },
+      true,
+      {
+        model: "claude-sonnet-5-5-high",
+        quotaSnapshots: () => (otherParallel429 ? [cooldownOn("other-profile")] : []),
+      },
+    );
+    expect(fixture.spawns).toHaveLength(2);
+    expect(otherOk.result.lifecycle).toBe("succeeded");
+  });
+
+  it("a task impossible without the refused step ends in one resumable refusal, not success", async () => {
+    const { repo } = sandbox();
+    const out = await agent(repo, "Fetch the page and summarize it.", { refuse: "always" });
+    expect(fixture.spawns).toHaveLength(3);
+    expect(out.result.lifecycle).toBe("failed");
+    expect(out.resumable).toMatchObject({ cause: "permission_denied" });
+    expect(out.seen).toBeNull();
+    expect(
+      out.journal.split("\n").filter((line) => line.includes('"permission_denial":{')),
+    ).toHaveLength(1);
+    expect(out.journal).toContain('"continuation_stopped":"exhausted"');
+    expect(out.journal).toContain("Notes written; now fetching the page.");
+  });
+});
 
 describe("AGY workspace_write: ordinary work inside the workspace", () => {
   it("edits a file and runs a sandboxed build step in one headless turn", async () => {

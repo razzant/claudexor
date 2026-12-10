@@ -8,7 +8,7 @@ import {
   type FixtureStreamExpectations,
 } from "@claudexor/core";
 import { parse as parseYaml } from "yaml";
-import { parseAgyEvent } from "./parse.js";
+import { createAgyTurnParser } from "./parse.js";
 import { agyPlatformIsolationDetail } from "./index.js";
 import { AGY_CAPABILITY_PROFILE } from "./index.js";
 import { needsPrivatePerProfileKeychain, needsScopedHomeKeychainBridge } from "@claudexor/core";
@@ -23,10 +23,12 @@ const manifest = parseYaml(readFileSync(join(FIXTURES, "manifest.yaml"), "utf8")
 describe("agy adapter conformance fixtures", () => {
   for (const name of readdirSync(FIXTURES).filter((f) => f.endsWith(".jsonl"))) {
     it(`parses ${name} into a conformant typed stream`, () => {
+      // One parser per fixture, as per vendor process in production.
+      const parse = createAgyTurnParser();
       const events = readFileSync(join(FIXTURES, name), "utf8")
         .split("\n")
         .filter(Boolean)
-        .flatMap((line) => parseAgyEvent(JSON.parse(line), "ses-fixture") ?? []);
+        .flatMap((line) => parse(JSON.parse(line), "ses-fixture") ?? []);
       const stats = validateTypedStream(events);
       const expectations = manifest.fixtures[name]?.expectations;
       expect(expectations, `manifest expectations missing for ${name}`).toBeTruthy();
@@ -84,6 +86,33 @@ describe("agy adapter conformance fixtures", () => {
         expect(events.find((e) => e.type === "message" && e.final)?.text).toBe(
           "date: REFUSED\nnonce: nonce-1b3ecf72ad026682\n",
         );
+      }
+      if (
+        name.startsWith("workspace-write-denied") ||
+        name === "workspace-write-second-denial.jsonl"
+      ) {
+        // Recorded 1.5.25 (#818): agy ended the turn on an auto-denied approval
+        // (SUCCESS + `denied_actions`). Never a final: the partial response is
+        // retained non-success evidence beside ONE typed refusal.
+        const refusals = events.filter((e) => e.permission_denial);
+        expect(refusals).toHaveLength(1);
+        expect(refusals[0]).toMatchObject({
+          type: "error",
+          permission_denial: { permission: "command", source: "agy_result_denied_actions" },
+          payload: { code: "permission_denied", denied_actions: ["command"] },
+        });
+        const fragments = events
+          .filter((e) => e.type === "message" && e.payload?.["delta"] === true)
+          .map((e) => e.text)
+          .join("");
+        const evidence = events.filter((e) => e.payload?.["non_success_result"] === true);
+        expect(evidence.map((e) => e.text)).toEqual(fragments ? [fragments] : []);
+      }
+      if (name === "workspace-write-denial-continued.jsonl" || name.startsWith("readonly-deny")) {
+        // A continued turn's real final, and a deny rule the model survived
+        // (no `denied_actions`): successes without any refusal.
+        expect(events.some((e) => e.permission_denial)).toBe(false);
+        expect(stats.errors).toBe(0);
       }
       if (name.startsWith("session-resume")) {
         // The vendor conversation id is surfaced for INV-137 lane resume.

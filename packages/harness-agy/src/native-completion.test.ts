@@ -134,18 +134,56 @@ describe("AGY native permission evidence", () => {
     }
   });
 
-  it("retains a later/partial answer and the refusal without claiming that the tool succeeded", async () => {
+  it("a typed final of a turn the native diagnostic says agy ended is evidence, never an answer (#818)", async () => {
     const answer = event({ type: "message", text: "A useful partial answer", final: true });
+    const usage = event({ type: "usage", usage: { input_tokens: 1, output_tokens: 1 } });
     const out = await replay([
       answer,
+      usage,
       event({ payload: { stderr_tail: diagnostic, exit_code: 0 } }),
     ]);
-    expect(out[0]).toMatchObject(answer);
-    expect(out[1]).toMatchObject({
-      type: "status",
-      permission_denial: { permission: "read_file" },
+    // Held until the process ended: the retained text, its usage, ONE refusal.
+    expect(out.map((e) => e.type)).toEqual(["message", "usage", "error", "completed"]);
+    expect(out[0]).toMatchObject({
+      text: "A useful partial answer",
+      payload: { buffered: true, non_success_result: true },
     });
-    expect(out.some((e) => e.type === "error")).toBe(false);
+    expect(out[0]!.final).toBeUndefined();
+    expect(out[2]).toMatchObject({
+      type: "error",
+      permission_denial: { permission: "read_file", source: "agy_native_stderr" },
+      payload: { code: "permission_denied", denied_actions: ["read_file"] },
+    });
+    // Without the diagnostic the final passes on first, then its usage.
+    const clean = await replay([answer, usage, event({ payload: { exit_code: 0 } })]);
+    expect(clean.map((e) => [e.type, e.final === true])).toEqual([
+      ["message", true],
+      ["usage", false],
+      ["completed", false],
+    ]);
+  });
+
+  it("adds no second refusal when the parser typed it from result.denied_actions", async () => {
+    const parse = parseAgyEvent(
+      {
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          response: "",
+          denied_actions: [{ action: "command", display_name: "Bash" }],
+          usage: { input_tokens: 2, output_tokens: 1 },
+        },
+      },
+      "test",
+    )!;
+    const commandDiagnostic = diagnostic.replace('"read_file"', '"command"');
+    const out = await replay([...parse, event({ payload: { stderr_tail: commandDiagnostic } })]);
+    const refusals = out.filter((e) => e.permission_denial);
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0]!.permission_denial).toEqual({
+      permission: "command",
+      source: "agy_result_denied_actions",
+    });
   });
   it("does not fabricate a successful read or file change from DONE without output", () => {
     const out = parseAgyEvent(
@@ -235,7 +273,7 @@ describe("AGY native permission evidence", () => {
     expect(liveWithoutCompleted.filter((e) => e.type === "error")).toEqual([
       expect.objectContaining({
         permission_denial: { permission: "read_file", source: "agy_native_stderr" },
-        payload: { code: "permission_denied" },
+        payload: { code: "permission_denied", denied_actions: ["read_file"] },
       }),
     ]);
   });
@@ -679,6 +717,59 @@ describe("AGY quota refusals on stderr and AGY_ERROR retryable:false suppression
     expect(out.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
     expect(out.at(-1)?.payload?.["harness_reported_error"]).toBeUndefined();
   });
+
+  it("downgrades a held typed final to retained evidence when a terminal quota error follows on the same turn", async () => {
+    vi.useFakeTimers();
+    try {
+      const quotaLine = agyErrorLine({
+        short_error: thirdPartyShort,
+        status: "RESOURCE_EXHAUSTED",
+        error_code: 429,
+        retryable: false,
+        error_id: "fixture-held-final-429",
+      });
+      const completion = createAgyNativeCompletion();
+      vi.setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
+      completion.observeStderr(quotaLine);
+      vi.setSystemTime(new Date("2026-12-09T12:01:00.000Z"));
+      const out: HarnessEvent[] = [];
+      for await (const e of completion.wrap(
+        (async function* () {
+          yield event({ type: "message", text: "Partial final before exit 3.", final: true });
+          yield event({ type: "usage", usage: { input_tokens: 10, output_tokens: 5 } });
+          yield event({ type: "error", error: "agy exited with code 3" });
+          yield event({
+            ts: "2026-12-09T12:01:00.000Z",
+            payload: {
+              exit_code: 3,
+              harness_reported_error: true,
+              stderr_tail: quotaLine,
+            },
+          });
+        })(),
+      ))
+        out.push(EventSchema.parse(e));
+      expect(out.some((e) => e.type === "message" && e.final === true)).toBe(false);
+      expect(out.filter((e) => e.payload?.["non_success_result"] === true)).toHaveLength(1);
+      expect(out.filter((e) => e.request_refusal)).toEqual([]);
+      const limits = out.filter((e) => e.rate_limit);
+      expect(limits).toHaveLength(1);
+      expect(limits[0]?.ts).toBe("2026-12-09T12:00:00.000Z");
+      expect(limits[0]?.rate_limit).toMatchObject({
+        applies_to_model_prefixes: ["claude-", "gpt-"],
+        retry_delay_ms: (3 * 3600 + 44 * 60 + 33) * 1000,
+        resets_at: "2026-12-09T15:44:33.000Z",
+      });
+      expect(out.filter((e) => e.type === "completed")).toHaveLength(1);
+      expect(out.at(-1)?.type).toBe("completed");
+      expect(out.at(-1)?.payload?.["vendor_failure"]).toMatchObject({
+        code: "RESOURCE_EXHAUSTED",
+        source: "agy_stderr",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("AGY terminal-record arbitration and stderr clock (#819 second review)", () => {
@@ -1074,5 +1165,65 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
     const parsed = completion.parseStderrFailure(line, "test");
     expect(parsed?.ts).toBe("2026-12-09T12:00:00.000Z");
     expect(parsed?.rate_limit?.resets_at).toBe("2026-12-09T13:00:00.000Z");
+  });
+
+  it("downgrades held final + usage while preserving explicit non-quota result.error over an older stderr quota (#818 + #819)", async () => {
+    const quotaLine = record(`RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY} Resets in 3h.`);
+    const explicitResult = parseAgyEvent(
+      { event: "result", result: { status: "ERROR", response: "", error: "INVALID_ARGUMENT" } },
+      "test",
+    )!;
+    const out = await replay([
+      event({ type: "message", text: "Held final before explicit error.", final: true }),
+      event({ type: "usage", usage: { input_tokens: 7, output_tokens: 2 } }),
+      ...explicitResult,
+      failedExit(quotaLine),
+    ]);
+    expect(out.some((e) => e.type === "message" && e.final === true)).toBe(false);
+    expect(out.filter((e) => e.payload?.["non_success_result"] === true)).toHaveLength(1);
+    expect(out.filter((e) => e.type === "usage")).toHaveLength(1);
+    expect(out.filter((e) => e.rate_limit)).toEqual([]);
+    expect(out.filter((e) => e.request_refusal)).toEqual([]);
+    expect(out.find((e) => e.type === "error")).toMatchObject({
+      error: "INVALID_ARGUMENT",
+      payload: {
+        vendor_failure: { code: "ERROR", message: "INVALID_ARGUMENT", source: "agy_result" },
+      },
+    });
+  });
+
+  it("downgrades held final and strips provisional quota rate_limit on cancellation or stream end without completed (#818 + #819)", async () => {
+    const quotaStep = step(`${THIRD_PARTY} Resets in 3h.`);
+    const cancelled = await replay([
+      event({ type: "message", text: "Held final before provisional step.", final: true }),
+      event({ type: "usage", usage: { input_tokens: 4, output_tokens: 1 } }),
+      ...quotaStep,
+      event({ aborted: true, payload: { exit_code: 0, harness_reported_error: true } }),
+    ]);
+    expect(cancelled.some((e) => e.type === "message" && e.final === true)).toBe(false);
+    expect(cancelled.filter((e) => e.payload?.["non_success_result"] === true)).toHaveLength(1);
+    expect(cancelled.filter((e) => e.rate_limit)).toEqual([]);
+    expect(cancelled.find((e) => e.type === "error")?.payload?.["vendor_failure"]).toMatchObject({
+      source: "agy_step",
+    });
+
+    const truncated = await replay([...quotaStep]);
+    expect(truncated.filter((e) => e.rate_limit)).toEqual([]);
+    expect(truncated.find((e) => e.type === "error")?.payload?.["vendor_failure"]).toMatchObject({
+      source: "agy_step",
+    });
+  });
+
+  it("clears a stale provisional quota step when native stderr permission denial ends an exit-0 turn (#818 + #819)", async () => {
+    const out = await replay([
+      ...step(`${THIRD_PARTY} Resets in 3h.`),
+      event({ payload: { stderr_tail: diagnostic, exit_code: 0, harness_reported_error: true } }),
+    ]);
+    expect(out.filter((e) => e.rate_limit)).toEqual([]);
+    expect(out.filter((e) => e.permission_denial)).toHaveLength(1);
+    expect(out.find((e) => e.permission_denial)?.permission_denial).toEqual({
+      permission: "read_file",
+      source: "agy_native_stderr",
+    });
   });
 });

@@ -15,7 +15,8 @@ const AGY_ERROR = "AGY_ERROR: ";
 const PLAIN_STDERR_ERROR_RE =
   /^(?:(?:agy|jetski)\s*:\s*)?(?:error|fatal|resource_exhausted)\s*[:(]/i;
 const GENERIC_RESULT_CODES = new Set(["", "ERROR", "FAILED", "UNKNOWN"]);
-const GENERIC_RESULT_ERROR_RE = /^agy terminal status (?:ERROR|FAILED|unknown)$/i;
+const GENERIC_RESULT_ERROR_RE =
+  /^(?:agy terminal status (?:ERROR|FAILED|unknown)|agy exited with code \d+)$/i;
 const GENERIC_STEP_ERROR_RE = /^agy reported an error step$/i;
 
 interface TerminalStderrError {
@@ -29,7 +30,7 @@ function isUndecisiveVendorFailure(
   event: HarnessEvent,
   expectedSource: "agy_result" | "agy_step",
 ): boolean {
-  if (event.rate_limit) return false;
+  if (event.rate_limit || event.permission_denial || event.request_refusal) return false;
   const vf = event.payload?.["vendor_failure"];
   if (vf && typeof vf === "object" && !Array.isArray(vf)) {
     const rec = vf as Record<string, unknown>;
@@ -257,12 +258,30 @@ function vendorFailureSource(event: HarnessEvent | undefined): string | null {
     : null;
 }
 
+/** A held typed final of a turn the vendor ended on a refusal or failure: retained, never an answer. */
+function asNonSuccessEvidence(event: HarnessEvent): HarnessEvent {
+  if (event.type !== "message" || event.final !== true) return event;
+  const { final: _final, ...rest } = event;
+  return { ...rest, payload: { ...event.payload, buffered: true, non_success_result: true } };
+}
+
 /** The vendor's headless diagnostic, observed independently of model stdout.
  * Keep only the native permission fact, before the diagnostic tail can evict it,
  * the last `AGY_ERROR` record, and the last terminal stderr error line (read
  * live, then again from the replayed tail, where the last marker line is the
  * same one or absent). Generic empty output, non-error warnings and
  * permission-looking model prose are not evidence.
+ *
+ * ONE instance per vendor process (`permission ??=` latches): a continued turn
+ * (permission-continuation.ts) gets its own. The diagnostic says headless agy
+ * auto-denied an approval and ended the turn there, so a turn that printed it
+ * is never a success (#818): a typed final the turn produced is held until the
+ * process's `completed` (the diagnostic can arrive after it) and then becomes
+ * retained non-success evidence beside ONE typed `permission_denial` error.
+ * When the parser already typed the refusal from `result.denied_actions`, the
+ * diagnostic adds no second one. Without the diagnostic (and without a later
+ * overriding terminal error) the held final and the events after it (its usage)
+ * pass on in their order, final first.
  *
  * The same wrap reconciles the try's terminal failure records once on the run
  * loop's ONE `completed`, draining every pending slot before it. The terminal
@@ -339,17 +358,13 @@ export function createAgyNativeCompletion() {
     lastStderrTiming = nextTiming;
   };
   const observeStderr = (text: string): void => observe(text);
-  const denial = (denied: string, hasAnswer: boolean, at: HarnessEvent): HarnessEvent => ({
-    type: hasAnswer ? "status" : "error",
+  const denial = (denied: string, at: HarnessEvent): HarnessEvent => ({
+    type: "error",
     session_id: at.session_id,
     ts: at.ts,
-    ...(hasAnswer
-      ? {
-          text: `agy headless tool permission refused: ${denied}; retained answer is not proof of that tool's success`,
-        }
-      : { error: `agy headless tool permission refused: ${denied}` }),
+    error: `agy headless tool permission refused: ${denied}`,
     permission_denial: { permission: denied, source: "agy_native_stderr" },
-    payload: { code: "permission_denied" },
+    payload: { code: "permission_denied", denied_actions: [denied] },
   });
   const stderrQuotaEvent = (sessionId: string): HarnessEvent | null => {
     if (!terminalStderrError) return null;
@@ -361,18 +376,53 @@ export function createAgyNativeCompletion() {
     return stderrErrorEvent(terminalStderrError, sessionId, rateLimit);
   };
   async function* wrap(stream: AsyncIterable<HarnessEvent>): AsyncGenerator<HarnessEvent> {
-    let hasAnswer = false;
+    let sawCompleted = false;
     let sawTerminalResult = false;
     let pendingStepError: HarnessEvent | undefined;
     let pendingTerminalError: HarnessEvent | undefined;
     let pendingEmptySuccess: HarnessEvent | undefined;
+    // The parser typed this turn's refusal itself (`result.denied_actions`).
+    let refusalTyped = false;
+    // From the first typed final to `completed` (or an overriding terminal error), in their order.
+    let held: HarnessEvent[] = [];
+    /** Emit any held events (downgrading a typed final to retained evidence when
+     * a native permission cut or terminal error overrides it) and, if the native
+     * diagnostic fired without a typed refusal, yield ONE `permission_denial`.
+     * Returns true iff a non-empty typed final answer survived. */
+    function* settleHeld(
+      at: HarnessEvent,
+      overrideFinal: boolean,
+      cut: boolean,
+    ): Generator<HarnessEvent, boolean> {
+      let emittedAnswer = false;
+      if (held.length > 0) {
+        if (cut || overrideFinal) {
+          yield* held.map(asNonSuccessEvidence);
+        } else {
+          emittedAnswer = held.some(
+            (e) => e.type === "message" && e.final === true && Boolean(e.text?.trim()),
+          );
+          yield* held;
+        }
+        held = [];
+      }
+      if (cut) {
+        refusalTyped = true;
+        pendingEmptySuccess = undefined;
+        sawTerminalResult = true;
+        yield denial(permission!, at);
+      }
+      return emittedAnswer;
+    }
     for await (const event of stream) {
-      if (event.type === "message" && event.final === true && event.text?.trim()) hasAnswer = true;
+      if (sawCompleted) continue;
       if (event.type === "message" && event.final === true) {
         sawTerminalResult = true;
         pendingStepError = undefined;
         pendingTerminalError = undefined;
         pendingEmptySuccess = undefined;
+        held.push(event);
+        continue;
       }
       if (event.type === "error") {
         if (event.payload?.["code"] === "agy_empty_success") {
@@ -387,8 +437,10 @@ export function createAgyNativeCompletion() {
           } else {
             pendingStepError = event;
           }
+          pendingEmptySuccess = undefined;
           continue;
         }
+        if (event.permission_denial) refusalTyped = true;
         if (
           isUndecisiveTerminalError(event) &&
           ((pendingStepError && isMeaningfulStepError(pendingStepError)) ||
@@ -410,23 +462,29 @@ export function createAgyNativeCompletion() {
         sawTerminalResult = true;
         continue;
       }
+      if (held.length > 0 && event.type !== "completed") {
+        held.push(event);
+        continue;
+      }
       if (event.type === "completed") {
         // Retained normalized recordings can replay the historical diagnostic.
         const tail = event.payload?.["stderr_tail"];
         if (typeof tail === "string") observe(tail, event.ts);
-        if (permission) {
-          if (!hasAnswer) pendingEmptySuccess = undefined;
-          yield denial(permission, hasAnswer, event);
-        }
         const aborted = event.aborted === true || event.payload?.["aborted"] === true;
         const signalKill = Boolean(event.payload?.["exit_signal"]);
         const nonZeroExit =
           typeof event.payload?.["exit_code"] === "number" && event.payload["exit_code"] !== 0;
         const voiced = event.payload?.["harness_reported_error"] === true;
-        const recoveredStep =
-          hasAnswer && !pendingTerminalError && !pendingStepError && !pendingEmptySuccess;
-        const failed = !aborted && !signalKill && voiced && !recoveredStep;
         const stderrQuota = !aborted && !signalKill ? stderrQuotaEvent(event.session_id) : null;
+
+        const overrideFinal = pendingTerminalError !== undefined || pendingStepError !== undefined;
+        const cut = permission !== undefined && !refusalTyped;
+        const emittedAnswer = yield* settleHeld(event, overrideFinal, cut);
+        if (cut && !stderrQuota && !terminalStderrError) pendingStepError = undefined;
+
+        const recoveredStep =
+          emittedAnswer && !pendingTerminalError && !pendingStepError && !pendingEmptySuccess;
+        const failed = !aborted && !signalKill && voiced && !recoveredStep;
 
         const selected = selectAgyTerminalError({
           sessionId: event.session_id,
@@ -434,8 +492,8 @@ export function createAgyNativeCompletion() {
           aborted,
           signalKill,
           failed,
-          hasAnswer,
-          permissionDenied: Boolean(permission),
+          hasAnswer: emittedAnswer,
+          permissionDenied: Boolean(permission) || refusalTyped,
           sawTerminalResult,
           pendingTerminalError,
           pendingStepError,
@@ -494,19 +552,32 @@ export function createAgyNativeCompletion() {
         } else {
           yield event;
         }
+        sawCompleted = true;
         continue;
       }
       yield event;
     }
+    if (sawCompleted) return;
     // A stream that ended without `completed` still names its failure once;
     // an unconfirmed provisional step keeps its diagnostic without publishing
     // an actionable rate-limit cooldown.
-    if (pendingTerminalError) yield pendingTerminalError;
-    else if (pendingStepError) yield withoutActionableLimit(pendingStepError);
-    else if (pendingEmptySuccess)
-      yield permission && !hasAnswer
-        ? denial(permission, false, pendingEmptySuccess)
-        : pendingEmptySuccess;
+    const at = held.at(-1) ?? pendingEmptySuccess ?? pendingTerminalError ?? pendingStepError;
+    const cut = permission !== undefined && !refusalTyped;
+    if (at) {
+      yield* settleHeld(
+        at,
+        pendingTerminalError !== undefined || pendingStepError !== undefined,
+        cut,
+      );
+      if (cut && !terminalStderrError) pendingStepError = undefined;
+    }
+    const terminalError = pendingTerminalError;
+    const stepError = pendingStepError;
+    const emptySuccess = pendingEmptySuccess;
+    pendingTerminalError = pendingStepError = pendingEmptySuccess = undefined;
+    if (terminalError) yield terminalError;
+    else if (stepError) yield withoutActionableLimit(stepError);
+    else if (emptySuccess) yield emptySuccess;
   }
   /** The run loop's translation of a stderr-only nonzero exit. */
   const parseStderrFailure = (tail: string, sessionId: string): HarnessEvent | null => {

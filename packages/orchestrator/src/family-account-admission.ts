@@ -21,11 +21,18 @@
  * a `fail` limit policy or an empty pool stay terminal with their typed code.
  * The family, its key (Fast stays Fast) and the level placement never change.
  */
-import { ModelFamilyUnresolvedError, type PreparedHarnessProcessing } from "@claudexor/core";
+import {
+  ModelFamilyUnresolvedError,
+  abortSignalFromSpec,
+  type PreparedHarnessProcessing,
+  type ProcessingAdmission,
+} from "@claudexor/core";
 import {
   REOPENING_UNKNOWN_REFUSAL_CODE,
   isModelFamilySelector,
+  type AuthPreference,
   type CredentialProfile,
+  type HarnessManifest,
   type HarnessRunSpec,
   type QuotaSnapshot,
 } from "@claudexor/schema";
@@ -39,6 +46,7 @@ import {
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
 import { limitSubjectRoute } from "./credential-profile-rotation.js";
+import { authModeForPreference } from "./auth-route-classification.js";
 import { AskReadinessRefusal } from "./account-admission-refusal.js";
 import { quotaRefusalBasis, quotaRefusalWithScope } from "./quota-refusal-scope.js";
 import { classifyAdapterThrow } from "./transientClassify.js";
@@ -62,19 +70,39 @@ export function isAccountScopedRefusal(err: unknown): err is AccountScopedRefusa
  * router's canonical exact predicate (`quotaConstraintAppliesToModel`, the rule
  * routing judged that member by), never by consumer-alias containment: a window
  * on a sibling level or on the other speed (`…-high-fast` vs `…-high`) does not. */
+export type FamilyMemberBlockOptions = {
+  fromFamilySelector?: boolean;
+  /** The send's resolved auth preference: an explicit one whose mode the lane's
+   * manifest declares names the default subject's route when the readiness
+   * estimate could not (#121). */
+  authPreference?: AuthPreference | null;
+};
+
+/** The auth modes the lane's manifest declares it can accept (`auth_modes`:
+ * capability, not readiness); absent = unknown, so no preference names a route. */
+export type DeclaredAuthModes = HarnessManifest["auth_modes"] | null | undefined;
+
 export type FamilyMemberBlock = (
   profile: CredentialProfile | null,
-  member: string,
+  member: string | null,
+  options?: FamilyMemberBlockOptions,
 ) => AccountScopedRefusal | null;
 
 export function familyMemberBlock(
   snapshots: () => readonly QuotaSnapshot[],
   harnessId: string,
   defaultRoute: "local_session" | "api_key" | null,
+  declared?: DeclaredAuthModes,
 ): FamilyMemberBlock {
-  return (profile, member) => {
+  return (profile, member, options) => {
     const subject = profile?.profile_id ?? null;
-    const route = limitSubjectRoute(profile, defaultRoute);
+    // A named row decides by its own credential kind. The default subject is
+    // keyed by the route the send rides: an unknown estimate must not widen to
+    // every route, or a vendor_native cooldown refuses an explicit api_key send.
+    const route = limitSubjectRoute(
+      profile,
+      defaultRoute ?? preferenceRoute(options?.authPreference, declared),
+    );
     const exact = snapshots().map((snapshot) => ({
       ...snapshot,
       constraints: snapshot.constraints.filter((c) => quotaConstraintAppliesToModel(c, member)),
@@ -82,8 +110,15 @@ export function familyMemberBlock(
     const block = profileQuotaBlock(exact, harnessId, subject, route, member);
     if (!block) return null;
     const who = subject ? `credential profile "${subject}"` : "the default credentials";
+    const fromSelector = options?.fromFamilySelector ?? member !== null;
+    const target =
+      member === null
+        ? "this request"
+        : fromSelector
+          ? `"${member}", the member its family selector resolved to`
+          : `"${member}"`;
     const error = new Error(
-      `${who} (${harnessId}) cannot send "${member}", the member its family selector resolved to: ` +
+      `${who} (${harnessId}) cannot send ${target}: ` +
         `${block.kind === "exhausted" ? "an observed vendor window is spent" : "a vendor cooldown is active"} ` +
         `(${block.constraint_id ?? "cooldown"}${block.resets_at ? `; resets ${block.resets_at}` : ""}); the task was not sent`,
     );
@@ -113,6 +148,7 @@ export interface FamilyAccountAdmission {
   memberBlock(
     harnessId: string,
     defaultRoute: "local_session" | "api_key" | null,
+    declared?: DeclaredAuthModes,
   ): FamilyMemberBlock;
   /** The ordinary account choice for this lane with `excluded` left out, or
    * null when the lane is pinned, profile-less, or no other account admits. */
@@ -162,6 +198,11 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
   harnessId: string;
   model: string | null;
   defaultRoute: "local_session" | "api_key" | null;
+  /** The send's resolved auth preference and the modes its manifest declares:
+   * they name the default subject's route when `defaultRoute` cannot (#121). A
+   * function is read on each account, as that account's send would resolve it. */
+  authPreference?: AuthPreference | null | (() => AuthPreference | null);
+  declared?: DeclaredAuthModes;
   admission: () => A;
   admit: (profile: CredentialProfile) => Promise<void>;
   restore: (admission: A) => void;
@@ -179,9 +220,15 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
     try {
       const prepared = await args.prepare();
       const member = prepared.receipt.submittedNative ?? prepared.model;
+      const block = args.seam?.memberBlock(args.harnessId, args.defaultRoute, args.declared);
       const blocked =
         isModelFamilySelector(args.model) && member && !isModelFamilySelector(member)
-          ? args.seam?.memberBlock(args.harnessId, args.defaultRoute)(profile, member)
+          ? block?.(profile, member, {
+              authPreference:
+                typeof args.authPreference === "function"
+                  ? args.authPreference()
+                  : args.authPreference,
+            })
           : null;
       if (!blocked) return prepared;
       tried.push({ profile, blocker: blocked });
@@ -341,12 +388,17 @@ export function recordAccountRefusal(
   return true;
 }
 
-/** The limit route a profile-less send's auth preference states (a named row
- * states its own, `limitSubjectRoute`). */
+/** The limit route a profile-less send's explicit auth preference states (a
+ * named row states its own, `limitSubjectRoute`), when the lane's manifest
+ * declares that mode. A preference the lane cannot accept (`subscription` on a
+ * key-only lane, `api_key` on a native-only one) or an unknown declaration
+ * states no route: null, so every route's limit applies and none is hidden. */
 export function preferenceRoute(
-  auth: string | null | undefined,
+  auth: AuthPreference | null | undefined,
+  declared: DeclaredAuthModes,
 ): "local_session" | "api_key" | null {
-  return auth === "api_key" ? "api_key" : auth === "subscription" ? "local_session" : null;
+  const mode = authModeForPreference(auth ?? "auto");
+  return mode && declared?.includes(mode) ? mode : null;
 }
 
 /** What a reviewer panel's preparation and dispatch read for the same verdict. */
@@ -383,13 +435,10 @@ export function reviewerFamilies(
 export function reviewerFamilySeam(
   families: ReviewerFamilyAccounts,
   reviewer: Pick<ReviewerSpec, "authPreference" | "profilePinned">,
-): Pick<FamilyAccountAdmission, "memberBlock" | "reselect"> & {
-  route: ReturnType<typeof preferenceRoute>;
-} {
+): Pick<FamilyAccountAdmission, "memberBlock" | "reselect"> {
   return {
-    route: preferenceRoute(reviewer.authPreference),
-    memberBlock: (harnessId, defaultRoute) =>
-      familyMemberBlock(families.snapshots, harnessId, defaultRoute),
+    memberBlock: (harnessId, defaultRoute, declared) =>
+      familyMemberBlock(families.snapshots, harnessId, defaultRoute, declared),
     reselect: async (harnessId, model, _route, excluded) =>
       reviewer.profilePinned === false
         ? families.resolve({
@@ -409,33 +458,92 @@ export function reviewerFamilySeam(
  * the account that runs) is judged against THAT account's quota; a spent member
  * refuses the seat before the task is sent. The verdict never reads an earlier
  * account's member, and the panel's own admission (budget lease) runs after it
- * unchanged. Panels with no family seat are returned as given.
+ * unchanged. Without a quota source or any reviewers the input is returned unchanged.
  */
 export function withReviewerFamilyGate<
   I extends Pick<ReviewCandidateInput, "reviewers" | "onBeforeDispatch">,
 >(input: I, snapshots: (() => readonly QuotaSnapshot[]) | undefined): I {
-  if (!snapshots || !input.reviewers.some((r) => isModelFamilySelector(r.requestedModel)))
-    return input;
+  if (!snapshots || input.reviewers.length === 0) return input;
   const next = input.onBeforeDispatch;
   return {
     ...input,
     onBeforeDispatch: async (index: number, actual: HarnessRunSpec) => {
+      if (abortSignalFromSpec(actual)?.aborted) return;
       const reviewer = input.reviewers[index];
-      const member = actual.processing?.submittedNative;
-      if (
-        reviewer &&
-        isModelFamilySelector(actual.model_hint) &&
-        member &&
-        !isModelFamilySelector(member)
-      ) {
-        const blocked = familyMemberBlock(
-          snapshots,
-          reviewer.adapter.id,
-          preferenceRoute(actual.auth_preference),
-        )(actual.credential_profile ?? null, member);
-        if (blocked) throw blocked;
+      if (reviewer) {
+        const fromFamilySelector = isModelFamilySelector(actual.model_hint);
+        const submitted = actual.processing?.submittedNative?.trim() || null;
+        const member = fromFamilySelector
+          ? submitted && !isModelFamilySelector(submitted)
+            ? submitted
+            : null
+          : submitted || actual.model_hint?.trim() || null;
+        if (!fromFamilySelector || member !== null) {
+          // The seat's own declared modes let an explicit preference name its
+          // route; a seat without them (unknown) is held to every route's limit.
+          const block = familyMemberBlock(snapshots, reviewer.adapter.id, null, reviewer.authModes);
+          const blocked = block(actual.credential_profile ?? null, member, {
+            fromFamilySelector,
+            authPreference: actual.auth_preference ?? null,
+          });
+          if (blocked) throw blocked;
+        }
       }
       await next?.(index, actual);
+    },
+  };
+}
+
+/** Check the resolved `(profile, model)` quota at dispatch and bind the same check for
+ * every in-call continuation process `spec` may start (family selectors and explicit ids). */
+export function admitFamilyMember(
+  spec: HarnessRunSpec,
+  nativeModel: string | null,
+  check: FamilyMemberBlock | undefined,
+): HarnessRunSpec {
+  if (!check) return spec;
+  const fromFamilySelector = isModelFamilySelector(spec.model_hint);
+  const member = fromFamilySelector
+    ? nativeModel && !isModelFamilySelector(nativeModel)
+      ? nativeModel
+      : null
+    : nativeModel?.trim() || spec.model_hint?.trim() || null;
+  if (fromFamilySelector && !member) return spec;
+  const refused = check(spec.credential_profile ?? null, member, {
+    fromFamilySelector,
+    authPreference: spec.auth_preference ?? null,
+  });
+  if (refused) throw refused;
+  return bindFamilyMemberAdmission(spec, member, check, { fromFamilySelector });
+}
+
+/** Re-check the resolved `(profile, model)` quota on every native send of `spec`
+ * (including any in-call continuation process an adapter may start). */
+export function bindFamilyMemberAdmission(
+  spec: HarnessRunSpec,
+  member: string | null,
+  check: (
+    profile: CredentialProfile | null,
+    member: string | null,
+    options?: FamilyMemberBlockOptions,
+  ) => Error | null,
+  options?: FamilyMemberBlockOptions,
+): HarnessRunSpec {
+  const prior = spec.extra["processingAdmission"];
+  return {
+    ...spec,
+    extra: {
+      ...spec.extra,
+      processingAdmission: async (actual: HarnessRunSpec) => {
+        if (abortSignalFromSpec(actual)?.aborted) return;
+        const refused = check(
+          actual.credential_profile ?? spec.credential_profile ?? null,
+          member,
+          { ...options, authPreference: actual.auth_preference ?? spec.auth_preference ?? null },
+        );
+        if (refused) throw refused;
+        if (typeof prior === "function") await (prior as ProcessingAdmission)(actual);
+      },
     },
   };
 }

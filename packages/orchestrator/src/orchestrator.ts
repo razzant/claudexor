@@ -44,6 +44,7 @@ import {
 } from "./readonlyTerminals.js";
 import {
   effectiveAuthPreference,
+  laneSendAuthPreference,
   observeNativeSessionEvent,
   resumeSessionForProfile,
 } from "./credential-profiles.js";
@@ -770,6 +771,7 @@ export interface RoutedAdapter {
   /** Pre-spawn credential-route estimate (INV-061 projection of preference x
    * doctor source readiness); null = undecidable, model gates stay fail-closed. */
   authRouteEstimate: "local_session" | "api_key" | null;
+  authModes?: familyAccount.DeclaredAuthModes;
   /** Quota identity resolved before pool ranking. The model is frozen for the
    * initial route; a fallback/downgrade model forces a fresh profile preflight
    * before spawn instead of reusing this admission. */
@@ -1085,15 +1087,12 @@ export class Orchestrator {
         : this.credentials.poolApiKeyRoute(input, harnessId));
     const pinned = profile === null && quotaAdmission?.pinnedNative === true;
     return {
-      // "auto" at ANY level falls through (thread turns send the thread default
-      // "auto" as a per-run value; it must not shadow a configured preference).
-      auth_preference: forcedApiKeyRoute
-        ? "api_key"
-        : effectiveAuthPreference(
-            pinned ? "subscription" : input.authPreference,
-            cfg?.harnesses?.[harnessId]?.auth_preference,
-            cfg?.routing?.auth_preference,
-          ),
+      auth_preference: laneSendAuthPreference(
+        { forcedApiKeyRoute, pinnedNative: pinned },
+        input.authPreference,
+        cfg,
+        harnessId,
+      ),
       resume_session_id: resumeSessionForProfile(input.resumeSessions?.[harnessId], profile),
       credential_profile: profile,
     };
@@ -1469,6 +1468,7 @@ export class Orchestrator {
               this.authPreferenceForHarness(input.repoRoot, id, input.authPreference),
               status.authSources,
             ),
+          authModes: manifest.auth_modes,
           quotaAdmission: { model: null, profile: null, route: null, profileVerification: null },
           diagnosticGeneration,
           supportsSynthesize: manifest.capabilities.synthesize,
@@ -1725,10 +1725,7 @@ export class Orchestrator {
         const status = statusById.get(r.adapter.id);
         const authModes = status?.manifest?.auth_modes ?? [];
         const metric = metrics[r.adapter.id];
-        // Auth mode for routing: prefer the ROUTE EVIDENCE from the
-        // last settled attempt (adapter-disclosed, persisted in metrics) over
-        // the manifest capability guess — auth_modes lists what a harness CAN
-        // use, not what it actually runs under.
+        // Prefer the last settled route: manifest auth_modes declare capability, not actual use.
         const guessedAuthMode = authModes.includes("local_session")
           ? ("local_session" as const)
           : authModes.includes("api_key")
@@ -2099,8 +2096,9 @@ export class Orchestrator {
       Partial<Pick<HarnessRunSpec, "model_hint" | "effort_hint">>,
     processingAdmission?: import("@claudexor/core").ProcessingAdmission,
     physicalDispatchStarted?: () => void,
-    /** An Ask's withheld-$0 mode and pin: its summary send is priced like the lane's own. */
-    route?: Pick<RoutedAdapter, "diagnosticGeneration" | "quotaAdmission">,
+    /** The lane's route (Agent, Plan, Ask): its withheld-$0 mode, pin, route estimate and
+     * declared modes, so the summary send is prepared, judged and priced like the lane's own. */
+    route?: Parameters<typeof summaryRouteFacts>[0],
   ): Promise<{ pointerLine: string | null } | null> {
     const ctx = runInput.threadContinuity;
     if (!runInput.threadId || !ctx) return null;
@@ -2323,6 +2321,7 @@ export class Orchestrator {
           capturedProcessing,
           processingAdmission,
           () => ledger.markPhysicalDispatchStarted(processingLease.lease.lease_id),
+          routed,
         )
       : null;
     const artifactRelativeDir = routed.browserRequirement.effective
@@ -5657,6 +5656,7 @@ export class Orchestrator {
               this.harnessSpecKnobs(contract, knobs, args.intent),
               processingAdmission,
               physicalDispatchStarted,
+              routed,
             )
           : null;
         const spec = HarnessRunSpec.parse({

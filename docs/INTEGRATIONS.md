@@ -3389,7 +3389,12 @@ engine neither reads nor changes settings an administrator manages. The
 profile's allow, deny and ask rules decide before the mode: a command a saved
 allow rule matches still runs without asking (on a personal account also
 outside the sandbox), a saved ask rule still asks, and a command that asks is
-soft-denied in a headless run, which can end the turn. The sandbox mounts every path the profile lets agy read
+soft-denied in a headless run, which can end the turn. The run's instructions say so
+in an engine note (`agy_workspace_write_access_note`): with the terminal request,
+that a command leaving the sandbox (no network, 127.0.0.1 included, no writes
+outside the workspace and temporary folders) is refused and ends the turn;
+without it, that any call which asks is refused; either way the model finishes
+the rest and names what was not done. The sandbox mounts every path the profile lets agy read
 (with the read grant above, files outside the workspace too) read-only, so
 build tools can see those files, including a run's input files and the object
 store a run's shared Git clone borrows; it confines where commands write, not
@@ -3506,10 +3511,77 @@ independent non-quota terminal error retains `vendor_not_retryable`). Any other
 record or value, malformed JSON,
 the same line in model text or a warning without a voiced failure decides
 nothing.
-Only the native `jetski` headless auto-denial stderr diagnostic establishes
-`permission_denial`: without a final it is a terminal refusal; with a retained
-final it is a typed warning, not failed output (INV-044). No retry or access
-elevation is inferred. A zero-exit login timeout instead carries `ERROR` and
+A turn headless agy ended on an auto-denied approval is never a success (#818;
+INV-044: a terminal harness error, not a warning). Recorded on 1.5.25, it ends
+`SUCCESS` with `denied_actions` (that turn's own, not accumulated per
+conversation) and any text written; without text the `jetski` stderr diagnostic
+comes too. The parser decides at the result, before any final: each listed
+denied action is matched by typed tool kind/name against failed tool steps in
+that turn, and unless a later tool call or non-blank text followed the last
+matching failed step of every listed action (so a later unrelated tool error
+such as `read_file` on a directory does not erase progress after an earlier
+survived refusal), the partial response is retained non-success evidence beside
+one typed `permission_denial` (`agy_result_denied_actions`). A deny rule the
+model survived (an ERROR step, then more work, no `denied_actions`; #653) stays
+a success; a denial listed after later progress is a non-error
+`agy_permission_refused_actions` note. The `jetski` diagnostic alone (no
+`denied_actions`) types the same refusal (`agy_native_stderr`): a typed final is
+held until the process ends and kept as evidence (as it is when a terminal
+error follows on the same turn), and no second refusal is added
+when the parser typed one. The adapter then continues the same conversation
+(`--conversation <id>`, an engine note as the whole input) at most twice per call.
+Each launch gets its own freshly materialized `--settings` file from the parent's
+immutable policy snapshot (Turn 0's file is deleted when Turn 0 exits), and before
+every continuation the adapter compares the regular profile `settings.json` or its
+confirmed absence with the initial revision. This compares the file at launch; it
+does not lock settings against other programs on the host. If the revision cannot
+be verified, or the initial launch lacked a requested settings file, continuation
+stops with `policy_changed` or `policy_unverifiable` and preserves the saved
+`permission_denial`. Every dispatch enforces one irreversible conversation-identity
+confirmation (including Turn 0 of an explicit resume and conflicting IDs across frames
+of a fresh turn): mismatched or conflicting IDs or vendor output before `init` reject
+foreign finals, prevent continuation, and cannot be overridden by a late `init`
+(explicit resume mismatches surface `resume_identity_mismatch`; fresh-turn conflicts
+surface `agy_conversation_id_conflict`). On unconfirmed continuations, raw spend is
+preserved without subtracting `previousUsage`, and runloop errors plus
+`termination_unconfirmed`/`spawn_failed` diagnostics ride the terminal `completed`
+beside the saved `permission_denial`; an independent `vendor_not_retryable` or vendor
+error before `init` terminates the call under its own cause without emitting
+`permission_denial`, whereas a `rate_limit` on a continuation (before or after `init`)
+keeps the genuine `rate_limit` for account quota accounting alongside the saved
+`permission_denial` so the orchestrator stops without rotating to a new account or
+conversation. Stop, `adapter.cancel` and the attempt deadline are checked after async
+preparation right before process spawn (never spending `processingAdmission` on a
+cancelled step), the program and live `(profile, model)` quota admission (for both
+`family/<key>` selectors and explicit model IDs) are confirmed again before each extra
+send, and a dispatch admitted as the only native send
+(`spec.extra.singleNativeDispatch`, set by the dispatch owner after a readiness timeout
+or for bounded `max_turns: 1` summary sends) never continues. Externally it stays one
+try: one `started`, one `completed`, an `agy_permission_denial_continued` status per
+continuation, a `native_turn_started` turn-boundary status on confirmed resume
+(preserving `observed_model`; stripped on mismatch) and honest per-turn usage (agy
+counts a continued conversation's `result.usage` cumulatively, so a confirmed
+continuation or separate resume subtracts the confirmed baseline of the same
+conversation ID or uses confirmed per-step usage totals; when neither is available, it
+records `agy_resumed_usage_cumulative_unbaselined` instead of billing cumulative spend
+as new or fabricating zero); a final after one carries `refused_actions` beside an
+`agy_permission_refused_actions` note. A review keys each turn's streamed text
+(`speech`), proves exact echoes on non-cut finals/results (`op: "complete"`) so
+`ReviewerTextProjection` parses them once while keeping the full transcript, excludes
+still-open keyed draft speech from timeout/cancel verdict recovery while keeping exact
+bytes in `transcript.md`, and abandons a cut turn's speech on both continuation and
+terminal refusal so unfinished output never reaches the decision parser. After the bound, the same
+refusal without progress, or when it cannot continue, one typed
+`permission_denial` error ends the attempt (resumable, partial text retained).
+Every event emitted from the prepared native session path (statuses,
+`rate_limit`, `request_refusal`, `permission_denial`, and `completed`) carries
+the active profile's `credential_route` and `credential_profile_id`.
+The `workspace_write` access note is selected and disclosed once session
+settings write succeeds or falls back (never claiming a terminal sandbox when
+`--settings` was not written, and reusing already-published large input files without
+re-splitting or re-hashing), and engine notes do not shrink the caller's
+128 KiB inline stdin allowance.
+No access elevation is inferred. A zero-exit login timeout instead carries `ERROR` and
 failure text (`fixtures/error-auth.jsonl`). `usage` carries input/output/cache-read
 tokens; `thinking_tokens` is dropped, never folded into output. When AGY's failure
 channels (`result.error`, non-tool `step_update` error steps, or the terminal

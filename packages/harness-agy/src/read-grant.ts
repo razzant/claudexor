@@ -1,7 +1,12 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -38,13 +43,125 @@ export type AgyPermissionRules = { allow: string[]; deny: string[]; ask: string[
  * (`changed`): what the run decided from it is out of date, so it must not start.
  */
 export type AgyReadGrant =
-  | { state: "present" | "added"; rules: AgyPermissionRules }
-  | { state: "unavailable"; reason: string; rules?: AgyPermissionRules }
+  | { state: "present" | "added"; rules: AgyPermissionRules; revision?: AgyProfileSettingsRevision }
+  | {
+      state: "unavailable";
+      reason: string;
+      rules?: AgyPermissionRules;
+      revision?: AgyProfileSettingsRevision;
+    }
   | { state: "changed"; reason: string; rules?: undefined };
 
 /** agy has no settings-path variable: the profile HOME selects this file. */
 export function agySettingsPath(profileHome: string): string {
   return join(profileHome, ".gemini", "antigravity-cli", "settings.json");
+}
+
+/** Content revision of the profile settings file for continuation immutability checks (#818). */
+export type AgyProfileSettingsRevision =
+  | { state: "absent" }
+  | { state: "file"; sha256: string }
+  | { state: "unverifiable"; reason: string };
+
+function sha256Bytes(bytes: Buffer | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+type InspectedSettingsFile =
+  | { kind: "absent" }
+  | { kind: "file"; bytes: Buffer; mode: number }
+  | { kind: "symlink"; bytes: Buffer; mode: number }
+  | { kind: "non_regular"; bytes: Buffer; mode: number };
+
+function readSettingsFile(path: string): InspectedSettingsFile {
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "absent" };
+    throw error;
+  }
+  if (lst.isSymbolicLink()) {
+    const bytes = readFileSync(path);
+    return { kind: "symlink", bytes, mode: statSync(path).mode & 0o777 };
+  }
+  if (!lst.isFile()) {
+    const bytes = readFileSync(path);
+    return { kind: "non_regular", bytes, mode: lst.mode & 0o777 };
+  }
+  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | noFollow);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { kind: "absent" };
+    if (code === "ELOOP" || code === "EMLINK") {
+      const bytes = readFileSync(path);
+      return { kind: "symlink", bytes, mode: statSync(path).mode & 0o777 };
+    }
+    throw error;
+  }
+  try {
+    const st = fstatSync(fd);
+    const bytes = readFileSync(fd);
+    const mode = st.mode & 0o777;
+    if (!st.isFile()) return { kind: "non_regular", bytes, mode };
+    return { kind: "file", bytes, mode };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Capture the regular-file content digest (or absence) of the profile settings file. */
+export function snapshotAgyProfileSettingsRevision(
+  profileHome: string,
+): AgyProfileSettingsRevision {
+  const path = agySettingsPath(profileHome);
+  try {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink())
+      return { state: "unverifiable", reason: "settings.json is a symlink" };
+    if (!stat.isFile())
+      return { state: "unverifiable", reason: "settings.json is not a regular file" };
+    const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+    const fd = openSync(path, fsConstants.O_RDONLY | noFollow);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile())
+        return { state: "unverifiable", reason: "settings.json is not a regular file" };
+      return { state: "file", sha256: sha256Bytes(readFileSync(fd)) };
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { state: "absent" };
+    if (code === "ELOOP" || code === "EMLINK")
+      return { state: "unverifiable", reason: "settings.json is a symlink" };
+    return { state: "unverifiable", reason: `settings.json is unreadable: ${message(error)}` };
+  }
+}
+
+export function agyProfileSettingsRevisionMatch(
+  expected: AgyProfileSettingsRevision,
+  current: AgyProfileSettingsRevision,
+): { ok: true } | { ok: false; reason: "policy_changed" | "policy_unverifiable"; detail: string } {
+  if (expected.state === "unverifiable")
+    return { ok: false, reason: "policy_unverifiable", detail: expected.reason };
+  if (current.state === "unverifiable")
+    return { ok: false, reason: "policy_unverifiable", detail: current.reason };
+  if (
+    expected.state !== current.state ||
+    (expected.state === "file" && current.state === "file" && expected.sha256 !== current.sha256)
+  ) {
+    return {
+      ok: false,
+      reason: "policy_changed",
+      detail: "profile settings.json changed after the initial turn",
+    };
+  }
+  return { ok: true };
 }
 
 /**
@@ -62,19 +179,32 @@ export type AgyProfileSettings =
       rules: { state: "valid"; lists: AgyPermissionRules } | { state: "invalid"; reason: string };
       text: string | null;
       mode: number;
+      /** Content revision derived directly from the exact bytes read (or absence). */
+      revision?: AgyProfileSettingsRevision;
     }
   | { state: "unavailable"; reason: string };
 
 export function readAgyProfileSettings(profileHome: string): AgyProfileSettings {
   let text: string | null = null;
   let mode = 0o600;
+  let revision: AgyProfileSettingsRevision = { state: "absent" };
   try {
-    const path = agySettingsPath(profileHome);
-    text = readFileSync(path, "utf8");
-    mode = statSync(path).mode & 0o777;
+    const inspected = readSettingsFile(agySettingsPath(profileHome));
+    if (inspected.kind === "file") {
+      text = inspected.bytes.toString("utf8");
+      mode = inspected.mode;
+      revision = { state: "file", sha256: sha256Bytes(inspected.bytes) };
+    } else if (inspected.kind === "symlink") {
+      text = inspected.bytes.toString("utf8");
+      mode = inspected.mode;
+      revision = { state: "unverifiable", reason: "settings.json is a symlink" };
+    } else if (inspected.kind === "non_regular") {
+      text = inspected.bytes.toString("utf8");
+      mode = inspected.mode;
+      revision = { state: "unverifiable", reason: "settings.json is not a regular file" };
+    }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT")
-      return unavailable(`settings.json is unreadable: ${message(error)}`);
+    return unavailable(`settings.json is unreadable: ${message(error)}`);
   }
   let settings: Record<string, unknown> = {};
   if (text?.trim()) {
@@ -87,7 +217,7 @@ export function readAgyProfileSettings(profileHome: string): AgyProfileSettings 
     if (!isRecord(parsed)) return unavailable("settings.json is not a JSON object");
     settings = parsed;
   }
-  return { state: "read", settings, rules: permissionRules(settings), text, mode };
+  return { state: "read", settings, rules: permissionRules(settings), text, mode, revision };
 }
 
 function permissionRules(
@@ -118,6 +248,17 @@ function permissionRules(
  * the lists as read, with the grant. A file that no longer holds the snapshot
  * is never replaced by it: `changed`, with no rules.
  */
+function initialProfileRevision(
+  profile: Extract<AgyProfileSettings, { state: "read" }>,
+): AgyProfileSettingsRevision {
+  return (
+    profile.revision ?? {
+      state: "unverifiable",
+      reason: "settings.json revision is unavailable from this snapshot",
+    }
+  );
+}
+
 export function ensureAgyReadGrant(
   profileHome: string,
   profile: AgyProfileSettings = readAgyProfileSettings(profileHome),
@@ -125,15 +266,19 @@ export function ensureAgyReadGrant(
   if (profile.state === "unavailable") return profile;
   if (profile.rules.state === "invalid") return unavailable(profile.rules.reason);
   const { allow, deny, ask } = profile.rules.lists;
+  const baseRevision = initialProfileRevision(profile);
   if (allow.includes(AGY_READ_ANYWHERE_RULE))
-    return { state: "present", rules: { allow, deny, ask } };
+    return { state: "present", rules: { allow, deny, ask }, revision: baseRevision };
   const rules = { allow: [...allow, AGY_READ_ANYWHERE_RULE], deny, ask };
   const permissions = profile.settings["permissions"] ?? {};
-  let saved: "replaced" | "already" | "changed";
+  let saved:
+    | { status: "replaced" | "already"; revision: AgyProfileSettingsRevision }
+    | { status: "changed" };
   try {
     saved = replaceIfUnchanged(
       agySettingsPath(profileHome),
       profile.text,
+      profile.revision,
       `${JSON.stringify({ ...profile.settings, permissions: { ...(permissions as object), allow: rules.allow } }, null, 2)}\n`,
       profile.mode,
     );
@@ -142,14 +287,19 @@ export function ensureAgyReadGrant(
       state: "unavailable",
       reason: `settings.json could not be written: ${message(error)}`,
       rules,
+      revision: baseRevision,
     };
   }
-  if (saved === "changed")
+  if (saved.status === "changed")
     return {
       state: "changed",
       reason: "settings.json changed after this run read it; the newer file was left as it is",
     };
-  return { state: saved === "replaced" ? "added" : "present", rules };
+  return {
+    state: saved.status === "replaced" ? "added" : "present",
+    rules,
+    revision: saved.revision,
+  };
 }
 
 /**
@@ -167,30 +317,48 @@ export function ensureAgyReadGrant(
 function replaceIfUnchanged(
   path: string,
   expected: string | null,
+  expectedRevision: AgyProfileSettingsRevision | undefined,
   text: string,
   mode: number,
-): "replaced" | "already" | "changed" {
+):
+  { status: "replaced" | "already"; revision: AgyProfileSettingsRevision } | { status: "changed" } {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const nextBytes = Buffer.from(text, "utf8");
+  const nextRevision: AgyProfileSettingsRevision = {
+    state: "file",
+    sha256: sha256Bytes(nextBytes),
+  };
   const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    writeFileSync(temp, text, { encoding: "utf8", mode, flag: "wx" });
+    writeFileSync(temp, nextBytes, { mode, flag: "wx" });
     chmodSync(temp, mode);
-    const current = currentText(path);
-    if (current === text) return "already";
-    if (current !== expected) return "changed";
+    const current = readSettingsFile(path);
+    if (current.kind === "file" && current.bytes.equals(nextBytes)) {
+      return { status: "already", revision: nextRevision };
+    }
+    if (current.kind === "symlink" && current.bytes.equals(nextBytes)) {
+      return {
+        status: "already",
+        revision: { state: "unverifiable", reason: "settings.json is a symlink" },
+      };
+    }
+    if (current.kind === "non_regular" && current.bytes.equals(nextBytes)) {
+      return {
+        status: "already",
+        revision: { state: "unverifiable", reason: "settings.json is not a regular file" },
+      };
+    }
+    const matchesExpected =
+      expected === null
+        ? current.kind === "absent"
+        : expectedRevision?.state === "file"
+          ? current.kind === "file" && sha256Bytes(current.bytes) === expectedRevision.sha256
+          : current.kind !== "absent" && current.bytes.toString("utf8") === expected;
+    if (!matchesExpected) return { status: "changed" };
     renameSync(temp, path);
-    return "replaced";
+    return { status: "replaced", revision: nextRevision };
   } finally {
     rmSync(temp, { force: true });
-  }
-}
-
-function currentText(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-    throw error;
   }
 }
 

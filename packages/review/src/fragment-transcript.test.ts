@@ -14,6 +14,7 @@ import type { HarnessAdapter } from "@claudexor/core";
 import { ConformanceReport, HarnessManifest, type HarnessEvent } from "@claudexor/schema";
 import { AcpEvents } from "../../harness-acp/src/events.js";
 import { parseAgyEvent } from "../../harness-agy/src/parse.js";
+import { runAgyWithPermissionContinuation } from "../../harness-agy/src/permission-continuation.js";
 import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import { reviewCandidate, type ReviewerSpec } from "./reviewEngine.js";
 import { sealedReviewTranscriptChunk } from "./sealedReviewEnvelope.js";
@@ -883,4 +884,533 @@ describe("a draft glued to its answer on one line (`[]` then `[BLOCK]`)", () => 
       error: "invalid_sealed_review_envelope",
     });
   });
+});
+
+/** #818 through the actual AGY parser, native completion and permission
+ * continuation: the first turn streams a draft, then agy ends it on a refused
+ * call; the continuation of the same conversation answers. */
+function agyContinuedReviewer(draft: string, answer: string): ReviewerSpec {
+  const turn = (text: string, refused: boolean): Record<string, unknown>[] => [
+    { event: "init", conversation_id: "conv-review", init: { model: "gemini-fixture" } },
+    { event: "step_update", step_update: { step_type: "agent_response", text_delta: text } },
+    ...(refused
+      ? (["ACTIVE", "ERROR"] as const).map((state) => ({
+          event: "step_update",
+          step_update: {
+            step_index: 3,
+            step_type: "tool",
+            state,
+            tool_info: { name: "run_command", parameters: { CommandLine: "git log" } },
+          },
+        }))
+      : []),
+    {
+      event: "result",
+      result: {
+        status: "SUCCESS",
+        response: text,
+        ...(refused ? { denied_actions: [{ action: "command", display_name: "Bash" }] } : {}),
+      },
+    },
+  ];
+  const turns = [turn(draft, true), turn(answer, false)];
+  const adapter: HarnessAdapter = {
+    id: "agy",
+    async discover() {
+      return HarnessManifest.parse({
+        id: "agy",
+        display_name: "agy",
+        kind: "local_cli",
+        provider_family: "google",
+        capabilities: { read_files: true, review: true },
+      });
+    },
+    async doctor() {
+      return ConformanceReport.parse({
+        harness_id: "agy",
+        status: "ok",
+        enabled_intents: ["review"],
+      });
+    },
+    async *run(spec) {
+      let n = 0;
+      yield* runAgyWithPermissionContinuation({
+        spec,
+        args: [],
+        input: "review",
+        speechKeys: true,
+        launch: (vendor) =>
+          (async function* () {
+            for (const frame of turns[n++]!)
+              yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
+            yield {
+              type: "completed" as const,
+              session_id: spec.session_id,
+              ts: new Date().toISOString(),
+            };
+          })(),
+      });
+    },
+  };
+  return { adapter, providerFamily: "google" };
+}
+
+describe("an AGY review whose first turn agy ended on a refused call (#818)", () => {
+  it("is incomplete when the continuation answers without JSON, never a clean `[]`", async () => {
+    const out = await review(
+      agyContinuedReviewer("[]", "I could not finish the review."),
+      "01-agy",
+    );
+    expect(out.res.healthyProviders).toEqual([]);
+    expect(claims(out.res)).toEqual([
+      "INSUFFICIENT_EVIDENCE:Reviewer produced no parseable JSON findings.",
+    ]);
+    // The transcript keeps the abandoned draft.
+    expect(out.transcript.startsWith("[]")).toBe(true);
+  });
+
+  it("keeps the continued turn's findings", async () => {
+    const out = await review(agyContinuedReviewer("[]", blockerText), "01-agy");
+    expect(claims(out.res)).toEqual([`BLOCK:${blocker.claim}`]);
+    expect(out.res.healthyProviders).toEqual(["google"]);
+  });
+
+  it("does not duplicate fenced NEEDS_HUMAN findings or break Draft+tool+fenced reviews when speechKeys are enabled", async () => {
+    const makeStreamedAgyReview = (
+      steps: readonly AgyStep[],
+      result: { status: "SUCCESS" | "ERROR"; response: string; error?: string },
+    ): ReviewerSpec => {
+      const frames: Record<string, unknown>[] = [
+        { event: "init", conversation_id: "conv-speech", init: { model: "gemini-fixture" } },
+      ];
+      for (const step of steps) {
+        if (typeof step === "string") {
+          frames.push({
+            event: "step_update",
+            step_update: { step_type: "agent_response", text_delta: step },
+          });
+        } else {
+          frames.push({
+            event: "step_update",
+            step_update: {
+              step_index: step.tool,
+              step_type: "tool",
+              state: "ACTIVE",
+              tool_info: { name: "read_file", parameters: { Path: "a.ts" } },
+            },
+          });
+          frames.push({
+            event: "step_update",
+            step_update: {
+              step_index: step.tool,
+              step_type: "tool",
+              state: "DONE",
+              tool_info: { name: "read_file", parameters: { Path: "a.ts" }, output: "ok" },
+            },
+          });
+        }
+      }
+      frames.push({ event: "result", result });
+      const adapter: HarnessAdapter = {
+        id: "agy",
+        async discover() {
+          return HarnessManifest.parse({
+            id: "agy",
+            display_name: "agy",
+            kind: "local_cli",
+            provider_family: "google",
+            capabilities: { read_files: true, review: true },
+          });
+        },
+        async doctor() {
+          return ConformanceReport.parse({
+            harness_id: "agy",
+            status: "ok",
+            enabled_intents: ["review"],
+          });
+        },
+        async *run(spec) {
+          yield* runAgyWithPermissionContinuation({
+            spec,
+            args: [],
+            input: "review",
+            speechKeys: true,
+            launch: (vendor) =>
+              (async function* () {
+                for (const frame of frames)
+                  yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
+                yield {
+                  type: "completed" as const,
+                  session_id: spec.session_id,
+                  ts: new Date().toISOString(),
+                };
+              })(),
+          });
+        },
+      };
+      return { adapter, providerFamily: "google" };
+    };
+
+    // Normal fenced review (same shape as line 415, through runAgyWithPermissionContinuation speechKeys).
+    const normalSteps: AgyStep[] = [
+      "I will read x.ts. ",
+      { tool: 1 },
+      "Checked.\n",
+      { tool: 2 },
+      ...tokens(fenced),
+    ];
+    const normalWhole = normalSteps.filter((s): s is string => typeof s === "string").join("");
+    const normalOut = await review(
+      makeStreamedAgyReview(normalSteps, { status: "SUCCESS", response: normalWhole }),
+      "01-agy",
+    );
+    expect(normalOut.blocks).toHaveLength(1);
+    expect(claims(normalOut.res)).toEqual(["NEEDS_HUMAN:fenced human gate", "WARN:fenced warn"]);
+    expect(normalOut.res.healthyProviders).toEqual(["google"]);
+    expect(normalOut.transcript).toBe(`${normalWhole}\n${normalWhole}\n`);
+
+    // Draft: [] + tool + fenced answer, then result echoing all of it.
+    const draftSteps: AgyStep[] = ["Draft: []\n", { tool: 1 }, ...tokens(fenced)];
+    const draftWhole = draftSteps.filter((s): s is string => typeof s === "string").join("");
+    const draftOut = await review(
+      makeStreamedAgyReview(draftSteps, { status: "SUCCESS", response: draftWhole }),
+      "01-agy",
+    );
+    expect(draftOut.blocks).toHaveLength(1);
+    expect(claims(draftOut.res)).toEqual(["NEEDS_HUMAN:fenced human gate", "WARN:fenced warn"]);
+    expect(draftOut.res.healthyProviders).toEqual(["google"]);
+
+    // Non-cut ERROR turn whose buffered response repeats the streamed fenced answer.
+    const errOut = await review(
+      makeStreamedAgyReview([...tokens(fenced), { tool: 1 }], {
+        status: "ERROR",
+        error: "fixture vendor failure",
+        response: fenced,
+      }),
+      "01-agy",
+    );
+    expect(errOut.blocks).toHaveLength(1);
+    expect(claims(errOut.res)).toEqual([
+      "INSUFFICIENT_EVIDENCE:Reviewer failed after parseable JSON output: Reviewer emitted error event: fixture vendor failure",
+      "NEEDS_HUMAN:fenced human gate",
+      "WARN:fenced warn",
+    ]);
+  });
+
+  it("abandons a cut turn's unfinished BLOCK draft on terminal denial while keeping it in the transcript", async () => {
+    const adapter: HarnessAdapter = {
+      id: "agy",
+      async discover() {
+        return HarnessManifest.parse({
+          id: "agy",
+          display_name: "agy",
+          kind: "local_cli",
+          provider_family: "google",
+          capabilities: { read_files: true, review: true },
+        });
+      },
+      async doctor() {
+        return ConformanceReport.parse({
+          harness_id: "agy",
+          status: "ok",
+          enabled_intents: ["review"],
+        });
+      },
+      async *run(spec) {
+        yield* runAgyWithPermissionContinuation({
+          spec,
+          args: [],
+          input: "review",
+          speechKeys: true,
+          launch: (vendor) =>
+            (async function* () {
+              // No conversation_id -> terminal denial (cannot continue).
+              for (const frame of [
+                { event: "init", init: { model: "gemini-fixture" } },
+                {
+                  event: "step_update",
+                  step_update: { step_type: "agent_response", text_delta: blockerText },
+                },
+                {
+                  event: "step_update",
+                  step_update: {
+                    step_index: 1,
+                    step_type: "tool",
+                    state: "ACTIVE",
+                    tool_info: { name: "run_command", parameters: { CommandLine: "git log" } },
+                  },
+                },
+                {
+                  event: "step_update",
+                  step_update: {
+                    step_index: 1,
+                    step_type: "tool",
+                    state: "ERROR",
+                    tool_info: { name: "run_command", parameters: { CommandLine: "git log" } },
+                  },
+                },
+                {
+                  event: "result",
+                  result: {
+                    status: "SUCCESS",
+                    response: blockerText,
+                    denied_actions: [{ action: "command", display_name: "Bash" }],
+                  },
+                },
+              ])
+                yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
+              yield {
+                type: "completed" as const,
+                session_id: spec.session_id,
+                ts: new Date().toISOString(),
+              };
+            })(),
+        });
+      },
+    };
+    const out = await review({ adapter, providerFamily: "google" }, "01-agy");
+    // Unfinished BLOCK draft stays in the transcript for humans, never parsed as a BLOCK finding.
+    expect(out.transcript).toContain(blocker.claim);
+    expect(out.res.findings.some((f) => f.severity === "BLOCK")).toBe(false);
+    expect(out.res.findings.map((f) => f.severity)).toEqual(["INSUFFICIENT_EVIDENCE"]);
+    expect(out.res.healthyProviders).toEqual([]);
+  });
+
+  it("re-checks onBeforeDispatch admission before continuation and attributes confirmed continuation observed_model", async () => {
+    let launchCount = 0;
+    const makeAdapter = (continuationModel: string): HarnessAdapter => ({
+      id: "agy",
+      async discover() {
+        return HarnessManifest.parse({
+          id: "agy",
+          display_name: "agy",
+          kind: "local_cli",
+          provider_family: "google",
+          capabilities: { read_files: true, review: true },
+        });
+      },
+      async doctor() {
+        return ConformanceReport.parse({
+          harness_id: "agy",
+          status: "ok",
+          enabled_intents: ["review"],
+        });
+      },
+      async *run(spec) {
+        let turnIdx = 0;
+        yield* runAgyWithPermissionContinuation({
+          spec,
+          args: [],
+          input: "review",
+          speechKeys: true,
+          launch: (vendor) => {
+            launchCount += 1;
+            const current = turnIdx++;
+            return (async function* () {
+              const turnFrames =
+                current === 0
+                  ? [
+                      {
+                        event: "init",
+                        conversation_id: "conv-attr",
+                        init: { model: "gemini-initial" },
+                      },
+                      {
+                        event: "step_update",
+                        step_update: { step_type: "agent_response", text_delta: "Draft" },
+                      },
+                      {
+                        event: "step_update",
+                        step_update: {
+                          step_index: 1,
+                          step_type: "tool",
+                          state: "ACTIVE",
+                          tool_info: {
+                            name: "run_command",
+                            parameters: { CommandLine: "git log" },
+                          },
+                        },
+                      },
+                      {
+                        event: "step_update",
+                        step_update: {
+                          step_index: 1,
+                          step_type: "tool",
+                          state: "ERROR",
+                          tool_info: {
+                            name: "run_command",
+                            parameters: { CommandLine: "git log" },
+                          },
+                        },
+                      },
+                      {
+                        event: "result",
+                        result: {
+                          status: "SUCCESS",
+                          response: "Draft",
+                          denied_actions: [{ action: "command", display_name: "Bash" }],
+                        },
+                      },
+                    ]
+                  : [
+                      {
+                        event: "init",
+                        conversation_id: "conv-attr",
+                        init: { model: continuationModel },
+                      },
+                      {
+                        event: "step_update",
+                        step_update: { step_type: "agent_response", text_delta: "[]" },
+                      },
+                      { event: "result", result: { status: "SUCCESS", response: "[]" } },
+                    ];
+              for (const frame of turnFrames)
+                yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
+              yield {
+                type: "completed" as const,
+                session_id: spec.session_id,
+                ts: new Date().toISOString(),
+              };
+            })();
+          },
+        });
+      },
+    });
+
+    // Confirmed continuation updates reviewer observed_model attribution.
+    let admissions = 0;
+    const okWs = workspace();
+    const okRes = await reviewCandidate({
+      candidateLabel: "Candidate A",
+      diff,
+      ...okWs,
+      reviewers: [{ adapter: makeAdapter("gemini-continued-model"), providerFamily: "google" }],
+      onBeforeDispatch: async () => {
+        admissions += 1;
+      },
+    });
+    expect(admissions).toBe(2);
+    expect(launchCount).toBe(2);
+    expect(okRes.healthyProviders).toEqual(["google"]);
+    expect(okRes.routeProofs[0]?.observed.model_id).toBe("gemini-continued-model");
+
+    // Refused second admission prevents spawning the continuation process.
+    launchCount = 0;
+    let calls = 0;
+    const blockedWs = workspace();
+    const blockedRes = await reviewCandidate({
+      candidateLabel: "Candidate A",
+      diff,
+      ...blockedWs,
+      reviewers: [{ adapter: makeAdapter("gemini-continued-model"), providerFamily: "google" }],
+      onBeforeDispatch: async () => {
+        calls += 1;
+        if (calls > 1) throw new Error("panel quota blocked before continuation");
+      },
+    });
+    expect(calls).toBe(2);
+    expect(launchCount).toBe(1);
+    expect(blockedRes.healthyProviders).toEqual([]);
+  });
+
+  it.each(["timeout", "cancel"] as const)(
+    "excludes unfinished AGY draft BLOCK from verdict on %s while preserving exact transcript bytes",
+    async (mode) => {
+      const ac = new AbortController();
+      let releaseHang = () => {};
+      const hang = new Promise<void>((resolve) => {
+        releaseHang = resolve;
+      });
+      const adapter: HarnessAdapter = {
+        id: "agy",
+        async discover() {
+          return HarnessManifest.parse({
+            id: "agy",
+            display_name: "agy",
+            kind: "local_cli",
+            provider_family: "google",
+            capabilities: { read_files: true, review: true },
+          });
+        },
+        async doctor() {
+          return ConformanceReport.parse({
+            harness_id: "agy",
+            status: "ok",
+            enabled_intents: ["review"],
+          });
+        },
+        async *run(spec) {
+          yield* runAgyWithPermissionContinuation({
+            spec,
+            args: [],
+            input: "review",
+            speechKeys: true,
+            launch: (vendor) =>
+              (async function* () {
+                for (const frame of [
+                  {
+                    event: "init",
+                    conversation_id: "conv-hang",
+                    init: { model: "gemini-fixture" },
+                  },
+                  {
+                    event: "step_update",
+                    step_update: { step_type: "agent_response", text_delta: blockerText },
+                  },
+                  {
+                    event: "step_update",
+                    step_update: {
+                      step_index: 1,
+                      step_type: "tool",
+                      state: "ACTIVE",
+                      tool_info: { name: "run_command", parameters: { CommandLine: "git log" } },
+                    },
+                  },
+                  {
+                    event: "step_update",
+                    step_update: {
+                      step_index: 1,
+                      step_type: "tool",
+                      state: "ERROR",
+                      tool_info: { name: "run_command", parameters: { CommandLine: "git log" } },
+                    },
+                  },
+                  {
+                    event: "result",
+                    result: {
+                      status: "SUCCESS",
+                      response: blockerText,
+                      denied_actions: [{ action: "command", display_name: "Bash" }],
+                    },
+                  },
+                ]) {
+                  yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
+                }
+                // Process stays open after denied_actions until timeout/cancel fires, BEFORE abandonSpeech runs.
+                if (mode === "cancel") queueMicrotask(() => ac.abort());
+                await hang;
+              })(),
+          });
+        },
+      };
+      const ws = workspace();
+      try {
+        const res = await reviewCandidate({
+          candidateLabel: "Candidate A",
+          diff,
+          ...ws,
+          reviewers: [{ adapter, providerFamily: "google" }],
+          reviewerTimeoutMs: mode === "timeout" ? 40 : 5_000,
+          ...(mode === "cancel" ? { signal: ac.signal } : {}),
+        });
+        expect(res.healthyProviders).toEqual([]);
+        expect(res.findings.some((f) => f.severity === "BLOCK")).toBe(false);
+        expect(res.findings.map((f) => f.severity)).toEqual(["INSUFFICIENT_EVIDENCE"]);
+        const transcript = readFileSync(join(ws.artifactsDir, "01-agy", "transcript.md"), "utf8");
+        expect(transcript).toBe(blockerText);
+      } finally {
+        releaseHang();
+      }
+    },
+  );
 });

@@ -82,7 +82,7 @@ describe("agy input delivery (#653)", () => {
     },
   );
 
-  it("switches exactly at the bound", () => {
+  it("switches exactly at the bound and does not count short engine notes against the caller's inline allowance", () => {
     const dir = contextDir();
     const at = "a".repeat(AGY_INLINE_INPUT_MAX_BYTES);
     expect(
@@ -95,6 +95,19 @@ describe("agy input delivery (#653)", () => {
         sessionId: "s",
       }).kind,
     ).toBe("inline");
+    // A caller prompt right at the 128 KiB limit still fits inline even with a
+    // workspace_write/readonly engine note and unreadable file delivery.
+    const withNote = agyInputDelivery({
+      prompt: at,
+      instructions: undefined,
+      notes: ["ENGINE NOTE (workspace_write): commands leaving the sandbox are refused."],
+      dir: null,
+      unreadable: 'the profile\'s toolPermission "strict" asks before every read',
+      sessionId: "s",
+    });
+    expect(withNote.kind).toBe("inline");
+    if (withNote.kind === "inline")
+      expect(withNote.input).toContain("ENGINE NOTE (workspace_write)");
     expect(
       agyInputDelivery({
         prompt: `${at}b`,

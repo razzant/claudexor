@@ -12,7 +12,11 @@ import {
 } from "@claudexor/schema";
 import { readThreadSummary } from "@claudexor/workspace";
 import { summarizeThreadPrefix } from "./continuity-summary.js";
-import { continuitySummaryModel, resolveContinuitySummary } from "./continuity-facts.js";
+import {
+  continuitySummaryModel,
+  resolveContinuitySummary,
+  summaryRouteFacts,
+} from "./continuity-facts.js";
 import {
   buildContinuation,
   planContinuation,
@@ -643,6 +647,50 @@ describe("a family/<key> lane's continuity summary send", () => {
     ]);
   });
 
+  it("keys the default subject's member by the lane's declared route, never hiding its own limit (#121)", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+    const cooled = (route: "vendor_native" | "managed_api_key") =>
+      ({
+        ...spentOnB(["grok-4.7-high"]),
+        subject: {
+          harness: "carrier",
+          credential_route: route,
+          subject_id: null,
+          plan_label: null,
+        },
+      }) as QuotaSnapshot;
+    const send = async (
+      thread: string,
+      route: "vendor_native" | "managed_api_key",
+      lane: Parameters<typeof summaryRouteFacts>[0],
+    ) => {
+      const fixture = carrier(true);
+      const resolved = await resolveContinuitySummary({
+        ...inputs(fixture.adapter, projectRoot, thread),
+        authPreference: "api_key",
+        ...summaryRouteFacts(lane, () => [cooled(route)]),
+      });
+      return { resolved, sent: fixture.sent };
+    };
+    const lane = (authModes?: Array<"local_session" | "api_key">) =>
+      ({ authRouteEstimate: null, authModes, quotaAdmission: { profile: null } }) as never;
+    // Positive: an explicit api_key send on a lane that declares keys is not held by the session's cooldown.
+    const keyed = await send("th-keyed", "vendor_native", lane(["local_session", "api_key"]));
+    expect(keyed.resolved?.text).toBe("S");
+    expect(keyed.sent).toEqual([{ model: "family/grok-4.7", native: "grok-4.7-high" }]);
+    // Negative: the key's own cooldown refuses it; an unknown declaration or a native-only lane
+    // (where api_key names no route) keeps every route's limit.
+    for (const [thread, route, modes] of [
+      ["th-key-spent", "managed_api_key", ["local_session", "api_key"]],
+      ["th-unknown", "vendor_native", undefined],
+      ["th-native-only", "vendor_native", ["local_session"]],
+    ] as const) {
+      const refused = await send(thread, route, lane(modes && [...modes]));
+      expect(refused.resolved).toBeNull();
+      expect(refused.sent).toEqual([]);
+    }
+  });
+
   it("a native id is prepared here at the attempt's level, never sent on a caller's receipt", async () => {
     const native = carrier(true);
     await summarizeThreadPrefix({
@@ -702,5 +750,29 @@ describe("the summary send names the current attempt's model and effort (W2 item
       model: "family/grok-4.7",
       effort: "high",
     });
+  });
+});
+
+describe("continuity summary enforces singleNativeDispatch through admitCurrentProfileDispatch", () => {
+  it("sets spec.extra.singleNativeDispatch = true on the summary adapter call", async () => {
+    const seen: boolean[] = [];
+    const adapter: HarnessAdapter = {
+      ...manifestFor("agy"),
+      async *run(spec) {
+        seen.push(spec.extra["singleNativeDispatch"] === true);
+        const ts = new Date().toISOString();
+        yield {
+          type: "message",
+          session_id: spec.session_id,
+          ts,
+          text: "Summary.",
+          final: true,
+        } as never;
+        yield { type: "completed", session_id: spec.session_id, ts } as never;
+      },
+    };
+    const out = await summarizeThreadPrefix(params(adapter));
+    expect(out).toBe("Summary.");
+    expect(seen).toEqual([true]);
   });
 });
