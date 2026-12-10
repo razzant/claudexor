@@ -279,28 +279,17 @@ function* finishUnconfirmedContinuation(
     if (turn.completed) yield turn.completed;
     return;
   }
-  // A quota error on a continuation keeps BOTH the genuine rate_limit (for
-  // account quota accounting) and the saved permission_denial (so the
-  // orchestrator stops instead of rotating to a new account/conversation).
+  // A quota error, independent request-refusal or vendor failure before `init`
+  // terminates this call on its own cause instead of falling back to the earlier
+  // denial. A quota error also keeps the saved permission_denial beside the
+  // genuine rate_limit (for account quota accounting), so the orchestrator stops
+  // instead of rotating to a new account/conversation.
   if (
-    turn.rateLimited &&
+    (turn.rateLimited || turn.independentTerminal) &&
     turn.mismatch === null &&
     turn.completed?.payload?.["spawn_failed"] !== true
   ) {
-    yield annotateCut(pending.cut, pending.continuations, "rate_limited");
-    const completed =
-      sanitizeInternalAbort(turn.completed, turn.ownAborted, externallyStopped) ??
-      pending.completed;
-    if (completed) yield completed;
-    return;
-  }
-  // An independent request-refusal or vendor failure before `init` terminates
-  // this call on its own cause instead of falling back to the earlier denial.
-  if (
-    turn.independentTerminal &&
-    turn.mismatch === null &&
-    turn.completed?.payload?.["spawn_failed"] !== true
-  ) {
+    if (turn.rateLimited) yield annotateCut(pending.cut, pending.continuations, "rate_limited");
     const completed =
       sanitizeInternalAbort(turn.completed, turn.ownAborted, externallyStopped) ??
       pending.completed;
@@ -321,6 +310,31 @@ function* finishUnconfirmedContinuation(
     externallyStopped,
   );
   if (merged) yield merged;
+}
+
+function admissionRefused(
+  sessionId: string,
+  continuation: number,
+  error: unknown,
+): { status: HarnessEvent; detail: string } {
+  const detail = redactSecrets(error instanceof Error ? error.message : String(error)).slice(
+    0,
+    300,
+  );
+  return {
+    detail,
+    status: {
+      type: "status",
+      session_id: sessionId,
+      ts: nowIso(),
+      text: `agy continuation ${continuation} refused by caller admission: ${detail}`,
+      payload: {
+        code: "agy_permission_continuation_admission_refused",
+        continuation,
+        reason: detail,
+      },
+    },
+  };
 }
 
 /** Check the cut, announce a proposed continuation, then admit the actual send. */
@@ -432,22 +446,9 @@ async function* prepareContinuation(args: {
   } catch (error) {
     dispose?.();
     if (stopped()) return { reason: "stopped" };
-    const detail = redactSecrets(error instanceof Error ? error.message : String(error)).slice(
-      0,
-      300,
-    );
-    yield {
-      type: "status",
-      session_id: options.spec.session_id,
-      ts: nowIso(),
-      text: `agy continuation ${turnIndex + 1} refused by caller admission: ${detail}`,
-      payload: {
-        code: "agy_permission_continuation_admission_refused",
-        continuation: turnIndex + 1,
-        reason: detail,
-      },
-    };
-    return { reason: "admission_refused", extra: { admission_refusal: detail } };
+    const refusal = admissionRefused(options.spec.session_id, turnIndex + 1, error);
+    yield refusal.status;
+    return { reason: "admission_refused", extra: { admission_refusal: refusal.detail } };
   }
   if (stopped()) {
     dispose?.();
@@ -507,6 +508,17 @@ export async function* runAgyWithPermissionContinuation(
           priorRefused: refused,
           speechKey: options.speechKeys ? `agy-turn-${spec.session_id}-${n}` : null,
         });
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (!pending || code !== "credential_binding_changed") throw error;
+        // A continuation's pre-spawn check refused: nothing ran, the saved denial stands.
+        const refusal = admissionRefused(spec.session_id, n, error);
+        yield refusal.status;
+        yield annotateCut(pending.cut, pending.continuations, "admission_refused", {
+          admission_refusal: refusal.detail,
+        });
+        if (pending.completed) yield pending.completed;
+        return;
       } finally {
         turnDispose?.();
       }

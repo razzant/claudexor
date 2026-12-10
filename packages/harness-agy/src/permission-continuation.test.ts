@@ -2,13 +2,17 @@
  * with the actual parser and native completion per process. Each vendor
  * process replays a RECORDED agy 1.5.25 fixture (fixtures/manifest.yaml);
  * only the process launch is replaced. */
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   CONTINUITY_IDENTITY_MISMATCH_CODE,
   confirmedNativeModel,
+  defineHarnessProgram,
   observeCredentialExecution,
+  runCliHarness,
   type CredentialExecutionObserverFactory,
 } from "@claudexor/core";
 import type { HarnessEvent } from "@claudexor/schema";
@@ -1729,4 +1733,125 @@ describe("agy permission continuation (#818)", () => {
       )?.payload,
     ).toMatchObject({ unknown_fields: ["output_tokens"] });
   });
+});
+
+describe("agy continuation spawn boundary", () => {
+  it.skipIf(process.platform === "win32")(
+    "confirms the credential binding again after the launcher's native-program preparation, right before spawn",
+    async () => {
+      // A fixture program resolved to this node binary: the actual preparation
+      // (program selection and version probe) runs; no vendor, account or network.
+      const program = defineHarnessProgram({
+        id: "fixture-agy-continuation",
+        overrideEnv: "CLAUDEXOR_TEST_AGY_CONTINUATION_BIN",
+        launchers: [{ name: "fixture-agy-continuation" }],
+        installationEnv: [],
+        platforms: {},
+      });
+      const root = mkdtempSync(join(tmpdir(), "agy-continuation-spawn-"));
+      const bin = join(root, "fixture-agy-continuation");
+      symlinkSync(process.execPath, bin);
+      const scenario = async (moveDuringPreparation: boolean) => {
+        const binding = { current: true };
+        let admissions = 0;
+        let spawns = 0;
+        const launched: AgyProcessLaunch[] = [];
+        const spec = specOf(`ses-spawn-boundary-${moveDuringPreparation}`, {
+          processingAdmission: () => {
+            admissions += 1;
+          },
+        });
+        const options: AgyContinuationOptions = {
+          args: ["--output-format", "stream-json"],
+          input: "first input",
+          spec,
+          launch: (vendor) => {
+            launched.push(vendor);
+            if (launched.length === 1) {
+              // The initial turn replays the recorded cut.
+              return (async function* () {
+                for (const frame of frames(AFTER_TEXT))
+                  yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
+                yield {
+                  type: "completed" as const,
+                  session_id: vendor.spec.session_id,
+                  ts: new Date().toISOString(),
+                  payload: { exit_code: 0 },
+                };
+              })();
+            }
+            // The continuation goes through the actual run loop, as index.ts launches it.
+            const stream = runCliHarness({
+              program,
+              bin,
+              args: vendor.args,
+              input: vendor.input,
+              spec: vendor.spec,
+              parseEvent: vendor.parseEvent,
+              observeStderr: vendor.observeStderr,
+              parseStderrFailure: vendor.parseStderrFailure,
+              ...(vendor.beforeSpawn ? { beforeSpawn: vendor.beforeSpawn } : {}),
+              spawn: async function* () {
+                spawns += 1;
+                for (const frame of frames(CONTINUED))
+                  yield { type: "stdout" as const, line: JSON.stringify(frame) };
+                yield { type: "exit" as const, code: 0, signal: null };
+              },
+            });
+            return (async function* () {
+              const it = stream[Symbol.asyncIterator]();
+              // Runs the loop up to its await inside prepareNativeProgram; the
+              // continuation's admission is already behind it.
+              const first = it.next();
+              if (moveDuringPreparation) binding.current = false;
+              for (let next = await first; !next.done; next = await it.next()) yield next.value;
+            })();
+          },
+        };
+        const out: HarnessEvent[] = [];
+        for await (const event of observeCredentialExecution(
+          "agy",
+          spec,
+          runAgyWithPermissionContinuation(options),
+          () => ({ observe: () => {}, finish: () => {}, bindingCurrent: () => binding.current }),
+        ))
+          out.push(EventSchema.parse(event));
+        return { out, admissions, spawns, launched };
+      };
+      try {
+        // Control: the binding holds; the one admitted continuation spawns once.
+        const held = await scenario(false);
+        expect(held.launched[0]!.beforeSpawn).toBeUndefined();
+        expect(typeof held.launched[1]!.beforeSpawn).toBe("function");
+        expect(held.admissions).toBe(1);
+        expect(held.spawns).toBe(1);
+        expect(held.out.some((event) => event.permission_denial)).toBe(false);
+        expect(held.out.find((event) => event.final === true)?.text).toContain("DONE.");
+
+        // The binding moves while the launcher prepares: admission is not spent
+        // again, nothing is spawned, and the original denial is what remains.
+        const moved = await scenario(true);
+        expect(moved.admissions).toBe(1);
+        expect(moved.spawns).toBe(0);
+        expect(codes(moved.out)).not.toContain("native_turn_started");
+        expect(
+          moved.out.find(
+            (event) => event.payload?.["code"] === "agy_permission_continuation_admission_refused",
+          )?.payload,
+        ).toMatchObject({ continuation: 1 });
+        const refusals = moved.out.filter((event) => event.permission_denial);
+        expect(refusals).toHaveLength(1);
+        expect(refusals[0]).toMatchObject({
+          type: "error",
+          permission_denial: { permission: "command" },
+          payload: { continuations: 0, continuation_stopped: "admission_refused" },
+        });
+        expect(String(refusals[0]!.payload?.["admission_refusal"])).toContain("changed binding");
+        expect(ofType(moved.out, "completed")).toHaveLength(1);
+        expect(ofType(moved.out, "completed")[0]!.aborted).not.toBe(true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });

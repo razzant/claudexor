@@ -62,6 +62,15 @@ export function confirmedNativeModel(spec: HarnessRunSpec): string | null {
   return (spec as NativeAdmissionSpec)[CONFIRMED_NATIVE_MODEL] ?? null;
 }
 
+/** The synchronous part of {@link admitPreparedProcessing} alone, for the
+ * moment right before spawn after the caller's own async preparation: throws
+ * `credential_binding_changed` when an observed execution's binding moved.
+ * Never re-runs `processingAdmission`; a spec outside an observed execution
+ * carries no fence and passes. */
+export function assertProcessingBindingCurrent(spec: HarnessRunSpec): void {
+  assertCredentialBindingFence(spec);
+}
+
 /** Admit one native send. Inside an observed execution (an in-call
  * continuation) the execution's credential binding must still be current
  * first; `facts.confirmedModel` is what that execution's confirmed

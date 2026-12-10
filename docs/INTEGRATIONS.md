@@ -3558,7 +3558,10 @@ model, the model the confirmed conversation reported) are confirmed again before
 extra send, after the consumer has taken that continuation's status and with no further
 event before the send, together with the profile's credential binding captured at the
 call's first dispatch (a sign-in or replacement of that profile since then refuses the
-send with `credential_binding_changed` as `admission_refused`), and a dispatch admitted as the only native send
+send with `credential_binding_changed` as `admission_refused`; that binding alone is
+checked once more, synchronously, after the run loop's native-program preparation and
+immediately before spawn, without re-running `processingAdmission`; the initial dispatch
+is not fenced there), and a dispatch admitted as the only native send
 (`spec.extra.singleNativeDispatch`, set by the dispatch owner after a readiness timeout
 or for bounded `max_turns: 1` summary sends) never continues. Externally it stays one
 try: one `started`, one `completed`, an `agy_permission_denial_continued` status per

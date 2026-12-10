@@ -1,5 +1,6 @@
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { StreamEcho, nowIso } from "@claudexor/util";
+import { assertProcessingBindingCurrent } from "@claudexor/core";
 import { createAgyNativeCompletion } from "./native-completion.js";
 import { createAgyTurnParser, parseAgyUsage, refusedActionsNote } from "./parse.js";
 
@@ -10,6 +11,9 @@ export type AgyProcessLaunch = {
   parseEvent: (obj: unknown, sessionId: string) => HarnessEvent[] | null;
   observeStderr: (text: string) => void;
   parseStderrFailure: (tail: string, sessionId: string) => HarnessEvent | null;
+  /** Set only for an in-call continuation: the launcher runs it right before
+   * spawn, after its own async preparation (`runCliHarness` `beforeSpawn`). */
+  beforeSpawn?: () => void;
 };
 
 export type AgyUsage = NonNullable<HarnessEvent["usage"]>;
@@ -384,6 +388,8 @@ export async function* runAgyTurn(
     parseEvent,
     observeStderr: completion.observeStderr,
     parseStderrFailure: completion.parseStderrFailure,
+    // Admission preceded the launcher's async preparation: recheck the binding at spawn.
+    ...(isContinuation ? { beforeSpawn: () => assertProcessingBindingCurrent(spec) } : {}),
   });
 
   for await (const ev of completion.wrap(stream)) {
