@@ -2423,16 +2423,17 @@ its file is named `.env`, `credentials.json`, `*.pem` or `secrets/…`.
 
 `pr` is the one delivery that sends bytes off this machine, and the one
 content check. `packages/delivery/src/publication-scan.ts` drives the pinned
-open-source scanner Betterleaks 1.9.0 (MIT). The pin
+open-source scanner Betterleaks 1.10.1 (MIT). The pin
 (`packages/delivery/src/publication-scanner-pin.ts`, which also locates the
 executable) lists, per platform
 (darwin, linux, win32 × arm64, x64), the official release archive digest and
 the extracted binary digest. Delivery never downloads; only the explicit
 preparation step below does. The executable is, in
 order: the file named by `CLAUDEXOR_BETTERLEAKS_PATH` (the only candidate when
-set), the copy bundled beside the engine bundle under
+set; a relative name is made absolute first, and that path is both checked and
+run), the copy bundled beside the engine bundle under
 `native/betterleaks/<platform>/`, or the provisioned copy at
-`<config root>/tools/betterleaks/1.9.0/<platform>/`. Explicit and provisioned
+`<config root>/tools/betterleaks/1.10.1/<platform>/`. Explicit and provisioned
 copies must match the binary pin. A bundled copy must match it too, or be the
 release's signed copy of it: macOS signing rewrites the executable, so its
 `provenance.json` names the pinned upstream digest and records the digest of
@@ -2473,7 +2474,7 @@ apply, branch and commit are unaffected.
 `claudexor scanner prepare [--from-archive <file>]` is that step: it downloads
 the pin's official asset, or, with `--from-archive` and no network, takes an
 official archive the user already has. It is
-local: it writes only `<config root>/tools/betterleaks/1.9.0/<platform>/`, never
+local: it writes only `<config root>/tools/betterleaks/1.10.1/<platform>/`, never
 installed package files, and contacts no daemon. An engine with the same config
 root and no explicit path finds the copy through its own resolver at its next
 `pr`, with no restart or environment change; the receipt's `resolution` states
@@ -2546,7 +2547,10 @@ add over their first parent, which can re-flag content a non-first parent
 already published. An older Git rejects the option and the scan fails
 (`publication_scan_failed`), never reads as clean. The PR body
 is copied once into a private file; that copy is both scanned and handed to
-`gh`. Flags are fixed: an explicit default rule config, an empty ignore file,
+`gh`. Flags are fixed: an explicit config (the default rules, with 1.9.0's
+default path prefilter supplied so the Bun lockfile exemption 1.10 added does
+not apply; a supplied prefilter replaces only the default one, upstream
+`config/config.go` `extend`), an empty ignore file,
 `--ignore-gitleaks-allow`, `--validation=false`, `--redact=100`,
 `--exit-code 0` and a JSON report. A darwin-arm64 engine adds `--regex-engine
 stdlib` (#810): Mac runs of earlier release bytes ended both clean and
@@ -2557,23 +2561,38 @@ standard-library backend, with no new permissions; a scanner that still fails
 is a failed scan, never retried in another mode. History is read through a neutral root whose
 `.git` file points at the repository, so the outgoing worktree's
 `.gitleaksignore`/`.betterleaksignore` is not loaded; `BETTERLEAKS_*` and
-`GITLEAKS_*` environment variables are dropped. Only exit 0 with a JSON list
-is clean, and for the history and octopus passes only when Git also proves it
-delivered the whole stream. Betterleaks reports what it read: a `git log`
-killed by a signal before writing to stderr ends the stream early and the
-scanner still exits 0 with a list. Each of those passes therefore runs with
-`GIT_TRACE2_EVENT` pointed at a fresh private directory (other `GIT_TRACE2*`
-variables dropped), and `verifyGitStreamTrace` requires at least one `git log`
-process in the trace and, for every `git log` process (by trace2 session id),
-an `exit` or `atexit` record with code 0 and no `signal` record. No trace, an
-unreadable trace, no `git log`, a missing exit record, a signal or a nonzero
-code refuses with `publication_scan_failed`; the history is not re-read to
-recover. The `git ls-remote --get-url` lookup Betterleaks also runs (exit 128
-without a remote) is not part of the content stream and is ignored. Limits: a
-Git that writes no trace2 events, or a Git trace2.maxFiles setting low enough to
-stop per-process files, refuses rather than passes; the proof was exercised on
-macOS (Homebrew Git 2.53 and Apple Git 2.50, pinned darwin build), not on
-Windows Git. A finding refuses with `publication_scan_findings`; a missing or
+`GITLEAKS_*` environment variables are dropped. During its Git history scan,
+the pinned release does not activate the repository's local configuration. Each history
+pass reads through a private Git directory Betterleaks creates. It uses a
+generated config and copies available HEAD and other ref-state files, packed
+refs, refs, reflogs, reftable metadata and shallow boundaries. Linked worktree
+entries add the same ref metadata and `gitdir`/`commondir` records. A regular
+worktree `.mailmap`, if present, is copied as well. Objects stay in their
+original store and are read through an alternate. Every inherited `GIT_*`
+variable is dropped and global and system config are disabled in that Git
+process. The private view does not load local Git config, hooks or
+`info/attributes`. Only the scanner subprocess receives temp variables pointing
+inside the scan's private work folder. The same cleanup covers both after
+a timeout, subject to the operating system releasing open files.
+Claudexor never passes `--trust-local-git-config` or `--unsafe-auto-load-config`.
+That release ends with exit 1 when Git writes an error, when Git exits nonzero or
+by a signal without writing one (an out-of-memory kill), when the scan is
+interrupted, and when the repository layout cannot be isolated. The pinned
+scanner rejects repositories that declare Git's partial-clone format extension
+and does not fetch missing history objects. On exit 1 from a history scan,
+Claudexor suggests a complete clone to partial-clone users without guessing the
+cause. The scanner can still write the findings it collected, so its exit
+status, not the report, is the completeness
+proof: only exit 0 with a JSON list is clean, and a report beside a nonzero exit
+is discarded. Up to 1.9 a silently killed `git log` left exit 0, and Claudexor
+proved the stream with a `GIT_TRACE2_EVENT` trace; 1.10 drops that variable
+from Git's environment, so the trace check is retired with the upgrade rather
+than kept as a check that could only fail. Limits: the completeness proof is
+the pinned build's own Git handling, read from its source (release commit
+`39d5bdcf`, `sources/git.go`, `cmd/root.go`) and exercised with an interrupted
+`git log` on macOS, not on Windows Git. The scanner also refuses Git metadata
+that exceeds its copy budget (including 512 MiB total or 100,000 entries).
+A finding refuses with `publication_scan_findings`; a missing or
 unpinned binary with `publication_scan_unavailable`; a nonzero exit, timeout,
 missing, empty, non-list or malformed report with `publication_scan_failed`.
 The delivery receipt carries `publicationRefusal` (code, detail, and for

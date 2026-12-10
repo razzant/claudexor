@@ -63,8 +63,10 @@ What Claudexor already does, so you can calibrate reports:
   pushed, `pr` delivery scans the outgoing commits (merges and messages
   included), the branch name and the PR title and body with the pinned
   Betterleaks scanner and refuses on a finding, an unavailable scanner or a
-  failed scan, including a Git history read that Git's own trace does not
-  prove complete. Betterleaks skips some binary, archive and lockfile content.
+  failed scan, including a history read the pinned scanner reports as incomplete
+  (a nonzero exit). Some Git layouts require a complete clone; see the
+  publication scanner limits in `docs/ARCHITECTURE.md`. Betterleaks skips some
+  binary, archive and lockfile content.
 - No telemetry, analytics or crash reports (README Privacy). Configured model/
   harness routes send outbound traffic; Web/Search follows run policy (`auto`),
   Browser needs opt-in, and enabled SSH streams may reconnect automatically.

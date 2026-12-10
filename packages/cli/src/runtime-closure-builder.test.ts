@@ -236,7 +236,7 @@ describe("build-runtime-closure", () => {
         join(dir, "provenance.json"),
         JSON.stringify({
           name: "betterleaks",
-          version: "1.9.0",
+          version: "1.10.1",
           platform: key,
           license: "MIT",
           upstreamBinarySha256: BETTERLEAKS_RELEASES[key]!.binarySha256,
