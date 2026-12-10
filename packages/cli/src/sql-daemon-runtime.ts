@@ -131,8 +131,7 @@ export function createSqlDaemonExecutors(
   const models = createModelServices({
     ...options.models,
     unusable: graph.accounts.unusable,
-    substitutions: graph.accounts.substitutions,
-    refusals: graph.accounts.refusals,
+    observations: graph.accounts.observations,
     capabilities: graph.accounts.capabilities,
     lastService: graph.accounts.services,
     commands: graph.commands,

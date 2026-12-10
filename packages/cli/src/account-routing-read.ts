@@ -9,6 +9,7 @@ export type RoutingEvidenceRead = {
 /** The opt-in queries, newest first: an engine that predates a query rejects
  * it with 400, so each step drops the newest one. */
 const ROUTING_EVIDENCE_PATHS = [
+  "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true",
   "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true",
   "/accounts/routing-evidence?includeCapabilities=true",
   "/accounts/routing-evidence",
@@ -76,6 +77,16 @@ export function routingEvidenceLines(
       (mark) =>
         `recent refusal · ${model(mark.requested_model)} · observed ${mark.observed_at}, expires ${mark.expires_at}`,
     ),
+    ...live(mine(evidence.overloads ?? [])).map(
+      (mark) =>
+        `recent ${mark.cause} · ${mark.requested_model} · observed ${mark.observed_at}, expires ${mark.expires_at}`,
+    ),
+    ...(evidence.duplicateIdentities ?? [])
+      .filter((dup) => dup.harness_id === harnessId && dup.profile_ids.includes(profileId))
+      .map(
+        (dup) =>
+          `shared account identity · ${dup.profile_ids.filter((id) => id !== profileId).join(", ")}`,
+      ),
     ...mine(evidence.lastService).map(
       (service) => `last served · ${model(service.requested_model)} · ${service.observed_at}`,
     ),

@@ -73,7 +73,7 @@ async function generate() {
   const unmutated = () => false;
   const credentials = new daemon.CredentialGeneration(unmutated);
   const unusable = new daemon.CredentialUnusableLedger(clock, unmutated, credentials);
-  const refusals = new daemon.PreProgressRefusalLedger(clock, unmutated, credentials);
+  const observations = new daemon.AccountObservationLedger(clock, unmutated, credentials);
 
   /** One failed native try, observed as a dispatched run observes it. */
   const refusedTry = (profile, model, frames) => {
@@ -112,7 +112,7 @@ async function generate() {
   now = minutesAgo(40);
   refusedTry(spare, "claude-sonnet-4-5-20250929", modelNotFound);
   now = minutesAgo(30);
-  refusals.record({ harness_id: "claude", profile_id: "work", requested_model: null });
+  observations.recordRefusal({ harness_id: "claude", profile_id: "work", requested_model: null });
   now = minutesAgo(12);
   refusedTry(work, "claude-opus-5-5", modelNotFound);
   now = minutesAgo(5);
@@ -131,7 +131,7 @@ async function generate() {
     () => ({ read: () => emptyQuota }),
     {
       unusable,
-      refusals,
+      observations,
       services: {
         latest: () => [
           {

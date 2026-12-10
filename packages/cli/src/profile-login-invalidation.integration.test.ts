@@ -44,8 +44,7 @@ import { SqlSetupLifecycleSlot } from "./sql-setup-lifecycle.js";
 
 // The daemon store graph's evidence the setup lifecycle invalidates.
 const accounts = createAccountEvidence();
-const { unusable: credentialUnusableLedger, substitutions: modelSubstitutionLedger } = accounts;
-const preProgressRefusalLedger = accounts.refusals;
+const { unusable: credentialUnusableLedger, observations: accountObservationLedger } = accounts;
 
 const vendor = vi.hoisted(() => {
   const dir = `${(process.env.TMPDIR ?? "/tmp").replace(/\/+$/, "")}/claudexor-363-lifecycle-${process.pid}`;
@@ -346,8 +345,12 @@ const permitted = (daemon: Daemon) => () => {
 };
 
 function seedObservations(): number {
-  preProgressRefusalLedger.noteCredentialChange();
-  preProgressRefusalLedger.record({ harness_id: "cursor", profile_id: "a", requested_model: "m" });
+  accountObservationLedger.noteCredentialChange();
+  accountObservationLedger.recordRefusal({
+    harness_id: "cursor",
+    profile_id: "a",
+    requested_model: "m",
+  });
   credentialUnusableLedger.record({
     harness_id: "cursor",
     profile_id: "a",
@@ -358,13 +361,17 @@ function seedObservations(): number {
     observed_at: new Date().toISOString(),
     expires_at: new Date(Date.now() + 60_000).toISOString(),
   });
-  modelSubstitutionLedger.record({ harness_id: "cursor", profile_id: "a", requested_model: "m" });
-  return preProgressRefusalLedger.generation("cursor", "a");
+  accountObservationLedger.recordSubstitution({
+    harness_id: "cursor",
+    profile_id: "a",
+    requested_model: "m",
+  });
+  return accountObservationLedger.generation("cursor", "a");
 }
 const observationsVoid = () => {
-  expect(preProgressRefusalLedger.live()).toEqual([]);
+  expect(accountObservationLedger.liveRefusals()).toEqual([]);
   expect(credentialUnusableLedger.live()).toEqual([]);
-  expect(modelSubstitutionLedger.live()).toEqual([]);
+  expect(accountObservationLedger.liveSubstitutions()).toEqual([]);
 };
 
 describe("profiles login as a daemon setup job: credential-mutation window over real processes (#363)", () => {
@@ -410,7 +417,7 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
       expect(daemon.bumps).toEqual(["cursor", "cursor"]);
       expect(credentialMutationWindowOpen("cursor")).toBe(false);
       observationsVoid();
-      expect(preProgressRefusalLedger.generation("cursor", "a")).toBeGreaterThan(boundBefore);
+      expect(accountObservationLedger.generation("cursor", "a")).toBeGreaterThan(boundBefore);
       // After the window: the new store is read and reused as usual.
       const calls = statusCalls();
       expect(await cursor.probeCredentialProfile!(profile)).toMatchObject({
@@ -435,7 +442,7 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
       expect(mid).toMatchObject({ availability: "available" });
       expect(statusCalls()).toBe(before + 2);
       // No ledger accepts an observation about the credential in flux.
-      expect(Number.isNaN(preProgressRefusalLedger.generation("cursor", "a"))).toBe(true);
+      expect(Number.isNaN(accountObservationLedger.generation("cursor", "a"))).toBe(true);
       seedObservations();
       observationsVoid();
 
@@ -443,7 +450,7 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
       expect(await login).toBe(0);
       expect(daemon.bumps).toEqual(["cursor", "cursor"]);
       expect(credentialMutationWindowOpen("cursor")).toBe(false);
-      expect(Number.isNaN(preProgressRefusalLedger.generation("cursor", "a"))).toBe(false);
+      expect(Number.isNaN(accountObservationLedger.generation("cursor", "a"))).toBe(false);
     });
   });
 

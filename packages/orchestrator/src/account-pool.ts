@@ -13,7 +13,10 @@ import type {
 import { quotaConstraintAppliesToModel } from "@claudexor/budget";
 import { profileQuotaBlock } from "./credential-cooldown.js";
 import { limitSubjectRoute, profileHeadroomBreach } from "./credential-profile-rotation.js";
-import { liveRefusalMarks } from "./pre-progress-refusal.js";
+import {
+  liveSoftObservationMarks,
+  type SoftObservationRecord,
+} from "./account-observations-ordering.js";
 import { quotaRefusalBasis, quotaRefusalResetsAt } from "./quota-refusal-scope.js";
 
 /**
@@ -128,6 +131,10 @@ export function rankAccountPool(args: {
   headroomThreshold: number;
   model?: string | null;
   requestKind?: QuotaRequestKind;
+  /** Live unified soft observations (refusals, substitutions, server failures). */
+  observations?: readonly SoftObservationRecord[];
+  /** Known profile_id -> verified full accountFingerprint map for alias sharing. */
+  fingerprints?: ReadonlyMap<string, string>;
   /** Live model-substitution observations; only this harness and model apply. */
   substitutions?: readonly ModelSubstitutionObservation[];
   /** Live pre-progress refusal observations; only this harness and model apply. */
@@ -137,14 +144,15 @@ export function rankAccountPool(args: {
   noteQuotaBlock?: (cause: "quota" | "unavailable") => void;
 }): PoolCandidate[] {
   const now = Date.now();
-  const markedAt = liveRefusalMarks(args.refusals ?? [], args.harnessId, args.model, now);
-  for (const obs of args.substitutions ?? []) {
-    if (obs.harness_id !== args.harnessId || obs.requested_model !== args.model) continue;
-    const observed = Date.parse(obs.observed_at);
-    const expires = Date.parse(obs.expires_at);
-    if (!Number.isFinite(observed) || !Number.isFinite(expires) || expires <= now) continue;
-    markedAt.set(obs.profile_id, Math.max(observed, markedAt.get(obs.profile_id) ?? observed));
-  }
+  const marks = liveSoftObservationMarks({
+    observations: args.observations,
+    refusals: args.refusals,
+    substitutions: args.substitutions,
+    harnessId: args.harnessId,
+    model: args.model,
+    now,
+    fingerprints: args.fingerprints,
+  });
   const candidates: PoolCandidate[] = [];
   for (const profile of accountPoolRows(args.registry, args.harnessId)) {
     if (args.excludedProfileIds?.has(profile.profile_id)) continue;
@@ -215,12 +223,16 @@ export function rankAccountPool(args: {
     verdict.kind === "fresh_headroom" ? 0 : verdict.kind === "unknown" ? 1 : 2;
   // Exhausted rows keep their place at the end whatever their mark says.
   const orderOf = (candidate: PoolCandidate): number =>
-    candidate.verdict.kind === "exhausted" ? 2 : markedAt.has(candidate.profile.profile_id) ? 1 : 0;
+    candidate.verdict.kind === "exhausted"
+      ? 2
+      : marks.isMarked(candidate.profile.profile_id)
+        ? 1
+        : 0;
   return candidates.sort((a, b) => {
     const byOrder = orderOf(a) - orderOf(b);
     if (byOrder !== 0) return byOrder;
     if (orderOf(a) === 1) {
-      const byAge = markedAt.get(a.profile.profile_id)! - markedAt.get(b.profile.profile_id)!;
+      const byAge = marks.markedAt(a.profile.profile_id)! - marks.markedAt(b.profile.profile_id)!;
       if (byAge !== 0) return byAge;
     }
     const byRank = rankOf(a.verdict) - rankOf(b.verdict);

@@ -179,24 +179,3 @@ export function preProgressRefusalSubject(
     current: unchanged,
   };
 }
-
-/**
- * The latest live mark per account for this harness and requested model — the
- * instant the pool orders a demoted row by (oldest mark first).
- */
-export function liveRefusalMarks(
-  refusals: readonly PreProgressRefusalObservation[],
-  harnessId: string,
-  model: string | null | undefined,
-  now: number,
-): Map<string, number> {
-  const marks = new Map<string, number>();
-  for (const obs of refusals) {
-    if (obs.harness_id !== harnessId || obs.requested_model !== (model ?? null)) continue;
-    const observed = Date.parse(obs.observed_at);
-    const expires = Date.parse(obs.expires_at);
-    if (!Number.isFinite(observed) || !Number.isFinite(expires) || expires <= now) continue;
-    marks.set(obs.profile_id, Math.max(observed, marks.get(obs.profile_id) ?? observed));
-  }
-  return marks;
-}

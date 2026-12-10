@@ -42,13 +42,16 @@ reuse a dated positive login probe. Accounts Refresh checks the login physically
 
 Auto selection uses each account’s physical or dated catalog. It prefers a listed model,
 then an advisory miss, then an account with a soft observation for the model (a
-live refusal, or a served-model substitution unless it is the preferred account),
+live refusal, a live overload or server-error observation, or a served-model
+substitution unless it is the preferred account),
 then a capability-marked one: a soft observation may belong to one request, a
-mark is the account's own. A
+mark is the account's own. Profiles sharing a verified `accountFingerprint` share
+soft observations. A
 preference applies within those groups, so a listed alternative wins over an
 unlisted or marked preferred account; a pin stays exact. One exception keeps history on its
 account: when a message's native continuation is bound to the preferred account
-and that account has neither a capability row nor a live refusal for the model,
+and that account has neither a capability row nor a live refusal or overload/server-error
+observation for the model,
 it stays first even when its catalog does not list the model (catalogs can lag).
 A marked account remains usable as a last fallback. Catalog acquisition failure
 does not become an advisory miss.
@@ -116,14 +119,23 @@ with the engine diagnostic and typed vendor code. A second refusal leaves the
 first account with its observation only. The second account's own evidence
 determines its place in selection.
 
-Server failures (5xx), stream errors without an HTTP status, uncertain delivery,
-failures after generation started and pinned operations enter neither channel;
-a pinned recognized refusal is returned typed without a mark or retry signal.
+Server failures (5xx) and stream errors without an HTTP status never enter the
+capability-mark or quota channels; on an Auto raw-model text operation they
+record a bounded ordering-only observation in `AccountObservationLedger` (TTL =
+clamped vendor `retry-after` up to 15 minutes, or 15 minutes when undated;
+cleared immediately on matching service), attach `problem.context.failure`
+(`cause`, `scope`, `generation`, optional `retryAfterMs` parsed from HTTP and
+nested SSE `error.headers`, and `otherCleanAccountsAvailable`), and never create
+a `QuotaRegistry` cooldown. Uncertain delivery, failures after generation
+started (for capability marks) and pinned operations record no soft mark; a
+pinned recognized capability refusal is returned typed without a mark or retry
+signal.
 
 Read these fields from `problem.context`:
 
 | Field | Meaning |
 | --- | --- |
+| `failure` | Adapter- and engine-owned typed classification: `{ cause, scope, generation, retryAfterMs?, otherCleanAccountsAvailable? }` |
 | `generationStarted` | `false` for these refusals |
 | `retryOnOtherAccount` | Whether one separate auto operation may try an eligible alternative with no mark, no live refusal and no live served-model substitution |
 | `retryBlockedBy` | `native_continuation` when history continuation bound to the refusing account withholds the signal; absent otherwise |
@@ -225,7 +237,11 @@ engine.
 | `capabilities[].state` | `provisional`, `confirmed`, `probe_due`, or `probing` |
 
 Live pre-progress refusals stay in `refusals[]`, as before; they are ordering
-evidence, not capability marks.
+evidence, not capability marks. Requesting `includeObservations=true` on
+`GET /v2/accounts/routing-evidence` additively includes `overloads[]` (live
+overload/server-error ordering observations) and `duplicateIdentities[]`
+(enabled registered profiles sharing a verified `accountFingerprint`, disclosed
+without auto-disabling).
 
 `MODEL_CAPABILITY_TTL_MS` is four hours. After expiry one concurrent auto
 operation may own the account's probe. A probing account sorts after every

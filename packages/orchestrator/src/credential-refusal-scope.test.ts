@@ -12,7 +12,7 @@ import type {
   QuotaSnapshot,
 } from "@claudexor/schema";
 import { CredentialUnusableLedger } from "../../daemon/src/credential-unusable-ledger.js";
-import { PreProgressRefusalLedger } from "../../daemon/src/pre-progress-refusal-ledger.js";
+import { AccountObservationLedger } from "../../daemon/src/account-observation-ledger.js";
 import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import {
   withClaudeApiFailureParser,
@@ -847,22 +847,23 @@ describe("a refusal only the parser's prose fallback calls org-wide (#609)", () 
 describe("the real Orchestrator's account path (#609)", () => {
   function evidence() {
     const unusable = new CredentialUnusableLedger(undefined, () => false);
-    const refusals = new PreProgressRefusalLedger(undefined, () => false);
+    const observations = new AccountObservationLedger(undefined, () => false);
     return {
       unusable,
-      refusals,
+      refusals: { live: () => observations.liveRefusals() },
       deps: {
         credentialObserverFactory: (subject: Parameters<typeof unusable.bind>[0]) =>
           createCredentialExecutionObserver(unusable, unusable.bind(subject)),
         credentialUnusable: () => unusable.live(),
         credentialEvidence: unusable,
         preProgressRefusals: {
-          live: () => refusals.live(),
+          live: () => observations.liveRefusals(),
           generation: (harnessId: string, profileId: string) =>
-            refusals.generation(harnessId, profileId),
-          record: (value: Parameters<typeof refusals.record>[0]) => refusals.record(value),
+            observations.generation(harnessId, profileId),
+          record: (value: Parameters<typeof observations.recordRefusal>[0]) =>
+            observations.recordRefusal(value),
           clear: (harnessId: string, profileId: string, model: string | null) =>
-            refusals.clear(harnessId, profileId, model),
+            observations.clearServed(harnessId, profileId, model),
           services: null,
         },
       },

@@ -9,7 +9,7 @@ import {
   runCapture,
 } from "@claudexor/core";
 import {
-  PreProgressRefusalLedger,
+  AccountObservationLedger,
   createAccountEvidence,
   type QuotaRegistry,
 } from "@claudexor/daemon";
@@ -197,7 +197,7 @@ function withTwoAccountPool<T>(fn: () => Promise<T>): Promise<T> {
 
 async function run(
   lane: Lane,
-  ledger: PreProgressRefusalLedger,
+  ledger: AccountObservationLedger,
   behavior: Record<string, Behavior>,
   pin?: string,
   afterStart?: AfterStart,
@@ -210,7 +210,12 @@ async function run(
   const res = await new Orchestrator({
     registry: new Map([["stub", stubAdapter(lane, spawns, behavior, unpinned, afterStart)]]),
     reviewers: [],
-    preProgressRefusals: ledger,
+    preProgressRefusals: {
+      live: () => ledger.liveRefusals(),
+      generation: (h, p) => ledger.generation(h, p),
+      record: (v) => ledger.recordRefusal(v),
+      clear: (h, p, m) => ledger.clearServed(h, p, m),
+    },
   }).run({
     repoRoot: repo,
     prompt: lane === "ask" ? "2+2?" : "do it",
@@ -234,13 +239,13 @@ async function run(
   };
 }
 
-const marks = (ledger: PreProgressRefusalLedger) =>
-  ledger.live().map((o) => [o.harness_id, o.profile_id, o.requested_model]);
+const marks = (ledger: AccountObservationLedger) =>
+  ledger.liveRefusals().map((o) => [o.harness_id, o.profile_id, o.requested_model]);
 
 // The daemon's real invalidation owner (control-API profile mutations and the
 // login/logout lifecycle) clears the store graph's evidence it is handed.
 const accounts = createAccountEvidence();
-const preProgressRefusalLedger = accounts.refusals;
+const preProgressRefusalLedger = accounts.observations;
 const noQuota = () => ({ noteCredentialChange() {} }) as unknown as QuotaRegistry;
 const mutateAccountA = () =>
   bustCredentialStatusCaches(noQuota, accounts, { harnessId: "stub", profileId: "a" });
@@ -279,7 +284,7 @@ for (const lane of ["ask", "agent"] as const) {
     () => {
       it("demotes the refusing account on the next unpinned run; a served try clears it", async () => {
         await withTwoAccountPool(async () => {
-          const ledger = new PreProgressRefusalLedger();
+          const ledger = new AccountObservationLedger();
           const aRefuses = { a: "refuse_after_start", b: "serve" } as const;
           // Run 1: the no-evidence tie picks `a`; it refuses right after the
           // session starts, the structural rotation serves the run on `b`.
@@ -309,7 +314,7 @@ for (const lane of ["ask", "agent"] as const) {
 
       it("stays quiet on the ordinary path and for failures that are not the account refusing", async () => {
         await withTwoAccountPool(async () => {
-          const ledger = new PreProgressRefusalLedger();
+          const ledger = new AccountObservationLedger();
           // Ordinary success records nothing.
           expect((await run(lane, ledger, { a: "serve" })).spawns).toEqual(["a"]);
           expect(marks(ledger)).toEqual([]);
@@ -414,7 +419,7 @@ for (const lane of ["ask", "agent"] as const) {
 
       it("a try the paid budget stops after progress served its account; before progress it proves nothing", async () => {
         await withTwoAccountPool(async () => {
-          const ledger = new PreProgressRefusalLedger();
+          const ledger = new AccountObservationLedger();
           await run(lane, ledger, { a: "refuse_after_start", b: "serve" });
           expect(marks(ledger)).toEqual([["stub", "a", null]]);
           // A processed paid budget the stream's own spend exceeds mid-try.
@@ -447,7 +452,7 @@ for (const lane of ["ask", "agent"] as const) {
 
       it("every spawn, rotated or not, carries the engine's pin fact to the adapter", async () => {
         await withTwoAccountPool(async () => {
-          const ledger = new PreProgressRefusalLedger();
+          const ledger = new AccountObservationLedger();
           // The pool's pick and the rotation target are unpinned choices: an
           // adapter may start either on a bounded last positive status answer.
           const rotated = await run(lane, ledger, { a: "refuse_after_start", b: "serve" });

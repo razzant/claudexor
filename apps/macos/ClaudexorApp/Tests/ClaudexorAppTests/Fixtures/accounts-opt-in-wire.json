@@ -33,6 +33,15 @@
             "enum": ["true", "false"],
             "schemaRef": null,
             "description": "Add the registered rows' live model-scoped credential refusals (credentialUnusable[]): dated evidence for one model that never changes the account's status. Omitted or false preserves the earlier response shape for strict clients."
+          },
+          {
+            "name": "includeObservations",
+            "location": "query",
+            "required": false,
+            "repeatable": false,
+            "enum": ["true", "false"],
+            "schemaRef": null,
+            "description": "Add live soft overload/server-error ordering observations (overloads[]) and duplicate verified provider account identities (duplicateIdentities[]). Omitted or false preserves the earlier response shape for strict clients."
           }
         ],
         "responseSchema": "ControlAccountRoutingEvidenceResponse",

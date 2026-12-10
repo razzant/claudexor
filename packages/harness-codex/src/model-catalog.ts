@@ -85,7 +85,7 @@ export function authenticatedProblem(
   auth: CodexModelAuth,
   now: number,
 ) {
-  const problem = providerProblem(response.status, body, response.headers);
+  const problem = providerProblem(response.status, body, response.headers, now);
   return response.status === 401 && (auth.expiresAt === null || auth.expiresAt <= now)
     ? new CodexModelError(
         "auth_refresh_failed",

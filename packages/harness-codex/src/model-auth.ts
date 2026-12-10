@@ -34,6 +34,13 @@ export interface CodexModelAuthDeps {
 // every caller rereads its managed file after its turn in the queue.
 const refreshes = new Map<string, Promise<void>>();
 
+/** Stable non-secret identity hash of one ChatGPT account + user principal. */
+export function computeCodexAccountFingerprint(accountId: string, principal: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify(["codex", accountId, principal]))
+    .digest("hex");
+}
+
 function claims(token: unknown): Record<string, unknown> | null {
   if (typeof token !== "string") return null;
   try {
@@ -123,11 +130,7 @@ async function readAuth(
       .digest("hex"),
     accessToken,
     accountId,
-    accountFingerprint: principal
-      ? createHash("sha256")
-          .update(JSON.stringify(["codex", accountId, principal]))
-          .digest("hex")
-      : null,
+    accountFingerprint: principal ? computeCodexAccountFingerprint(accountId, principal) : null,
     capabilityFingerprint: createHash("sha256")
       .update(
         JSON.stringify([

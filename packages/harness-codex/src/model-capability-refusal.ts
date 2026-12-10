@@ -67,6 +67,7 @@ export function codexCapabilityRefusal(
       retryOnOtherAccount: false,
       capabilityKind: kind,
       capabilityEvidence: explicit ? "provider_code" : "provider_text",
+      failure: { cause: "capability", scope: "model", generation: "not_started" },
       // Keep recognized explanations for the requested model. A recognized
       // code alone does not make the provider's free-form message public.
       providerReason:

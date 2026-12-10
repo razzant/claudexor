@@ -21,8 +21,7 @@ import { invalidateStatusProjections } from "./status-projection-cache.js";
 // One evidence graph for this file, injected the way the daemon injects its store's graph.
 const accounts = createAccountEvidence();
 const credentialUnusableLedger = accounts.unusable;
-const preProgressRefusalLedger = accounts.refusals;
-const modelSubstitutionLedger = accounts.substitutions;
+const accountObservationLedger = accounts.observations;
 
 const gatewayMock = vi.hoisted(() => ({
   statuses: [] as unknown[],
@@ -1144,15 +1143,17 @@ describe("A7 per-subject unusable-ledger clearing on control-API credential muta
       profile_id: profileId,
       requested_model: "model-a",
     });
-    modelSubstitutionLedger.noteCredentialChange();
+    accountObservationLedger.noteCredentialChange();
     registerConfigDirProfile({ harnessId: "codex", profileId: "work" });
-    modelSubstitutionLedger.record(substituted("work"));
-    modelSubstitutionLedger.record(substituted("other"));
+    accountObservationLedger.recordSubstitution(substituted("work"));
+    accountObservationLedger.recordSubstitution(substituted("other"));
     const svc = services();
     await svc.updateCredentialProfile({ harnessId: "codex", profileId: "work", enabled: false });
-    expect(modelSubstitutionLedger.live().map((o) => o.profile_id)).toEqual(["other"]);
+    expect(accountObservationLedger.liveSubstitutions().map((o) => o.profile_id)).toEqual([
+      "other",
+    ]);
     bustGlobalCredentialStatusCaches(() => ({ noteCredentialChange }) as never, accounts);
-    expect(modelSubstitutionLedger.live()).toEqual([]);
+    expect(accountObservationLedger.liveSubstitutions()).toEqual([]);
   });
 
   it("an oauth_token row's secret_ref names it to the refusal and substitution ledgers too (#363)", async () => {
@@ -1171,29 +1172,30 @@ describe("A7 per-subject unusable-ledger clearing on control-API credential muta
         },
       ],
     }));
-    preProgressRefusalLedger.noteCredentialChange();
-    modelSubstitutionLedger.noteCredentialChange();
+    accountObservationLedger.noteCredentialChange();
     const mark = (profileId: string) => ({
       harness_id: "claude",
       profile_id: profileId,
       requested_model: "m",
     });
-    preProgressRefusalLedger.record(mark("oauth"));
-    preProgressRefusalLedger.record(mark("other"));
-    modelSubstitutionLedger.record(mark("oauth"));
-    modelSubstitutionLedger.record(mark("other"));
-    const bound = preProgressRefusalLedger.generation("claude", "oauth");
-    const sibling = preProgressRefusalLedger.generation("claude", "other");
+    accountObservationLedger.recordRefusal(mark("oauth"));
+    accountObservationLedger.recordRefusal(mark("other"));
+    accountObservationLedger.recordSubstitution(mark("oauth"));
+    accountObservationLedger.recordSubstitution(mark("other"));
+    const bound = accountObservationLedger.generation("claude", "oauth");
+    const sibling = accountObservationLedger.generation("claude", "other");
     const svc = services();
     await svc.setSecret({ name: "claude_oauth:oauth", value: "rotated-token" });
     // The subscription row the secret IS: its marks are void and a try bound
     // to the old token can neither record nor clear one about the new token.
-    expect(preProgressRefusalLedger.live().map((o) => o.profile_id)).toEqual(["other"]);
-    expect(modelSubstitutionLedger.live().map((o) => o.profile_id)).toEqual(["other"]);
-    expect(preProgressRefusalLedger.generation("claude", "oauth")).not.toBe(bound);
-    expect(preProgressRefusalLedger.generation("claude", "other")).toBe(sibling);
+    expect(accountObservationLedger.liveRefusals().map((o) => o.profile_id)).toEqual(["other"]);
+    expect(accountObservationLedger.liveSubstitutions().map((o) => o.profile_id)).toEqual([
+      "other",
+    ]);
+    expect(accountObservationLedger.generation("claude", "oauth")).not.toBe(bound);
+    expect(accountObservationLedger.generation("claude", "other")).toBe(sibling);
     await svc.deleteSecret("claude_oauth:oauth");
-    expect(preProgressRefusalLedger.generation("claude", "oauth")).not.toBe(bound);
+    expect(accountObservationLedger.generation("claude", "oauth")).not.toBe(bound);
   });
 
   it("deleteSecret clears the referencing profile's subject too", async () => {

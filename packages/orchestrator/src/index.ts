@@ -15,11 +15,23 @@ export {
   resolveCredentialProfile,
   type VendorQuotaObservations,
 } from "./credential-profiles.js";
-export { selectFromAccountPool } from "./account-pool.js";
+export { selectFromAccountPool, accountPoolRows } from "./account-pool.js";
+export {
+  BOUND_YIELD_OBSERVATION_KINDS,
+  liveSoftObservationMarks,
+  type SoftObservationKind,
+  type SoftObservationMarks,
+  type SoftObservationRecord,
+} from "./account-observations-ordering.js";
 export { resolveAccountForRun, type AccountPoolCause } from "./account-resolution.js";
 export * from "./credential-execution.js";
 export * from "./account-evidence.js";
 export { profileQuotaBlock } from "./credential-cooldown.js";
+export {
+  limitSubjectRoute,
+  profileHeadroomBreach,
+  staticRotationCandidates,
+} from "./credential-profile-rotation.js";
 export { type RunScopeCustodian, runScopeFacts } from "./runScope.js";
 
 export { resolveCandidateHarnessIds } from "./route-admission.js";

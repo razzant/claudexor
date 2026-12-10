@@ -16,6 +16,7 @@ import type {
   QuotaSnapshot,
 } from "@claudexor/schema";
 import { accountPoolRows, selectFromAccountPool, type LastServiceReader } from "./account-pool.js";
+import type { SoftObservationRecord } from "./account-observations-ordering.js";
 import { poolExhaustionCandidates, refuseUnavailableAskRows } from "./account-admission-refusal.js";
 import {
   credentialProfilePolicyProblem,
@@ -100,13 +101,10 @@ export interface AccountResolutionContext {
    * refused at the readiness composition point, never re-discovered by
    * spending an attempt. */
   unusable: readonly CredentialUnusableObservation[];
-  /** Live model-substitution observations, passed by model operations only.
-   * They order the unbound pool choice below; a pin and a usable bound
-   * account are resolved before them and never consult them. */
+  /** Unified soft observations (refusals, substitutions, server failures) + alias fingerprints. */
+  observations?: readonly SoftObservationRecord[];
+  fingerprints?: ReadonlyMap<string, string>;
   substitutions?: readonly ModelSubstitutionObservation[];
-  /** Live pre-progress refusal observations (#363): they order the unbound
-   * pool choice exactly like substitutions and never reach a pin or a usable
-   * bound account. */
   refusals?: readonly PreProgressRefusalObservation[];
   /** Durable last-served facts: only the final tie-break among unknown-headroom rows. */
   lastService?: LastServiceReader | null;
@@ -480,6 +478,8 @@ export async function resolveAccountForRun(
       headroomThreshold: policy.headroom_threshold,
       requestKind: ctx.requestKind,
       model,
+      observations: ctx.observations,
+      fingerprints: ctx.fingerprints,
       substitutions: ctx.substitutions,
       refusals: ctx.refusals,
       lastService: ctx.lastService,

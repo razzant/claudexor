@@ -298,7 +298,7 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
     firstServices.serve(a, "M", producer("run-2"));
     firstServices.serve(a, "M", producer("run-2")); // the same try twice is one fact
     expect(order(firstServices, "M", [a, b])).toEqual({ b: 1, a: 2 });
-    first.graph.accounts.refusals.record({
+    first.graph.accounts.observations.recordRefusal({
       harness_id: "fake",
       profile_id: "a",
       requested_model: "M",
@@ -324,7 +324,7 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
       },
     ]);
     // Refusal marks are bounded process memory: a restart forgets them, the order survives.
-    expect(second.graph.accounts.refusals.live()).toEqual([]);
+    expect(second.graph.accounts.observations.liveRefusals()).toEqual([]);
     services.serve(b, "M", producer("run-3"));
     expect(order(services, "M", [a, b])).toEqual({ a: 2, b: 3 });
   });
@@ -375,13 +375,13 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
     evidence.unusable.clearDefaultSubjects(); // no default rows exist: nothing to delete
     expect(order(services, "M", [a, b])).toEqual({ b: 2 });
     // An Enabled toggle keeps the binding: the generation moves, its facts stay.
-    for (const ledger of [evidence.unusable, evidence.refusals]) {
+    for (const ledger of [evidence.unusable, evidence.observations]) {
       const before = evidence.credentials.generation("fake", "b");
       ledger.clearSubject("fake", "b", true);
       expect(evidence.credentials.generation("fake", "b")).toBeGreaterThan(before);
       expect(order(services, "M", [a, b])).toEqual({ b: 2 });
     }
-    evidence.refusals.noteCredentialChange();
+    evidence.observations.noteCredentialChange();
     expect(order(services, "M", [a, b])).toEqual({});
   });
 
@@ -411,7 +411,7 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
     expect(warnings).toEqual([expect.stringContaining("account service evidence clear failed")]);
     // Disclosed residual: the stale preference stays until the next clear removes it.
     expect(order(evidence.services!, "M", [a])).toEqual({ a: 1 });
-    evidence.refusals.clearSubject("fake", "a");
+    evidence.observations.clearSubject("fake", "a");
     expect(order(evidence.services!, "M", [a])).toEqual({});
   });
 
@@ -432,18 +432,22 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
     const evidence = f.graph.accounts;
     const a = profile("a");
     evidence.services!.serve(a, "M", producer("run-1"));
-    evidence.refusals.record({ harness_id: "fake", profile_id: "a", requested_model: "M" });
+    evidence.observations.recordRefusal({
+      harness_id: "fake",
+      profile_id: "a",
+      requested_model: "M",
+    });
     f.store.transaction(() =>
       setGlobalGenerationInTx(f.store, createPartition(f.store, "global").pid),
     );
     f.graph.rebindGlobal();
     expect(f.graph.accounts).toBe(evidence);
-    expect(evidence.refusals.live()).toHaveLength(1);
+    expect(evidence.observations.liveRefusals()).toHaveLength(1);
     expect(order(evidence.services!, "M", [a])).toEqual({ a: 1 });
     expect(Number.isFinite(evidence.credentials.generation("fake", "a"))).toBe(true);
     await f.close();
     // A late outcome of a run from the closed graph binds to nothing.
     expect(Number.isNaN(evidence.credentials.generation("fake", "a"))).toBe(true);
-    expect(() => evidence.refusals.noteCredentialChange()).not.toThrow();
+    expect(() => evidence.observations.noteCredentialChange()).not.toThrow();
   });
 });

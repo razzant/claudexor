@@ -373,7 +373,7 @@ export function createCodexImageFacet(
           } catch {
             /* HTTP status remains evidence when the bounded error body is unavailable. */
           }
-          const problem = providerProblem(response.status, error, response.headers);
+          const problem = providerProblem(response.status, error, response.headers, now());
           // The image family has its own window. Expose the typed family so a
           // caller can tell an image_gen refusal from text quota; the caller's
           // text routing never ingests it (see cli model-services).

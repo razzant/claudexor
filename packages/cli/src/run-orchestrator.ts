@@ -33,12 +33,12 @@ type OrchestratorDeps = ConstructorParameters<typeof Orchestrator>[0];
 function refusalMemory(
   accounts: AccountEvidence,
 ): NonNullable<OrchestratorDeps["preProgressRefusals"]> {
-  const { refusals } = accounts;
+  const { observations } = accounts;
   return {
-    live: () => refusals.live(),
-    generation: (harnessId, profileId) => refusals.generation(harnessId, profileId),
-    record: (value) => refusals.record(value),
-    clear: (harnessId, profileId, model) => refusals.clear(harnessId, profileId, model),
+    live: () => observations.liveRefusals(),
+    generation: (harnessId, profileId) => observations.generation(harnessId, profileId),
+    record: (value) => observations.recordRefusal(value),
+    clear: (harnessId, profileId, model) => observations.clearServed(harnessId, profileId, model),
     services: accounts.services,
   };
 }

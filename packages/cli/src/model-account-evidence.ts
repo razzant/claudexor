@@ -55,7 +55,26 @@ export function bindModelAccountEvidence(args: {
           : {}),
       };
       const context = args.authenticationOnly ? {} : (problem?.context ?? {});
-      if (typeof context.resetsAt === "string" || typeof context.retryAfterMs === "number") {
+      const failure =
+        context.failure && typeof context.failure === "object" && !Array.isArray(context.failure)
+          ? (context.failure as Record<string, unknown>)
+          : null;
+      const failureCause = typeof failure?.cause === "string" ? failure.cause : null;
+      // Provider overloads and 5xx server failures carry pacing delays, never spent windows.
+      const isServerFailure =
+        failureCause === "overload" ||
+        failureCause === "server_error" ||
+        (failureCause === null && problem?.code === "provider_failed");
+      const isQuotaOrRateLimit =
+        failureCause === "quota" ||
+        failureCause === "rate_limit" ||
+        (failureCause === null &&
+          (problem?.code === "subscription_window_exhausted" || problem?.code === "rate_limited"));
+      if (
+        !isServerFailure &&
+        (typeof context.resetsAt === "string" ||
+          (isQuotaOrRateLimit && typeof context.retryAfterMs === "number"))
+      ) {
         event.rate_limit = {
           applies_to_request_kinds: ["text"],
           resets_at: typeof context.resetsAt === "string" ? context.resetsAt : null,
