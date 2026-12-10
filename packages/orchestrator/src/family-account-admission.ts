@@ -199,8 +199,9 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
   model: string | null;
   defaultRoute: "local_session" | "api_key" | null;
   /** The send's resolved auth preference and the modes its manifest declares:
-   * they name the default subject's route when `defaultRoute` cannot (#121). */
-  authPreference?: AuthPreference | null;
+   * they name the default subject's route when `defaultRoute` cannot (#121). A
+   * function is read on each account, as that account's send would resolve it. */
+  authPreference?: AuthPreference | null | (() => AuthPreference | null);
   declared?: DeclaredAuthModes;
   admission: () => A;
   admit: (profile: CredentialProfile) => Promise<void>;
@@ -222,7 +223,12 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
       const block = args.seam?.memberBlock(args.harnessId, args.defaultRoute, args.declared);
       const blocked =
         isModelFamilySelector(args.model) && member && !isModelFamilySelector(member)
-          ? block?.(profile, member, { authPreference: args.authPreference })
+          ? block?.(profile, member, {
+              authPreference:
+                typeof args.authPreference === "function"
+                  ? args.authPreference()
+                  : args.authPreference,
+            })
           : null;
       if (!blocked) return prepared;
       tried.push({ profile, blocker: blocked });

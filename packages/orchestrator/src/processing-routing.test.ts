@@ -522,3 +522,77 @@ describe("a profile-less family member is judged on the route its explicit prefe
     else await expect(prepare).rejects.toThrow(/the default credentials \(agy\) cannot send/);
   });
 });
+
+describe("a lane's catalog is read on the source its send's preference names", () => {
+  const budget = { kind: "finite" as const, maxUsd: 1 };
+  /** A Cursor-shaped catalog: an explicit subscription reads the session's own
+   * list; any other preference reads the API key's list (harness-cursor's rule
+   * for a lane whose key is present), which lacks this family. */
+  const catalogs = { subscription: ["x-high"], key: ["x-low"] };
+  const adapter = () => ({
+    id: "cursor",
+    prepareProcessing: vi.fn(async (spec: HarnessProcessingSpec) => {
+      const source = spec.authPreference === "subscription" ? "subscription" : "key";
+      const member = catalogs[source].find((id) => id.endsWith(`-${spec.effort}`));
+      if (!member)
+        throw new ModelFamilyUnresolvedError(`the ${source} catalog lists no "${spec.model}"`);
+      return {
+        ...prepared("standard", "unknown"),
+        model: member,
+        receipt: { ...prepared("standard", "unknown").receipt, submittedNative: member },
+      };
+    }),
+  });
+  // [case, run preference, harness preference, admission, the send's preference]
+  const cases = [
+    [
+      "the harness setting under an unset run preference",
+      undefined,
+      "subscription",
+      {},
+      "subscription",
+    ],
+    ["the harness setting under a thread turn's auto", "auto", "subscription", {}, "subscription"],
+    [
+      "the run's explicit choice over the harness setting",
+      "api_key",
+      "subscription",
+      {},
+      "api_key",
+    ],
+    [
+      "a verified native pin over the run's key",
+      "api_key",
+      null,
+      { pinnedNative: true },
+      "subscription",
+    ],
+    [
+      "the pool key a profileless admission chose",
+      undefined,
+      "subscription",
+      { route: "managed_api_key" },
+      "api_key",
+    ],
+  ] as const;
+
+  it.each(cases)("%s", async (_name, run, harness, admission, sent) => {
+    const route = {
+      adapter: adapter(),
+      quotaAdmission: { model: "family/x", profile: null, route: "vendor_native", ...admission },
+      authRouteEstimate: "local_session",
+      settings: null,
+    } as unknown as RoutedAdapter;
+    const config = GlobalConfig.parse(
+      harness ? { harnesses: { cursor: { auth_preference: harness } } } : {},
+    );
+    const input = { repoRoot: "/fixture", effort: "high", authPreference: run } as RunInput;
+    await prepareRoutedProcessing([route], input, "/f", config, budget, undefined, "allowed");
+    const read = route.adapter.prepareProcessing as ReturnType<typeof adapter>["prepareProcessing"];
+    expect(read.mock.calls.map(([spec]) => spec.authPreference)).toEqual([sent]);
+    // The member is the one the send's own catalog lists, or none when that list lacks it.
+    expect(route.processing?.receipt.submittedNative).toBe(
+      sent === "subscription" ? "x-high" : undefined,
+    );
+  });
+});

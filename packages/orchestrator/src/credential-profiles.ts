@@ -329,6 +329,52 @@ export function effectiveAuthPreference(
   );
 }
 
+/** The auth preference a lane's send carries, the one rule for the send and
+ * for every read made for it (its catalog, its family member's quota): a
+ * profileless lane its admission put on the pool API key sends `api_key`, one
+ * pinned to its verified native session `subscription`; else the run's, the
+ * harness's, then the routing preference (`effectiveAuthPreference`). */
+export function laneSendAuthPreference(
+  lane: { forcedApiKeyRoute: boolean; pinnedNative: boolean },
+  run: AuthPreference | undefined,
+  config:
+    | {
+        harnesses?: Record<string, { auth_preference?: AuthPreference | null } | undefined>;
+        routing?: { auth_preference?: AuthPreference | null };
+      }
+    | undefined,
+  harnessId: string,
+): AuthPreference {
+  if (lane.forcedApiKeyRoute) return "api_key";
+  return effectiveAuthPreference(
+    lane.pinnedNative ? "subscription" : run,
+    config?.harnesses?.[harnessId]?.auth_preference,
+    config?.routing?.auth_preference,
+  );
+}
+
+/** `laneSendAuthPreference` for a lane whose send names its admitted model. */
+export function admittedLaneAuthPreference(
+  admission: {
+    profile: CredentialProfile | null;
+    route: "vendor_native" | "managed_api_key" | null;
+    pinnedNative?: true;
+  },
+  run: AuthPreference | undefined,
+  config: Parameters<typeof laneSendAuthPreference>[2],
+  harnessId: string,
+): AuthPreference {
+  return laneSendAuthPreference(
+    {
+      forcedApiKeyRoute: admission.profile === null && admission.route === "managed_api_key",
+      pinnedNative: admission.profile === null && admission.pinnedNative === true,
+    },
+    run,
+    config,
+    harnessId,
+  );
+}
+
 /**
  * INV-135 at the engine boundary: a cached vendor session resumes ONLY under
  * exactly the profile it was recorded with (null-default equality included) —

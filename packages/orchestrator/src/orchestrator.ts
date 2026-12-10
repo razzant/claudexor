@@ -44,6 +44,7 @@ import {
 } from "./readonlyTerminals.js";
 import {
   effectiveAuthPreference,
+  laneSendAuthPreference,
   observeNativeSessionEvent,
   resumeSessionForProfile,
 } from "./credential-profiles.js";
@@ -1086,15 +1087,12 @@ export class Orchestrator {
         : this.credentials.poolApiKeyRoute(input, harnessId));
     const pinned = profile === null && quotaAdmission?.pinnedNative === true;
     return {
-      // "auto" at ANY level falls through (thread turns send the thread default
-      // "auto" as a per-run value; it must not shadow a configured preference).
-      auth_preference: forcedApiKeyRoute
-        ? "api_key"
-        : effectiveAuthPreference(
-            pinned ? "subscription" : input.authPreference,
-            cfg?.harnesses?.[harnessId]?.auth_preference,
-            cfg?.routing?.auth_preference,
-          ),
+      auth_preference: laneSendAuthPreference(
+        { forcedApiKeyRoute, pinnedNative: pinned },
+        input.authPreference,
+        cfg,
+        harnessId,
+      ),
       resume_session_id: resumeSessionForProfile(input.resumeSessions?.[harnessId], profile),
       credential_profile: profile,
     };
@@ -2098,7 +2096,8 @@ export class Orchestrator {
       Partial<Pick<HarnessRunSpec, "model_hint" | "effort_hint">>,
     processingAdmission?: import("@claudexor/core").ProcessingAdmission,
     physicalDispatchStarted?: () => void,
-    /** An Ask's withheld-$0 mode and pin: its summary send is priced like the lane's own. */
+    /** The lane's route (Agent, Plan, Ask): its withheld-$0 mode, pin, route estimate and
+     * declared modes, so the summary send is prepared, judged and priced like the lane's own. */
     route?: Parameters<typeof summaryRouteFacts>[0],
   ): Promise<{ pointerLine: string | null } | null> {
     const ctx = runInput.threadContinuity;
@@ -2322,6 +2321,7 @@ export class Orchestrator {
           capturedProcessing,
           processingAdmission,
           () => ledger.markPhysicalDispatchStarted(processingLease.lease.lease_id),
+          routed,
         )
       : null;
     const artifactRelativeDir = routed.browserRequirement.effective
@@ -5656,6 +5656,7 @@ export class Orchestrator {
               this.harnessSpecKnobs(contract, knobs, args.intent),
               processingAdmission,
               physicalDispatchStarted,
+              routed,
             )
           : null;
         const spec = HarnessRunSpec.parse({
