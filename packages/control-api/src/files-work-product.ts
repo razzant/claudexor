@@ -7,14 +7,24 @@ import { artifactReadFault } from "./run-artifact-read.js";
 import type { DaemonRunRecord } from "./run-record.js";
 import { projectionRead } from "./projection-context.js";
 
-/** Exact immutable result, shared by apply, display, and artifact streaming. */
+/** Exact immutable result for callers that need the full manifest. */
 export function readFilesWorkProduct(record: Pick<DaemonRunRecord, "runDir">, maxBytes?: number) {
-  return projectionRead(record.runDir ?? "", `files-work-product:${maxBytes ?? "all"}`, () =>
-    readFilesWorkProductRaw(record, maxBytes),
-  );
+  return projectionRead(record.runDir ?? "", `files-work-product:${maxBytes ?? "all"}`, () => {
+    const verified = readVerifiedFilesManifest(record, maxBytes);
+    return (
+      verified && {
+        ...verified,
+        manifest: WorkspaceFilesManifest.parse(JSON.parse(verified.text)),
+      }
+    );
+  });
 }
 
-function readFilesWorkProductRaw(record: Pick<DaemonRunRecord, "runDir">, maxBytes?: number) {
+/** Read the manifest under the current WorkProduct authority and verify its UTF-8 text. */
+export function readVerifiedFilesManifest(
+  record: Pick<DaemonRunRecord, "runDir">,
+  maxBytes?: number,
+) {
   if (!record.runDir) return null;
   const runDir = record.runDir;
   // A record that is there but cannot be read is refused typed (#535 R14 O3).
@@ -40,8 +50,8 @@ function readFilesWorkProductRaw(record: Pick<DaemonRunRecord, "runDir">, maxByt
   const workProduct = WorkProduct.parse(parseYaml(workProductText));
   if (workProduct.kind !== "files") return null;
   const manifestPath = workProduct.files.manifest;
-  const manifestSha256 = workProduct.meta.manifest_sha256;
-  if (typeof manifestPath !== "string" || typeof manifestSha256 !== "string")
+  const declaredDigest = workProduct.meta.manifest_sha256;
+  if (typeof manifestPath !== "string" || typeof declaredDigest !== "string")
     throw new Error("Files work product has no immutable manifest reference");
   const text = projectionRead<string | null>(
     runDir,
@@ -49,13 +59,9 @@ function readFilesWorkProductRaw(record: Pick<DaemonRunRecord, "runDir">, maxByt
     () => read(manifestPath),
   );
   if (text === null) throw new Error("Files work product manifest is unavailable");
-  if (sha256(text) !== manifestSha256) throw new Error("Files manifest digest mismatch");
-  return {
-    workProduct,
-    manifest: WorkspaceFilesManifest.parse(JSON.parse(text)),
-    manifestPath,
-    manifestSha256,
-    artifactRoot: record.runDir,
-    text,
-  };
+  const manifestSha256 = sha256(text);
+  if (manifestSha256 !== declaredDigest) throw new Error("Files manifest digest mismatch");
+  // The bulk worker retains this key. A string sliced from the parsed YAML can
+  // keep the whole WorkProduct text alive; keep the freshly computed digest.
+  return { workProduct, manifestPath, manifestSha256, artifactRoot: runDir, text };
 }
