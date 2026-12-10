@@ -1,5 +1,14 @@
 # @claudexor/gateway
 
+## 6.6.5
+
+### Patch Changes
+
+- Updated dependencies [230baf4]
+- Updated dependencies [d85defd]
+  - @claudexor/schema@6.6.5
+  - @claudexor/core@6.6.5
+
 ## 6.6.4
 
 ### Patch Changes
