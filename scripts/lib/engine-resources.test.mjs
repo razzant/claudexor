@@ -26,7 +26,7 @@ afterEach(() => {
 /** Stand-in for scripts/provision-betterleaks.mjs: logs its argv; `--stage`
  * writes a scanner answering `version` with `version`, and
  * `--refresh-provenance` logs how many signatures each staged copy carries. */
-function provisionerStub(log, { fail = false, version = "1.9.0" } = {}) {
+function provisionerStub(log, { fail = false, version = "1.10.1" } = {}) {
   return `import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const args = process.argv.slice(2);

@@ -96,12 +96,12 @@ describe("release SPDX SBOM", () => {
             (pkg: any) => pkg.name === `Betterleaks publication scanner (${key})`,
           ),
         ).toMatchObject({
-          versionInfo: "1.9.0",
+          versionInfo: "1.10.1",
           licenseDeclared: "MIT",
-          downloadLocation: `https://github.com/betterleaks/betterleaks/releases/download/v1.9.0/${BETTERLEAKS_RELEASES[key]!.asset}`,
+          downloadLocation: `https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/${BETTERLEAKS_RELEASES[key]!.asset}`,
           externalRefs: [
             expect.objectContaining({
-              referenceLocator: "pkg:github/betterleaks/betterleaks@v1.9.0",
+              referenceLocator: "pkg:github/betterleaks/betterleaks@v1.10.1",
             }),
           ],
         });
@@ -221,7 +221,7 @@ describe("remote runtime SPDX SBOM", () => {
           (pkg: any) => pkg.name === `Betterleaks publication scanner (${target})`,
         );
         expect(scanner).toMatchObject({
-          versionInfo: "1.9.0",
+          versionInfo: "1.10.1",
           licenseDeclared: "MIT",
           checksums: [
             { algorithm: "SHA256", checksumValue: BETTERLEAKS_RELEASES[target]!.binarySha256 },
@@ -301,10 +301,10 @@ function appFixture(packagedBrowserVersion = browserVersion) {
       join(resources, "native/betterleaks", key, "provenance.json"),
       JSON.stringify({
         name: "betterleaks",
-        version: "1.9.0",
+        version: "1.10.1",
         platform: key,
         license: "MIT",
-        source: `https://github.com/betterleaks/betterleaks/releases/download/v1.9.0/${release.asset}`,
+        source: `https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/${release.asset}`,
         archiveSha256: release.archiveSha256,
         upstreamBinarySha256: release.binarySha256,
         bundledSha256: createHash("sha256")

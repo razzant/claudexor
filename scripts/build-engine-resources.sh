@@ -149,11 +149,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
   fi
   if node "$REPO_ROOT/scripts/provision-betterleaks.mjs" "${BETTERLEAKS_ARGS[@]}"; then
     HOST_SCANNER="$RESOURCES/native/betterleaks/darwin-$(uname -m | sed 's/x86_64/x64/')/betterleaks"
-    if ! "$HOST_SCANNER" version | grep -Eq '^1\.9\.0$'; then
+    if ! "$HOST_SCANNER" version | grep -Eq '^1\.10\.1$'; then
       echo "ERROR: bundled publication scanner failed its offline version probe" >&2
       exit 1
     fi
-    echo "    bundled publication scanner (Betterleaks 1.9.0, darwin-arm64 + darwin-x64)"
+    echo "    bundled publication scanner (Betterleaks 1.10.1, darwin-arm64 + darwin-x64)"
   elif [ "${CLAUDEXOR_REQUIRE_BETTERLEAKS:-0}" = "1" ]; then
     echo "ERROR: candidate build requires the pinned publication scanner" >&2
     exit 1

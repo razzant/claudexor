@@ -18,7 +18,6 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
-  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -66,13 +65,58 @@ const FLAGS = [
 // #810: Mac runs of earlier release bytes were killed in default RE2 mode; its Wasm JIT is a plausible, unproven cause.
 if (platform() === "darwin" && arch() === "arm64") FLAGS.push("--regex-engine", "stdlib");
 
+/** The path prefilter Betterleaks 1.9.0 applied by default. 1.10 adds Bun
+ * lockfiles to its default; a nonempty prefilter in the scan config replaces
+ * only that default prefilter (upstream `config/config.go` `extend`, release
+ * commit 39d5bdcf) while the default rules and the global finding filter are
+ * still inherited, so publication keeps the path coverage it had before. */
+const PRIOR_PATH_PREFILTER = [
+  String.raw`gitleaks\.toml`,
+  String.raw`(?i)\.(?:bmp|gif|jpe?g|png|svg|tiff?)$`,
+  String.raw`(?i)\.(?:eot|[ot]tf|woff2?)$`,
+  String.raw`(?i)\.(?:docx?|xlsx?|pdf|bin|socket|vsidx|v2|suo|wsuo|dll|pdb|exe|gltf)$`,
+  String.raw`go\.(?:mod|sum|work(?:\.sum)?)$`,
+  String.raw`(?:^|/)vendor/modules\.txt$`,
+  String.raw`(?:^|/)vendor/(?:github\.com|golang\.org/x|google\.golang\.org|gopkg\.in|istio\.io|k8s\.io|sigs\.k8s\.io)(?:/.*)?$`,
+  String.raw`(?:^|/)gradlew(?:\.bat)?$`,
+  String.raw`(?:^|/)gradle\.lockfile$`,
+  String.raw`(?:^|/)mvnw(?:\.cmd)?$`,
+  String.raw`(?:^|/)\.mvn/wrapper/MavenWrapperDownloader\.java$`,
+  String.raw`(?:^|/)node_modules(?:/.*)?$`,
+  String.raw`(?:^|/)(?:deno\.lock|npm-shrinkwrap\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$`,
+  String.raw`(?:^|/)bower_components(?:/.*)?$`,
+  String.raw`(?:^|/)(?:angular|bootstrap|jquery(?:-?ui)?|plotly|swagger-?ui)[a-zA-Z0-9.-]*(?:\.min)?\.js(?:\.map)?$`,
+  String.raw`(?:^|/)javascript\.json$`,
+  String.raw`(?:^|/)(?:Pipfile|poetry)\.lock$`,
+  String.raw`(?i)(?:^|/)(?:v?env|virtualenv)/lib(?:64)?(?:/.*)?$`,
+  String.raw`(?i)(?:^|/)(?:lib(?:64)?/python[23](?:\.\d{1,2})+|python/[23](?:\.\d{1,2})+/lib(?:64)?)(?:/.*)?$`,
+  String.raw`(?i)(?:^|/)[a-z0-9_.]+-[0-9.]+\.dist-info(?:/.+)?$`,
+  String.raw`(?:^|/)vendor/(?:bundle|ruby)(?:/.*?)?$`,
+  String.raw`\.gem$`,
+  String.raw`verification-metadata\.xml`,
+  String.raw`Database.refactorlog`,
+  String.raw`(?:^|/)\.git$`,
+];
+
+/** The one scanner config: the pinned build's default rules under the prior
+ * path prefilter. */
+export const PUBLICATION_SCANNER_CONFIG =
+  "prefilter = '''\nmatchesAny(attributes[\"path\"], [\n" +
+  PRIOR_PATH_PREFILTER.map((pattern) => "  `" + pattern + "`").join(",\n") +
+  "\n])\n'''\n\n[extend]\nuseDefault = true\n";
+
+/** Expert-facing remedy without echoing the scanner's output or assuming the cause. */
+const COMPLETE_CLONE_HINT = "; if the repository is a partial clone, use a complete clone";
+
 /** What every scanner run of one publication shares: the pinned binary, its
- * flags (explicit config and empty ignore file), environment, bound and
- * private work directory. */
+ * flags (explicit config and empty ignore file), environment (`scannerEnv`
+ * adds the private temp directory, for scanner runs only), bound and private
+ * work directory. */
 interface ScanContext {
   scanner: string;
   common: (report: string) => string[];
   env: NodeJS.ProcessEnv;
+  scannerEnv: NodeJS.ProcessEnv;
   timeoutMs: number;
   work: string;
 }
@@ -88,7 +132,13 @@ type Report = { ok: true; findings: Record<string, unknown>[] } | { ok: false; r
  * again over their first parent. The subject cannot reconfigure the scanner:
  * the default rule set is explicit, inline allow comments are ignored,
  * Betterleaks environment overrides are dropped, history is read through a
- * neutral root, and live validation is off.
+ * neutral root, and live validation is off. The pinned Betterleaks (1.10+)
+ * runs Git against its own private Git directory, never the repository's local
+ * configuration, hooks or `info/attributes`; `--trust-local-git-config` is
+ * never passed. That release also ends with a nonzero exit when Git fails,
+ * dies without saying why, or the scan is interrupted, so the scanner's exit
+ * status is the completeness proof: only exit 0 with a well-formed report
+ * counts, and a report written beside a nonzero exit is discarded.
  */
 export async function scanPublication(input: {
   scanner: string;
@@ -114,10 +164,16 @@ async function scanWith(
   const work = mkdtempSync(join(tmpdir(), "claudexor-publication-scan-"));
   try {
     const config = join(work, "betterleaks.toml");
-    writeFileSync(config, "[extend]\nuseDefault = true\n", { mode: 0o600 });
+    writeFileSync(config, PUBLICATION_SCANNER_CONFIG, { mode: 0o600 });
     const ignore = join(work, "empty.ignore");
     writeFileSync(ignore, "", { mode: 0o600 });
     const env = scannerEnv(input.env ?? process.env);
+    // Betterleaks builds its private Git directory (copied refs, reflogs,
+    // shallow list, linked worktrees' HEAD and refs, an alternates entry)
+    // under the OS temp directory. Scanner runs get one inside this work folder,
+    // so the `finally` below removes it after success, failure and timeout alike.
+    const scannerTemp = join(work, "scanner-tmp");
+    mkdirSync(scannerTemp, { mode: 0o700 });
     const gitDir = await absoluteGitDir(input.repoRoot, env);
     if (!gitDir)
       return { status: "failed", reason: "the repository's Git directory is unreadable" };
@@ -127,11 +183,18 @@ async function scanWith(
     const flags = ["--config", config, "--gitleaks-ignore-path", ignore, ...FLAGS];
     const common = (report: string) => [...flags, "--report-path", report];
     const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const ctx: ScanContext = { scanner: input.scanner, common, env, timeoutMs, work };
+    const ctx: ScanContext = {
+      scanner: input.scanner,
+      common,
+      env,
+      scannerEnv: withTempDir(env, scannerTemp),
+      timeoutMs,
+      work,
+    };
     const shown = (locations: readonly string[], name: string) =>
       shownLocations(locations, (items) => scanTexts(ctx, items, name));
     const range = input.logOpts.split(/\s+/).filter(Boolean);
-    const history = await runGitReport(
+    const history = await runReport(
       ctx,
       ["git", neutral, "--log-opts", ["--diff-merges=remerge", ...range].join(" ")],
       "history.json",
@@ -149,7 +212,7 @@ async function scanWith(
     const octopus = octopusList.split("\n").filter((sha) => /^[0-9a-f]{40,64}$/.test(sha));
     const octopusOpts = `--diff-merges=first-parent --no-walk=unsorted ${octopus.join(" ")}`;
     const octopusScan: Report = octopus.length
-      ? await runGitReport(ctx, ["git", neutral, "--log-opts", octopusOpts], "octopus.json")
+      ? await runReport(ctx, ["git", neutral, "--log-opts", octopusOpts], "octopus.json")
       : { ok: true, findings: [] };
     if (!octopusScan.ok)
       return { status: "failed", reason: `octopus merge scan ${octopusScan.reason}` };
@@ -200,7 +263,8 @@ async function scanWith(
       findings: findings.map((finding) => ({ ...finding, location: show(finding.location) })),
     };
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    // A scanner's Git child may briefly hold a file open after a timeout.
+    rmSync(work, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 }
 
@@ -225,6 +289,19 @@ function scannerEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   // The neutral root's index is never used; keep Git from refreshing it.
   env["GIT_OPTIONAL_LOCKS"] = "0";
   return env;
+}
+
+/** `env` with every variable Go's `os.TempDir` reads (TMPDIR on Unix; TMP,
+ * then TEMP on Windows) naming `dir`. Other spellings of those names are
+ * dropped so Windows sees exactly one of each. */
+function withTempDir(env: NodeJS.ProcessEnv, dir: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env))
+    if (!/^(TMPDIR|TMP|TEMP)$/i.test(key)) out[key] = value;
+  out["TMPDIR"] = dir;
+  out["TMP"] = dir;
+  out["TEMP"] = dir;
+  return out;
 }
 
 /** `git log` over the outgoing range into a private file (never truncated);
@@ -441,116 +518,20 @@ function present(path: string): boolean {
   }
 }
 
-/**
- * A git-mode scan whose history stream is proven complete. Betterleaks pipes
- * `git log -p`, and when that process dies by a signal without writing to
- * stderr the scanner still exits 0 with an empty report. Every Git process the
- * scanner starts inherits `GIT_TRACE2_EVENT` pointing at a private directory,
- * where Git itself records start, command name, signal and exit; the scan only
- * counts when that trace proves every `git log` finished with code 0.
- */
-async function runGitReport(ctx: ScanContext, target: string[], report: string): Promise<Report> {
-  const traceDir = mkdtempSync(join(ctx.work, "git-trace-"));
-  const traced: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(ctx.env))
-    if (!/^GIT_TRACE2/i.test(key)) traced[key] = value;
-  traced["GIT_TRACE2_EVENT"] = traceDir;
-  const result = await runReport(ctx, target, report, traced);
-  if (!result.ok) return result;
-  const stream = verifyGitStreamTrace(traceDir);
-  return stream.ok
-    ? result
-    : { ok: false, reason: `did not read the complete Git history (${stream.reason})` };
-}
-
-/**
- * Judge a Git trace2 event directory written by the processes of one scan:
- * at least one `git log` ran, and every `git log` has an exit record with code
- * 0 and no signal record. Other Git commands (the scanner's remote lookup
- * legitimately exits non-zero without a remote) are not judged. A missing or
- * unreadable trace fails.
- */
-export function verifyGitStreamTrace(dir: string): { ok: true } | { ok: false; reason: string } {
-  let files: string[];
-  try {
-    files = readdirSync(dir).map((name) => join(dir, name));
-  } catch {
-    return { ok: false, reason: "the Git trace is unreadable" };
-  }
-  const processes = new Map<
-    string,
-    { name: string | null; argv: string[] | null; exits: number[]; signals: number }
-  >();
-  for (const file of files) {
-    let text: string;
-    try {
-      text = readFileSync(file, "utf8");
-    } catch {
-      return { ok: false, reason: "the Git trace is unreadable" };
-    }
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      let event: Record<string, unknown>;
-      try {
-        event = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue; // a process killed while writing leaves a torn line; its exit is missing too
-      }
-      const sid = typeof event["sid"] === "string" ? event["sid"] : null;
-      if (!sid) continue;
-      const record = processes.get(sid) ?? { name: null, argv: null, exits: [], signals: 0 };
-      processes.set(sid, record);
-      const kind = event["event"];
-      if (kind === "cmd_name" && typeof event["name"] === "string") record.name = event["name"];
-      else if (kind === "start" && Array.isArray(event["argv"]))
-        record.argv = event["argv"].map(String);
-      else if ((kind === "exit" || kind === "atexit") && typeof event["code"] === "number")
-        record.exits.push(event["code"]);
-      else if (kind === "signal") record.signals += 1;
-    }
-  }
-  const logs = [...processes.values()].filter(
-    (record) => (record.name ?? gitSubcommand(record.argv)) === "log",
-  );
-  if (logs.length === 0) return { ok: false, reason: "no git log process was recorded" };
-  for (const log of logs) {
-    if (log.signals > 0) return { ok: false, reason: "git log ended by a signal" };
-    if (log.exits.length === 0) return { ok: false, reason: "git log has no exit record" };
-    const failed = log.exits.find((code) => code !== 0);
-    if (failed !== undefined) return { ok: false, reason: `git log exited ${failed}` };
-  }
-  return { ok: true };
-}
-
-/** The Git subcommand in a recorded argv (`git [-C dir] [-c k=v] <command> …`). */
-function gitSubcommand(argv: string[] | null): string | null {
-  if (!argv) return null;
-  for (let index = 1; index < argv.length; index++) {
-    const arg = argv[index]!;
-    if (arg === "-C" || arg === "-c") {
-      index += 1;
-      continue;
-    }
-    if (!arg.startsWith("-")) return arg;
-  }
-  return null;
-}
-
-/** One scanner run writing `report` (a name in the work directory). */
-async function runReport(
-  ctx: ScanContext,
-  target: string[],
-  name: string,
-  env = ctx.env,
-): Promise<Report> {
+/** One scanner run writing `report` (a name in the work directory). Betterleaks
+ * writes the findings it collected even from a partial scan before exiting 1,
+ * so the report is read only after exit 0. */
+async function runReport(ctx: ScanContext, target: string[], name: string): Promise<Report> {
   const report = join(ctx.work, name);
   const args = [...target, ...ctx.common(report)];
-  const result = await run(ctx.scanner, args, ctx.work, env, ctx.timeoutMs);
+  const result = await run(ctx.scanner, args, ctx.work, ctx.scannerEnv, ctx.timeoutMs);
   if (result.timedOut) return { ok: false, reason: "timed out" };
   if (result.code !== 0)
     return {
       ok: false,
-      reason: `exited ${result.code ?? "by signal"} (the report is not trusted)`,
+      reason:
+        `exited ${result.code ?? "by signal"} (the report is not trusted)` +
+        (target[0] === "git" && result.code === 1 ? COMPLETE_CLONE_HINT : ""),
     };
   let parsed: unknown;
   try {

@@ -28,7 +28,7 @@ import { dispatchOpsCommand } from "./ops-commands.js";
 import { scannerCommand, type ScannerCommandOptions } from "./scanner-command.js";
 
 const HOST_KEY = `${process.platform}-${process.arch}`;
-const SCANNER = "#!/bin/sh\necho 1.9.0\n";
+const SCANNER = "#!/bin/sh\necho 1.10.1\n";
 const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 const roots: string[] = [];
@@ -103,7 +103,7 @@ describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () =>
       ok: true,
       status: "prepared",
       concurrent: false,
-      version: "1.9.0",
+      version: "1.10.1",
       platform: HOST_KEY,
       configRoot: f.configRoot,
       path: f.binary,
@@ -122,7 +122,7 @@ describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () =>
     const f = fixture();
     expect(await f.prepare(false)).toBe(0);
     expect(stderr).toContain(`Reading ${f.archive}`);
-    expect(stdout).toContain(`Prepared Betterleaks 1.9.0 (${HOST_KEY}) at ${f.binary}`);
+    expect(stdout).toContain(`Prepared Betterleaks 1.10.1 (${HOST_KEY}) at ${f.binary}`);
     expect(stdout).toContain("no restart is needed");
   });
 
@@ -138,7 +138,7 @@ describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () =>
     });
     expect(code).toBe(0);
     expect(urls).toEqual([
-      `https://github.com/betterleaks/betterleaks/releases/download/v1.9.0/${f.release.asset}`,
+      `https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/${f.release.asset}`,
     ]);
     expect(stderr).toContain(`Downloading ${urls[0]}`);
   });

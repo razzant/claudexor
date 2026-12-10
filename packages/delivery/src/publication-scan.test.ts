@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -12,13 +12,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   describeFindings,
+  PUBLICATION_SCANNER_CONFIG,
+  type PublicationLauncher,
   scanPublication,
-  verifyGitStreamTrace,
   verifyMaterializedTree,
 } from "./publication-scan.js";
 import {
@@ -58,18 +59,29 @@ function repo(): string {
   return root;
 }
 
-/** A stand-in executable: in git mode it reads the history the way the real
- * scanner does (`git log -p`, so Git's completion trace is written), then
- * writes `report` to the --report-path it is given and exits with `code`. The
- * adapter must judge exit code, report shape and the stream's completion. */
+/** A stand-in executable: it writes `report` to the --report-path it is given
+ * and exits with `code`. The adapter must judge exit code and report shape:
+ * the pinned scanner writes what it collected even when a scan fails. */
 function fakeScanner(report: string | null, code = 0, delayMs = 0): string {
   const path = join(temp("claudexor-fake-scanner-"), "betterleaks");
   writeFileSync(
     path,
     `#!${process.execPath}\n` +
       `const a=process.argv;const r=a[a.indexOf("--report-path")+1];` +
-      `if(a[2]==="git")require("child_process").execFileSync("git",["-C",a[3],"log","-p","-U0",...a[a.indexOf("--log-opts")+1].split(" ")],{stdio:"ignore"});` +
       `setTimeout(()=>{${report === null ? "" : `require("fs").writeFileSync(r,${JSON.stringify(report)});`}process.exit(${code});},${delayMs});\n`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+/** A stand-in that writes a clean-looking report, then dies by SIGKILL. */
+function fakeScannerKilled(): string {
+  const path = join(temp("claudexor-fake-scanner-"), "betterleaks");
+  writeFileSync(
+    path,
+    `#!${process.execPath}\n` +
+      `const a=process.argv;require("fs").writeFileSync(a[a.indexOf("--report-path")+1],"[]");` +
+      `process.kill(process.pid,"SIGKILL");\n`,
   );
   chmodSync(path, 0o755);
   return path;
@@ -90,7 +102,17 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
   });
 
   it.each([
-    ["a nonzero exit, even with an empty report", fakeScanner("[]", 1), /exited 1/],
+    [
+      "a nonzero exit beside a report of findings (a partial scan)",
+      fakeScanner('[{"RuleID":"github-pat","File":"x.txt","StartLine":1}]', 1),
+      /history scan exited 1 \(the report is not trusted\)/,
+    ],
+    [
+      "an exit 1, naming the complete-clone remedy",
+      fakeScanner("[]", 1),
+      /history scan exited 1 \(the report is not trusted\); if the repository is a partial clone, use a complete clone/,
+    ],
+    ["a scanner killed by a signal", fakeScannerKilled(), /exited by signal/],
     ["a missing report", fakeScanner(null), /no readable JSON report/],
     ["an empty report file", fakeScanner(""), /no readable JSON report/],
     ["a report that is not a list", fakeScanner("null"), /not a finding list/],
@@ -104,6 +126,71 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
   it("fails on a scan that does not finish in time", async () => {
     const result = await scan(fakeScanner("[]", 0, 5_000), 300);
     expect(result).toEqual({ status: "failed", reason: "history scan timed out" });
+  });
+
+  it("gives the scanner the default rules under the prior path prefilter", async () => {
+    const seen = join(temp("claudexor-scan-config-"), "config.toml");
+    const scanner = join(temp("claudexor-fake-scanner-"), "betterleaks");
+    // Keeps a copy of the config it was given, then reports clean.
+    writeFileSync(
+      scanner,
+      `#!${process.execPath}\n` +
+        `const fs=require("fs"),a=process.argv;` +
+        `fs.copyFileSync(a[a.indexOf("--config")+1],${JSON.stringify(seen)});` +
+        `fs.writeFileSync(a[a.indexOf("--report-path")+1],"[]");\n`,
+    );
+    chmodSync(scanner, 0o755);
+    expect(await scan(scanner)).toEqual({ status: "clean" });
+    const text = readFileSync(seen, "utf8");
+    expect(text).toBe(PUBLICATION_SCANNER_CONFIG);
+    expect(text.startsWith("prefilter = '''\nmatchesAny(attributes[\"path\"], [\n")).toBe(true);
+    expect(text.endsWith("\n])\n'''\n\n[extend]\nuseDefault = true\n")).toBe(true);
+    expect(text.match(/`[^`]*`/g)).toHaveLength(25);
+    expect(text).toContain(
+      "(?:^|/)(?:deno\\.lock|npm-shrinkwrap\\.json|package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock)$",
+    );
+    expect(text).not.toContain("bun\\.lock");
+  });
+
+  it("gives only scanner runs a temp directory inside the scan folder, removed on return and on timeout", async () => {
+    const outer = temp("claudexor-scan-outer-tmp-");
+    const repoRoot = repo();
+    for (const timedOut of [false, true]) {
+      const scanner = fakeScanner("[]", 0, timedOut ? 5_000 : 0);
+      const scannerWork = new Set<string>();
+      let gitCalls = 0;
+      const launch: PublicationLauncher = (cmd, args, opts) => {
+        const work = String(opts.cwd);
+        const isScanner = cmd === scanner;
+        const expected = isScanner ? join(work, "scanner-tmp") : outer;
+        for (const key of ["TMPDIR", "TMP", "TEMP"]) expect(opts.env[key]).toBe(expected);
+        if (isScanner) {
+          // Stand in for the scanner's private metadata even if its own child
+          // starts slowly on the timeout path.
+          scannerWork.add(work);
+          writeFileSync(join(expected, "inert.txt"), "ordinary fixture\n");
+        } else if (cmd === "git") {
+          gitCalls++;
+        }
+        return spawn(cmd, args, opts);
+      };
+      const result = await scanPublication({
+        scanner,
+        repoRoot,
+        logOpts: "HEAD",
+        treeish: "HEAD",
+        metadata: [{ label: "pull request title", text: "title\n" }],
+        env: { ...process.env, TMPDIR: outer, TMP: outer, TEMP: outer },
+        launch,
+        ...(timedOut ? { timeoutMs: 300 } : {}),
+      });
+      expect(result).toEqual(
+        timedOut ? { status: "failed", reason: "history scan timed out" } : { status: "clean" },
+      );
+      expect(scannerWork.size).toBe(1);
+      expect(gitCalls).toBeGreaterThan(0);
+      for (const work of scannerWork) expect(existsSync(work)).toBe(false);
+    }
   });
 
   it("projects findings by rule and place, never the matched text", async () => {
@@ -140,7 +227,6 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
       scanner,
       `#!${process.execPath}\n` +
         `const a=process.argv;const r=a[a.indexOf("--report-path")+1];` +
-        `if(a[2]==="git")require("child_process").execFileSync("git",["-C",a[3],"log","-p","-U0",...a[a.indexOf("--log-opts")+1].split(" ")],{stdio:"ignore"});` +
         `if(a[2]==="dir"&&/locations$/.test(a[3]))process.exit(1);` +
         `require("fs").writeFileSync(r,${JSON.stringify(report)});\n`,
     );
@@ -165,7 +251,7 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
       release
         ? {
             ok: false,
-            reason: `the scanner at ${impostor} is not the pinned Betterleaks 1.9.0 build`,
+            reason: `the scanner at ${impostor} is not the pinned Betterleaks 1.10.1 build`,
           }
         : expect.objectContaining({ ok: false }),
     );
@@ -189,7 +275,7 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
         layout.provenance,
         JSON.stringify({
           name: "betterleaks",
-          version: "1.9.0",
+          version: "1.10.1",
           upstreamBinarySha256: release.binarySha256,
           bundledSha256: createHash("sha256").update(signed).digest("hex"),
           ...fields,
@@ -199,7 +285,7 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
       locateScanner({ env, configDir: null, release, bundledNativeDir: native });
     const refused = {
       ok: false,
-      reason: `the bundled scanner at ${layout.binary} is not the pinned Betterleaks 1.9.0 build`,
+      reason: `the bundled scanner at ${layout.binary} is not the pinned Betterleaks 1.10.1 build`,
     };
     provenance();
     expect(locate()).toEqual({ ok: true, path: layout.binary });
@@ -217,8 +303,28 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
     const impostor = fakeScanner("[]");
     expect(locate({ CLAUDEXOR_BETTERLEAKS_PATH: impostor })).toEqual({
       ok: false,
-      reason: `the scanner at ${impostor} is not the pinned Betterleaks 1.9.0 build`,
+      reason: `the scanner at ${impostor} is not the pinned Betterleaks 1.10.1 build`,
     });
+  });
+
+  it("checks and returns a relative explicit path as one absolute path", () => {
+    const dir = temp("claudexor-scan-relative-");
+    const bytes = "inert stand-in for the pinned build\n";
+    writeFileSync(join(dir, "betterleaks"), bytes);
+    const release = {
+      ...BETTERLEAKS_RELEASES["linux-x64"]!,
+      binarySha256: createHash("sha256").update(bytes).digest("hex"),
+    };
+    const named = relative(process.cwd(), join(dir, "betterleaks"));
+    expect(isAbsolute(named)).toBe(false);
+    const located = locateScanner({
+      env: { CLAUDEXOR_BETTERLEAKS_PATH: named },
+      configDir: null,
+      release,
+      bundledNativeDir: null,
+    });
+    expect(located).toEqual({ ok: true, path: resolve(named) });
+    expect(located.ok && located.path).toBe(join(dir, "betterleaks"));
   });
 
   it("falls back to the provisioned copy only when nothing is bundled", () => {
@@ -229,14 +335,14 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
       locateScanner({ env: {}, configDir: config, release, bundledNativeDir: native });
     expect(locate()).toEqual({
       ok: false,
-      reason: "Betterleaks 1.9.0 is not bundled or provisioned",
+      reason: "Betterleaks 1.10.1 is not bundled or provisioned",
     });
     const provisioned = provisionedScannerPath(config, release)!;
     mkdirSync(dirname(provisioned), { recursive: true });
     writeFileSync(provisioned, "not the pinned build\n");
     expect(locate()).toEqual({
       ok: false,
-      reason: `the scanner at ${provisioned} is not the pinned Betterleaks 1.9.0 build`,
+      reason: `the scanner at ${provisioned} is not the pinned Betterleaks 1.10.1 build`,
     });
     // A present bundled copy that does not match is reported, never skipped.
     const layout = bundledScannerLayout(native, "linux-x64");
@@ -259,22 +365,20 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
       expect(release.binarySha256).toMatch(/^[0-9a-f]{64}$/);
     }
     expect(provisionedScannerPath("/cfg", BETTERLEAKS_RELEASES["linux-x64"]!)).toBe(
-      "/cfg/tools/betterleaks/1.9.0/linux-x64/betterleaks",
+      "/cfg/tools/betterleaks/1.10.1/linux-x64/betterleaks",
     );
   });
 
-  it("passes this platform's regex backend to every scanner run of one publication", async () => {
+  it("passes this platform's regex backend, and no trust flag, to every scanner run of one publication", async () => {
     const calls = join(temp("claudexor-scan-argv-"), "calls.jsonl");
     const scanner = join(temp("claudexor-fake-scanner-"), "betterleaks");
-    // Records its argv, reads history like the real scanner, reports a finding
-    // so the location pass runs too.
+    // Records its argv and reports a finding so the location pass runs too.
     const report = JSON.stringify([{ RuleID: "github-pat", File: "x.txt", StartLine: 1 }]);
     writeFileSync(
       scanner,
       `#!${process.execPath}\n` +
         `const a=process.argv;const r=a[a.indexOf("--report-path")+1];` +
         `require("fs").appendFileSync(${JSON.stringify(calls)},JSON.stringify(a.slice(2))+"\\n");` +
-        `if(a[2]==="git")require("child_process").execFileSync("git",["-C",a[3],"log","-p","-U0",...a[a.indexOf("--log-opts")+1].split(" ")],{stdio:"ignore"});` +
         `require("fs").writeFileSync(r,${JSON.stringify(report)});\n`,
     );
     chmodSync(scanner, 0o755);
@@ -293,6 +397,12 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
       .map((line) => JSON.parse(line) as string[]);
     // history, tree, metadata (body + commit message) and locations
     expect(runs.map((argv) => argv[0])).toEqual(["git", "dir", "dir", "dir"]);
+    // The repository's own Git configuration and scanner config are never trusted.
+    for (const argv of runs) {
+      expect(argv).not.toContain("--trust-local-git-config");
+      expect(argv).not.toContain("--unsafe-auto-load-config");
+      expect(argv.filter((arg) => arg === "--config")).toHaveLength(1);
+    }
     // #810: only Apple silicon selects the standard-library backend.
     const appleSilicon = process.platform === "darwin" && process.arch === "arm64";
     const engine = appleSilicon ? ["--regex-engine", "stdlib"] : [];
@@ -642,6 +752,52 @@ describe.runIf(pinnedScanner.ok && process.platform !== "win32")(
       },
     );
 
+    it("scans an outgoing range from a linked worktree, found and clean alike", async () => {
+      const h = history();
+      const dest = h.dest();
+      const worktree = join(temp("claudexor-scan-worktree-"), "wt");
+      h.g("worktree", "add", "-q", "-b", "wt", worktree, dest);
+      const w = (...args: string[]) =>
+        execFileSync(
+          "git",
+          ["-C", worktree, "-c", "user.email=t@t", "-c", "user.name=t", ...args],
+          {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        ).trim();
+      writeFileSync(join(worktree, "plain.txt"), "nothing here\n");
+      w("add", "-A");
+      w("commit", "-qm", "plain");
+      expect(await scanRange(worktree, dest)).toEqual({ status: "clean" });
+      writeFileSync(join(worktree, "s.txt"), `token = "${token()}"\n`);
+      w("add", "-A");
+      w("commit", "-qm", "add");
+      w("rm", "-q", "s.txt");
+      w("commit", "-qm", "rm");
+      const result = await scanRange(worktree, dest);
+      expect(result.status).toBe("findings");
+      if (result.status === "findings")
+        expect(result.findings.map((f) => f.location)).toContain("s.txt");
+    });
+
+    it("resolves the prior path prefilter over the pinned build's default rules", () => {
+      const config = join(temp("claudexor-scan-show-"), "betterleaks.toml");
+      writeFileSync(config, PUBLICATION_SCANNER_CONFIG);
+      const shown = execFileSync(
+        pinnedScanner.ok ? pinnedScanner.path : "",
+        ["config", "show", "--config", config, "--no-banner", "--no-color", "--log-level", "error"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      );
+      const body = PUBLICATION_SCANNER_CONFIG.slice(
+        PUBLICATION_SCANNER_CONFIG.indexOf("matchesAny"),
+        PUBLICATION_SCANNER_CONFIG.indexOf("])") + 2,
+      );
+      expect(shown).toContain(body);
+      expect(shown).not.toContain("bun\\.lock");
+      expect(shown).toContain("[[rules]]");
+    });
+
     it("fails typed, never clean, when Git cannot show merges as remerge diffs", async () => {
       const h = history();
       const dest = h.dest();
@@ -661,27 +817,6 @@ describe.runIf(pinnedScanner.ok && process.platform !== "win32")(
     });
   },
 );
-
-/** Git's trace2 event lines as one process writes them (#555 pass 5, N2). */
-function traceDir(processes: Array<{ sid: string; lines: Array<Record<string, unknown>> }>) {
-  const dir = temp("claudexor-git-trace-");
-  for (const { sid, lines } of processes)
-    writeFileSync(
-      join(dir, sid.replace(/\W/g, "_")),
-      lines.map((line) => JSON.stringify({ sid, ...line })).join("\n") + "\n",
-    );
-  return dir;
-}
-const logStart = { event: "start", argv: ["git", "-C", "/r", "log", "-p", "-U0", "HEAD"] };
-const remoteHelper = {
-  sid: "helper",
-  lines: [
-    { event: "start", argv: ["git", "ls-remote", "--quiet", "--get-url"] },
-    { event: "cmd_name", name: "ls-remote" },
-    { event: "exit", code: 128 },
-    { event: "atexit", code: 128 },
-  ],
-};
 
 /** Deterministic on every platform: hard links stand in for two tracked
  * paths the file system folded into one file. */
@@ -792,63 +927,6 @@ describe("extracted tree checked against the commit inventory (INV-146)", () => 
   });
 });
 
-describe("Git stream completion proof from trace2 (INV-146)", () => {
-  it("accepts every git log exiting 0 and ignores the scanner's helper commands", () => {
-    const dir = traceDir([
-      remoteHelper,
-      {
-        sid: "log",
-        lines: [
-          logStart,
-          { event: "cmd_name", name: "log" },
-          { event: "exit", code: 0 },
-          { event: "atexit", code: 0 },
-        ],
-      },
-    ]);
-    expect(verifyGitStreamTrace(dir)).toEqual({ ok: true });
-  });
-
-  it.each([
-    [
-      "a git log with no exit record (killed)",
-      [logStart, { event: "cmd_name", name: "log" }],
-      /no exit record/,
-    ],
-    [
-      "a git log that exited non-zero",
-      [logStart, { event: "cmd_name", name: "log" }, { event: "exit", code: 128 }],
-      /exited 128/,
-    ],
-    [
-      "a git log ended by a signal",
-      [
-        logStart,
-        { event: "cmd_name", name: "log" },
-        { event: "signal", signo: 13 },
-        { event: "atexit", code: 141 },
-      ],
-      /signal/,
-    ],
-    ["a git log recognised from argv alone", [logStart], /no exit record/],
-  ])("fails %s", (_label, lines, reason) => {
-    const result = verifyGitStreamTrace(traceDir([remoteHelper, { sid: "log", lines }]));
-    expect(result.ok).toBe(false);
-    expect(!result.ok && result.reason).toMatch(reason);
-  });
-
-  it("fails when no git log ran, and when the trace is missing", () => {
-    expect(verifyGitStreamTrace(traceDir([remoteHelper]))).toEqual({
-      ok: false,
-      reason: "no git log process was recorded",
-    });
-    expect(verifyGitStreamTrace(join(temp("claudexor-no-trace-"), "absent"))).toEqual({
-      ok: false,
-      reason: "the Git trace is unreadable",
-    });
-  });
-});
-
 describe.runIf(pinnedScanner.ok && process.platform !== "win32")(
   "an interrupted Git stream never reads as clean (pinned Betterleaks binary)",
   () => {
@@ -907,7 +985,8 @@ describe.runIf(pinnedScanner.ok && process.platform !== "win32")(
      * first chunk it stops reading, so the real Git blocks on the full pipe,
      * kills that still-running Git and records how it ended in `proof`; only
      * then does it die itself. Without the pause and a stream larger than the
-     * pipe, Git can finish first and its trace rightly reads complete. */
+     * pipe, Git can finish first and the scan rightly reads complete. The
+     * pinned scanner reports that silent death itself (exit 1). */
     function killMidStream(proof: string) {
       const bin = temp("claudexor-kill-git-");
       writeFileSync(
@@ -943,7 +1022,7 @@ describe.runIf(pinnedScanner.ok && process.platform !== "win32")(
       if (!result.ok) {
         expect(result.refusal.code).toBe("publication_scan_failed");
         expect(result.refusal.detail).toMatch(
-          /complete Git history \(git log (has no exit record|ended by a signal)\)/,
+          /history scan exited 1 \(the report is not trusted\)/,
         );
       }
     });

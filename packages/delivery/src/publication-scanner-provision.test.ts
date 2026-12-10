@@ -33,7 +33,7 @@ import {
 } from "./publication-scanner-provision.js";
 
 const HOST_KEY = `${process.platform}-${process.arch}`;
-const VERSION = "1.9.0";
+const VERSION = "1.10.1";
 const LICENSE = "MIT License\n\nCopyright (c) fixture\n";
 const SCANNER = `#!/bin/sh\necho ${VERSION}\n`;
 const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -292,7 +292,7 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
   describe("nothing unproved is activated", () => {
     it("an archive that is not the pinned one, whatever it contains", async () => {
       const f = fixture();
-      const other = fixture({ binary: "#!/bin/sh\necho 1.9.0\n# other\n" });
+      const other = fixture({ binary: "#!/bin/sh\necho 1.10.1\n# other\n" });
       const error = await refusal(
         provisionScanner({ ...f.input, source: { kind: "file", path: other.archive } }),
       );
@@ -689,6 +689,6 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
   it("the pin owns the archive URL", () => {
     expect(
       scannerArchiveUrl({ asset: "x.tar.gz", archiveSha256: "", binarySha256: "", binary: "" }),
-    ).toBe("https://github.com/betterleaks/betterleaks/releases/download/v1.9.0/x.tar.gz");
+    ).toBe("https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/x.tar.gz");
   });
 });

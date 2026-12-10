@@ -32,11 +32,11 @@ function archive({ license = "MIT License\n\nCopyright (c) fixture\n" } = {}) {
   roots.push(root);
   const content = join(root, "content");
   mkdirSync(content);
-  const binary = "#!/bin/sh\necho 1.9.0\n";
+  const binary = "#!/bin/sh\necho 1.10.1\n";
   writeFileSync(join(content, "betterleaks"), binary, { mode: 0o755 });
   writeFileSync(join(content, "LICENSE"), license);
   writeFileSync(join(content, "README.md"), "not staged\n");
-  const path = join(root, "betterleaks_1.9.0_linux_x64.tar.gz");
+  const path = join(root, "betterleaks_1.10.1_linux_x64.tar.gz");
   execFileSync("tar", ["-czf", path, "-C", content, "betterleaks", "LICENSE", "README.md"]);
   const release = {
     ...BETTERLEAKS_RELEASES["linux-x64"],
@@ -56,10 +56,10 @@ tarTest("stages exactly the verified binary, its license and provenance", async 
   expect(existsSync(join(layout.dir, "README.md"))).toBe(false);
   expect(JSON.parse(readFileSync(layout.provenance, "utf8"))).toEqual({
     name: "betterleaks",
-    version: "1.9.0",
+    version: "1.10.1",
     platform: "linux-x64",
     license: "MIT",
-    source: `https://github.com/betterleaks/betterleaks/releases/download/v1.9.0/${a.release.asset}`,
+    source: `https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/${a.release.asset}`,
     archiveSha256: a.release.archiveSha256,
     upstreamBinarySha256: a.release.binarySha256,
     bundledSha256: a.release.binarySha256,

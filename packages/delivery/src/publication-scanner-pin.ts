@@ -10,10 +10,10 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const BETTERLEAKS_VERSION = "1.9.0";
+export const BETTERLEAKS_VERSION = "1.10.1";
 
 export interface ScannerRelease {
   asset: string;
@@ -22,43 +22,43 @@ export interface ScannerRelease {
   binary: string;
 }
 
-/** Official v1.9.0 assets (github.com/betterleaks/betterleaks, MIT): archive
+/** Official v1.10.1 assets (github.com/betterleaks/betterleaks, MIT): archive
  * digests from the release API, binary digests from the extracted archives. */
 export const BETTERLEAKS_RELEASES: Readonly<Record<string, ScannerRelease>> = {
   "darwin-arm64": {
-    asset: "betterleaks_1.9.0_darwin_arm64.tar.gz",
-    archiveSha256: "83dd7eaab13d44a1e8e347a17064cdef153a1478db473276d41b38d55613d3f2",
-    binarySha256: "70d2103c2915aababa0e1eea121bd3db0ff0da86bee40ddc6f5982181acaf6d0",
+    asset: "betterleaks_1.10.1_darwin_arm64.tar.gz",
+    archiveSha256: "ca91eb3b006f15478411f235b5e2712fb15cea74f6701ebadc2364efe0af1403",
+    binarySha256: "13ac5109fa85a590c7ba6e7f130311e0c60a2bf582c3aac073176c93b46621a8",
     binary: "betterleaks",
   },
   "darwin-x64": {
-    asset: "betterleaks_1.9.0_darwin_x64.tar.gz",
-    archiveSha256: "68dfd83458d9e7f90663daa7a81c7f944083b170dae82e4f5f8d0581ed519ef1",
-    binarySha256: "1581b1ad0d7d640459c728344c9d431339c8855cd2b5ccd35a9a56a7260b071a",
+    asset: "betterleaks_1.10.1_darwin_x64.tar.gz",
+    archiveSha256: "1ae2e3885d161918d8ad2e911e205e73f0d9ffba52c85b38126586c52d355ef4",
+    binarySha256: "d09400141ae0a155666f22ab974cff27c409c2c968445f7f0fc5958c4c5de62b",
     binary: "betterleaks",
   },
   "linux-arm64": {
-    asset: "betterleaks_1.9.0_linux_arm64.tar.gz",
-    archiveSha256: "1d39116e0a58dc94574715e2aa12a2dbd5062f193eee3fec011fef6ba06bd13b",
-    binarySha256: "488e0aa9f34e4144c70ba58ab83f1cda11fb4a5f84897b513e55b2afe71b7e8a",
+    asset: "betterleaks_1.10.1_linux_arm64.tar.gz",
+    archiveSha256: "62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf",
+    binarySha256: "a83657a5747c35ed35e0ef9a8a3d60ded4b29713e27856c2fbe7c63a1b972cb0",
     binary: "betterleaks",
   },
   "linux-x64": {
-    asset: "betterleaks_1.9.0_linux_x64.tar.gz",
-    archiveSha256: "f8b185a39ffcece2a1ca82bf3a4e7435cd81963ffd16b7a9128daf75f35f6de7",
-    binarySha256: "0ace40b41652344608f89967fe93c6caf4faae9a4df20423632c7efb02a4d4e1",
+    asset: "betterleaks_1.10.1_linux_x64.tar.gz",
+    archiveSha256: "c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e",
+    binarySha256: "506082605cad984abd6ecf979a5f00fd6d701bc3ab2104a6029b1d068b3e320c",
     binary: "betterleaks",
   },
   "win32-arm64": {
-    asset: "betterleaks_1.9.0_windows_arm64.zip",
-    archiveSha256: "3e5b9b6cdbfe8d486ae2dd2fa137473dc9ab42bf50317f051b73561121861816",
-    binarySha256: "e0f6c8cac0dabf271b499abdfe43c3b5794db1f36d80f7af2a963d69fac97f89",
+    asset: "betterleaks_1.10.1_windows_arm64.zip",
+    archiveSha256: "f93d26dfc7b939f967c74e3f908b44faec1b1cb6ffb29c75c0a1d7e713ab8f70",
+    binarySha256: "ed9ee26a6f1a8d7f042712e524802911e23fd1b1cb0561ecb606b4faab5882d4",
     binary: "betterleaks.exe",
   },
   "win32-x64": {
-    asset: "betterleaks_1.9.0_windows_x64.zip",
-    archiveSha256: "b765daec9fda475b031b5a5159798cbe4294a3f2a50683cbc0471226e376d3da",
-    binarySha256: "41a3dc5e75712d52d25aa7203b0b6bc2fa9c796fe5109d3835c60226a9a69352",
+    asset: "betterleaks_1.10.1_windows_x64.zip",
+    archiveSha256: "53d4b37635a999992fb8e1d79f8215279315cbb3b4139314289b69407e79143d",
+    binarySha256: "d9946b77870a30838f9a6a3591ea45c9c6530abfb0cf3890d2046b3d42816049",
     binary: "betterleaks.exe",
   },
 };
@@ -180,8 +180,11 @@ export function locateScanner(input: {
       ok: false,
       reason: `no pinned Betterleaks ${BETTERLEAKS_VERSION} build for ${process.platform}-${process.arch}`,
     };
-  const explicit = input.env?.[SCANNER_PATH_ENV]?.trim();
-  if (explicit) {
+  const named = input.env?.[SCANNER_PATH_ENV]?.trim();
+  if (named) {
+    // Absolute before it is checked: the scanner later starts in a private work
+    // directory, where a relative name would run a different file.
+    const explicit = resolve(named);
     if (!existsSync(explicit))
       return { ok: false, reason: `${SCANNER_PATH_ENV} does not name an existing file` };
     return digestOf(explicit) === release.binarySha256
