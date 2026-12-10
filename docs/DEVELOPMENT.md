@@ -589,6 +589,9 @@ Tests and local smokes must never touch real user state:
   reads; it preserves raw status windows and stops only its own daemon PIDs.
   Base and candidate must share the installed lockfile. See the
   [2026-10-20 comparison](benchmarks/daemon-sync-20261020.md).
+  `node scripts/benchmark-files-artifacts.mjs <base-build> <candidate-build>`
+  compares artifact lookups on synthetic directory results. See the
+  [2026-12-08 comparison](benchmarks/files-artifacts-20261208.md).
 - Read-only run lookups (`inspect`, the MCP status/inspect/result tools) attach
   only to an already-running daemon and never auto-start one, so a typo'd run id
   cannot launch a background daemon; delivery and acting paths (`apply`,

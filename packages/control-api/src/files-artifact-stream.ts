@@ -4,7 +4,9 @@ import { pipeline } from "node:stream/promises";
 import { createHash } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { safeArtifactPath } from "./artifact-paths.js";
-import { readFilesWorkProduct } from "./files-work-product.js";
+import { readVerifiedFilesManifest } from "./files-work-product.js";
+import { findVerifiedFilesArtifact } from "./files-artifact-index.js";
+import { inProjectionScope } from "./projection-context.js";
 
 /** A plain immutable-manifest address, safe to return from the bulk executor.
  * The open handle and stream remain owned by the serving request. */
@@ -22,16 +24,19 @@ export function locateFilesArtifact(
   runDir: string,
   relative: string,
 ): FilesArtifactTransfer | null {
-  const product = readFilesWorkProduct({ runDir });
+  const product = readVerifiedFilesManifest({ runDir });
   if (!product) return null;
-  const state = product.manifest.entries
-    .flatMap((entry) => [entry.before, entry.after])
-    .find((item) => item !== "unknown" && item?.kind === "file" && item.artifactPath === relative);
   const manifest = relative === product.manifestPath;
-  if (!manifest && (!state || state === "unknown" || state.kind !== "file")) return null;
+  const file = findVerifiedFilesArtifact(
+    product.text,
+    product.manifestSha256,
+    relative,
+    manifest,
+    inProjectionScope(),
+  );
+  if (!manifest && !file) return null;
   const path = safeArtifactPath(product.artifactRoot, relative);
   if (!path) throw new Error("Files artifact is unavailable");
-  const file = state && state !== "unknown" && state.kind === "file" ? state : null;
   const expectedHash = manifest ? product.manifestSha256 : file?.sha256;
   if (!expectedHash) throw new Error("Files artifact has no immutable digest");
   return {
