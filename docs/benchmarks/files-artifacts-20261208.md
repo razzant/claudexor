@@ -1,8 +1,19 @@
-# Files artifact lookup benchmark (#815)
+# Files artifact lookup comparison, 2026-12-08 (#815)
 
-Build the baseline and candidate in separate directories with the same Node and
-pnpm versions. The baseline for the measurements below is
-`ebd7b77fe14946363a13786070c5209d7274d7a5`.
+Measurements from kazzand's PR #816. On its large synthetic directory result,
+the median of six warm lookups went from 1,543 to 95 ms. The first lookup went
+from 1,641 to 1,794 ms. Each lookup still reads and hashes the whole UTF-8
+manifest. These are bulk projection timings, not end-to-end download times.
+
+Base: `ebd7b77fe14946363a13786070c5209d7274d7a5`. The final candidate measured
+below is `26c4ab7edbd4c8ec13270061bfc29caf65fa92da`. The later change to keep the
+computed digest as the index key was not benchmarked separately. See the
+[directory execution contract](../ARCHITECTURE.md#directory-execution).
+
+## Reproduction
+
+Build the base and candidate in separate directories with the same Node and
+pnpm versions:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -43,16 +54,15 @@ instantaneous heap peak. Explicit collection occurs outside measured jobs.
 The HTTP and real bulk worker transport regressions live in
 `packages/control-api/src/files-artifact-index.test.ts`.
 
-## Measured results
+## In-bound manifests
 
 macOS arm64, Node 24.22.3, 48 GiB host RAM and a 2,048 MiB old-space setting
-for both builds. The observed V8 heap limit was 2,240 MiB per worker.
-The first comparison ran during the initial qualification. The second ran
-after the over-bound correction, with builds and test suites paused in this
-workspace. Each comparison is a single pass and timings vary with host and
-filesystem activity.
+for both builds. The observed V8 heap limit was 2,240 MiB per worker. Each
+comparison was a single pass. The initial comparison predates the over-bound
+handling described below. The final comparison ran with builds and test suites
+in this workspace paused. Timings vary with host and filesystem activity.
 
-| Bulk projection (ms) | Initial baseline | Initial candidate | Rerun baseline | Rerun candidate |
+| Bulk projection (ms) | Initial base | Initial candidate | Final base | Final candidate |
 | --- | ---: | ---: | ---: | ---: |
 | Sequential, first lookup | 2,603 | 2,552 | 1,641 | 1,794 |
 | Sequential, median of six following lookups | 2,324 | 144 | 1,543 | 95 |
@@ -62,47 +72,47 @@ filesystem activity.
 | Mixed, A after B | 2,289 | 2,517 | 1,546 | 1,729 |
 | Mixed, detail of B with a saved decision | 2,248 | 2,342 | 1,552 | 1,605 |
 
-The sequential case validated the schema seven times at baseline and once
-with the index. Each warm lookup still read and hashed the entire UTF-8 manifest.
-Both scenarios completed and produced equal artifact and detail output.
+The sequential case validated the schema seven times at base and once with the
+index. Each warm lookup still read and hashed the entire UTF-8 manifest. Both
+scenarios completed and produced equal artifact and detail output.
 
-| Rerun memory (MiB) | Sequential baseline | Sequential candidate | Mixed baseline | Mixed candidate |
+| Final memory (MiB) | Sequential base | Sequential candidate | Mixed base | Mixed candidate |
 | --- | ---: | ---: | ---: | ---: |
 | Child process peak RSS | 2,179.5 | 2,157.0 | 2,187.1 | 2,194.1 |
 | Worker heap maximum sampled at GC | 1,382.7 | 1,362.8 | 1,384.6 | 1,423.4 |
 | Worker heap after final collection | 27.1 | 127.1 | 27.2 | 125.7 |
 
 The default fixture's 147.5 MiB of index accounting fits the 256 MiB bound.
-The retained heap increase was about 100 MiB. In the mixed rerun the measured
-worker sample was about 817 MiB below its reported heap limit, and process
-peak RSS rose by 6.9 MiB. The initial mixed run showed a 20.5 MiB increase in
-peak RSS. Longer manifests and smaller heaps can produce different results.
-Alternating manifests evict each other and pay the cold index build cost.
-Apply, discard and the full reader used for decision
-validation still require the complete manifest.
+The retained heap increase was about 100 MiB. In the final mixed comparison the
+measured worker sample was about 817 MiB below its reported heap limit, and
+process peak RSS rose by 6.9 MiB. The initial mixed comparison showed a 20.5 MiB
+increase in peak RSS. Longer manifests and smaller heaps can produce different
+results. Alternating manifests evict each other and pay the cold index build
+cost. Apply, discard and the full reader used for decision validation still
+require the complete manifest.
 
-Both scenarios also completed during initial qualification with 1,536 MiB old
+In the initial qualification both scenarios also completed with 1,536 MiB old
 space and produced identical outputs across builds. In the mixed scenario peak
-process RSS was 1,869.5 MiB at baseline and 1,894.1 MiB on the candidate. The
+process RSS was 1,869.5 MiB at base and 1,894.1 MiB on the candidate. The
 candidate's maximum worker heap sample was 1,287.3 MiB against a reported heap
 limit of 1,728 MiB.
 
 ## Over-bound manifests
 
 Run the same command with `346322 3072 --oversize` to generate 320,544,171-byte
-manifests with 279.0 MiB of index accounting. In the initial comparison, when
-the candidate attempted to build an index on every request, mean projection
-time over 11 artifact lookups was about 5.4 s at baseline and 7.8 s with the
-candidate. The sequential repeat median was 4.8 s and 8.2 s respectively. This
-single comparison does not establish how much of the difference came from
-index construction.
+manifests with 279.0 MiB of index accounting.
 
-The corrected candidate remembers the over-bound digest and skips rebuilding
-that index on repeated requests. Every request still validates the entire
-manifest. Two reruns completed sequentially with 3,072 MiB old space and
-produced identical output across builds.
+A candidate variant that tried to build an index on every request took a mean
+of about 7.8 s per projection over 11 artifact lookups against 5.4 s at base.
+The sequential repeat medians were 8.2 s for that variant and 4.8 s at base.
+This single comparison does not isolate the cost of index construction.
 
-| Bulk projection (ms) | Rerun 1 baseline | Rerun 1 candidate | Rerun 2 baseline | Rerun 2 candidate |
+The final candidate remembers the over-bound digest and skips rebuilding the
+index on repeated requests. Every request still validates the entire manifest.
+Two comparisons ran sequentially with 3,072 MiB old space and produced
+identical output across builds.
+
+| Bulk projection (ms) | Run 1 base | Run 1 candidate | Run 2 base | Run 2 candidate |
 | --- | ---: | ---: | ---: | ---: |
 | Sequential, first lookup | 1,782 | 2,163 | 1,763 | 2,195 |
 | Sequential, median of six following lookups | 1,706 | 1,678 | 1,720 | 1,713 |
@@ -110,5 +120,5 @@ produced identical output across builds.
 
 The first attempt for a distinct digest can still do partial index work before
 reaching the limit. The mixed sequence includes this cost again on eviction.
-The benchmark uses the existing same-handle transfer, including its window for
-an in-place file mutation after verification.
+The benchmark uses the existing same-handle transfer and does not test
+concurrent mutation during streaming.

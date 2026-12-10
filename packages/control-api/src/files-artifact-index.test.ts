@@ -11,15 +11,17 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkProduct, WorkspaceFilesManifest, type WorkspaceFileChange } from "@claudexor/schema";
 import { BulkExecutor } from "./bulk-executor.js";
 import { projectBulkJob } from "./bulk-worker.js";
 import { DaemonControlApiServer } from "./daemon-server.js";
 import { buildFilesArtifactIndex, createFilesArtifactLookup } from "./files-artifact-index.js";
-import { locateFilesArtifact } from "./files-artifact-stream.js";
+import { locateFilesArtifact, streamFilesArtifact } from "./files-artifact-stream.js";
 import { readFilesWorkProduct } from "./files-work-product.js";
 import { inRunProjection } from "./projection-context.js";
 
@@ -45,6 +47,7 @@ const first: WorkspaceFileChange = { path: "output.bin", before: null, after: fi
 
 describe("artifact lookup across bulk projections", () => {
   let root: string;
+  let seeded: string;
   const publish = async () => null;
   const timestamp = "2026-12-01T00:00:00.000Z";
 
@@ -60,9 +63,9 @@ describe("artifact lookup across bulk projections", () => {
     };
   }
 
-  function bind(text: string, path = manifestPath) {
+  function bind(text: string, path = manifestPath, artifactRoot = root) {
     writeFileSync(
-      join(root, authority),
+      join(artifactRoot, authority),
       JSON.stringify({
         id: "wp",
         kind: "files",
@@ -81,9 +84,12 @@ describe("artifact lookup across bulk projections", () => {
     bind(text, path);
   }
 
-  const fetchArtifact = (path = relative) =>
+  const fetchArtifact = (path = relative, artifactRoot = root) =>
     projectBulkJob(
-      { kind: "artifact", input: { kind: "fetch", root, relative: path, runArtifact: true } },
+      {
+        kind: "artifact",
+        input: { kind: "fetch", root: artifactRoot, relative: path, runArtifact: true },
+      },
       publish,
     );
   const expected = (path = relative, bytes = payload) => ({
@@ -103,7 +109,8 @@ describe("artifact lookup across bulk projections", () => {
     writeFileSync(join(root, "final/answer.md"), "An answer.\n");
     writeFileSync(join(root, "final/summary.md"), "A summary.\n");
     // Give each case its own digest without storing authority in the cache.
-    save(JSON.stringify({ ...manifest(), sourceRoot: root }));
+    seeded = JSON.stringify({ ...manifest(), sourceRoot: root });
+    save(seeded);
     vi.mocked(readFileSync).mockClear();
   });
 
@@ -115,8 +122,10 @@ describe("artifact lookup across bulk projections", () => {
   it("validates once across jobs and still reparses the WorkProduct and reads the manifest each time", async () => {
     const parser = vi.spyOn(WorkspaceFilesManifest, "parse");
     const product = vi.spyOn(WorkProduct, "parse");
+    const parse = vi.spyOn(JSON, "parse");
     expect(await fetchArtifact()).toEqual(expected());
     expect(await fetchArtifact()).toEqual(expected());
+    expect(parse.mock.calls.filter(([input]) => input === seeded)).toHaveLength(1);
     expect(parser).toHaveBeenCalledTimes(1);
     expect(product).toHaveBeenCalledTimes(2);
     for (const path of [manifestPath, authority]) {
@@ -187,6 +196,70 @@ describe("artifact lookup across bulk projections", () => {
     save(oldText, "new.json");
     expect(await fetchArtifact()).toEqual(expected());
     expect(parser).toHaveBeenCalledTimes(3);
+  });
+
+  it("reuses one parsed index for equal manifest text without reusing the run's paths", async () => {
+    const otherRoot = mkdtempSync(join(tmpdir(), "cx-files-index-"));
+    const otherManifest = "other/manifest.json";
+    const transferOf = async (path: string, dir: string) => {
+      const artifact = await fetchArtifact(path, dir);
+      if (
+        typeof artifact !== "object" ||
+        !artifact ||
+        !("kind" in artifact) ||
+        artifact.kind !== "files"
+      )
+        throw new Error("Expected an immutable file transfer");
+      return artifact.transfer;
+    };
+    try {
+      for (const dir of ["final", "other", "résultats"]) mkdirSync(join(otherRoot, dir));
+      writeFileSync(join(otherRoot, relative), payload);
+      writeFileSync(join(otherRoot, otherManifest), seeded);
+      bind(seeded, otherManifest, otherRoot);
+      const parse = vi.spyOn(JSON, "parse");
+      const validate = vi.spyOn(WorkspaceFilesManifest, "parse");
+
+      expect(await transferOf(relative, root)).toEqual(expected().transfer);
+      const warm = await transferOf(relative, otherRoot);
+      expect(warm).toEqual({
+        ...expected().transfer,
+        path: realpathSync(join(otherRoot, relative)),
+      });
+      expect(await transferOf(otherManifest, otherRoot)).toEqual({
+        path: realpathSync(join(otherRoot, otherManifest)),
+        expectedHash: sha256(seeded),
+        expectedSize: Buffer.byteLength(seeded),
+        contentType: "application/json",
+      });
+      expect(await fetchArtifact(manifestPath, otherRoot)).toMatchObject({
+        kind: "error",
+        status: 404,
+      });
+
+      // Ordinary file contents changed in the second root only. The same
+      // cached address must not skip the serving request's byte verification.
+      writeFileSync(join(otherRoot, relative), Buffer.alloc(payload.length, 0x41));
+      const writeHead = vi.fn();
+      const write = vi.fn((_chunk: Buffer, _encoding: BufferEncoding, done: () => void) => done());
+      const response = Object.assign(new Writable({ write }), { writeHead });
+      try {
+        const changed = await transferOf(relative, otherRoot);
+        expect(changed).toEqual(warm);
+        await expect(
+          streamFilesArtifact(changed, response as unknown as ServerResponse),
+        ).rejects.toThrow("Files artifact digest mismatch");
+        expect(writeHead).not.toHaveBeenCalled();
+        expect(write).not.toHaveBeenCalled();
+      } finally {
+        response.destroy();
+      }
+      expect(readFileSync(join(root, relative))).toEqual(payload);
+      expect(parse.mock.calls.filter(([input]) => input === seeded)).toHaveLength(1);
+      expect(validate).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(otherRoot, { recursive: true, force: true });
+    }
   });
 
   it.each([

@@ -50,8 +50,8 @@ export function readVerifiedFilesManifest(
   const workProduct = WorkProduct.parse(parseYaml(workProductText));
   if (workProduct.kind !== "files") return null;
   const manifestPath = workProduct.files.manifest;
-  const manifestSha256 = workProduct.meta.manifest_sha256;
-  if (typeof manifestPath !== "string" || typeof manifestSha256 !== "string")
+  const declaredDigest = workProduct.meta.manifest_sha256;
+  if (typeof manifestPath !== "string" || typeof declaredDigest !== "string")
     throw new Error("Files work product has no immutable manifest reference");
   const text = projectionRead<string | null>(
     runDir,
@@ -59,6 +59,9 @@ export function readVerifiedFilesManifest(
     () => read(manifestPath),
   );
   if (text === null) throw new Error("Files work product manifest is unavailable");
-  if (sha256(text) !== manifestSha256) throw new Error("Files manifest digest mismatch");
+  const manifestSha256 = sha256(text);
+  if (manifestSha256 !== declaredDigest) throw new Error("Files manifest digest mismatch");
+  // The bulk worker retains this key. A string sliced from the parsed YAML can
+  // keep the whole WorkProduct text alive; keep the freshly computed digest.
   return { workProduct, manifestPath, manifestSha256, artifactRoot: runDir, text };
 }

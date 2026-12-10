@@ -2950,8 +2950,9 @@ of exact artifact paths, hashes and sizes. Its limits are one million unique
 paths and 256 MiB of accounting (UTF-16 strings and per-path overhead). If the
 index would exceed either limit, the worker retains only the digest. Later
 requests for that digest fully validate and scan the manifest without trying to
-build the index again. A different digest evicts the slot, so alternating results
-can require a full parse on each lookup.
+build the index again. The slot stays in memory even when idle, until a lookup
+with a different digest replaces it or the worker exits. Alternating results can
+therefore require a full parse on each lookup.
 Each lookup resolves the current artifact address through the run-root path
 checks. The serving request checks the open file's size and full digest before
 sending 200.
