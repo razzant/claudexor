@@ -26,7 +26,7 @@ updates:
         dependency-type: "production"
         update-types: ["minor", "patch"]
     ignore:
-      # CI runs Node 24.15 / 24.22 plus a Node 20.19 refusal check. A newer
+      # CI runs Node 24.15 / 24.24 plus a Node 20.19 refusal check. A newer
       # @types/node lets code typecheck against APIs missing from the supported
       # floor, so the major tracks the runtime floor by hand, not by bot.
       - dependency-name: "@types/node"
