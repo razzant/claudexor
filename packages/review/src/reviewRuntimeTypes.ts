@@ -8,6 +8,7 @@ import {
   type CostKnowledge,
   type EffortHint,
   type HarnessEvent,
+  type HarnessManifest,
   type HarnessRunSpec,
   type ProcessingPreference,
   type ProviderFamily,
@@ -50,6 +51,8 @@ export interface ReviewerSpec {
   processingAllowPaid?: boolean;
   promptCacheTtl?: HarnessRunSpec["prompt_cache_ttl"];
   authPreference?: AuthPreference | null;
+  /** The manifest's declared `auth_modes` (capability, not readiness); absent = unknown. */
+  authModes?: HarnessManifest["auth_modes"];
   /** Exact resolved profile (null = pool/default); `profilePinned: false` = the pool chose it. */
   credentialProfile?: CredentialProfile | null;
   profilePinned?: boolean;

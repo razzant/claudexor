@@ -378,6 +378,7 @@ export async function resolveExplicitReviewerPanel(
           requestedModel,
           requestedEffort,
           authPreference,
+          authModes: manifest.auth_modes,
           processingPreference: entry.processingPreference,
           ...(deps.resolveReviewerProfile ? { credentialProfile, profilePinned } : {}),
         });
@@ -570,6 +571,7 @@ export async function resolveAutoReviewerPanel(
           requestedModel,
           requestedEffort,
           authPreference,
+          authModes: m.auth_modes,
           ...(deps.resolveReviewerProfile ? { credentialProfile, profilePinned: false } : {}),
         };
         try {

@@ -33,7 +33,7 @@ import {
 } from "@claudexor/core";
 import { noFinalAnswerText, tailBytes, type ContinuityTurn } from "./continuity.js";
 import { admitCurrentProfileDispatch, type ModelGovernedRoute } from "./modelGovernance.js";
-import { familyMemberBlock, preferenceRoute } from "./family-account-admission.js";
+import { familyMemberBlock, type DeclaredAuthModes } from "./family-account-admission.js";
 
 /** Default wall-clock ceiling for one inline summary pass. */
 export const SUMMARY_TIMEOUT_MS = 60_000;
@@ -93,6 +93,9 @@ export interface SummaryRunParams {
   quotaAdmission?: ModelGovernedRoute["quotaAdmission"];
   /** The quota projection a `family/<key>` member is judged by on this send's account. */
   quotaSnapshots?: () => readonly QuotaSnapshot[];
+  /** The lane's credential-route estimate and declared `auth_modes` (RoutedAdapter). */
+  authRouteEstimate?: ModelGovernedRoute["authRouteEstimate"];
+  authModes?: DeclaredAuthModes;
   credentialObserverFactory?: CredentialExecutionObserverFactory;
 }
 
@@ -192,11 +195,14 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
       };
       const member = prepared.receipt.submittedNative ?? prepared.model;
       if (family && member && !isModelFamilySelector(member)) {
+        // The lane's own estimate and declared modes key the default subject as
+        // its own send does; without them every route's limit applies.
         const spent = familyMemberBlock(
           params.quotaSnapshots ?? (() => []),
           params.adapter.id,
-          preferenceRoute(params.authPreference),
-        )(params.credentialProfile, member);
+          params.authRouteEstimate ?? null,
+          params.authModes,
+        )(params.credentialProfile, member, { authPreference: params.authPreference });
         if (spent) throw spent;
       }
     }

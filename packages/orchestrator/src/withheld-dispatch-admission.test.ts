@@ -5,6 +5,7 @@ import {
   admitFamilyMember,
   bindFamilyMemberAdmission,
   familyMemberBlock,
+  preferenceRoute,
   withReviewerFamilyGate,
 } from "./family-account-admission.js";
 import type { QuotaSnapshot } from "@claudexor/schema";
@@ -209,6 +210,139 @@ describe("a dispatch admitted as the only native send (#818)", () => {
     await expect(gated.onBeforeDispatch!(0, geminiOnA)).resolves.toBeUndefined();
     await expect(gated.onBeforeDispatch!(0, claudeOnB)).resolves.toBeUndefined();
     expect(admitted).toEqual([geminiOnA, claudeOnB]);
+  });
+
+  const until = new Date(Date.now() + 60_000).toISOString();
+  const cooldownOn = (
+    route: "vendor_native" | "managed_api_key",
+    subject: string | null = null,
+  ): QuotaSnapshot => ({
+    subject: { harness: "lane", credential_route: route, plan_label: null, subject_id: subject },
+    source: "codex_app_server",
+    observed_at: new Date().toISOString(),
+    freshness: "fresh",
+    constraints: [
+      {
+        id: "cooldown",
+        label: "Cooldown",
+        used_ratio: null,
+        window_seconds: null,
+        resets_at: null,
+        cooldown_until: until,
+      },
+    ],
+  });
+  /** A fictional lane manifest's declared `auth_modes` (capability, not readiness). */
+  const both: Array<"local_session" | "api_key"> = ["local_session", "api_key"];
+  const keyOnly: Array<"api_key"> = ["api_key"];
+  const nativeOnly: Array<"local_session"> = ["local_session"];
+
+  it("keys the default subject by the route the send rides when the readiness estimate is unknown (#121)", async () => {
+    let snapshots: QuotaSnapshot[] = [cooldownOn("vendor_native")];
+    // A degraded configured key leaves the estimate unknown (estimateEffectiveAuthRoute → null);
+    // the manifest declares both modes, so the explicit preference selects one.
+    const check = familyMemberBlock(() => snapshots, "lane", null, both);
+    // Negative: an explicit api_key send never rides the subscription session, at dispatch
+    // or on any later native send of the same call.
+    const keyed = admitFamilyMember(specOf(null, "api_key"), null, check);
+    await expect(admitPreparedProcessing(keyed)).resolves.toBeUndefined();
+    // Positive: the same cooldown still refuses a subscription send before anything is sent.
+    expect(() => admitFamilyMember(specOf(null, "subscription"), null, check)).toThrow(
+      /the default credentials \(lane\) cannot send this request/,
+    );
+    // Positive: the key's own cooldown refuses the key route, including a continuation send.
+    snapshots = [cooldownOn("managed_api_key")];
+    await expect(admitPreparedProcessing(keyed)).rejects.toThrow(/cannot send this request/);
+    // A named row keeps its own credential kind: a preference never moves a cooled
+    // row's verdict to another route.
+    snapshots = [cooldownOn("vendor_native", "row")];
+    expect(
+      check({ profile_id: "row", credential_kind: "config_dir_login" } as never, null, {
+        authPreference: "api_key",
+      }),
+    ).not.toBeNull();
+  });
+
+  it("never lets a preference the lane cannot accept hide the limit of the route it rides", async () => {
+    // The route a preference names exists only where the manifest declares its mode.
+    expect(preferenceRoute("api_key", both)).toBe("api_key");
+    expect(preferenceRoute("subscription", both)).toBe("local_session");
+    expect(preferenceRoute("subscription", keyOnly)).toBeNull();
+    expect(preferenceRoute("api_key", nativeOnly)).toBeNull();
+    expect(preferenceRoute("subscription", [])).toBeNull();
+    expect(preferenceRoute("api_key", null)).toBeNull();
+    expect(preferenceRoute("auto", both)).toBeNull();
+
+    // A key-only lane sends `subscription` on its key: the key's cooldown refuses the
+    // first send, and a continuation of an admitted send refuses with the same verdict.
+    // An unknown declaration (no manifest snapshot) is held to every route the same way.
+    let snapshots: QuotaSnapshot[] = [];
+    for (const declared of [keyOnly, undefined]) {
+      snapshots = [];
+      const check = familyMemberBlock(() => snapshots, "lane", null, declared);
+      const admitted = admitFamilyMember(specOf(null, "subscription"), null, check);
+      snapshots = [cooldownOn("managed_api_key")];
+      let first: unknown;
+      try {
+        admitFamilyMember(specOf(null, "subscription"), null, check);
+      } catch (error) {
+        first = error;
+      }
+      expect((first as Error).message).toMatch(/the default credentials \(lane\) cannot send/);
+      await expect(admitPreparedProcessing(admitted)).rejects.toThrow((first as Error).message);
+    }
+
+    // Symmetric: a native-only lane sends `api_key` on its session, under that session's limit.
+    snapshots = [cooldownOn("vendor_native")];
+    const native = familyMemberBlock(() => snapshots, "lane", null, nativeOnly);
+    expect(() => admitFamilyMember(specOf(null, "api_key"), null, native)).toThrow(
+      /cannot send this request/,
+    );
+    // ... and a named row still decides by its own kind, never another subject's window.
+    expect(
+      native({ profile_id: "row", credential_kind: "api_key" } as never, null, {
+        authPreference: "api_key",
+      }),
+    ).toBeNull();
+  });
+
+  it("judges a profile-less reviewer seat by the route its declared modes let its preference name", async () => {
+    let snapshots: QuotaSnapshot[] = [];
+    const seat = (authModes?: Array<"local_session" | "api_key">) =>
+      withReviewerFamilyGate(
+        {
+          reviewers: [{ adapter: { id: "lane" } as never, providerFamily: "google", authModes }],
+          onBeforeDispatch: async (_index: number, _actual: HarnessRunSpec) => {},
+        },
+        () => snapshots,
+      ).onBeforeDispatch!;
+    // Positive: a seat whose manifest declares both modes sends its explicit route past the
+    // other route's cooldown.
+    for (const [cooled, preference] of [
+      ["managed_api_key", "subscription"],
+      ["vendor_native", "api_key"],
+    ] as const) {
+      snapshots = [cooldownOn(cooled)];
+      await expect(seat(both)(0, specOf(null, preference))).resolves.toBeUndefined();
+    }
+    // Negative: the route's own cooldown, an unknown declaration, and a preference the seat
+    // cannot accept each keep the limit; a named row decides by its own kind.
+    const refusals = [
+      ["vendor_native", both, specOf(null, "subscription")],
+      ["managed_api_key", both, specOf(null, "api_key")],
+      ["vendor_native", undefined, specOf(null, "api_key")],
+      ["managed_api_key", keyOnly, specOf(null, "subscription")],
+      ["vendor_native", nativeOnly, specOf(null, "api_key")],
+      [
+        "vendor_native",
+        both,
+        specOf({ profile_id: "row", credential_kind: "config_dir_login" }, "api_key"),
+      ],
+    ] as const;
+    for (const [cooled, modes, spec] of refusals) {
+      snapshots = [cooldownOn(cooled, spec.credential_profile ? "row" : null)];
+      await expect(seat(modes && [...modes])(0, spec)).rejects.toThrow(/cannot send this request/);
+    }
   });
 
   it("never spends shared processingAdmission on an already-cancelled step", async () => {

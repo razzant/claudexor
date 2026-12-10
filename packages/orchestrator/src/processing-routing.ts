@@ -18,6 +18,7 @@ import {
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import type { ReviewerSpec } from "@claudexor/review";
 import { withheldCostBasis } from "./auth-route-classification.js";
+import { effectiveAuthPreference } from "./credential-profiles.js";
 import { isDispatchRefusal } from "./modelGovernance.js";
 import type { LaneAccountSubject } from "./lane-admission.js";
 import {
@@ -72,7 +73,11 @@ export async function prepareRoutedProcessing(
     routes.map(async (route) => {
       const harnessId = route.adapter.id;
       if (familyAccounts)
-        route.familyMemberBlock = familyAccounts.memberBlock(harnessId, route.authRouteEstimate);
+        route.familyMemberBlock = familyAccounts.memberBlock(
+          harnessId,
+          route.authRouteEstimate,
+          route.authModes,
+        );
       if (!input.processingPreference && !route.adapter.prepareProcessing) return;
       route.processingAllowPaid =
         config.routing.paid_fallback !== "never" &&
@@ -107,6 +112,13 @@ export async function prepareRoutedProcessing(
             harnessId,
             model: route.quotaAdmission.model,
             defaultRoute: route.authRouteEstimate,
+            // The preference this lane's sends carry (its run, harness, then routing config).
+            authPreference: effectiveAuthPreference(
+              route.quotaAdmission.pinnedNative ? "subscription" : input.authPreference,
+              config.harnesses?.[harnessId]?.auth_preference,
+              config.routing.auth_preference,
+            ),
+            declared: route.authModes,
             admission: () => route.quotaAdmission,
             admit: async (profile) =>
               void Object.assign(route, await familyAccounts!.subject(route, profile)),
@@ -306,7 +318,9 @@ export async function prepareReviewerProcessing(
           ? prepareFamilyAccount({
               harnessId: reviewer.adapter.id,
               model: reviewer.requestedModel,
-              defaultRoute: seam.route,
+              defaultRoute: null,
+              authPreference: reviewer.authPreference,
+              declared: reviewer.authModes,
               admission: () => ({ profile: reviewer.credentialProfile ?? null }),
               admit: async (profile) => {
                 reviewer = { ...reviewer, credentialProfile: profile, profilePinned: false };

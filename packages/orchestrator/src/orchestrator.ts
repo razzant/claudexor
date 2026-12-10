@@ -770,6 +770,7 @@ export interface RoutedAdapter {
   /** Pre-spawn credential-route estimate (INV-061 projection of preference x
    * doctor source readiness); null = undecidable, model gates stay fail-closed. */
   authRouteEstimate: "local_session" | "api_key" | null;
+  authModes?: familyAccount.DeclaredAuthModes;
   /** Quota identity resolved before pool ranking. The model is frozen for the
    * initial route; a fallback/downgrade model forces a fresh profile preflight
    * before spawn instead of reusing this admission. */
@@ -1469,6 +1470,7 @@ export class Orchestrator {
               this.authPreferenceForHarness(input.repoRoot, id, input.authPreference),
               status.authSources,
             ),
+          authModes: manifest.auth_modes,
           quotaAdmission: { model: null, profile: null, route: null, profileVerification: null },
           diagnosticGeneration,
           supportsSynthesize: manifest.capabilities.synthesize,
@@ -1725,10 +1727,7 @@ export class Orchestrator {
         const status = statusById.get(r.adapter.id);
         const authModes = status?.manifest?.auth_modes ?? [];
         const metric = metrics[r.adapter.id];
-        // Auth mode for routing: prefer the ROUTE EVIDENCE from the
-        // last settled attempt (adapter-disclosed, persisted in metrics) over
-        // the manifest capability guess — auth_modes lists what a harness CAN
-        // use, not what it actually runs under.
+        // Prefer the last settled route: manifest auth_modes declare capability, not actual use.
         const guessedAuthMode = authModes.includes("local_session")
           ? ("local_session" as const)
           : authModes.includes("api_key")
@@ -2100,7 +2099,7 @@ export class Orchestrator {
     processingAdmission?: import("@claudexor/core").ProcessingAdmission,
     physicalDispatchStarted?: () => void,
     /** An Ask's withheld-$0 mode and pin: its summary send is priced like the lane's own. */
-    route?: Pick<RoutedAdapter, "diagnosticGeneration" | "quotaAdmission">,
+    route?: Parameters<typeof summaryRouteFacts>[0],
   ): Promise<{ pointerLine: string | null } | null> {
     const ctx = runInput.threadContinuity;
     if (!runInput.threadId || !ctx) return null;
