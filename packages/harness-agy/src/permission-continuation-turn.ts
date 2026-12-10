@@ -64,6 +64,8 @@ export type AgyTurnOutcome = {
   notRetryable: boolean;
   independentTerminal: boolean;
   confirmedUsage: AgyUsage | null;
+  /** The model the `init` that confirmed this turn's conversation reported. */
+  observedModel: string | null;
   toolCalls: number;
   wrote: boolean;
   abandonSpeech: (reasonText: string) => Generator<HarnessEvent>;
@@ -344,6 +346,7 @@ export async function* runAgyTurn(
   let sawUnconfirmedOutput = false;
   let independentTerminal = false;
   let confirmedUsage: AgyUsage | null = null;
+  let observedModel: string | null = null;
   let toolCalls = 0;
   let wrote = false;
 
@@ -399,6 +402,7 @@ export async function* runAgyTurn(
         ) {
           identity = "confirmed";
           reportedConversation = expected;
+          observedModel = nonEmptyString(ev.observed_model);
           speech.interrupt();
           yield isContinuation
             ? {
@@ -447,6 +451,7 @@ export async function* runAgyTurn(
         } else {
           if (reportedConversation === null) reportedConversation = reported;
           if (seenFrameConversation === null) seenFrameConversation = reported;
+          observedModel ??= nonEmptyString(ev.observed_model);
           speech.interrupt();
           yield ev;
         }
@@ -579,6 +584,7 @@ export async function* runAgyTurn(
     notRetryable,
     independentTerminal,
     confirmedUsage,
+    observedModel,
     toolCalls,
     wrote,
     abandonSpeech: (reasonText) => speech.abandon(reasonText),

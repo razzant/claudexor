@@ -3552,9 +3552,13 @@ keeps the genuine `rate_limit` for account quota accounting alongside the saved
 `permission_denial` so the orchestrator stops without rotating to a new account or
 conversation. Stop, `adapter.cancel` and the attempt deadline are checked after async
 preparation right before process spawn (never spending `processingAdmission` on a
-cancelled step), the program and live `(profile, model)` quota admission (for both
-`family/<key>` selectors and explicit model IDs) are confirmed again before each extra
-send, and a dispatch admitted as the only native send
+cancelled step), the program, the session policy and live `(profile, model)` quota
+admission (for both `family/<key>` selectors and explicit model IDs; for an implicit
+model, the model the confirmed conversation reported) are confirmed again before each
+extra send, after the consumer has taken that continuation's status and with no further
+event before the send, together with the profile's credential binding captured at the
+call's first dispatch (a sign-in or replacement of that profile since then refuses the
+send with `credential_binding_changed` as `admission_refused`), and a dispatch admitted as the only native send
 (`spec.extra.singleNativeDispatch`, set by the dispatch owner after a readiness timeout
 or for bounded `max_turns: 1` summary sends) never continues. Externally it stays one
 try: one `started`, one `completed`, an `agy_permission_denial_continued` status per

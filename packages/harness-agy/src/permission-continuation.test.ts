@@ -5,7 +5,12 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
+import {
+  CONTINUITY_IDENTITY_MISMATCH_CODE,
+  confirmedNativeModel,
+  observeCredentialExecution,
+  type CredentialExecutionObserverFactory,
+} from "@claudexor/core";
 import type { HarnessEvent } from "@claudexor/schema";
 import { HarnessEvent as EventSchema, HarnessRunSpec } from "@claudexor/schema";
 import {
@@ -87,10 +92,20 @@ function harness(turns: Turn[], extra: Partial<AgyContinuationOptions> = {}) {
   };
   return {
     launched,
-    async collect(): Promise<HarnessEvent[]> {
+    /** `consume` stands for the consumer's own wait on an event (its journal write);
+     * `observer` observes the execution as the engine does (credential binding). */
+    async collect(
+      consume?: (event: HarnessEvent) => Promise<void> | void,
+      observer?: CredentialExecutionObserverFactory,
+    ): Promise<HarnessEvent[]> {
       const out: HarnessEvent[] = [];
-      for await (const event of runAgyWithPermissionContinuation(options))
+      const stream = runAgyWithPermissionContinuation(options);
+      for await (const event of observer
+        ? observeCredentialExecution("agy", options.spec, stream, observer)
+        : stream) {
         out.push(EventSchema.parse(event));
+        await consume?.(out.at(-1)!);
+      }
       return out;
     },
   };
@@ -269,7 +284,8 @@ describe("agy permission continuation (#818)", () => {
     });
     const refused = await changed.collect();
     expect(changed.launched).toHaveLength(1);
-    expect(codes(refused)).not.toContain("agy_permission_denial_continued");
+    // The program is confirmed at the launch boundary, after the notice.
+    expect(codes(refused)).toContain("agy_permission_denial_continued");
     expect(refused.filter((event) => event.permission_denial)).toHaveLength(1);
     expect(refused.find((event) => event.permission_denial)?.payload).toMatchObject({
       continuations: 0,
@@ -804,12 +820,106 @@ describe("agy permission continuation (#818)", () => {
     const out = await run.collect();
     expect(checks).toBe(1);
     expect(run.launched).toHaveLength(1);
-    expect(codes(out)).toContain("agy_permission_continuation_admission_refused");
-    expect(codes(out)).not.toContain("agy_permission_denial_continued");
+    // Admission is decided at the launch boundary, after the notice it follows.
+    expect(codes(out)).toEqual(
+      expect.arrayContaining([
+        "agy_permission_denial_continued",
+        "agy_permission_continuation_admission_refused",
+      ]),
+    );
+    expect(codes(out).indexOf("agy_permission_denial_continued")).toBeLessThan(
+      codes(out).indexOf("agy_permission_continuation_admission_refused"),
+    );
     expect(out.find((event) => event.permission_denial)?.payload).toMatchObject({
       continuations: 0,
       continuation_stopped: "admission_refused",
     });
+  });
+
+  it("decides each continuation at its launch boundary, after the consumer's wait on the notice", async () => {
+    const GEMINI_FIXTURE = "workspace-write-denied-after-text-gemini.jsonl";
+    const GEMINI_CONVERSATION = "00000000-0000-4000-8000-000000000002";
+    type Change = "none" | "policy" | "quota" | "binding";
+    // Fictional account facts the consumer's wait on the notice may change.
+    const scenario = async (change: Change, turns: Turn[]) => {
+      const state = { policyRevision: 1, thirdPartyCooled: false, bindingCurrent: true };
+      const admitted: Array<string | null> = [];
+      let policyChecks = 0;
+      const run = harness(turns, {
+        spec: specOf(`ses-boundary-${change}`, {
+          processingAdmission: (actual: HarnessRunSpec) => {
+            const model = confirmedNativeModel(actual);
+            admitted.push(model);
+            if (state.thirdPartyCooled && model?.startsWith("claude-"))
+              throw new Error(`synthetic third-party cooldown refuses "${model}"`);
+          },
+        }),
+        confirmPolicy: () => {
+          policyChecks += 1;
+          return state.policyRevision === 1
+            ? { ok: true }
+            : { ok: false, reason: "policy_changed", detail: "synthetic revision moved" };
+        },
+      });
+      const out = await run.collect(
+        async (event) => {
+          if (event.payload?.["code"] !== "agy_permission_denial_continued") return;
+          await new Promise((resolve) => setTimeout(resolve, 0)); // the consumer's journal wait
+          if (change === "policy") state.policyRevision = 2;
+          if (change === "quota") state.thirdPartyCooled = true;
+          if (change === "binding") state.bindingCurrent = false;
+        },
+        () => ({ observe: () => {}, finish: () => {}, bindingCurrent: () => state.bindingCurrent }),
+      );
+      const cut = out.find((event) => event.permission_denial);
+      return { out, cut, admitted, policyChecks, launched: run.launched.length };
+    };
+    const cutThenDone = (): Turn[] => [
+      { frames: frames(AFTER_TEXT) },
+      { frames: frames(CONTINUED) },
+    ];
+
+    // Positive control: the confirmed conversation's model reaches the one admission per send.
+    const twice = await scenario("none", [
+      { frames: frames(AFTER_TEXT) },
+      { frames: frames(AFTER_TEXT) },
+      { frames: frames(CONTINUED) },
+    ]);
+    expect(twice.launched).toBe(3);
+    expect(twice.admitted).toEqual(["claude-sonnet-5-5-high", "claude-sonnet-5-5-high"]);
+    expect(twice.policyChecks).toBe(2);
+    expect(twice.cut).toBeUndefined();
+    expect(twice.out.find((event) => event.final === true)?.text).toContain("DONE.");
+
+    // A policy change during the wait: no admission spent, nothing launched.
+    const policy = await scenario("policy", cutThenDone());
+    expect(policy.launched).toBe(1);
+    expect(policy.admitted).toEqual([]);
+    expect(codes(policy.out)).toContain("agy_permission_continuation_policy_changed");
+    expect(policy.cut?.payload).toMatchObject({ continuation_stopped: "policy_changed" });
+
+    // A 429 recorded during the wait refuses the actual (Claude) model: one admission, no launch.
+    const quota = await scenario("quota", cutThenDone());
+    expect(quota.launched).toBe(1);
+    expect(quota.admitted).toEqual(["claude-sonnet-5-5-high"]);
+    expect(quota.cut?.payload).toMatchObject({ continuation_stopped: "admission_refused" });
+    expect(String(quota.cut?.payload?.["admission_refusal"])).toContain("claude-sonnet-5-5-high");
+
+    // The profile's binding moved during the wait: refused before any admission is spent.
+    const binding = await scenario("binding", cutThenDone());
+    expect(binding.launched).toBe(1);
+    expect(binding.admitted).toEqual([]);
+    expect(binding.cut?.payload).toMatchObject({ continuation_stopped: "admission_refused" });
+    expect(String(binding.cut?.payload?.["admission_refusal"])).toContain("changed binding");
+
+    // The same third-party cooldown does not stop a Gemini conversation.
+    const gemini = await scenario("quota", [
+      { frames: frames(GEMINI_FIXTURE) },
+      { frames: inConversation(frames(CONTINUED), GEMINI_CONVERSATION) },
+    ]);
+    expect(gemini.launched).toBe(2);
+    expect(gemini.admitted).toEqual(["gemini-4-hydrogen-high"]);
+    expect(gemini.cut).toBeUndefined();
   });
 
   it("preserves termination_unconfirmed error and payload on a mismatched continuation and keeps mismatch usage raw", async () => {

@@ -10,6 +10,7 @@ import type {
   PreparedHarnessProcessing,
 } from "./adapter.js";
 import { abortSignalFromSpec } from "./runloop.js";
+import { assertCredentialBindingFence } from "./credential-binding-fence.js";
 
 /** Shared fallback for adapters without service controls. Never changes model,
  * effort, credential route, or output policy. Native observations stay unknown.
@@ -48,8 +49,34 @@ export async function prepareHarnessProcessing(
  * the exact prepared spec, after account/model resolution and before spawn. */
 export type ProcessingAdmission = (spec: HarnessRunSpec) => void | Promise<void>;
 
-export async function admitPreparedProcessing(spec: HarnessRunSpec): Promise<void> {
+// Native observation for this in-process admission only. A serialized run spec
+// cannot supply it; normal object spreads within the admission chain preserve it.
+const CONFIRMED_NATIVE_MODEL = Symbol("confirmedNativeModel");
+type NativeAdmissionSpec = HarnessRunSpec & { [CONFIRMED_NATIVE_MODEL]?: string };
+
+/** The model id a confirmed native conversation reported, attached by an
+ * adapter to the spec of an in-call continuation's admission; null when none
+ * was attached. Quota admission judges a send whose model is otherwise
+ * implicit by it; it never selects or changes the route. */
+export function confirmedNativeModel(spec: HarnessRunSpec): string | null {
+  return (spec as NativeAdmissionSpec)[CONFIRMED_NATIVE_MODEL] ?? null;
+}
+
+/** Admit one native send. Inside an observed execution (an in-call
+ * continuation) the execution's credential binding must still be current
+ * first; `facts.confirmedModel` is what that execution's confirmed
+ * conversation reported as its model. */
+export async function admitPreparedProcessing(
+  spec: HarnessRunSpec,
+  facts: { confirmedModel?: string | null } = {},
+): Promise<void> {
   if (abortSignalFromSpec(spec)?.aborted) return;
+  assertCredentialBindingFence(spec);
   const admission = spec.extra["processingAdmission"];
-  if (typeof admission === "function") await (admission as ProcessingAdmission)(spec);
+  if (typeof admission !== "function") return;
+  const confirmed = facts.confirmedModel?.trim();
+  const actual: NativeAdmissionSpec = confirmed
+    ? { ...spec, [CONFIRMED_NATIVE_MODEL]: confirmed }
+    : spec;
+  await (admission as ProcessingAdmission)(actual);
 }

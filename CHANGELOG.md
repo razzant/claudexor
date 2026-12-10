@@ -15,8 +15,9 @@ on GitHub Releases.
      answer or review verdict. Claudexor can resume the same confirmed
      conversation up to twice with the original access, asking the model to
      finish the permitted work and say what was refused. The refused permission
-     is not granted. Cancellation or an exhausted quota for the selected model
-     stops further sends. If the conversation or its policy cannot be
+     is not granted. Cancellation, a new sign-in of that profile or an
+     exhausted quota for the model the conversation actually used stops
+     further sends, checked right before each send. If the conversation or its policy cannot be
      confirmed, the caller receives a typed refusal and the partial text.
   2. **Antigravity quota (`#823`):** `Third-party quota reached` and
      `Individual quota reached` are recognized as usage limits. A third-party
