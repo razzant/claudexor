@@ -1,6 +1,6 @@
 {
   "name": "@claudexor/harness-grok",
-  "version": "6.6.5",
+  "version": "6.7.0",
   "license": "MIT",
   "description": "Grok Build CLI adapter using grok.com subscription authentication.",
   "type": "module",

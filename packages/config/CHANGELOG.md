@@ -1,5 +1,12 @@
 # @claudexor/config
 
+## 6.7.0
+
+### Patch Changes
+
+- @claudexor/schema@6.7.0
+- @claudexor/util@6.7.0
+
 ## 6.6.5
 
 ### Patch Changes

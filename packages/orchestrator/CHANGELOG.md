@@ -1,5 +1,25 @@
 # @claudexor/orchestrator
 
+## 6.7.0
+
+### Patch Changes
+
+- @claudexor/arbitration@6.7.0
+- @claudexor/artifact-store@6.7.0
+- @claudexor/budget@6.7.0
+- @claudexor/config@6.7.0
+- @claudexor/context@6.7.0
+- @claudexor/core@6.7.0
+- @claudexor/delivery@6.7.0
+- @claudexor/event-log@6.7.0
+- @claudexor/gateway@6.7.0
+- @claudexor/policy@6.7.0
+- @claudexor/review@6.7.0
+- @claudexor/schema@6.7.0
+- @claudexor/synthesis@6.7.0
+- @claudexor/util@6.7.0
+- @claudexor/workspace@6.7.0
+
 ## 6.6.5
 
 ### Patch Changes

@@ -1,5 +1,16 @@
 # @claudexor/control-api
 
+## 6.7.0
+
+### Patch Changes
+
+- @claudexor/delivery@6.7.0
+- @claudexor/event-log@6.7.0
+- @claudexor/schema@6.7.0
+- @claudexor/secrets@6.7.0
+- @claudexor/util@6.7.0
+- @claudexor/workspace@6.7.0
+
 ## 6.6.5
 
 ### Patch Changes

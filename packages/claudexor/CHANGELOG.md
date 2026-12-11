@@ -1,5 +1,15 @@
 # claudexor
 
+## 6.7.0
+
+### Minor Changes
+
+- Unify account failure observations, Codex SSE retry-after parsing, and typed model failure facts (`problem.context.failure`, `AccountObservationLedger`, `includeObservations=true` with `overloads[]` and `duplicateIdentities[]`), and gate provider overloads and 5xx server failures out of `QuotaRegistry` reactive cooldowns (CONCEPT-CHANGE INV-135).
+
+### Patch Changes
+
+- @claudexor/cli@6.7.0
+
 ## 6.6.5
 
 ### Patch Changes

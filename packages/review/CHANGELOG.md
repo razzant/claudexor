@@ -1,5 +1,17 @@
 # @claudexor/review
 
+## 6.7.0
+
+### Patch Changes
+
+- @claudexor/budget@6.7.0
+- @claudexor/config@6.7.0
+- @claudexor/context@6.7.0
+- @claudexor/core@6.7.0
+- @claudexor/schema@6.7.0
+- @claudexor/util@6.7.0
+- @claudexor/workspace@6.7.0
+
 ## 6.6.5
 
 ### Patch Changes
