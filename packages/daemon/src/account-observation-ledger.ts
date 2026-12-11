@@ -235,12 +235,11 @@ export class AccountObservationLedger {
       account_fingerprint?: string | null;
       cause: "overload" | "server_error";
       retry_after_ms?: number;
-      observed_at_ms?: number;
     },
     binding?: AccountObservationBinding,
   ): void {
     if (!this.canWrite(value.harness_id, binding)) return;
-    const { retry_after_ms, observed_at_ms, account_fingerprint, ...raw } = value;
+    const { retry_after_ms, account_fingerprint, ...raw } = value;
     const fp = this.resolveFingerprint(
       value.harness_id,
       value.profile_id,
@@ -254,14 +253,11 @@ export class AccountObservationLedger {
     )
       return;
     const nowMs = this.now().getTime();
-    const anchorMs =
-      observed_at_ms !== undefined && Number.isFinite(observed_at_ms)
-        ? Math.min(observed_at_ms, nowMs)
-        : nowMs;
     let ttlMs = SERVER_OBSERVATION_TTL_MS;
     if (retry_after_ms !== undefined && Number.isFinite(retry_after_ms)) {
       if (retry_after_ms === 0) {
-        // Newer zero-delay hint replaces/clears any older server mark under the same order fence.
+        // Newer zero-delay hint clears older server marks and fences older in-flight failures.
+        this.recordOrderFloor(value.harness_id, value.profile_id, value.requested_model, fp, order);
         this.deleteMatchingOlder(
           this.server,
           value.harness_id,
@@ -276,23 +272,11 @@ export class AccountObservationLedger {
         ttlMs = Math.min(Math.round(retry_after_ms), SERVER_OBSERVATION_TTL_MS);
       }
     }
-    const expiresMs = anchorMs + ttlMs;
-    if (expiresMs <= nowMs) {
-      this.deleteMatchingOlder(
-        this.server,
-        value.harness_id,
-        value.profile_id,
-        value.requested_model,
-        fp,
-        order,
-      );
-      return;
-    }
     const obs = AccountOverloadObservationSchema.parse({
       ...raw,
       account_fingerprint: fp,
-      observed_at: new Date(anchorMs).toISOString(),
-      expires_at: new Date(expiresMs).toISOString(),
+      observed_at: new Date(nowMs).toISOString(),
+      expires_at: new Date(nowMs + ttlMs).toISOString(),
     });
     this.upsert(this.server, { kind: "server", ...obs }, order);
   }
@@ -422,10 +406,28 @@ export class AccountObservationLedger {
     binding?: AccountObservationBinding,
   ): string | null {
     if (provided) {
-      this.noteFingerprint(harnessId, profileId, provided, binding);
+      // Only seed an unknown slot here; catalog observation owns authoritative identity switches.
+      if (this.fingerprintOf(harnessId, profileId) === null) {
+        this.noteFingerprint(harnessId, profileId, provided, binding);
+      }
       return provided;
     }
     return this.fingerprintOf(harnessId, profileId);
+  }
+
+  private recordOrderFloor(
+    harnessId: string,
+    profileId: string,
+    requestedModel: string | null,
+    fingerprint: string | null,
+    order: number,
+  ): void {
+    const keys = [identityKey(harnessId, "p", profileId, requestedModel)];
+    if (fingerprint) keys.push(identityKey(harnessId, "fp", fingerprint, requestedModel));
+    for (const sk of keys) {
+      this.servedOrders.set(sk, Math.max(this.servedOrders.get(sk) ?? -1, order));
+    }
+    boundMap(this.servedOrders, MAX_INDEX_ENTRIES);
   }
 
   private servedAfter(
@@ -456,6 +458,11 @@ export class AccountObservationLedger {
         )
           continue;
         map.delete(k);
+        if (
+          map !== this.substituted &&
+          this.servedAfter(harnessId, profileId, row.obs.requested_model, fingerprint, row.order)
+        )
+          continue;
         const targetKey = identityKey(harnessId, "fp", fingerprint, row.obs.requested_model);
         const existing = map.get(targetKey);
         const promoted: AccountSoftObservation = { ...row.obs, account_fingerprint: fingerprint };

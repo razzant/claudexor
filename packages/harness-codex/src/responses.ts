@@ -304,7 +304,8 @@ export function providerProblem(
     problemCode: code,
     retryAfterMs,
   });
-  const isServerCause = failure.cause === "overload" || failure.cause === "server_error";
+  const isServerCause =
+    serverStatus || failure.cause === "overload" || failure.cause === "server_error";
   if (retryAfterMs !== undefined) context.retryAfterMs = retryAfterMs;
   if (retryDateIso && !isServerCause) context.resetsAt = retryDateIso;
   const reset = counter(error?.resets_at);

@@ -63,15 +63,20 @@ export function bindModelAccountEvidence(args: {
       const parsedFailure = ModelFailureFact.safeParse(context.failure);
       const failureCause = parsedFailure.success ? parsedFailure.data.cause : null;
       const httpStatus = typeof context.httpStatus === "number" ? context.httpStatus : null;
-      // Provider overloads and 5xx server failures carry pacing delays, never spent windows.
-      // Genuine quota, rate-limit, and vendor-dated auth refresh pacing keep their cooldowns.
+      // Only quota, rate-limit, and vendor-dated auth refresh pacing write text cooldowns.
+      // Server failures (overload/5xx) and request faults (400 overflow/bad_request) never write quota.
       const isServerFailure =
         failureCause === "overload" ||
         failureCause === "server_error" ||
         (httpStatus !== null && httpStatus >= 500) ||
         (failureCause === null && problem?.code === "provider_failed");
+      const allowsPacing =
+        failureCause !== null
+          ? failureCause === "quota" || failureCause === "rate_limit" || failureCause === "auth"
+          : !isServerFailure;
       if (
         !isServerFailure &&
+        allowsPacing &&
         (typeof context.resetsAt === "string" || typeof context.retryAfterMs === "number")
       ) {
         event.rate_limit = {

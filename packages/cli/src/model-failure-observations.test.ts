@@ -589,7 +589,7 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
         },
         problem: providerProblem(
           400,
-          { error: { code: "string_above_max_length" } },
+          { error: { code: "string_above_max_length", headers: { "retry-after-ms": "60000" } } },
           undefined,
           f.clock.now,
         ),
@@ -602,6 +602,7 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
     });
     expect(failed.problem?.context.retryOnOtherAccount).toBeUndefined();
     expect(f.observations.liveRefusals()).toEqual([]);
+    expect(f.quota.read().snapshots).toEqual([]);
   });
 
   it("keeps Orchestrator preProgressPoolEvidence aligned with next_up under server overload and alias marks", async () => {

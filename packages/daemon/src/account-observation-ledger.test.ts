@@ -338,5 +338,27 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
     expect(
       ledger.liveOverloads().filter((o) => o.profile_id === "real-a" || o.profile_id === hexFp),
     ).toHaveLength(2);
+    // 6. Older in-flight failure cannot resurrect a server mark cleared by a newer zero-delay response.
+    const lateFailure = ledger.bind("codex", "c1");
+    const newerZero = ledger.bind("codex", "c2");
+    ledger.recordServerFailure(
+      serverFailure({
+        profile_id: "c2",
+        account_fingerprint: "fp-c",
+        cause: "overload",
+        retry_after_ms: 0,
+      }),
+      newerZero,
+    );
+    ledger.recordServerFailure(
+      serverFailure({
+        profile_id: "c1",
+        account_fingerprint: "fp-c",
+        cause: "overload",
+        retry_after_ms: 60_000,
+      }),
+      lateFailure,
+    );
+    expect(ledger.liveOverloads().filter((o) => o.account_fingerprint === "fp-c")).toEqual([]);
   });
 });

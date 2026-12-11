@@ -701,12 +701,16 @@ describe("Codex native SSE outcomes", () => {
       reason: null,
       source: "fixture",
     };
-    // The documented Flex capacity refusal keeps its typed no-generation outcome.
-    const documented = providerProblem(429, { error: { code: "resource_unavailable" } });
-    expect(processingAdmissionProblem(documented, options, submitted)).toMatchObject({
+    // The documented Flex capacity refusal keeps its typed no-generation outcome and drops resetsAt.
+    const documented = providerProblem(429, {
+      error: { code: "resource_unavailable", resets_at: 1900000000 },
+    });
+    const flexCap = processingAdmissionProblem(documented, options, submitted);
+    expect(flexCap).toMatchObject({
       code: "processing_unavailable",
       context: { processingRefusal: "capacity", generationStarted: false },
     });
+    expect(flexCap.context).not.toHaveProperty("resetsAt");
     // The same class behind an unknown code rides only the display key: with no
     // `vendorCode` the classifier returns the problem itself, so the new key
     // cannot switch the Flex or tariff decision.
