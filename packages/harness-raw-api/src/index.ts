@@ -23,14 +23,7 @@ import {
   missingRouteModel,
   parseUnifiedDiff,
 } from "@claudexor/core";
-import {
-  CLAUDEXOR_VERSION,
-  normalizeRetryDelayMs,
-  measureWork,
-  nowIso,
-  redactSecrets,
-  sha256,
-} from "@claudexor/util";
+import { CLAUDEXOR_VERSION, measureWork, nowIso, sha256 } from "@claudexor/util";
 import { instanceApiKey, readCatalogWithKey, readRawApiCatalog, requestKeyFor } from "./catalog.js";
 export {
   KEY_ALLOWANCE_SOURCE,
@@ -40,24 +33,28 @@ export {
   type KeyCredential,
 } from "./key-allowance.js";
 import { parseChatCompletion } from "./parse.js";
-import {
-  isTerminalProviderCompletion,
-  providerCompletionErrorEvent,
-  redactAndBound,
-} from "./providerError.js";
+import { nativeMediaPost } from "./media-post.js";
 import {
   estimateMessageTokens,
   finalWindowRefusal,
-  imageInputDisclosure,
+  attachmentDisclosures,
+  attachmentsNeedCatalog,
+  carriesNativeMedia,
   patchIntent,
+  rawApiAttachmentInputs,
   rawApiMessages,
   rawApiRequestCapacity,
+  rawApiRequestExtras,
   rawContextDisclosure,
+  unsupportedRawApiAttachment,
+  type RawApiMediaWire,
 } from "./request.js";
+import { answeredFailure, httpFailure, thrownFailure, type PostStage } from "./post-failure.js";
+export type { RawApiMediaWire } from "./request.js";
 
-/** A stalled remote endpoint must not hang a run forever. */
+/** A stalled remote endpoint must not hang a run forever: from the POST to the
+ * whole answer, uploads with native media included. */
 const RAW_API_TIMEOUT_MS = 180_000;
-const RAW_API_TRANSIENT_STATUS = new Set([408, 502, 503, 504]);
 // A remote endpoint reads no files, so no change review (INV-042): `plan`/`spec`
 // stay for work that claims no project; run admission refuses a project (#137).
 const RAW_API_ENABLED_INTENTS = ["implement", "plan", "spec", "synthesize", "explain"] as const;
@@ -124,6 +121,11 @@ export interface RawApiConfig {
   routingVariants?: readonly ModelRoutingVariant[];
   /** Suffixes this instance refuses on any id (#393): `model_refused_variants`. */
   refusedVariants?: readonly RefusedModelVariant[];
+  /** Native video, audio and PDF input on this endpoint's own wire dialect.
+   * Absent: images and the text types (`text/plain`, `text/markdown`,
+   * `application/json`, read as UTF-8) only, the generic OpenAI-compatible
+   * contract; any other file is refused before sending, never decoded as text. */
+  mediaWire?: RawApiMediaWire;
 }
 
 /**
@@ -151,6 +153,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
     chosenModel(spec.model_hint) ?? instanceChoice?.model ?? null;
   const routingVariants = config.routingVariants ?? [];
   const refusedVariants = config.refusedVariants ?? [];
+  const mediaWire = config.mediaWire;
   const instance = { id, baseUrl, keyEnv };
   const apiKey = (env?: Record<string, string | null | undefined>) => instanceApiKey(instance, env);
 
@@ -190,7 +193,8 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
           // final answer -> WorkReport unsupported (work_state stays unverified).
           work_report_transport: "unsupported",
           // The chat-completions request sends no `reasoning_effort` field
-          // (body is {model, messages} only) -> effort is not a tunable surface.
+          // (body is {model, messages}, plus the media wire's PDF engine request)
+          // -> effort is not a tunable surface.
           effort_levels: [],
           ...(routingVariants.length > 0 ? { model_routing_variants: [...routingVariants] } : {}),
           ...(refusedVariants.length > 0 ? { model_refused_variants: [...refusedVariants] } : {}),
@@ -209,22 +213,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
             auxiliary_writable_roots: false,
           },
           isolation: { supported_containment: ["env_or_file_injection"] },
-          attachment_inputs: [
-            {
-              kind: "image",
-              mime_types: ["image/png", "image/jpeg", "image/gif", "image/webp"],
-              max_bytes: 20 * 1024 * 1024,
-              max_count: 20,
-              transport: "base64_inline",
-            },
-            {
-              kind: "file",
-              mime_types: ["text/plain", "text/markdown", "application/json"],
-              max_bytes: 1024 * 1024,
-              max_count: 10,
-              transport: "text_inline",
-            },
-          ],
+          attachment_inputs: rawApiAttachmentInputs(mediaWire),
         },
         auth_modes: ["api_key"],
         access_profiles_supported: ["readonly"],
@@ -342,6 +331,14 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
         return;
       }
       const { key } = credential;
+      const unsupported = unsupportedRawApiAttachment(spec, mediaWire, id);
+      if (unsupported) {
+        // Before any request: a class this wire cannot carry is never decoded,
+        // described or replaced, and no other route or payer stands in.
+        yield { type: "error", session_id: spec.session_id, ts: nowIso(), error: unsupported };
+        yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+        return;
+      }
       const model = requestModel(spec);
       // The engine refuses a missing model first; a direct dispatch stops here too.
       if (!model) {
@@ -377,11 +374,13 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
         yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
         return;
       }
+      // How far the POST got: a media request that began may have been billed (post-failure.ts).
+      let posted: PostStage = "no";
+      const media = carriesNativeMedia(spec, mediaWire);
+      const specSignal = abortSignalFromSpec(spec);
+      let timeoutSignal: AbortSignal | undefined;
       try {
-        const specSignal = abortSignalFromSpec(spec);
-        const timeoutSignal = AbortSignal.timeout(RAW_API_TIMEOUT_MS);
-        const signal = specSignal ? AbortSignal.any([specSignal, timeoutSignal]) : timeoutSignal;
-        const messages = rawApiMessages(spec);
+        const messages = rawApiMessages(spec, mediaWire);
         const budget = packet?.budget;
         if (budget && patchIntent(spec)) {
           // #147 backstop: the packet was sized for this request; a request that
@@ -404,49 +403,45 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
           const raw_context = { model, estimated_request_tokens: estimated, budget };
           yield { type: "status", session_id: spec.session_id, ts: nowIso(), text, raw_context };
         }
-        if (spec.attachments.some((a) => a.kind === "image")) {
+        if (attachmentsNeedCatalog(spec, mediaWire)) {
           // The dispatch gate's read of this key's catalog when it made one,
           // else one read with the key this request sends.
           const read = dispatchModelCatalog(spec) ?? (await readCatalogWithKey(instance, key));
           const row =
             read.status === "listed" ? catalogRowFor(model, read.models, routingVariants) : null;
-          const text = imageInputDisclosure(model, row);
-          if (text) yield { type: "status", session_id: spec.session_id, ts: nowIso(), text };
+          for (const status of attachmentDisclosures(spec, model, row, mediaWire))
+            yield { type: "status", session_id: spec.session_id, ts: nowIso(), ...status };
         }
-        const res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-          body: JSON.stringify({ model, messages }),
-          signal,
-        });
-        if (!res.ok) {
-          const body = await res.text().catch(() => "");
-          const retryAfter = res.headers.get("retry-after");
-          const resetsAt = retryAfter ? resetsAtFromRetryAfter(retryAfter) : null;
-          const retryDelayMs = normalizeRetryDelayMs(
-            retryAfter && Number.isFinite(Number(retryAfter)) ? Number(retryAfter) * 1000 : null,
-          );
+        posted = "serializing";
+        const body = JSON.stringify({ model, messages, ...rawApiRequestExtras(spec, mediaWire) });
+        const post = media ? nativeMediaPost(body) : { body, headers: undefined };
+        timeoutSignal = AbortSignal.timeout(RAW_API_TIMEOUT_MS);
+        const signal = specSignal ? AbortSignal.any([specSignal, timeoutSignal]) : timeoutSignal;
+        if (media && signal.aborted) {
           yield {
-            type: "error",
+            type: "status",
             session_id: spec.session_id,
             ts: nowIso(),
-            error: `${id} HTTP ${res.status}`,
-            // A 429 is a TYPED rate-limit signal (cooldown/fallback governance
-            // reads ev.rate_limit, never prose), with the native reset when known.
-            ...(res.status === 429
-              ? { rate_limit: { resets_at: resetsAt, retry_delay_ms: retryDelayMs } }
-              : {}),
-            ...(res.status === 429 || RAW_API_TRANSIENT_STATUS.has(res.status)
-              ? {
-                  transient: {
-                    kind: res.status === 408 ? "timeout" : "service_unavailable",
-                    retry_delay_ms: retryDelayMs,
-                  },
-                }
-              : {}),
-            payload:
-              res.status === 429 ? { resets_at: resetsAt } : { body: redactAndBound(body).value },
+            text: "Native media upload cancelled before dispatch; no POST was sent.",
           };
+          yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+          return;
+        }
+        posted = "sent";
+        const res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
+          ...post,
+          method: "POST",
+          headers: {
+            ...post.headers,
+            "content-type": "application/json",
+            authorization: `Bearer ${key}`,
+          },
+          signal,
+        });
+        posted = "answered";
+        if (!res.ok) {
+          const failure = await httpFailure(id, res, media, key);
+          yield { type: "error", session_id: spec.session_id, ts: nowIso(), ...failure };
           yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
           return;
         }
@@ -469,24 +464,35 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
               }
             : {}),
         };
-        if (isTerminalProviderCompletion(parsed)) {
-          yield providerCompletionErrorEvent(id, spec.session_id, nowIso(), parsed);
+        const failed = answeredFailure(id, spec.session_id, nowIso(), parsed, media);
+        if (failed) yield failed;
+        else if (parsed.refusal !== null) {
+          const reason = parsed.refusal.replaceAll(key, "[REDACTED]");
+          // A refusal is the provider's answer: its words are the final message.
           yield {
-            type: "usage",
+            type: "message",
             session_id: spec.session_id,
             ts: nowIso(),
-            usage,
-            observed_model: parsed.model ?? undefined,
+            text: reason,
+            final: true,
           };
-          yield {
-            type: "completed",
-            session_id: spec.session_id,
-            ts: nowIso(),
-            observed_model: parsed.model ?? undefined,
-          };
-          return;
-        }
-        if (packet && patchIntent(spec)) {
+          // It is not a patch and never enters the patch parser as malformed proposal
+          // JSON. Typed, it ends the attempt: no later round, retry or account repeats
+          // the request or its upload, and the usage below is still read.
+          if (patchIntent(spec))
+            yield {
+              type: "error",
+              session_id: spec.session_id,
+              ts: nowIso(),
+              error: `${id}: the provider refused this ${spec.intent} request instead of answering it`,
+              request_refusal: {
+                kind: "provider_refused",
+                source: "raw_api_answer",
+                cause:
+                  parsed.finish_reason === "content_filter" ? "content_filter" : "explicit_refusal",
+              },
+            };
+        } else if (packet && patchIntent(spec)) {
           let patchEnvelope: RawGitPatchEnvelope | null = null;
           try {
             patchEnvelope = buildPatchEnvelope(parsed.text, packet);
@@ -539,17 +545,14 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
           observed_model: parsed.model ?? undefined,
         };
       } catch (err) {
-        const message = redactSecrets(err instanceof Error ? err.message : String(err));
         yield {
           type: "error",
           session_id: spec.session_id,
           ts: nowIso(),
-          error: message,
-          transient: {
-            kind:
-              err instanceof DOMException && err.name === "TimeoutError" ? "timeout" : "network",
-            retry_delay_ms: null,
-          },
+          ...thrownFailure(id, err, posted, media, {
+            timedOut: timeoutSignal?.aborted === true,
+            byCaller: specSignal?.aborted === true,
+          }),
         };
         yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
       }
@@ -581,12 +584,4 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
     }
   };
   return adapter;
-}
-
-function resetsAtFromRetryAfter(header: string): string | null {
-  const seconds = Number(header);
-  if (Number.isFinite(seconds) && seconds >= 0)
-    return new Date(Date.now() + seconds * 1000).toISOString();
-  const date = new Date(header);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }

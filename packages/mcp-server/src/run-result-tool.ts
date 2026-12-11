@@ -1,7 +1,7 @@
 import { FinalMessagesOutcome, readDecidingRoute } from "@claudexor/schema";
 import resultSchema from "@claudexor/schema/generated/McpRunResultRead.schema.json" with { type: "json" };
 import { inlineJsonSchemaRefs } from "./inline-json-schema-refs.js";
-import { formatRunResult, withoutRouteReceipt } from "./run-result-format.js";
+import { formatRunResult, mcpRunForReader } from "./run-result-format.js";
 import type { McpTool, McpToolOutput, RunnerFn } from "./index.js";
 
 type RunIdSchema = { properties: Record<string, unknown> } & Record<string, unknown>;
@@ -47,8 +47,11 @@ export function resultReadOutput(
   }
   const renderedResult = render(record && !Array.isArray(record) ? plain : result);
   const output =
-    typeof renderedResult !== "string" && renderedResult.structured && !includeRouteReceipt
-      ? { ...renderedResult, structured: withoutRouteReceipt(renderedResult.structured) }
+    typeof renderedResult !== "string" && renderedResult.structured
+      ? {
+          ...renderedResult,
+          structured: mcpRunForReader(renderedResult.structured, includeRouteReceipt),
+        }
       : renderedResult;
   if (!requested) return output;
   const outcome = FinalMessagesOutcome.nullable().parse(finalMessages ?? null);

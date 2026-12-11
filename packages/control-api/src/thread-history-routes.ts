@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   ThreadHistoryInput,
   ThreadHistoryPage,
@@ -12,13 +13,14 @@ import {
 } from "@claudexor/schema";
 import type { OperationDraft } from "./operation-draft.js";
 import {
+  FAILURE_CODES_HEADER,
   queryParam,
   REPLY_PROJECTION_HEADER,
   RUN_DEADLINE_FACTS_HEADER,
   ROUTE_RECEIPT_HEADER,
 } from "./operation-parameters.js";
 import { requestGone } from "./request-liveness.js";
-import { readsRouteReceipt } from "./run-card-facts.js";
+import { readsFailureCodes, readsRouteReceipt } from "./run-card-facts.js";
 import { readsRunDeadline } from "./run-start-receipt.js";
 
 export interface ThreadHistoryServices {
@@ -40,13 +42,17 @@ export async function handleThreadHistoryRoute(
   const historyMatch = /^\/threads\/([^/]+)\/history$/.exec(path);
   const promptMatch = /^\/threads\/([^/]+)\/turns\/([^/]+)\/prompt$/.exec(path);
   if (!((method === "GET" && historyMatch) || (method === "GET" && promptMatch))) return false;
-  // History negotiates reply previews, exact deadline facts and route receipts independently.
+  // History negotiates reply previews, exact deadline facts, route receipts and failure
+  // codes independently.
   if (historyMatch)
     res.setHeader(
       "Vary",
-      [CLAUDE_TURN_REPLIES_HEADER, CONTROL_CAPABILITIES_HEADER, CONTROL_ROUTE_RECEIPT_HEADER].join(
-        ", ",
-      ),
+      [
+        CLAUDE_TURN_REPLIES_HEADER,
+        CONTROL_CAPABILITIES_HEADER,
+        CONTROL_ROUTE_RECEIPT_HEADER,
+        CONTROL_FAILURE_CODES_HEADER,
+      ].join(", "),
     );
   try {
     const match = (historyMatch ?? promptMatch)!;
@@ -104,6 +110,7 @@ export async function handleThreadHistoryRoute(
               readsDeadline: readsRunDeadline(req),
               routeReceipt: readsRouteReceipt(req),
               readsClaudeReplies,
+              readsFailureCodes: readsFailureCodes(req),
             },
           )
         : ctx.threadHistoryReads.threadPromptPart(input as ThreadPromptPartInput);
@@ -140,6 +147,7 @@ export const THREAD_HISTORY_OPERATION_DRAFTS: OperationDraft[] = [
       REPLY_PROJECTION_HEADER,
       RUN_DEADLINE_FACTS_HEADER,
       ROUTE_RECEIPT_HEADER,
+      FAILURE_CODES_HEADER,
     ],
   },
   {

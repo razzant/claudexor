@@ -24,6 +24,8 @@ export interface DetailRead {
   /** The reader sent `X-Claudexor-Capabilities: 1`: run-deadline/1 facts as recorded. */
   runDeadlineFacts?: boolean | undefined;
   routeReceipt?: boolean | undefined;
+  /** The reader sent `x-claudexor-failure-codes: 1`: post-6.6.4 codes as recorded. */
+  failureCodes?: boolean | undefined;
   pending: ControlPendingInteraction[];
   operator: ControlOperatorDecisionRecord | null;
   /** Each child's question attention, derived by pendingQuestionAttention. */

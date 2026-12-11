@@ -1096,6 +1096,136 @@ function cancelAtTelemetry(cancel: AbortController) {
   });
 }
 
+describe("a provider's explicit refusal is not repeated on the same or another account", () => {
+  const WORDS = "I can't help with editing this file.";
+  it.each([true, false])("typed refusal: %s", async (typed) => {
+    const o = await run({
+      mode: "agent",
+      profiles: ["a", "b"],
+      maxRetries: 2,
+      script: function* ({ profile, emit, spec }) {
+        if (profile === "b") return yield* edit(emit, spec, "served by b");
+        yield emit({ type: "started" });
+        yield emit({ type: "message", text: WORDS, final: true });
+        yield emit({
+          type: "error",
+          error: "fake: the provider refused this implement request instead of answering it",
+          ...(typed
+            ? {
+                request_refusal: {
+                  kind: "provider_refused",
+                  source: "raw_api_answer",
+                  cause: "explicit_refusal",
+                },
+              }
+            : {}),
+        });
+        yield emit({ type: "usage", usage: { input_tokens: 10, output_tokens: 10 } });
+        yield emit({ type: "completed", payload: { exit_code: 1, harness_reported_error: true } });
+      },
+    });
+    // Both rows are unpinned and eligible: untyped, the same request is retried
+    // on a and then moved to b. Typed, a is asked once and nothing repeats it.
+    expect(o.spawns.map((s) => s.profile)).toEqual(typed ? ["a"] : ["a", "a", "b"]);
+    if (!typed) return;
+    expect(o.result.lifecycle).toBe("failed");
+    const failure = RunFailure.parse(
+      new ArtifactStore(o.result.runDir).readYaml(join(o.result.runDir, "final", "failure.yaml")),
+    );
+    expect(failure).toMatchObject({
+      category: "harness_error",
+      code: "provider_refused",
+      requestRefusal: { kind: "provider_refused", cause: "explicit_refusal" },
+    });
+    expect(readFileSync(join(o.result.runDir, "final", "retained-output.md"), "utf8")).toContain(
+      WORDS,
+    );
+  });
+});
+
+describe("a cancel after an unknown media delivery was recorded keeps its billing warning", () => {
+  const WARNING = "may have been processed and billed";
+  it.each([
+    ["agent", true],
+    ["ask", true],
+    ["agent", false],
+    ["ask", false],
+  ] as const)("%s (POST attempted: %s)", async (mode, posted) => {
+    const cancel = new AbortController();
+    let recordedBeforeAbort: boolean | null = null;
+    let unknownYielded = false;
+    const proto = Orchestrator.prototype as unknown as {
+      writeRunTelemetry: (...args: unknown[]) => void;
+    };
+    const original = proto.writeRunTelemetry;
+    // The strategy's own verdict is decided; the abort lands before it returns.
+    const spy = vi.spyOn(proto, "writeRunTelemetry").mockImplementation(function (
+      this: Orchestrator,
+      ...args: unknown[]
+    ) {
+      if (recordedBeforeAbort === null) {
+        recordedBeforeAbort = unknownYielded;
+        cancel.abort("user_cancelled");
+      }
+      return original.apply(this, args);
+    });
+    try {
+      const o = await run({
+        mode,
+        profiles: ["a", "b"],
+        maxRetries: 0,
+        input: { signal: cancel.signal },
+        script: function* ({ emit }) {
+          yield emit({ type: "started" });
+          if (posted) {
+            unknownYielded = true;
+            yield emit({
+              type: "error",
+              error: "fake: the media POST got HTTP 502 after its upload",
+              request_refusal: {
+                kind: "delivery_unknown",
+                source: "raw_api_post",
+                reason: "http_status",
+                http_status: 502,
+              },
+            });
+          } else yield emit({ type: "error", error: "fake: refused before sending" });
+          yield emit({
+            type: "completed",
+            payload: { exit_code: 1, harness_reported_error: true },
+          });
+        },
+      });
+      // Sent once: the unknown delivery stops retry and rotation.
+      expect(o.spawns.map((s) => s.profile)).toEqual(posted ? ["a"] : ["a", "b"]);
+      expect(recordedBeforeAbort).toBe(posted);
+      expect(o.result.facts).toMatchObject({ lifecycle: "cancelled", reason: "user_cancelled" });
+      const c = cancelledTerminal(o);
+      expect(c.event?.payload["cancel_reason"]).toBe("user_cancelled");
+      expect(o.result.summary.startsWith("run cancelled")).toBe(true);
+      for (const text of [c.summaryMd, o.result.summary])
+        if (posted) expect(text).toContain(WARNING);
+        else expect(text).not.toContain(WARNING);
+      if (!posted) {
+        expect(c.failureWritten).toBe(false);
+        return;
+      }
+      const failure = RunFailure.parse(
+        new ArtifactStore(o.result.runDir).readYaml(join(o.result.runDir, "final", "failure.yaml")),
+      );
+      expect(failure).toMatchObject({
+        category: "cancelled",
+        code: "delivery_unknown",
+        requestRefusal: { kind: "delivery_unknown", reason: "http_status", http_status: 502 },
+      });
+      expect(failure.safeMessage).toContain(WARNING);
+      expect(c.event?.payload["failure_ref"]).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 describe("a cancel that lands after the strategy's verdict is the terminal's statement", () => {
   const dirs: string[] = [];
   afterEach(

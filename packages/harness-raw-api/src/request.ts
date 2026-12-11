@@ -16,6 +16,219 @@ export const RAW_API_IMAGE_TOKEN_ESTIMATE = 1_600;
 
 type Content = string | Array<Record<string, unknown>>;
 type Message = { role: "system" | "user"; content: Content };
+type RawAttachment = HarnessRunSpec["attachments"][number];
+
+/** Image MIME types every raw-api instance sends as `image_url`. */
+const RAW_API_IMAGE_MIMES: readonly string[] = [
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+];
+/** File MIME types every raw-api instance inlines as UTF-8 text. */
+const RAW_API_TEXT_MIMES: readonly string[] = ["text/plain", "text/markdown", "application/json"];
+
+/**
+ * Native media wire an instance opts into. `openrouter` is OpenRouter's
+ * chat-completions dialect: `video_url` with a base64 data URL, `input_audio`
+ * with base64 data and a format name, and `file` for a PDF, with the request
+ * asking the `file-parser` plugin for its `native` engine (the model's own
+ * reading) rather than a parser or OCR. Media bytes are always sent unchanged:
+ * never transcribed, framed or decoded.
+ */
+export type RawApiMediaWire = "openrouter";
+
+// MIME tables are Maps: a caller's MIME string is only ever a key of its own
+// entries, never an inherited object property such as `constructor`.
+/** MIME → the data-URL type OpenRouter documents for `video_url`. */
+const OPENROUTER_VIDEO: ReadonlyMap<string, string> = new Map([
+  ["video/mp4", "video/mp4"],
+  ["video/mpeg", "video/mpeg"],
+  ["video/webm", "video/webm"],
+  // macOS names a .mov file video/quicktime; OpenRouter lists it as video/mov.
+  ["video/quicktime", "video/mov"],
+  ["video/mov", "video/mov"],
+]);
+/** MIME → OpenRouter `input_audio.format`; aliases cover the names macOS and
+ * common tools give the same container (e.g. .wav is audio/vnd.wave on macOS). */
+const OPENROUTER_AUDIO: ReadonlyMap<string, string> = new Map([
+  ["audio/wav", "wav"],
+  ["audio/wave", "wav"],
+  ["audio/x-wav", "wav"],
+  ["audio/vnd.wave", "wav"],
+  ["audio/mpeg", "mp3"],
+  ["audio/mp3", "mp3"],
+  // Ogg voice notes (Opus in Ogg, e.g. Telegram) keep their container name.
+  ["audio/ogg", "ogg"],
+  ["audio/flac", "flac"],
+  ["audio/x-flac", "flac"],
+  ["audio/aac", "aac"],
+  ["audio/aiff", "aiff"],
+  ["audio/x-aiff", "aiff"],
+  ["audio/mp4", "m4a"],
+  ["audio/m4a", "m4a"],
+  ["audio/x-m4a", "m4a"],
+]);
+const PDF_MIME = "application/pdf";
+
+/** Claudexor's declared per-file ceiling for inline media: a finite admission
+ * limit (INV-065), not a provider fact. Base64 grows the request by about 4/3;
+ * the provider may still refuse a request it finds too large, and that HTTP
+ * error reaches the run unchanged. */
+const RAW_API_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
+
+type RawApiMediaClass = "video" | "audio" | "pdf";
+
+/** The catalog modality OpenRouter lists for each media class. */
+const MEDIA_MODALITY: Readonly<Record<RawApiMediaClass, string>> = {
+  video: "video",
+  audio: "audio",
+  pdf: "file",
+};
+
+function rawApiMediaClass(mime: string): RawApiMediaClass | null {
+  if (OPENROUTER_VIDEO.has(mime)) return "video";
+  if (OPENROUTER_AUDIO.has(mime)) return "audio";
+  return mime === PDF_MIME ? "pdf" : null;
+}
+
+type RawApiAttachmentWire = "image" | "text" | RawApiMediaClass;
+
+/** How one attachment travels on this instance's wire, or null when it cannot:
+ * the one classification the refusal, the request body and the disclosures read. */
+function attachmentWire(
+  a: Pick<RawAttachment, "kind" | "mime">,
+  mediaWire: RawApiMediaWire | undefined,
+): RawApiAttachmentWire | null {
+  if (a.kind === "image") return RAW_API_IMAGE_MIMES.includes(a.mime) ? "image" : null;
+  if (RAW_API_TEXT_MIMES.includes(a.mime)) return "text";
+  return mediaWire ? rawApiMediaClass(a.mime) : null;
+}
+
+const isMediaClass = (wire: RawApiAttachmentWire | null): wire is RawApiMediaClass =>
+  wire === "video" || wire === "audio" || wire === "pdf";
+
+/** The finite attachment classes an instance declares (INV-065). Media is
+ * declared only by an instance whose wire carries it natively. */
+export function rawApiAttachmentInputs(mediaWire: RawApiMediaWire | undefined) {
+  return [
+    {
+      kind: "image" as const,
+      mime_types: [...RAW_API_IMAGE_MIMES],
+      max_bytes: 20 * 1024 * 1024,
+      max_count: 20,
+      transport: "base64_inline" as const,
+    },
+    {
+      kind: "file" as const,
+      mime_types: [...RAW_API_TEXT_MIMES],
+      max_bytes: 1024 * 1024,
+      max_count: 10,
+      transport: "text_inline" as const,
+    },
+    ...(mediaWire === "openrouter"
+      ? [
+          {
+            kind: "file" as const,
+            mime_types: [...OPENROUTER_VIDEO.keys()],
+            max_bytes: RAW_API_MEDIA_MAX_BYTES,
+            max_count: 2,
+            transport: "base64_inline" as const,
+          },
+          {
+            kind: "file" as const,
+            mime_types: [...OPENROUTER_AUDIO.keys()],
+            max_bytes: RAW_API_MEDIA_MAX_BYTES,
+            max_count: 4,
+            transport: "base64_inline" as const,
+          },
+          {
+            kind: "file" as const,
+            mime_types: [PDF_MIME],
+            max_bytes: RAW_API_MEDIA_MAX_BYTES,
+            max_count: 4,
+            transport: "base64_inline" as const,
+          },
+        ]
+      : []),
+  ];
+}
+
+/**
+ * Why an attachment cannot travel on this instance's wire, or null. Admission
+ * already refuses undeclared classes; this is the adapter's own fail-closed
+ * check before any request, so binary bytes are never decoded as text and no
+ * media is ever replaced by a description of it.
+ */
+export function unsupportedRawApiAttachment(
+  spec: Pick<HarnessRunSpec, "attachments">,
+  mediaWire: RawApiMediaWire | undefined,
+  instanceId: string,
+): string | null {
+  const a = (spec.attachments ?? []).find((x) => attachmentWire(x, mediaWire) === null);
+  if (!a) return null;
+  const name = a.name || a.resource_id;
+  if (a.kind === "image")
+    return `${instanceId} cannot send ${name} as an image: ${a.mime} is not an image type it accepts; nothing was sent`;
+  const media = rawApiMediaClass(a.mime);
+  return media
+    ? `${instanceId} cannot send ${name} (${a.mime}) natively: this connection declares no ${media} input; nothing was sent and no text or frame substitute is made`
+    : `${instanceId} cannot send ${name} (${a.mime}): only images, ${RAW_API_TEXT_MIMES.join(", ")}${mediaWire ? ", video, audio and PDF" : ""} are accepted; nothing was sent`;
+}
+
+/** The content part one attachment becomes on its wire. */
+function attachmentPart(
+  a: RawAttachment,
+  wire: RawApiAttachmentWire,
+  bytes: Buffer,
+): Record<string, unknown> {
+  const data = () => bytes.toString("base64");
+  switch (wire) {
+    case "image":
+      return { type: "image_url", image_url: { url: `data:${a.mime};base64,${data()}` } };
+    case "text":
+      return { type: "text", text: `${attachmentHeader(a)}${bytes.toString("utf8")}` };
+    case "video":
+      return {
+        type: "video_url",
+        video_url: { url: `data:${OPENROUTER_VIDEO.get(a.mime)};base64,${data()}` },
+      };
+    case "audio":
+      return {
+        type: "input_audio",
+        input_audio: { data: data(), format: OPENROUTER_AUDIO.get(a.mime) },
+      };
+    case "pdf":
+      return {
+        type: "file",
+        file: {
+          filename: a.name || `${a.resource_id}.pdf`,
+          file_data: `data:${PDF_MIME};base64,${data()}`,
+        },
+      };
+  }
+}
+
+/** Whether the request carries native media (video, audio or PDF parts). */
+export function carriesNativeMedia(
+  spec: Pick<HarnessRunSpec, "attachments">,
+  mediaWire: RawApiMediaWire | undefined,
+): boolean {
+  return (spec.attachments ?? []).some((a) => isMediaClass(attachmentWire(a, mediaWire)));
+}
+
+/** Request fields the media wire adds beside `model` and `messages`. */
+export function rawApiRequestExtras(
+  spec: Pick<HarnessRunSpec, "attachments">,
+  mediaWire: RawApiMediaWire | undefined,
+): Record<string, unknown> {
+  const pdf = (spec.attachments ?? []).some((a) => attachmentWire(a, mediaWire) === "pdf");
+  // OpenRouter documents that without an engine a model lacking native file
+  // input may get its paid OCR parser; the request asks for `native`, the
+  // model's own reading. How OpenRouter answers that for such a model is the
+  // provider's behaviour, not something this request proves.
+  return pdf ? { plugins: [{ id: "file-parser", pdf: { engine: "native" } }] } : {};
+}
 
 export function patchIntent(spec: Pick<HarnessRunSpec, "intent">): boolean {
   return spec.intent === "implement" || spec.intent === "synthesize";
@@ -35,12 +248,14 @@ function patchPrompt(prompt: string, packetJson: string): string {
   ].join("\n");
 }
 
-function attachmentHeader(a: HarnessRunSpec["attachments"][number]): string {
+function attachmentHeader(a: RawAttachment): string {
   return `Attached file ${a.name || a.resource_id} (${a.mime}, ${a.sha256}):\n`;
 }
 
-/** Build the chat-completions content from digest-bound immutable resources. */
-function rawApiUserContent(spec: HarnessRunSpec): Content {
+/** Build the chat-completions content from digest-bound immutable resources.
+ * `run()` refused what `unsupportedRawApiAttachment` names before any request;
+ * an attachment without a wire class is never decoded or sent here. */
+function rawApiUserContent(spec: HarnessRunSpec, mediaWire: RawApiMediaWire | undefined): Content {
   const prompt =
     patchIntent(spec) && spec.raw_context_packet
       ? patchPrompt(spec.prompt, JSON.stringify(spec.raw_context_packet))
@@ -49,28 +264,22 @@ function rawApiUserContent(spec: HarnessRunSpec): Content {
   if (attachments.length === 0) return prompt;
   const parts: Array<Record<string, unknown>> = [{ type: "text", text: prompt }];
   for (const a of attachments) {
-    const bytes = readVerifiedAttachmentBytes(a);
-    parts.push(
-      a.kind === "image"
-        ? {
-            type: "image_url",
-            image_url: { url: `data:${a.mime};base64,${bytes.toString("base64")}` },
-          }
-        : { type: "text", text: `${attachmentHeader(a)}${bytes.toString("utf8")}` },
-    );
+    const wire = attachmentWire(a, mediaWire);
+    if (!wire) throw new Error(`raw-api has no wire for ${a.mime}; nothing was sent`);
+    parts.push(attachmentPart(a, wire, readVerifiedAttachmentBytes(a)));
   }
-  return parts.length > 1 ? parts : prompt;
+  return parts;
 }
 
 /** The exact messages the request sends: one renderer for POST and estimates. */
-export function rawApiMessages(spec: HarnessRunSpec): Message[] {
+export function rawApiMessages(spec: HarnessRunSpec, mediaWire?: RawApiMediaWire): Message[] {
   return [
     // Per-run instructions ride the OpenAI-style `system` role (the engine
     // already withheld them from synthesis/reviewers).
     ...(spec.instructions && spec.instructions.trim()
       ? [{ role: "system" as const, content: spec.instructions }]
       : []),
-    { role: "user", content: rawApiUserContent(spec) },
+    { role: "user", content: rawApiUserContent(spec, mediaWire) },
   ];
 }
 
@@ -78,7 +287,13 @@ function estimate(chars: number, images: number): number {
   return Math.ceil(chars / 4) + images * RAW_API_IMAGE_TOKEN_ESTIMATE;
 }
 
-/** Estimated tokens of the text the model receives (chars/4) plus images. */
+/** Content parts whose token cost the request cannot estimate from bytes:
+ * audio and video are priced by duration, a PDF by its pages, all decided by
+ * the provider. They are left out of the estimate, never guessed into it. */
+const MEDIA_PART_TYPES = new Set(["input_audio", "video_url", "file"]);
+
+/** Estimated tokens of the text the model receives (chars/4) plus images;
+ * native media parts are excluded (see `rawApiMediaDisclosure`). */
 export function estimateMessageTokens(messages: readonly Message[]): number {
   let chars = 0;
   let images = 0;
@@ -87,7 +302,7 @@ export function estimateMessageTokens(messages: readonly Message[]): number {
     else
       for (const part of content) {
         if (typeof part["text"] === "string") chars += part["text"].length;
-        else images += 1;
+        else if (!MEDIA_PART_TYPES.has(String(part["type"]))) images += 1;
       }
   }
   return estimate(chars, images);
@@ -95,7 +310,8 @@ export function estimateMessageTokens(messages: readonly Message[]): number {
 
 /** Estimated tokens the request spends outside its packet, read from the spec
  * without the packet or attachment bytes: a text attachment's byte length bounds
- * its decoded characters, so this never undercounts the final rendering. */
+ * its decoded characters, so this never undercounts the final rendering. Native
+ * media is excluded like `estimateMessageTokens` excludes it. */
 export function estimateFramingTokens(spec: HarnessRunSpec): number {
   const instructions = spec.instructions?.trim() ? spec.instructions.length : 0;
   const prompt = patchIntent(spec) ? patchPrompt(spec.prompt, "").length : spec.prompt.length;
@@ -103,9 +319,50 @@ export function estimateFramingTokens(spec: HarnessRunSpec): number {
   let images = 0;
   for (const a of spec.attachments ?? []) {
     if (a.kind === "image") images += 1;
-    else chars += attachmentHeader(a).length + a.size_bytes;
+    else if (!rawApiMediaClass(a.mime)) chars += attachmentHeader(a).length + a.size_bytes;
   }
   return estimate(chars, images);
+}
+
+/** One status line, emitted before the POST, for a request carrying native
+ * media: what the request was prepared with, its size, that its tokens are
+ * excluded from the chars/4 estimate, and each class the model's successful
+ * catalog row lists no modality for (an advisory hint: the request is still
+ * sent unchanged and the provider decides, as for images). It never says the
+ * provider received or accepted anything; later events of the run do. */
+function rawApiMediaDisclosure(
+  spec: Pick<HarnessRunSpec, "attachments">,
+  model: string,
+  row: HarnessModel | null,
+  mediaWire: RawApiMediaWire,
+): { text: string; media: Array<Record<string, unknown>> } | null {
+  const media = (spec.attachments ?? []).flatMap((a) => {
+    const kind = attachmentWire(a, mediaWire);
+    return isMediaClass(kind) ? [{ a, kind }] : [];
+  });
+  if (media.length === 0) return null;
+  const listed = row?.input_modalities ?? null;
+  const unlisted = [...new Set(media.map((m) => m.kind))].filter(
+    (kind) => listed && !listed.includes(MEDIA_MODALITY[kind]),
+  );
+  const items = media.map(
+    ({ a, kind }) => `${a.name || a.resource_id} (${a.mime}, ${a.size_bytes} bytes, ${kind})`,
+  );
+  const hint =
+    unlisted.length > 0 && listed
+      ? `; the model catalog lists no ${unlisted.map((k) => MEDIA_MODALITY[k]).join("/")} input for "${model}" (input modalities: ${listed.join(", ")}), the provider decides`
+      : "";
+  return {
+    text: `native media prepared for this request before sending (digest-verified, base64, unchanged): ${items.join(", ")}; their tokens depend on duration or pages, are priced by the provider and are excluded from the chars/4 estimate${hint}`,
+    media: media.map(({ a, kind }) => ({
+      resource_id: a.resource_id,
+      mime: a.mime,
+      size_bytes: a.size_bytes,
+      sha256: a.sha256,
+      media_class: kind,
+      catalog_lists_modality: listed ? listed.includes(MEDIA_MODALITY[kind]) : null,
+    })),
+  };
 }
 
 /** #147 output allowance: the catalog's declared completion limit when known,
@@ -157,6 +414,34 @@ export function imageInputDisclosure(model: string, row: HarnessModel | null): s
   const modalities = row?.input_modalities;
   if (!modalities || modalities.includes("image")) return null;
   return `the model catalog does not list image input for "${model}" (input modalities: ${modalities.join(", ")}); the image is sent unchanged and the provider decides`;
+}
+
+/** Whether the request's attachments call for the model's catalog row. */
+export function attachmentsNeedCatalog(
+  spec: Pick<HarnessRunSpec, "attachments">,
+  mediaWire: RawApiMediaWire | undefined,
+): boolean {
+  return (spec.attachments ?? []).some((a) => {
+    const wire = attachmentWire(a, mediaWire);
+    return wire === "image" || isMediaClass(wire);
+  });
+}
+
+/** The status lines an attachment-bearing request emits before its POST. */
+export function attachmentDisclosures(
+  spec: Pick<HarnessRunSpec, "attachments">,
+  model: string,
+  row: HarnessModel | null,
+  mediaWire: RawApiMediaWire | undefined,
+): Array<{ text: string; payload?: Record<string, unknown> }> {
+  const out: Array<{ text: string; payload?: Record<string, unknown> }> = [];
+  const image = (spec.attachments ?? []).some((a) => a.kind === "image")
+    ? imageInputDisclosure(model, row)
+    : null;
+  if (image) out.push({ text: image });
+  const media = mediaWire ? rawApiMediaDisclosure(spec, model, row, mediaWire) : null;
+  if (media) out.push({ text: media.text, payload: { native_media_prepared: media.media } });
+  return out;
 }
 
 /** The pre-POST window check against the budget the packet was sized under:

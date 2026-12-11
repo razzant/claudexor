@@ -14,11 +14,17 @@ import {
   terminalDetailFields,
 } from "./delegation-output.js";
 import { projectTerminalDetailFields } from "./run-facts-projection.js";
-import { projectRunRoute, projectRunRouteControls } from "./run-detail-projections.js";
+import {
+  projectRunFailure,
+  projectRunRoute,
+  projectRunRouteControls,
+} from "./run-detail-projections.js";
 
 type TerminalRunOutputOptions = {
   frame?: "run.terminal";
   summary?: string | undefined;
+  /** The conversation this run is a turn of, so `ask --thread <id>` can continue it. */
+  threadId?: string | undefined;
 };
 
 /** Human terminal projection of the daemon-owned typed remedies. */
@@ -29,8 +35,12 @@ export function terminalRunRequiredActionLines(out: DaemonRunOutcome): string[] 
 /** The ordinary run's server-owned headline, route and delegation lines. */
 export function terminalRunDetailLines(detail: Record<string, unknown> | null): string[] {
   const banner = projectOutcomeBanner(detail);
+  const failure = projectRunFailure(detail);
   return [
     ...(banner ? [`  ${banner}`] : []),
+    ...(failure?.category === "cancelled" && failure.code === "delivery_unknown"
+      ? failure.nextActions.map((action) => `  next: ${action}`)
+      : []),
     ...terminalRunRouteLines(detail),
     ...terminalDelegationLines(projectDelegation(detail)),
   ];
@@ -99,6 +109,7 @@ export function projectTerminalRunOutput(
     status: out.status,
     jobId: out.jobId,
     mode,
+    ...(options.threadId ? { threadId: options.threadId } : {}),
     ...(out.error ? { error: out.error } : {}),
     ...daemonOutcomeProblemFields(out),
     ...(options.summary ? { summary: options.summary } : {}),

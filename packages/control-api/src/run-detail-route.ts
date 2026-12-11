@@ -6,6 +6,7 @@ import {
 import type { DaemonRunRecord } from "./run-record.js";
 import { jsonOperation } from "./operation-descriptor.js";
 import {
+  FAILURE_CODES_HEADER,
   queryParam,
   ROUTE_RECEIPT_HEADER,
   RUN_DEADLINE_FACTS_HEADER,
@@ -42,6 +43,7 @@ export const RUN_DETAIL_OPERATION = jsonOperation(
       }),
       RUN_DEADLINE_FACTS_HEADER,
       ROUTE_RECEIPT_HEADER,
+      FAILURE_CODES_HEADER,
     ],
   },
 );

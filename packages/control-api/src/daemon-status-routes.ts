@@ -1,12 +1,17 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ControlDaemonStatus } from "@claudexor/schema";
+import { CONTROL_FAILURE_CODES_HEADER, ControlDaemonStatus } from "@claudexor/schema";
 import type { BulkExecutor } from "./bulk-executor.js";
 import type { DaemonFacadeClient } from "./run-record.js";
 import type { MaintenanceRouteContext } from "./maintenance-routes.js";
 import { assertOnlyQueryParams } from "./query.js";
 import { requestGone } from "./request-liveness.js";
 import { routeValue, serviceResponse } from "./route-stages.js";
-import { scanRouteHealth, type RouteHealthFactsCache } from "./route-health.js";
+import { readsFailureCodes } from "./run-card-facts.js";
+import {
+  routeHealthForReader,
+  scanRouteHealth,
+  type RouteHealthFactsCache,
+} from "./route-health.js";
 
 export interface DaemonStatusRouteContext extends MaintenanceRouteContext {
   daemon: DaemonFacadeClient;
@@ -49,7 +54,8 @@ export async function handleDaemonStatusRoute(
     );
     // A null answer means the client left mid-scan; nothing is written.
     if (!health.ok || health.value === null) return true;
-    const answer = health.value;
+    const answer = routeHealthForReader(health.value, readsFailureCodes(req));
+    res.setHeader("Vary", CONTROL_FAILURE_CODES_HEADER);
     return serviceResponse(ctx, res, "routeHealth", () => ctx.json(res, 200, answer));
   }
   return false;

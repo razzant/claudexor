@@ -103,6 +103,8 @@ export function buildRegistry(opts: RegistryOptions = {}): AdapterRegistry {
       modelEnv: "CLAUDEXOR_OPENROUTER_MODEL",
       routingVariants: OPENROUTER_ROUTING_VARIANTS,
       refusedVariants: OPENROUTER_REFUSED_VARIANTS,
+      // OpenRouter's chat dialect carries video, audio and PDF bytes natively.
+      mediaWire: "openrouter",
     }),
   ]) {
     registry.set(adapter.id, retainAccountProbeObservations(adapter));

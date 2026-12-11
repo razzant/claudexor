@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   PlanQuestionsArtifact,
   derivePlanReadiness,
@@ -88,7 +89,10 @@ export function varyRunFacts(res: ServerResponse, method: string, path: string):
   if (method !== "GET") return;
   // Thread detail has no route or failure for the receipt to change.
   if (/^\/runs(?:\/[^/]+)?$/.test(path))
-    res.setHeader("Vary", `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}`);
+    res.setHeader(
+      "Vary",
+      `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}, ${CONTROL_FAILURE_CODES_HEADER}`,
+    );
   else if (/^\/threads\/[^/]+$/.test(path)) res.setHeader("Vary", CONTROL_CAPABILITIES_HEADER);
 }
 
@@ -96,18 +100,24 @@ export function readsRouteReceipt(req: IncomingMessage): boolean {
   return req.headers[CONTROL_ROUTE_RECEIPT_HEADER] === "1";
 }
 
+/** The reader decodes post-6.6.4 failure codes (`CONTROL_FAILURE_CODES_HEADER`). */
+export function readsFailureCodes(req: IncomingMessage): boolean {
+  return req.headers[CONTROL_FAILURE_CODES_HEADER] === "1";
+}
+
 /** A run detail with its summary and children, as its reader reads them (`runFactsForReader`). */
 export function detailForReader(
   detail: ControlRunDetail,
   readsRunDeadline: boolean,
   routeReceipt = false,
+  failureCodes = false,
 ): ControlRunDetail {
-  if (readsRunDeadline && routeReceipt) return detail;
-  const projected = runFactsForReader(detail, readsRunDeadline, routeReceipt);
-  const summary = runFactsForReader(detail.summary, readsRunDeadline, routeReceipt);
-  const children = detail.children.map((child) =>
-    runFactsForReader(child, readsRunDeadline, routeReceipt),
-  );
+  if (readsRunDeadline && routeReceipt && failureCodes) return detail;
+  const project = <T extends Parameters<typeof runFactsForReader>[0]>(run: T) =>
+    runFactsForReader(run, readsRunDeadline, routeReceipt, failureCodes);
+  const projected = project(detail);
+  const summary = project(detail.summary);
+  const children = detail.children.map(project);
   return projected === detail &&
     summary === detail.summary &&
     children.every((child, i) => child === detail.children[i])
