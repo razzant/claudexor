@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { observeCredentialExecution } from "./credential-execution.js";
+import { admitPreparedProcessing, confirmedNativeModel } from "./processing.js";
 
 describe("credential evidence stream boundary", () => {
   it("keeps native events and cleanup when observer maintenance throws", async () => {
@@ -35,5 +36,74 @@ describe("credential evidence stream boundary", () => {
       events.push(event);
     expect(events).toMatchObject([{ text: "native result" }]);
     expect(closed).toBe(true);
+  });
+
+  it("admits an in-call send only while the observed execution's binding is current", async () => {
+    let current = true;
+    const admitted: Array<string | null> = [];
+    const spec = HarnessRunSpec.parse({
+      session_id: "session-fence",
+      intent: "implement",
+      prompt: "fixture",
+      cwd: "/tmp",
+      extra: {
+        confirmedNativeModel: "ordinary-metadata-is-not-an-observation",
+        processingAdmission: (actual: HarnessRunSpec) => {
+          admitted.push(confirmedNativeModel(actual));
+        },
+      },
+    });
+    // Initial dispatch: admitted before its observation, so no fence applies.
+    current = false;
+    await expect(admitPreparedProcessing(spec)).resolves.toBeUndefined();
+    current = true;
+    const outcomes: string[] = [];
+    // A lazy fictional adapter: reads its spec on first pull, then makes in-call sends.
+    async function* adapter(): AsyncGenerator<HarnessEvent> {
+      const own = { ...spec, extra: { ...spec.extra } };
+      yield { type: "status", session_id: own.session_id, ts: new Date().toISOString() };
+      await admitPreparedProcessing(own, { confirmedModel: "fixture-model" });
+      outcomes.push("admitted");
+      current = false;
+      await admitPreparedProcessing(own, { confirmedModel: "fixture-model" }).catch(
+        (error: Error & { code?: string }) => outcomes.push(error.code ?? "?"),
+      );
+    }
+    let seen = 0;
+    for await (const event of observeCredentialExecution("fake", spec, adapter(), () => ({
+      observe: () => {},
+      finish: () => {},
+      bindingCurrent: () => current,
+    })))
+      if (event.type === "status") seen += 1;
+    expect(seen).toBe(1);
+    expect(outcomes).toEqual(["admitted", "credential_binding_changed"]);
+    // Exactly one budget/quota admission per admitted send; none for the refused one.
+    expect(admitted).toEqual([null, "fixture-model"]);
+    // The fence ends with the observation: a later, separately observed dispatch is unaffected.
+    expect(Object.keys(spec.extra)).not.toContain("credentialBindingCurrent");
+    await expect(admitPreparedProcessing(spec)).resolves.toBeUndefined();
+    expect(admitted).toEqual([null, "fixture-model", null]);
+  });
+
+  it("installs no fence for an observer without a binding check", async () => {
+    const spec = HarnessRunSpec.parse({
+      session_id: "session-nofence",
+      intent: "explain",
+      prompt: "fixture",
+      cwd: "/tmp",
+    });
+    async function* adapter(): AsyncGenerator<HarnessEvent> {
+      expect(Object.keys(spec.extra)).not.toContain("credentialBindingCurrent");
+      await admitPreparedProcessing(spec);
+      yield { type: "status", session_id: spec.session_id, ts: new Date().toISOString() };
+    }
+    const events = [];
+    for await (const event of observeCredentialExecution("fake", spec, adapter(), () => ({
+      observe: () => {},
+      finish: () => {},
+    })))
+      events.push(event);
+    expect(events).toHaveLength(1);
   });
 });

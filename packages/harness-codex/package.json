@@ -1,6 +1,6 @@
 {
   "name": "@claudexor/harness-codex",
-  "version": "6.6.4",
+  "version": "6.6.5",
   "license": "MIT",
   "description": "Codex CLI adapter (app-server lifecycle protocol).",
   "type": "module",

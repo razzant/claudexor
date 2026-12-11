@@ -529,6 +529,7 @@ async function* runAgy(
               observeStderr: vendor.observeStderr,
               parseStderrFailure: vendor.parseStderrFailure,
               parseEvent: vendor.parseEvent,
+              ...(vendor.beforeSpawn ? { beforeSpawn: vendor.beforeSpawn } : {}),
             });
           } finally {
             policy.disposeInitial();

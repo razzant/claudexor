@@ -21,6 +21,8 @@ export type { AgyProcessLaunch, AgyUsage } from "./permission-continuation-turn.
  * {@link AGY_MAX_PERMISSION_CONTINUATIONS} times, under an unchanged approved
  * policy (fresh session settings materialized from the parent snapshot, never
  * reusing the prior child's temp file; the refused action is never retried).
+ * At the continuation notice the consumer can still cancel or update admission.
+ * The launch checks therefore follow it; the notice alone is not a second send.
  * Externally the call stays one try: one `started`, one `completed`, no
  * `permission_denial` and no typed final from a cut turn. Only when
  * continuation cannot or may not go on does one typed `permission_denial` error
@@ -277,28 +279,17 @@ function* finishUnconfirmedContinuation(
     if (turn.completed) yield turn.completed;
     return;
   }
-  // A quota error on a continuation keeps BOTH the genuine rate_limit (for
-  // account quota accounting) and the saved permission_denial (so the
-  // orchestrator stops instead of rotating to a new account/conversation).
+  // A quota error, independent request-refusal or vendor failure before `init`
+  // terminates this call on its own cause instead of falling back to the earlier
+  // denial. A quota error also keeps the saved permission_denial beside the
+  // genuine rate_limit (for account quota accounting), so the orchestrator stops
+  // instead of rotating to a new account/conversation.
   if (
-    turn.rateLimited &&
+    (turn.rateLimited || turn.independentTerminal) &&
     turn.mismatch === null &&
     turn.completed?.payload?.["spawn_failed"] !== true
   ) {
-    yield annotateCut(pending.cut, pending.continuations, "rate_limited");
-    const completed =
-      sanitizeInternalAbort(turn.completed, turn.ownAborted, externallyStopped) ??
-      pending.completed;
-    if (completed) yield completed;
-    return;
-  }
-  // An independent request-refusal or vendor failure before `init` terminates
-  // this call on its own cause instead of falling back to the earlier denial.
-  if (
-    turn.independentTerminal &&
-    turn.mismatch === null &&
-    turn.completed?.payload?.["spawn_failed"] !== true
-  ) {
+    if (turn.rateLimited) yield annotateCut(pending.cut, pending.continuations, "rate_limited");
     const completed =
       sanitizeInternalAbort(turn.completed, turn.ownAborted, externallyStopped) ??
       pending.completed;
@@ -321,7 +312,33 @@ function* finishUnconfirmedContinuation(
   if (merged) yield merged;
 }
 
-async function* checkContinuationGuards(args: {
+function admissionRefused(
+  sessionId: string,
+  continuation: number,
+  error: unknown,
+): { status: HarnessEvent; detail: string } {
+  const detail = redactSecrets(error instanceof Error ? error.message : String(error)).slice(
+    0,
+    300,
+  );
+  return {
+    detail,
+    status: {
+      type: "status",
+      session_id: sessionId,
+      ts: nowIso(),
+      text: `agy continuation ${continuation} refused by caller admission: ${detail}`,
+      payload: {
+        code: "agy_permission_continuation_admission_refused",
+        continuation,
+        reason: detail,
+      },
+    },
+  };
+}
+
+/** Check the cut, announce a proposed continuation, then admit the actual send. */
+async function* prepareContinuation(args: {
   options: AgyContinuationOptions;
   turnIndex: number;
   turn: AgyTurnOutcome;
@@ -329,6 +346,7 @@ async function* checkContinuationGuards(args: {
   previousDenied: readonly string[] | null;
   forbidden: boolean;
   conversation: string | null;
+  confirmedModel: string | null;
   stopped: () => boolean;
   externalStopSignal: () => AbortSignal | undefined;
 }): AsyncGenerator<HarnessEvent, GuardOutcome> {
@@ -338,7 +356,7 @@ async function* checkContinuationGuards(args: {
     sameActions(denied, previousDenied) &&
     turn.toolCalls <= 1 &&
     !turn.wrote;
-  const reason: string | null = args.forbidden
+  const reason = args.forbidden
     ? "single_native_dispatch"
     : turnIndex >= AGY_MAX_PERMISSION_CONTINUATIONS
       ? "exhausted"
@@ -354,6 +372,20 @@ async function* checkContinuationGuards(args: {
                 ? "repeated_without_progress"
                 : null;
   if (reason !== null) return { reason };
+  const tail = turn.completed?.payload?.["stderr_tail"];
+  yield {
+    type: "status",
+    session_id: options.spec.session_id,
+    ts: nowIso(),
+    text: `agy ended the turn on a refused ${denied.join(", ")} call (not executed); preparing to continue the same conversation without it (${turnIndex + 1} of ${AGY_MAX_PERMISSION_CONTINUATIONS})`,
+    payload: {
+      code: "agy_permission_denial_continued",
+      denied_actions: denied,
+      continuation: turnIndex + 1,
+      ...(typeof tail === "string" ? { stderr_tail: tail } : {}),
+    },
+  };
+  if (stopped()) return { reason: "stopped" };
 
   if (options.confirmProgram) {
     const confirm = options.confirmProgram(args.externalStopSignal());
@@ -404,29 +436,19 @@ async function* checkContinuationGuards(args: {
   }
   const stopSig = args.externalStopSignal();
   try {
-    await admitPreparedProcessing({
-      ...options.spec,
-      extra: { ...options.spec.extra, ...(stopSig ? { abortSignal: stopSig } : {}) },
-    });
+    await admitPreparedProcessing(
+      {
+        ...options.spec,
+        extra: { ...options.spec.extra, ...(stopSig ? { abortSignal: stopSig } : {}) },
+      },
+      { confirmedModel: args.confirmedModel },
+    );
   } catch (error) {
     dispose?.();
     if (stopped()) return { reason: "stopped" };
-    const detail = redactSecrets(error instanceof Error ? error.message : String(error)).slice(
-      0,
-      300,
-    );
-    yield {
-      type: "status",
-      session_id: options.spec.session_id,
-      ts: nowIso(),
-      text: `agy continuation ${turnIndex + 1} refused by caller admission: ${detail}`,
-      payload: {
-        code: "agy_permission_continuation_admission_refused",
-        continuation: turnIndex + 1,
-        reason: detail,
-      },
-    };
-    return { reason: "admission_refused", extra: { admission_refusal: detail } };
+    const refusal = admissionRefused(options.spec.session_id, turnIndex + 1, error);
+    yield refusal.status;
+    return { reason: "admission_refused", extra: { admission_refusal: refusal.detail } };
   }
   if (stopped()) {
     dispose?.();
@@ -454,6 +476,7 @@ export async function* runAgyWithPermissionContinuation(
   let previousUsage: AgyUsage | null =
     requestedConversation !== null ? (options.initialUsageBaseline ?? null) : null;
   let previousDenied: string[] | null = null;
+  let confirmedModel: string | null = null;
   const refused: string[] = [];
   let pending: PendingCut | null = null;
   let nextSettingsArgs: readonly string[] | undefined;
@@ -485,11 +508,26 @@ export async function* runAgyWithPermissionContinuation(
           priorRefused: refused,
           speechKey: options.speechKeys ? `agy-turn-${spec.session_id}-${n}` : null,
         });
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (!pending || code !== "credential_binding_changed") throw error;
+        // A continuation's pre-spawn check refused: nothing ran, the saved denial stands.
+        const refusal = admissionRefused(spec.session_id, n, error);
+        yield refusal.status;
+        yield annotateCut(pending.cut, pending.continuations, "admission_refused", {
+          admission_refusal: refusal.detail,
+        });
+        if (pending.completed) yield pending.completed;
+        return;
       } finally {
         turnDispose?.();
       }
       if (n === 0 && turn.confirmed && turn.mismatch === null) {
         conversation = turn.reportedConversation;
+      }
+      // The admissible model fact: what the init confirming this conversation reported.
+      if (turn.confirmed && turn.mismatch === null && turn.observedModel !== null) {
+        confirmedModel = turn.observedModel;
       }
       if (turn.confirmed && turn.mismatch === null && turn.confirmedUsage) {
         previousUsage = turn.confirmedUsage;
@@ -525,7 +563,7 @@ export async function* runAgyWithPermissionContinuation(
       // immediately so unfinished output never reaches the decision parser.
       yield* turn.abandonSpeech("streamed text of the turn agy ended on a refused call");
       const denied = deniedOf(turn.cut);
-      const guard = yield* checkContinuationGuards({
+      const guard = yield* prepareContinuation({
         options,
         turnIndex: n,
         turn,
@@ -533,6 +571,7 @@ export async function* runAgyWithPermissionContinuation(
         previousDenied,
         forbidden,
         conversation,
+        confirmedModel,
         stopped,
         externalStopSignal,
       });
@@ -550,26 +589,6 @@ export async function* runAgyWithPermissionContinuation(
       nextSettingsArgs = guard.settingsArgs;
       nextDispose = guard.dispose;
       for (const action of denied) if (!refused.includes(action)) refused.push(action);
-      const tail = turn.completed?.payload?.["stderr_tail"];
-      yield {
-        type: "status",
-        session_id: spec.session_id,
-        ts: nowIso(),
-        text: `agy ended the turn on a refused ${denied.join(", ")} call (not executed); continuing the same conversation without it (${n + 1} of ${AGY_MAX_PERMISSION_CONTINUATIONS})`,
-        payload: {
-          code: "agy_permission_denial_continued",
-          denied_actions: denied,
-          continuation: n + 1,
-          ...(typeof tail === "string" ? { stderr_tail: tail } : {}),
-        },
-      };
-      if (stopped()) {
-        nextDispose?.();
-        nextDispose = undefined;
-        yield annotateCut(turn.cut, n, "stopped");
-        yield abortedCompleted(turn.completed, spec.session_id);
-        return;
-      }
       pending = { cut: turn.cut, completed: turn.completed, continuations: n };
       previousDenied = denied;
     }

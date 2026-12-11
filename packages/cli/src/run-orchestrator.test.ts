@@ -374,4 +374,82 @@ describe("late AGY reactive quota and the dispatched registration (#819)", () =>
     }
     expect(windowChecks).not.toHaveBeenCalled();
   });
+
+  it.each<[string, () => void, boolean]>([
+    ["nothing changed", () => {}, true],
+    [
+      "an Enabled toggle (binding kept)",
+      () => credentialUnusableLedger.clearSubject("agy", "acct-a", true),
+      true,
+    ],
+    [
+      "a sibling AGY profile login",
+      () =>
+        bustLoginCredentialState(
+          () => fixture().quota,
+          accounts,
+          { invalidate: vi.fn() },
+          "agy",
+          "acct-b",
+          false,
+          "darwin",
+        ),
+      true,
+    ],
+    [
+      "an unrelated harness login",
+      () =>
+        bustLoginCredentialState(
+          () => fixture().quota,
+          accounts,
+          { invalidate: vi.fn() },
+          "codex",
+          "cx-1",
+          false,
+          "darwin",
+        ),
+      true,
+    ],
+    [
+      "a login of the dispatched profile",
+      () =>
+        bustLoginCredentialState(
+          () => fixture().quota,
+          accounts,
+          { invalidate: vi.fn() },
+          "agy",
+          "acct-a",
+          false,
+          "darwin",
+        ),
+      false,
+    ],
+    [
+      "a binding-replacing profile mutation",
+      () => credentialUnusableLedger.clearSubject("agy", "acct-a", false),
+      false,
+    ],
+    [
+      "an open login window on the profile",
+      () => bindCredentialMutationWindow((h, p) => h === "agy" && p === "acct-a"),
+      false,
+    ],
+  ])(
+    "an AGY execution's continuation fence after %s is current=%s (first-dispatch binding, this profile only)",
+    (_label, change, current) => {
+      const { factory } = fixture(() => [agyRow]);
+      const observer = factory(agyDispatched());
+      expect(observer.bindingCurrent?.()).toBe(true);
+      change();
+      expect(observer.bindingCurrent?.()).toBe(current);
+      // Other harnesses' observers carry no fence (no in-call continuation sends).
+      const codex = factory({
+        harnessId: "codex",
+        profileId: "cx-1",
+        route: "vendor_native",
+        requestedModel: null,
+      });
+      expect(codex.bindingCurrent).toBeUndefined();
+    },
+  );
 });

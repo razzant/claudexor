@@ -172,6 +172,21 @@ export function buildRunOrchestrator(args: {
             }
           }),
         finish: () => maintain(() => observer.finish()),
+        // The same epoch the 429 ingestion above trusts: an AGY in-call
+        // continuation is sent only while this profile's credential binding
+        // (login, replacement, removal of THIS row; other rows never move it)
+        // is the one this execution was dispatched on. An unknown epoch (an
+        // open login window) proves nothing and refuses.
+        ...(subject.harnessId === "agy"
+          ? {
+              bindingCurrent: () =>
+                Number.isFinite(agyBindingGeneration) &&
+                credentialUnusableLedger.credentials.bindingGeneration(
+                  subject.harnessId,
+                  subject.profileId,
+                ) === agyBindingGeneration,
+            }
+          : {}),
       };
     },
     credentialUnusable: () => credentialUnusableLedger.live(),

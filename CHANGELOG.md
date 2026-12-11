@@ -4,6 +4,55 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.6.5** (2026-12-10) — **An interrupted Antigravity turn is no longer
+  reported as a finished answer, and a Claude/GPT limit leaves Gemini
+  available.** This release also updates the publication scanner, the shipped
+  Node.js and the Codex adapter's `undici`, and speeds up repeated downloads
+  from a directory result.
+
+  1. **Antigravity approval requests (`#824`):** when an approval request ends a
+     headless turn, the text written so far stays a draft, not a completed
+     answer or review verdict. Claudexor can resume the same confirmed
+     conversation up to twice with the original access, asking the model to
+     finish the permitted work and say what was refused. The refused permission
+     is not granted. Cancellation, a new sign-in of that profile or an
+     exhausted quota for the model the conversation actually used stops
+     further sends, checked right before each send. If the conversation or its policy cannot be
+     confirmed, the caller receives a typed refusal and the partial text.
+  2. **Antigravity quota (`#823`):** `Third-party quota reached` and
+     `Individual quota reached` are recognized as usage limits. A third-party
+     limit applies to Claude/GPT and does not make Gemini unavailable on that
+     profile. A run follows its configured limit policy instead of resending to
+     the exhausted profile. A reported `Resets in …` sets the reset time;
+     without one it stays unknown. `claudexor profiles login agy` now runs
+     through a daemon setup job. Clients that do not opt into the new
+     `agy_rate_limit` quota source see it as `claude_api_retry`.
+  3. **Betterleaks 1.10.1 (`#832`, GHSA-93cv-92xc-php5):** the publication
+     scanner reads history with isolated Git configuration, and an incomplete
+     history scan is rejected even if it wrote a report. On npm installations,
+     run `claudexor scanner prepare` again. PR delivery needs a complete clone
+     when the repository declares a partial-clone extension or lacks history
+     objects, and the scanner refuses Git metadata beyond its copy budget
+     (including 512 MiB or 100,000 entries).
+  4. **Node.js 24.24.0 (`#825`):** the macOS app and the four SSH runtime
+     bundles move from 24.22.3 to Node's December 2026 security release. An
+     engine-only update keeps the app's own Node; an installed app gets the new
+     one with an application update. npm installations use your own Node: the
+     minimum stays 24.15.0, but the security fixes need 24.24.0+ on 24.x or
+     26.15.0+ on 26.x.
+  5. **Codex adapter `undici` 7.30.4 (`#833`, GHSA-h5rf-4xrf-76mc):** the
+     adapter's own npm dependency moves from 7.30.2. This is separate from the
+     Node.js update above and does not update your Node runtime.
+  6. **Directory result downloads (`#816`):** repeated downloads from the same
+     directory result reuse a bounded file index. The control API still checks
+     the current manifest on each lookup and verifies the file before sending
+     it.
+
+  Control protocol major 3 and engine store schema 8
+  (`ENGINE_SCHEMA_VERSION = 8`) are unchanged, with no data migration, and the
+  runtime app floor stays 6.2.0. As after every release, older engines refuse a
+  data root served by `6.6.5` (`root_authority_floor_regression`).
+
 - **v6.6.4** (2026-12-06) — **Choose a Cursor or Antigravity model family
   separately from its effort.** A `family/<key>` selector uses the run's effort
   to choose a compatible member from the sending account's catalog. If family

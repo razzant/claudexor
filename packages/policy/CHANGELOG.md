@@ -1,5 +1,14 @@
 # @claudexor/policy
 
+## 6.6.5
+
+### Patch Changes
+
+- Updated dependencies [230baf4]
+  - @claudexor/schema@6.6.5
+  - @claudexor/context@6.6.5
+  - @claudexor/util@6.6.5
+
 ## 6.6.4
 
 ### Patch Changes

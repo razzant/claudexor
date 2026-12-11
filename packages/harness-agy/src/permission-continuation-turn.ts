@@ -1,5 +1,6 @@
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { StreamEcho, nowIso } from "@claudexor/util";
+import { assertProcessingBindingCurrent } from "@claudexor/core";
 import { createAgyNativeCompletion } from "./native-completion.js";
 import { createAgyTurnParser, parseAgyUsage, refusedActionsNote } from "./parse.js";
 
@@ -10,6 +11,9 @@ export type AgyProcessLaunch = {
   parseEvent: (obj: unknown, sessionId: string) => HarnessEvent[] | null;
   observeStderr: (text: string) => void;
   parseStderrFailure: (tail: string, sessionId: string) => HarnessEvent | null;
+  /** Set only for an in-call continuation: the launcher runs it right before
+   * spawn, after its own async preparation (`runCliHarness` `beforeSpawn`). */
+  beforeSpawn?: () => void;
 };
 
 export type AgyUsage = NonNullable<HarnessEvent["usage"]>;
@@ -64,6 +68,8 @@ export type AgyTurnOutcome = {
   notRetryable: boolean;
   independentTerminal: boolean;
   confirmedUsage: AgyUsage | null;
+  /** The model the `init` that confirmed this turn's conversation reported. */
+  observedModel: string | null;
   toolCalls: number;
   wrote: boolean;
   abandonSpeech: (reasonText: string) => Generator<HarnessEvent>;
@@ -344,6 +350,7 @@ export async function* runAgyTurn(
   let sawUnconfirmedOutput = false;
   let independentTerminal = false;
   let confirmedUsage: AgyUsage | null = null;
+  let observedModel: string | null = null;
   let toolCalls = 0;
   let wrote = false;
 
@@ -381,6 +388,8 @@ export async function* runAgyTurn(
     parseEvent,
     observeStderr: completion.observeStderr,
     parseStderrFailure: completion.parseStderrFailure,
+    // Admission preceded the launcher's async preparation: recheck the binding at spawn.
+    ...(isContinuation ? { beforeSpawn: () => assertProcessingBindingCurrent(spec) } : {}),
   });
 
   for await (const ev of completion.wrap(stream)) {
@@ -399,6 +408,7 @@ export async function* runAgyTurn(
         ) {
           identity = "confirmed";
           reportedConversation = expected;
+          observedModel = nonEmptyString(ev.observed_model);
           speech.interrupt();
           yield isContinuation
             ? {
@@ -447,6 +457,7 @@ export async function* runAgyTurn(
         } else {
           if (reportedConversation === null) reportedConversation = reported;
           if (seenFrameConversation === null) seenFrameConversation = reported;
+          observedModel ??= nonEmptyString(ev.observed_model);
           speech.interrupt();
           yield ev;
         }
@@ -579,6 +590,7 @@ export async function* runAgyTurn(
     notRetryable,
     independentTerminal,
     confirmedUsage,
+    observedModel,
     toolCalls,
     wrote,
     abandonSpeech: (reasonText) => speech.abandon(reasonText),

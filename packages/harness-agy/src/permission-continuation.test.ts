@@ -2,10 +2,19 @@
  * with the actual parser and native completion per process. Each vendor
  * process replays a RECORDED agy 1.5.25 fixture (fixtures/manifest.yaml);
  * only the process launch is replaced. */
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
+import {
+  CONTINUITY_IDENTITY_MISMATCH_CODE,
+  confirmedNativeModel,
+  defineHarnessProgram,
+  observeCredentialExecution,
+  runCliHarness,
+  type CredentialExecutionObserverFactory,
+} from "@claudexor/core";
 import type { HarnessEvent } from "@claudexor/schema";
 import { HarnessEvent as EventSchema, HarnessRunSpec } from "@claudexor/schema";
 import {
@@ -87,10 +96,20 @@ function harness(turns: Turn[], extra: Partial<AgyContinuationOptions> = {}) {
   };
   return {
     launched,
-    async collect(): Promise<HarnessEvent[]> {
+    /** `consume` stands for the consumer's own wait on an event (its journal write);
+     * `observer` observes the execution as the engine does (credential binding). */
+    async collect(
+      consume?: (event: HarnessEvent) => Promise<void> | void,
+      observer?: CredentialExecutionObserverFactory,
+    ): Promise<HarnessEvent[]> {
       const out: HarnessEvent[] = [];
-      for await (const event of runAgyWithPermissionContinuation(options))
+      const stream = runAgyWithPermissionContinuation(options);
+      for await (const event of observer
+        ? observeCredentialExecution("agy", options.spec, stream, observer)
+        : stream) {
         out.push(EventSchema.parse(event));
+        await consume?.(out.at(-1)!);
+      }
       return out;
     },
   };
@@ -269,7 +288,8 @@ describe("agy permission continuation (#818)", () => {
     });
     const refused = await changed.collect();
     expect(changed.launched).toHaveLength(1);
-    expect(codes(refused)).not.toContain("agy_permission_denial_continued");
+    // The program is confirmed at the launch boundary, after the notice.
+    expect(codes(refused)).toContain("agy_permission_denial_continued");
     expect(refused.filter((event) => event.permission_denial)).toHaveLength(1);
     expect(refused.find((event) => event.permission_denial)?.payload).toMatchObject({
       continuations: 0,
@@ -804,12 +824,106 @@ describe("agy permission continuation (#818)", () => {
     const out = await run.collect();
     expect(checks).toBe(1);
     expect(run.launched).toHaveLength(1);
-    expect(codes(out)).toContain("agy_permission_continuation_admission_refused");
-    expect(codes(out)).not.toContain("agy_permission_denial_continued");
+    // Admission is decided at the launch boundary, after the notice it follows.
+    expect(codes(out)).toEqual(
+      expect.arrayContaining([
+        "agy_permission_denial_continued",
+        "agy_permission_continuation_admission_refused",
+      ]),
+    );
+    expect(codes(out).indexOf("agy_permission_denial_continued")).toBeLessThan(
+      codes(out).indexOf("agy_permission_continuation_admission_refused"),
+    );
     expect(out.find((event) => event.permission_denial)?.payload).toMatchObject({
       continuations: 0,
       continuation_stopped: "admission_refused",
     });
+  });
+
+  it("decides each continuation at its launch boundary, after the consumer's wait on the notice", async () => {
+    const GEMINI_FIXTURE = "workspace-write-denied-after-text-gemini.jsonl";
+    const GEMINI_CONVERSATION = "00000000-0000-4000-8000-000000000002";
+    type Change = "none" | "policy" | "quota" | "binding";
+    // Fictional account facts the consumer's wait on the notice may change.
+    const scenario = async (change: Change, turns: Turn[]) => {
+      const state = { policyRevision: 1, thirdPartyCooled: false, bindingCurrent: true };
+      const admitted: Array<string | null> = [];
+      let policyChecks = 0;
+      const run = harness(turns, {
+        spec: specOf(`ses-boundary-${change}`, {
+          processingAdmission: (actual: HarnessRunSpec) => {
+            const model = confirmedNativeModel(actual);
+            admitted.push(model);
+            if (state.thirdPartyCooled && model?.startsWith("claude-"))
+              throw new Error(`synthetic third-party cooldown refuses "${model}"`);
+          },
+        }),
+        confirmPolicy: () => {
+          policyChecks += 1;
+          return state.policyRevision === 1
+            ? { ok: true }
+            : { ok: false, reason: "policy_changed", detail: "synthetic revision moved" };
+        },
+      });
+      const out = await run.collect(
+        async (event) => {
+          if (event.payload?.["code"] !== "agy_permission_denial_continued") return;
+          await new Promise((resolve) => setTimeout(resolve, 0)); // the consumer's journal wait
+          if (change === "policy") state.policyRevision = 2;
+          if (change === "quota") state.thirdPartyCooled = true;
+          if (change === "binding") state.bindingCurrent = false;
+        },
+        () => ({ observe: () => {}, finish: () => {}, bindingCurrent: () => state.bindingCurrent }),
+      );
+      const cut = out.find((event) => event.permission_denial);
+      return { out, cut, admitted, policyChecks, launched: run.launched.length };
+    };
+    const cutThenDone = (): Turn[] => [
+      { frames: frames(AFTER_TEXT) },
+      { frames: frames(CONTINUED) },
+    ];
+
+    // Positive control: the confirmed conversation's model reaches the one admission per send.
+    const twice = await scenario("none", [
+      { frames: frames(AFTER_TEXT) },
+      { frames: frames(AFTER_TEXT) },
+      { frames: frames(CONTINUED) },
+    ]);
+    expect(twice.launched).toBe(3);
+    expect(twice.admitted).toEqual(["claude-sonnet-5-5-high", "claude-sonnet-5-5-high"]);
+    expect(twice.policyChecks).toBe(2);
+    expect(twice.cut).toBeUndefined();
+    expect(twice.out.find((event) => event.final === true)?.text).toContain("DONE.");
+
+    // A policy change during the wait: no admission spent, nothing launched.
+    const policy = await scenario("policy", cutThenDone());
+    expect(policy.launched).toBe(1);
+    expect(policy.admitted).toEqual([]);
+    expect(codes(policy.out)).toContain("agy_permission_continuation_policy_changed");
+    expect(policy.cut?.payload).toMatchObject({ continuation_stopped: "policy_changed" });
+
+    // A 429 recorded during the wait refuses the actual (Claude) model: one admission, no launch.
+    const quota = await scenario("quota", cutThenDone());
+    expect(quota.launched).toBe(1);
+    expect(quota.admitted).toEqual(["claude-sonnet-5-5-high"]);
+    expect(quota.cut?.payload).toMatchObject({ continuation_stopped: "admission_refused" });
+    expect(String(quota.cut?.payload?.["admission_refusal"])).toContain("claude-sonnet-5-5-high");
+
+    // The profile's binding moved during the wait: refused before any admission is spent.
+    const binding = await scenario("binding", cutThenDone());
+    expect(binding.launched).toBe(1);
+    expect(binding.admitted).toEqual([]);
+    expect(binding.cut?.payload).toMatchObject({ continuation_stopped: "admission_refused" });
+    expect(String(binding.cut?.payload?.["admission_refusal"])).toContain("changed binding");
+
+    // The same third-party cooldown does not stop a Gemini conversation.
+    const gemini = await scenario("quota", [
+      { frames: frames(GEMINI_FIXTURE) },
+      { frames: inConversation(frames(CONTINUED), GEMINI_CONVERSATION) },
+    ]);
+    expect(gemini.launched).toBe(2);
+    expect(gemini.admitted).toEqual(["gemini-4-hydrogen-high"]);
+    expect(gemini.cut).toBeUndefined();
   });
 
   it("preserves termination_unconfirmed error and payload on a mismatched continuation and keeps mismatch usage raw", async () => {
@@ -1619,4 +1733,125 @@ describe("agy permission continuation (#818)", () => {
       )?.payload,
     ).toMatchObject({ unknown_fields: ["output_tokens"] });
   });
+});
+
+describe("agy continuation spawn boundary", () => {
+  it.skipIf(process.platform === "win32")(
+    "confirms the credential binding again after the launcher's native-program preparation, right before spawn",
+    async () => {
+      // A fixture program resolved to this node binary: the actual preparation
+      // (program selection and version probe) runs; no vendor, account or network.
+      const program = defineHarnessProgram({
+        id: "fixture-agy-continuation",
+        overrideEnv: "CLAUDEXOR_TEST_AGY_CONTINUATION_BIN",
+        launchers: [{ name: "fixture-agy-continuation" }],
+        installationEnv: [],
+        platforms: {},
+      });
+      const root = mkdtempSync(join(tmpdir(), "agy-continuation-spawn-"));
+      const bin = join(root, "fixture-agy-continuation");
+      symlinkSync(process.execPath, bin);
+      const scenario = async (moveDuringPreparation: boolean) => {
+        const binding = { current: true };
+        let admissions = 0;
+        let spawns = 0;
+        const launched: AgyProcessLaunch[] = [];
+        const spec = specOf(`ses-spawn-boundary-${moveDuringPreparation}`, {
+          processingAdmission: () => {
+            admissions += 1;
+          },
+        });
+        const options: AgyContinuationOptions = {
+          args: ["--output-format", "stream-json"],
+          input: "first input",
+          spec,
+          launch: (vendor) => {
+            launched.push(vendor);
+            if (launched.length === 1) {
+              // The initial turn replays the recorded cut.
+              return (async function* () {
+                for (const frame of frames(AFTER_TEXT))
+                  yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
+                yield {
+                  type: "completed" as const,
+                  session_id: vendor.spec.session_id,
+                  ts: new Date().toISOString(),
+                  payload: { exit_code: 0 },
+                };
+              })();
+            }
+            // The continuation goes through the actual run loop, as index.ts launches it.
+            const stream = runCliHarness({
+              program,
+              bin,
+              args: vendor.args,
+              input: vendor.input,
+              spec: vendor.spec,
+              parseEvent: vendor.parseEvent,
+              observeStderr: vendor.observeStderr,
+              parseStderrFailure: vendor.parseStderrFailure,
+              ...(vendor.beforeSpawn ? { beforeSpawn: vendor.beforeSpawn } : {}),
+              spawn: async function* () {
+                spawns += 1;
+                for (const frame of frames(CONTINUED))
+                  yield { type: "stdout" as const, line: JSON.stringify(frame) };
+                yield { type: "exit" as const, code: 0, signal: null };
+              },
+            });
+            return (async function* () {
+              const it = stream[Symbol.asyncIterator]();
+              // Runs the loop up to its await inside prepareNativeProgram; the
+              // continuation's admission is already behind it.
+              const first = it.next();
+              if (moveDuringPreparation) binding.current = false;
+              for (let next = await first; !next.done; next = await it.next()) yield next.value;
+            })();
+          },
+        };
+        const out: HarnessEvent[] = [];
+        for await (const event of observeCredentialExecution(
+          "agy",
+          spec,
+          runAgyWithPermissionContinuation(options),
+          () => ({ observe: () => {}, finish: () => {}, bindingCurrent: () => binding.current }),
+        ))
+          out.push(EventSchema.parse(event));
+        return { out, admissions, spawns, launched };
+      };
+      try {
+        // Control: the binding holds; the one admitted continuation spawns once.
+        const held = await scenario(false);
+        expect(held.launched[0]!.beforeSpawn).toBeUndefined();
+        expect(typeof held.launched[1]!.beforeSpawn).toBe("function");
+        expect(held.admissions).toBe(1);
+        expect(held.spawns).toBe(1);
+        expect(held.out.some((event) => event.permission_denial)).toBe(false);
+        expect(held.out.find((event) => event.final === true)?.text).toContain("DONE.");
+
+        // The binding moves while the launcher prepares: admission is not spent
+        // again, nothing is spawned, and the original denial is what remains.
+        const moved = await scenario(true);
+        expect(moved.admissions).toBe(1);
+        expect(moved.spawns).toBe(0);
+        expect(codes(moved.out)).not.toContain("native_turn_started");
+        expect(
+          moved.out.find(
+            (event) => event.payload?.["code"] === "agy_permission_continuation_admission_refused",
+          )?.payload,
+        ).toMatchObject({ continuation: 1 });
+        const refusals = moved.out.filter((event) => event.permission_denial);
+        expect(refusals).toHaveLength(1);
+        expect(refusals[0]).toMatchObject({
+          type: "error",
+          permission_denial: { permission: "command" },
+          payload: { continuations: 0, continuation_stopped: "admission_refused" },
+        });
+        expect(String(refusals[0]!.payload?.["admission_refusal"])).toContain("changed binding");
+        expect(ofType(moved.out, "completed")).toHaveLength(1);
+        expect(ofType(moved.out, "completed")[0]!.aborted).not.toBe(true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });

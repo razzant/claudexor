@@ -24,6 +24,7 @@
 import {
   ModelFamilyUnresolvedError,
   abortSignalFromSpec,
+  confirmedNativeModel,
   type PreparedHarnessProcessing,
   type ProcessingAdmission,
 } from "@claudexor/core";
@@ -477,7 +478,7 @@ export function withReviewerFamilyGate<
           ? submitted && !isModelFamilySelector(submitted)
             ? submitted
             : null
-          : submitted || actual.model_hint?.trim() || null;
+          : submitted || actual.model_hint?.trim() || implicitModelFact(actual);
         if (!fromFamilySelector || member !== null) {
           // The seat's own declared modes let an explicit preference name its
           // route; a seat without them (unknown) is held to every route's limit.
@@ -536,9 +537,11 @@ export function bindFamilyMemberAdmission(
       ...spec.extra,
       processingAdmission: async (actual: HarnessRunSpec) => {
         if (abortSignalFromSpec(actual)?.aborted) return;
+        // An implicit model is judged by the model its confirmed conversation reported.
+        const judged = member ?? (options?.fromFamilySelector ? null : implicitModelFact(actual));
         const refused = check(
           actual.credential_profile ?? spec.credential_profile ?? null,
-          member,
+          judged,
           { ...options, authPreference: actual.auth_preference ?? spec.auth_preference ?? null },
         );
         if (refused) throw refused;
@@ -546,4 +549,14 @@ export function bindFamilyMemberAdmission(
       },
     },
   };
+}
+
+/** The model an in-call continuation's confirmed conversation reported
+ * (`confirmedNativeModel`), when it is a plain id: it only replaces an unknown
+ * (implicit) model in the quota judgement, never a resolved one, and never
+ * chooses the route. A window of another model group or profile still does
+ * not apply to it. */
+function implicitModelFact(actual: HarnessRunSpec): string | null {
+  const model = confirmedNativeModel(actual);
+  return model && !isModelFamilySelector(model) ? model : null;
 }
