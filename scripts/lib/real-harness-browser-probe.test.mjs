@@ -50,7 +50,7 @@ const pageText = lines(
   "### Page",
   `- Page URL: ${url}`,
   `- Page Title: Claudexor Browser probe ${value}`,
-  "### Snapshot",
+  "### Snapshot r1",
   "- [Snapshot](page.yml)",
 );
 const harness = (type, tool, extra = {}) => ({

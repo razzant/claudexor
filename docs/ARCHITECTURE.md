@@ -9615,7 +9615,11 @@ macOS UI/UX SSOT. This section keeps only the engine-facing facts.
   The runtime is deployed inside the DMG/ZIP and its offline entrypoint is
   build-smoked; no `npx`, runtime package download, or provider credential is
   available to the browser child. The injection is disclosed, the browser runs
-  HEADED, and navigation snapshots land in the run artifact tree. Cursor/OpenCode/raw-api report
+  HEADED, and navigation snapshots land in the run artifact tree. Claudexor
+  passes no Playwright bind option, so the browser is not registered for other
+  local Playwright clients such as the Playwright dashboard unless the browser
+  child's environment explicitly enables sharing (`PLAYWRIGHT_MCP_BIND`, or the
+  browser bind setting in a `PLAYWRIGHT_MCP_CONFIG` file). Cursor/OpenCode/raw-api report
   `browser_tool: false` (honest — no injector wired).
   Browser RUNTIME evidence (QA-040): adapters normalize browser calls as
   `kind:"mcp"` (there is no `browser` ToolKind), so the attempt-telemetry web
