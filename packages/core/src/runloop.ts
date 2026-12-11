@@ -81,6 +81,14 @@ export interface CliRunLoopOptions {
   /** Stop and reap the harness immediately after a normalized fatal event. */
   stopAfterEvent?: (event: HarnessEvent) => boolean;
   /**
+   * The caller's synchronous last check at the action boundary: run after any
+   * asynchronous preparation (native program) and the Stop check, with no
+   * await before the process is created. A throw refuses the launch: nothing
+   * is spawned and no terminal event is synthesized; the error reaches the
+   * caller, which owns that refusal.
+   */
+  beforeSpawn?: () => void;
+  /**
    * Bidirectional session support (e.g. Claude's stream-json control
    * protocol). When set, stdin stays open, `initialStdin` is written at spawn,
    * frames matching `matches` are routed to `handle` (an async generator that
@@ -195,6 +203,7 @@ async function* runCliHarnessObserved(
     yield preSpawnAbortedCompleted(spec.session_id);
     return;
   }
+  opts.beforeSpawn?.();
 
   const stderrTail = (): string => redact(stderrRing.join("\n")).slice(-STDERR_DETAIL_MAX).trim();
 

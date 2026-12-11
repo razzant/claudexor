@@ -1,5 +1,16 @@
 # @claudexor/workspace
 
+## 6.6.5
+
+### Patch Changes
+
+- Updated dependencies [230baf4]
+- Updated dependencies [d85defd]
+  - @claudexor/schema@6.6.5
+  - @claudexor/core@6.6.5
+  - @claudexor/event-log@6.6.5
+  - @claudexor/util@6.6.5
+
 ## 6.6.4
 
 ### Patch Changes

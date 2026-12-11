@@ -212,6 +212,98 @@ describe("a dispatch admitted as the only native send (#818)", () => {
     expect(admitted).toEqual([geminiOnA, claudeOnB]);
   });
 
+  it("judges an implicit model's continuation by the model its confirmed conversation reported", async () => {
+    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    // Synthetic reactive third-party cooldown on profile agy-1 only (prefix-scoped, as recorded).
+    const snapshots = (): QuotaSnapshot[] => [
+      {
+        subject: {
+          harness: "agy",
+          credential_route: "vendor_native",
+          plan_label: null,
+          subject_id: "agy-1",
+        },
+        source: "agy_rate_limit",
+        observed_at: new Date().toISOString(),
+        freshness: "fresh",
+        constraints: [
+          {
+            id: "cooldown:third-party",
+            label: "Third-party quota",
+            applies_to_models: null,
+            applies_to_model_prefixes: ["claude-", "gpt-"],
+            used_ratio: null,
+            window_seconds: null,
+            resets_at: resetsAt,
+            cooldown_until: resetsAt,
+          },
+        ],
+      },
+    ];
+    const check = familyMemberBlock(snapshots, "agy", "local_session");
+    let budget = 0;
+    const implicitOn = (profile: string) => {
+      const base = specOf({ profile_id: profile, credential_kind: "config_dir_login" });
+      base.extra["processingAdmission"] = () => {
+        budget += 1;
+      };
+      // No model named: the initial dispatch's own judgement is unchanged (unknown model).
+      return admitFamilyMember(base, null, check);
+    };
+    const onA = implicitOn("agy-1");
+    expect(budget).toBe(0);
+    // Without a confirmed model fact the implicit send stays unjudged (the gap this closes).
+    await expect(admitPreparedProcessing(onA)).resolves.toBeUndefined();
+    expect(budget).toBe(1);
+    await expect(
+      admitPreparedProcessing(onA, { confirmedModel: "claude-sonnet-5-5-high" }),
+    ).rejects.toThrow('cannot send "claude-sonnet-5-5-high"');
+    expect(budget).toBe(1);
+    // Gemini on the same profile and Claude on another profile still continue.
+    await expect(
+      admitPreparedProcessing(onA, { confirmedModel: "gemini-4-carbon-high" }),
+    ).resolves.toBeUndefined();
+    await expect(
+      admitPreparedProcessing(implicitOn("agy-2"), { confirmedModel: "claude-sonnet-5-5-high" }),
+    ).resolves.toBeUndefined();
+    expect(budget).toBe(3);
+    // A resolved model is never replaced by the fact (explicit Gemini stays Gemini).
+    const explicitGemini = admitFamilyMember(
+      {
+        ...specOf({ profile_id: "agy-1", credential_kind: "config_dir_login" }),
+        model_hint: "gemini-4-carbon-high",
+      },
+      "gemini-4-carbon-high",
+      check,
+    );
+    await expect(
+      admitPreparedProcessing(explicitGemini, { confirmedModel: "claude-sonnet-5-5-high" }),
+    ).resolves.toBeUndefined();
+
+    // Reviewer seat with an implicit model: the same fact, through the same admission call.
+    const reviewed: HarnessRunSpec[] = [];
+    const gated = withReviewerFamilyGate(
+      {
+        reviewers: [{ adapter: { id: "agy" } as never, providerFamily: "google" }],
+        onBeforeDispatch: async (_index: number, actual: HarnessRunSpec) => {
+          reviewed.push(actual);
+        },
+      },
+      snapshots,
+    );
+    const seat = specOf({ profile_id: "agy-1", credential_kind: "config_dir_login" });
+    seat.extra["processingAdmission"] = (actual: HarnessRunSpec) =>
+      gated.onBeforeDispatch!(0, actual);
+    await expect(admitPreparedProcessing(seat)).resolves.toBeUndefined();
+    await expect(
+      admitPreparedProcessing(seat, { confirmedModel: "claude-sonnet-5-5-high" }),
+    ).rejects.toThrow('cannot send "claude-sonnet-5-5-high"');
+    await expect(
+      admitPreparedProcessing(seat, { confirmedModel: "gemini-4-carbon-high" }),
+    ).resolves.toBeUndefined();
+    expect(reviewed).toHaveLength(2);
+  });
+
   const until = new Date(Date.now() + 60_000).toISOString();
   const cooldownOn = (
     route: "vendor_native" | "managed_api_key",

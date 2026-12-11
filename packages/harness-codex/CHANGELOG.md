@@ -1,5 +1,17 @@
 # @claudexor/harness-codex
 
+## 6.6.5
+
+### Patch Changes
+
+- fb31aed: The Codex adapter now depends on `undici` 7.30.4 instead of 7.30.2, addressing GHSA-h5rf-4xrf-76mc in the npm dependency. Request tracking still uses the dispatcher selected by Node's native `fetch`. Updating the npm package does not update the caller's Node runtime.
+- Updated dependencies [230baf4]
+- Updated dependencies [d85defd]
+  - @claudexor/schema@6.6.5
+  - @claudexor/core@6.6.5
+  - @claudexor/secrets@6.6.5
+  - @claudexor/util@6.6.5
+
 ## 6.6.4
 
 ### Patch Changes

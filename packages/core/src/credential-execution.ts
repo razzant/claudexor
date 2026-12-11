@@ -5,6 +5,7 @@ import type {
   HarnessEvent,
   HarnessRunSpec,
 } from "@claudexor/schema";
+import { installCredentialBindingFence } from "./credential-binding-fence.js";
 
 /** Runtime identity only. No credential material or durable generation store. */
 export interface CredentialExecutionSubject {
@@ -58,6 +59,11 @@ export interface CredentialHonoredObservation {
 export interface CredentialExecutionObserver {
   observe(event: HarnessEvent): void;
   finish(): void;
+  /** Whether the credential binding this execution was dispatched on is still
+   * the same (scoped to its own harness/profile). While the execution is
+   * observed, a send it makes itself (an in-call continuation process) is
+   * admitted only when this holds (`admitPreparedProcessing`). */
+  bindingCurrent?(): boolean;
 }
 
 export type CredentialExecutionObserverFactory = (
@@ -114,8 +120,12 @@ export async function* observeCredentialExecution(
     factory ??
     (typeof stored === "function" ? (stored as CredentialExecutionObserverFactory) : undefined);
   let observer: CredentialExecutionObserver | undefined;
+  let removeFence: (() => void) | undefined;
   try {
     observer = create?.(credentialExecutionSubject(harnessId, spec));
+    const current = observer?.bindingCurrent?.bind(observer);
+    // Installed before the first pull: a lazy adapter reads its spec then.
+    if (current) removeFence = installCredentialBindingFence(spec, current);
   } catch {
     // Evidence maintenance never replaces a native execution outcome.
   }
@@ -141,6 +151,7 @@ export async function* observeCredentialExecution(
     }
     throw error;
   } finally {
+    removeFence?.();
     try {
       observer?.finish();
     } catch {

@@ -1,5 +1,14 @@
 # claudexor
 
+## 6.6.5
+
+### Patch Changes
+
+- d84819b: Releases now ship Node 24.24.0, Node's December 2026 security release, in place of 24.22.3. The macOS app packages the Node selected by `.node-version`, and the four SSH runtime bundles (`linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`) embed the same version. Their build verifies each upstream Node.js tarball against `scripts/remote-node-sha256.json`, populated from the signature-verified upstream `SHASUMS256.txt`. An engine-only update keeps the app's own Node; the new Node reaches an installed app only with an application update. npm installations run on the user's own Node: the engine still accepts 24.15.0 and later, while the December 2026 security fixes are in 24.24.0+ on 24.x and 26.15.0+ on 26.x; a later major alone does not imply them. CI and the release workflow run the pin leg on 24.24.0; the Node 20.19 refusal check is unchanged.
+- Updated dependencies [230baf4]
+- Updated dependencies [5d43977]
+  - @claudexor/cli@6.6.5
+
 ## 6.6.4
 
 ### Patch Changes
