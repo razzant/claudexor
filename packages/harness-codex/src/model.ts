@@ -288,9 +288,10 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
           redirect: "error",
         });
         if (!response.ok) {
+          const receivedAt = now();
           const result = emptyModelResult({ ...route, model: null });
           const error = await capture.readRefusal(response);
-          const problem = authenticatedProblem(response, error, auth, now());
+          const problem = authenticatedProblem(response, error, auth, receivedAt);
           const refusal = contentRefusalProblem(problem, error, refusals);
           if (refusal) {
             result.problem = refusal;

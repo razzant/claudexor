@@ -2,7 +2,12 @@ import type { ModelImageFacet } from "@claudexor/core";
 import { redactSecrets } from "@claudexor/util";
 import type { CredentialUnusableLedger, QuotaRegistry } from "@claudexor/daemon";
 import { createCredentialExecutionObserver } from "@claudexor/orchestrator";
-import type { ControlProblem, HarnessEvent, ModelUsage } from "@claudexor/schema";
+import {
+  ModelFailureFact,
+  type ControlProblem,
+  type HarnessEvent,
+  type ModelUsage,
+} from "@claudexor/schema";
 
 /** Bind at the real catalog/inference boundary, before any provider work.
  * Raw models translate their typed result into the same observation owner
@@ -55,25 +60,19 @@ export function bindModelAccountEvidence(args: {
           : {}),
       };
       const context = args.authenticationOnly ? {} : (problem?.context ?? {});
-      const failure =
-        context.failure && typeof context.failure === "object" && !Array.isArray(context.failure)
-          ? (context.failure as Record<string, unknown>)
-          : null;
-      const failureCause = typeof failure?.cause === "string" ? failure.cause : null;
+      const parsedFailure = ModelFailureFact.safeParse(context.failure);
+      const failureCause = parsedFailure.success ? parsedFailure.data.cause : null;
+      const httpStatus = typeof context.httpStatus === "number" ? context.httpStatus : null;
       // Provider overloads and 5xx server failures carry pacing delays, never spent windows.
+      // Genuine quota, rate-limit, and vendor-dated auth refresh pacing keep their cooldowns.
       const isServerFailure =
         failureCause === "overload" ||
         failureCause === "server_error" ||
+        (httpStatus !== null && httpStatus >= 500) ||
         (failureCause === null && problem?.code === "provider_failed");
-      const isQuotaOrRateLimit =
-        failureCause === "quota" ||
-        failureCause === "rate_limit" ||
-        (failureCause === null &&
-          (problem?.code === "subscription_window_exhausted" || problem?.code === "rate_limited"));
       if (
         !isServerFailure &&
-        (typeof context.resetsAt === "string" ||
-          (isQuotaOrRateLimit && typeof context.retryAfterMs === "number"))
+        (typeof context.resetsAt === "string" || typeof context.retryAfterMs === "number")
       ) {
         event.rate_limit = {
           applies_to_request_kinds: ["text"],

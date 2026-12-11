@@ -268,4 +268,75 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
     open = null;
     expect(ledger.generation("codex", "a")).toBe(before);
   });
+
+  it("enforces order-fenced clearServed, dated server_error TTL, zero-delay replacement, alias contributor retention and namespace separation", () => {
+    const { ledger } = ledgerAt();
+    // 1. Dated server_error honors clamped retry_after_ms; newer zero delay clears it.
+    const firstErr = ledger.bind("codex", "a");
+    ledger.recordServerFailure(
+      serverFailure({
+        profile_id: "a",
+        account_fingerprint: "fp-shared",
+        cause: "server_error",
+        retry_after_ms: 2_000,
+      }),
+      firstErr,
+    );
+    expect(ledger.liveOverloads()[0]?.expires_at).toBe(new Date(T0 + 2_000).toISOString());
+    const zeroErr = ledger.bind("codex", "a");
+    ledger.recordServerFailure(
+      serverFailure({
+        profile_id: "a",
+        account_fingerprint: "fp-shared",
+        cause: "overload",
+        retry_after_ms: 0,
+      }),
+      zeroErr,
+    );
+    expect(ledger.liveOverloads()).toEqual([]);
+
+    // 2. Older in-flight success on A must NOT erase a newer overload on alias B.
+    const olderSuccess = ledger.bind("codex", "a");
+    const newerOverload = ledger.bind("codex", "b");
+    ledger.recordServerFailure(
+      serverFailure({ profile_id: "b", account_fingerprint: "fp-shared", retry_after_ms: 60_000 }),
+      newerOverload,
+    );
+    ledger.clearServed("codex", "a", "gpt-6.2-sol", "fp-shared", olderSuccess);
+    expect(ledger.liveOverloads()).toHaveLength(1);
+
+    // 3. When both A and B contributed to fp-shared, clearing subject B preserves the shared row for A.
+    const aContrib = ledger.bind("codex", "a");
+    ledger.recordServerFailure(
+      serverFailure({ profile_id: "a", account_fingerprint: "fp-shared", retry_after_ms: 90_000 }),
+      aContrib,
+    );
+    ledger.clearSubject("codex", "b");
+    expect(ledger.liveOverloads()).toMatchObject([
+      { profile_id: "a", account_fingerprint: "fp-shared" },
+    ]);
+
+    // 4. Pre-seeded profile-keyed refusal on alias_x is cleared when alias_y serves after fingerprint seeding.
+    ledger.recordRefusal({
+      harness_id: "codex",
+      profile_id: "alias_x",
+      requested_model: "gpt-6.2-sol",
+    });
+    ledger.noteFingerprint("codex", "alias_x", "fp-xy");
+    ledger.noteFingerprint("codex", "alias_y", "fp-xy");
+    ledger.clearServed("codex", "alias_y", "gpt-6.2-sol", "fp-xy");
+    expect(ledger.liveRefusals()).toEqual([]);
+
+    // 5. A 64-hex profile id equal to another account's fingerprint never collides.
+    const hexFp = "a".repeat(64);
+    ledger.recordServerFailure(
+      serverFailure({ profile_id: "real-a", account_fingerprint: hexFp, retry_after_ms: 30_000 }),
+    );
+    ledger.recordServerFailure(
+      serverFailure({ profile_id: hexFp, account_fingerprint: null, retry_after_ms: 30_000 }),
+    );
+    expect(
+      ledger.liveOverloads().filter((o) => o.profile_id === "real-a" || o.profile_id === hexFp),
+    ).toHaveLength(2);
+  });
 });

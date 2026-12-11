@@ -148,6 +148,32 @@ describe("Codex production failure fixtures", () => {
       ),
     ).toEqual(fixture.cases.http_429_quota_exhausted!.problem);
 
+    const sseContentRefusal = await readResponsesStream(
+      sseStream("response.failed", {
+        type: "response.failed",
+        response: {
+          status: "failed",
+          error: { code: "cyber_policy", message: "Declined." },
+        },
+      }),
+      route,
+      false,
+      { typedRefusals: true },
+      () => FIXED_NOW_MS,
+    );
+    expect(stableProblem(sseContentRefusal.problem)).toEqual(
+      fixture.cases.sse_content_refusal_cyber_policy!.problem,
+    );
+
+    expect(
+      providerProblem(
+        400,
+        { error: { code: "context_length_exceeded", param: "input" } },
+        undefined,
+        FIXED_NOW_MS,
+      ),
+    ).toEqual(fixture.cases.http_400_context_length_exceeded!.problem);
+
     const capBody = {
       error: {
         code: "model_not_supported",

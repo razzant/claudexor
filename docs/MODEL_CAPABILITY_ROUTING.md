@@ -119,17 +119,18 @@ with the engine diagnostic and typed vendor code. A second refusal leaves the
 first account with its observation only. The second account's own evidence
 determines its place in selection.
 
-Server failures (5xx) and stream errors without an HTTP status never enter the
-capability-mark or quota channels; on an Auto raw-model text operation they
-record a bounded ordering-only observation in `AccountObservationLedger` (TTL =
-clamped vendor `retry-after` up to 15 minutes, or 15 minutes when undated;
-cleared immediately on matching service), attach `problem.context.failure`
-(`cause`, `scope`, `generation`, optional `retryAfterMs` parsed from HTTP and
-nested SSE `error.headers`, and `otherCleanAccountsAvailable`), and never create
-a `QuotaRegistry` cooldown. Uncertain delivery, failures after generation
-started (for capability marks) and pinned operations record no soft mark; a
-pinned recognized capability refusal is returned typed without a mark or retry
-signal.
+Server failures (5xx) and stream errors carrying a typed `overload` or
+`server_error` cause never enter the capability-mark or quota channels; on an
+Auto raw-model text operation they record a bounded ordering-only observation
+in `AccountObservationLedger` (TTL = clamped vendor `retry-after` up to 15
+minutes, or 15 minutes when undated; cleared immediately on matching service),
+attach `problem.context.failure` (`cause`, `scope`, `generation`, optional
+`retryAfterMs` parsed from HTTP and nested SSE `error.headers`, and
+`otherCleanAccountsAvailable`), and never create a `QuotaRegistry` cooldown.
+Stream errors carrying a typed rate-limit or quota cause keep their own quota
+channel. Uncertain delivery, failures after generation started (for capability
+marks) and pinned operations record no soft mark; a pinned recognized
+capability refusal is returned typed without a mark or retry signal.
 
 Read these fields from `problem.context`:
 
@@ -241,7 +242,8 @@ evidence, not capability marks. Requesting `includeObservations=true` on
 `GET /v2/accounts/routing-evidence` additively includes `overloads[]` (live
 overload/server-error ordering observations) and `duplicateIdentities[]`
 (enabled registered profiles sharing a verified `accountFingerprint`, disclosed
-without auto-disabling).
+without auto-disabling) across HTTP, CLI (`claudexor profiles`, `claudexor
+accounts`) and MCP (`claudexor_accounts`).
 
 `MODEL_CAPABILITY_TTL_MS` is four hours. After expiry one concurrent auto
 operation may own the account's probe. A probing account sorts after every

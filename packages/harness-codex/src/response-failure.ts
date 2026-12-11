@@ -6,8 +6,10 @@ import type {
   ModelFailureScope,
 } from "@claudexor/schema";
 
-/** Upper transport bound for parsed vendor Retry-After values (prevents timer overflow). */
-const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000;
+/** Upper transport bound for parsed vendor Retry-After values (1 year: preserves
+ * multi-day quota resets while preventing JS timer/date overflow). Soft ordering
+ * applies its own 15-minute ceiling in AccountObservationLedger. */
+const MAX_RETRY_AFTER_MS = 365 * 24 * 60 * 60_000;
 
 const QUOTA_CODES = new Set(["usage_limit_reached", "quota_exceeded", "insufficient_quota"]);
 const BILLING_CODES = new Set(["billing_hard_limit_reached", "insufficient_balance"]);
@@ -18,10 +20,13 @@ const OVERLOAD_CODES = new Set([
   "server_overloaded",
   "overloaded_error",
   "service_unavailable_error",
-  "resource_unavailable",
 ]);
 const SERVER_ERROR_CODES = new Set(["server_error", "request_timeout"]);
-const RATE_LIMIT_CODES = new Set(["rate_limit_exceeded", "rate_limit_error"]);
+const RATE_LIMIT_CODES = new Set([
+  "rate_limit_exceeded",
+  "rate_limit_error",
+  "resource_unavailable",
+]);
 const AUTH_PROBLEM_CODES = new Set([
   "auth_required",
   "auth_refresh_failed",
@@ -60,6 +65,11 @@ function parseNonNegativeNumber(raw: string | null): number | null {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+function isHttpDateCandidate(raw: string): boolean {
+  // Reject signed numbers like "-1" or "-60" that V8 Date.parse accepts as calendar dates.
+  return /[a-zA-Z]/.test(raw) && !/^[+-]?\d+(?:\.\d+)?$/.test(raw);
+}
+
 function parseRetrySource(
   retryAfterMsRaw: string | null,
   retryAfterRaw: string | null,
@@ -73,7 +83,7 @@ function parseRetrySource(
   if (sec !== null) {
     return { retryAfterMs: Math.min(Math.round(sec * 1000), MAX_RETRY_AFTER_MS) };
   }
-  if (retryAfterRaw) {
+  if (retryAfterRaw && isHttpDateCandidate(retryAfterRaw)) {
     const parsed = Date.parse(retryAfterRaw);
     if (Number.isFinite(parsed)) {
       return {
@@ -115,7 +125,8 @@ export function parseCodexRetryAfter(
 /**
  * Classify a Codex failure BEFORE display redaction into the closed
  * `ModelFailureFact` vocabulary. Preserves the hidden-type boundary: a non-empty
- * unrecognized `code` is never overridden by `type` (except `cyber_policy`).
+ * unrecognized `code` is never overridden by `type`; failed-inference two-field
+ * `cyber_policy` precedence lives exclusively in `contentRefusalProblem`.
  */
 export function classifyCodexFailure(args: {
   status: number | null;
@@ -134,12 +145,14 @@ export function classifyCodexFailure(args: {
   let cause: ModelFailureCause;
   let scope: ModelFailureScope;
 
-  if (
-    problemCode === "provider_content_refused" ||
-    codeText === "cyber_policy" ||
-    typeText === "cyber_policy"
-  ) {
-    return { cause: "content_refusal", scope: "request", generation };
+  if (problemCode === "provider_content_refused" || effective === "cyber_policy") {
+    return { cause: "content_refusal", scope: "request", generation: "unknown" };
+  } else if (status !== null && status >= 500) {
+    cause =
+      status === 503 || status === 529 || (effective !== null && OVERLOAD_CODES.has(effective))
+        ? "overload"
+        : "server_error";
+    scope = "unknown";
   } else if (
     problemCode === "subscription_window_exhausted" ||
     (effective !== null && QUOTA_CODES.has(effective))
@@ -166,17 +179,10 @@ export function classifyCodexFailure(args: {
   ) {
     cause = "capability";
     scope = "model";
-  } else if (
-    (effective !== null && OVERLOAD_CODES.has(effective)) ||
-    status === 503 ||
-    status === 529
-  ) {
+  } else if (effective !== null && OVERLOAD_CODES.has(effective)) {
     cause = "overload";
     scope = "unknown";
-  } else if (
-    (effective !== null && SERVER_ERROR_CODES.has(effective)) ||
-    (status !== null && status >= 500)
-  ) {
+  } else if (effective !== null && SERVER_ERROR_CODES.has(effective)) {
     cause = "server_error";
     scope = "unknown";
   } else if (

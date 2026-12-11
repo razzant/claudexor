@@ -172,6 +172,7 @@ export async function accountPoolsProjection(
     ready.add(entry.profile.profile_id);
     readyProfiles.set(entry.profile.harness_id, ready);
   }
+  seedProfileFingerprints(accounts.observations, cfg.credential_profiles);
   return harnessIds.map((harnessId): ControlHarnessAccountPool => {
     const h = cfg.harnesses[harnessId];
     if (h?.enabled === false) {
@@ -205,7 +206,6 @@ export async function accountPoolsProjection(
       rotationEligible.length > 0
         ? new Set([...ready].filter((id) => rotationEligible.includes(id)))
         : ready;
-    seedProfileFingerprints(accounts.observations, cfg.credential_profiles);
     const selection = selectFromAccountPool({
       registry: cfg.credential_profiles,
       harnessId,

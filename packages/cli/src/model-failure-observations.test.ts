@@ -255,7 +255,7 @@ function okResult(profileId: string, fingerprint: string | null): ModelCallResul
       knowledge: "unknown",
       billing: "unknown",
       source: "codex.responses",
-      provenance: [],
+      provenance: ["fixture"],
       estimatedUsd: null,
       cashUsd: null,
       valuationUsd: null,
@@ -527,5 +527,189 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
     });
     expect(parsed.overloads).toHaveLength(1);
     expect(parsed.duplicateIdentities).toHaveLength(1);
+  });
+
+  it("omits otherCleanAccountsAvailable when sibling probe fails and does not demote string_above_max_length", async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-mfo-edge-")));
+    const sql = await sqlFixture(root);
+    const quota = new QuotaRegistry(sql.graph.globalEvents);
+    const unusable = new CredentialUnusableLedger();
+    const clock = { now: Date.now() };
+    const observations = new AccountObservationLedger(
+      () => new Date(clock.now),
+      () => false,
+      unusable.credentials,
+    );
+    const capabilities = new ModelCapabilityLedger(unusable.credentials, () => clock.now);
+    const profiles = ["a", "b"].map((id) =>
+      CredentialProfile.parse({
+        profile_id: id,
+        harness_id: "codex",
+        display_name: id,
+        credential_kind: "config_dir_login",
+        isolation_locator: join(root, id),
+      }),
+    );
+    const cfg = GlobalConfig.parse({ credential_profiles: profiles });
+    const { otherCleanAccountsAvailable } = await import("./model-clean-sibling.js");
+    const indeterminate = await otherCleanAccountsAvailable({
+      harnessId: "codex",
+      model: "gpt-6.2-sol",
+      currentProfileId: "a",
+      currentFingerprint: "fp-a",
+      config: () => cfg,
+      probe: async () => {
+        throw new Error("transient login CLI timeout");
+      },
+      readQuota: () => ({ ...quota.read(), honored: unusable.honored() }),
+      readUnusable: () => unusable.live(),
+      capabilities,
+      observations,
+      signal: new AbortController().signal,
+    });
+    expect(indeterminate).toBeUndefined();
+    await sql.close();
+    rmSync(root, { recursive: true, force: true });
+
+    // HTTP 400 string_above_max_length (no param) must NOT demote account or offer retryOnOtherAccount.
+    const f = await setup({
+      profiles: [
+        { id: "a", fingerprint: "fp-a" },
+        { id: "b", fingerprint: "fp-b" },
+      ],
+      onInvoke: async (profileId, fingerprint) => ({
+        ...okResult(profileId, fingerprint),
+        outcome: "failed",
+        message: null,
+        route: {
+          source: "codex",
+          credentialProfileId: profileId,
+          accountFingerprint: fingerprint,
+          model: null,
+        },
+        problem: providerProblem(
+          400,
+          { error: { code: "string_above_max_length" } },
+          undefined,
+          f.clock.now,
+        ),
+      }),
+    });
+    const failed = await f.run();
+    expect(failed.problem?.context.failure).toMatchObject({
+      cause: "context_overflow",
+      scope: "request",
+    });
+    expect(failed.problem?.context.retryOnOtherAccount).toBeUndefined();
+    expect(f.observations.liveRefusals()).toEqual([]);
+  });
+
+  it("keeps Orchestrator preProgressPoolEvidence aligned with next_up under server overload and alias marks", async () => {
+    const { preProgressPoolEvidence } =
+      await import("../../orchestrator/src/pre-progress-refusal.js");
+    const { selectFromAccountPool } = await import("@claudexor/orchestrator");
+    const observations = new AccountObservationLedger();
+    const profiles = ["chatgptpro1_anton", "chatgptpro1_valentin", "gptpro8"].map((id) =>
+      CredentialProfile.parse({
+        profile_id: id,
+        harness_id: "codex",
+        display_name: id,
+        credential_kind: "config_dir_login",
+        isolation_locator: `/tmp/cx-parity-${id}`,
+      }),
+    );
+    observations.noteFingerprint("codex", "chatgptpro1_anton", "02dc839732aa");
+    observations.noteFingerprint("codex", "chatgptpro1_valentin", "02dc839732aa");
+    observations.noteFingerprint("codex", "gptpro8", "fp-8");
+    observations.recordServerFailure({
+      harness_id: "codex",
+      profile_id: "chatgptpro1_anton",
+      requested_model: "gpt-6.2-sol",
+      account_fingerprint: "02dc839732aa",
+      cause: "overload",
+      retry_after_ms: 364_000,
+    });
+    const memory = {
+      live: () => observations.liveRefusals(),
+      observations: () => observations.live().filter((r) => r.kind !== "substituted"),
+      fingerprints: (h: string) => observations.fingerprintsFor(h),
+      generation: (h: string, p: string) => observations.generation(h, p),
+      record: () => {},
+      clear: () => {},
+    };
+    const pool = selectFromAccountPool({
+      registry: profiles,
+      harnessId: "codex",
+      snapshots: [],
+      readyProfileIds: new Set(profiles.map((p) => p.profile_id)),
+      headroomThreshold: 1,
+      model: "gpt-6.2-sol",
+      ...preProgressPoolEvidence(memory, "codex"),
+    });
+    expect(pool.outcome).toBe("selected");
+    if (pool.outcome === "selected") expect(pool.candidate.profile.profile_id).toBe("gptpro8");
+  });
+
+  it("retains a marked bound account outside rotation_eligible and prefers the exact bound alias when no distinct clean sibling exists", async () => {
+    // 1. Same-identity alias pair ("a" and "z" share fp-shared); bound history belongs to "z".
+    // When both are marked and no distinct clean sibling exists, selection prefers "z" over "a".
+    const f = await setup({
+      profiles: [
+        { id: "a", fingerprint: "fp-shared" },
+        { id: "z", fingerprint: "fp-shared" },
+      ],
+      onInvoke: async (profileId, fingerprint) => okResult(profileId, fingerprint),
+    });
+    f.observations.noteFingerprint("codex", "a", "fp-shared");
+    f.observations.noteFingerprint("codex", "z", "fp-shared");
+    f.observations.recordServerFailure({
+      harness_id: "codex",
+      profile_id: "z",
+      requested_model: "gpt-6.2-sol",
+      account_fingerprint: "fp-shared",
+      cause: "overload",
+      retry_after_ms: 120_000,
+    });
+    const bound = await f.run(
+      { mode: "auto", preferredProfileId: "z" },
+      {
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: "prev",
+            nativeContinuation: {
+              format: "codex.responses.v1",
+              route: {
+                source: "codex",
+                credentialProfileId: "z",
+                accountFingerprint: "fp-shared",
+                model: "gpt-6.2-sol",
+              },
+              payload: [{ type: "message", role: "assistant", content: [] }],
+            },
+          },
+          { role: "user", content: "next" },
+        ],
+      },
+    );
+    expect(bound.state).toBe("succeeded");
+    expect(bound.dispatch.route?.credentialProfileId).toBe("z");
+
+    // 2. Restricted rotation_eligible=[b] where b is logged out and a is ready+marked: a still serves.
+    const { resolveWithBoundFallback } = await import("./model-clean-sibling.js");
+    const fallback = await resolveWithBoundFallback({
+      account: { mode: "auto", preferredProfileId: "a" },
+      boundId: null,
+      excluded: new Set(),
+      signal: new AbortController().signal,
+      isPoolExhausted: (err) => (err as { code?: string }).code === "credential_pool_exhausted",
+      run: async (id) => {
+        if (id === null)
+          throw Object.assign(new Error("exhausted"), { code: "credential_pool_exhausted" });
+        return f.profiles[0]!;
+      },
+    });
+    expect(fallback?.profile_id).toBe("a");
   });
 });

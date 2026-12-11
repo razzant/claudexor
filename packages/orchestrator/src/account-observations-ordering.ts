@@ -61,9 +61,14 @@ export function liveSoftObservationMarks(args: {
     const observed = Date.parse(observedAt);
     const expires = Date.parse(expiresAt);
     if (!Number.isFinite(observed) || !Number.isFinite(expires) || expires <= args.now) return;
-    byProfile.set(profileId, Math.max(observed, byProfile.get(profileId) ?? observed));
-    const fp = fingerprint ?? args.fingerprints?.get(profileId) ?? null;
+    const currentProfileFp = args.fingerprints?.get(profileId) ?? null;
+    const fp = fingerprint ?? currentProfileFp;
     if (fp) byFingerprint.set(fp, Math.max(observed, byFingerprint.get(fp) ?? observed));
+    // Only bind by profile_id when the row carries no fingerprint or still matches the
+    // profile's current verified fingerprint (prevents stale A/F rows matching re-logged A/G).
+    if (!fingerprint || !currentProfileFp || currentProfileFp === fingerprint) {
+      byProfile.set(profileId, Math.max(observed, byProfile.get(profileId) ?? observed));
+    }
   };
 
   for (const obs of args.observations ?? []) {

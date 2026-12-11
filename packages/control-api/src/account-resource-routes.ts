@@ -79,13 +79,6 @@ export interface AccountRoutingEvidenceInclude {
   observations?: boolean;
 }
 
-/** Opt-in sections of `GET /v2/accounts/routing-evidence`. */
-export interface AccountRoutingEvidenceInclude {
-  capabilities?: boolean;
-  credentialUnusable?: boolean;
-  observations?: boolean;
-}
-
 /** Selectors a resources route hands its service beside the request body. */
 export interface ResourceRead {
   view?: "resources";

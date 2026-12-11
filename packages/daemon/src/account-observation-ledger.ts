@@ -41,13 +41,20 @@ export interface AccountSoftObservation {
   expires_at: string;
 }
 
+interface StoredObservation {
+  obs: AccountSoftObservation;
+  order: number;
+  /** Registered profiles that independently contributed to this identity row. */
+  contributors: Set<string>;
+}
+
 /**
  * The daemon's single bounded, self-expiring, generation-bound ordering memory
  * for subscription accounts (INV-135):
  *   - `refused`: started session or definite HTTP 4xx refused before progress (1h, clears on service)
  *   - `substituted`: raw-model operation served a different model (30m, kept across single success)
  *   - `server`: raw-model Auto operation settled in overload or server_error (clamped retry-after
- *     or 15m, clears immediately on matching service)
+ *     up to 15m, or 15m when undated; clears immediately on matching service)
  *
  * All three kinds are ORDERING-ONLY: they never exclude the last eligible account,
  * never exhaust a pool, never touch a strict pin, and never write quota. When
@@ -55,9 +62,9 @@ export interface AccountSoftObservation {
  * are disclosed as duplicate identities without auto-disabling.
  */
 export class AccountObservationLedger {
-  private readonly refused = new Map<string, AccountSoftObservation>();
-  private readonly substituted = new Map<string, AccountSoftObservation>();
-  private readonly server = new Map<string, AccountSoftObservation>();
+  private readonly refused = new Map<string, StoredObservation>();
+  private readonly substituted = new Map<string, StoredObservation>();
+  private readonly server = new Map<string, StoredObservation>();
   private readonly servedOrders = new Map<string, number>();
   private readonly fingerprints = new Map<string, string>();
   private sequence = 0;
@@ -83,19 +90,32 @@ export class AccountObservationLedger {
     return this.generation(binding.harnessId, binding.profileId) === binding.generation;
   }
 
-  /** Remember a verified full provider account fingerprint for zero-I/O alias sharing. */
+  /** Remember (or clear, when an accepted fresh catalog reports null) a verified full provider
+   * account fingerprint for zero-I/O alias sharing. When a generation is supplied, stale reads
+   * after a credential mutation are ignored. */
   noteFingerprint(
     harnessId: string,
     profileId: string,
     fingerprint: string | null | undefined,
-    binding?: AccountObservationBinding,
+    binding?: AccountObservationBinding | number,
   ): void {
-    if (!fingerprint || this.mutating(harnessId)) return;
-    if (binding && !this.current(binding)) return;
+    if (this.mutating(harnessId)) return;
+    if (typeof binding === "number") {
+      if (this.generation(harnessId, profileId) !== binding) return;
+    } else if (binding && !this.current(binding)) {
+      return;
+    }
     const id = subjectKey(harnessId, profileId);
+    if (fingerprint === null) {
+      this.fingerprints.delete(id);
+      return;
+    }
+    if (!fingerprint) return;
+    const prev = this.fingerprints.get(id);
     this.fingerprints.delete(id);
     this.fingerprints.set(id, fingerprint);
     boundMap(this.fingerprints, MAX_INDEX_ENTRIES);
+    if (prev !== fingerprint) this.promoteProfileRows(harnessId, profileId, fingerprint);
   }
 
   fingerprintOf(harnessId: string, profileId: string): string | null {
@@ -166,9 +186,10 @@ export class AccountObservationLedger {
       account_fingerprint,
       binding,
     );
+    const order = binding ? binding.order : ++this.sequence;
     if (
       binding &&
-      this.servedAfter(value.harness_id, value.profile_id, value.requested_model, fp, binding.order)
+      this.servedAfter(value.harness_id, value.profile_id, value.requested_model, fp, order)
     )
       return;
     const at = this.now().getTime();
@@ -177,11 +198,7 @@ export class AccountObservationLedger {
       observed_at: new Date(at).toISOString(),
       expires_at: new Date(at + REFUSAL_OBSERVATION_TTL_MS).toISOString(),
     });
-    this.upsert(this.refused, {
-      kind: "refused",
-      ...obs,
-      account_fingerprint: fp,
-    });
+    this.upsert(this.refused, { kind: "refused", ...obs, account_fingerprint: fp }, order);
   }
 
   /** Record a served-model substitution observation (30m retention, never cleared by single success). */
@@ -199,17 +216,14 @@ export class AccountObservationLedger {
       account_fingerprint,
       binding,
     );
+    const order = binding ? binding.order : ++this.sequence;
     const at = this.now().getTime();
     const obs = ModelSubstitutionObservationSchema.parse({
       ...raw,
       observed_at: new Date(at).toISOString(),
       expires_at: new Date(at + SUBSTITUTION_OBSERVATION_TTL_MS).toISOString(),
     });
-    this.upsert(this.substituted, {
-      kind: "substituted",
-      ...obs,
-      account_fingerprint: fp,
-    });
+    this.upsert(this.substituted, { kind: "substituted", ...obs, account_fingerprint: fp }, order);
   }
 
   /** Record an Auto raw-model overload or server_error observation (ordering only, clears on service). */
@@ -221,41 +235,70 @@ export class AccountObservationLedger {
       account_fingerprint?: string | null;
       cause: "overload" | "server_error";
       retry_after_ms?: number;
+      observed_at_ms?: number;
     },
     binding?: AccountObservationBinding,
   ): void {
     if (!this.canWrite(value.harness_id, binding)) return;
-    const { retry_after_ms, account_fingerprint, ...raw } = value;
+    const { retry_after_ms, observed_at_ms, account_fingerprint, ...raw } = value;
     const fp = this.resolveFingerprint(
       value.harness_id,
       value.profile_id,
       account_fingerprint,
       binding,
     );
+    const order = binding ? binding.order : ++this.sequence;
     if (
       binding &&
-      this.servedAfter(value.harness_id, value.profile_id, value.requested_model, fp, binding.order)
+      this.servedAfter(value.harness_id, value.profile_id, value.requested_model, fp, order)
     )
       return;
+    const nowMs = this.now().getTime();
+    const anchorMs =
+      observed_at_ms !== undefined && Number.isFinite(observed_at_ms)
+        ? Math.min(observed_at_ms, nowMs)
+        : nowMs;
     let ttlMs = SERVER_OBSERVATION_TTL_MS;
-    if (value.cause === "overload" && retry_after_ms !== undefined) {
-      if (Number.isFinite(retry_after_ms) && retry_after_ms === 0) return;
-      if (Number.isFinite(retry_after_ms) && retry_after_ms > 0) {
+    if (retry_after_ms !== undefined && Number.isFinite(retry_after_ms)) {
+      if (retry_after_ms === 0) {
+        // Newer zero-delay hint replaces/clears any older server mark under the same order fence.
+        this.deleteMatchingOlder(
+          this.server,
+          value.harness_id,
+          value.profile_id,
+          value.requested_model,
+          fp,
+          order,
+        );
+        return;
+      }
+      if (retry_after_ms > 0) {
         ttlMs = Math.min(Math.round(retry_after_ms), SERVER_OBSERVATION_TTL_MS);
       }
     }
-    const at = this.now().getTime();
+    const expiresMs = anchorMs + ttlMs;
+    if (expiresMs <= nowMs) {
+      this.deleteMatchingOlder(
+        this.server,
+        value.harness_id,
+        value.profile_id,
+        value.requested_model,
+        fp,
+        order,
+      );
+      return;
+    }
     const obs = AccountOverloadObservationSchema.parse({
       ...raw,
       account_fingerprint: fp,
-      observed_at: new Date(at).toISOString(),
-      expires_at: new Date(at + ttlMs).toISOString(),
+      observed_at: new Date(anchorMs).toISOString(),
+      expires_at: new Date(expiresMs).toISOString(),
     });
-    this.upsert(this.server, { kind: "server", ...obs });
+    this.upsert(this.server, { kind: "server", ...obs }, order);
   }
 
-  /** Matching service clears refusal and server-failure marks for this profile and its verified
-   * fingerprint aliases; substitution marks stay until expiry. */
+  /** Matching service clears refusal and server-failure marks no newer than this attempt
+   * for this profile and its verified fingerprint aliases; substitution marks stay until expiry. */
   clearServed(
     harnessId: string,
     profileId: string,
@@ -263,89 +306,68 @@ export class AccountObservationLedger {
     accountFingerprint?: string | null,
     binding?: AccountObservationBinding,
   ): void {
+    if (this.mutating(harnessId)) return;
     if (binding && !this.current(binding)) return;
     const fp = this.resolveFingerprint(harnessId, profileId, accountFingerprint, binding);
     const order = binding ? binding.order : ++this.sequence;
-    for (const identity of fp ? [profileId, fp] : [profileId]) {
-      const sk = observationKey(harnessId, identity, requestedModel);
+    const keys = [identityKey(harnessId, "p", profileId, requestedModel)];
+    if (fp) keys.push(identityKey(harnessId, "fp", fp, requestedModel));
+    for (const sk of keys) {
       this.servedOrders.set(sk, Math.max(this.servedOrders.get(sk) ?? -1, order));
     }
     boundMap(this.servedOrders, MAX_INDEX_ENTRIES);
     for (const map of [this.refused, this.server]) {
-      for (const [k, obs] of map) {
-        if (obs.harness_id !== harnessId || obs.requested_model !== requestedModel) continue;
-        if (obs.profile_id === profileId || (fp !== null && obs.account_fingerprint === fp)) {
-          map.delete(k);
-        }
-      }
+      this.deleteMatchingOlder(map, harnessId, profileId, requestedModel, fp, order);
     }
   }
 
   /** All live soft observations across every kind (the single read path for routing). */
   live(): readonly AccountSoftObservation[] {
     this.pruneAll();
-    return [...this.refused.values(), ...this.substituted.values(), ...this.server.values()];
+    return [
+      ...[...this.refused.values()].map((r) => r.obs),
+      ...[...this.substituted.values()].map((r) => r.obs),
+      ...[...this.server.values()].map((r) => r.obs),
+    ];
   }
 
   liveRefusals(): readonly PreProgressRefusalObservation[] {
     this.prune(this.refused);
-    return [...this.refused.values()].map(
-      ({ harness_id, profile_id, requested_model, observed_at, expires_at }) => ({
-        harness_id,
-        profile_id,
-        requested_model,
-        observed_at,
-        expires_at,
-      }),
-    );
+    return [...this.refused.values()].map(({ obs }) => ({
+      harness_id: obs.harness_id,
+      profile_id: obs.profile_id,
+      requested_model: obs.requested_model,
+      observed_at: obs.observed_at,
+      expires_at: obs.expires_at,
+    }));
   }
 
   liveSubstitutions(): readonly ModelSubstitutionObservation[] {
     this.prune(this.substituted);
     return [...this.substituted.values()]
-      .filter(
-        (obs): obs is AccountSoftObservation & { requested_model: string } =>
-          obs.requested_model !== null,
-      )
-      .map(({ harness_id, profile_id, requested_model, observed_at, expires_at }) => ({
-        harness_id,
-        profile_id,
-        requested_model,
-        observed_at,
-        expires_at,
+      .filter(({ obs }) => obs.requested_model !== null)
+      .map(({ obs }) => ({
+        harness_id: obs.harness_id,
+        profile_id: obs.profile_id,
+        requested_model: obs.requested_model!,
+        observed_at: obs.observed_at,
+        expires_at: obs.expires_at,
       }));
   }
 
   liveOverloads(): readonly AccountOverloadObservation[] {
     this.prune(this.server);
     return [...this.server.values()]
-      .filter(
-        (
-          obs,
-        ): obs is AccountSoftObservation & {
-          requested_model: string;
-          cause: "overload" | "server_error";
-        } => obs.requested_model !== null && obs.cause !== undefined,
-      )
-      .map(
-        ({
-          harness_id,
-          profile_id,
-          requested_model,
-          account_fingerprint,
-          cause,
-          observed_at,
-          expires_at,
-        }) => ({
-          harness_id,
-          profile_id,
-          requested_model,
-          account_fingerprint,
-          cause,
-          observed_at,
-          expires_at,
-        }),
-      );
+      .filter(({ obs }) => obs.requested_model !== null && obs.cause !== undefined)
+      .map(({ obs }) => ({
+        harness_id: obs.harness_id,
+        profile_id: obs.profile_id,
+        requested_model: obs.requested_model!,
+        account_fingerprint: obs.account_fingerprint,
+        cause: obs.cause!,
+        observed_at: obs.observed_at,
+        expires_at: obs.expires_at,
+      }));
   }
 
   generation(harnessId: string, profileId: string): number {
@@ -362,16 +384,25 @@ export class AccountObservationLedger {
     this.credentials.noteCredentialChange(bindingScope);
   }
 
-  /** One account's credential changed: void its observations across every kind and model. */
+  /** One account's credential changed: void its own contributions across every kind and model,
+   * preserving shared fingerprint evidence that another live alias independently contributed. */
   clearSubject(harnessId: string, profileId: string, keepsBinding = false): void {
     for (const map of [this.refused, this.substituted, this.server]) {
-      for (const [k, obs] of map) {
-        if (obs.harness_id === harnessId && obs.profile_id === profileId) map.delete(k);
+      for (const [k, row] of map) {
+        if (row.obs.harness_id !== harnessId) continue;
+        if (!row.contributors.has(profileId) && row.obs.profile_id !== profileId) continue;
+        row.contributors.delete(profileId);
+        if (row.contributors.size === 0) {
+          map.delete(k);
+        } else if (row.obs.profile_id === profileId) {
+          const replacement = [...row.contributors][0]!;
+          row.obs = { ...row.obs, profile_id: replacement };
+        }
       }
     }
     if (!keepsBinding) {
       this.fingerprints.delete(subjectKey(harnessId, profileId));
-      const prefix = `${harnessId}\0${profileId}\0`;
+      const prefix = `${harnessId}\0p:${profileId}\0`;
       for (const k of this.servedOrders.keys()) {
         if (k.startsWith(prefix)) this.servedOrders.delete(k);
       }
@@ -404,33 +435,89 @@ export class AccountObservationLedger {
     fingerprint: string | null,
     order: number,
   ): boolean {
-    if ((this.servedOrders.get(observationKey(harnessId, profileId, requestedModel)) ?? -1) > order)
+    if (
+      (this.servedOrders.get(identityKey(harnessId, "p", profileId, requestedModel)) ?? -1) > order
+    )
       return true;
     return (
       fingerprint !== null &&
-      (this.servedOrders.get(observationKey(harnessId, fingerprint, requestedModel)) ?? -1) > order
+      (this.servedOrders.get(identityKey(harnessId, "fp", fingerprint, requestedModel)) ?? -1) >
+        order
     );
   }
 
-  private upsert(map: Map<string, AccountSoftObservation>, obs: AccountSoftObservation): void {
-    this.prune(map);
-    const idKey = observationKey(
-      obs.harness_id,
-      obs.account_fingerprint ?? obs.profile_id,
-      obs.requested_model,
-    );
-    // Drop any earlier profile-keyed entry once the same profile's fingerprint is known.
-    if (obs.account_fingerprint) {
-      const legacyKey = observationKey(obs.harness_id, obs.profile_id, obs.requested_model);
-      if (legacyKey !== idKey) map.delete(legacyKey);
+  private promoteProfileRows(harnessId: string, profileId: string, fingerprint: string): void {
+    for (const map of [this.refused, this.substituted, this.server]) {
+      for (const [k, row] of [...map.entries()]) {
+        if (
+          row.obs.harness_id !== harnessId ||
+          row.obs.profile_id !== profileId ||
+          row.obs.account_fingerprint !== null
+        )
+          continue;
+        map.delete(k);
+        const targetKey = identityKey(harnessId, "fp", fingerprint, row.obs.requested_model);
+        const existing = map.get(targetKey);
+        const promoted: AccountSoftObservation = { ...row.obs, account_fingerprint: fingerprint };
+        if (existing && existing.order > row.order) {
+          for (const id of row.contributors) existing.contributors.add(id);
+          continue;
+        }
+        const contributors = new Set([...(existing?.contributors ?? []), ...row.contributors]);
+        map.set(targetKey, { obs: promoted, order: row.order, contributors });
+      }
     }
-    if (map.size >= MAX_OBSERVATIONS_PER_KIND && !map.has(idKey)) {
+  }
+
+  private deleteMatchingOlder(
+    map: Map<string, StoredObservation>,
+    harnessId: string,
+    profileId: string,
+    requestedModel: string | null,
+    fp: string | null,
+    order: number,
+  ): void {
+    for (const [k, row] of map) {
+      if (row.obs.harness_id !== harnessId || row.obs.requested_model !== requestedModel) continue;
+      if (row.order > order) continue;
+      const obsFp =
+        row.obs.account_fingerprint ?? this.fingerprintOf(row.obs.harness_id, row.obs.profile_id);
+      const sameIdentity =
+        fp !== null && obsFp !== null
+          ? obsFp === fp
+          : row.obs.profile_id === profileId || row.contributors.has(profileId);
+      if (sameIdentity) map.delete(k);
+    }
+  }
+
+  private upsert(
+    map: Map<string, StoredObservation>,
+    obs: AccountSoftObservation,
+    order: number,
+  ): void {
+    this.prune(map);
+    const idKey = obs.account_fingerprint
+      ? identityKey(obs.harness_id, "fp", obs.account_fingerprint, obs.requested_model)
+      : identityKey(obs.harness_id, "p", obs.profile_id, obs.requested_model);
+    if (obs.account_fingerprint) {
+      const legacyKey = identityKey(obs.harness_id, "p", obs.profile_id, obs.requested_model);
+      const legacy = map.get(legacyKey);
+      if (legacy && legacy.order <= order) map.delete(legacyKey);
+    }
+    const existing = map.get(idKey);
+    if (existing && existing.order > order) {
+      existing.contributors.add(obs.profile_id);
+      return;
+    }
+    if (!existing && map.size >= MAX_OBSERVATIONS_PER_KIND) {
       const earliest = [...map.entries()].reduce((a, b) =>
-        Date.parse(a[1].expires_at) <= Date.parse(b[1].expires_at) ? a : b,
+        Date.parse(a[1].obs.expires_at) <= Date.parse(b[1].obs.expires_at) ? a : b,
       );
       map.delete(earliest[0]);
     }
-    map.set(idKey, obs);
+    const contributors = new Set(existing?.contributors ?? []);
+    contributors.add(obs.profile_id);
+    map.set(idKey, { obs, order, contributors });
   }
 
   private pruneAll(): void {
@@ -439,10 +526,10 @@ export class AccountObservationLedger {
     this.prune(this.server);
   }
 
-  private prune(map: Map<string, AccountSoftObservation>): void {
+  private prune(map: Map<string, StoredObservation>): void {
     const now = this.now().getTime();
-    for (const [k, obs] of map) {
-      if (Date.parse(obs.expires_at) <= now) map.delete(k);
+    for (const [k, row] of map) {
+      if (Date.parse(row.obs.expires_at) <= now) map.delete(k);
     }
   }
 }
@@ -451,13 +538,15 @@ function subjectKey(harnessId: string, profileId: string): string {
   return `${harnessId}\0${profileId}`;
 }
 
-function observationKey(
+function identityKey(
   harnessId: string,
+  namespace: "fp" | "p",
   identity: string,
   requestedModel: string | null,
 ): string {
+  // Explicit namespace prefix prevents a user-chosen 64-hex profile id from colliding with a fingerprint.
   // `\u0001` keeps the null default model distinct from a model named "".
-  return [harnessId, identity, requestedModel ?? "\u0001"].join("\0");
+  return [harnessId, `${namespace}:${identity}`, requestedModel ?? "\u0001"].join("\0");
 }
 
 function boundMap<T>(map: Map<string, T>, max: number): void {

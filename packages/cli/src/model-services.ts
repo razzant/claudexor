@@ -41,6 +41,8 @@ import { modelError, poolExhausted, refusalProblem } from "./model-service-refus
 import {
   boundPreferredProfileId,
   otherCleanAccountsAvailable,
+  recordModelAttemptEvidence,
+  resolveWithBoundFallback,
   seedProfileFingerprints,
 } from "./model-clean-sibling.js";
 import type { Dependencies, ModelSource } from "./model-service-dependencies.js";
@@ -93,7 +95,8 @@ export function createModelServices(deps: Dependencies) {
       const admitted = await measureModelPreparation("admission", () =>
         admitAccount(source, account, model, signal),
       );
-      seedProfileFingerprints(observations, admitted.profiles);
+      if (account.mode === "auto")
+        seedProfileFingerprints(observations, admitted.profiles, source.credentialHarness);
       const admissionCauses = new Set<AccountPoolCause>();
       const selection = await selectModelCatalog({
         adapter: source.adapter,
@@ -107,8 +110,8 @@ export function createModelServices(deps: Dependencies) {
         warn: deps.warn,
         observations: () => observations.live(),
         fingerprints: () => observations.fingerprintsFor(source.credentialHarness),
-        onFingerprint: (profileId, fp) =>
-          observations.noteFingerprint(source.credentialHarness, profileId, fp),
+        onFingerprint: (profileId, fp, generation) =>
+          observations.noteFingerprint(source.credentialHarness, profileId, fp, generation),
         recheck: (profile) => recheck(admitted, model, "text", profile.profile_id),
         ...options,
         admissionCauses,
@@ -183,47 +186,56 @@ export function createModelServices(deps: Dependencies) {
       const currentQuota = admissionEvidence();
       const obsRows = observations.live();
       const fingerprints = observations.fingerprintsFor(harnessId);
+      const boundId = boundPreferredProfileId({
+        account,
+        harnessId,
+        model,
+        capabilities,
+        observations: obsRows,
+        fingerprints,
+      });
       let profile: CredentialProfile | null;
       try {
-        profile = await resolveAccountForRun({
-          harnessId,
-          registry: profiles,
-          policy,
-          profileCardinality: credentialProfilePolicyState({
-            adapter: registry.get(harnessId),
-            registry: profiles,
-          }),
-          snapshots: currentQuota.snapshots,
-          requestKind,
-          quota: currentQuota,
-          unusable: unusable.live(),
-          observations: obsRows,
-          fingerprints,
-          lastService: deps.lastService,
-          probe,
-          pinnedProfile,
-          boundProfileId: boundPreferredProfileId({
-            account,
-            harnessId,
-            model,
-            capabilities,
-            observations: obsRows,
-            fingerprints,
-          }),
-          threadId: null,
-          model,
-          excludedProfileIds: excluded,
-          defaultRoute: null,
-          // Model calls cannot borrow an unregistered/default login or a paid route.
-          nativeCredentialsDisabled: true,
-          authPreference: "subscription",
-          notePoolApiKeyRoute: () => {},
-          noteKnownPoolCause: (cause) => {
-            admissionCauses?.add(cause);
-          },
-          emit: (type, payload) => {
-            poolEvents.push({ type, payload });
-          },
+        profile = await resolveWithBoundFallback({
+          account,
+          boundId,
+          excluded,
+          signal: admitted.signal,
+          isPoolExhausted: (error) => errorCode(error) === "credential_pool_exhausted",
+          run: (boundProfileId) =>
+            resolveAccountForRun({
+              harnessId,
+              registry: profiles,
+              policy,
+              profileCardinality: credentialProfilePolicyState({
+                adapter: registry.get(harnessId),
+                registry: profiles,
+              }),
+              snapshots: currentQuota.snapshots,
+              requestKind,
+              quota: currentQuota,
+              unusable: unusable.live(),
+              observations: obsRows,
+              fingerprints,
+              lastService: deps.lastService,
+              probe,
+              pinnedProfile,
+              boundProfileId,
+              threadId: null,
+              model,
+              excludedProfileIds: excluded,
+              defaultRoute: null,
+              // Model calls cannot borrow an unregistered/default login or a paid route.
+              nativeCredentialsDisabled: true,
+              authPreference: "subscription",
+              notePoolApiKeyRoute: () => {},
+              noteKnownPoolCause: (cause) => {
+                admissionCauses?.add(cause);
+              },
+              emit: (type, payload) => {
+                poolEvents.push({ type, payload });
+              },
+            }),
         });
       } catch (error) {
         admitted.signal.throwIfAborted();
@@ -383,33 +395,17 @@ export function createModelServices(deps: Dependencies) {
                 contentRefused = true;
                 return refusal;
               }
-              // Evidence maintenance must not erase an already-received model result.
-              try {
-                if (result.modelMismatch && evidence.current())
-                  observations.recordSubstitution(
-                    {
-                      harness_id: source.credentialHarness,
-                      profile_id: profile.profile_id,
-                      requested_model: result.modelMismatch.requested,
-                      account_fingerprint: result.route.accountFingerprint,
-                    },
-                    obsBinding,
-                  );
-                if (
-                  result.route.source === source.adapter.id &&
-                  result.route.credentialProfileId === profile.profile_id
-                )
-                  evidence.observe(
-                    result.problem,
-                    result.usage,
-                    result.route.model,
-                    dispatched && result.outcome === "failed",
-                  );
-              } catch (error) {
-                deps.warn?.(
-                  `Model account evidence was not recorded: ${redactSecrets(String(error))}`,
-                );
-              }
+              recordModelAttemptEvidence({
+                harnessId: source.credentialHarness,
+                sourceId: source.adapter.id,
+                profileId: profile.profile_id,
+                dispatched,
+                result,
+                observations,
+                obsBinding,
+                evidence,
+                warn: deps.warn,
+              });
               try {
                 return await modelCapabilityOutcome({
                   request: input,
@@ -429,11 +425,10 @@ export function createModelServices(deps: Dependencies) {
                       currentProfileId: profile.profile_id,
                       currentFingerprint: binding.fingerprint,
                       catalogOutage,
-                      profiles: admitted.profiles,
-                      policy: admitted.policy,
+                      config,
                       probe: admitted.probe,
-                      quota: admissionEvidence(),
-                      unusable: unusable.live(),
+                      readQuota: admissionEvidence,
+                      readUnusable: () => unusable.live(),
                       capabilities,
                       observations,
                       signal: readSignal(context.signal),
@@ -458,9 +453,10 @@ export function createModelServices(deps: Dependencies) {
                   },
                 });
               } catch (error) {
-                deps.warn?.(
-                  `Model capability evidence was not recorded: ${redactSecrets(String(error))}`,
-                );
+                if (!context.signal.aborted)
+                  deps.warn?.(
+                    `Model capability evidence was not recorded: ${redactSecrets(String(error))}`,
+                  );
                 return { ...result, routing };
               }
             } finally {
@@ -564,13 +560,13 @@ export function createModelServices(deps: Dependencies) {
                 "model_catalog_identity_mismatch",
                 "The model catalog does not identify the requested account",
               );
-            if (catalog.accountFingerprint)
+            if (capabilities.observeCatalog(source.credentialHarness, catalog, generation))
               observations.noteFingerprint(
                 source.credentialHarness,
                 profile.profile_id,
                 catalog.accountFingerprint,
+                generation,
               );
-            capabilities.observeCatalog(source.credentialHarness, catalog, generation);
             return catalog;
           },
         });

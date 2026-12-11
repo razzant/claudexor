@@ -264,15 +264,18 @@ export function providerProblem(
   // The backend's own usage refusal is `usage_limit_reached`; the CLI renames it
   // `usage_limit_exceeded` only on its rollout/app-server path (retry-signals.ts),
   // so that name is no code of this vocabulary and stays generic here.
+  // An HTTP 5xx is always a server failure/overload, never a spent quota window.
+  const serverStatus = status !== null && status >= 500;
   const quota =
-    vendorCode === "usage_limit_reached" ||
-    vendorCode === "quota_exceeded" ||
-    vendorCode === "insufficient_quota";
+    !serverStatus &&
+    (vendorCode === "usage_limit_reached" ||
+      vendorCode === "quota_exceeded" ||
+      vendorCode === "insufficient_quota");
   const code = quota
     ? "subscription_window_exhausted"
-    : vendorCode === "unsupported_parameter"
+    : !serverStatus && vendorCode === "unsupported_parameter"
       ? "unsupported_parameter"
-      : vendorCode === "model_not_found"
+      : !serverStatus && vendorCode === "model_not_found"
         ? "model_unavailable"
         : status === 401
           ? "auth_required"
@@ -301,11 +304,11 @@ export function providerProblem(
     problemCode: code,
     retryAfterMs,
   });
+  const isServerCause = failure.cause === "overload" || failure.cause === "server_error";
   if (retryAfterMs !== undefined) context.retryAfterMs = retryAfterMs;
-  if (retryDateIso && (failure.cause === "quota" || failure.cause === "rate_limit"))
-    context.resetsAt = retryDateIso;
+  if (retryDateIso && !isServerCause) context.resetsAt = retryDateIso;
   const reset = counter(error?.resets_at);
-  if (reset !== null && Number.isFinite(new Date(reset * 1000).getTime()))
+  if (!isServerCause && reset !== null && Number.isFinite(new Date(reset * 1000).getTime()))
     context.resetsAt = new Date(reset * 1000).toISOString();
   context.failure = failure;
   return new CodexModelError(
@@ -329,11 +332,6 @@ export function contentRefusalProblem(
   const vendorCode = "cyber_policy";
   if (error?.code !== vendorCode && error?.type !== vendorCode) return null;
   options.onContentRefusal?.();
-  const prevFailure = record(problem.context.failure);
-  const generation =
-    prevFailure?.generation === "not_started" || prevFailure?.generation === "started"
-      ? prevFailure.generation
-      : "unknown";
   return {
     ...problem,
     ...(options.typedRefusals
@@ -342,7 +340,8 @@ export function contentRefusalProblem(
     context: {
       ...problem.context,
       vendorCode,
-      failure: { cause: "content_refusal", scope: "request", generation },
+      // MODEL_CAPABILITY_ROUTING: content refusals keep generation unknown.
+      failure: { cause: "content_refusal", scope: "request", generation: "unknown" },
     },
     retryable: false,
   };
@@ -433,11 +432,12 @@ export async function readResponsesStream(
   let buffer = "";
   let data: string[] = [];
   let terminal = false;
+  let sawOutput = false;
   const done = new Map<number, Record<string, unknown>>();
   const failedProblem = (value: unknown, started = false) => {
     const base = providerProblem(null, value, response.headers, now());
     const problem = contentRefusalProblem(base, value, refusals) ?? base;
-    if (!started) return problem;
+    if (!started || record(problem.context.failure)?.cause === "content_refusal") return problem;
     const prev = record(problem.context.failure);
     return prev
       ? withFailureFact(problem, {
@@ -459,14 +459,25 @@ export async function readResponsesStream(
     capture.stage = "event";
     if (!event) throw new Error("invalid SSE object");
     capture.event(event.type);
+    if (
+      (event.type === "response.output_text.delta" ||
+        event.type === "response.refusal.delta" ||
+        event.type === "response.function_call_arguments.delta" ||
+        event.type === "response.reasoning_summary_text.delta") &&
+      typeof event.delta === "string" &&
+      event.delta.length > 0
+    ) {
+      sawOutput = true;
+    }
     if (event.type === "response.output_item.done") {
       const item = record(event.item),
         index = counter(event.output_index);
       if (!item || index === null) throw new Error("invalid output item");
       done.set(index, item);
+      sawOutput = true;
     }
     if (event.type === "error") {
-      result.problem = failedProblem(event);
+      result.problem = failedProblem(event, sawOutput);
       result.outcome = "failed";
       capture.terminalStatus = "failed";
       terminal = true;
@@ -497,7 +508,9 @@ export async function readResponsesStream(
     capture.terminalStatus = result.outcome;
     if (result.outcome === "failed") {
       const started =
-        (result.usage.output_tokens ?? 0) > 0 || (result.usage.reasoning_tokens ?? 0) > 0;
+        sawOutput ||
+        (result.usage.output_tokens ?? 0) > 0 ||
+        (result.usage.reasoning_tokens ?? 0) > 0;
       result.problem = failedProblem(final, started);
       return;
     }

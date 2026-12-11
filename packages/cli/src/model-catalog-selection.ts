@@ -71,8 +71,8 @@ export async function selectModelCatalog(args: {
   observations?: () => readonly SoftObservationRecord[] | undefined;
   /** Known profile -> verified accountFingerprint map for alias mark matching. */
   fingerprints?: () => ReadonlyMap<string, string>;
-  /** Record a catalog's verified fingerprint into the shared observation ledger. */
-  onFingerprint?: (profileId: string, fingerprint: string | null) => void;
+  /** Record an accepted catalog's verified fingerprint into the shared observation ledger. */
+  onFingerprint?: (profileId: string, fingerprint: string | null, generation: number) => void;
   /** The picked account's own live facts after a wait: a pin's refusal, or null. */
   recheck: (profile: CredentialProfile) => Promise<Error | null>;
   /** Set when the clean-alternative scan passes an account with no capability row:
@@ -86,8 +86,9 @@ export async function selectModelCatalog(args: {
 }): Promise<ModelCatalogSelection> {
   const excluded = new Set(args.excluded);
   const refusals = new Map<string, ControlProblem>();
-  const fallback: Array<{ selection: ModelCatalogSelection; priority: number }> = [];
-  const nextFallback = () => fallback.sort((a, b) => a.priority - b.priority).shift();
+  const fallback: Array<{ selection: ModelCatalogSelection; priority: number; bound: number }> = [];
+  const nextFallback = () =>
+    fallback.sort((a, b) => a.priority - b.priority || a.bound - b.bound).shift();
   let lastBusy: ModelCatalogSelection | undefined;
   const reserve = (selection: ModelCatalogSelection): boolean => {
     if (!args.reserve || args.reserve(selection)) return true;
@@ -256,10 +257,16 @@ export async function selectModelCatalog(args: {
     }
     // A soft observation may belong to one request; a capability row is the
     // account's own. A probe already in flight is still usable when nothing
-    // else remains.
+    // else remains. Among equal-priority marked fallbacks (e.g. aliases sharing
+    // one fingerprint), prefer the exact profile that can replay bound history.
+    const boundMatch =
+      args.account.mode === "auto" &&
+      args.account.preferredProfileId === profile.profile_id &&
+      Boolean(args.boundHistory?.(profile.profile_id, catalog.accountFingerprint));
     fallback.push({
       selection: selected,
       priority: state === "probing" ? 3 : marked && state !== null ? 2 : marked ? 1 : 0,
+      bound: boundMatch ? 0 : 1,
     });
   }
 }
@@ -307,9 +314,8 @@ async function readCatalog(
       );
     if (catalog.provenance === "provider_http" && catalog.observedAt)
       evidence.honorCatalog(catalog.observedAt);
-    if (catalog.accountFingerprint)
-      args.onFingerprint?.(profile.profile_id, catalog.accountFingerprint);
     const recorded = args.capabilities.observeCatalog(args.harnessId, catalog, generation);
+    if (recorded) args.onFingerprint?.(profile.profile_id, catalog.accountFingerprint, generation);
     const binding =
       recorded && args.requireBoundFallbackOnOutage && catalog.accountFingerprint && args.model
         ? args.capabilities.bind(args.harnessId, catalog, args.model)

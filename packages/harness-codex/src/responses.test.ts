@@ -956,5 +956,76 @@ describe("Codex native SSE outcomes", () => {
       generation: "unknown",
       retryAfterMs: 90_000,
     });
+
+    // Signed negative Retry-After must NEVER fall through to V8 Date.parse (year 2000).
+    for (const bad of ["-1", "-60"]) {
+      const negOverload = providerProblem(
+        503,
+        { error: { code: "server_is_overloaded", headers: { "retry-after": bad } } },
+        undefined,
+        fixedNow,
+      );
+      expect(negOverload.context).not.toHaveProperty("retryAfterMs");
+      expect(negOverload.context).not.toHaveProperty("resetsAt");
+      const neg429 = providerProblem(429, {}, new Headers({ "retry-after": bad }), fixedNow);
+      expect(neg429.context).not.toHaveProperty("retryAfterMs");
+      expect(neg429.context).not.toHaveProperty("resetsAt");
+    }
+
+    // 503 with contradictory usage_limit_reached or body resets_at stays overload, never quota/resetsAt.
+    const contradictory503 = providerProblem(
+      503,
+      { error: { code: "usage_limit_reached", resets_at: 1900000000 } },
+      new Headers({ "retry-after": "45" }),
+      fixedNow,
+    );
+    expect(contradictory503.code).toBe("provider_failed");
+    expect(contradictory503.context.failure).toMatchObject({
+      cause: "overload",
+      retryAfterMs: 45_000,
+    });
+    expect(contradictory503.context).not.toHaveProperty("resetsAt");
+
+    // 401 auth refresh preserves HTTP-date Retry-After as resetsAt; multi-day 429 preserves 7-day delay.
+    const authDate = new Date(fixedNow + 45_000).toUTCString();
+    const auth401 = providerProblem(401, {}, new Headers({ "retry-after": authDate }), fixedNow);
+    expect(auth401.context.resetsAt).toBe(new Date(fixedNow + 45_000).toISOString());
+    expect(auth401.context.retryAfterMs).toBe(45_000);
+    const weekly429 = providerProblem(
+      429,
+      { error: { code: "usage_limit_reached" } },
+      new Headers({ "retry-after": "604800" }),
+      fixedNow,
+    );
+    expect(weekly429.context.retryAfterMs).toBe(604_800_000);
+
+    // Generic 429 with opaque code + type=cyber_policy stays rate_limit (contentRefusalProblem owns inference).
+    const hiddenPolicy429 = providerProblem(
+      429,
+      { error: { code: "opaque_code", type: "cyber_policy" } },
+      new Headers({ "retry-after": "45" }),
+      fixedNow,
+    );
+    expect(hiddenPolicy429.code).toBe("rate_limited");
+    expect(hiddenPolicy429.context.failure).toMatchObject({
+      cause: "rate_limit",
+      retryAfterMs: 45_000,
+    });
+
+    // SSE output_text.delta before event:error marks generation="started".
+    const deltaThenErr =
+      frame({ type: "response.output_text.delta", delta: "hi" }) +
+      frame({ type: "error", error: { code: "server_error" } });
+    const startedErr = await readResponsesStream(
+      stream(deltaThenErr),
+      route,
+      false,
+      {},
+      () => fixedNow,
+    );
+    expect(startedErr.problem?.context.failure).toMatchObject({
+      cause: "server_error",
+      generation: "started",
+    });
   });
 });

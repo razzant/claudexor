@@ -75,11 +75,14 @@ export async function modelCapabilityOutcome(args: {
     result.route.source === request.source &&
     result.route.credentialProfileId === binding.profileId &&
     result.route.accountFingerprint === binding.fingerprint;
-  if (!ownRoute || !ledger.current(binding)) return { ...result, routing };
+  if (!ownRoute) return { ...result, routing };
+  const obsCurrent =
+    args.observationBinding !== undefined
+      ? (args.observations?.current(args.observationBinding) ?? false)
+      : ledger.current(binding);
   const success =
     args.dispatched && result.outcome === "completed" && !result.problem && !result.modelMismatch;
-  if (success) {
-    ledger.served(binding);
+  if (success && obsCurrent) {
     args.observations?.clearServed(
       binding.harnessId,
       binding.profileId,
@@ -87,14 +90,11 @@ export async function modelCapabilityOutcome(args: {
       binding.fingerprint,
       args.observationBinding,
     );
-    if (retry) {
-      ledger.settleRetry(request.retryOfOperationId!, "confirmed");
-      routing.differentialOutcome = "confirmed";
-    }
   }
   const problem = result.problem;
   const parsedFailure = problem ? ModelFailureFact.safeParse(problem.context.failure) : null;
   if (
+    obsCurrent &&
     args.dispatched &&
     result.outcome === "failed" &&
     request.account.mode === "auto" &&
@@ -130,6 +130,14 @@ export async function modelCapabilityOutcome(args: {
       },
       routing,
     };
+  }
+  if (!ledger.current(binding)) return { ...result, routing };
+  if (success) {
+    ledger.served(binding);
+    if (retry) {
+      ledger.settleRetry(request.retryOfOperationId!, "confirmed");
+      routing.differentialOutcome = "confirmed";
+    }
   }
   const beforeGeneration =
     args.dispatched &&
@@ -301,7 +309,9 @@ const NOT_ACCOUNT_REFUSALS = new Set([
  * stream errors carry no HTTP status; typed request faults (a named non-model
  * parameter, an exceeded context length) never demote an account. */
 function definiteProviderRefusal(problem: ControlProblem): boolean {
-  const { httpStatus: status, vendorCode, parameter } = problem.context;
+  const { httpStatus: status, vendorCode, parameter, failure } = problem.context;
+  const parsedFailure = ModelFailureFact.safeParse(failure);
+  if (parsedFailure.success && parsedFailure.data.cause === "context_overflow") return false;
   return (
     typeof status === "number" &&
     status >= 400 &&
@@ -312,6 +322,7 @@ function definiteProviderRefusal(problem: ControlProblem): boolean {
     status !== 429 &&
     !NOT_ACCOUNT_REFUSALS.has(problem.code) &&
     vendorCode !== "context_length_exceeded" &&
+    vendorCode !== "string_above_max_length" &&
     (parameter === undefined || parameter === "model")
   );
 }

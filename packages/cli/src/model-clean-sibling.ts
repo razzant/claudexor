@@ -1,4 +1,9 @@
-import type { AccountObservationLedger, ModelCapabilityLedger } from "@claudexor/daemon";
+import type {
+  AccountObservationBinding,
+  AccountObservationLedger,
+  ModelCapabilityLedger,
+} from "@claudexor/daemon";
+import { redactSecrets } from "@claudexor/util";
 import { codexAccountFingerprint } from "@claudexor/harness-codex";
 import {
   BOUND_YIELD_OBSERVATION_KINDS,
@@ -18,8 +23,58 @@ import type {
   CredentialProfile,
   CredentialProfileStatus,
   CredentialUnusableObservation,
+  GlobalConfig,
   ModelAccountChoice,
+  ModelCallResult,
 } from "@claudexor/schema";
+
+/** Record substitution + quota/auth evidence for a settled model operation without
+ * ever letting evidence maintenance erase an already-received model result. */
+export function recordModelAttemptEvidence(args: {
+  harnessId: string;
+  sourceId: string;
+  profileId: string;
+  dispatched: boolean;
+  result: ModelCallResult;
+  observations: AccountObservationLedger;
+  obsBinding: AccountObservationBinding;
+  evidence: {
+    current: () => boolean;
+    observe: (
+      problem: ModelCallResult["problem"],
+      usage: ModelCallResult["usage"],
+      model: string | null,
+      dispatchedFailure: boolean,
+    ) => void;
+  };
+  warn?: (message: string) => void;
+}): void {
+  const { result, evidence } = args;
+  try {
+    if (result.modelMismatch && evidence.current())
+      args.observations.recordSubstitution(
+        {
+          harness_id: args.harnessId,
+          profile_id: args.profileId,
+          requested_model: result.modelMismatch.requested,
+          account_fingerprint: result.route.accountFingerprint,
+        },
+        args.obsBinding,
+      );
+    if (
+      result.route.source === args.sourceId &&
+      result.route.credentialProfileId === args.profileId
+    )
+      evidence.observe(
+        result.problem,
+        result.usage,
+        result.route.model,
+        args.dispatched && result.outcome === "failed",
+      );
+  } catch (error) {
+    args.warn?.(`Model account evidence was not recorded: ${redactSecrets(String(error))}`);
+  }
+}
 
 /** Return `account.preferredProfileId` only when it has no live capability, refusal, or server mark. */
 export function boundPreferredProfileId(args: {
@@ -44,6 +99,32 @@ export function boundPreferredProfileId(args: {
   return marks.isMarked(preferredId) ? null : preferredId;
 }
 
+/** Resolve one Auto pool pick, falling back to a soft-yielded preferred profile
+ * if yielding it left the pool exhausted (e.g. restricted `rotation_eligible`). */
+export async function resolveWithBoundFallback(args: {
+  account: ModelAccountChoice;
+  boundId: string | null;
+  excluded: ReadonlySet<string>;
+  signal: AbortSignal;
+  isPoolExhausted: (error: unknown) => boolean;
+  run: (boundProfileId: string | null) => Promise<CredentialProfile | null>;
+}): Promise<CredentialProfile | null> {
+  const yieldedPreferred =
+    args.boundId === null &&
+    args.account.mode === "auto" &&
+    args.account.preferredProfileId &&
+    !args.excluded.has(args.account.preferredProfileId)
+      ? args.account.preferredProfileId
+      : null;
+  try {
+    return await args.run(args.boundId);
+  } catch (error) {
+    args.signal.throwIfAborted();
+    if (!yieldedPreferred || !args.isPoolExhausted(error)) throw error;
+    return await args.run(yieldedPreferred);
+  }
+}
+
 /** Pure local fingerprint reader for an owned profile store; zero network I/O. */
 export function profileAccountFingerprint(profile: CredentialProfile): string | null {
   if (!profile.isolation_locator || profile.credential_kind !== "config_dir_login") return null;
@@ -56,8 +137,10 @@ export function profileAccountFingerprint(profile: CredentialProfile): string | 
 export function seedProfileFingerprints(
   observations: AccountObservationLedger,
   profiles: readonly CredentialProfile[],
+  harnessId?: string,
 ): void {
   for (const profile of profiles) {
+    if (harnessId && profile.harness_id !== harnessId) continue;
     if (!profile.enabled || profile.credential_kind === "api_key") continue;
     if (observations.fingerprintOf(profile.harness_id, profile.profile_id) !== null) continue;
     const fp = profileAccountFingerprint(profile);
@@ -65,12 +148,75 @@ export function seedProfileFingerprints(
   }
 }
 
+function candidateEligibleNow(args: {
+  profile: CredentialProfile;
+  harnessId: string;
+  model: string;
+  currentProfileId: string;
+  currentFingerprint: string | null;
+  headroomThreshold: number;
+  quota: VendorQuotaObservations;
+  unusable: readonly CredentialUnusableObservation[];
+  capabilities: ModelCapabilityLedger;
+  observations: AccountObservationLedger;
+  now: number;
+}): boolean {
+  const { profile, harnessId, model, now } = args;
+  if (!profile.enabled || profile.profile_id === args.currentProfileId) return false;
+  const fingerprints = args.observations.fingerprintsFor(harnessId);
+  const currentFp = args.currentFingerprint ?? fingerprints.get(args.currentProfileId) ?? null;
+  const fp = fingerprints.get(profile.profile_id) ?? null;
+  if (currentFp && fp === currentFp) return false;
+  if (args.capabilities.state(harnessId, profile.profile_id, model) !== null) return false;
+  const marks = liveSoftObservationMarks({
+    observations: args.observations.live(),
+    harnessId,
+    model,
+    now,
+    fingerprints,
+  });
+  if (marks.isMarked(profile.profile_id, fp)) return false;
+  if (
+    applicableCredentialUnusable(
+      { harness_id: harnessId, profile_id: profile.profile_id },
+      { unusable: args.unusable, quota: args.quota, model, route: "vendor_native" },
+    )
+  )
+    return false;
+  if (
+    profileHeadroomBreach(
+      args.quota.snapshots,
+      harnessId,
+      profile.profile_id,
+      args.headroomThreshold,
+      model,
+      "text",
+      now,
+    )
+  )
+    return false;
+  if (
+    profileQuotaBlock(
+      args.quota.snapshots,
+      harnessId,
+      profile.profile_id,
+      limitSubjectRoute(profile),
+      model,
+      undefined,
+      "text",
+    )
+  )
+    return false;
+  return true;
+}
+
 /**
  * Snapshot after an Auto overload/server_error: whether another distinct eligible
  * subscription account with no live mark or quota/auth block can serve now.
- * Returns `false` with zero I/O when no unmarked non-alias candidate exists;
- * stops on the first verified ready sibling; returns `undefined` on incomplete
- * probe coverage and propagates caller cancellation.
+ * Reads live config/quota/marks before and after each probe await; returns `false`
+ * with zero I/O when no unmarked non-alias candidate exists; stops on the first
+ * verified ready sibling; returns `undefined` on indeterminate probe coverage or
+ * shared catalog outage, and propagates caller cancellation.
  */
 export async function otherCleanAccountsAvailable(args: {
   harnessId: string;
@@ -78,78 +224,64 @@ export async function otherCleanAccountsAvailable(args: {
   currentProfileId: string;
   currentFingerprint: string | null;
   catalogOutage?: Error;
-  profiles: readonly CredentialProfile[];
-  policy: Parameters<typeof staticRotationCandidates>[0]["policy"];
+  config: () => GlobalConfig;
   probe?: (profile: CredentialProfile) => Promise<CredentialProfileStatus>;
-  quota: VendorQuotaObservations;
-  unusable: readonly CredentialUnusableObservation[];
+  readQuota: () => VendorQuotaObservations;
+  readUnusable: () => readonly CredentialUnusableObservation[];
   capabilities: ModelCapabilityLedger;
   observations: AccountObservationLedger;
   signal: AbortSignal;
 }): Promise<boolean | undefined> {
   args.signal.throwIfAborted();
-  if (args.catalogOutage) return false;
-  seedProfileFingerprints(args.observations, args.profiles);
-  const fingerprints = args.observations.fingerprintsFor(args.harnessId);
-  const now = Date.now();
-  const marks = liveSoftObservationMarks({
-    observations: args.observations.live(),
-    harnessId: args.harnessId,
-    model: args.model,
-    now,
-    fingerprints,
-  });
+  // Under a shared endpoint outage we cannot prove every sibling is unavailable
+  // (another account may still hold a dated catalog), nor can we sweep them.
+  if (args.catalogOutage) return undefined;
 
+  const readLive = () => {
+    const cfg = args.config();
+    const harnessCfg = cfg.harnesses[args.harnessId];
+    const policy = harnessCfg?.profile_policy ?? {
+      limit_action: "auto" as const,
+      headroom_threshold: 1,
+      rotation_eligible: [],
+    };
+    const profiles = cfg.credential_profiles.filter(
+      (p) => p.harness_id === args.harnessId && p.credential_kind === "config_dir_login",
+    );
+    return {
+      harnessEnabled: harnessCfg?.enabled !== false,
+      policy,
+      profiles,
+      quota: args.readQuota(),
+      unusable: args.readUnusable(),
+    };
+  };
+
+  const initial = readLive();
+  if (!initial.harnessEnabled) return false;
+  seedProfileFingerprints(args.observations, initial.profiles, args.harnessId);
+  const now = Date.now();
   const candidates = staticRotationCandidates({
-    registry: args.profiles,
+    registry: initial.profiles,
     harnessId: args.harnessId,
-    policy: args.policy,
+    policy: initial.policy,
     current: null,
     excluded: new Set([args.currentProfileId]),
-  }).filter((profile) => {
-    const fp = fingerprints.get(profile.profile_id) ?? null;
-    if (args.currentFingerprint && fp === args.currentFingerprint) return false;
-    if (args.capabilities.state(args.harnessId, profile.profile_id, args.model) !== null)
-      return false;
-    if (marks.isMarked(profile.profile_id, fp)) return false;
-    if (
-      applicableCredentialUnusable(
-        { harness_id: args.harnessId, profile_id: profile.profile_id },
-        {
-          unusable: args.unusable,
-          quota: args.quota,
-          model: args.model,
-          route: "vendor_native",
-        },
-      )
-    )
-      return false;
-    if (
-      profileHeadroomBreach(
-        args.quota.snapshots,
-        args.harnessId,
-        profile.profile_id,
-        args.policy.headroom_threshold,
-        args.model,
-        "text",
-        now,
-      )
-    )
-      return false;
-    if (
-      profileQuotaBlock(
-        args.quota.snapshots,
-        args.harnessId,
-        profile.profile_id,
-        limitSubjectRoute(profile),
-        args.model,
-        undefined,
-        "text",
-      )
-    )
-      return false;
-    return true;
-  });
+  }).filter((profile) =>
+    candidateEligibleNow({
+      profile,
+      harnessId: args.harnessId,
+      model: args.model,
+      currentProfileId: args.currentProfileId,
+      currentFingerprint: args.currentFingerprint,
+      headroomThreshold: initial.policy.headroom_threshold,
+      quota: initial.quota,
+      unusable: initial.unusable,
+      capabilities: args.capabilities,
+      observations: args.observations,
+      now,
+    }),
+  );
 
   if (candidates.length === 0) return false;
 
@@ -159,16 +291,46 @@ export async function otherCleanAccountsAvailable(args: {
     try {
       const raw = await probeCredentialProfileStatus(candidate, args.probe);
       args.signal.throwIfAborted();
+      // Recheck only the probed candidate's live facts after the await (INV-135).
+      const live = readLive();
+      if (!live.harnessEnabled) return false;
+      const currentRow = live.profiles.find((p) => p.profile_id === candidate.profile_id);
+      if (!currentRow) continue;
+      if (
+        live.policy.rotation_eligible.length > 0 &&
+        !live.policy.rotation_eligible.includes(currentRow.profile_id)
+      )
+        continue;
+      if (
+        !candidateEligibleNow({
+          profile: currentRow,
+          harnessId: args.harnessId,
+          model: args.model,
+          currentProfileId: args.currentProfileId,
+          currentFingerprint: args.currentFingerprint,
+          headroomThreshold: live.policy.headroom_threshold,
+          quota: live.quota,
+          unusable: live.unusable,
+          capabilities: args.capabilities,
+          observations: args.observations,
+          now: Date.now(),
+        })
+      )
+        continue;
       const status = composeCredentialProfileEvidence(raw, {
-        quota: args.quota,
-        unusable: args.unusable,
+        quota: live.quota,
+        unusable: live.unusable,
         model: args.model,
         route: "vendor_native",
       });
-      if (profileStatusAdmits(candidate, status, { unpinned: true })) return true;
-    } catch (error) {
+      if (profileStatusAdmits(currentRow, status, { unpinned: true })) return true;
+      // probeCredentialProfileStatus converts thrown errors and missing probes into
+      // unknown/not_run rather than throwing; treat indeterminate readiness as incomplete.
+      if (status.availability === "unknown" && status.verification === "not_run") {
+        incomplete = true;
+      }
+    } catch {
       args.signal.throwIfAborted();
-      void error;
       incomplete = true;
     }
   }

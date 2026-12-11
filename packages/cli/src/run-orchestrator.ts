@@ -14,7 +14,12 @@
  */
 import { loadConfig } from "@claudexor/config";
 import type { CredentialExecutionSubject } from "@claudexor/core";
-import { logPath, type AccountEvidence, type QuotaRegistry } from "@claudexor/daemon";
+import {
+  logPath,
+  type AccountEvidence,
+  type AccountObservationBinding,
+  type QuotaRegistry,
+} from "@claudexor/daemon";
 import { Orchestrator, createCredentialExecutionObserver } from "@claudexor/orchestrator";
 import { buildRegistry } from "./registry.js";
 import type {
@@ -24,21 +29,41 @@ import type {
 } from "@claudexor/schema";
 import { noProjectRepoRoot } from "@claudexor/util";
 import { logLine } from "./log-line.js";
+import { seedProfileFingerprints } from "./model-clean-sibling.js";
 import { daemonRunScopeIndex } from "./run-scope-index.js";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
 
 type OrchestratorDeps = ConstructorParameters<typeof Orchestrator>[0];
 
-/** The orchestrator's #363 memory over the store's evidence graph. */
+/** The orchestrator's #363 memory over the store's evidence graph (next_up parity). */
 function refusalMemory(
   accounts: AccountEvidence,
+  registered: () => readonly CredentialProfile[],
 ): NonNullable<OrchestratorDeps["preProgressRefusals"]> {
   const { observations } = accounts;
   return {
     live: () => observations.liveRefusals(),
+    observations: () => {
+      try {
+        seedProfileFingerprints(observations, registered());
+      } catch {
+        /* local fingerprint seeding is best-effort ordering evidence */
+      }
+      return observations.live().filter((row) => row.kind !== "substituted");
+    },
+    fingerprints: (harnessId) => observations.fingerprintsFor(harnessId),
+    bind: (harnessId, profileId) => observations.bind(harnessId, profileId),
     generation: (harnessId, profileId) => observations.generation(harnessId, profileId),
-    record: (value) => observations.recordRefusal(value),
-    clear: (harnessId, profileId, model) => observations.clearServed(harnessId, profileId, model),
+    record: (value, binding) =>
+      observations.recordRefusal(value, binding as AccountObservationBinding | undefined),
+    clear: (harnessId, profileId, model, binding) =>
+      observations.clearServed(
+        harnessId,
+        profileId,
+        model,
+        undefined,
+        binding as AccountObservationBinding | undefined,
+      ),
     services: accounts.services,
   };
 }
@@ -176,7 +201,7 @@ export function buildRunOrchestrator(args: {
     },
     credentialUnusable: () => credentialUnusableLedger.live(),
     credentialEvidence: credentialUnusableLedger,
-    preProgressRefusals: refusalMemory(args.accounts),
+    preProgressRefusals: refusalMemory(args.accounts, registered),
     runStartProbe: readiness && ((adapter) => readiness.runStartProbe(adapter)),
     reviewerPanel: p.reviewerPanel,
     reviewerModels:

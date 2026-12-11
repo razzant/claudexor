@@ -363,6 +363,10 @@ describe("GET /v2/accounts/routing-evidence on a real loopback server", () => {
       { capabilities: false, credentialUnusable: true, observations: false },
       { capabilities: true, credentialUnusable: true, observations: false },
     ]);
+    const obsAsked = await fetch(`${base}?includeObservations=true`, { headers });
+    expect(obsAsked.status).toBe(200);
+    expect(await obsAsked.json()).toMatchObject({ overloads, duplicateIdentities });
+    expect((await fetch(`${base}?includeObservations=yes`, { headers })).status).toBe(400);
     expect((await fetch(`${base}?includeCredentialUnusable=yes`, { headers })).status).toBe(400);
   });
 });
@@ -416,8 +420,12 @@ describe("CLI and MCP consumers of the additive read", () => {
     expect(out()).toContain(
       "    recent refusal · claude-fable-5-1 · capability_refused (model_not_found) · observed 2026-10-13T08:30:00.000Z, expires 2099-01-01T00:00:00.000Z",
     );
-    // The soft pre-progress mark and the capability mark keep their own lines.
+    // The soft pre-progress mark, capability mark, overload mark and duplicate identity keep their own lines.
     expect(out()).toContain("    recent refusal · claude-opus-5-5 · observed");
+    expect(out()).toContain(
+      "    recent overload · claude-opus-5-5 · observed 2026-10-13T08:40:00.000Z, expires 2099-01-01T00:00:00.000Z",
+    );
+    expect(out()).toContain("    shared account identity · work-alias");
     expect(out()).toContain("    model capability · unsupported-model · probe_due");
     expect(out()).not.toContain("other-account-refused-model");
     expect(out()).not.toContain("expired-refused-model");
