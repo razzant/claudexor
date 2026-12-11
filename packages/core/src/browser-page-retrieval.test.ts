@@ -25,8 +25,8 @@ const readRecording = (version: string): Recording =>
       "utf8",
     ),
   ) as Recording;
-const recording = readRecording("0.0.86");
-const previous = readRecording("0.0.85");
+const recording = readRecording("0.0.87");
+const previous = readRecording("0.0.86");
 const corePackage = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 ) as { dependencies: Record<string, string> };
@@ -102,14 +102,25 @@ describe("Browser page retrieval against the real pinned producer (#118)", () =>
     expect(reply("navigate-refused").isError).toBe(true);
   });
 
-  it("checks distinct reported paths for two same-named downloads (0.0.86)", () => {
-    // This replay checks only the reported paths, not the on-disk files.
-    expect(textOf(reply("download-first"))).toContain(
-      'Downloaded file report.txt to "out/report.txt"',
-    );
-    expect(textOf(reply("download-second"))).toContain(
-      'Downloaded file report.txt to "out/report-1.txt"',
-    );
+  it("checks distinct reported paths for two same-named downloads", () => {
+    // This replay checks only the reported paths, not the on-disk files. A
+    // download that finishes after its click replied is reported by the next
+    // reply, so the pair is read together, in order.
+    const reported = [reply("download-first"), reply("download-second")]
+      .map(textOf)
+      .join("\n")
+      .split("\n")
+      .filter((line) => line.startsWith("- Downloaded file report.txt to "));
+    expect(reported).toEqual([
+      '- Downloaded file report.txt to "out/report.txt"',
+      '- Downloaded file report.txt to "out/report-1.txt"',
+    ]);
+  });
+
+  it("reads a numbered snapshot revision (0.0.87) as the block that closes the Page section", () => {
+    const text = textOf(reply("navigate-200"));
+    expect(text.split("\n")).toContain("### Snapshot r1");
+    expect(browserPageRetrieval("browser_navigate", text)).toEqual(PAGE);
   });
 
   it("a long real reply keeps its proof: only a clipped view of it would lose the page", () => {
