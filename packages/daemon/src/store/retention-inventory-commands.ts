@@ -195,10 +195,7 @@ export function evaluateInventoryCommandRow(
     if (row.kind !== "product") return;
     const terminal = isTerminalLifecycle(row.state);
     sink.setActive(row.id, !terminal);
-    if (
-      !RunLifecycle.safeParse(row.state).success ||
-      (!terminal && !row.runDir && (row.state !== "queued" || row.runId))
-    ) {
+    if (!RunLifecycle.safeParse(row.state).success) {
       sink.setUncertain(row.id, {
         id: row.id,
         rowid,

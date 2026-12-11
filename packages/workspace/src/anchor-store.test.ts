@@ -1,7 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GIT_OBJECTS_V1, type GitDeliveryPair } from "@claudexor/schema";
 import { projectRuntimeDir } from "@claudexor/util";
@@ -117,5 +128,48 @@ describe("a pair revert anchor", () => {
     expect(anchorFiles(repo)).toEqual([`${ids[0].slice(7)}.pair`]);
     const anchor = join(projectRuntimeDir(repo), "anchors", "objects", `${ids[0].slice(7)}.pair`);
     expect(readFileSync(anchor, "utf8")).toBe(`${JSON.stringify(pair)}\n`);
+  });
+
+  it("reused while a prune of old unnamed anchors runs keeps its handle and its file", async () => {
+    const { repo, pair } = delivered();
+    const id = await createPairRevertAnchor(repo, pair);
+    const anchor = join(projectRuntimeDir(repo), "anchors", "objects", `${id.slice(7)}.pair`);
+    const old = new Date("2020-01-01");
+    utimesSync(anchor, old, old);
+
+    const reuse = createPairRevertAnchorOrNull(repo, pair);
+    // Retention's last synchronous check while the reuse awaits Git I/O.
+    if (lstatSync(anchor).mtimeMs < Date.now() - 30 * 86400000) unlinkSync(anchor);
+
+    expect(await reuse).toBe(id);
+    expect(readRevertPair(repo, id)).toEqual(pair);
+  });
+
+  it("removed while its custody is pending is published again with its handle", async () => {
+    const { repo, pair } = delivered();
+    const id = await createPairRevertAnchor(repo, pair);
+    const anchor = join(projectRuntimeDir(repo), "anchors", "objects", `${id.slice(7)}.pair`);
+
+    const reuse = createPairRevertAnchor(repo, pair);
+    // A prune whose cutoff passed the claim (a suspend longer than the age window).
+    unlinkSync(anchor);
+
+    expect(await reuse).toBe(id);
+    expect(existsSync(anchor)).toBe(true);
+    expect(readRevertPair(repo, id)).toEqual(pair);
+  });
+
+  it("removed with its emptied directory while custody is pending is published again", async () => {
+    const { repo, pair } = delivered();
+    const id = await createPairRevertAnchor(repo, pair);
+    const anchor = join(projectRuntimeDir(repo), "anchors", "objects", `${id.slice(7)}.pair`);
+
+    const reuse = createPairRevertAnchor(repo, pair);
+    // A second pass removes the directory the first pass's unlink left empty.
+    unlinkSync(anchor);
+    rmdirSync(dirname(anchor));
+
+    expect(await reuse).toBe(id);
+    expect(readRevertPair(repo, id)).toEqual(pair);
   });
 });

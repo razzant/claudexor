@@ -6210,9 +6210,10 @@ completion. A failed durability barrier preserves the preceding completion and c
 as a failure. Older saved summaries default the history fields; a prior completed
 summary still supplies its finish time. `gc --last` prints both history fields so
 repeated failures cannot look like fresh successful cleanup.
-A clean observed pass clears holds; previews never replace it. A registration that
-arrives mid-pass defers its namespaces and schedules a fresh, truncated pass. Such
-truncation preserves the streak rather than incrementing it; a later clean pass
+A clean observed pass clears holds; previews never replace it. A listed namespace
+whose registration or delivery changes mid-pass keeps everything it holds, and the
+receipt is marked truncated (the hourly revisit picks it up); a namespace that appears only after the listing holds
+nothing back in this pass. Such truncation preserves the streak rather than incrementing it; a later clean pass
 clears the history. A one-pass registration hold is not by itself a stuck loop.
 A queued pass cancelled before it enters the runner writes nothing. A pass that
 starts but obtains no inventory preserves the preceding holds, held counts and
@@ -6294,15 +6295,19 @@ Private revert/exact-patch anchors are run-owned. After run retirement,
 `runs_max_age_days`; only when due anchor objects exist does the pass scan
 `meta.revert_anchor_id`, `meta.exact_patch_object` and delivery-state
 `revertAnchorId` across surviving runs in `survivingAnchorIds`. Unreadable
-metadata or any skipped/held namespace preserves every anchor for that pass:
-anchors are held install-wide by any held namespace. A deferred namespace absent
-from the opening inventory still reports a `references_changed` anchor hold and
-requests a truncated receipt. `pruneProjectObjectStore` runs immediately for
+metadata, a blocked inventory or a protected/unreadable namespace preserves every
+anchor for that pass. A namespace whose registration changed during the pass, or
+whose delivery is unsettled, keeps only its own anchors: its runs still join the
+name scan, and every other namespace unlinks its unnamed due anchors. A namespace
+created after the listing can name only anchors published, and so touched, during
+the pass. `pruneProjectObjectStore` runs immediately for
 projects that retired runs in this pass and sweeps at most 50 cold `git-store`
 repositories per pass round-robin (without advancing the cursor on dry runs). An unnamed anchor is unlinked
 only beyond `runs_max_age_days`, using a fresh mtime
 check immediately before synchronous unlink. Every anchor publication, create or
-reuse, touches its mtime; unlinking a sibling does not renew its age. Patch-cache
+reuse, touches its mtime, and a reuse claims the anchor this way before its Git
+I/O; a pair file removed while its custody was pending is published again in the
+synchronous continuation after custody succeeds; unlinking a sibling does not renew its age. Patch-cache
 names are then pruned at their last link; bytes count only when the inode loses
 its last link. Empty engine containers are removed bottom-up with `rmdir`: the
 namespace, `runs/` and its `.retiring/` container, `patches/`, `anchors/objects/`,
@@ -6354,8 +6359,10 @@ session capsule, and every retained run's typed resumable record protect their
 native session IDs across all homes of that harness. Archived threads and pinned
 account continuations retain that protection. Missing artifacts have no reference;
 malformed or unreadable references, linked artifact directories, unavailable
-project bindings, pending recovery, uncertain command ownership, or active/unconfirmed setup work prevent
-native pruning. SQL rows and filesystem inventory yield to admission. Active and
+project bindings, pending recovery, a command in an unrecognized state, or active/unconfirmed setup work prevent
+native pruning. Running work whose run directory is not bound yet holds nothing:
+its predecessors are referenced without a run directory, every retained run's
+capsules and resumables are read, and a session younger than the age window is kept. SQL rows and filesystem inventory yield to admission. Active and
 queued product work protects its named sessions and continuation sources, without
 holding unrelated cold sessions. The pass rereads changed SQL owners and each active
 or newly changed command's output files before unlink; this includes a capsule

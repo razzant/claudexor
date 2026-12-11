@@ -26,7 +26,6 @@ export async function sweepProjectRuntimeArtifacts(input: {
   deferredRuntimes?: () => ReadonlySet<string>;
   heldRuntimes?: () => ReadonlySet<string>;
   deferred: (project: RetentionProject) => boolean;
-  anchorsCurrent: () => boolean;
   proofCurrent: () => boolean;
   refreshProof: () => Promise<void>;
   isInvalidated: () => boolean;
@@ -127,7 +126,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
           cutoff: input.runCutoff,
           dryRun: input.dryRun,
           planned: input.plannedUnlinks,
-          current: input.anchorsCurrent,
+          current: () => input.proofCurrent() && !input.deferred(project),
           signal: input.signal,
         });
       }
