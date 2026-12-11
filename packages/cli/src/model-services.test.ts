@@ -5,13 +5,12 @@ import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  AccountObservationLedger,
   CredentialGeneration,
   CredentialUnusableLedger,
   DaemonClient,
   DaemonServer,
-  ModelSubstitutionLedger,
   ModelCapabilityLedger,
-  PreProgressRefusalLedger,
   QuotaRegistry,
 } from "@claudexor/daemon";
 import { createCodexAdapter, createCodexModelAdapter } from "@claudexor/harness-codex";
@@ -99,13 +98,24 @@ async function fixture(
   const quota = new QuotaRegistry(sql.graph.globalEvents);
   const unusable = new CredentialUnusableLedger();
   const clock = { now: Date.now() };
-  const substitutions = new ModelSubstitutionLedger(() => new Date(clock.now));
-  const capabilities = new ModelCapabilityLedger(unusable.credentials, () => clock.now);
-  const refusals = new PreProgressRefusalLedger(
+  const observations = new AccountObservationLedger(
     () => new Date(clock.now),
     () => false,
     unusable.credentials,
   );
+  const capabilities = new ModelCapabilityLedger(unusable.credentials, () => clock.now);
+  const refusals = {
+    live: () => observations.liveRefusals(),
+    record: (value: Parameters<AccountObservationLedger["recordRefusal"]>[0]) =>
+      observations.recordRefusal(value),
+    clear: (harnessId: string, profileId: string, model: string | null) =>
+      observations.clearServed(harnessId, profileId, model),
+  };
+  const substitutions = {
+    live: () => observations.liveSubstitutions(),
+    record: (value: Parameters<AccountObservationLedger["recordSubstitution"]>[0]) =>
+      observations.recordSubstitution(value),
+  };
   // The model each account's terminal response discloses; absent = the requested one.
   const served: Record<string, string | null> = {};
   // Accounts whose terminal response ran out of room rather than completing.
@@ -205,9 +215,8 @@ async function fixture(
     quota: () => quota,
     config: () => cfg,
     unusable,
-    substitutions,
+    observations,
     capabilities,
-    refusals,
     warn,
     migrationGate: () => null,
     // These provider/readiness stubs read no native program; program-observation tests own that boundary.
@@ -293,11 +302,12 @@ async function fixture(
   return {
     root,
     capabilities,
+    observations,
     refusals,
     routingStatus: createCredentialProfilesService(() => quota, {
       ...sql.graph.accounts,
       capabilities,
-      refusals,
+      observations,
     }).accountRoutingEvidence,
     services,
     resources,
@@ -2240,7 +2250,7 @@ describe("account/model capability routing", () => {
     expect(f.substitutions.live()).toEqual([]);
     expect(f.posts.mock.calls).toEqual([["a"], ["a"]]);
   });
-  it("still records a real availability cooldown when the display option is enabled", async () => {
+  it("still records a soft overload observation (never quota) when the display option is enabled", async () => {
     const f = await codexFixture(() =>
       Response.json(
         { error: { code: "server_error", message: "The fixture is busy." } },
@@ -2251,9 +2261,23 @@ describe("account/model capability routing", () => {
     expect(first.problem).toMatchObject({
       code: "provider_failed",
       retryable: true,
-      context: { httpStatus: 503, vendorCode: "server_error", retryAfterMs: 60000 },
+      context: {
+        httpStatus: 503,
+        vendorCode: "server_error",
+        retryAfterMs: 60000,
+        failure: {
+          cause: "overload",
+          scope: "unknown",
+          generation: "unknown",
+          retryAfterMs: 60000,
+          otherCleanAccountsAvailable: true,
+        },
+      },
     });
-    expect(f.quota.read().snapshots).toMatchObject([{ subject: { subject_id: "a" } }]);
+    expect(f.quota.read().snapshots).toEqual([]);
+    expect(f.observations.liveOverloads()).toMatchObject([
+      { profile_id: "a", requested_model: "test-model", cause: "overload" },
+    ]);
     expect(f.capabilities.live()).toEqual([]);
     expect(f.refusals.live()).toEqual([]);
     expect(f.posts.mock.calls).toEqual([["a"]]);

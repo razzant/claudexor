@@ -21,6 +21,7 @@ import { buildGateway, buildRegistry, checkHarnessModel } from "./registry.js";
 import { delegationCapabilityFor } from "./delegation-capability.js";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
 import { accountObservations } from "./account-observations.js";
+import { profileAccountFingerprint } from "./model-clean-sibling.js";
 import { effectiveSetupLoginCapability } from "./setup-login-capability.js";
 
 import { accountResourcesResponse, legacyQuotaResponse } from "./quota-services.js";
@@ -218,7 +219,7 @@ export function createCredentialProfilesService(
    * routing evidence, never a
    * quota or authentication verdict. */
   const accountRoutingEvidence = async (
-    include: { capabilities?: boolean; credentialUnusable?: boolean } = {},
+    include: { capabilities?: boolean; credentialUnusable?: boolean; observations?: boolean } = {},
   ) => {
     const profiles = loadConfig(NO_PROJECT_ROOT).global.credential_profiles;
     const registered = new Set(profiles.map((p) => `${p.harness_id}\0${p.profile_id}`));
@@ -234,8 +235,19 @@ export function createCredentialProfilesService(
       ...(include.credentialUnusable
         ? { credentialUnusable: modelScopedCredentialRefusals(profiles) }
         : {}),
-      refusals: accounts.refusals
-        .live()
+      ...(include.observations
+        ? {
+            overloads: accounts.observations
+              .liveOverloads()
+              .filter((mark) => registered.has(`${mark.harness_id}\0${mark.profile_id}`)),
+            duplicateIdentities: accounts.observations.duplicateIdentities(
+              profiles,
+              profileAccountFingerprint,
+            ),
+          }
+        : {}),
+      refusals: accounts.observations
+        .liveRefusals()
         .filter((mark) => registered.has(`${mark.harness_id}\0${mark.profile_id}`)),
       lastService: accounts.services?.latest(profiles) ?? [],
     };

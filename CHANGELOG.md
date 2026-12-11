@@ -4,6 +4,37 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.7.0** (2026-12-11) — **Typed model failure facts, Codex SSE retry-after
+  parsing, and unified fingerprint-aware account failure observations
+  (CONCEPT-CHANGE INV-135).**
+
+  1. **Typed failure facts & SSE `retry-after`:** Codex HTTP, SSE `error`,
+     `response.failed`, and transport failures now publish closed
+     `problem.context.failure` (`cause`, `scope`, `generation`, optional
+     `retryAfterMs` and `otherCleanAccountsAvailable`) computed before display
+     redaction. Restored `server_is_overloaded`, `service_unavailable_error`,
+     and `overloaded_error` in Codex diagnostic codes and parsed `retry-after`
+     and `retry-after-ms` from both HTTP headers and nested SSE `error.headers`
+     without populating `resetsAt` on overload or 5xx responses.
+  2. **Quota registry isolation:** Provider overloads, 5xx server failures, and
+     400 request faults no longer write reactive `QuotaRegistry` text or image
+     cooldowns or produce false `subscription_window_exhausted` refusals; genuine
+     429 quota/rate-limit windows and vendor-dated 401 auth-refresh pacing stay
+     intact.
+  3. **Unified `AccountObservationLedger` & duplicate identity disclosure:**
+     Merged `PreProgressRefusalLedger` and `ModelSubstitutionLedger` with soft
+     Auto overload/server-error observations (clamped vendor `retry-after` up to
+     15 minutes, or 15 minutes when undated; cleared immediately on matching
+     service; ordering-only, never excludes the last usable account) under one
+     generation- and order-fenced ledger keyed by verified `accountFingerprint`.
+     Profiles sharing a verified provider account share soft marks across raw
+     model selection, Agent/Ask/Reviewer admission, and `next_up`, and are
+     disclosed without auto-disabling via
+     `GET /v2/accounts/routing-evidence?includeObservations=true` (`overloads[]`
+     and `duplicateIdentities[]`) across HTTP, CLI, and MCP. Bound preferred
+     Auto accounts yield on live refusal or overload/server-error marks while
+     explicit pins remain strict. Store schema version remains unchanged (v8).
+
 - **v6.6.5** (2026-12-10) — **An interrupted Antigravity turn is no longer
   reported as a finished answer, and a Claude/GPT limit leaves Gemini
   available.** This release also updates the publication scanner, the shipped

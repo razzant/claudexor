@@ -453,7 +453,7 @@ for (const lane of ["agent", "ask"] as const) {
         // NEW store, graph and runtime: the in-memory refusal mark is gone,
         // the durable fact is not.
         daemon = await openDaemon(root);
-        expect(daemon.graph.accounts.refusals.live()).toEqual([]);
+        expect(daemon.graph.accounts.observations.liveRefusals()).toEqual([]);
         script.behavior = { a: "serve", b: "serve" };
         const afterRestart = await run(daemon, "model-m");
         expect(afterRestart.selected[0]).toBe("b");

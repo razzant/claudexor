@@ -288,9 +288,10 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
           redirect: "error",
         });
         if (!response.ok) {
+          const receivedAt = now();
           const result = emptyModelResult({ ...route, model: null });
           const error = await capture.readRefusal(response);
-          const problem = authenticatedProblem(response, error, auth, now());
+          const problem = authenticatedProblem(response, error, auth, receivedAt);
           const refusal = contentRefusalProblem(problem, error, refusals);
           if (refusal) {
             result.problem = refusal;
@@ -305,6 +306,14 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
               {
                 ...problem.context,
                 generationStarted: false,
+                failure: {
+                  cause: "transport_not_delivered",
+                  scope: "unknown",
+                  generation: "not_started",
+                  ...(typeof problem.context.retryAfterMs === "number"
+                    ? { retryAfterMs: problem.context.retryAfterMs }
+                    : {}),
+                },
                 requestDelivery: {
                   state: "not_delivered",
                   basis: "http_408",
@@ -329,7 +338,7 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
           nativeContinuation = { route, format: TURN_FORMAT, payload: { turnState } };
         }
         return withTurnState(
-          await readResponsesStream(response, route, context.captureFailureEvidence, refusals),
+          await readResponsesStream(response, route, context.captureFailureEvidence, refusals, now),
         );
       } catch (error) {
         const result = emptyModelResult({ ...route, model: null });
@@ -339,7 +348,15 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
           ? new CodexModelError(
               "transport_not_delivered",
               "The complete Codex request was not delivered; generation did not start.",
-              { generationStarted: false, requestDelivery: proof },
+              {
+                generationStarted: false,
+                failure: {
+                  cause: "transport_not_delivered",
+                  scope: "unknown",
+                  generation: "not_started",
+                },
+                requestDelivery: proof,
+              },
               true,
             ).problem
           : error instanceof CodexModelError
@@ -355,6 +372,15 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
                   : context.signal.aborted
                     ? "The model operation was cancelled before dispatch."
                     : "The Codex model request could not be prepared.",
+                dispatched
+                  ? {
+                      failure: {
+                        cause: "transport_unknown",
+                        scope: "unknown",
+                        generation: "unknown",
+                      },
+                    }
+                  : {},
               ).problem;
         if (dispatched) {
           capture.caught(error);

@@ -90,6 +90,52 @@ export const ModelScopedCredentialUnusable = z
   );
 export type ModelScopedCredentialUnusable = z.infer<typeof ModelScopedCredentialUnusable>;
 
+/** A bounded, self-expiring soft ordering observation of a provider overload or
+ * server error on an unpinned raw-model operation (INV-135). Ordering only:
+ * never excludes the last account, never writes quota, clears on service. */
+export const AccountOverloadObservation = z
+  .object({
+    harness_id: Id.describe("Harness family of the account."),
+    profile_id: Id.describe("Account row that observed the failure."),
+    requested_model: z.string().describe("Model the failed operation requested."),
+    account_fingerprint: z
+      .string()
+      .nullable()
+      .describe("Verified provider account identity; aliases share the soft mark."),
+    cause: z
+      .enum(["overload", "server_error"])
+      .describe("Typed server failure cause that recorded the soft observation."),
+    observed_at: IsoTimestamp.describe("When the failure was observed."),
+    expires_at: IsoTimestamp.describe(
+      "Self-expiry instant (clamped vendor retry-after or bounded local retention; not a quota reset).",
+    ),
+  })
+  .strict()
+  .describe(
+    "A bounded, self-expiring ordering-only observation of a provider overload or server error on one account and model.",
+  );
+export type AccountOverloadObservation = z.infer<typeof AccountOverloadObservation>;
+
+/** Two or more registered rows sharing one verified provider account identity.
+ * Disclosed as routing evidence; never auto-disabled. */
+export const DuplicateAccountIdentity = z
+  .object({
+    harness_id: Id.describe("Harness family of the duplicate rows."),
+    account_fingerprint: z
+      .string()
+      .min(1)
+      .describe("Shared verified provider account identity fingerprint."),
+    profile_ids: z
+      .array(Id)
+      .min(2)
+      .describe("Registered profile ids sharing this verified provider account."),
+  })
+  .strict()
+  .describe(
+    "Registered profiles sharing one verified provider account identity; they share soft ordering marks and are disclosed without auto-disabling.",
+  );
+export type DuplicateAccountIdentity = z.infer<typeof DuplicateAccountIdentity>;
+
 /** `GET /v2/accounts/routing-evidence`: a separate additive read, so the legacy
  * strict Accounts responses stay unchanged for older clients. */
 export const ControlAccountRoutingEvidenceResponse = z
@@ -106,6 +152,18 @@ export const ControlAccountRoutingEvidenceResponse = z
       .describe(
         "Live model-scoped credential refusals of the registered rows, most recent first per account, present only when the client asked (includeCredentialUnusable=true). One clears on a later service of exactly that model, a credential change, or expiry.",
       ),
+    overloads: z
+      .array(AccountOverloadObservation)
+      .optional()
+      .describe(
+        "Live soft overload and server-error ordering observations of the registered rows, present only when the client asked (includeObservations=true). Ordering only; clears on matching service, credential change, or expiry.",
+      ),
+    duplicateIdentities: z
+      .array(DuplicateAccountIdentity)
+      .optional()
+      .describe(
+        "Registered rows sharing one verified provider account identity, present only when the client asked (includeObservations=true). Disclosed without auto-disabling.",
+      ),
     refusals: z
       .array(PreProgressRefusalObservation)
       .describe("Live pre-progress refusal observations, each scoped to one requested model."),
@@ -117,7 +175,7 @@ export const ControlAccountRoutingEvidenceResponse = z
   })
   .strict()
   .describe(
-    "Model-scoped account routing evidence: live refusal marks, temporary capability marks, model-scoped credential refusals and the durable last-served order.",
+    "Model-scoped account routing evidence: live refusal marks, temporary capability marks, model-scoped credential refusals, soft overload observations, duplicate account identities and the durable last-served order.",
   );
 export type ControlAccountRoutingEvidenceResponse = z.infer<
   typeof ControlAccountRoutingEvidenceResponse

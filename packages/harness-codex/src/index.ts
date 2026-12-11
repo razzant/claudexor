@@ -62,6 +62,7 @@ import { CODEX_ACCESS_PROFILES, probeCodexCredentialProfile, resolveCodexProfile
 import { codexPersistence } from "./native-home-retention.js";
 import { smokeIsolatedApiKey, unsmokedKeyDetail } from "./smoke.js";
 export { canonicalCodexProfileHome, codexAccountIdentity } from "./profile.js";
+export { codexAccountFingerprint } from "./profile.js";
 import { codexExecInput, codexImageArgs, verifyCodexAttachments } from "./attachments.js";
 import { assertCodexExecSpec, codexExecSandboxArgs, codexNativeAccess } from "./sandbox.js";
 import {
@@ -70,7 +71,6 @@ import {
   type CodexAppServerRunInput,
 } from "./app-server-run.js";
 import { decorateCodexEvent, type CodexEventDecoration } from "./event-decoration.js";
-
 import {
   resolveCodexBin,
   detectVersion,

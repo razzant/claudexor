@@ -72,6 +72,13 @@ function forAccountResetQuotaReader(
   return resources === parsed.resources ? parsed : { ...parsed, resources };
 }
 
+/** Opt-in sections of `GET /v2/accounts/routing-evidence`. */
+export interface AccountRoutingEvidenceInclude {
+  capabilities?: boolean;
+  credentialUnusable?: boolean;
+  observations?: boolean;
+}
+
 /** Selectors a resources route hands its service beside the request body. */
 export interface ResourceRead {
   view?: "resources";
@@ -126,6 +133,12 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
         enum: ["true", "false"],
         description:
           "Add the registered rows' live model-scoped credential refusals (credentialUnusable[]): dated evidence for one model that never changes the account's status. Omitted or false preserves the earlier response shape for strict clients.",
+      }),
+      queryParam({
+        name: "includeObservations",
+        enum: ["true", "false"],
+        description:
+          "Add live soft overload/server-error ordering observations (overloads[]) and duplicate verified provider account identities (duplicateIdentities[]). Omitted or false preserves the earlier response shape for strict clients.",
       }),
     ],
   },
@@ -218,10 +231,15 @@ export async function handleAccountResourceRoute(
 ): Promise<boolean> {
   try {
     if (method === "GET" && path === "/accounts/routing-evidence") {
-      assertOnlyQueryParams(url, ["includeCapabilities", "includeCredentialUnusable"]);
+      assertOnlyQueryParams(url, [
+        "includeCapabilities",
+        "includeCredentialUnusable",
+        "includeObservations",
+      ]);
       const payload = await required(ctx.services?.accountRoutingEvidence)({
         capabilities: optionalBooleanQuery(url, "includeCapabilities") === true,
         credentialUnusable: optionalBooleanQuery(url, "includeCredentialUnusable") === true,
+        observations: optionalBooleanQuery(url, "includeObservations") === true,
       });
       ctx.json(res, 200, ControlAccountRoutingEvidenceResponse.parse(payload));
       return true;

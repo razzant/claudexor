@@ -67,8 +67,7 @@ export function bustCredentialStatusCaches(
   if (subject && "harnessId" in subject) {
     const { harnessId, profileId, keepsBinding } = subject;
     accounts.unusable.clearSubject(harnessId, profileId, keepsBinding);
-    accounts.substitutions.clearSubject(harnessId, profileId);
-    accounts.refusals.clearSubject(harnessId, profileId, keepsBinding);
+    accounts.observations.clearSubject(harnessId, profileId, keepsBinding);
     if (!keepsBinding && harnessId === "agy") {
       agyReplacementScope = { harnessId: "agy", profileId };
     }
@@ -82,10 +81,9 @@ export function bustCredentialStatusCaches(
     for (const profile of loadConfig(noProjectRepoRoot()).global.credential_profiles) {
       if (profile.secret_ref !== subject.secretName) continue;
       accounts.unusable.clearSubject(profile.harness_id, profile.profile_id);
-      accounts.substitutions.clearSubject(profile.harness_id, profile.profile_id);
       // Moves the row's credential generation too: a try bound to the old
       // secret neither records nor clears a mark or service fact about the new one (#363).
-      accounts.refusals.clearSubject(profile.harness_id, profile.profile_id);
+      accounts.observations.clearSubject(profile.harness_id, profile.profile_id);
     }
     if (!subject.secretName.includes(":")) {
       accounts.unusable.clearDefaultSubjects();
@@ -106,8 +104,7 @@ export function bustGlobalCredentialStatusCaches(
   accounts: AccountEvidence,
 ): void {
   accounts.unusable.noteCredentialChange();
-  accounts.substitutions.noteCredentialChange();
-  accounts.refusals.noteCredentialChange();
+  accounts.observations.noteCredentialChange();
   bustCredentialStatusCaches(quotaRegistry, accounts);
 }
 
@@ -136,8 +133,7 @@ export function bustLoginCredentialState(
       : { harnessId: harness, profileId };
   authReadiness.invalidate(harness);
   accounts.unusable.noteCredentialChange(loginScope);
-  accounts.substitutions.noteCredentialChange();
-  accounts.refusals.noteCredentialChange(loginScope);
+  accounts.observations.noteCredentialChange(loginScope);
   bustCredentialStatusCaches(quotaRegistry, accounts);
   if (harness === "agy" && loginCompleted && profileId) {
     void quotaRegistry()

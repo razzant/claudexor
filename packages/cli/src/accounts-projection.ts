@@ -31,6 +31,7 @@ import type { AccountEvidence } from "@claudexor/daemon";
 import { credentialProfilePolicyState } from "@claudexor/core";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
 import { displayAccountObservation, profileAccountIdentity } from "./account-observations.js";
+import { seedProfileFingerprints } from "./model-clean-sibling.js";
 import { buildGateway, buildRegistry } from "./registry.js";
 
 /**
@@ -171,6 +172,7 @@ export async function accountPoolsProjection(
     ready.add(entry.profile.profile_id);
     readyProfiles.set(entry.profile.harness_id, ready);
   }
+  seedProfileFingerprints(accounts.observations, cfg.credential_profiles);
   return harnessIds.map((harnessId): ControlHarnessAccountPool => {
     const h = cfg.harnesses[harnessId];
     if (h?.enabled === false) {
@@ -211,10 +213,11 @@ export async function accountPoolsProjection(
       readyProfileIds: eligibleReady,
       headroomThreshold: h?.profile_policy?.headroom_threshold ?? 1,
       model: h?.default_model ?? null,
-      // Same pool owner as run admission, so a row a recent unpinned run saw
-      // refuse before progress is not advertised ahead of its siblings, and the
+      // Same pool owner as run admission, so a row with a live refusal or
+      // overload mark is not advertised ahead of its clean siblings, and the
       // row that last served the default model leads its unknown-headroom ties.
-      refusals: accounts.refusals.live(),
+      observations: accounts.observations.live().filter((row) => row.kind !== "substituted"),
+      fingerprints: accounts.observations.fingerprintsFor(harnessId),
       lastService: accounts.services,
     });
     if (selection.outcome === "selected") {

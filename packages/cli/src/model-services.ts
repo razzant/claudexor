@@ -27,7 +27,7 @@ import { afterRetention, type RetentionRunner } from "./retention-lifetime.js";
 import { catalogProfiles, enumerateAccountCatalogs } from "./account-catalog.js";
 import { bindModelAccountEvidence, withImageAccountEvidence } from "./model-account-evidence.js";
 import { modelOperationControlServices } from "./model-operation-control.js";
-import { selectModelCatalog } from "./model-catalog-selection.js";
+import { selectModelCatalog, type ModelCatalogSelection } from "./model-catalog-selection.js";
 import {
   contentRefusalOutcome,
   historyBoundTo,
@@ -38,6 +38,13 @@ import { admitModelAccount, liveAccountRefusal } from "./model-account-admission
 import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { modelCredentialRead } from "./model-credential-read.js";
 import { modelError, poolExhausted, refusalProblem } from "./model-service-refusals.js";
+import {
+  boundPreferredProfileId,
+  otherCleanAccountsAvailable,
+  recordModelAttemptEvidence,
+  resolveWithBoundFallback,
+  seedProfileFingerprints,
+} from "./model-clean-sibling.js";
 import type { Dependencies, ModelSource } from "./model-service-dependencies.js";
 
 /** Model transport composition shares account, quota, command, and retention owners
@@ -48,7 +55,7 @@ export function createModelServices(deps: Dependencies) {
   ];
   const registry = deps.registry ?? buildRegistry({ includeFakes: false });
   const config = deps.config ?? (() => loadConfigCached(noProjectRepoRoot()).global);
-  const { unusable, substitutions } = deps;
+  const { unusable, observations } = deps;
   const capabilities = deps.capabilities ?? new ModelCapabilityLedger(unusable.credentials);
   const quotaEvidence = () => ({ ...deps.quota().read(), honored: unusable.honored() });
   // Selection judges each window at the decision, exactly like run admission (#457).
@@ -88,8 +95,10 @@ export function createModelServices(deps: Dependencies) {
       const admitted = await measureModelPreparation("admission", () =>
         admitAccount(source, account, model, signal),
       );
+      if (account.mode === "auto")
+        seedProfileFingerprints(observations, admitted.profiles, source.credentialHarness);
       const admissionCauses = new Set<AccountPoolCause>();
-      return selectModelCatalog({
+      const selection = await selectModelCatalog({
         adapter: source.adapter,
         harnessId: source.credentialHarness,
         account,
@@ -99,8 +108,10 @@ export function createModelServices(deps: Dependencies) {
         unusable,
         quota: deps.quota,
         warn: deps.warn,
-        refusals: () => deps.refusals?.live(),
-        substitutions: () => substitutions.live(),
+        observations: () => observations.live(),
+        fingerprints: () => observations.fingerprintsFor(source.credentialHarness),
+        onFingerprint: (profileId, fp, generation) =>
+          observations.noteFingerprint(source.credentialHarness, profileId, fp, generation),
         recheck: (profile) => recheck(admitted, model, "text", profile.profile_id),
         ...options,
         admissionCauses,
@@ -117,6 +128,7 @@ export function createModelServices(deps: Dependencies) {
             admissionCauses,
           ),
       });
+      return { ...selection, admitted };
     });
   };
 
@@ -172,52 +184,58 @@ export function createModelServices(deps: Dependencies) {
     const { harnessId, policy, profiles, probe, pinnedProfile } = admitted;
     for (;;) {
       const currentQuota = admissionEvidence();
+      const obsRows = observations.live();
+      const fingerprints = observations.fingerprintsFor(harnessId);
+      const boundId = boundPreferredProfileId({
+        account,
+        harnessId,
+        model,
+        capabilities,
+        observations: obsRows,
+        fingerprints,
+      });
       let profile: CredentialProfile | null;
       try {
-        profile = await resolveAccountForRun({
-          harnessId,
-          registry: profiles,
-          policy,
-          profileCardinality: credentialProfilePolicyState({
-            adapter: registry.get(harnessId),
-            registry: profiles,
-          }),
-          snapshots: currentQuota.snapshots,
-          requestKind,
-          quota: currentQuota,
-          unusable: unusable.live(),
-          substitutions: substitutions.live(),
-          refusals: deps.refusals?.live(),
-          lastService: deps.lastService,
-          probe,
-          pinnedProfile,
-          boundProfileId:
-            account.mode === "auto" &&
-            !capabilities.state(harnessId, account.preferredProfileId ?? "", model) &&
-            !deps.refusals
-              ?.live()
-              .some(
-                (row) =>
-                  row.harness_id === harnessId &&
-                  row.profile_id === account.preferredProfileId &&
-                  row.requested_model === model,
-              )
-              ? (account.preferredProfileId ?? null)
-              : null,
-          threadId: null,
-          model,
-          excludedProfileIds: excluded,
-          defaultRoute: null,
-          // Model calls cannot borrow an unregistered/default login or a paid route.
-          nativeCredentialsDisabled: true,
-          authPreference: "subscription",
-          notePoolApiKeyRoute: () => {},
-          noteKnownPoolCause: (cause) => {
-            admissionCauses?.add(cause);
-          },
-          emit: (type, payload) => {
-            poolEvents.push({ type, payload });
-          },
+        profile = await resolveWithBoundFallback({
+          account,
+          boundId,
+          excluded,
+          signal: admitted.signal,
+          isPoolExhausted: (error) => errorCode(error) === "credential_pool_exhausted",
+          run: (boundProfileId) =>
+            resolveAccountForRun({
+              harnessId,
+              registry: profiles,
+              policy,
+              profileCardinality: credentialProfilePolicyState({
+                adapter: registry.get(harnessId),
+                registry: profiles,
+              }),
+              snapshots: currentQuota.snapshots,
+              requestKind,
+              quota: currentQuota,
+              unusable: unusable.live(),
+              observations: obsRows,
+              fingerprints,
+              lastService: deps.lastService,
+              probe,
+              pinnedProfile,
+              boundProfileId,
+              threadId: null,
+              model,
+              excludedProfileIds: excluded,
+              defaultRoute: null,
+              // Model calls cannot borrow an unregistered/default login or a paid route.
+              nativeCredentialsDisabled: true,
+              authPreference: "subscription",
+              notePoolApiKeyRoute: () => {},
+              noteKnownPoolCause: (cause) => {
+                admissionCauses?.add(cause);
+              },
+              emit: (type, payload) => {
+                poolEvents.push({ type, payload });
+              },
+            }),
         });
       } catch (error) {
         admitted.signal.throwIfAborted();
@@ -294,7 +312,7 @@ export function createModelServices(deps: Dependencies) {
       const source = getSource(request.source);
       const retry = capabilities.claimRetry(request, operationId);
       const poolEvents: ModelRoutingEvidence["poolEvents"] = [];
-      const bindingOf = (row: Awaited<ReturnType<typeof resolve>>) =>
+      const bindingOf = (row: Pick<ModelCatalogSelection, "binding" | "catalog">) =>
         row.binding ?? capabilities.bind(source.credentialHarness, row.catalog, request.model);
       let reserved: ReturnType<typeof bindingOf> | undefined;
       const selected = await resolve(source, request.account, request.model, signal, {
@@ -308,7 +326,7 @@ export function createModelServices(deps: Dependencies) {
           historyBoundTo(request, { profileId, fingerprint }),
         ...(request.account.mode === "auto"
           ? {
-              reserve: (row: Awaited<ReturnType<typeof resolve>>) => {
+              reserve: (row: ModelCatalogSelection) => {
                 const binding = bindingOf(row);
                 if (
                   !measureModelPreparationSync("reserve", () =>
@@ -334,7 +352,7 @@ export function createModelServices(deps: Dependencies) {
         if (reserved) capabilities.release(reserved, operationId, false);
         throw error;
       }
-      const { profile, catalog, catalogOutage } = selected;
+      const { profile, catalog, catalogOutage, admitted } = selected;
       let contentRefused = false;
       const release = () => capabilities.release(binding, operationId, !contentRefused);
       signal.addEventListener("abort", release, { once: true });
@@ -348,6 +366,7 @@ export function createModelServices(deps: Dependencies) {
         adapter: {
           ...source.adapter,
           invoke: async (input, context) => {
+            const obsBinding = observations.bind(source.credentialHarness, profile.profile_id);
             const evidence = bindModelAccountEvidence({
               harnessId: source.credentialHarness,
               profileId: profile.profile_id,
@@ -376,29 +395,17 @@ export function createModelServices(deps: Dependencies) {
                 contentRefused = true;
                 return refusal;
               }
-              // Evidence maintenance must not erase an already-received model result.
-              try {
-                if (result.modelMismatch && evidence.current())
-                  substitutions.record({
-                    harness_id: source.credentialHarness,
-                    profile_id: profile.profile_id,
-                    requested_model: result.modelMismatch.requested,
-                  });
-                if (
-                  result.route.source === source.adapter.id &&
-                  result.route.credentialProfileId === profile.profile_id
-                )
-                  evidence.observe(
-                    result.problem,
-                    result.usage,
-                    result.route.model,
-                    dispatched && result.outcome === "failed",
-                  );
-              } catch (error) {
-                deps.warn?.(
-                  `Model account evidence was not recorded: ${redactSecrets(String(error))}`,
-                );
-              }
+              recordModelAttemptEvidence({
+                harnessId: source.credentialHarness,
+                sourceId: source.adapter.id,
+                profileId: profile.profile_id,
+                dispatched,
+                result,
+                observations,
+                obsBinding,
+                evidence,
+                warn: deps.warn,
+              });
               try {
                 return await modelCapabilityOutcome({
                   request: input,
@@ -407,9 +414,25 @@ export function createModelServices(deps: Dependencies) {
                   binding,
                   retry,
                   ledger: capabilities,
-                  refusals: deps.refusals,
+                  observations,
+                  observationBinding: obsBinding,
                   routing,
                   dispatched,
+                  otherCleanAccounts: () =>
+                    otherCleanAccountsAvailable({
+                      harnessId: source.credentialHarness,
+                      model: input.model,
+                      currentProfileId: profile.profile_id,
+                      currentFingerprint: binding.fingerprint,
+                      catalogOutage,
+                      config,
+                      probe: admitted.probe,
+                      readQuota: admissionEvidence,
+                      readUnusable: () => unusable.live(),
+                      capabilities,
+                      observations,
+                      signal: readSignal(context.signal),
+                    }),
                   hasAlternative: async () => {
                     // A fallback may reach generation using its already-read catalog.
                     // A later refusal cannot justify another sweep of the failed endpoint.
@@ -430,9 +453,10 @@ export function createModelServices(deps: Dependencies) {
                   },
                 });
               } catch (error) {
-                deps.warn?.(
-                  `Model capability evidence was not recorded: ${redactSecrets(String(error))}`,
-                );
+                if (!context.signal.aborted)
+                  deps.warn?.(
+                    `Model capability evidence was not recorded: ${redactSecrets(String(error))}`,
+                  );
                 return { ...result, routing };
               }
             } finally {
@@ -536,7 +560,13 @@ export function createModelServices(deps: Dependencies) {
                 "model_catalog_identity_mismatch",
                 "The model catalog does not identify the requested account",
               );
-            capabilities.observeCatalog(source.credentialHarness, catalog, generation);
+            if (capabilities.observeCatalog(source.credentialHarness, catalog, generation))
+              observations.noteFingerprint(
+                source.credentialHarness,
+                profile.profile_id,
+                catalog.accountFingerprint,
+                generation,
+              );
             return catalog;
           },
         });

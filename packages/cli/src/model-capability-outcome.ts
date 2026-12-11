@@ -1,14 +1,16 @@
 import type {
+  AccountObservationBinding,
+  AccountObservationLedger,
   CapabilityAttempt,
   CapabilityBinding,
   ModelCapabilityLedger,
 } from "@claudexor/daemon";
-import type { PreProgressRefusalLedger } from "@claudexor/daemon";
-import type {
-  ControlProblem,
-  ModelCallRequest,
-  ModelCallResult,
-  ModelRoutingEvidence,
+import {
+  ModelFailureFact,
+  type ControlProblem,
+  type ModelCallRequest,
+  type ModelCallResult,
+  type ModelRoutingEvidence,
 } from "@claudexor/schema";
 
 type OutcomeArgs = Parameters<typeof modelCapabilityOutcome>[0];
@@ -58,30 +60,85 @@ export async function modelCapabilityOutcome(args: {
   binding: CapabilityBinding;
   retry: CapabilityAttempt | null;
   ledger: ModelCapabilityLedger;
-  refusals?: PreProgressRefusalLedger;
+  observations?: AccountObservationLedger;
+  observationBinding?: AccountObservationBinding;
   routing: ModelRoutingEvidence;
   dispatched: boolean;
   /** One sweep: is an eligible alternative clean (no mark, no live refusal), and
    * is one at least capable (no capability row; a soft observation may still serve)? */
   hasAlternative: () => Promise<Alternatives>;
+  /** Auto overload/server_error snapshot: whether another distinct clean sibling remains. */
+  otherCleanAccounts?: () => Promise<boolean | undefined>;
 }): Promise<ModelCallResult> {
   const { request, result, binding, ledger, routing, retry } = args;
   const ownRoute =
     result.route.source === request.source &&
     result.route.credentialProfileId === binding.profileId &&
     result.route.accountFingerprint === binding.fingerprint;
-  if (!ownRoute || !ledger.current(binding)) return { ...result, routing };
+  if (!ownRoute) return { ...result, routing };
+  const obsCurrent =
+    args.observationBinding !== undefined
+      ? (args.observations?.current(args.observationBinding) ?? false)
+      : ledger.current(binding);
   const success =
     args.dispatched && result.outcome === "completed" && !result.problem && !result.modelMismatch;
+  if (success && obsCurrent) {
+    args.observations?.clearServed(
+      binding.harnessId,
+      binding.profileId,
+      request.model,
+      binding.fingerprint,
+      args.observationBinding,
+    );
+  }
+  const problem = result.problem;
+  const parsedFailure = problem ? ModelFailureFact.safeParse(problem.context.failure) : null;
+  if (
+    obsCurrent &&
+    args.dispatched &&
+    result.outcome === "failed" &&
+    request.account.mode === "auto" &&
+    problem &&
+    problem.code !== "processing_unavailable" &&
+    parsedFailure?.success &&
+    (parsedFailure.data.cause === "overload" || parsedFailure.data.cause === "server_error")
+  ) {
+    if (!ledger.servedAfter(binding)) {
+      args.observations?.recordServerFailure(
+        {
+          harness_id: binding.harnessId,
+          profile_id: binding.profileId,
+          requested_model: request.model,
+          account_fingerprint: binding.fingerprint,
+          cause: parsedFailure.data.cause,
+          retry_after_ms: parsedFailure.data.retryAfterMs,
+        },
+        args.observationBinding,
+      );
+    }
+    const otherClean = await args.otherCleanAccounts?.();
+    if (retry) routing.differentialOutcome = "inconclusive";
+    if (otherClean === undefined) return { ...result, routing };
+    return {
+      ...result,
+      problem: {
+        ...problem,
+        context: {
+          ...problem.context,
+          failure: { ...parsedFailure.data, otherCleanAccountsAvailable: otherClean },
+        },
+      },
+      routing,
+    };
+  }
+  if (!ledger.current(binding)) return { ...result, routing };
   if (success) {
     ledger.served(binding);
-    args.refusals?.clear(binding.harnessId, binding.profileId, request.model);
     if (retry) {
       ledger.settleRetry(request.retryOfOperationId!, "confirmed");
       routing.differentialOutcome = "confirmed";
     }
   }
-  const problem = result.problem;
   const beforeGeneration =
     args.dispatched &&
     result.outcome === "failed" &&
@@ -186,11 +243,15 @@ const RESEND =
 function soften(args: OutcomeArgs): void {
   const { binding, ledger, request } = args;
   if (ledger.servedAfter(binding)) return;
-  args.refusals?.record({
-    harness_id: binding.harnessId,
-    profile_id: binding.profileId,
-    requested_model: request.model,
-  });
+  args.observations?.recordRefusal(
+    {
+      harness_id: binding.harnessId,
+      profile_id: binding.profileId,
+      requested_model: request.model,
+      account_fingerprint: binding.fingerprint,
+    },
+    args.observationBinding,
+  );
 }
 
 /** The live marks for this model and whether an account without one remains.
@@ -248,7 +309,9 @@ const NOT_ACCOUNT_REFUSALS = new Set([
  * stream errors carry no HTTP status; typed request faults (a named non-model
  * parameter, an exceeded context length) never demote an account. */
 function definiteProviderRefusal(problem: ControlProblem): boolean {
-  const { httpStatus: status, vendorCode, parameter } = problem.context;
+  const { httpStatus: status, vendorCode, parameter, failure } = problem.context;
+  const parsedFailure = ModelFailureFact.safeParse(failure);
+  if (parsedFailure.success && parsedFailure.data.cause === "context_overflow") return false;
   return (
     typeof status === "number" &&
     status >= 400 &&
@@ -259,6 +322,7 @@ function definiteProviderRefusal(problem: ControlProblem): boolean {
     status !== 429 &&
     !NOT_ACCOUNT_REFUSALS.has(problem.code) &&
     vendorCode !== "context_length_exceeded" &&
+    vendorCode !== "string_above_max_length" &&
     (parameter === undefined || parameter === "model")
   );
 }

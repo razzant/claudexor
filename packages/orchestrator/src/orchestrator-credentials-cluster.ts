@@ -54,6 +54,7 @@ import {
 } from "./credential-profiles.js";
 import { composeCredentialProfileEvidence } from "./account-evidence.js";
 import {
+  preProgressPoolEvidence,
   preProgressRefusalSubject,
   type PreProgressRefusalSubject,
   type ServiceProducer,
@@ -318,8 +319,7 @@ export class OrchestratorCredentials {
       snapshots: this.host.quotaSnapshots(),
       quota,
       unusable: this.host.credentialUnusable(),
-      refusals: this.host.preProgressRefusals()?.live(),
-      lastService: this.host.preProgressRefusals()?.services,
+      ...preProgressPoolEvidence(this.host.preProgressRefusals(), input.harnessId),
       probe: this.runStartProbe(adapter),
       pinnedProfile,
       excludedProfileIds: input.excludedProfileIds,
@@ -422,8 +422,7 @@ export class OrchestratorCredentials {
       snapshots: quota.snapshots,
       quota,
       unusable: this.host.credentialUnusable(),
-      refusals: this.host.preProgressRefusals()?.live(),
-      lastService: this.host.preProgressRefusals()?.services,
+      ...preProgressPoolEvidence(this.host.preProgressRefusals(), harnessId),
       probe,
       pinnedProfile: this.resolveCredentialProfile(input, harnessId),
       ...(excludedProfileIds ? { excludedProfileIds } : {}),

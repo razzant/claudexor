@@ -1273,7 +1273,7 @@ invariant or operator decision before proceeding.
   with a definite HTTP 4xx before generation, recognized as a capability refusal
   or not; recording it reads the status and typed codes, never the wording.
   Sign-in, timeouts, conflicts, rate and quota limits, the processing fallback,
-  server failures and typed request faults keep their own channels and record
+  and typed request faults keep their own channels and record
   nothing, and service of that model on the row clears it; an older in-flight
   refusal never undoes a newer model operation's service. In raw-model catalog
   selection this observation, like a live model substitution of a non-preferred
@@ -1281,6 +1281,24 @@ invariant or operator decision before proceeding.
   before capability-marked rows; neither excludes a row. Rationale: a refusal whose wording no rule recognized left the account
   first for every later request of that model, so one account that could not
   serve it absorbed all of them.
+  **CONCEPT-CHANGE(INV-135), owner decision 2026-12-10:** an unpinned raw-model
+  text operation that settles in a typed provider overload or server error
+  records a bounded, self-expiring ordering-only observation in the unified
+  account-observation ledger alongside pre-progress refusals and served-model
+  substitutions, keyed by verified full account fingerprint (falling back to
+  profile id) and requested model under the shared credential generation.
+  Overload observations retain for the clamped vendor `retry-after` interval
+  (up to 15 minutes; 15 minutes when undated, and 15 minutes for undated
+  server errors), clear immediately on matching service or credential change,
+  never exclude the last eligible account, never claim spent quota, and never
+  write to the quota registry. Profiles sharing a verified full account
+  fingerprint share soft ordering observations and are disclosed as duplicate
+  identities in routing evidence without auto-disabling. A bound preferred
+  account carrying a live overload or server-error observation yields to clean
+  siblings just as a refusing preferred account does; explicit pins never yield.
+  Rationale: deterministic headroom and lexical-id ranking otherwise pins every
+  later unpinned call and bound retry onto an overloaded or duplicate account
+  while clean siblings sit idle.
   **CONCEPT-CHANGE(INV-135), owner decision 2026-11-12:** raw-model
   selection may reuse a dated positive raw login probe within the existing
   positive doctor TTL (90 seconds by default, `CLAUDEXOR_DOCTOR_TTL_MS`).

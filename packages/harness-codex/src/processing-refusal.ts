@@ -26,14 +26,23 @@ export function processingAdmissionProblem(
         ? "unsupported"
         : null;
   if (refusal === null) return problem;
+  const { resetsAt: _capacityReset, ...baseContext } = problem.context;
   return {
     ...problem,
     code: "processing_unavailable",
     context: {
-      ...problem.context,
+      ...(refusal === "capacity" ? baseContext : problem.context),
       generationStarted: false,
       processingFallback: "standard",
       processingRefusal: refusal,
+      failure: {
+        cause: refusal === "capacity" ? "overload" : "bad_request",
+        scope: refusal === "capacity" ? "provider" : "request",
+        generation: "not_started",
+        ...(typeof problem.context.retryAfterMs === "number"
+          ? { retryAfterMs: problem.context.retryAfterMs }
+          : {}),
+      },
     },
   };
 }

@@ -1,11 +1,10 @@
 import type { AdapterRegistry, ModelAdapter } from "@claudexor/core";
 import type {
-  ModelCapabilityLedger,
-  PreProgressRefusalLedger,
+  AccountObservationLedger,
   AccountServiceEvidence,
-  ModelSubstitutionLedger,
   CredentialUnusableLedger,
   DaemonClient,
+  ModelCapabilityLedger,
   ModelOperationDependencies,
   ModelOperationPersistence,
   QuotaRegistry,
@@ -27,11 +26,10 @@ export type Dependencies = ModelOperationPersistence &
     config?: () => GlobalConfig;
     registry?: AdapterRegistry;
     sources?: readonly ModelSource[];
-    /** The store graph's account evidence; only raw models observe substitutions. */
+    /** The store graph's account evidence (unified soft ordering observations). */
     unusable: CredentialUnusableLedger;
-    substitutions: ModelSubstitutionLedger;
+    observations: AccountObservationLedger;
     capabilities?: ModelCapabilityLedger;
-    refusals?: PreProgressRefusalLedger;
     /** Auto reads durable last-served facts. Only Agent and Ask write them. */
     lastService?: Pick<AccountServiceEvidence, "orders"> | null;
     migrationGate?: typeof accountsMigrationGate;

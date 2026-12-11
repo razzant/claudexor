@@ -362,6 +362,7 @@ export function createCodexImageFacet(
           redirect: "error",
         });
         if (!response.ok) {
+          const receivedAt = now();
           const result = emptyImageResult(request, operation, route);
           let error: unknown = null;
           try {
@@ -373,7 +374,9 @@ export function createCodexImageFacet(
           } catch {
             /* HTTP status remains evidence when the bounded error body is unavailable. */
           }
-          const problem = providerProblem(response.status, error, response.headers);
+          const problem = providerProblem(response.status, error, response.headers, receivedAt);
+          const failureCause = record(problem.context.failure)?.cause;
+          const isServerFailure = failureCause === "overload" || failureCause === "server_error";
           // The image family has its own window. Expose the typed family so a
           // caller can tell an image_gen refusal from text quota; the caller's
           // text routing never ingests it (see cli model-services).
@@ -387,12 +390,13 @@ export function createCodexImageFacet(
           const resetDate =
             resetAt && /^\d+$/.test(resetAt) ? new Date(Number(resetAt) * 1000) : null;
           if (
+            !isServerFailure &&
             resetDate &&
             Number.isFinite(resetDate.getTime()) &&
             problem.context.resetsAt === undefined
           )
             problem.context.resetsAt = resetDate.toISOString();
-          if (response.status === 429) {
+          if (response.status === 429 && !isServerFailure) {
             problem.code = "image_generation_limit_reached";
             problem.retryable = false;
             const reset =

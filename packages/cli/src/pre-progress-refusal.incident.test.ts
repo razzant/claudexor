@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
 import { runCapture } from "@claudexor/core";
-import { PreProgressRefusalLedger } from "@claudexor/daemon";
+import { AccountObservationLedger } from "@claudexor/daemon";
 import { Orchestrator } from "@claudexor/orchestrator";
 import { ConformanceReport, HarnessEvent, HarnessManifest } from "@claudexor/schema";
 
@@ -54,7 +54,7 @@ afterEach(() => {
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
 async function run(
-  ledger: PreProgressRefusalLedger,
+  ledger: AccountObservationLedger,
   options: { model?: string; pin?: string; progress?: boolean; healthy?: boolean } = {},
 ) {
   const repo = join(root, `repo-${runIndex++}`);
@@ -131,7 +131,12 @@ async function run(
   const result = await new Orchestrator({
     registry: new Map([["cursor", adapter]]),
     reviewers: [],
-    preProgressRefusals: ledger,
+    preProgressRefusals: {
+      live: () => ledger.liveRefusals(),
+      generation: (h, p) => ledger.generation(h, p),
+      record: (v) => ledger.recordRefusal(v),
+      clear: (h, p, m) => ledger.clearServed(h, p, m),
+    },
   }).run({
     repoRoot: repo,
     mode: "ask",
@@ -145,14 +150,14 @@ async function run(
   return { spawns, events, lifecycle: result.lifecycle };
 }
 
-const marks = (ledger: PreProgressRefusalLedger) =>
-  ledger.live().map((mark) => [mark.harness_id, mark.profile_id, mark.requested_model]);
+const marks = (ledger: AccountObservationLedger) =>
+  ledger.liveRefusals().map((mark) => [mark.harness_id, mark.profile_id, mark.requested_model]);
 
 describe("recorded Cursor started → usage refusal → exit 1 (#363)", () => {
   it("demotes that account only for the same requested model on the next unpinned run", async () => {
     expect(incident.map((event) => event.type)).toEqual(["started", "error", "completed"]);
     expect(incident[2]?.payload?.["exit_code"]).toBe(1);
-    const ledger = new PreProgressRefusalLedger();
+    const ledger = new AccountObservationLedger();
     const first = await run(ledger);
     expect(first.spawns).toEqual(["account-a", "account-b"]);
     expect(first.lifecycle).toBe("succeeded");
@@ -176,7 +181,7 @@ describe("recorded Cursor started → usage refusal → exit 1 (#363)", () => {
     ["agent progress before the same refusal", { progress: true }],
     ["ordinary successful stream", { healthy: true }],
   ] as const)("records no false mark for %s", async (_label, options) => {
-    const ledger = new PreProgressRefusalLedger();
+    const ledger = new AccountObservationLedger();
     expect((await run(ledger, options)).spawns).toEqual(["account-a"]);
     expect(marks(ledger)).toEqual([]);
     expect((await run(ledger, { healthy: true })).spawns).toEqual(["account-a"]);

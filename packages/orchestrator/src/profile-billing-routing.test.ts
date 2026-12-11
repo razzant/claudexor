@@ -15,7 +15,7 @@ import type {
 import { ConformanceReport, HarnessManifest } from "@claudexor/schema";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { authRouteEvidenceFor, profileBillingVerification } from "./auth-route-classification.js";
-import { PreProgressRefusalLedger } from "../../daemon/src/pre-progress-refusal-ledger.js";
+import { AccountObservationLedger } from "../../daemon/src/account-observation-ledger.js";
 import { AdmissionProfileProbes } from "./orchestrator-credentials.js";
 import { Orchestrator, type OrchestratorResult, type RunInput } from "./orchestrator.js";
 
@@ -625,7 +625,7 @@ describe.each(["ask", "agent"] as const)("%s current evidence before physical di
       const lane = codexLane("verified");
       const snapshots: QuotaSnapshot[] = [vendorHonored("a")];
       const absences: QuotaAbsence[] = [];
-      const memory = new PreProgressRefusalLedger();
+      const memory = new AccountObservationLedger();
       const generation = memory.generation("codex", "a");
       const admissions: Array<{ billing: string; provenance: string[] }> = [];
       const reprice = BudgetLedger.prototype.repriceReservedLease;
@@ -663,7 +663,12 @@ describe.each(["ask", "agent"] as const)("%s current evidence before physical di
           reviewers: [],
           quotaSnapshots: () => snapshots,
           quotaAbsences: () => absences,
-          preProgressRefusals: memory,
+          preProgressRefusals: {
+            live: () => memory.liveRefusals(),
+            generation: (h, p) => memory.generation(h, p),
+            record: (v) => memory.recordRefusal(v),
+            clear: (h, p, m) => memory.clearServed(h, p, m),
+          },
         }).run({
           repoRoot: initializedRepo(),
           prompt: "hello",

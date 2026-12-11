@@ -11,10 +11,15 @@ import {
   type CredentialProfile,
   type ModelAccountChoice,
   type ModelRoutingEvidence,
-  type PreProgressRefusalObservation,
 } from "@claudexor/schema";
 import { describeCodexClientVersion } from "@claudexor/harness-codex";
-import type { AccountPoolCause } from "@claudexor/orchestrator";
+import {
+  BOUND_YIELD_OBSERVATION_KINDS,
+  liveSoftObservationMarks,
+  type AccountPoolCause,
+  type SoftObservationKind,
+  type SoftObservationRecord,
+} from "@claudexor/orchestrator";
 import { redactSecrets } from "@claudexor/util";
 import { bindModelAccountEvidence } from "./model-account-evidence.js";
 import {
@@ -24,10 +29,7 @@ import {
   sharedCatalogOutage,
 } from "./model-service-refusals.js";
 
-type SoftObservation = Pick<
-  PreProgressRefusalObservation,
-  "harness_id" | "profile_id" | "requested_model"
->;
+const SUBSTITUTION_KINDS: ReadonlySet<SoftObservationKind> = new Set(["substituted"]);
 
 export interface ModelCatalogSelection {
   profile: CredentialProfile;
@@ -65,10 +67,12 @@ export async function selectModelCatalog(args: {
   unmarkedOnly?: boolean;
   /** Whether the request's historical native continuation belongs to this account. */
   boundHistory?: (profileId: string, fingerprint: string | null) => boolean;
-  /** Live pre-generation refusals: a recently refusing account ranks like a marked one. */
-  refusals?: () => readonly PreProgressRefusalObservation[] | undefined;
-  /** Live served-model substitutions: that account answered this model with another one. */
-  substitutions?: () => readonly SoftObservation[];
+  /** Unified live soft ordering observations (refusals, substitutions, server failures). */
+  observations?: () => readonly SoftObservationRecord[] | undefined;
+  /** Known profile -> verified accountFingerprint map for alias mark matching. */
+  fingerprints?: () => ReadonlyMap<string, string>;
+  /** Record an accepted catalog's verified fingerprint into the shared observation ledger. */
+  onFingerprint?: (profileId: string, fingerprint: string | null, generation: number) => void;
   /** The picked account's own live facts after a wait: a pin's refusal, or null. */
   recheck: (profile: CredentialProfile) => Promise<Error | null>;
   /** Set when the clean-alternative scan passes an account with no capability row:
@@ -82,8 +86,9 @@ export async function selectModelCatalog(args: {
 }): Promise<ModelCatalogSelection> {
   const excluded = new Set(args.excluded);
   const refusals = new Map<string, ControlProblem>();
-  const fallback: Array<{ selection: ModelCatalogSelection; priority: number }> = [];
-  const nextFallback = () => fallback.sort((a, b) => a.priority - b.priority).shift();
+  const fallback: Array<{ selection: ModelCatalogSelection; priority: number; bound: number }> = [];
+  const nextFallback = () =>
+    fallback.sort((a, b) => a.priority - b.priority || a.bound - b.bound).shift();
   let lastBusy: ModelCatalogSelection | undefined;
   const reserve = (selection: ModelCatalogSelection): boolean => {
     if (!args.reserve || args.reserve(selection)) return true;
@@ -185,24 +190,38 @@ export async function selectModelCatalog(args: {
     }
     if (args.account.mode === "pin") return { profile, catalog, reason: "pinned" };
     const state = args.capabilities.state(args.harnessId, profile.profile_id, args.model);
-    const observed = (rows?: readonly SoftObservation[]) =>
-      rows?.some(
-        (row) =>
-          row.harness_id === args.harnessId &&
-          row.profile_id === profile.profile_id &&
-          row.requested_model === args.model,
-      ) ?? false;
-    const refused = observed(args.refusals?.());
+    const now = Date.now();
+    const obsRows = args.observations?.();
+    const fingerprints = args.fingerprints?.();
+    const yieldMarks = liveSoftObservationMarks({
+      observations: obsRows,
+      harnessId: args.harnessId,
+      model: args.model,
+      now,
+      fingerprints,
+      kinds: BOUND_YIELD_OBSERVATION_KINDS,
+    });
+    const subMarks = liveSoftObservationMarks({
+      observations: obsRows,
+      harnessId: args.harnessId,
+      model: args.model,
+      now,
+      fingerprints,
+      kinds: SUBSTITUTION_KINDS,
+    });
+    const yielded = yieldMarks.isMarked(profile.profile_id, catalog.accountFingerprint);
     // A usable preferred account is resolved before the substitution ordering (INV-135).
     const substituted =
-      observed(args.substitutions?.()) && args.account.preferredProfileId !== profile.profile_id;
+      subMarks.isMarked(profile.profile_id, catalog.accountFingerprint) &&
+      args.account.preferredProfileId !== profile.profile_id;
     // A conversation whose native history was produced on its preferred account
     // replays only there: while that account carries no capability row and has
-    // not just refused it stays first even when its catalog omits the model
-    // (catalogs can lag). A marked or refusing preferred account still yields.
+    // no live refusal or overload mark it stays first even when its catalog
+    // omits the model (catalogs can lag). A marked, refusing or overloaded
+    // preferred account yields to clean siblings.
     if (
       state === null &&
-      !refused &&
+      !yielded &&
       args.account.mode === "auto" &&
       args.account.preferredProfileId === profile.profile_id &&
       args.boundHistory?.(profile.profile_id, catalog.accountFingerprint)
@@ -211,12 +230,12 @@ export async function selectModelCatalog(args: {
       if (reserve(preferred)) return preferred;
       continue;
     }
-    if (args.unmarkedOnly && (state !== null || refused || substituted)) {
+    if (args.unmarkedOnly && (state !== null || yielded || substituted)) {
       if (state === null && args.seen) args.seen.capable = true;
       continue;
     }
     const marked =
-      refused ||
+      yielded ||
       substituted ||
       state === "provisional" ||
       state === "confirmed" ||
@@ -238,10 +257,16 @@ export async function selectModelCatalog(args: {
     }
     // A soft observation may belong to one request; a capability row is the
     // account's own. A probe already in flight is still usable when nothing
-    // else remains.
+    // else remains. Among equal-priority marked fallbacks (e.g. aliases sharing
+    // one fingerprint), prefer the exact profile that can replay bound history.
+    const boundMatch =
+      args.account.mode === "auto" &&
+      args.account.preferredProfileId === profile.profile_id &&
+      Boolean(args.boundHistory?.(profile.profile_id, catalog.accountFingerprint));
     fallback.push({
       selection: selected,
       priority: state === "probing" ? 3 : marked && state !== null ? 2 : marked ? 1 : 0,
+      bound: boundMatch ? 0 : 1,
     });
   }
 }
@@ -290,6 +315,7 @@ async function readCatalog(
     if (catalog.provenance === "provider_http" && catalog.observedAt)
       evidence.honorCatalog(catalog.observedAt);
     const recorded = args.capabilities.observeCatalog(args.harnessId, catalog, generation);
+    if (recorded) args.onFingerprint?.(profile.profile_id, catalog.accountFingerprint, generation);
     const binding =
       recorded && args.requireBoundFallbackOnOutage && catalog.accountFingerprint && args.model
         ? args.capabilities.bind(args.harnessId, catalog, args.model)

@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelAdapter } from "@claudexor/core";
 import {
+  AccountObservationLedger,
   CredentialUnusableLedger,
   DaemonClient,
   DaemonServer,
-  ModelSubstitutionLedger,
   QuotaRegistry,
 } from "@claudexor/daemon";
 import {
@@ -195,7 +195,7 @@ async function fixture(imageDeps?: Parameters<typeof createCodexModelAdapter>[0]
     quota: () => quota,
     config: () => cfg,
     unusable,
-    substitutions: new ModelSubstitutionLedger(),
+    observations: new AccountObservationLedger(undefined, undefined, unusable.credentials),
     migrationGate: () => null,
     registry: new Map([["codex", { ...createCodexAdapter(), probeCredentialProfile: probe }]]),
     sources: [{ adapter, label: "Codex", credentialHarness: "codex" }],

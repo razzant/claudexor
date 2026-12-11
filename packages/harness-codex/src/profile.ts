@@ -18,6 +18,7 @@ import { namespacedSecretRefBase } from "@claudexor/secrets";
 import { claudexorOwnedRoot, nowIso, redactSecrets } from "@claudexor/util";
 import { codexAuthModeAt, ensureCodexApiAuth } from "./auth.js";
 import { canonicalIsolationLocator, normalizeThroughExistingAncestor } from "@claudexor/core";
+import { computeCodexAccountFingerprint } from "./model-auth.js";
 import { resolveCodexBin, codexNativeEnv, type CodexProfileRuntimeDeps } from "./index.js";
 
 /**
@@ -52,6 +53,62 @@ export function codexAccountIdentity(home: string | null | undefined): AccountId
     const plan = typeof planClaim === "string" && planClaim.trim() ? planClaim : undefined;
     if (email === undefined && plan === undefined) return null;
     return { ...(email !== undefined ? { email } : {}), ...(plan !== undefined ? { plan } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure non-secret provider account fingerprint reader for an owned CODEX_HOME.
+ * Uses the exact same formula and consistency checks as `prepareCodexModelAuth`;
+ * never reads outside the owned root and never returns token material.
+ */
+export function codexAccountFingerprint(home: string | null | undefined): string | null {
+  if (!home || !home.trim() || !isWithinOwnedRoot(home)) return null;
+  try {
+    const authPath = canonicalIsolationLocator(
+      join(resolve(home), "auth.json"),
+      "credential profile auth.json",
+    );
+    const parsed = JSON.parse(readFileSync(authPath, "utf8")) as {
+      auth_mode?: unknown;
+      tokens?: { access_token?: unknown; id_token?: unknown; account_id?: unknown };
+    };
+    if (parsed.auth_mode !== undefined && parsed.auth_mode !== "chatgpt") return null;
+    const accessToken = parsed.tokens?.access_token;
+    const accountId = parsed.tokens?.account_id;
+    if (
+      typeof accessToken !== "string" ||
+      !accessToken ||
+      typeof accountId !== "string" ||
+      !accountId
+    )
+      return null;
+    const access = decodeJwtClaims(accessToken);
+    const identity =
+      typeof parsed.tokens?.id_token === "string" ? decodeJwtClaims(parsed.tokens.id_token) : null;
+    const accessAuth =
+      access?.["https://api.openai.com/auth"] &&
+      typeof access["https://api.openai.com/auth"] === "object"
+        ? (access["https://api.openai.com/auth"] as Record<string, unknown>)
+        : null;
+    const identityAuth =
+      identity?.["https://api.openai.com/auth"] &&
+      typeof identity["https://api.openai.com/auth"] === "object"
+        ? (identity["https://api.openai.com/auth"] as Record<string, unknown>)
+        : null;
+    const str = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
+    const accessPrincipal = str(accessAuth?.chatgpt_user_id) ?? str(accessAuth?.user_id);
+    const identityPrincipal = str(identityAuth?.chatgpt_user_id) ?? str(identityAuth?.user_id);
+    const principal = accessPrincipal ?? identityPrincipal ?? str(identity?.sub);
+    const claimedAccount = str(accessAuth?.chatgpt_account_id);
+    if (
+      !principal ||
+      (claimedAccount && claimedAccount !== accountId) ||
+      (accessPrincipal && identityPrincipal && accessPrincipal !== identityPrincipal)
+    )
+      return null;
+    return computeCodexAccountFingerprint(accountId, principal);
   } catch {
     return null;
   }

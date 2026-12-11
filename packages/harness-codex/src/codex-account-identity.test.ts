@@ -1,8 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { codexAccountIdentity } from "./profile.js";
+import { CredentialProfile } from "@claudexor/schema";
+import { prepareCodexModelAuth } from "./model-auth.js";
+import { codexAccountFingerprint, codexAccountIdentity } from "./profile.js";
 
 // Pure, daemon-side codex identity reader (INV-067): projects ONLY the
 // allowlisted {email, plan} out of a Claudexor-owned auth.json id_token, never
@@ -133,6 +135,124 @@ describe("codexAccountIdentity", () => {
       expect(codexAccountIdentity(vendorHome)).toBeNull();
     } finally {
       rmSync(vendorHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("codexAccountFingerprint", () => {
+  let ownedRoot: string;
+  let prevConfig: string | undefined;
+
+  beforeEach(() => {
+    ownedRoot = mkdtempSync(join(tmpdir(), "claudexor-codex-fp-"));
+    prevConfig = process.env.CLAUDEXOR_CONFIG_DIR;
+    process.env.CLAUDEXOR_CONFIG_DIR = ownedRoot;
+  });
+  afterEach(() => {
+    if (prevConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
+    else process.env.CLAUDEXOR_CONFIG_DIR = prevConfig;
+    rmSync(ownedRoot, { recursive: true, force: true });
+  }, 0);
+
+  it("matches prepareCodexModelAuth accountFingerprint byte-for-byte", async () => {
+    const home = join(ownedRoot, "profiles", "codex-a");
+    mkdirSync(home, { recursive: true });
+    const accessToken = fakeJwt({
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      "https://api.openai.com/auth": {
+        chatgpt_account_id: "acct-42",
+        chatgpt_user_id: "user-99",
+      },
+    });
+    const idToken = fakeJwt({
+      email: "dev@example.test",
+      "https://api.openai.com/auth": { chatgpt_user_id: "user-99", chatgpt_plan_type: "pro" },
+    });
+    writeFileSync(
+      join(home, "auth.json"),
+      JSON.stringify({
+        auth_mode: "chatgpt",
+        tokens: { access_token: accessToken, id_token: idToken, account_id: "acct-42" },
+      }),
+    );
+    const profile = CredentialProfile.parse({
+      profile_id: "a",
+      harness_id: "codex",
+      display_name: "a",
+      credential_kind: "config_dir_login",
+      isolation_locator: home,
+    });
+    const auth = await prepareCodexModelAuth(profile, new AbortController().signal);
+    expect(codexAccountFingerprint(home)).toBe(auth.accountFingerprint);
+    expect(codexAccountFingerprint(home)).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("rejects mismatched claims, non-chatgpt auth_mode, missing principal, outside-root homes and symlink escapes", () => {
+    const writeRaw = (name: string, payload: unknown) => {
+      const home = join(ownedRoot, "profiles", name);
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, "auth.json"), JSON.stringify(payload));
+      return home;
+    };
+    expect(
+      codexAccountFingerprint(
+        writeRaw("apikey", {
+          auth_mode: "api_key",
+          tokens: { access_token: fakeJwt({ sub: "u1" }), account_id: "acct-1" },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      codexAccountFingerprint(
+        writeRaw("acct-mismatch", {
+          auth_mode: "chatgpt",
+          tokens: {
+            access_token: fakeJwt({
+              "https://api.openai.com/auth": { chatgpt_account_id: "other", chatgpt_user_id: "u1" },
+            }),
+            account_id: "acct-1",
+          },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      codexAccountFingerprint(
+        writeRaw("principal-mismatch", {
+          auth_mode: "chatgpt",
+          tokens: {
+            access_token: fakeJwt({ "https://api.openai.com/auth": { chatgpt_user_id: "u1" } }),
+            id_token: fakeJwt({ "https://api.openai.com/auth": { chatgpt_user_id: "u2" } }),
+            account_id: "acct-1",
+          },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      codexAccountFingerprint(
+        writeRaw("no-principal", {
+          auth_mode: "chatgpt",
+          tokens: { access_token: fakeJwt({}), id_token: fakeJwt({}), account_id: "acct-1" },
+        }),
+      ),
+    ).toBeNull();
+
+    const outside = mkdtempSync(join(tmpdir(), "claudexor-codex-outside-"));
+    try {
+      const valid = {
+        auth_mode: "chatgpt",
+        tokens: {
+          access_token: fakeJwt({ "https://api.openai.com/auth": { chatgpt_user_id: "u1" } }),
+          account_id: "acct-1",
+        },
+      };
+      writeFileSync(join(outside, "auth.json"), JSON.stringify(valid));
+      expect(codexAccountFingerprint(outside)).toBeNull();
+      const escaped = join(ownedRoot, "profiles", "symlink-escape");
+      mkdirSync(escaped, { recursive: true });
+      symlinkSync(join(outside, "auth.json"), join(escaped, "auth.json"));
+      expect(codexAccountFingerprint(escaped)).toBeNull();
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });

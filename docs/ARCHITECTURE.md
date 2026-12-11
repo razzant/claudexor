@@ -3989,15 +3989,22 @@ message, usage and custody are unchanged, and the engine neither retries nor
 discards the generation. Accepting it or creating another operation is the
 caller's choice. The same composition point records a
 `ModelSubstitutionObservation` in the daemon's in-memory
-`ModelSubstitutionLedger`: bounded, newest-wins per account and requested model,
+`AccountObservationLedger`: bounded (64 rows per kind), newest-wins per verified
+account fingerprint (falling back to profile id) and requested model,
 kept 30 minutes (observation retention, not a vendor reset time), never cleared
-by a later success, voided with the credential generation at the unusable
+by a later success, voided with the shared credential generation at the unusable
 ledger's call sites, and never recorded while a login of that harness holds its
-credential-mutation window (#363). While one is live, Auto selection for that
-model ranks the account after every other selectable account without a capability
-mark, oldest observation first, so a fully marked pool takes turns; it never excludes an account or
-exhausts a pool, and a pin or usable preferred account resolves first. Agent Runs
-do not pass it.
+credential-mutation window (#363). The same ledger holds pre-progress refusal
+observations (1 hour, cleared on matching service) and raw-model Auto provider
+overload/server-error observations (clamped vendor `retry-after` up to 15
+minutes, or 15 minutes when undated, cleared immediately on matching service).
+While an observation is live, Auto selection for that model ranks the account
+and any profile sharing its verified `accountFingerprint` after every other
+selectable account without a capability mark, oldest observation first, so a
+fully marked pool takes turns; it never excludes an account, never writes quota,
+and never exhausts a pool. A pin resolves first; a bound preferred account yields
+on live refusal or overload/server-error observations, not on substitution. Agent
+Runs do not pass substitutions.
 
 Catalog `provenance: "provider_http"` means the adapter read and validated a
 successful upstream HTTP catalog response at `observedAt`; reuse keeps that time.

@@ -1,9 +1,8 @@
 import type { AccountLastService, CredentialProfile } from "@claudexor/schema";
+import { AccountObservationLedger } from "./account-observation-ledger.js";
 import { CredentialGeneration } from "./credential-generation.js";
 import { CredentialUnusableLedger } from "./credential-unusable-ledger.js";
 import { ModelCapabilityLedger } from "./model-capability-ledger.js";
-import { ModelSubstitutionLedger } from "./model-substitution-ledger.js";
-import { PreProgressRefusalLedger } from "./pre-progress-refusal-ledger.js";
 import { AccountServiceStore, type ServiceProducer } from "./store/account-service.js";
 import type { EngineStore } from "./store/store.js";
 
@@ -60,8 +59,7 @@ export function createAccountEvidence(
   return {
     credentials,
     unusable: new CredentialUnusableLedger(undefined, undefined, credentials),
-    refusals: new PreProgressRefusalLedger(undefined, undefined, credentials),
-    substitutions: new ModelSubstitutionLedger(),
+    observations: new AccountObservationLedger(undefined, undefined, credentials),
     capabilities: new ModelCapabilityLedger(credentials),
     services,
     /** The owning store is closing: no outcome of an earlier run binds any more. */

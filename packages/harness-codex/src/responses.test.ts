@@ -584,6 +584,7 @@ describe("Codex native SSE outcomes", () => {
         httpStatus: 400,
         vendorCode: error.code,
         parameter: param,
+        failure: { cause: "context_overflow", scope: "request", generation: "not_started" },
       });
     }
     expect(providerProblem(400, { error }).context).not.toHaveProperty("parameter");
@@ -591,6 +592,11 @@ describe("Codex native SSE outcomes", () => {
     expect(unknownField.context.parameter).toBe("[redacted]");
     const lengthError = providerProblem(400, { error: { code: "context_length_exceeded" } });
     expect(lengthError.context.vendorCode).toBe("context_length_exceeded");
+    expect(lengthError.context.failure).toEqual({
+      cause: "context_overflow",
+      scope: "request",
+      generation: "not_started",
+    });
   });
 
   it.each(["tool_choice.type", "input[3].output[1].image_url", "input[4].summary[0].text"])(
@@ -607,17 +613,26 @@ describe("Codex native SSE outcomes", () => {
       httpStatus: 400,
       vendorCode: error.code,
       parameter: error.param,
+      failure: { cause: "bad_request", scope: "request", generation: "not_started" },
     });
   });
 
   it("maps only the HTTP backend's own usage code; the CLI's spelling stays generic", () => {
     expect(providerProblem(429, { error: { type: "usage_limit_reached" } })).toMatchObject({
       code: "subscription_window_exhausted",
-      context: { vendorCode: "usage_limit_reached" },
+      context: {
+        vendorCode: "usage_limit_reached",
+        failure: { cause: "quota", scope: "account", generation: "not_started" },
+      },
     });
     const cliSpelling = providerProblem(429, { error: { code: "usage_limit_exceeded" } });
     expect(cliSpelling).toMatchObject({ code: "rate_limited", retryable: true });
     expect(cliSpelling.context).not.toHaveProperty("vendorCode");
+    expect(cliSpelling.context.failure).toEqual({
+      cause: "rate_limit",
+      scope: "account",
+      generation: "not_started",
+    });
   });
 
   it("keeps a hidden type display-only and routing byte-for-byte", () => {
@@ -629,11 +644,16 @@ describe("Codex native SSE outcomes", () => {
     const quota = hidden(429, "usage_limit_reached");
     expect(quota.code).toBe("rate_limited");
     expect(quota.retryable).toBe(true);
-    expect(quota.context).toEqual({ httpStatus: 429, diagnosticVendorType: "usage_limit_reached" });
+    expect(quota.context).toEqual({
+      httpStatus: 429,
+      diagnosticVendorType: "usage_limit_reached",
+      failure: { cause: "rate_limit", scope: "account", generation: "not_started" },
+    });
     const capacity = hidden(429, "resource_unavailable");
     expect(capacity.context).toEqual({
       httpStatus: 429,
       diagnosticVendorType: "resource_unavailable",
+      failure: { cause: "rate_limit", scope: "account", generation: "not_started" },
     });
     const size = hidden(400, "context_length_exceeded");
     expect(size.code).toBe("invalid_request");
@@ -641,11 +661,16 @@ describe("Codex native SSE outcomes", () => {
     expect(size.context).toEqual({
       httpStatus: 400,
       diagnosticVendorType: "context_length_exceeded",
+      failure: { cause: "bad_request", scope: "request", generation: "not_started" },
     });
     // A known code keeps precedence: still only `vendorCode`, no second key.
     expect(
       providerProblem(503, { error: { code: "server_error", type: "server_overloaded" } }).context,
-    ).toEqual({ httpStatus: 503, vendorCode: "server_error" });
+    ).toEqual({
+      httpStatus: 503,
+      vendorCode: "server_error",
+      failure: { cause: "overload", scope: "unknown", generation: "unknown" },
+    });
     // Nothing recognized publishes nothing new, and unknown strings stay private.
     const unknown = providerProblem(400, {
       error: {
@@ -655,7 +680,11 @@ describe("Codex native SSE outcomes", () => {
         message: "private refusal",
       },
     });
-    expect(unknown.context).toEqual({ httpStatus: 400, parameter: "[redacted]" });
+    expect(unknown.context).toEqual({
+      httpStatus: 400,
+      parameter: "[redacted]",
+      failure: { cause: "bad_request", scope: "request", generation: "not_started" },
+    });
     expect(unknown.message).not.toContain("opaque_backend_code");
     expect(unknown.message).not.toContain("picnic_class");
     expect(unknown.message).not.toContain("private refusal");
@@ -672,12 +701,16 @@ describe("Codex native SSE outcomes", () => {
       reason: null,
       source: "fixture",
     };
-    // The documented Flex capacity refusal keeps its typed no-generation outcome.
-    const documented = providerProblem(429, { error: { code: "resource_unavailable" } });
-    expect(processingAdmissionProblem(documented, options, submitted)).toMatchObject({
+    // The documented Flex capacity refusal keeps its typed no-generation outcome and drops resetsAt.
+    const documented = providerProblem(429, {
+      error: { code: "resource_unavailable", resets_at: 1900000000 },
+    });
+    const flexCap = processingAdmissionProblem(documented, options, submitted);
+    expect(flexCap).toMatchObject({
       code: "processing_unavailable",
       context: { processingRefusal: "capacity", generationStarted: false },
     });
+    expect(flexCap.context).not.toHaveProperty("resetsAt");
     // The same class behind an unknown code rides only the display key: with no
     // `vendorCode` the classifier returns the problem itself, so the new key
     // cannot switch the Flex or tariff decision.
@@ -873,5 +906,130 @@ describe("Codex native SSE outcomes", () => {
     expect(providerProblem(429, { error: { type: "rate_limit_error" } }).code).toBe("rate_limited");
     expect(providerProblem(403, {}).code).toBe("provider_refused");
     expect(providerProblem(401, {}).code).toBe("auth_required");
+  });
+
+  it("parses SSE server_is_overloaded and nested error.headers retry-after without populating resetsAt", async () => {
+    const fixedNow = Date.parse("2026-12-10T18:00:00.000Z");
+    const wire = frame({
+      type: "error",
+      sequence_number: 3,
+      error: {
+        message: "Our servers are currently overloaded. Please try again later.",
+        type: "service_unavailable_error",
+        param: null,
+        code: "server_is_overloaded",
+        headers: { "retry-after": "364", "retry-after-ms": "364000" },
+      },
+    });
+    const result = await readResponsesStream(
+      stream(wire),
+      route,
+      false,
+      { typedRefusals: true },
+      () => fixedNow,
+    );
+    expect(result.outcome).toBe("failed");
+    expect(result.problem).toMatchObject({
+      code: "provider_failed",
+      context: {
+        vendorCode: "server_is_overloaded",
+        retryAfterMs: 364_000,
+        failure: {
+          cause: "overload",
+          scope: "unknown",
+          generation: "unknown",
+          retryAfterMs: 364_000,
+        },
+      },
+    });
+    expect(result.problem?.context).not.toHaveProperty("resetsAt");
+
+    // HTTP 503 with HTTP-date Retry-After computes retryAfterMs anchored to now without populating resetsAt.
+    const futureDate = new Date(fixedNow + 90_000).toUTCString();
+    const http503 = providerProblem(
+      503,
+      { error: { code: "server_is_overloaded" } },
+      new Headers({ "retry-after": futureDate }),
+      fixedNow,
+    );
+    expect(http503.context.retryAfterMs).toBe(90_000);
+    expect(http503.context).not.toHaveProperty("resetsAt");
+    expect(http503.context.failure).toEqual({
+      cause: "overload",
+      scope: "unknown",
+      generation: "unknown",
+      retryAfterMs: 90_000,
+    });
+
+    // Signed negative Retry-After must NEVER fall through to V8 Date.parse (year 2000).
+    for (const bad of ["-1", "-60"]) {
+      const negOverload = providerProblem(
+        503,
+        { error: { code: "server_is_overloaded", headers: { "retry-after": bad } } },
+        undefined,
+        fixedNow,
+      );
+      expect(negOverload.context).not.toHaveProperty("retryAfterMs");
+      expect(negOverload.context).not.toHaveProperty("resetsAt");
+      const neg429 = providerProblem(429, {}, new Headers({ "retry-after": bad }), fixedNow);
+      expect(neg429.context).not.toHaveProperty("retryAfterMs");
+      expect(neg429.context).not.toHaveProperty("resetsAt");
+    }
+
+    // 503 with contradictory usage_limit_reached or body resets_at stays overload, never quota/resetsAt.
+    const contradictory503 = providerProblem(
+      503,
+      { error: { code: "usage_limit_reached", resets_at: 1900000000 } },
+      new Headers({ "retry-after": "45" }),
+      fixedNow,
+    );
+    expect(contradictory503.code).toBe("provider_failed");
+    expect(contradictory503.context.failure).toMatchObject({
+      cause: "overload",
+      retryAfterMs: 45_000,
+    });
+    expect(contradictory503.context).not.toHaveProperty("resetsAt");
+
+    // 401 auth refresh preserves HTTP-date Retry-After as resetsAt; multi-day 429 preserves 7-day delay.
+    const authDate = new Date(fixedNow + 45_000).toUTCString();
+    const auth401 = providerProblem(401, {}, new Headers({ "retry-after": authDate }), fixedNow);
+    expect(auth401.context.resetsAt).toBe(new Date(fixedNow + 45_000).toISOString());
+    expect(auth401.context.retryAfterMs).toBe(45_000);
+    const weekly429 = providerProblem(
+      429,
+      { error: { code: "usage_limit_reached" } },
+      new Headers({ "retry-after": "604800" }),
+      fixedNow,
+    );
+    expect(weekly429.context.retryAfterMs).toBe(604_800_000);
+
+    // Generic 429 with opaque code + type=cyber_policy stays rate_limit (contentRefusalProblem owns inference).
+    const hiddenPolicy429 = providerProblem(
+      429,
+      { error: { code: "opaque_code", type: "cyber_policy" } },
+      new Headers({ "retry-after": "45" }),
+      fixedNow,
+    );
+    expect(hiddenPolicy429.code).toBe("rate_limited");
+    expect(hiddenPolicy429.context.failure).toMatchObject({
+      cause: "rate_limit",
+      retryAfterMs: 45_000,
+    });
+
+    // SSE output_text.delta before event:error marks generation="started".
+    const deltaThenErr =
+      frame({ type: "response.output_text.delta", delta: "hi" }) +
+      frame({ type: "error", error: { code: "server_error" } });
+    const startedErr = await readResponsesStream(
+      stream(deltaThenErr),
+      route,
+      false,
+      {},
+      () => fixedNow,
+    );
+    expect(startedErr.problem?.context.failure).toMatchObject({
+      cause: "server_error",
+      generation: "started",
+    });
   });
 });

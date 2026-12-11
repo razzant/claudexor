@@ -777,4 +777,44 @@ describe("AGY untouched windows after epoch-reset normalization (#819)", () => {
     });
     expect(explicitGemini[0]?.verdict).toEqual({ kind: "fresh_headroom", headroom: 1 });
   });
+
+  it("shares soft server observations across duplicate verified accountFingerprint aliases without exhausting the pool", () => {
+    const future = new Date(Date.now() + 600_000).toISOString();
+    const observed = new Date(Date.now() - 10_000).toISOString();
+    const codexRow = (id: string) => row(id, { harness_id: "codex" });
+    const ranked = rankAccountPool({
+      registry: [
+        codexRow("chatgptpro1_anton"),
+        codexRow("chatgptpro1_valentin"),
+        codexRow("gptpro8"),
+      ],
+      harnessId: "codex",
+      snapshots: [],
+      readyProfileIds: new Set(["chatgptpro1_anton", "chatgptpro1_valentin", "gptpro8"]),
+      headroomThreshold: 1,
+      model: "gpt-6.2-sol",
+      observations: [
+        {
+          kind: "server",
+          harness_id: "codex",
+          profile_id: "chatgptpro1_anton",
+          requested_model: "gpt-6.2-sol",
+          account_fingerprint: "02dc839732aa",
+          observed_at: observed,
+          expires_at: future,
+        },
+      ],
+      fingerprints: new Map([
+        ["chatgptpro1_anton", "02dc839732aa"],
+        ["chatgptpro1_valentin", "02dc839732aa"],
+        ["gptpro8", "fp-gptpro8"],
+      ]),
+    });
+    expect(ranked.map((c) => c.profile.profile_id)).toEqual([
+      "gptpro8",
+      "chatgptpro1_anton",
+      "chatgptpro1_valentin",
+    ]);
+    expect(ranked.every((c) => c.verdict.kind !== "exhausted")).toBe(true);
+  });
 });

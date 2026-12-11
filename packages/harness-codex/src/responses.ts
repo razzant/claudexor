@@ -16,6 +16,7 @@ import {
   responseRequestId,
   vendorErrorCode,
 } from "./response-diagnostics.js";
+import { classifyCodexFailure, parseCodexRetryAfter, withFailureFact } from "./response-failure.js";
 import { boundReached } from "./response-bounds.js";
 
 export const CODEX_CONTINUATION_FORMAT = "codex.responses.v1";
@@ -253,23 +254,28 @@ export function providerProblem(
   status: number | null,
   value: unknown,
   headers?: Headers,
+  nowMs: number = Date.now(),
 ): ControlProblem {
   const error = providerError(value);
   const codeText = text(error?.code);
-  const vendorType = vendorErrorCode(text(error?.type));
-  const vendorCode = vendorErrorCode(codeText ?? text(error?.type));
+  const typeText = text(error?.type);
+  const vendorType = vendorErrorCode(typeText);
+  const vendorCode = vendorErrorCode(codeText ?? typeText);
   // The backend's own usage refusal is `usage_limit_reached`; the CLI renames it
   // `usage_limit_exceeded` only on its rollout/app-server path (retry-signals.ts),
   // so that name is no code of this vocabulary and stays generic here.
+  // An HTTP 5xx is always a server failure/overload, never a spent quota window.
+  const serverStatus = status !== null && status >= 500;
   const quota =
-    vendorCode === "usage_limit_reached" ||
-    vendorCode === "quota_exceeded" ||
-    vendorCode === "insufficient_quota";
+    !serverStatus &&
+    (vendorCode === "usage_limit_reached" ||
+      vendorCode === "quota_exceeded" ||
+      vendorCode === "insufficient_quota");
   const code = quota
     ? "subscription_window_exhausted"
-    : vendorCode === "unsupported_parameter"
+    : !serverStatus && vendorCode === "unsupported_parameter"
       ? "unsupported_parameter"
-      : vendorCode === "model_not_found"
+      : !serverStatus && vendorCode === "model_not_found"
         ? "model_unavailable"
         : status === 401
           ? "auth_required"
@@ -290,13 +296,22 @@ export function providerProblem(
   if (typeof error?.param === "string") context.parameter = responseParameter(error.param);
   const requestId = responseRequestId(headers);
   if (requestId) context.requestId = requestId;
-  const retry = headers?.get("retry-after");
-  if (retry && /^\d+(?:\.\d+)?$/.test(retry)) context.retryAfterMs = Number(retry) * 1000;
-  else if (retry && Number.isFinite(Date.parse(retry)))
-    context.resetsAt = new Date(retry).toISOString();
+  const { retryAfterMs, retryDateIso } = parseCodexRetryAfter(headers, error, nowMs);
+  const failure = classifyCodexFailure({
+    status,
+    codeText,
+    typeText,
+    problemCode: code,
+    retryAfterMs,
+  });
+  const isServerCause =
+    serverStatus || failure.cause === "overload" || failure.cause === "server_error";
+  if (retryAfterMs !== undefined) context.retryAfterMs = retryAfterMs;
+  if (retryDateIso && !isServerCause) context.resetsAt = retryDateIso;
   const reset = counter(error?.resets_at);
-  if (reset !== null && Number.isFinite(new Date(reset * 1000).getTime()))
+  if (!isServerCause && reset !== null && Number.isFinite(new Date(reset * 1000).getTime()))
     context.resetsAt = new Date(reset * 1000).toISOString();
+  context.failure = failure;
   return new CodexModelError(
     code,
     status === null
@@ -323,7 +338,12 @@ export function contentRefusalProblem(
     ...(options.typedRefusals
       ? { code: "provider_content_refused", message: "Codex declined the content of this request." }
       : {}),
-    context: { ...problem.context, vendorCode },
+    context: {
+      ...problem.context,
+      vendorCode,
+      // MODEL_CAPABILITY_ROUTING: content refusals keep generation unknown.
+      failure: { cause: "content_refusal", scope: "request", generation: "unknown" },
+    },
     retryable: false,
   };
 }
@@ -393,6 +413,7 @@ export async function readResponsesStream(
   selected: ModelRoute,
   captureFailureEvidence = false,
   refusals: RefusalOptions = {},
+  now: () => number = Date.now,
 ): Promise<ModelCallResult> {
   const result = emptyModelResult({ ...selected, model: null });
   const capture = new ResponseFailureCapture(captureFailureEvidence);
@@ -403,6 +424,7 @@ export async function readResponsesStream(
     result.problem = new CodexModelError(
       "transport_unknown",
       "Codex returned no response stream.",
+      { failure: { cause: "transport_unknown", scope: "unknown", generation: "unknown" } },
     ).problem;
     return capture.finish(result);
   }
@@ -411,10 +433,19 @@ export async function readResponsesStream(
   let buffer = "";
   let data: string[] = [];
   let terminal = false;
+  let sawOutput = false;
   const done = new Map<number, Record<string, unknown>>();
-  const failedProblem = (value: unknown) => {
-    const problem = providerProblem(null, value);
-    return contentRefusalProblem(problem, value, refusals) ?? problem;
+  const failedProblem = (value: unknown, started = false) => {
+    const base = providerProblem(null, value, response.headers, now());
+    const problem = contentRefusalProblem(base, value, refusals) ?? base;
+    if (!started || record(problem.context.failure)?.cause === "content_refusal") return problem;
+    const prev = record(problem.context.failure);
+    return prev
+      ? withFailureFact(problem, {
+          ...(prev as unknown as Parameters<typeof withFailureFact>[1]),
+          generation: "started",
+        })
+      : problem;
   };
   const consume = () => {
     if (!data.length || terminal) {
@@ -429,14 +460,25 @@ export async function readResponsesStream(
     capture.stage = "event";
     if (!event) throw new Error("invalid SSE object");
     capture.event(event.type);
+    if (
+      (event.type === "response.output_text.delta" ||
+        event.type === "response.refusal.delta" ||
+        event.type === "response.function_call_arguments.delta" ||
+        event.type === "response.reasoning_summary_text.delta") &&
+      typeof event.delta === "string" &&
+      event.delta.length > 0
+    ) {
+      sawOutput = true;
+    }
     if (event.type === "response.output_item.done") {
       const item = record(event.item),
         index = counter(event.output_index);
       if (!item || index === null) throw new Error("invalid output item");
       done.set(index, item);
+      sawOutput = true;
     }
     if (event.type === "error") {
-      result.problem = failedProblem(event);
+      result.problem = failedProblem(event, sawOutput);
       result.outcome = "failed";
       capture.terminalStatus = "failed";
       terminal = true;
@@ -466,7 +508,11 @@ export async function readResponsesStream(
     terminal = true;
     capture.terminalStatus = result.outcome;
     if (result.outcome === "failed") {
-      result.problem = failedProblem(final);
+      const started =
+        sawOutput ||
+        (result.usage.output_tokens ?? 0) > 0 ||
+        (result.usage.reasoning_tokens ?? 0) > 0;
+      result.problem = failedProblem(final, started);
       return;
     }
     capture.stage = "message";
@@ -524,6 +570,7 @@ export async function readResponsesStream(
       result.problem = new CodexModelError(
         "transport_unknown",
         "Codex stream ended without a terminal response.",
+        { failure: { cause: "transport_unknown", scope: "unknown", generation: "unknown" } },
       ).problem;
     }
   } catch (error) {
@@ -534,6 +581,9 @@ export async function readResponsesStream(
       terminal
         ? "Codex returned a terminal response whose message could not be used."
         : `Codex response stream was interrupted or malformed.${boundReached(error)}`,
+      terminal
+        ? {}
+        : { failure: { cause: "transport_unknown", scope: "unknown", generation: "unknown" } },
     ).problem;
   } finally {
     await reader.cancel().catch(() => {});

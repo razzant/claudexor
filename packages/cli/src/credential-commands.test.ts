@@ -649,9 +649,10 @@ describe("claudexor accounts snapshot (read-only agent doorway)", () => {
       stdout += String(chunk);
       return true;
     }) as never);
-    const evidence = { refusals: [], lastService: [] };
+    const evidence = { refusals: [], lastService: [], overloads: [], duplicateIdentities: [] };
     const get = vi.fn(async (path: string) =>
-      path === "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true"
+      path ===
+      "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true"
         ? evidence
         : snapshot,
     );
@@ -666,7 +667,7 @@ describe("claudexor accounts snapshot (read-only agent doorway)", () => {
     // Two reads, no probe or mutation: the snapshot and the additive evidence.
     expect(get.mock.calls.map(([path]) => path)).toEqual([
       "/credential-profiles?snapshot=true",
-      "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true",
+      "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true",
     ]);
     expect(JSON.parse(stdout)).toMatchObject({
       quotaEventCursor: "q-1",
@@ -693,8 +694,8 @@ describe("claudexor accounts snapshot (read-only agent doorway)", () => {
     const code = await accountsCommandWithDeps(parseArgs(["accounts"]), false, {
       daemonGet: async (path: string) =>
         path ===
-        "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true"
-          ? { refusals: [], lastService: [] }
+        "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true"
+          ? { refusals: [], lastService: [], overloads: [], duplicateIdentities: [] }
           : {
               ...snapshot,
               quota: {

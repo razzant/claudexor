@@ -28,6 +28,7 @@ import type {
   PreProgressRefusalObservation,
 } from "@claudexor/schema";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
+import type { SoftObservationRecord } from "./account-observations-ordering.js";
 import {
   reactiveRotationEvidence,
   rotationRetryEligible,
@@ -56,12 +57,47 @@ export interface AccountServiceMemory {
 /** The orchestrator's view of the daemon-owned bounded ledger. */
 export interface PreProgressRefusalMemory {
   live(): readonly PreProgressRefusalObservation[];
+  /** Unified non-substitution soft observations (refusals + server failures) for next_up parity. */
+  observations?: () => readonly SoftObservationRecord[];
+  /** Known profile_id -> verified full accountFingerprint map for alias sharing. */
+  fingerprints?: (harnessId: string) => ReadonlyMap<string, string>;
+  /** Bind one attempt's generation and sequence order before spawning. */
+  bind?: (harnessId: string, profileId: string) => unknown;
   /** Moves when a credential change voids the account's verdicts. */
   generation(harnessId: string, profileId: string): number;
-  record(value: Omit<PreProgressRefusalObservation, "observed_at" | "expires_at">): void;
-  clear(harnessId: string, profileId: string, requestedModel: string | null): void;
+  record(
+    value: Omit<PreProgressRefusalObservation, "observed_at" | "expires_at">,
+    binding?: unknown,
+  ): void;
+  clear(
+    harnessId: string,
+    profileId: string,
+    requestedModel: string | null,
+    binding?: unknown,
+  ): void;
   /** Durable last-served facts; absent = nothing durable (library embedders). */
   services?: AccountServiceMemory | null;
+}
+
+/** Extract pool-ranking evidence from a refusal memory so Agent/Ask/Reviewer admission
+ * reads the exact same refusal, server-overload and alias facts as `next_up`. */
+export function preProgressPoolEvidence(
+  memory: PreProgressRefusalMemory | undefined,
+  harnessId: string,
+): {
+  observations?: readonly SoftObservationRecord[];
+  fingerprints?: ReadonlyMap<string, string>;
+  refusals?: readonly PreProgressRefusalObservation[];
+  lastService?: AccountServiceMemory | null;
+} {
+  if (!memory) return {};
+  return memory.observations
+    ? {
+        observations: memory.observations(),
+        fingerprints: memory.fingerprints?.(harnessId),
+        lastService: memory.services,
+      }
+    : { refusals: memory.live(), lastService: memory.services };
 }
 
 /** One try's outcome sink, bound before its session spawns. */
@@ -132,6 +168,7 @@ export function preProgressRefusalSubject(
   if (!memory || !profile || profile.credential_kind === "api_key") return null;
   const requestedModel = spec.model_hint ?? null;
   const generation = memory.generation(harnessId, profile.profile_id);
+  const binding = memory.bind?.(harnessId, profile.profile_id);
   const unchanged = () => memory.generation(harnessId, profile.profile_id) === generation;
   const services = producer ? (memory.services ?? null) : null;
   let served = false;
@@ -163,40 +200,22 @@ export function preProgressRefusalSubject(
     },
     note: () => {
       if (!unchanged()) return;
-      memory.record({
-        harness_id: harnessId,
-        profile_id: profile.profile_id,
-        requested_model: requestedModel,
-      });
+      memory.record(
+        {
+          harness_id: harnessId,
+          profile_id: profile.profile_id,
+          requested_model: requestedModel,
+        },
+        binding,
+      );
     },
     // Agent progress, or an error-free try that delivered, proves the account
     // served this request; a cancelled or empty try proves nothing.
     noteServed: (markers, delivered) => {
       if (foreign || !unchanged() || !(markers.sawAgentProgress || delivered)) return;
-      memory.clear(harnessId, profile.profile_id, requestedModel);
+      memory.clear(harnessId, profile.profile_id, requestedModel, binding);
       serve();
     },
     current: unchanged,
   };
-}
-
-/**
- * The latest live mark per account for this harness and requested model — the
- * instant the pool orders a demoted row by (oldest mark first).
- */
-export function liveRefusalMarks(
-  refusals: readonly PreProgressRefusalObservation[],
-  harnessId: string,
-  model: string | null | undefined,
-  now: number,
-): Map<string, number> {
-  const marks = new Map<string, number>();
-  for (const obs of refusals) {
-    if (obs.harness_id !== harnessId || obs.requested_model !== (model ?? null)) continue;
-    const observed = Date.parse(obs.observed_at);
-    const expires = Date.parse(obs.expires_at);
-    if (!Number.isFinite(observed) || !Number.isFinite(expires) || expires <= now) continue;
-    marks.set(obs.profile_id, Math.max(observed, marks.get(obs.profile_id) ?? observed));
-  }
-  return marks;
 }
