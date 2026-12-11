@@ -6,7 +6,13 @@ import { ArtifactStore } from "@claudexor/artifact-store";
 import { EventLog, readRunEvents } from "@claudexor/event-log";
 import { RunFailure } from "@claudexor/schema";
 import { orderedAppender } from "@claudexor/util";
-import { cancelledResult, failTerminally, writeFailure } from "./runTerminalResults.js";
+import {
+  MEDIA_DELIVERY_WARNING,
+  cancelledResult,
+  failTerminally,
+  writeCancelledMediaFailure,
+  writeFailure,
+} from "./runTerminalResults.js";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -54,6 +60,81 @@ describe("writeFailure vendorFailure", () => {
     expect(failure.vendorFailure?.message).not.toContain(token);
     expect(failure.vendorFailure?.message).toContain("[redacted]");
     expect(failure.vendorFailure?.source).toBe("codex_rollout");
+  });
+});
+
+describe("writeCancelledMediaFailure relabels the record its caller already read", () => {
+  it("uses the passed record, honours a known null absence, and reads the file only when omitted", () => {
+    const root = mkdtempSync(join(tmpdir(), "claudexor-cancel-media-"));
+    dirs.push(root);
+    const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
+    const paths = store.createRun("run-1");
+    const stage = () =>
+      writeFailure(store, paths, {
+        phase: "capture",
+        category: "harness_error",
+        safeMessage: "capture refused",
+        harnessId: "claude",
+        attemptId: "a01",
+        rawDetailRef: "final/raw-detail.md",
+        logRefs: ["events.jsonl"],
+        eventRefs: ["harness.event#9"],
+        runDir: paths.root,
+        captureFailure: { code: "capture_read_failed", message: "workspace file refused" },
+        nextActions: ["Open diagnostics"],
+      });
+    const statement = { summary: `run cancelled\n\n${MEDIA_DELIVERY_WARNING}`, poolAttempts: [] };
+    const mediaRefusal = {
+      kind: "delivery_unknown",
+      source: "raw_api_post",
+      reason: "http_status",
+      http_status: 502,
+    } as const;
+
+    // A caller that read the record, then the file changed under it: the
+    // relabel keeps what the caller read — a second read of the now-replaced
+    // file would drop the capture details and references the first kept.
+    stage();
+    const prepared = RunFailure.parse(store.readYaml(join(paths.finalDir, "failure.yaml")));
+    store.writeYaml(join(paths.finalDir, "failure.yaml"), { replaced: "a later writer" });
+    expect(writeCancelledMediaFailure(store, paths, statement, mediaRefusal, prepared)).toBe(
+      "capture",
+    );
+    const relabelled = RunFailure.parse(store.readYaml(join(paths.finalDir, "failure.yaml")));
+    expect(relabelled).toMatchObject({
+      phase: "capture",
+      category: "cancelled",
+      code: "delivery_unknown",
+      requestRefusal: mediaRefusal,
+      harnessId: "claude",
+      attemptId: "a01",
+      attemptIsAuthor: true,
+      rawDetailRef: "final/raw-detail.md",
+      logRefs: ["events.jsonl"],
+      eventRefs: ["harness.event#9"],
+      captureFailure: { code: "capture_read_failed", message: "workspace file refused" },
+    });
+    expect(relabelled.safeMessage).toContain("may have been processed and billed");
+    expect(relabelled.nextActions).toContain("Open diagnostics");
+
+    // A known absence (null) does not reread: even the staged record on disk
+    // cannot resurrect capture facts the caller never saw.
+    stage();
+    expect(writeCancelledMediaFailure(store, paths, statement, mediaRefusal, null)).toBe("harness");
+    expect(
+      RunFailure.parse(store.readYaml(join(paths.finalDir, "failure.yaml"))).captureFailure,
+    ).toBeUndefined();
+
+    // A caller without a record omits the argument: the one read happens
+    // here, and the capture facts and references survive as before.
+    stage();
+    expect(writeCancelledMediaFailure(store, paths, statement, mediaRefusal)).toBe("capture");
+    expect(RunFailure.parse(store.readYaml(join(paths.finalDir, "failure.yaml")))).toMatchObject({
+      phase: "capture",
+      category: "cancelled",
+      captureFailure: { code: "capture_read_failed" },
+      rawDetailRef: "final/raw-detail.md",
+    });
   });
 });
 

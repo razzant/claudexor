@@ -429,7 +429,11 @@ explicit trusted `full`; no access rewrite hides that difference.
 
 Control API read projections keep the released run and thread shapes unless the
 client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
-Opted-in readers get the enriched route and inconclusive-readiness facts.
+Opted-in readers get the enriched route and inconclusive-readiness facts. Likewise
+`delivery_unknown` and `provider_refused` reach run, thread-history and
+route-health reads as failure codes and request-refusal kinds only with
+`X-Claudexor-Failure-Codes: 1`; other readers get such a failure with
+`code: null` and no refusal, which 6.6.4 strict readers decode.
 
 Every routed spawn passes the per-spawn gate, which records, just before it
 dispatches the adapter, what the engine prepared for that route
@@ -590,9 +594,11 @@ refuse with 400 `harness_unavailable`, including an empty Auto candidate pool.
 Every explicit-pool lane must accept each mandatory attachment; Auto may drop
 incompatible lanes. A model's catalog input modalities never join this harness
 admission, as for the model-operation catalogs below (#435): a raw-api request
-sends an attached image unchanged, and when a successful catalog lists the
-selected model's modalities without `image` the run says so once and the
-provider decides; missing, empty or malformed metadata is unknown and says
+sends an attached image, and on the OpenRouter instance's media wire a video
+(`video_url`), audio (`input_audio`) or PDF (`file`, parser pinned to `native`)
+unchanged; when a successful catalog lists the selected model's modalities
+without the matching `image`, `video`, `audio` or `file` the run says so once and
+the provider decides; missing, empty or malformed metadata is unknown and says
 nothing. That catalog is the per-spawn gate's own read when it made one (an
 explicit model or a raw packet); its failure stays unknown and nothing reads
 the catalog again. Remaining lanes with ambiguous platform bindings refuse with
@@ -2728,8 +2734,10 @@ only the daemon owns user-level trust files and the selected managed-secret back
 Creates a run directory, writes a `TaskContract`, runs one adapter with
 `intent: explain`, `access: readonly`, writes `final/answer.md`,
 `final/summary.md`, and a `report` WorkProduct. There is no patch/apply control.
-Ask may run with scope `none`: the macOS app with no project selected, or MCP
-`claudexor_ask` with `noProject: true`. The harness cwd is an empty synthetic directory at `~/.cache/claudexor/no-project`, while artifacts live
+Ask may run with scope `none`: the macOS app with no project selected, MCP
+`claudexor_ask` with `noProject: true`, or `claudexor ask --no-project` (refused
+outside Ask and beside `--thread`/`--resume`, whose turns keep their thread's
+scope and never register the invoking directory). The harness cwd is an empty synthetic directory at `~/.cache/claudexor/no-project`, while artifacts live
 in the user-level store `~/.claudexor/v3/runs/<run_id>/`. If routing or the harness
 fails, the run still writes inspectable failure artifacts
 (`context/context_error.md`, `final/failure.yaml`, `final/summary.md`) and emits
@@ -3164,7 +3172,8 @@ reading again: the window of the requested model's row (a
 declared routing variant resolves to its listed row), an output allowance (the row's `max_output_tokens`, else
 16 384 tokens, never more than half the window; no `max_tokens` is sent), and the
 framing outside the packet (instructions, user text, patch protocol, attachments
-as sent, about 1 600 tokens per image). With a known window the whole rendered
+as sent, about 1 600 tokens per image; native video, audio and PDF are
+provider-priced by duration or pages, left out and disclosed). With a known window the whole rendered
 request is sized to it: optional files are dropped deterministically from the end
 of path order and listed in `omissions`, and mandatory content that still cannot
 fit refuses before any POST (`raw_context_exceeds_window`, naming the files,
@@ -4567,8 +4576,8 @@ not retry automatically.
   work. A best-of-N race runs candidates in isolated envelopes and auto-applies
   the winner to the execution tree. When a turn runs on a lane that has not seen
   the whole conversation (a lane switch or an A→B→A gap), the engine hydrates it
-  with a bounded continuation packet delivered as `context/THREAD.md` and
-  discloses it via a typed `session.continuity` event + a `continuity` field on
+  with a bounded continuation packet delivered as `context/THREAD.md` (its text
+  inline in the prompt on a lane that opens no files) and discloses it via a typed `session.continuity` event + a `continuity` field on
   the turn record (INV-137); a plain in-lane turn resumes natively with no
   packet. Unread HEAD and dirty-file counts stay unknown in the packet's workspace
   anchor, not unborn or zero. Each earlier turn carries its `final/answer.md`.
@@ -4605,8 +4614,12 @@ not retry automatically.
   cut, names the file holding it whole, so the delta is never lost. That line
   also follows a summary that covers the turn, since generated or cached prose
   may omit the output and never names its file; the disclosure's
-  `summarized` flag is set either way. A prior turn's output is read only for
-  the turns the packet carries. A `planRunId` body field implements an approved
+  `summarized` flag is set either way. One-line entries keep the newest within
+  8 KiB and count the older ones as omitted. The copy a prompt carries inline
+  holds the lines that follow a summary to the same bound, counting the omitted
+  ones as turns without a final answer, and cuts a cached summary at 8 KiB;
+  `THREAD.md` keeps every such line and the whole summary. A prior turn's output
+  is read only for the turns the packet carries. A `planRunId` body field implements an approved
   plan from an earlier turn: Implement freezes that plan (sha256 recorded on the
   turn) and delivers it to the executor as a server-owned file reference, so the
   agent runs against the frozen plan rather than a bare prompt. `POST /v2/threads/:id/apply` delivers an isolated thread's accumulated
@@ -8976,7 +8989,20 @@ run as `harness_error` and stops the same
 paths and the in-run continuation, after progress too. Any other value, a
 missing field, an unreadable record, the same words in model output, or a
 warning a session continued past is no refusal; the vendor's failure words stay
-opaque evidence and the record does not establish the failure's cause. `capability_profile.input_limits` declares the
+opaque evidence and the record does not establish the failure's cause. A raw API
+POST carrying native media that got no usable answer is the `delivery_unknown`
+request refusal (`source: raw_api_post`, `reason` `timeout`, `aborted`,
+`network`, `unreadable_response`, `http_status` or `provider_error`): the
+provider may have billed it, so it stops the same paths. A Stop or run deadline
+retains its cancellation reason and the media warning when dispatch was attempted,
+also when it lands after that result was recorded. A raw API answer that is the
+provider's explicit refusal of a patch request is the `provider_refused` request
+refusal (`source: raw_api_answer`, `cause` `explicit_refusal` or
+`content_filter`): it fails as `harness_error`, stops the same paths, and keeps
+its words in `final/retained-output.md` and its usage; an Ask keeps the refusal
+as its answer.
+See [native attachment behavior](INTEGRATIONS.md#document-ingress-and-resource-references).
+`capability_profile.input_limits` declares the
 verified native turn-text bound only on the observed CLI version. The catalog's
 `inputLimits` entry's `askPromptBudget` subtracts shared thread-pointer framing for ordinary
 ASK initial attempts (`prompt-framing.ts`), including thread turns. Other shapes

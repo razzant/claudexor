@@ -64,16 +64,19 @@ describe("operation catalog wording (QA-039 / QA-049)", () => {
     expect(remove?.summary.toLowerCase()).toMatch(/409|refused/);
   });
 
-  it("advertises the fixed-window route-health read as a global parameterless fact", () => {
+  it("advertises the fixed-window route-health read as a global fact without query parameters", () => {
     const health = op("GET", "/v2/daemon/route-health");
     expect(health).toMatchObject({
       mutability: "read_only",
       requestSchema: null,
       responseSchema: "ControlRouteHealth",
       applicability: "global",
-      parameters: [],
       idempotency: "natural",
     });
+    // Its only parameter is the reader's failure-code vocabulary, never a window.
+    expect(health?.parameters.map((p) => [p.location, p.name])).toEqual([
+      ["header", "x-claudexor-failure-codes"],
+    ]);
     expect(health?.summary).toContain("seven days");
     expect(health?.summary.toLowerCase()).not.toMatch(/threshold.*(alarm|alert)|alarm/);
   });

@@ -41,6 +41,7 @@ public final class GatewayClient: Sendable {
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Capabilities") // run-deadline/1 facts; else the earlier shape
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Route-Receipt")
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Quota-Sources")
+            req.setValue("1", forHTTPHeaderField: "X-Claudexor-Failure-Codes") // post-6.6.4 failure codes; else code null
         }
         if method == "POST" { req.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key") }
         if let timeout { req.timeoutInterval = timeout }

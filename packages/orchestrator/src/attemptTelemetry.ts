@@ -242,9 +242,11 @@ export function browserUnused(t: AttemptTelemetry): boolean {
   return t.browser.requested && !t.browser.attempted && t.web.satisfied;
 }
 
-/** Observe typed evidence; on Stop drain only the adapter's context receipt. */
+/** On Stop retain context diagnostics and unknown delivery, never accept drained output. */
 export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, stopped = false) {
   if (ev.native_context_window) t.nativeContextWindow = ev.native_context_window;
+  if (stopped && ev.type === "error" && ev.request_refusal?.kind === "delivery_unknown")
+    t.requestRefusal = ev.request_refusal;
   if (stopped) return;
   if (ev.type === "error" && ev.request_refusal) t.requestRefusal = ev.request_refusal;
   observeProcessing(t, ev);

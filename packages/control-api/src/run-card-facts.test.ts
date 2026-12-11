@@ -1,7 +1,15 @@
 /** run-deadline/1: a queued run its deadline ended keeps its typed reason on the run read. */
 import { describe, expect, it } from "vitest";
-import { makeOutcomeFacts } from "@claudexor/schema";
+import {
+  makeOutcomeFacts,
+  RunFailure,
+  threadHistoryForReader,
+  type ControlRouteHealth,
+  type ThreadHistoryPage,
+} from "@claudexor/schema";
+import { released664Reader } from "../../schema/fixtures/released-6.6.4.js";
 import { releasedRunReader } from "../../schema/fixtures/run-results-6.2.0.js";
+import { routeHealthForReader } from "./route-health.js";
 import {
   detailForReader,
   legacyRunOutcomeFacts,
@@ -113,6 +121,89 @@ describe("run-deadline/1 facts for this answer's reader", () => {
   });
 });
 
+describe.each([
+  {
+    code: "delivery_unknown" as const,
+    requestRefusal: { kind: "delivery_unknown", source: "raw_api_post", reason: "aborted" },
+  },
+  {
+    code: "provider_refused" as const,
+    requestRefusal: { kind: "provider_refused", source: "raw_api_answer", cause: "content_filter" },
+  },
+])("a $code failure for this answer's reader", ({ code, requestRefusal }) => {
+  const failure = RunFailure.parse({
+    phase: "executing",
+    category: "harness_error",
+    code,
+    requestRefusal,
+    safeMessage: "the provider did not give the requested answer",
+    nextActions: ["Read the retained output before running it again"],
+  });
+  const released = { ...failure, code: null };
+  delete (released as Partial<RunFailure>).requestRefusal;
+  const record: DaemonRunRecord = {
+    id: "job-9",
+    state: "failed",
+    params: { prompt: "fixture" },
+    error: "boom",
+  };
+  const base = detailFor(record, []);
+  const detail = { ...base, summary: { ...base.summary, failure } };
+
+  it("keeps the code and refusal for a reader that opted in", () => {
+    expect(detailForReader(detail, true, true, true)).toBe(detail);
+    const page = { header: {}, turns: [{ id: "t", run: { mode: "ask", failure } }] };
+    const history = threadHistoryForReader(page as unknown as ThreadHistoryPage, {
+      routeReceipt: true,
+      readsDeadline: true,
+      readsFailureCodes: true,
+    });
+    expect(history.turns[0]!.run?.failure).toEqual(failure);
+  });
+
+  it("answers a released reader its category, message and next actions without them", () => {
+    const as664 = detailForReader(detail, true, true);
+    expect(as664.summary.failure).toEqual(released);
+    expect(released664Reader("RunFailure")(as664.summary.failure)).toBe(true);
+    expect(released664Reader("RunFailure")(failure)).toBe(false);
+    const as620 = detailForReader(detail, false);
+    expect(releasedRunReader("ControlRunDetail")(JSON.parse(JSON.stringify(as620)))).toBe(true);
+    const page = { header: {}, turns: [{ id: "t", run: { mode: "ask", failure } }] };
+    const history = threadHistoryForReader(page as unknown as ThreadHistoryPage, {
+      routeReceipt: true,
+      readsDeadline: true,
+    });
+    expect(history.turns[0]!.run?.failure).toEqual(released);
+  });
+
+  it("reads a route health group of that code as code null for a released doctor", () => {
+    const route = {
+      harnessId: "openrouter",
+      access: "readonly",
+      runs: 1,
+      succeeded: 0,
+      failed: 1,
+      cancelled: 0,
+      other: 0,
+      topFailures: [{ category: "harness_error", code, message: "m", count: 1 }],
+    };
+    const health = {
+      windowDays: 7,
+      from: "2026-12-01T00:00:00.000Z",
+      generatedAt: "2026-12-08T00:00:00.000Z",
+      scannedRuns: 1,
+      complete: true,
+      incompleteReason: null,
+      routes: [route],
+    } as ControlRouteHealth;
+    expect(routeHealthForReader(health, true)).toBe(health);
+    const earlier = routeHealthForReader(health, false);
+    expect(earlier.routes[0]!.topFailures[0]!.code).toBeNull();
+    expect(released664Reader("ControlRouteHealth")(earlier)).toBe(true);
+    expect(released664Reader("ControlRouteHealth")(health)).toBe(false);
+  });
+});
+
 describe("Vary names only the headers that change each read", () => {
   const vary = (method: string, path: string) => {
     const headers: Record<string, string> = {};
@@ -121,8 +212,10 @@ describe("Vary names only the headers that change each read", () => {
   };
 
   it("run reads vary on the route receipt; thread detail, which has no route, does not", () => {
-    expect(vary("GET", "/runs")).toBe("x-claudexor-capabilities, x-claudexor-route-receipt");
-    expect(vary("GET", "/runs/run-1")).toBe("x-claudexor-capabilities, x-claudexor-route-receipt");
+    const runReads =
+      "x-claudexor-capabilities, x-claudexor-route-receipt, x-claudexor-failure-codes";
+    expect(vary("GET", "/runs")).toBe(runReads);
+    expect(vary("GET", "/runs/run-1")).toBe(runReads);
     expect(vary("GET", "/threads/thread-1")).toBe("x-claudexor-capabilities");
     expect(vary("POST", "/runs")).toBeUndefined();
   });

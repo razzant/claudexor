@@ -54,9 +54,39 @@ export const HarnessRequestRefusal = z
         .nullable()
         .describe("The vendor's own error id from the same record, verbatim; null when absent."),
     }),
+    z.object({
+      kind: z.literal("delivery_unknown"),
+      source: z.literal("raw_api_post"),
+      reason: z
+        .enum([
+          "timeout",
+          "aborted",
+          "network",
+          "unreadable_response",
+          "http_status",
+          "provider_error",
+        ])
+        .describe(
+          "How the attempted POST ended without a usable answer: a timeout, a cancellation by the engine (inactivity watchdog, deadline; a Stop keeps its stopped outcome), a dropped connection, an unreadable answer or one without a choice, a gateway timeout/server error status, or a provider error inside an HTTP 200 answer.",
+        ),
+      http_status: z
+        .number()
+        .int()
+        .optional()
+        .describe("The HTTP status when `reason` is `http_status`."),
+    }),
+    z.object({
+      kind: z.literal("provider_refused"),
+      source: z.literal("raw_api_answer"),
+      cause: z
+        .enum(["explicit_refusal", "content_filter"])
+        .describe(
+          "How the answer declined: an explicit refusal field or part, or the provider's `content_filter` finish. Provider text is never copied here.",
+        ),
+    }),
   ])
   .describe(
-    "Vendor-attested request refusal that stops retries and account rotation on its harness; input, executable and credential-source causes and an explicit vendor not-retryable verdict carry their own evidence.",
+    "Request refusal that stops retries and account rotation on its harness: vendor-attested input, executable and credential-source causes and an explicit vendor not-retryable verdict, a raw API request carrying native media whose POST was attempted and may have reached the provider without a usable answer (it may have been processed and billed), or a raw API answer that is the provider's explicit refusal instead of the requested patch (its words are the attempt's final message and its usage is kept), each with its own evidence.",
   );
 export type HarnessRequestRefusal = z.infer<typeof HarnessRequestRefusal>;
 

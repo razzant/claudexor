@@ -14,9 +14,12 @@ extension ThreadsScreen {
         model.effectiveEligiblePool.isEmpty ? .auto : .explicit
     }
 
+    /// The selected lanes, then the manual-only lanes outside the selection,
+    /// which admission only names as the choice that would take the files.
     var composerAttachmentLanes: [ComposerAttachmentLane] {
         let poolMode = composerAttachmentPoolMode
-        return effectiveIncludedFamilies.compactMap { family in
+        let included = effectiveIncludedFamilies
+        let selected = included.compactMap { family in
             ComposerAttachmentAdmission.projectLane(
                 id: family.rawValue,
                 inputs: model.harnessInfo(for: family)?.attachmentInputs,
@@ -24,6 +27,17 @@ extension ThreadsScreen {
                 poolMode: poolMode
             )
         }
+        let manual = poolEntries.filter { $0.lane.isManualOnly && !included.contains($0.family) }.map {
+            ComposerAttachmentLane(
+                id: $0.family.rawValue,
+                inputs: model.harnessInfo(for: $0.family)?.attachmentInputs ?? [],
+                manualOnly: true)
+        }
+        return selected + manual
+    }
+
+    private var composerSelectedAttachmentLanes: [ComposerAttachmentLane] {
+        composerAttachmentLanes.filter { !$0.manualOnly }
     }
 
     var composerAttachmentDescriptors: [ComposerAttachmentDescriptor] {
@@ -50,10 +64,11 @@ extension ThreadsScreen {
     /// has at least one finite input declaration (Auto) or every explicit lane
     /// has one. Exact MIME/size/count admission runs after staging.
     var fileAttachmentsAllowed: Bool {
-        guard !composerAttachmentLanes.isEmpty else { return false }
+        let lanes = composerSelectedAttachmentLanes
+        guard !lanes.isEmpty else { return false }
         switch composerAttachmentPoolMode {
-        case .auto: return composerAttachmentLanes.contains { !$0.inputs.isEmpty }
-        case .explicit: return composerAttachmentLanes.allSatisfy { !$0.inputs.isEmpty }
+        case .auto: return lanes.contains { !$0.inputs.isEmpty }
+        case .explicit: return lanes.allSatisfy { !$0.inputs.isEmpty }
         }
     }
 
@@ -68,7 +83,7 @@ extension ThreadsScreen {
     }
 
     var imageAttachmentsAllowed: Bool {
-        !composerAttachmentLanes.isEmpty && captureAdmission.canSend
+        !composerSelectedAttachmentLanes.isEmpty && captureAdmission.canSend
     }
 
     var attachButton: some View {
@@ -92,6 +107,10 @@ extension ThreadsScreen {
 
     private var attachButtonHelp: String {
         guard fileAttachmentsAllowed else {
+            if composerAttachmentPoolMode == .auto,
+               composerAttachmentLanes.contains(where: { $0.manualOnly && $0.id == "openrouter" && !$0.inputs.isEmpty }) {
+                return "In More options, select OpenRouter under Manual only and choose its model, then attach files."
+            }
             return composerAttachmentPoolMode == .explicit
                 ? "Every explicitly selected harness must declare an attachment input. Change the pool first."
                 : "No available harness declares attachment input support."
@@ -214,6 +233,23 @@ extension ThreadsScreen {
         if let note = composerImageInputNote {
             ComposerImageInputNoteView(message: note)
         }
+        if let note = composerModelChoiceNote {
+            Label(note, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(Theme.status(.caution))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Before Send, where to choose the model an API-key lane needs, also on a
+    /// thread's later turns; nothing is chosen here.
+    var composerModelChoiceNote: String? {
+        ComposerModelChoiceNote.message(
+            explicitPool: composerAttachmentPoolMode == .explicit,
+            lanes: effectiveIncludedFamilies.map {
+                .init(family: $0, chosen: composerModels[$0.rawValue],
+                      saved: model.activeDefaultModel(for: $0.rawValue))
+            })
     }
 
     /// #146: the per-turn model (else the harness's configured default) of each

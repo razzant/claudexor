@@ -516,8 +516,10 @@ it with a bounded **continuation packet**: the delta turns since that lane's
 checkpoint, verbatim (past a byte budget the oldest turns are condensed — into a
 cached LLM summary when one is available, else mechanical one-liners), plus the
 active plan pointer and a workspace anchor. The packet is written as a file
-(`context/THREAD.md` in the run's artifact tree) and the prompt only points at
-its absolute path — the packet body never rides the prompt. Every hydrated
+(`context/THREAD.md` in the run's artifact tree) and the prompt points at its
+absolute path; a lane that opens no files (raw API) gets the packet text in its
+prompt instead, held within a fixed bound however long the thread (the file keeps
+what that copy omits), never an earlier turn's attachments. Every hydrated
 turn DISCLOSES it (INV-137): a typed `session.continuity` event carries the
 stats, the turn record stamps a `continuity` field (`native_resume` | `packet`
 | `fresh`), and the CLI prints one line (e.g. `continued with thread context ·
@@ -776,8 +778,8 @@ replace it.
 Every project run creates files under the external per-project namespace
 `~/.claudexor/v3/projects/<project-sha256>/runs/<run_id>/`; the repository's
 `.claudexor/` directory remains user-owned versioned config. An Ask without a
-project (from the app with no project selected, or MCP `claudexor_ask` with
-`noProject: true`) uses an empty synthetic cwd at
+project (from the app with no project selected, MCP `claudexor_ask` with
+`noProject: true`, or `claudexor ask --no-project`) uses an empty synthetic cwd at
 `~/.cache/claudexor/no-project` and writes artifacts to
 `~/.claudexor/v3/runs/<run_id>/`:
 

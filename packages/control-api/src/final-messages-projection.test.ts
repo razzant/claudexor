@@ -282,6 +282,15 @@ describe("final-messages discovery and bytes over HTTP", () => {
             schemaRef: null,
             description: expect.stringContaining("Omission keeps the released response shape."),
           },
+          {
+            name: "x-claudexor-failure-codes",
+            location: "header",
+            required: false,
+            repeatable: false,
+            enum: ["1"],
+            schemaRef: null,
+            description: expect.stringContaining("accepted by 6.6.4 strict readers"),
+          },
         ],
       });
       const readAs620 = releasedRunReader("ControlRunDetail");

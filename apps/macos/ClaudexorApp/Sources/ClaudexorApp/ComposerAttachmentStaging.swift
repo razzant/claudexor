@@ -337,9 +337,22 @@ enum ComposerAttachmentStager {
 
     private static func refusalMessage(_ admission: ComposerAttachmentPoolAdmission) -> String {
         let exact = admission.rejected.compactMap(\.message).joined(separator: " ")
-        return exact.isEmpty
-            ? (admission.message ?? "No selected harness lane accepts it.")
-            : exact
+        let pool = admission.message ?? (exact.isEmpty ? "No selected harness lane accepts it." : "")
+        // A skipped file is not kept: say how to pick one again for the remedy
+        // the admission named, never a pool change to fit a limit alone.
+        let again: String
+        switch admission.remedy {
+        case .changePool: again = "It was not attached: pick it again after changing the pool."
+        case .smallerFile: again = "It was not attached: pick a smaller file instead."
+        case .smallerFileAndPool:
+            again = "It was not attached: pick a smaller file after changing the pool."
+        case .fewerFilesAndPool(let smaller):
+            again = smaller
+                ? "It was not attached: pick a smaller file after changing the pool and removing attachments to fit its count."
+                : "It was not attached: pick it again after changing the pool and removing attachments to fit its count."
+        case .fewerFiles, .remove, nil: again = "It was not attached."
+        }
+        return [exact, pool, again].filter { !$0.isEmpty }.joined(separator: " ")
     }
 }
 

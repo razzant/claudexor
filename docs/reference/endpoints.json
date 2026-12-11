@@ -249,7 +249,19 @@
       "summary": "Count the last seven days of terminal runs per harness and effective access profile, with each route's most frequent failures; computed on demand from retained run records, facts without thresholds.",
       "auth": "loopback_bearer",
       "request_schema": null,
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-failure-codes",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
+        }
+      ],
       "response_schema": "ControlRouteHealth",
       "error_schema": "ControlProblem"
     },
@@ -1289,6 +1301,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape."
+        },
+        {
+          "name": "x-claudexor-failure-codes",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
         }
       ],
       "response_schema": "ControlRunListResponse",
@@ -1395,6 +1418,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape."
+        },
+        {
+          "name": "x-claudexor-failure-codes",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
         }
       ],
       "response_schema": "ControlRunDetail",
@@ -2244,6 +2278,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` to read the enriched route receipt and typed inconclusive account readiness. Omission keeps the released response shape."
+        },
+        {
+          "name": "x-claudexor-failure-codes",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
         }
       ],
       "response_schema": "ThreadHistoryPage",

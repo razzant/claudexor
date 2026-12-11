@@ -4,11 +4,21 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  RunFailure,
   ThreadHistoryPage,
   makeOutcomeFacts,
 } from "@claudexor/schema";
 import { handleThreadHistoryRoute } from "./thread-history-routes.js";
+
+/** History negotiates each of these per request, so a cache keys on all of them. */
+const HISTORY_VARY = [
+  CLAUDE_TURN_REPLIES_HEADER,
+  CONTROL_CAPABILITIES_HEADER,
+  CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_FAILURE_CODES_HEADER,
+].join(", ");
 
 /** A valid empty history page: no turns, no head run. */
 const emptyPage = (threadId: string): ThreadHistoryPage =>
@@ -93,9 +103,7 @@ describe("history HTTP boundary", () => {
     const f = fixture();
     for (const value of ["1", "0", "true"]) {
       const res = await f.read("/threads/t/history", { [CLAUDE_TURN_REPLIES_HEADER]: value });
-      expect(res.getHeader("Vary")).toBe(
-        `${CLAUDE_TURN_REPLIES_HEADER}, ${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}`,
-      );
+      expect(res.getHeader("Vary")).toBe(HISTORY_VARY);
       expect(f.services.threadHistory).toHaveBeenLastCalledWith(
         { threadId: "t", limit: 20 },
         value === "1",
@@ -120,15 +128,39 @@ describe("history HTTP boundary", () => {
     f.services.threadHistory.mockReturnValue(page);
     const reasonFor = async (headers: Record<string, string>) => {
       const res = await f.read("/threads/t/history", headers);
-      expect(res.getHeader("Vary")).toBe(
-        `${CLAUDE_TURN_REPLIES_HEADER}, ${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}`,
-      );
+      expect(res.getHeader("Vary")).toBe(HISTORY_VARY);
       const body = f.ctx.json.mock.lastCall?.[2] as ThreadHistoryPage;
       return body.turns[0]?.run?.outcomeFacts?.reason;
     };
     expect(await reasonFor({ [CONTROL_CAPABILITIES_HEADER]: "1" })).toBe("run_deadline_expired");
     expect(await reasonFor({})).toBe("host_cancelled");
     expect(await reasonFor({ [CONTROL_CAPABILITIES_HEADER]: "0" })).toBe("host_cancelled");
+  });
+
+  it("negotiates the delivery_unknown failure code per request on the same recorded page", async () => {
+    const f = fixture();
+    const failure = RunFailure.parse({
+      phase: "executing",
+      category: "harness_error",
+      code: "delivery_unknown",
+      requestRefusal: { kind: "delivery_unknown", source: "raw_api_post", reason: "timeout" },
+      safeMessage: "the POST with native media was attempted and may have reached the provider",
+      nextActions: ["Check the provider's activity log before running it again"],
+    });
+    f.services.threadHistory.mockReturnValue({
+      ...emptyPage("t"),
+      turns: [{ run: { outcomeFacts: null, failure, runFacts: null } }],
+    } as unknown as ThreadHistoryPage);
+    const failureFor = async (headers: Record<string, string>) => {
+      await f.read("/threads/t/history", headers);
+      return (f.ctx.json.mock.lastCall?.[2] as ThreadHistoryPage).turns[0]?.run?.failure;
+    };
+    expect(await failureFor({ [CONTROL_FAILURE_CODES_HEADER]: "1" })).toEqual(failure);
+    const released: Record<string, string>[] = [{}, { [CONTROL_FAILURE_CODES_HEADER]: "0" }];
+    for (const headers of released) {
+      const { requestRefusal: _refusal, ...readable } = failure;
+      expect(await failureFor(headers)).toEqual({ ...readable, code: null });
+    }
   });
 
   it("gives the header's head run the same run-deadline/1 form as its rows, without changing the recorded page", async () => {

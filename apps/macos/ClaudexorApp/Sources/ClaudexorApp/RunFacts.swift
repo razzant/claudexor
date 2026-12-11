@@ -150,6 +150,14 @@ enum RunFacts {
         return "Patch refused: \(what)"
     }
 
+    /// A paid request whose outcome is unknown (`delivery_unknown`): it was
+    /// attempted and may have reached the provider and been billed, so the
+    /// heading claims neither that it was sent nor that it was not, and the
+    /// card keeps the engine's next actions (check before a paid repeat).
+    static func unknownDeliveryTitle(code: String?) -> String? {
+        code == "delivery_unknown" ? "Outcome unknown: the request may have reached the provider and been billed" : nil
+    }
+
     static func refusal(_ task: TaskRun) -> Refusal? {
         refusal(code: task.failureCode, retried: task.failureRecord?.poolAttempts.isEmpty == false)
     }
@@ -172,7 +180,7 @@ enum RunFacts {
     /// what was prepared, not that the provider received it.
     static func rawContextFacts(_ raw: RawContextReceiptInfo) -> [Fact] {
         let estimate = "≈\(tokenCount(raw.estimatedRequestTokens))"
-        let method = "Estimated as characters ÷ 4 plus about 1,600 per image, never a tokenizer count."
+        let method = "Estimated as characters ÷ 4 plus about 1,600 per image, never a tokenizer count. Native video, audio and PDF parts are left out; the provider counts and bills them itself."
         var facts: [Fact] = []
         if let window = raw.checkedWindow {
             let answer = raw.budget.outputAllowanceTokens.map { " \($0) more were kept free for the answer." } ?? ""

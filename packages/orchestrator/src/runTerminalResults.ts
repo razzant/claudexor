@@ -26,6 +26,18 @@ import { resumableTerminal, type ContinuityTerminalFacts } from "./continuity-te
 import { terminalOutcomeFacts } from "./terminalOutcome.js";
 import { captureInventorySummary } from "./captureRefusal.js";
 
+export const MEDIA_DELIVERY_WARNING =
+  "The POST with native media was attempted and may have reached the provider, but no usable answer came back; it may have been processed and billed, so it was not re-sent automatically or on another account";
+
+/** A cancelled attempt may only have drained this into telemetry, not its error result. */
+export function lastUnknownMediaDelivery(
+  attempts: readonly { telemetry?: { requestRefusal?: HarnessRequestRefusal | undefined } }[],
+) {
+  return attempts
+    .map((attempt) => attempt.telemetry?.requestRefusal)
+    .findLast((refusal) => refusal?.kind === "delivery_unknown");
+}
+
 export function writeFailure(
   store: ArtifactStore,
   paths: ReturnType<ArtifactStore["runPaths"]>,
@@ -139,18 +151,28 @@ export function writeFailure(
                     `The vendor marked this request not retryable${failure.requestRefusal.error_id ? ` (error id ${failure.requestRefusal.error_id})` : ""}; it was not retried, continued or moved to another account`,
                     "Read the vendor's error and final/retained-output.md before changing the request or running it again",
                   ]
-                : failure.code === "raw_context_exceeds_window"
+                : failure.requestRefusal?.kind === "delivery_unknown"
                   ? [
-                      "Choose a model with a larger context window",
-                      "Reduce context.mandatory_files in the project's .claudexor/config.yaml",
-                      "Or use a harness that reads project files itself",
+                      MEDIA_DELIVERY_WARNING,
+                      "Check the provider's activity log before running it again; a retry is a new paid request",
                     ]
-                  : failure.code === "model_selection_required"
+                  : failure.requestRefusal?.kind === "provider_refused"
                     ? [
-                        "List the route's models with `claudexor models --harness <id>`",
-                        "Save one once with `claudexor settings set harness.<id>.default_model <model>`, or pass it for this run",
+                        "The provider refused this request instead of answering it; it was not retried, continued or sent from another account",
+                        "Read the refusal in final/retained-output.md before changing the request or running it again; a new run is a new paid request",
                       ]
-                    : (failure.nextActions ?? [])),
+                    : failure.code === "raw_context_exceeds_window"
+                      ? [
+                          "Choose a model with a larger context window",
+                          "Reduce context.mandatory_files in the project's .claudexor/config.yaml",
+                          "Or use a harness that reads project files itself",
+                        ]
+                      : failure.code === "model_selection_required"
+                        ? [
+                            "List the route's models with `claudexor models --harness <id>`",
+                            "Save one once with `claudexor settings set harness.<id>.default_model <model>`, or pass it for this run",
+                          ]
+                        : (failure.nextActions ?? [])),
         ...(failure.captureFailure ? (failure.nextActions ?? []) : []),
       ]),
     ],
@@ -177,7 +199,9 @@ export function requestRefusalFailure(requestRefusal: HarnessRequestRefusal): De
     category:
       requestRefusal.kind === "input_too_large"
         ? "validation"
-        : requestRefusal.kind === "vendor_not_retryable"
+        : requestRefusal.kind === "vendor_not_retryable" ||
+            requestRefusal.kind === "delivery_unknown" ||
+            requestRefusal.kind === "provider_refused"
           ? "harness_error"
           : "harness_unavailable",
     code: requestRefusal.kind,
@@ -256,24 +280,76 @@ export function cancellationStatement(
   runId: string,
   mode: ModeKind,
   cancelSignal: AbortSignal | undefined,
-  attempts: readonly ContinuityTerminalFacts[],
+  attempts: readonly (ContinuityTerminalFacts & {
+    telemetry?: { requestRefusal?: HarnessRequestRefusal | undefined };
+  })[],
+  /** A media POST of unknown outcome the prepared record already states, when
+   * the attempts no longer carry it. */
+  recordedMediaRefusal?: HarnessRequestRefusal,
 ): {
   cancelReason?: string;
   summary: string;
   markdown: string;
   poolAttempts: PoolAttemptFailure[];
+  /** A media POST that may have been billed: every cancelled terminal states it. */
+  mediaRefusal?: HarnessRequestRefusal;
 } {
   const cancelReason =
     typeof cancelSignal?.reason === "string" && cancelSignal.reason
       ? cancelSignal.reason
       : undefined;
   const { message, poolAttempts } = poolFailure(cancelSummaryOf(cancelReason), attempts);
+  const mediaRefusal =
+    lastUnknownMediaDelivery(attempts) ??
+    (recordedMediaRefusal?.kind === "delivery_unknown" ? recordedMediaRefusal : undefined);
+  const summary = mediaRefusal ? `${message}\n\n${MEDIA_DELIVERY_WARNING}` : message;
   return {
     ...(cancelReason ? { cancelReason } : {}),
-    summary: message,
-    markdown: `# Run ${runId} (${mode})\n\n- Lifecycle: cancelled\n${cancelReason ? `- Reason: ${cancelReason}\n` : ""}\n${message}\n`,
+    summary,
+    markdown: `# Run ${runId} (${mode})\n\n- Lifecycle: cancelled\n${cancelReason ? `- Reason: ${cancelReason}\n` : ""}\n${summary}\n`,
     poolAttempts,
+    ...(mediaRefusal ? { mediaRefusal } : {}),
   };
+}
+
+/** The cancelled terminal's failure record for a media POST of unknown outcome:
+ * the cancellation's category and statement, the refusal's code and actions.
+ * A record already prepared with capture facts keeps them and its references,
+ * as `clearFailureArtifact` would, beside the media warning; `prepared` is that
+ * record as its caller read it (null: known absence; omitted: read here once). */
+export function writeCancelledMediaFailure(
+  store: ArtifactStore,
+  paths: ReturnType<ArtifactStore["runPaths"]>,
+  statement: { summary: string; poolAttempts: PoolAttemptFailure[] },
+  mediaRefusal: HarnessRequestRefusal,
+  prepared?: RunFailure | null,
+): RunFailure["phase"] {
+  const kept = RunFailure.safeParse(
+    prepared !== undefined ? prepared : store.readYaml(join(paths.finalDir, "failure.yaml")),
+  );
+  const capture = kept.success && kept.data.captureFailure ? kept.data : undefined;
+  const phase = capture ? capture.phase : "harness";
+  writeFailure(store, paths, {
+    phase,
+    category: "cancelled",
+    code: "delivery_unknown",
+    requestRefusal: mediaRefusal,
+    safeMessage: statement.summary,
+    poolAttempts: statement.poolAttempts,
+    ...(capture
+      ? {
+          harnessId: capture.harnessId,
+          attemptId: capture.attemptIsAuthor ? capture.attemptId : null,
+          ...(capture.rawDetailRef ? { rawDetailRef: capture.rawDetailRef } : {}),
+          logRefs: capture.logRefs,
+          eventRefs: capture.eventRefs,
+          ...(capture.runDir ? { runDir: capture.runDir } : {}),
+          captureFailure: capture.captureFailure,
+          nextActions: capture.nextActions,
+        }
+      : {}),
+  });
+  return phase;
 }
 
 /**
@@ -305,7 +381,9 @@ export function cancelledResult(
   resumable?: RunResumable | null,
   /** The run's attempts: their earlier failed tries stay diagnostic history
    * beside the cancellation (a cancelled try has no row; no failure record). */
-  attempts?: readonly ContinuityTerminalFacts[],
+  attempts?: readonly (ContinuityTerminalFacts & {
+    telemetry?: { requestRefusal?: HarnessRequestRefusal | undefined };
+  })[],
   /** Landing failures the failure net consumed under the run directory (#704). */
   lostEvents?: readonly unknown[],
   /** The failure record written beside the cancellation (a capture that could
@@ -320,7 +398,7 @@ export function cancelledResult(
     }
   }
   const statement = cancellationStatement(runId, mode, cancelSignal, attempts ?? []);
-  const { cancelReason, poolAttempts } = statement;
+  const { cancelReason, mediaRefusal, poolAttempts } = statement;
   // A lost run event is stated beside the cancellation, which it does not change.
   const lost = lostEventsStatement(join(runDir, "events.jsonl"), lostEvents);
   const notes = [failure?.detail, lost].filter(Boolean).join("\n\n");
@@ -336,6 +414,20 @@ export function cancelledResult(
       summaryWritten = true;
     } catch {
       /* best-effort: a write failure must not mask the cancel terminal */
+    }
+  }
+  let phase = failure?.phase;
+  if (store && !failure && mediaRefusal) {
+    try {
+      // A capture record kept beside the cancellation keeps its facts.
+      phase = writeCancelledMediaFailure(
+        store,
+        store.runPaths(runId),
+        { summary: summaryText, poolAttempts },
+        mediaRefusal,
+      );
+    } catch {
+      // The diagnostic summary still carries the warning if this write failed.
     }
   }
   // output.ready is EVIDENCE (release wave sol #3): announce the summary only
@@ -357,7 +449,7 @@ export function cancelledResult(
     ...(cancelReason ? { cancel_reason: cancelReason } : {}),
     ...(attempts ? { pool_attempts: poolAttempts } : {}),
     ...(resumable ? { resumable } : {}),
-    ...(failure ? { phase: failure.phase, failure_ref: "final/failure.yaml" } : {}),
+    ...(phase ? { phase, failure_ref: "final/failure.yaml" } : {}),
   });
   return {
     runId,
