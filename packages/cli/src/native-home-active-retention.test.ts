@@ -187,7 +187,7 @@ it.each(["active capsule", "completed command", "SQL session"] as const)(
     expect(existsSync(cold)).toBe(false);
   },
 );
-it("names uncertain running ownership and resumes once it is settled", async () => {
+it("lets running work before its run directory hold nothing and names an unrecognized state", async () => {
   const cold = seed(4);
   const commands = sql.graph.commands.current();
   commands.accept({
@@ -197,12 +197,15 @@ it("names uncertain running ownership and resumes once it is settled", async () 
     clientId: "fixture",
   });
   commands.update("unlocated-work", { state: "running" });
-  const receipt = await native()(request());
-  expect(receipt.errors.join()).toContain("unlocated-work");
-  expect(existsSync(cold)).toBe(true);
-  commands.update("unlocated-work", { state: "failed", finishedAt: new Date().toISOString() });
   expect((await native()(request())).errors).toEqual([]);
   expect(existsSync(cold)).toBe(false);
+  const held = seed(5);
+  sql.store.transaction(() =>
+    sql.store.prepare("UPDATE command SET state='unrecognized' WHERE id='unlocated-work'").run(),
+  );
+  const receipt = await native()(request());
+  expect(receipt.errors.join()).toContain("unlocated-work");
+  expect(existsSync(held)).toBe(true);
 });
 
 it("follows active continuation addresses outside the hashed layout through their ancestors", async () => {

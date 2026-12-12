@@ -52,13 +52,10 @@ export async function createPairRevertAnchor(
   const text = `${JSON.stringify(parsed)}\n`;
   const id = sha256(text);
   const target = pairPath(projectRoot, id);
-  mkdirSync(dirname(target), { recursive: true });
-  const created = !existsSync(target);
-  if (created) {
-    const temp = `${target}.tmp-${process.pid}-${randomUUID()}`;
-    writeFileSync(temp, text, { mode: 0o600 });
-    renameSync(temp, target);
-  }
+  // A reuse claims the anchor before its first await; a gone anchor is published anew.
+  // If retention removes it during the Git I/O below, it is published again after custody.
+  const created = !touch(target);
+  if (created) publishPair(target, text);
   try {
     const boundary = await storeBoundaryCommit(repo, parsed.pre_commit);
     await retainInObjectStore({
@@ -74,9 +71,30 @@ export async function createPairRevertAnchor(
     if (created) rmSync(target, { force: true });
     throw error;
   }
-  const now = new Date();
-  utimesSync(target, now, now);
+  // Custody holds; a prune whose cutoff passed the claim meanwhile removed the file. Publish
+  // it again in this synchronous continuation, before a prune can read its roots unowned.
+  if (!touch(target)) publishPair(target, text);
   return id;
+}
+
+function publishPair(target: string, text: string): void {
+  // Retention may remove the emptied directory too: a publication never depends on it.
+  mkdirSync(dirname(target), { recursive: true });
+  const temp = `${target}.tmp-${process.pid}-${randomUUID()}`;
+  writeFileSync(temp, text, { mode: 0o600 });
+  renameSync(temp, target);
+}
+
+/** Refresh an existing anchor's mtime; false when it does not exist. */
+function touch(path: string): boolean {
+  const now = new Date();
+  try {
+    utimesSync(path, now, now);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 export async function createPairRevertAnchorOrNull(

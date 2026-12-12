@@ -14,7 +14,7 @@ import type { ProjectThreadPort, ProjectStorePort } from "@claudexor/daemon";
 import { sqlActivityRecords, sqlStartupRoots } from "./sql-daemon-queries.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import { noProjectRepoRoot, projectRuntimeDir } from "@claudexor/util";
+import { noProjectRepoRoot, projectRuntimeDir, sha256, writePatchObject } from "@claudexor/util";
 import { createRetentionRunner, scheduleStartupRetention } from "./retention-service.js";
 import { createNativeHomeRetention } from "./native-home-retention.js";
 import { createCodexAdapter } from "@claudexor/harness-codex";
@@ -221,6 +221,30 @@ describe("retention service composition", () => {
     )({ dry_run: true });
     expect(run.examined_runs).toBe(1);
     expect(run.deleted_runs.map((d) => d.run_id)).toEqual(["run-healthy"]);
+  });
+
+  it("keeps a delivery-held namespace's anchors while another namespace prunes its own", async () => {
+    const [held, free] = [projectWithAgedRun("run-held"), projectWithAgedRun("run-free")];
+    const [heldAnchor, freeAnchor] = [held, free].map((root) => {
+      const runtime = projectRuntimeDir(root);
+      const path = join(runtime, "anchors", "objects", `${sha256(root).slice(7)}.patch`);
+      writePatchObject(runtime, path, root);
+      utimesSync(path, new Date(ancient), new Date(ancient));
+      return path;
+    });
+    const base = deps({ projectRoots: [held, free], healthyRoots: [held, free], records: [] });
+    const references = base.threads.retentionReferences.bind(base.threads);
+    const threads = {
+      ...base.threads,
+      retentionReferences: async (...args: Parameters<typeof references>) => ({
+        ...(await references(...args)),
+        heldRuntimes: () => new Set([projectRuntimeDir(held)]),
+      }),
+    } as ProjectThreadPort;
+    const receipt = await createRetentionRunner({ ...base, threads })({ dry_run: false });
+    expect(receipt.errors).toEqual([]);
+    expect(existsSync(heldAnchor!)).toBe(true);
+    expect(existsSync(freeAnchor!)).toBe(false);
   });
 
   it("serializes concurrent passes — two never run at once", async () => {

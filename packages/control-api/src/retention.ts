@@ -62,7 +62,7 @@ export interface RetentionRunRecord {
 }
 
 export interface RetentionDeps {
-  /** Any skipped namespace makes cross-namespace anchor ownership unknown. */
+  /** A namespace whose runs were not read makes cross-namespace anchor ownership unknown. */
   anchorsHeld?: boolean;
   signal?: AbortSignal;
   projects: () => RetentionProject[];
@@ -201,8 +201,7 @@ export async function runRetentionPass(
       errors.push(invalidationReason);
     }
   };
-  const deferral = retentionDeferral(deps, holds, proofCurrent);
-  const { deferred, anchorsCurrent } = deferral;
+  const deferred = retentionDeferral(deps, holds);
   const recoverPending = async (parent: string, kind: "runs" | "reviews", projectRoot: string) => {
     for await (const retirement of pendingRetirements(parent, kind, dryRun, errors, deps.signal)) {
       if (deps.signal?.aborted) break;
@@ -455,7 +454,6 @@ export async function runRetentionPass(
     deferredRuntimes: deps.deferredRuntimes,
     heldRuntimes: deps.heldRuntimes,
     deferred,
-    anchorsCurrent,
     proofCurrent,
     refreshProof,
     isInvalidated: () => invalidated,
@@ -523,7 +521,7 @@ export async function runRetentionPass(
     deleted_runs: deletedRuns,
     kept,
     holds,
-    truncated: truncated || deferral.anchorDeferral || invalidated || deps.signal?.aborted === true,
+    truncated: truncated || invalidated || deps.signal?.aborted === true,
     deleted_reviews: deletedReviews,
     freed_bytes: freedBytes,
     ...(effectsUnknown ? { effects: "unknown" } : {}),

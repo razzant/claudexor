@@ -210,7 +210,8 @@ describeStore("indexed and off-thread retention command inventory", () => {
       expect.arrayContaining(["base-run", "retry-run", "plan-run", "seed-run"]),
     );
     expect(expected.records.map((r) => r.runId)).toContain("arch-run");
-    expect(expected.nativeReferenceError).toMatch(/lost-owner.*mystery|mystery.*lost-owner/s);
+    expect(expected.nativeReferenceError).toContain("mystery");
+    expect(expected.nativeReferenceError).not.toContain("lost-owner");
     expect(expected.hasActiveCommands).toBe(true);
     expect(expected.nativeWatchRunDirs).toEqual([dir]);
     // Zero NOT INDEXED scans on command in the indexed path, and none of the 3,900 live model rows read!

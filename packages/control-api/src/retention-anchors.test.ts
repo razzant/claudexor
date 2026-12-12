@@ -99,29 +99,32 @@ it("frees zero bytes when another hard link still owns the inode", async () => {
   expect(existsSync(anchor.path)).toBe(false);
   expect(readFileSync(retained, "utf8")).toBe("shared");
 });
-it("reports anchor deferral for a runtime absent from the opening inventory", async () => {
+it("keeps only a changed namespace's own anchors while the others prune", async () => {
   const f = fixture();
-  const anchor = f.anchor("unlisted deferral");
-  const deferred = new Set([join(f.root, "late-runtime")]);
+  const named = f.anchor("named by the changed namespace");
+  const due = f.anchor("unnamed in an unchanged namespace");
+  const own = f.anchor("unnamed in the changed namespace", old, f.other);
+  const final = join(f.other, "runs", "survivor", "final");
+  mkdirSync(final, { recursive: true });
+  writeFileSync(
+    join(final, "work_product.yaml"),
+    JSON.stringify({ kind: "report", meta: { revert_anchor_id: named.id } }),
+  );
   const onTruncated = vi.fn();
-  f.deps.deferredRuntimes = () => deferred;
+  f.deps.deferredRuntimes = () => new Set([f.other]);
   f.deps.onTruncated = onTruncated;
-  const held = await runRetentionPass(policy, { dry_run: false }, f.deps);
-  expect(existsSync(anchor.path)).toBe(true);
-  expect(held.holds).toContainEqual({
-    class: "references_changed",
-    count: 1,
-    example: "anchors kept: a registration changed during this pass",
-  });
-  expect(held.truncated).toBe(true);
+  const receipt = await runRetentionPass(policy, { dry_run: false }, f.deps);
+  expect(existsSync(due.path)).toBe(false);
+  expect(readFileSync(named.path, "utf8")).toBe("named by the changed namespace");
+  expect(existsSync(own.path)).toBe(true);
+  expect(receipt.holds).toEqual([
+    {
+      class: "references_changed",
+      count: 1,
+      example: `namespace ${f.other} kept: its registration or delivery changed during this pass`,
+    },
+  ]);
   expect(onTruncated).toHaveBeenCalledTimes(1);
-  deferred.clear();
-  onTruncated.mockClear();
-  const completed = await runRetentionPass(policy, { dry_run: false }, f.deps);
-  expect(existsSync(anchor.path)).toBe(false);
-  expect(completed.holds).toEqual([]);
-  expect(completed.truncated).toBe(false);
-  expect(onTruncated).not.toHaveBeenCalled();
 });
 it("does not hold or truncate for young anchors during an unlisted deferral", async () => {
   const f = fixture();
@@ -136,7 +139,7 @@ it("does not hold or truncate for young anchors during an unlisted deferral", as
   expect(receipt.truncated).toBe(false);
   expect(onTruncated).not.toHaveBeenCalled();
 });
-it("reports one hold when an unlisted deferral reaches due anchors in several namespaces", async () => {
+it("prunes due anchors in every listed namespace during an unlisted deferral", async () => {
   const f = fixture();
   const first = f.anchor("first due unlisted deferral");
   const second = f.anchor("second due unlisted deferral", old, f.other);
@@ -145,47 +148,35 @@ it("reports one hold when an unlisted deferral reaches due anchors in several na
   f.deps.deferredRuntimes = () => deferred;
   f.deps.onTruncated = onTruncated;
   const receipt = await runRetentionPass(policy, { dry_run: false }, f.deps);
-  expect(existsSync(first.path)).toBe(true);
-  expect(existsSync(second.path)).toBe(true);
-  expect(receipt.holds).toEqual([
-    {
-      class: "references_changed",
-      count: 1,
-      example: "anchors kept: a registration changed during this pass",
-    },
-  ]);
-  expect(receipt.truncated).toBe(true);
-  expect(onTruncated).toHaveBeenCalledTimes(1);
+  expect(existsSync(first.path)).toBe(false);
+  expect(existsSync(second.path)).toBe(false);
+  expect(receipt.holds).toEqual([]);
+  expect(receipt.truncated).toBe(false);
+  expect(onTruncated).not.toHaveBeenCalled();
 });
-it.each(["bad-meta", "held-namespace", "linked-namespace"])(
-  "keeps all anchors on %s uncertainty",
-  async (kind) => {
-    const f = fixture();
-    const anchor = f.anchor("held");
-    if (kind === "held-namespace") f.deps.deferredRuntimes = () => new Set([f.other]);
-    else if (kind === "linked-namespace") {
-      rmSync(f.projects[1]!.runsDir, { recursive: true });
-      symlinkSync(f.projects[0]!.runsDir, f.projects[1]!.runsDir, "dir");
-    } else {
-      const final = join(f.other, "runs", "corrupt", "final");
-      mkdirSync(final, { recursive: true });
-      writeFileSync(join(final, "work_product.yaml"), "meta: [unterminated");
-    }
-    const held = await runRetentionPass(policy, { dry_run: false }, f.deps);
-    expect(existsSync(anchor.path)).toBe(true);
-    if (kind !== "held-namespace")
-      expect(held.holds[0]?.class).toBe("anchor_references_unreadable");
-    if (kind === "bad-meta") rmSync(join(f.other, "runs", "corrupt"), { recursive: true });
-    if (kind === "linked-namespace") {
-      rmSync(f.projects[1]!.runsDir);
-      mkdirSync(f.projects[1]!.runsDir);
-    }
-    f.deps.deferredRuntimes = undefined;
-    f.deps.anchorsHeld = false;
-    await runRetentionPass(policy, { dry_run: false }, f.deps);
-    expect(existsSync(anchor.path)).toBe(false);
-  },
-);
+it.each(["bad-meta", "linked-namespace"])("keeps all anchors on %s uncertainty", async (kind) => {
+  const f = fixture();
+  const anchor = f.anchor("held");
+  if (kind === "linked-namespace") {
+    rmSync(f.projects[1]!.runsDir, { recursive: true });
+    symlinkSync(f.projects[0]!.runsDir, f.projects[1]!.runsDir, "dir");
+  } else {
+    const final = join(f.other, "runs", "corrupt", "final");
+    mkdirSync(final, { recursive: true });
+    writeFileSync(join(final, "work_product.yaml"), "meta: [unterminated");
+  }
+  const held = await runRetentionPass(policy, { dry_run: false }, f.deps);
+  expect(existsSync(anchor.path)).toBe(true);
+  expect(held.holds[0]?.class).toBe("anchor_references_unreadable");
+  if (kind === "bad-meta") rmSync(join(f.other, "runs", "corrupt"), { recursive: true });
+  if (kind === "linked-namespace") {
+    rmSync(f.projects[1]!.runsDir);
+    mkdirSync(f.projects[1]!.runsDir);
+  }
+  f.deps.anchorsHeld = false;
+  await runRetentionPass(policy, { dry_run: false }, f.deps);
+  expect(existsSync(anchor.path)).toBe(false);
+});
 it.each(["create", "reuse"])(
   "touches on %s, including a fresh hard link to an old cache inode",
   async (kind) => {

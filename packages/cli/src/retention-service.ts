@@ -237,10 +237,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
           request,
           {
             signal,
-            anchorsHeld:
-              !!references.blocked ||
-              heldRoots.size > 0 ||
-              (references.heldRuntimes?.().size ?? 0) > 0,
+            anchorsHeld: !!references.blocked || heldRoots.size > 0,
             projects: () => gcProjects,
             records: () => references.records,
             referencedRunIds: () => references.referencedRunIds,
