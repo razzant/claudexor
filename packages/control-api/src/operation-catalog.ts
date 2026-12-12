@@ -11,6 +11,7 @@ import {
 import { queryParam, resumeHeader, STORE_IDENTITY_HEADER } from "./operation-parameters.js";
 import {
   CAPABILITIES_HEADER,
+  FAILURE_CODES_HEADER,
   ROUTE_RECEIPT_HEADER,
   CAPTURE_PROVENANCE_HEADER,
   RUN_APPLICABILITY_REPO_ROOT,
@@ -208,6 +209,7 @@ const operations: ControlOperationDescriptor[] = [
       }),
       RUN_DEADLINE_FACTS_HEADER,
       ROUTE_RECEIPT_HEADER,
+      FAILURE_CODES_HEADER,
     ],
   }),
   ...START_OPERATION_DRAFTS.map(descriptor),

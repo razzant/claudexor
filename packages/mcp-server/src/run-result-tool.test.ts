@@ -6,7 +6,8 @@
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
 import { describe, expect, it, vi } from "vitest";
-import { FINAL_MESSAGES_PATH } from "@claudexor/schema";
+import { FINAL_MESSAGES_PATH, RunFailure, ThreadHistoryPage } from "@claudexor/schema";
+import { released664Reader } from "../../schema/fixtures/released-6.6.4.js";
 import { releasedRunReader } from "../../schema/fixtures/run-results-6.2.0.js";
 import { beltClaudexorTools, type DelegationPolicy } from "./delegation-belt.js";
 import { defaultClaudexorTools, serveClaudexorMcp, type McpTool, type RunnerFn } from "./index.js";
@@ -75,6 +76,108 @@ const policy: DelegationPolicy = {
 };
 
 describe("claudexor_run_result final-messages opt-in", () => {
+  it.each(["claudexor_ask", "claudexor_run_status", "claudexor_run_result", "claudexor_inspect"])(
+    "%s keeps ambiguous media delivery warnings readable by the released consumer",
+    async (name) => {
+      const failure = RunFailure.parse({
+        category: "harness_error",
+        code: "delivery_unknown",
+        safeMessage: "Upload may have been billed",
+        requestRefusal: { kind: "delivery_unknown", source: "raw_api_post", reason: "aborted" },
+        nextActions: ["Check provider activity before retrying"],
+      });
+      const handle = { runId: "run-1", status: "failed", summary: failure.safeMessage, failure };
+      const args = name === "claudexor_ask" ? { prompt: "x", noProject: true } : { runId: "run-1" };
+      const { result } = await wireCall(
+        defaultClaudexorTools(async () => handle),
+        args,
+        name,
+      );
+      const content = result?.structuredContent as { failure?: unknown } | undefined;
+      expect(released664Reader("RunFailure")(failure)).toBe(false);
+      expect(content?.failure).toMatchObject({
+        code: null,
+        safeMessage: failure.safeMessage,
+        nextActions: failure.nextActions,
+      });
+      expect(content?.failure).not.toHaveProperty("requestRefusal");
+      expect(released664Reader("RunFailure")(content?.failure)).toBe(true);
+    },
+  );
+
+  it("keeps a turn's failure readable on the external MCP history wire", async () => {
+    const createdAt = "2026-11-25T00:00:00.000Z";
+    const failure = RunFailure.parse({
+      category: "cancelled",
+      code: "delivery_unknown",
+      safeMessage: "The POST may have been billed",
+      requestRefusal: { kind: "delivery_unknown", source: "raw_api_post", reason: "aborted" },
+      nextActions: ["Check provider activity before retrying"],
+    });
+    const revision = { epoch: "6f1e2b4c-0d3a-4c5e-9f70-1a2b3c4d5e6f", sequence: 1 };
+    const count = { value: 0, coverage: "complete" };
+    const textBytes = Buffer.byteLength(failure.safeMessage);
+    const page = ThreadHistoryPage.parse({
+      storeId: "store-1",
+      threadId: "t",
+      epoch: "epoch-1",
+      revision,
+      header: {
+        thread: { id: "t", createdAt, updatedAt: createdAt, headRunId: "run-head" },
+        latestTurnId: "first-turn",
+        latestOrdinal: 1,
+        latestAdmission: null,
+        headRun: { runId: "run-head", run: { state: "cancelled" } },
+        headRunStatus: "available",
+        sessions: [],
+        sessionsComplete: true,
+      },
+      turns: [
+        {
+          id: "first-turn",
+          threadId: "t",
+          runId: "run-head",
+          createdAt,
+          ordinal: 1,
+          revision,
+          promptInfo: { textBytes: 0, totalTextBytes: 0, truncated: false },
+          run: {
+            state: "cancelled",
+            failure,
+            toolCount: count,
+            fileCount: count,
+            applyEligibilityCoverage: "complete",
+            operatorDecisionCoverage: "complete",
+            unverifiedOperatorDecision: null,
+            failureMessageInfo: { textBytes, totalTextBytes: textBytes, truncated: false },
+          },
+          runStatus: "available",
+          primaryOutput: null,
+          primaryOutputStatus: "none",
+          answeredByTurnId: null,
+          answeredByPrompt: null,
+          planAnswerComplete: true,
+        },
+      ],
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+      replayCursor: null,
+      replayNextCursor: null,
+      limitedBy: null,
+    });
+    const { result } = await wireCall(
+      defaultClaudexorTools(async () => page),
+      { threadId: "t", includeRouteReceipt: true },
+      "claudexor_thread_history",
+    );
+    const readable = ThreadHistoryPage.parse(result?.structuredContent).turns[0]?.run?.failure;
+    expect(readable).toMatchObject({ code: null, nextActions: failure.nextActions });
+    expect(released664Reader("RunFailure")(readable)).toBe(true);
+    expect(page.turns[0]?.run?.failure?.code).toBe("delivery_unknown");
+  });
+
   it("declares a boolean opt-in on the result read only and forwards it only when true", async () => {
     const runner = vi.fn<RunnerFn>(async () => ({ summary: "done", runId: "run-1" }));
     const tools = defaultClaudexorTools(runner);

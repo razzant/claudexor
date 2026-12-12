@@ -128,8 +128,7 @@ const MCP_TO_CLI = {
   noProject: {
     cli: null,
     tools: ["claudexor_ask"],
-    reason:
-      "the CLI's invoking directory is its project scope (INV-071); an MCP host names a no-project Ask explicitly",
+    reason: "boolean Ask scope flag; the CLI spells it --no-project (see BOOLEAN_FLAG_MAP)",
   },
   tests: { cli: "test", tools: AGENT_RUN_TOOL_NAMES },
   paidBudget: {
@@ -163,6 +162,16 @@ const BOOLEAN_FLAG_MAP = {
       "codex login flow opt-in on `claudexor auth login` (an ops verb, not a run tool); MCP hosts never drive native logins — setup jobs carry loginFlow on the control API instead",
   },
   "deep-scan": { mcp: "deepScan", reason: "ask-only deep-scan strategy" },
+  "no-project": {
+    mcp: "noProject",
+    reason:
+      "explicit no-project Ask scope (INV-071); without it the invoking directory is the scope",
+  },
+  "new-thread": {
+    mcp: null,
+    reason:
+      "starts a CLI conversation with this Ask as its first turn; MCP hosts create one with claudexor_thread_create and continue it by threadId",
+  },
   council: { mcp: "council", reason: "plan-only council strategy" },
   review: { mcp: "review", reason: "explicit Agent internal review opt-in" },
   "no-review": { mcp: "review", reason: "explicit false Agent internal review intent" },

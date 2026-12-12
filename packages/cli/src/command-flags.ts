@@ -73,7 +73,13 @@ export const AGENT_MODE_FLAGS: readonly string[] = [
 ];
 
 /** Additional controls owned by Ask's read-only answer pipeline. */
-export const ASK_MODE_FLAGS: readonly string[] = ["n", "deep-scan", "output-schema"];
+export const ASK_MODE_FLAGS: readonly string[] = [
+  "n",
+  "deep-scan",
+  "output-schema",
+  "no-project",
+  "new-thread",
+];
 
 /** Additional controls owned by Plan's read-only planning pipeline. */
 export const PLAN_MODE_FLAGS: readonly string[] = ["n", "council"];
@@ -187,6 +193,14 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
   ),
   booleanFlag("until-clean", "Convergence (agent): iterate until the review/gates are clean"),
   booleanFlag("deep-scan", "Deep scan (ask): bounded multi-scout research sweep with synthesis"),
+  booleanFlag(
+    "no-project",
+    "Ask without a project: no project context or registration, run kept in the user-level\n                           no-project store; not with --thread/--resume (they keep their thread's scope)",
+  ),
+  booleanFlag(
+    "new-thread",
+    "Ask as the first turn of a new conversation in this Ask's scope (--no-project included)\n                           and print its id; continue it with ask --thread <id>. Without it an Ask is one-shot",
+  ),
   booleanFlag("resume", "Continue the most recently updated thread (shorthand for --thread <id>)"),
   booleanFlag(
     "json-stream",

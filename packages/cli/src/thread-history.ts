@@ -125,6 +125,7 @@ export async function threadHistoryCommand(args: ParsedArgs, json: boolean): Pro
             routeReceipt: flagBool(args, "include-route-receipt"),
             readsDeadline: true,
             readsClaudeReplies: true,
+            readsFailureCodes: true,
           })
         : result,
     );

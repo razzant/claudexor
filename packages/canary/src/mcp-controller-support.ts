@@ -96,9 +96,13 @@ export function daemonApi(sb: Sandbox) {
     pointer.tokenPath ?? join(sb.configDir, "daemon", "token"),
     "utf8",
   ).trim();
-  return async (path: string) => {
+  return async (path: string, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    headers.set("authorization", `Bearer ${token}`);
+    headers.set("x-claudexor-protocol-major", "3");
     const response = await fetch(`http://${pointer.host}:${pointer.port}/v2${path}`, {
-      headers: { authorization: `Bearer ${token}`, "x-claudexor-protocol-major": "3" },
+      ...init,
+      headers,
     });
     expect(response.ok, `${path}: ${response.status}`).toBe(true);
     return (await response.json()) as Record<string, any>;

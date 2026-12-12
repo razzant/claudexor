@@ -95,7 +95,12 @@ export function projectBulkJob(
           },
         );
         return JSON.stringify({
-          ...detailForReader(detail, job.input.runDeadlineFacts === true, job.input.routeReceipt),
+          ...detailForReader(
+            detail,
+            job.input.runDeadlineFacts === true,
+            job.input.routeReceipt,
+            job.input.failureCodes,
+          ),
           ...(deferred === undefined ? {} : { deferredMessage: deferred }),
         });
       }

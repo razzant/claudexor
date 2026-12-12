@@ -66,6 +66,21 @@ export const RunFailureCode = z
      * retryable (Antigravity's stderr `AGY_ERROR` line, `retryable: false`):
      * no retry, continuation or account rotation follows. */
     "vendor_not_retryable",
+    /* A raw API request carrying native media whose POST was attempted and may
+     * have reached the provider ended without a usable answer (timeout, engine
+     * cancellation, dropped connection, unreadable answer, server error status or
+     * a provider error inside HTTP 200): it may have been processed and billed,
+     * so it is not re-sent automatically or on another account. Only a reader
+     * that sends `CONTROL_FAILURE_CODES_HEADER: 1` is answered this code and its
+     * refusal; any other reads code null (released clients reject both). */
+    "delivery_unknown",
+    /* A raw API answer that is the provider's explicit refusal (its `refusal`
+     * field or part, or a content filter) where a patch was requested: an
+     * answer, not a transport failure, so no later round, retry or account
+     * repeats the request. Its words stay the attempt's final message and its
+     * usage is kept. Answered only with `CONTROL_FAILURE_CODES_HEADER: 1`, like
+     * `delivery_unknown`. */
+    "provider_refused",
     /* Active scoped-HOME/evidence refusals plus the historical confinement
      * decoder code. Attempt-loop failures must be listed here or
      * `declaredFailure` drops them to `code: null` and the terminal states less
@@ -85,6 +100,20 @@ export const RunFailureCode = z
     "Machine-readable failure sub-code within a RunFailure category, including historical delegated-run failures and active access-profile refusals.",
   );
 export type RunFailureCode = z.infer<typeof RunFailureCode>;
+
+/** Request header opting run reads into failure vocabulary added after 6.6.4:
+ * `delivery_unknown` and `provider_refused` as a `RunFailure.code` and as a
+ * `requestRefusal` kind.
+ * Without it the failure keeps its category, message and next actions, with
+ * code null and no refusal, which 6.6.4 strict readers accept. Value `1`. */
+export const CONTROL_FAILURE_CODES_HEADER = "x-claudexor-failure-codes";
+
+/** The failure codes, each also a `requestRefusal` kind, a reader without
+ * `CONTROL_FAILURE_CODES_HEADER: 1` is answered as code null and no refusal. */
+export const POST_6_6_4_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "delivery_unknown",
+  "provider_refused",
+]);
 
 /** A vendor's OWN typed failure, forwarded as evidence. `code` is opaque: no
  * consumer of this evidence may branch on its value; retry, rotation, cooldown

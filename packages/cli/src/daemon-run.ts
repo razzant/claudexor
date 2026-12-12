@@ -319,13 +319,16 @@ export async function enqueueAndAwait(
       retryable: false,
     });
   }
-  await ensureRunProject(addr, body);
   // D10 transport split: a thread continuation (`--thread`/`--resume`) ALWAYS
   // goes through POST /threads/:id/turns — the route owns scope resolution,
   // turn lineage, and the continuation packet. POST /runs is the one-shot,
   // thread-less surface and now REFUSES threadId. Server-owned keys (scope,
   // execution, lineage) are stripped: the turns request schema is strict and
-  // the route derives them from the thread.
+  // the route derives them from the thread, so a turn registers no project,
+  // whatever the caller's cwd (INV-071).
+  const threadId = opts.internalDaemonEnqueue ? undefined : body["threadId"];
+  const turnThreadId = typeof threadId === "string" ? threadId : "";
+  if (!turnThreadId) await ensureRunProject(addr, body);
   let jobId = "";
   let runId = "";
   let runDir = "";
@@ -337,7 +340,6 @@ export async function enqueueAndAwait(
     });
     jobId = accepted.id;
   } else {
-    const turnThreadId = typeof body["threadId"] === "string" ? (body["threadId"] as string) : "";
     const { url, postBody } = turnThreadId
       ? {
           url: `/threads/${encodeURIComponent(turnThreadId)}/turns`,

@@ -12,6 +12,7 @@ import {
   makeOutcomeFacts,
   needsOperatorAttention,
   normalizeCancelReasonCode,
+  RunFailure,
   RunOutcomeFacts,
   type PoolAttemptFailure,
   type RunOutcomeFacts as RunOutcomeFactsType,
@@ -26,7 +27,11 @@ import { reconcileDecisionBudget, type SettledBudgetSnapshot } from "./decisionB
 import type { OrchestratorResult } from "./orchestrator.js";
 import type { AnnouncedRunContext } from "./runTerminalContext.js";
 import { flushContinuationTerminal } from "./continuation-custody.js";
-import { cancellationStatement, writeFailure } from "./runTerminalResults.js";
+import {
+  cancellationStatement,
+  writeCancelledMediaFailure,
+  writeFailure,
+} from "./runTerminalResults.js";
 import {
   clearFailureArtifact,
   reconcileWorkProductTerminal,
@@ -115,7 +120,10 @@ export interface CommittedCancellation {
  * in summary.md; the verdict's own failure cause and record are not the
  * cancel's (a cancellation has none), except a record that carries capture
  * facts: it stays on the public failure surface re-labelled with this same
- * statement (`clearFailureArtifact`), and the event keeps its address. Best
+ * statement (`clearFailureArtifact`), and the event keeps its address. A media
+ * POST of unknown outcome (`delivery_unknown`) recorded before the cancellation
+ * won is not erased by it: the statement and a typed record under the cancelled
+ * category still say it may have been billed. Best
  * effort: an unreadable history costs only the list, an unwritable artifact
  * never the terminal.
  */
@@ -130,15 +138,39 @@ export function commitCancellation(
   } catch {
     /* the cancellation stands without its list */
   }
-  const statement = cancellationStatement(context.runId, context.mode, signal, attempts ?? []);
+  // The prepared result may already state a media POST of unknown outcome: the
+  // cancellation that replaces its verdict keeps that warning and its record.
+  const prepared = preparedFailure(context);
+  const statement = cancellationStatement(
+    context.runId,
+    context.mode,
+    signal,
+    attempts ?? [],
+    prepared?.requestRefusal,
+  );
   try {
     context.store.writeText(join(context.paths.finalDir, "summary.md"), statement.markdown);
   } catch {
     /* the terminal event remains the authority */
   }
   let failureKept = false;
+  let recordedPhase: RunFailure["phase"] | undefined;
   try {
-    failureKept = clearFailureArtifact(context, { summary: statement.summary });
+    // One write: a recorded unknown delivery is relabelled cancelled in place,
+    // never removed first; otherwise only capture facts survive the cancel.
+    if (statement.mediaRefusal) {
+      // The record read above is the one relabelled here: this pass (or its
+      // known absence, null) keeps a second read from observing a changed
+      // file and dropping capture details and references the first kept.
+      recordedPhase = writeCancelledMediaFailure(
+        context.store,
+        context.paths,
+        statement,
+        statement.mediaRefusal,
+        prepared ?? null,
+      );
+      failureKept = true;
+    } else failureKept = clearFailureArtifact(context, { summary: statement.summary });
   } catch {
     /* the terminal event remains the authority */
   }
@@ -148,11 +180,26 @@ export function commitCancellation(
     ...(statement.cancelReason ? { cancelReason: statement.cancelReason } : {}),
     payload: {
       ...kept,
+      ...(statement.mediaRefusal && failureKept
+        ? { phase: prepared?.captureFailure ? recordedPhase : "harness" }
+        : {}),
       ...(failureKept ? { failure_ref: "final/failure.yaml" } : {}),
       ...(statement.cancelReason ? { cancel_reason: statement.cancelReason } : {}),
       ...(attempts ? { pool_attempts: statement.poolAttempts } : {}),
     },
   };
+}
+
+/** The failure record the strategy prepared before cancellation won, if any. */
+function preparedFailure(context: AnnouncedRunContext): RunFailure | undefined {
+  try {
+    const parsed = RunFailure.safeParse(
+      context.store.readYaml<unknown>(join(context.paths.finalDir, "failure.yaml")),
+    );
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Preserve the existing timeline detail when the daemon Stop also explains

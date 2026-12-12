@@ -197,7 +197,7 @@ describe("command registry — the one owner of the CLI surface", () => {
       "in-place",
       "auxiliary-writable-root",
     ];
-    const askMode = ["n", "deep-scan", "output-schema"];
+    const askMode = ["n", "deep-scan", "output-schema", "no-project", "new-thread"];
     const planMode = ["n", "council"];
     const matrix: Record<string, string[]> = {
       ask: [...common, ...askMode],

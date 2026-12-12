@@ -254,6 +254,8 @@ extension TurnFailureCard {
     static func namesRefusal(_ run: TaskRun) -> Bool {
         RunFacts.refusal(run) != nil
             || (run.phase.isFailureShaped && RunFacts.patchRefusalTitle(code: run.failureCode) != nil)
+            || ((run.phase.isFailureShaped || run.phase == .cancelled)
+                && RunFacts.unknownDeliveryTitle(code: run.failureCode) != nil)
     }
 
     /// Every input from the run's typed facts, so the card is composed here and
@@ -261,11 +263,15 @@ extension TurnFailureCard {
     init(run: TaskRun, reason: String, openRun: @escaping () -> Void) {
         let refusal = RunFacts.refusal(run)
         let record = run.failureRecord
+        let cancellationTitle = run.phase == .cancelled
+            ? RunReasonLabel.label(run.outcomeFacts?.reason) ?? run.phase.label
+            : nil
         let shortfall = refusal == nil ? nil : record?.rawContextShortfall.map {
             RunFacts.shortfall($0, earlierFailedTries: record?.poolAttempts.count ?? 0)
         }
         self.init(
-            title: refusal?.title ?? RunFacts.patchRefusalTitle(code: run.failureCode)
+            title: cancellationTitle ?? refusal?.title ?? RunFacts.patchRefusalTitle(code: run.failureCode)
+                ?? RunFacts.unknownDeliveryTitle(code: run.failureCode)
                 ?? RunReasonLabel.label(run.outcomeFacts?.reason) ?? run.phase.label,
             refused: refusal != nil,
             category: run.failureCategory.flatMap { $0 == "unknown" ? nil : $0 },
@@ -276,7 +282,8 @@ extension TurnFailureCard {
             },
             reason: reason,
             shortfall: shortfall,
-            nextActions: shortfall == nil ? [] : record?.nextActions ?? [],
+            nextActions: shortfall != nil || RunFacts.unknownDeliveryTitle(code: run.failureCode) != nil
+                ? record?.nextActions ?? [] : [],
             openRun: openRun)
     }
 }

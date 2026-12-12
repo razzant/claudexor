@@ -3,7 +3,13 @@
  * trailer an MCP host renders and its structured machine mirror. Kept out of
  * index.ts so the tool wiring stays within the readability ratchet.
  */
-import { acceptedReceiptMetadata, ControlRouteControl, readDecidingRoute } from "@claudexor/schema";
+import {
+  acceptedReceiptMetadata,
+  ControlRouteControl,
+  readDecidingRoute,
+  runFactsForReader,
+  type RunFailure,
+} from "@claudexor/schema";
 
 /**
  * Render a run result for an MCP host: the human-readable summary FIRST, then
@@ -89,21 +95,19 @@ export function runRouteLines(r: Record<string, unknown>): string[] {
 }
 
 /** Keep the default structured MCP payload readable by released strict clients. */
-export function withoutRouteReceipt(r: Record<string, unknown>): Record<string, unknown> {
+export function mcpRunForReader(
+  r: Record<string, unknown>,
+  includeRouteReceipt = false,
+): Record<string, unknown> {
   const { route: _route, routeControls: _controls, ...legacy } = r;
-  if (
-    legacy["failure"] &&
-    typeof legacy["failure"] === "object" &&
-    !Array.isArray(legacy["failure"])
-  ) {
-    const {
-      credentialReadiness: _readiness,
-      attemptIsAuthor: _author,
-      ...failure
-    } = legacy["failure"] as Record<string, unknown>;
-    return { ...legacy, failure };
-  }
-  return legacy;
+  const result = includeRouteReceipt ? r : legacy;
+  const failure = result["failure"];
+  return failure && typeof failure === "object" && !Array.isArray(failure)
+    ? {
+        ...result,
+        ...runFactsForReader({ failure: failure as RunFailure }, true, includeRouteReceipt),
+      }
+    : result;
 }
 
 /**
@@ -134,7 +138,7 @@ export function structuredRunResult(result: unknown): Record<string, unknown> {
     outcomeFacts:
       r["outcomeFacts"] && typeof r["outcomeFacts"] === "object" ? r["outcomeFacts"] : null,
     failure:
-      r["failure"] && typeof r["failure"] === "object" ? withoutRouteReceipt(r)["failure"] : null,
+      r["failure"] && typeof r["failure"] === "object" ? mcpRunForReader(r)["failure"] : null,
     applyEligibility:
       r["applyEligibility"] && typeof r["applyEligibility"] === "object"
         ? r["applyEligibility"]

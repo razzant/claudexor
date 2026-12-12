@@ -1,4 +1,4 @@
-import type { RunFailure } from "./control-run-failure.js";
+import { POST_6_6_4_FAILURE_CODES, type RunFailure } from "./control-run-failure.js";
 import type { DecisionRecord, RunOutcomeFacts } from "./decision.js";
 import { ControlRouteInfo, readDecidingRoute } from "./route-model.js";
 import type { RunFacts } from "./run-facts.js";
@@ -15,12 +15,30 @@ interface RunFactHolder {
 const engineStop = (facts: RunOutcomeFacts): RunOutcomeFacts =>
   facts.reason === "run_deadline_expired" ? { ...facts, reason: "host_cancelled" } : facts;
 
-/** Released readers reject new closed-set deadline values or route keys. Preserve the
- * stop category (never user Stop or maxSeconds) and leave the recorded facts intact. */
+/** A failure without a post-6.6.4 code and refusal (`delivery_unknown`, `provider_refused`);
+ * its category, message and next actions still say what happened and what to do. */
+function releasedFailure(failure: RunFailure): RunFailure {
+  const newCode = failure.code !== null && POST_6_6_4_FAILURE_CODES.has(failure.code);
+  const newRefusal =
+    failure.requestRefusal !== undefined &&
+    POST_6_6_4_FAILURE_CODES.has(failure.requestRefusal.kind);
+  if (!newCode && !newRefusal) return failure;
+  const { requestRefusal, ...readable } = failure;
+  return {
+    ...readable,
+    ...(newRefusal ? {} : requestRefusal ? { requestRefusal } : {}),
+    code: newCode ? null : failure.code,
+  };
+}
+
+/** Released readers reject new closed-set deadline values, failure codes or route keys.
+ * Preserve the stop category (never user Stop or maxSeconds) and the failure category,
+ * and leave the recorded facts intact. */
 export function runFactsForReader<T extends RunFactHolder>(
   run: T,
   readsDeadline: boolean,
   routeReceipt = false,
+  readsFailureCodes = false,
 ): T {
   let readable = run;
   if (!routeReceipt && run.route) {
@@ -30,6 +48,10 @@ export function runFactsForReader<T extends RunFactHolder>(
   if (!routeReceipt && (run.failure?.credentialReadiness || run.failure?.attemptIsAuthor)) {
     const { credentialReadiness: _enriched, attemptIsAuthor: _author, ...failure } = run.failure;
     readable = { ...readable, failure };
+  }
+  if (!readsFailureCodes && readable.failure) {
+    const failure = releasedFailure(readable.failure);
+    if (failure !== readable.failure) readable = { ...readable, failure };
   }
   if (readsDeadline) return readable;
   run = readable;
@@ -71,14 +93,22 @@ export function threadHistoryForReader(
     routeReceipt,
     readsDeadline,
     readsClaudeReplies,
+    readsFailureCodes,
   }: {
     routeReceipt: boolean;
     readsDeadline?: boolean;
     readsClaudeReplies?: boolean;
+    readsFailureCodes?: boolean;
   },
 ): ThreadHistoryPage {
+  const codes = readsFailureCodes === true;
   const project = <T extends RunFactHolder>(run: T, route: ControlRouteInfo | null): T =>
-    runFactsForReader(run.route ? { ...run, route } : run, readsDeadline === true, routeReceipt);
+    runFactsForReader(
+      run.route ? { ...run, route } : run,
+      readsDeadline === true,
+      routeReceipt,
+      codes,
+    );
   const { headRun } = page.header;
   return {
     ...page,
@@ -89,7 +119,12 @@ export function threadHistoryForReader(
             ...headRun,
             run: routeReceipt
               ? project(headRun.run, readDecidingRoute(headRun.run.route))
-              : runFactsForReader(withoutHeadRoute(headRun.run), readsDeadline === true),
+              : runFactsForReader(
+                  withoutHeadRoute(headRun.run),
+                  readsDeadline === true,
+                  false,
+                  codes,
+                ),
           },
         }
       : page.header,

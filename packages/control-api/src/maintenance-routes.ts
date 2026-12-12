@@ -12,7 +12,7 @@ import {
   Id,
 } from "@claudexor/schema";
 import type { OperationDraft } from "./operation-draft.js";
-import { queryParam } from "./operation-parameters.js";
+import { FAILURE_CODES_HEADER, queryParam } from "./operation-parameters.js";
 import { assertOnlyQueryParams, optionalBooleanQuery } from "./query.js";
 import { requiredIdempotencyKey } from "./run-start.js";
 import { runIdempotentDelivery, type DeliveryCommandServices } from "./run-apply-routes.js";
@@ -64,6 +64,7 @@ export const MAINTENANCE_OPERATION_DRAFTS: OperationDraft[] = [
     requestSchema: null,
     responseSchema: "ControlRouteHealth",
     responseKind: "json",
+    parameters: [FAILURE_CODES_HEADER],
     summary:
       "Count the last seven days of terminal runs per harness and effective access profile, with each route's most frequent failures; computed on demand from retained run records, facts without thresholds.",
   },

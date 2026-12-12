@@ -2,6 +2,35 @@ import { describe, expect, it } from "vitest";
 import { parseChatCompletion, parseModelsList } from "./parse.js";
 
 describe("parseChatCompletion", () => {
+  const withContent = (content: unknown, finish_reason = "stop") =>
+    parseChatCompletion({ choices: [{ message: { content }, finish_reason }] });
+
+  it("reads a refusal part beside only whitespace text as the provider's refusal", () => {
+    const r = withContent([
+      { type: "text", text: "\n " },
+      { type: "refusal", refusal: "I can't help with that file." },
+    ]);
+    expect(r.refusal).toBe("I can't help with that file.");
+    expect(r.unusable_choice).toBeNull();
+  });
+
+  it("keeps ordered meaningful text as the answer beside an auxiliary refusal part", () => {
+    const r = withContent([
+      { type: "text", text: "Here is " },
+      { type: "refusal", refusal: "one part withheld" },
+      { type: "text", text: "the plan." },
+    ]);
+    expect(r.refusal).toBeNull();
+    expect(r.text).toBe("Here is the plan.");
+  });
+
+  it("keeps an explicit empty successful answer distinct from a refusal", () => {
+    const r = withContent("");
+    expect(r.refusal).toBeNull();
+    expect(r.text).toBe("");
+    expect(r.unusable_choice).toBeNull();
+  });
+
   it("extracts text, model, and usage from an OpenAI-compatible response", () => {
     const r = parseChatCompletion({
       model: "gpt-4o-mini",
@@ -67,6 +96,17 @@ describe("parseChatCompletion", () => {
   it("handles empty/malformed responses gracefully", () => {
     expect(parseChatCompletion({}).text).toBe("");
     expect(parseChatCompletion({ choices: [] }).model).toBeNull();
+    expect(parseChatCompletion({ choices: [] }).unusable_choice).toBe("no_choice");
+    expect(parseChatCompletion({ choices: [{}] }).unusable_choice).toBe("no_message");
+    expect(parseChatCompletion({ choices: [{ message: [] }] }).unusable_choice).toBe("no_message");
+    expect(
+      parseChatCompletion({ choices: [{ message: { content: "" }, finish_reason: "stop" }] }),
+    ).toMatchObject({
+      unusable_choice: null,
+      text: "",
+      diagnostic_text: "",
+      finish_reason: "stop",
+    });
   });
 
   it("retains allowlisted terminal provider-error facts and string diagnostics", () => {
@@ -159,14 +199,14 @@ describe("parseChatCompletion", () => {
     ).toMatchObject({ error_type: null, provider_code: null });
   });
 
-  it("retains stop/length as ordinary finish reasons and never stringifies rich content for diagnostics", () => {
+  it("retains stop/length and decodes native text parts without stringifying rich content", () => {
     expect(
       parseChatCompletion({
         choices: [
           { message: { content: [{ type: "text", text: "rich" }] }, finish_reason: "length" },
         ],
       }),
-    ).toMatchObject({ finish_reason: "length", diagnostic_text: null });
+    ).toMatchObject({ finish_reason: "length", text: "rich", diagnostic_text: "rich" });
     expect(
       parseChatCompletion({ choices: [{ message: { content: "done" }, finish_reason: "stop" }] }),
     ).toMatchObject({ finish_reason: "stop", diagnostic_text: "done" });

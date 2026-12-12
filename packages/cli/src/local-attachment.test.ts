@@ -28,6 +28,15 @@ describe("resolveLocalAttachment", () => {
     ["report.markdown", "text/markdown"],
     ["report.json", "application/json"],
     ["image.png", "image/png"],
+    ["clip.mp4", "video/mp4"],
+    ["clip.MOV", "video/quicktime"],
+    ["clip.webm", "video/webm"],
+    ["voice.ogg", "audio/ogg"],
+    ["voice.oga", "audio/ogg"],
+    ["voice.opus", "audio/ogg"],
+    ["tone.wav", "audio/wav"],
+    ["song.mp3", "audio/mpeg"],
+    ["memo.m4a", "audio/mp4"],
     ["unknown.bin", "application/octet-stream"],
   ])("detects the MIME of %s before upload", (name, mime) => {
     const root = reapMk(join(tmpdir(), "claudexor-local-mime-"));

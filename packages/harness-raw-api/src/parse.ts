@@ -1,8 +1,12 @@
 export interface ChatResult {
   text: string;
+  /** An explicit refusal carried in place of an ordinary completion. */
+  refusal: string | null;
   diagnostic_text: string | null;
   finish_reason: string | null;
   provider_error: ParsedProviderError | null;
+  /** Missing choice/message or no decodable text content. An explicit empty string is text. */
+  unusable_choice: "no_choice" | "no_message" | "unreadable_content" | null;
   model: string | null;
   usage: { input_tokens?: number; output_tokens?: number; provider_cost?: number };
 }
@@ -91,11 +95,54 @@ function parseTokenCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-/** Parse an OpenAI-compatible /chat/completions response. */
+/** Keep native text parts in order. Non-text parts never become `[object Object]`. */
+function completionText(content: unknown): string | null {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  const parts = content.flatMap((part: unknown) =>
+    isObject(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : [],
+  );
+  return parts.length ? parts.join("") : null;
+}
+
+function completionRefusal(
+  message: unknown,
+  text: string | null,
+  finishReason: string | null,
+): string | null {
+  if (isObject(message)) {
+    if (typeof message.refusal === "string" && message.refusal.trim()) return message.refusal;
+    // Refusal parts answer only when no meaningful text does: whitespace around
+    // them is no answer, while ordered text beside an auxiliary part still is.
+    if (!text?.trim() && Array.isArray(message.content)) {
+      const parts = message.content.flatMap((part: unknown) =>
+        isObject(part) && part.type === "refusal" && typeof part.refusal === "string"
+          ? [part.refusal]
+          : [],
+      );
+      const refusal = parts.join("");
+      if (refusal.trim()) return refusal;
+    }
+  }
+  if (finishReason !== "content_filter") return null;
+  return text?.trim() ? text : "The provider filtered the response.";
+}
+
+/** Parse an OpenAI-compatible response, preserving usage even on terminal errors. */
 export function parseChatCompletion(json: any): ChatResult {
-  const choice = json?.choices?.[0];
-  const content = choice?.message?.content;
-  const text = String(content ?? "");
+  const choice = Array.isArray(json?.choices) ? json.choices[0] : undefined;
+  const text = completionText(choice?.message?.content);
+  const finishReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : null;
+  const refusal = completionRefusal(choice?.message, text, finishReason);
+  const unusable = refusal
+    ? null
+    : !isObject(choice)
+      ? "no_choice"
+      : !isObject(choice.message)
+        ? "no_message"
+        : text === null
+          ? "unreadable_content"
+          : null;
   const usage = json?.usage ?? {};
   const inputTokens = parseTokenCount(usage.prompt_tokens);
   const outputTokens = parseTokenCount(usage.completion_tokens);
@@ -104,10 +151,12 @@ export function parseChatCompletion(json: any): ChatResult {
       ? usage.cost
       : undefined;
   return {
-    text,
-    diagnostic_text: typeof content === "string" ? content : null,
-    finish_reason: typeof choice?.finish_reason === "string" ? choice.finish_reason : null,
-    provider_error: parseProviderError(choice?.error),
+    text: text ?? "",
+    refusal,
+    diagnostic_text: text,
+    finish_reason: finishReason,
+    provider_error: parseProviderError(choice?.error) ?? parseProviderError(json?.error),
+    unusable_choice: unusable,
     model: typeof json?.model === "string" ? json.model : null,
     usage: {
       ...(inputTokens === undefined ? {} : { input_tokens: inputTokens }),
@@ -117,8 +166,25 @@ export function parseChatCompletion(json: any): ChatResult {
   };
 }
 
+function isObject(value: unknown): value is Record<string, any> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Only a structured message is eligible for display, not an arbitrary response body. */
+export function providerHttpMessage(body: string): string | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (!isObject(value)) return null;
+  const message = isObject(value.error) ? value.error.message : value.message;
+  return typeof message === "string" && message.trim() ? message.trim() : null;
+}
+
 function parseProviderError(value: unknown): ParsedProviderError | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  if (!isObject(value)) return null;
   const error = value as Record<string, unknown>;
   if (typeof error["code"] !== "number" || !Number.isFinite(error["code"])) return null;
   if (typeof error["message"] !== "string") return null;

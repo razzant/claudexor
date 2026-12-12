@@ -17,6 +17,7 @@
  */
 import {
   ControlRouteHealth,
+  POST_6_6_4_FAILURE_CODES,
   RETIRED_EXTERNAL_SANDBOX_FULL,
   ROUTE_HEALTH_MESSAGE_MAX_CHARS,
   ROUTE_HEALTH_TOP_FAILURES,
@@ -31,6 +32,27 @@ import { redactSecrets } from "@claudexor/util";
 import type { DaemonRunRecord } from "./run-record.js";
 import type { RouteHealthFacts } from "./route-health-facts.js";
 import { summarizeRunPage } from "./run-list.js";
+
+/** Route health as a reader without `x-claudexor-failure-codes: 1` reads it: a
+ * post-6.6.4 code group (`delivery_unknown`, `provider_refused`) keeps its
+ * category, message and count with code null. */
+export function routeHealthForReader(
+  health: ControlRouteHealth,
+  failureCodes: boolean,
+): ControlRouteHealth {
+  if (failureCodes) return health;
+  const released = (group: ControlRouteHealthFailure) =>
+    group.code !== null && POST_6_6_4_FAILURE_CODES.has(group.code)
+      ? { ...group, code: null }
+      : group;
+  return {
+    ...health,
+    routes: health.routes.map((route) => ({
+      ...route,
+      topFailures: route.topFailures.map(released),
+    })),
+  };
+}
 
 /** Records read per daemon page while scanning (the run list's own default page). */
 export const ROUTE_HEALTH_PAGE_LIMIT = 200;

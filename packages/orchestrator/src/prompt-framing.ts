@@ -7,6 +7,50 @@ export function threadContextPointer(path: string): string {
   return `Earlier conversation context for this thread is at: ${path} — read it before answering.`;
 }
 
+/** A turn's thread record (INV-137): a pointer line that follows the question, or
+ * a record that leads it. */
+export interface TurnContinuity {
+  pointerLine: string | null;
+  lead?: string;
+}
+
+/** The thread's continuation packet for this turn (INV-137): a pointer to its file,
+ * or, on a route whose process reads no path (`git_patch_envelope`, the raw API),
+ * the packet's byte-bounded inline copy (`ContinuityResult.inlineMarkdown`) in the
+ * prompt itself, BEFORE the question it ends by naming, so the question is the
+ * last thing read. Only this turn's own attachments ride along: an earlier turn's
+ * files are known only through its text record. */
+export function threadContinuity(
+  path: string,
+  inlineMarkdown: string | null,
+  route: { implementationTransport?: string } | undefined,
+): TurnContinuity {
+  if (inlineMarkdown === null || route?.implementationTransport !== "git_patch_envelope")
+    return { pointerLine: threadContextPointer(path) };
+  return {
+    pointerLine: null,
+    lead: [
+      "Earlier conversation context for this thread follows. Files attached to earlier turns are not attached again; only this text record of those turns is.",
+      inlineMarkdown.trim(),
+      "## The question to answer now",
+    ].join("\n\n"),
+  };
+}
+
+/** The question, after the record that leads it when there is one. */
+export function ledBy(continuity: TurnContinuity | null | undefined, prompt: string): string {
+  return continuity?.lead ? `${continuity.lead}\n\n${prompt}` : prompt;
+}
+
+/** A turn's prompt: its record (leading, or a pointer after it) and other pointers. */
+export function turnPrompt(
+  continuity: TurnContinuity | null | undefined,
+  prompt: string,
+  ...pointers: (string | null | undefined)[]
+): string {
+  return promptWithPointers(ledBy(continuity, prompt), continuity?.pointerLine, ...pointers);
+}
+
 export function promptWithPointers(
   prompt: string,
   ...pointers: (string | null | undefined)[]

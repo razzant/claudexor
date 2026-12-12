@@ -47,6 +47,29 @@ describe("enqueueAndAwait caller idempotency", () => {
     expect(posts[1]!.body).not.toHaveProperty("idempotencyKey");
   });
 
+  it("continues a thread in its own scope without registering the caller's cwd", async () => {
+    const posts: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        posts.push({ url, body: JSON.parse(String(init.body)) });
+        return Response.json({ jobId: "job", runId: "run", runDir: "/fixture" });
+      }),
+    );
+    const client = { status: vi.fn().mockResolvedValue({ state: "running" }) };
+    const body = {
+      ...request,
+      threadId: "thr-1",
+      scope: { kind: "project", root: "/elsewhere" },
+      execution: { isolation: "envelope" },
+    };
+    await enqueueAndAwait(client as never, addr, body, { waitForTerminal: false });
+    // One POST, to the thread: the route derives scope from the thread itself.
+    expect(posts).toEqual([
+      { url: `${addr.baseUrl}/v2/threads/thr-1/turns`, body: { mode: "ask", prompt: "inspect" } },
+    ]);
+  });
+
   it("preserves internal Delegate admission when the caller supplies no key", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);

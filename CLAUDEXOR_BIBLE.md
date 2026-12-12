@@ -616,9 +616,11 @@ invariant or operator decision before proceeding.
 - **INV-071** `Ask` may answer general questions without a project, using a
   non-sensitive synthetic cwd and storing artifacts in the user-level
   Claudexor store. Project-aware modes require an explicit project and
-  never silently fall back to a process cwd in the app; the CLI's contract
-  is that the invoking directory IS the project scope. verify: canary
-  `[INV-071:project-context-explicit]`; app no-project tests.
+  never silently fall back to a process cwd in the app; in the CLI the
+  invoking directory stays the project scope by default, and only a new `Ask`
+  with an explicit `--no-project` runs without a project. verify: canary
+  `[INV-071:project-context-explicit]`, `[INV-071:cli-no-project-media]`;
+  app no-project tests.
 - **INV-072** Ordinary project runs (and Best-of candidates) execute in
   isolated envelopes under the external per-project runtime namespace
   (`~/.claudexor/v3/projects/<project-sha256>/workspaces/.../tree`), with the

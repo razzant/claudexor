@@ -332,6 +332,8 @@ export interface RenderCliFailureOptions {
    * secret-redacted with the rest of the envelope.
    */
   extras?: Record<string, unknown>;
+  /** Known command identity rendered on the same human failure line. */
+  textContext?: string;
 }
 
 /**
@@ -370,7 +372,9 @@ export function renderCliFailure(
     if (opts.stream) printJsonLine(envelope);
     else printJson(envelope);
   } else {
-    process.stderr.write(`${message}\n`);
+    process.stderr.write(
+      `${message}${opts.textContext ? ` (${redactSecrets(opts.textContext)})` : ""}\n`,
+    );
   }
   return exitCode;
 }

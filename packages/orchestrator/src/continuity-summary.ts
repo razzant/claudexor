@@ -31,7 +31,12 @@ import {
   type HarnessAdapter,
   type ProcessingAdmission,
 } from "@claudexor/core";
-import { noFinalAnswerText, tailBytes, type ContinuityTurn } from "./continuity.js";
+import {
+  noFinalAnswerText,
+  SUMMARY_BUDGET_BYTES,
+  tailBytes,
+  type ContinuityTurn,
+} from "./continuity.js";
 import { admitCurrentProfileDispatch, type ModelGovernedRoute } from "./modelGovernance.js";
 import { familyMemberBlock, type DeclaredAuthModes } from "./family-account-admission.js";
 
@@ -39,13 +44,11 @@ import { familyMemberBlock, type DeclaredAuthModes } from "./family-account-admi
 export const SUMMARY_TIMEOUT_MS = 60_000;
 /**
  * UTF-8 bytes of each collapsed turn fed to the summariser (prompt + output
- * halves). Like the summary allowance below, it counts retained text only: a
- * cut adds its "…" mark outside the allowance (`boundBytes`; before the kept
- * end of an unfinished turn's output).
+ * halves). Like the summary allowance (SUMMARY_BUDGET_BYTES), it counts retained
+ * text only: a cut adds its "…" mark outside the allowance (`boundBytes`; before
+ * the kept end of an unfinished turn's output).
  */
 const PER_TURN_INPUT_BYTES = 4 * 1024;
-/** UTF-8 bytes retained from the summary answer. */
-const MAX_SUMMARY_BYTES = 8 * 1024;
 
 export interface SummaryRunParams {
   adapter: HarnessAdapter;
@@ -304,5 +307,5 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
   }
   if (abort.signal.aborted) return null;
   const text = answer.text().trim();
-  return text ? boundBytes(text, MAX_SUMMARY_BYTES) : null;
+  return text ? boundBytes(text, SUMMARY_BUDGET_BYTES) : null;
 }

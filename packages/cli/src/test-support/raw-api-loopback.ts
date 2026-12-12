@@ -31,6 +31,17 @@ export interface Answer {
   text?: string;
   /** `usage.cost`, the provider's declared USD receipt. */
   cost?: number;
+  /** Close the connection after reading the request, before any answer. */
+  drop?: boolean;
+  /** Answer the POST with this HTTP error status instead of a completion. */
+  status?: number;
+  location?: string;
+  /** Called after the whole POST arrived; leave the reply pending until the caller aborts. */
+  hold?: () => void;
+  /** Answer HTTP 200 whose choice failed with this provider error type. */
+  providerErrorType?: string;
+  /** Answer HTTP 200, finish `stop`, whose message is blank text beside this refusal part. */
+  refusal?: string;
 }
 
 export interface Loopback {
@@ -76,17 +87,46 @@ export async function startLoopback(): Promise<Loopback> {
       const body = JSON.parse(raw) as { model: string };
       state.posts.push({ auth, body });
       const answer = state.answers.shift() ?? { text: "done" };
+      if (answer.hold) {
+        answer.hold();
+        return;
+      }
+      if (answer.drop) {
+        req.socket.destroy();
+        return;
+      }
+      if (answer.status) {
+        res.statusCode = answer.status;
+        if (answer.location) res.setHeader("location", answer.location);
+        res.end("upstream error");
+        return;
+      }
       res.end(
         JSON.stringify({
           model: body.model,
           choices: [
             {
               message: {
-                content: answer.patch
-                  ? JSON.stringify({ patch: answer.patch })
-                  : (answer.text ?? "done"),
+                content:
+                  answer.refusal !== undefined
+                    ? [
+                        { type: "text", text: "\n " },
+                        { type: "refusal", refusal: answer.refusal },
+                      ]
+                    : answer.patch
+                      ? JSON.stringify({ patch: answer.patch })
+                      : (answer.text ?? "done"),
               },
-              finish_reason: "stop",
+              finish_reason: answer.providerErrorType ? "error" : "stop",
+              ...(answer.providerErrorType
+                ? {
+                    error: {
+                      code: 502,
+                      message: "upstream failed mid-answer",
+                      metadata: { error_type: answer.providerErrorType },
+                    },
+                  }
+                : {}),
             },
           ],
           usage: {

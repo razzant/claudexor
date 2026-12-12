@@ -272,6 +272,7 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
 // existing CLI/MCP/ACP import path stable.
 import {
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_FAILURE_CODES_HEADER,
   CONTROL_PROTOCOL_MAJOR,
   CONTROL_QUOTA_SOURCES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
@@ -301,6 +302,7 @@ export function controlApiFetch(
     headers.set(CONTROL_CAPABILITIES_HEADER, "1");
     headers.set(CONTROL_ROUTE_RECEIPT_HEADER, "1");
     headers.set(CONTROL_QUOTA_SOURCES_HEADER, "1");
+    headers.set(CONTROL_FAILURE_CODES_HEADER, "1");
   }
   if (
     (init.method ?? "GET").toUpperCase() === "POST" &&

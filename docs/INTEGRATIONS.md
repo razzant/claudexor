@@ -290,9 +290,14 @@ never proves that no process ran. The run summary projects them as `routeControl
 [route controls receipt](ARCHITECTURE.md#route-controls-receipt).
 Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
 account-readiness fields in HTTP run summaries, run detail and thread history.
-The default wire shape remains readable by 6.2.0 clients. External MCP clients
+The default wire shape remains readable by 6.2.0 clients. Send
+`X-Claudexor-Failure-Codes: 1` to read `delivery_unknown` and `provider_refused`
+as `failure.code` and `failure.requestRefusal`, and in route health as
+`topFailures[].code`; without it such a failure keeps its category, message and next actions with `code: null`,
+which 6.6.4 readers decode. External MCP clients
 can request the enriched structured result with `includeRouteReceipt: true` on
-`claudexor_run_result`; the ordinary tools can display it as text.
+`claudexor_run_result`; the ordinary tools can display it as text. MCP keeps
+the released failure vocabulary independently of the route opt-in.
 
 `claudexor inspect <run_id> --json`
 projects the run artifacts: output-ready state, the task contract, the
@@ -1294,7 +1299,39 @@ and internal resolved Attachment objects are invalid run references. Omission
 keeps the existing run behavior. The ordinary daemon admission, model-purpose
 resource rejection, and selected lanes' finite
 MIME/size/count limits still apply. A ready resource is reusable by any later
-run, turn or task of the same store.
+run, turn or task of the same store. Video, audio and PDF reach a model natively
+only through the `openrouter` lane (`--harness openrouter`, or OpenRouter alone in
+the app's pool). That lane reads no project files, so it answers an Ask without a
+project: in the app with no project selected, or `claudexor ask --no-project "What
+plays when the cut happens?" --harness openrouter --model google/<gemini-model>
+--attach clip.mp4`; the same Ask with a project refuses before any request (#137). No
+other lane declares video or audio, so such a request is never rerouted to
+another payer. Codex also accepts a PDF, as a file its own tools read, so name
+`--harness openrouter` when the model itself must read the pages. An Ask is
+one-shot; `--new-thread` starts a conversation with Ask as its default mode,
+keeping the scope and any explicit harness pool, primary and account. It prints
+the command to continue from any folder, carrying explicit per-turn harness,
+primary, profile and model choices. If the first turn is refused, reuse the
+reported thread ID instead of creating another thread. `--new-thread` cannot join a task group.
+A later turn of the same thread on this lane gets the earlier turns as a
+size-bounded text record before its question, never their files again. The
+request has 180 s from its POST to the whole answer, upload included. The media
+POST does not follow redirects or repeat a 421. If its delivery outcome is
+unknown, Claudexor warns that it may have been billed and does not re-send it:
+HTTP readers may opt into the `delivery_unknown` code, while MCP keeps the
+warning and next actions in the released failure shape. Stop or a run deadline
+still ends `cancelled`; after dispatch it likewise warns to check provider
+activity before trying again. A stop before dispatch sends no POST. Known
+connection refusal, 429 and text-only requests keep their ordinary retry policy.
+An explicit model refusal answers an Ask with its reported usage and is not retried.
+In the app, a file no selected lane accepts
+names the one that would (OpenRouter as a manual lane from Auto) and is picked
+again after the pool changes, and an OpenRouter lane with no model chosen for the
+turn or saved in Settings is named before Send. That note does not block: the
+instance's own choice from its environment variable is invisible to the app, and
+a turn with no model at all fails "no model selected" before any request. Run
+Again changes only the prompt and access, so choose the model under More options
+and attach the original files again.
 
 Public MCP exposes `claudexor_store_identity`, `claudexor_upload_import`,
 `claudexor_upload_create`, `claudexor_upload_import_local`,

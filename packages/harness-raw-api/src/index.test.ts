@@ -921,6 +921,54 @@ describe("raw-api terminal provider completions", () => {
     });
   }
 
+  it.each(["implement", "synthesize", "explain"] as const)(
+    "keeps a provider refusal as the %s answer, typed terminal only for a patch, with usage",
+    async (intent) => {
+      const words = "I can't help with that file.";
+      const fetchMock = vi.fn(async () =>
+        responseFor({
+          content: [
+            { type: "text", text: " " },
+            { type: "refusal", refusal: words },
+          ],
+          finishReason: "stop",
+          cost: 0.0042,
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const events = await collect(
+        createRawApiAdapter({ providerUsageCostUnit: "usd" }).run(
+          runSpec(intent, `refused-${intent}`),
+        ),
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
+      expect(events.find((event) => event.type === "message")).toMatchObject({
+        text: words,
+        final: true,
+      });
+      expect(events.some((event) => event.type === "patch_produced")).toBe(false);
+      const error = events.find((event) => event.type === "error");
+      if (intent === "explain") expect(error).toBeUndefined();
+      else {
+        expect(error?.request_refusal).toEqual({
+          kind: "provider_refused",
+          source: "raw_api_answer",
+          cause: "explicit_refusal",
+        });
+        expect(error?.refusal_code).toBeUndefined();
+        // The bounded diagnostic states the outcome; the words stay the answer.
+        expect(error?.error).not.toContain(words);
+      }
+      expect(events.find((event) => event.type === "usage")?.usage).toMatchObject({
+        input_tokens: 7,
+        output_tokens: 3,
+        cost_usd: 0.0042,
+      });
+      expect(events.at(-1)?.type).toBe("completed");
+    },
+  );
+
   it.each(["review", "explain"] as const)(
     "treats finish_reason:error as terminal for %s without emitting partial output",
     async (intent) => {
@@ -1372,9 +1420,12 @@ describe("raw-api terminal provider completions", () => {
     expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
   });
 
+  // Rich content once had no exact text reading, so it was omitted whole. Its text
+  // parts are now read exactly and in order (parse.ts), so they are the model's
+  // partial output (INV-146); a part that is not text still never is.
   it.each([
     ["empty", ""],
-    ["rich", [{ type: "text", text: "rich content" }]],
+    ["non-text rich", [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }]],
   ] as const)("omits partial-output diagnostics for %s message content", async (label, content) => {
     vi.stubGlobal(
       "fetch",
@@ -1389,6 +1440,29 @@ describe("raw-api terminal provider completions", () => {
     const error = events.find((event) => event.type === "error");
     expect(error?.payload).not.toHaveProperty("partial_output");
     expect(error?.payload).not.toHaveProperty("partial_output_truncated");
+  });
+
+  it("keeps only the text parts of rich message content, in order, as partial output", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        responseFor({
+          content: [
+            { type: "text", text: "rich " },
+            { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+            { type: "text", text: "content" },
+          ],
+          finishReason: "error",
+        }),
+      ),
+    );
+    const events = await collect(createRawApiAdapter().run(runSpec("review", "rich-content")));
+    const error = events.find((event) => event.type === "error");
+    expect(error?.payload).toMatchObject({
+      partial_output: "rich content",
+      partial_output_truncated: false,
+    });
+    expect(events.some((event) => event.type === "message")).toBe(false);
   });
 });
 

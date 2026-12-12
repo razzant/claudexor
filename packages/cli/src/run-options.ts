@@ -174,7 +174,8 @@ export function resolveInstructions(args: ParsedArgs): string | undefined {
 /** Validate before daemon startup, thread discovery or attachment upload. */
 export function taskGroupOptions(args: ParsedArgs): { taskGroupId?: string } {
   const taskGroupId = flagStr(args, "task-group-id");
-  if (taskGroupId !== undefined && flagBool(args, "resume"))
-    throw new Error("--task-group-id is not supported with --resume");
+  for (const flag of ["resume", "new-thread"])
+    if (taskGroupId !== undefined && flagBool(args, flag))
+      throw new Error(`--task-group-id is not supported with --${flag}`);
   return taskGroupLaunchMetadata({ taskGroupId, threadId: flagStr(args, "thread") });
 }

@@ -122,8 +122,8 @@ export interface ContinuationPacket {
  * the existing continuity module. */
 export function buildContinuationPacket(req: ContinuityRequest): ContinuationPacket {
   const continuity = buildContinuation(req);
-  const pointerLine = continuity.packetMarkdown
-    ? `Earlier context (${CONTINUATION_PACKET_SENTINEL}) is summarized below; continue the task from there.\n\n${continuity.packetMarkdown}`
+  const pointerLine = continuity.inlineMarkdown
+    ? `Earlier context (${CONTINUATION_PACKET_SENTINEL}) is summarized below; continue the task from there.\n\n${continuity.inlineMarkdown}`
     : `Earlier context (${CONTINUATION_PACKET_SENTINEL}): the prior attempt ran out of room. Continue the task.`;
   return { pointerLine, continuity };
 }

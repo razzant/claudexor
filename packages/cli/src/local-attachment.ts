@@ -37,6 +37,34 @@ export function attachmentTypeFor(path: string): { mime: string; image: boolean 
         mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         image: false,
       };
+    // Media: the type only names the bytes; whether a lane can carry them
+    // natively is its own declared attachment class, never this table.
+    case ".mp4":
+      return { mime: "video/mp4", image: false };
+    case ".mpeg":
+    case ".mpg":
+      return { mime: "video/mpeg", image: false };
+    case ".webm":
+      return { mime: "video/webm", image: false };
+    case ".mov":
+      return { mime: "video/quicktime", image: false };
+    case ".wav":
+      return { mime: "audio/wav", image: false };
+    case ".mp3":
+      return { mime: "audio/mpeg", image: false };
+    case ".ogg":
+    case ".oga":
+    case ".opus":
+      return { mime: "audio/ogg", image: false };
+    case ".flac":
+      return { mime: "audio/flac", image: false };
+    case ".aac":
+      return { mime: "audio/aac", image: false };
+    case ".aif":
+    case ".aiff":
+      return { mime: "audio/aiff", image: false };
+    case ".m4a":
+      return { mime: "audio/mp4", image: false };
     default:
       return { mime: "application/octet-stream", image: false };
   }

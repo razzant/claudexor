@@ -3,12 +3,12 @@ import { assertCandidatePoolAvailable, resolveCandidateHarnessIds } from "./rout
 import { effectivePaidBudget, probeCandidateStatuses } from "./readiness-probe.js";
 import { projectCandidateBrowserPool } from "./candidate-browser.js";
 import { emitPrimaryDivergence } from "./primary-divergence.js";
+import { applyWorkEnvelope, ledBy, threadContinuity, turnPrompt } from "./prompt-framing.js";
 import {
-  applyWorkEnvelope,
-  promptWithPointers as renderPromptWithPointers,
-  threadContextPointer,
-} from "./prompt-framing.js";
-import { requestRefusalFailure } from "./runTerminalResults.js";
+  lastUnknownMediaDelivery,
+  MEDIA_DELIVERY_WARNING,
+  requestRefusalFailure,
+} from "./runTerminalResults.js";
 import {
   openRunScopeCustody,
   prepSignal,
@@ -2098,8 +2098,9 @@ export class Orchestrator {
     physicalDispatchStarted?: () => void,
     /** The lane's route (Agent, Plan, Ask): its withheld-$0 mode, pin, route estimate and
      * declared modes, so the summary send is prepared, judged and priced like the lane's own. */
-    route?: Parameters<typeof summaryRouteFacts>[0],
-  ): Promise<{ pointerLine: string | null } | null> {
+    route?: Parameters<typeof summaryRouteFacts>[0] &
+      Pick<RoutedAdapter, "implementationTransport">,
+  ): Promise<{ pointerLine: string | null; lead?: string } | null> {
     const ctx = runInput.threadContinuity;
     if (!runInput.threadId || !ctx) return null;
     try {
@@ -2151,7 +2152,10 @@ export class Orchestrator {
         paidFallback: this.config(runInput.repoRoot).global.routing.paid_fallback,
         ...summaryRouteFacts(route, this.deps.quotaSnapshots),
       });
-      const result = buildContinuation(req);
+      const result = buildContinuation(
+        req,
+        route?.implementationTransport === "git_patch_envelope",
+      );
       // Disclose on every lane and stamp the turn (INV-137: never silent).
       log?.emit("session.continuity", {
         thread_id: runInput.threadId,
@@ -2165,9 +2169,7 @@ export class Orchestrator {
       if (!result.packetMarkdown) return { pointerLine: null };
       const briefPath = join(paths.contextDir, "THREAD.md");
       await store.writeTextAsync(briefPath, result.packetMarkdown);
-      return {
-        pointerLine: threadContextPointer(briefPath),
-      };
+      return threadContinuity(briefPath, result.inlineMarkdown, route);
     } catch (err) {
       // Continuity is best-effort — a packet-build failure must never fail the
       // run — but it is NEVER silent (INV-137). Disclose the degradation: emit
@@ -2342,7 +2344,7 @@ export class Orchestrator {
         // The child is told that Claudexor adds no outer OS boundary (disclosure 2 of 3)
         // and which explicit service directories it may write besides its tree.
         [
-          prompt,
+          ledBy(laneContinuity, prompt),
           outerBoundaryNotice(harnessHome, routed.auxiliaryWritableRoots),
           await directoryPreparationNotice(envelope, attemptId, log),
           laneContinuity?.pointerLine,
@@ -5389,6 +5391,9 @@ export class Orchestrator {
       lastRun?.attemptId ?? null,
     );
 
+    const cancelledMedia =
+      facts.lifecycle === "cancelled" ? lastUnknownMediaDelivery(convergenceRuns) : undefined;
+    const mediaWarning = cancelledMedia ? `\n\n${MEDIA_DELIVERY_WARNING}` : "";
     // Deliver the converged/last work to final/ so `apply` and `inspect` can
     // use it. Directory results retain complete partial files with their actual
     // lifecycle; direct effects are already applied and promise no rollback.
@@ -5456,7 +5461,7 @@ export class Orchestrator {
       }
       await store.writeTextAsync(
         join(paths.finalDir, "summary.md"),
-        `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}\n- Winner: ${lastRun.attemptId}\n- Review verified (cross-family): ${actualReviewVerified}\n- Apply recommendation: ${decision?.apply_recommendation ?? "inspect"}${stuckNoProgressReason ? `\n- No-progress reason: ${stuckNoProgressReason}` : ""}${convCause ? `\n- Failure: ${convCause}` : ""}${secretDiff.resultSummaryDisclosure(lastRun)}`, convPool)}\n`,
+        `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}\n- Winner: ${lastRun.attemptId}\n- Review verified (cross-family): ${actualReviewVerified}\n- Apply recommendation: ${decision?.apply_recommendation ?? "inspect"}${stuckNoProgressReason ? `\n- No-progress reason: ${stuckNoProgressReason}` : ""}${convCause ? `\n- Failure: ${convCause}` : ""}${secretDiff.resultSummaryDisclosure(lastRun)}${mediaWarning}`, convPool)}\n`,
       );
       // Lifecycle invariant (all modes): output.ready precedes the terminal
       // event so a client that applied the terminal event has the output.
@@ -5502,9 +5507,9 @@ export class Orchestrator {
             : convNeedsDecision
               ? "policy"
               : (convDeclared?.category ?? (guidance.billing ? "harness_error" : "internal")),
-        code: convBudgetMapping?.code ?? convDeclared?.code ?? null,
+        code: convBudgetMapping?.code ?? cancelledMedia?.kind ?? convDeclared?.code ?? null,
         resetsAt: convDeclared?.resetsAt ?? null,
-        requestRefusal: convDeclared?.requestRefusal,
+        requestRefusal: cancelledMedia ?? convDeclared?.requestRefusal,
         quotaRefusal: convDeclared?.quotaRefusal,
         rawContextShortfall: convDeclared?.rawContextShortfall,
         ...convergenceAuthor(lastRun, facts, convNeedsDecision, convCause, convDeclared),
@@ -5520,7 +5525,7 @@ export class Orchestrator {
               ? `review escalated to a human decision after ${attempt} attempt(s)`
               : facts.reason === "stuck_no_progress"
                 ? (stuckNoProgressReason ?? `stuck_no_progress after ${attempt} attempt(s)`)
-                : `${convCause ? `${convCause}\n` : ""}${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""} after ${attempt} attempt(s)${lastDiffStable ? "" : " (diff changed after review; review is stale)"}`),
+                : `${convCause ? `${convCause}\n` : ""}${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""} after ${attempt} attempt(s)${lastDiffStable ? "" : " (diff changed after review; review is stale)"}${mediaWarning}`),
           convPool,
         ),
         poolAttempts: convPool,
@@ -5533,7 +5538,7 @@ export class Orchestrator {
       if (!lastRun || (interrupted && input.inPlace !== true && !lastRun.files)) {
         await store.writeTextAsync(
           join(paths.finalDir, "summary.md"),
-          `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}`, convPool)}\n`,
+          `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}${mediaWarning}`, convPool)}\n`,
         );
         log.emit("output.ready", {
           kind: "summary",
@@ -5605,7 +5610,7 @@ export class Orchestrator {
           delegateFailure.terminalLead(facts, lastRun, convFinalVerify) ??
             (converged && !(lastRun?.files && lastRun.captureRefusal)
               ? `converged in ${attempt} attempt(s)`
-              : `${convCause ? `${convCause}\n` : ""}${facts.lifecycle} after ${attempt} attempt(s)`),
+              : `${convCause ? `${convCause}\n` : ""}${facts.lifecycle} after ${attempt} attempt(s)${mediaWarning}`),
           convPool,
         ),
       candidates: lastRun
@@ -5662,9 +5667,7 @@ export class Orchestrator {
         const spec = HarnessRunSpec.parse({
           session_id: newId("ses"),
           intent: args.intent,
-          prompt: laneContinuity?.pointerLine
-            ? `${args.promptBody}\n\n${laneContinuity.pointerLine}`
-            : args.promptBody,
+          prompt: turnPrompt(laneContinuity, args.promptBody),
           cwd: this.execRootOf(input),
           input_file_dir: paths.contextDir,
           access: "readonly",
@@ -6517,11 +6520,7 @@ export class Orchestrator {
           : null;
         // D-16d: the continuation packet pointer rides after the lane pointer so
         // the fresh session is re-grounded in the exhausted attempt's work.
-        const promptWithPointers = renderPromptWithPointers(
-          explorerPrompt,
-          laneContinuity?.pointerLine,
-          continuationPointer,
-        );
+        const promptWithPointers = turnPrompt(laneContinuity, explorerPrompt, continuationPointer);
         const spec = HarnessRunSpec.parse({
           session_id: newId("ses"),
           intent: opts.intent,

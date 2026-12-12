@@ -366,6 +366,47 @@ struct RoutingConsumerTests {
         #expect(!TurnFailureCard.namesRefusal(run))
     }
 
+    /// A media POST without a usable answer may have been billed: the card says
+    /// so, claims neither sent nor not sent, and keeps the engine's next actions.
+    @MainActor
+    @Test func anUnknownDeliveryIsNamedWithItsWarningBeforeARepeat() throws {
+        var run = TaskRun(
+            id: "run-3", title: "t", prompt: "p", mode: .ask, phase: .failed, project: "none",
+            harnesses: [.openrouter], n: 1, createdAt: .now, updatedAt: .now,
+            spendUsd: 0, capUsd: 0, routeProof: .unverified, attentionNote: nil,
+            plan: [], activity: [], candidates: [], findings: [], diff: [])
+        run.failureCode = "delivery_unknown"
+        run.failureRecord = try JSONDecoder().decode(RunFailureInfo.self, from: Data("""
+            {"code":"delivery_unknown","category":"harness_error","safeMessage":"no usable answer",
+             "nextActions":["Check the provider's activity log before running it again"]}
+            """.utf8))
+        #expect(RunFacts.refusal(run) == nil)
+        #expect(TurnFailureCard.namesRefusal(run))
+        let card = TurnFailureCard(run: run, reason: "no usable answer", openRun: {})
+        #expect(card.title == "Outcome unknown: the request may have reached the provider and been billed")
+        #expect(!card.refused && card.shortfall == nil)
+        #expect(card.nextActions == ["Check the provider's activity log before running it again"])
+        run.phase = .cancelled
+        #expect(TurnFailureCard.namesRefusal(run))
+        let cancelled = TurnFailureCard(run: run, reason: "The request may have been billed", openRun: {})
+        #expect(cancelled.title == run.phase.label)
+        #expect(cancelled.nextActions == card.nextActions)
+    }
+
+    /// The composer says where to choose an API-key lane's model; it names no
+    /// model itself and stays silent once one is chosen or saved, or in Auto.
+    @Test func anApiKeyLaneWithoutAModelIsNamedBeforeSend() {
+        let unset = ComposerModelChoiceNote.Lane(family: .openrouter, chosen: nil, saved: " ")
+        #expect(ComposerModelChoiceNote.message(explicitPool: true, lanes: [unset])
+            == "Pick a model for OpenRouter in More options: none is chosen for this turn or saved in Settings.")
+        let chosen = ComposerModelChoiceNote.Lane(family: .openrouter, chosen: "vendor/m", saved: nil)
+        let saved = ComposerModelChoiceNote.Lane(family: .openrouter, chosen: "", saved: "vendor/m")
+        let native = ComposerModelChoiceNote.Lane(family: .codex, chosen: nil, saved: nil)
+        #expect(ComposerModelChoiceNote.message(explicitPool: true, lanes: [chosen, native]) == nil)
+        #expect(ComposerModelChoiceNote.message(explicitPool: true, lanes: [saved]) == nil)
+        #expect(ComposerModelChoiceNote.message(explicitPool: false, lanes: [unset]) == nil)
+    }
+
     /// A real run whose first try never reached the endpoint (it was down
     /// before that POST: the fake received no POST at all) and whose retry was
     /// refused over a smaller window. The record lists the first try, which is

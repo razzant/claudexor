@@ -32,7 +32,6 @@ import {
   RoutingGoal,
   type ModeKind,
   type ProviderFamily,
-  ControlThreadListResponse,
   RunFailure,
   RunTelemetry,
   StructuredOutputConformance,
@@ -69,7 +68,14 @@ import {
   renderOutputUsageFailure,
 } from "./output-mode.js";
 import { handleHelpRequest } from "./command-help.js";
-import { pickResumableThread } from "./thread-select.js";
+import {
+  cliRunScope,
+  resumeThreadId,
+  startAskThread,
+  threadContinueLine,
+  threadFailureFacts,
+  type CliRunScope,
+} from "./run-scope.js";
 import { KNOWN_FLAGS, VALUE_FLAGS, helpJson, renderHelp } from "./command-registry.js";
 import {
   commandFlagScopeError,
@@ -342,7 +348,9 @@ async function orchestrate(
   let resolvedMaxTurns: number | undefined;
   let resolvedDenyPaths: string[] | undefined;
   let resolvedOutputSchema: Record<string, unknown> | undefined;
+  let scope: CliRunScope;
   try {
+    scope = cliRunScope(args, mode);
     groupMetadata = taskGroupOptions(args);
     reviewerEffortOverrides = reviewerEfforts(args);
     resolvedReviewerModels = reviewerModels(args);
@@ -482,6 +490,7 @@ async function orchestrate(
     attachmentRequest,
     attachmentRefs,
     forced,
+    scope,
   });
 }
 
@@ -521,6 +530,7 @@ interface DaemonRunParams {
   attachmentRequest: ReturnType<typeof attachmentInputs> | undefined;
   attachmentRefs: ResourceAttachmentRef[];
   forced: { deepScan?: boolean; create?: boolean; race?: boolean };
+  scope: CliRunScope;
 }
 
 /** The accepted job and receipt store (or group pair) a machine failure after admission keeps. */
@@ -556,37 +566,15 @@ async function daemonRun(
   // (enqueueAndAwait routes it): the ONE turn-creation path owning scope, lineage and the
   // continuation packet. POST /runs refuses threadId.
   let threadId = flagStr(args, "thread");
-  if (threadId === undefined && flagBool(args, "resume")) {
-    try {
-      const res = await controlApiFetch(addr, "/threads");
-      if (!res.ok) throw new Error(`GET /threads failed: ${res.status}`);
-      // Parse through the typed DTO — the field is camelCase `updatedAt`, and a
-      // hand-rolled `updated_at` read silently sorts undefined and throws.
-      const list = ControlThreadListResponse.parse(await res.json());
-      // Scope to the current project (D28): --resume must never cross into
-      // another project's threads.
-      const newest = pickResumableThread(list.threads, process.cwd());
-      if (!newest) {
-        // D-7 projector on the active surface: NDJSON stream keeps compact
-        // lines; --json prints its one object; text goes to stderr.
-        return renderCliFailure(
-          json || jsonStream,
-          new Error("--resume found no threads to continue in this project"),
-          { messagePrefix: "claudexor:", stream: jsonStream },
-        );
-      }
-      threadId = newest.id;
-    } catch (err) {
-      // Flatten any cause (transport error, malformed-threads Zod parse) into one operational
-      // message: exit code stays 1, no raw Zod dump leaks; the projector owns the envelope.
-      return renderCliFailure(
-        json || jsonStream,
-        new Error(
-          `--resume could not list threads: ${err instanceof Error ? err.message : String(err)}`,
-        ),
-        { messagePrefix: "claudexor:", stream: jsonStream },
-      );
-    }
+  try {
+    if (threadId === undefined && flagBool(args, "resume")) threadId = await resumeThreadId(addr);
+  } catch (err) {
+    // D-7 projector on the active surface: NDJSON stream keeps compact lines;
+    // --json prints its one object; text goes to stderr.
+    return renderCliFailure(json || jsonStream, err, {
+      messagePrefix: "claudexor:",
+      stream: jsonStream,
+    });
   }
   let attachmentRefs = p.attachmentRefs;
   try {
@@ -604,7 +592,11 @@ async function daemonRun(
     return renderCliFailure(
       json || jsonStream,
       new Error(`attachment upload failed: ${err instanceof Error ? err.message : String(err)}`),
-      { messagePrefix: "claudexor:", stream: jsonStream },
+      {
+        messagePrefix: "claudexor:",
+        stream: jsonStream,
+        ...threadFailureFacts(threadId, jsonStream),
+      },
     );
   }
   const body: Record<string, unknown> = {
@@ -621,7 +613,7 @@ async function daemonRun(
     ...(threadId ? { threadId } : {}),
     ...(p.delegate ? { delegate: true } : {}),
     ...(p.council ? { council: true } : {}),
-    scope: { kind: "project", root: process.cwd() },
+    scope: p.scope,
     execution: p.execution,
     ...(p.resolvedHarnesses ? { harnesses: p.resolvedHarnesses } : {}),
     ...(p.resolvedPrimaryHarness ? { primaryHarness: p.resolvedPrimaryHarness } : {}),
@@ -654,6 +646,7 @@ async function daemonRun(
   // Its accepted job and receipt store (or group pair), kept so a failed later read loses neither.
   let acceptedRun: Record<string, unknown> = {};
   try {
+    if (flagBool(args, "new-thread")) body["threadId"] = threadId = await startAskThread(addr, p);
     if (jsonStream) {
       // NDJSON machine surface (W13): an EARLY runId frame first, every run
       // event as its own line (the shared follow pipeline in json mode), and
@@ -662,7 +655,9 @@ async function daemonRun(
       const started = await enqueueAndAwait(client, addr, body, { waitForTerminal: false });
       if (!started.runId) {
         // Even the early-failure path stays valid NDJSON (compact, one line).
-        printJsonLine(projectTerminalRunOutput(started, p.mode, null, { frame: "run.terminal" }));
+        printJsonLine(
+          projectTerminalRunOutput(started, p.mode, null, { frame: "run.terminal", threadId }),
+        );
         return exitCodeForState(started.status);
       }
       terminalRunId = started.runId;
@@ -674,6 +669,7 @@ async function daemonRun(
         runDir: started.runDir,
         jobId: started.jobId,
         mode: p.mode,
+        ...(threadId ? { threadId } : {}),
       });
       // Per-event lines: followRun(json=true) already writes one COMPACT object
       // per event via print(JSON.stringify(ev)).
@@ -688,6 +684,7 @@ async function daemonRun(
         projectTerminalRunOutput(out, p.mode, detail, {
           frame: "run.terminal",
           summary: reason,
+          threadId,
         }),
       );
       return exitCodeForState(status, projectRunOutcomeFacts(detail));
@@ -707,7 +704,7 @@ async function daemonRun(
         ...out,
         outcomeFacts: projectRunOutcomeFacts(detail) ?? undefined,
       });
-      printJson(projectTerminalRunOutput(out, p.mode, detail, { summary: reason }));
+      printJson(projectTerminalRunOutput(out, p.mode, detail, { summary: reason, threadId }));
       return exitCodeForState(out.status, projectRunOutcomeFacts(detail));
     }
     // Text mode: enqueue, live-stream through the shared follow pipeline (replay + push +
@@ -715,6 +712,7 @@ async function daemonRun(
     const started = await enqueueAndAwait(client, addr, body, { waitForTerminal: false });
     if (!started.runId) {
       print(`run did not start: ${started.status}${started.error ? ` — ${started.error}` : ""}`);
+      if (threadId) print(`  thread: ${threadId}`);
       for (const line of terminalRunRequiredActionLines(started)) print(line);
       return exitCodeForState(started.status);
     }
@@ -726,6 +724,7 @@ async function daemonRun(
     const publicStatus = status;
     print("");
     print(`run ${started.runId} [${publicStatus}]`);
+    if (threadId) print(threadContinueLine(p.mode, threadId, p));
     // Server-owned outcome headline (D18), printed verbatim above any output.
     const terminalDetail = await fetchRunDetail(addr, started.runId);
     for (const line of terminalRunDetailLines(terminalDetail)) print(line);
@@ -786,7 +785,11 @@ async function daemonRun(
     return renderCliFailure(json || jsonStream, err, {
       messagePrefix: "claudexor:",
       stream: jsonStream,
-      ...(terminalRunId ? { extras: { runId: terminalRunId, ...acceptedRun } } : {}),
+      ...threadFailureFacts(
+        threadId,
+        jsonStream,
+        terminalRunId ? { runId: terminalRunId, ...acceptedRun } : {},
+      ),
     });
   }
 }

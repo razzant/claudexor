@@ -185,6 +185,7 @@ import {
 } from "@claudexor/util";
 import {
   readFailure,
+  readsFailureCodes,
   readsRouteReceipt,
   runFactsForReader,
   varyRunFacts,
@@ -905,6 +906,7 @@ export class DaemonControlApiServer {
                   ...detailQuery,
                   runDeadlineFacts: runStart.readsRunDeadline(req),
                   routeReceipt: readsRouteReceipt(req),
+                  failureCodes: readsFailureCodes(req),
                   pending: this.pendingInteractionsFor(rec),
                   operator: this.operatorDecisionFor(rec),
                   children: children.map((record) => ({
@@ -2199,6 +2201,7 @@ export class DaemonControlApiServer {
       cached,
       runStart.readsRunDeadline(request),
       readsRouteReceipt(request),
+      readsFailureCodes(request),
     );
     const attention = pendingQuestionAttention(this.pendingInteractionsFor(rec, true));
     return summary.waitingOnUser === attention.waitingOnUser &&

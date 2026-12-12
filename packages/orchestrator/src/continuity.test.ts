@@ -7,6 +7,7 @@ import {
   buildContinuation,
   planContinuation,
   PER_TURN_BUDGET_BYTES,
+  SUMMARY_BUDGET_BYTES,
   TOTAL_BUDGET_BYTES,
   type ContinuityRequest,
   type ContinuityTurn,
@@ -143,6 +144,22 @@ describe("continuity packet budget + fallback (INV-137)", () => {
     // The oldest turn is a one-liner (prompt truncated), the newest verbatim.
     expect(r.packetMarkdown).toMatch(/- Turn 1 — user: prompt 1/);
     expect(Buffer.byteLength(r.packetMarkdown ?? "", "utf8")).toBeGreaterThan(0);
+  });
+
+  it("bounds a long thread's one-line entries, keeping the newest and naming the omitted oldest", () => {
+    const line = "q".repeat(200);
+    const prior = Array.from({ length: 120 }, (_, i) =>
+      turn(`t${i + 1}`, `${i + 1} ${line}`, line),
+    );
+    const packet = buildContinuation(req({ priorTurns: prior })).inlineMarkdown ?? "";
+    const omitted =
+      /- Turns 1–(\d+): omitted from this packet to keep it within its size bound\./.exec(packet);
+    expect(omitted).not.toBeNull();
+    const first = Number(omitted![1]) + 1;
+    expect(packet).toContain(`- Turn ${first} — user: ${first} q`);
+    expect(packet).not.toContain(`- Turn ${first - 1} — user:`);
+    expect(packet).toContain("### Turn 120");
+    expect(Buffer.byteLength(packet, "utf8")).toBeLessThan(26 * 1024);
   });
 
   it("ends each one-line entry on a whole character within its 200-unit allowance (#577)", () => {
@@ -490,5 +507,100 @@ describe("#405 a turn without a final answer, past the output allowance", () => 
     // The answered collapsed turns stay replaced by the summary.
     expect(listed(packet)).toEqual(kept);
     expect(packet).not.toMatch(NO_BROKEN_CHAR);
+  });
+});
+
+describe("the inline copy a prompt carries beside a summary stays bounded (raw API)", () => {
+  /** `count` turns of 200-character questions and outputs; `failed(n)` says which ended
+   * without a final answer. */
+  const thread = (count: number, failed: (n: number) => boolean): ContinuityTurn[] =>
+    Array.from({ length: count }, (_, i) => {
+      const n = i + 1;
+      const t = turn(`t${n}`, `${n} ${"q".repeat(200)}`, `${n} ${"o".repeat(200)}`);
+      if (!failed(n)) return t;
+      return { ...t, noFinalAnswer: "ended", outputSource: `/runs/r${n}/final/retained-output.md` };
+    });
+  const summarized = (priorTurns: ContinuityTurn[], text = "SUMMARY: short.") => {
+    const request = req({ priorTurns });
+    const plan = planContinuation(request);
+    const summary = { upToTurnId: plan.summaryUpToTurnId as string, text };
+    return { plan, r: buildContinuation({ ...request, cachedSummary: summary }) };
+  };
+  const size = (text: string | null) => Buffer.byteLength(text ?? "", "utf8");
+  const lineOf = (packet: string, n: number) =>
+    packet.split("\n").find((l) => l.startsWith(`- Turn ${n} — user:`));
+  const OMITTED =
+    /^- (\d+) older turns without a final answer \(between Turn (\d+) and Turn (\d+)\): omitted from this packet to keep it within its size bound\.$/m;
+
+  it("keeps the complete mechanical turn list on disk and counts only turns sent inline", () => {
+    const request = req({ priorTurns: thread(120, (n) => n === 1) });
+    const withInline = buildContinuation(request);
+    const fileOnly = buildContinuation(request, false);
+    const inline = withInline.inlineMarkdown!;
+    const full = fileOnly.packetMarkdown!;
+    const count = (text: string) => text.match(/^(?:- Turn|### Turn) \d+\b/gm)?.length;
+    expect(count(full)).toBe(120);
+    expect(full).toContain("/runs/r1/final/retained-output.md");
+    expect(withInline.packetMarkdown).toBe(full);
+    expect(fileOnly.inlineMarkdown).toBeNull();
+    expect(fileOnly.disclosure.packetTurns).toBe(120);
+    expect(inline).not.toContain("/runs/r1/final/retained-output.md");
+    expect(withInline.disclosure.packetTurns).toBe(count(inline));
+    expect(withInline.disclosure.packetTurns).toBeLessThan(120);
+    expect(size(inline)).toBeLessThan(TOTAL_BUDGET_BYTES + 1024);
+  });
+
+  it("keeps the newest unfinished lines, counts the rest as unanswered, and THREAD.md keeps every line", () => {
+    for (const count of [120, 400]) {
+      const { plan, r } = summarized(thread(count, () => true));
+      const [inline, full] = [r.inlineMarkdown ?? "", r.packetMarkdown ?? ""];
+      const collapsed = plan.collapsedPrefix.length;
+      // The inline copy does not grow with the thread (THREAD.md was 58,685 B at 120).
+      expect(size(inline)).toBeLessThan(TOTAL_BUDGET_BYTES + 2 * 1024);
+      expect(size(full)).toBeGreaterThan(2 * TOTAL_BUDGET_BYTES);
+      for (let n = 1; n <= collapsed; n += 1) expect(lineOf(full, n)).toBeDefined();
+      expect(full).not.toMatch(OMITTED);
+      const [, omitted, first, last] = OMITTED.exec(inline)!.map(Number);
+      expect([first, last]).toEqual([1, omitted]);
+      expect(lineOf(inline, omitted!)).toBeUndefined();
+      for (let n = omitted! + 1; n <= collapsed; n += 1) {
+        expect(inline).toContain(`${lineOf(full, n)}\n`);
+      }
+      // No turn is called answered, the summary stays, and the newest turn is verbatim.
+      expect(inline).not.toContain("**The assistant answered:**");
+      expect(inline).toContain("## Earlier conversation (summary)\n\nSUMMARY: short.\n");
+      expect(inline).toMatch(/### Turn \d+\n\n\*\*User asked:\*\*/);
+      expect(inline.indexOf("## Recent turns")).toBeGreaterThan(inline.search(OMITTED));
+      expect(inline).toContain(`### Turn ${count}\n`);
+    }
+  });
+
+  it("names the span of omitted unfinished turns among answered ones, and only those", () => {
+    const { r } = summarized(thread(240, (n) => n % 2 === 0));
+    const inline = r.inlineMarkdown ?? "";
+    const [, omitted, first, last] = OMITTED.exec(inline)!.map(Number);
+    expect([first, last]).toEqual([2, 2 * omitted!]);
+    const listed = inline.split("\n").filter((l) => l.startsWith("- Turn "));
+    expect(listed.length).toBeGreaterThan(0);
+    for (const line of listed) expect(line).toContain("assistant (ended without a final answer)");
+    expect(lineOf(inline, last! + 2)).toBe(lineOf(r.packetMarkdown ?? "", last! + 2));
+  });
+
+  it("cuts an oversized cached summary inline and keeps it whole in THREAD.md", () => {
+    const text = `${"S".repeat(3 * SUMMARY_BUDGET_BYTES)} SUMMARY-END`;
+    const { r } = summarized(
+      thread(120, () => true),
+      text,
+    );
+    expect(r.inlineMarkdown).toContain(`\n${"S".repeat(SUMMARY_BUDGET_BYTES)}\n…[truncated]\n`);
+    expect(r.inlineMarkdown).not.toContain("SUMMARY-END");
+    expect(r.packetMarkdown).toContain("SUMMARY-END");
+    expect(size(r.inlineMarkdown)).toBeLessThan(TOTAL_BUDGET_BYTES + SUMMARY_BUDGET_BYTES + 2048);
+  });
+
+  it("matches THREAD.md when no inline trimming is needed, and is absent with no packet", () => {
+    const fallback = buildContinuation(req({ priorTurns: thread(8, () => true) }));
+    expect(fallback.inlineMarkdown).toBe(fallback.packetMarkdown);
+    expect(buildContinuation(req({})).inlineMarkdown).toBeNull();
   });
 });
