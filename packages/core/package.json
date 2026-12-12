@@ -27,7 +27,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@playwright/mcp": "0.0.86",
+    "@playwright/mcp": "0.0.87",
     "@claudexor/schema": "workspace:*",
     "@claudexor/util": "workspace:*"
   },
