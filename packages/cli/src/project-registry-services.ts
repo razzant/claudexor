@@ -26,10 +26,11 @@ export function projectRegistryServices(
       id: string,
       binding: ControlProjectBinding,
       candidate?: string,
+      options?: { folderState: true },
     ) => {
       const registry = projects();
       if (!registry.inspectRegistration) throw unavailable();
-      return registry.inspectRegistration(id, binding, candidate);
+      return registry.inspectRegistration(id, binding, candidate, options);
     },
     releaseProject: async (id: string, binding: ControlProjectBinding) => {
       const registry = projects();

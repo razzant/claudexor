@@ -9,10 +9,12 @@ export function programUpdateAvailable(
   if (!selected || !newest) return "cannot_tell";
   if (selected === newest) return "no";
   if (scheme === "date-hash") {
+    // Every spelling the vendor names builds with: one- or two-digit month and
+    // day, and an optional time of day, which orders nothing.
     const parse = (s: string) => {
-      const m = /^(\d{4})\.(\d{2})\.(\d{2})-([a-zA-Z0-9]+)$/.exec(s);
+      const m = /^(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-\d{2}-\d{2}-\d{2})?-([a-zA-Z0-9]+)$/.exec(s);
       if (!m) return null;
-      const date = `${m[1]}-${m[2]}-${m[3]}`;
+      const date = `${m[1]}-${m[2]!.padStart(2, "0")}-${m[3]!.padStart(2, "0")}`;
       const ms = Date.parse(date);
       return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === date ? date : null;
     };

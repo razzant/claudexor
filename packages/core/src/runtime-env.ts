@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "nod
 import { homedir, userInfo } from "node:os";
 import { commandForFile, interpretedCommand, type HarnessCommand } from "./npm-launch.js";
 import { windowsImageFault } from "./npm-launch.js";
+import { packageFolders, packageLaunch } from "./package-launch.js";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { isLaunchableExecutable } from "./executable-inspection.js";
 import { describeSkipped, launchRefusalError, windowsLaunchRefusal } from "./launch-refusal.js";
@@ -210,9 +211,19 @@ export function resolveHarnessCommandOnPath(
     : harnessSearchDirs(pathValue, platform).flatMap((dir) => names.map((name) => join(dir, name)));
   const skipped: SkippedLaunchCandidate[] = [];
   let command: HarnessCommand | null = null;
+  const packages = packageFolders(platform, source);
+  // Roots whose own launcher refused in this search; their later builds stay refused.
+  const refusedRoots = new Set<string>();
   for (const candidate of candidates) {
     if (maskedPaths.includes(candidate)) continue;
-    command = commandForFile(candidate, pathValue, platform, delimiter, source);
+    // A declared vendor package decides its own files; its script never runs.
+    const packaged = packageLaunch(candidate, packages, platform, source, refusedRoots);
+    command =
+      packaged === null
+        ? commandForFile(candidate, pathValue, platform, delimiter, source)
+        : "command" in packaged
+          ? packaged.command
+          : null;
     if (command && maskedPaths.length) {
       let real: string | null = null;
       try {
@@ -227,10 +238,15 @@ export function resolveHarnessCommandOnPath(
     }
     if (command) break;
     const kind = lstatKind(candidate);
-    if (!kind) continue;
+    // A declared package's refusal is told even for a file that cannot be read.
+    if (!kind && !(packaged && "reason" in packaged)) continue;
+    const fault =
+      packaged && "reason" in packaged
+        ? { ...packaged, packaged: true as const }
+        : windowsImageFault(candidate, pathValue, delimiter, platform);
     skipped.push({
       path: candidate,
-      ...(windowsImageFault(candidate, pathValue, delimiter, platform) ?? {
+      ...(fault ?? {
         reason:
           kind === "symlink" && !existsSync(candidate)
             ? "symlink target is missing"
@@ -323,7 +339,11 @@ export function harnessBinaryIdentity(
   bin: string,
   source: NodeJS.ProcessEnv = process.env,
 ): HarnessBinaryIdentity | null {
-  return identityOfCommand(resolveHarnessCommandOnPath(bin, normalizedHarnessPath(source)).command);
+  // `source` also locates a declared package's folders, as for the run.
+  return identityOfCommand(
+    resolveHarnessCommandOnPath(bin, normalizedHarnessPath(source), process.platform, source)
+      .command,
+  );
 }
 
 /**
@@ -337,8 +357,9 @@ export function harnessBinaryIdentityOnPath(
   bin: string,
   pathValue: string,
   platform: NodeJS.Platform = process.platform,
+  source: NodeJS.ProcessEnv = process.env,
 ): HarnessBinaryIdentity | null {
-  return identityOfCommand(resolveHarnessCommandOnPath(bin, pathValue, platform).command);
+  return identityOfCommand(resolveHarnessCommandOnPath(bin, pathValue, platform, source).command);
 }
 
 function identityOfCommand(command: HarnessCommand | null): HarnessBinaryIdentity | null {
@@ -399,10 +420,20 @@ export function brokenInstallAdvisory(
   source: NodeJS.ProcessEnv = process.env,
   brewPrefixes: readonly string[] = HOMEBREW_PREFIXES,
 ): string | null {
-  const resolution = resolveHarnessCommandOnPath(bin, normalizedHarnessPath(source));
+  const resolution = resolveHarnessCommandOnPath(
+    bin,
+    normalizedHarnessPath(source),
+    process.platform,
+    source,
+  );
   if (resolution.command) return resolution.advisory;
   // A refused launch already names its file; every surface keeps that one wording.
-  if (resolution.refusal?.code === "EFTYPE") return resolution.refusal.message;
+  // So does a declared package's refusal: its reasons, and every other skipped file's.
+  if (
+    resolution.refusal &&
+    (resolution.refusal.code === "EFTYPE" || resolution.skipped.some((item) => item.packaged))
+  )
+    return resolution.refusal.message;
   const name = basename(bin);
   const names = binaryNameCandidates(bin, process.platform);
   // A Windows npm install ships shims (`codex`, `codex.cmd`) and no image, so

@@ -4,6 +4,7 @@ import {
   ControlProject,
   ControlProjectBinding,
   ControlProjectListResponse,
+  ControlProjectRegistrationFolderStateParam,
   ControlProjectRegistrationState,
   ControlProjectRegisterRequest,
   ControlProjectRegisterResponse,
@@ -29,11 +30,13 @@ export interface ProjectRouteServices {
     includeStoreId?: boolean;
   }) => Promise<unknown>;
   /** `GET /v2/projects/:id/registration` — the bound paired-custody probe; the
-   * optional candidate adds the one folder comparison's verdict to the answer. */
+   * optional candidate adds the one folder comparison's verdict to the answer.
+   * `options` is passed only on the `folderState=include` opt-in. */
   inspectProjectRegistration?: (
     id: string,
     binding: ControlProjectBinding,
     candidate?: string,
+    options?: { folderState: true },
   ) => Promise<unknown>;
   /** `POST /v2/projects/:id/release` — the confirming side's one bound archival. */
   releaseProject?: (id: string, binding: ControlProjectBinding) => Promise<unknown>;
@@ -154,29 +157,32 @@ export async function handleProjectRoute(
     if (!inspect) return unsupported(ctx, res);
     const input = await routeValue(ctx, res, 400, () => {
       const url = new URL(req.url ?? "", "http://localhost");
-      assertOnlyQueryParams(url, ["expectedStoreId", "expectedRoot", "candidate"]);
+      assertOnlyQueryParams(url, ["expectedStoreId", "expectedRoot", "candidate", "folderState"]);
       const candidate = singleQuery(url, "candidate");
       if (candidate !== undefined && !isAbsolute(candidate))
         throw new Error("candidate must be an absolute path");
+      const folderState = singleQuery(url, "folderState");
+      if (folderState !== undefined) ControlProjectRegistrationFolderStateParam.parse(folderState);
       return {
+        id: decodeURIComponent(projectRegistrationMatch[1]!),
         binding: ControlProjectBinding.parse({
           expectedStoreId: singleQuery(url, "expectedStoreId"),
           expectedRoot: singleQuery(url, "expectedRoot"),
         }),
         candidate,
+        folderState: folderState !== undefined,
       };
     });
     if (!input.ok) return true;
+    const { id, binding, candidate, folderState } = input.value;
     const result = await routeValue(ctx, res, 500, () =>
-      inspect(
-        decodeURIComponent(projectRegistrationMatch[1]!),
-        input.value.binding,
-        input.value.candidate,
-      ),
+      folderState
+        ? inspect(id, binding, candidate, { folderState: true })
+        : inspect(id, binding, candidate),
     );
     if (!result.ok) return true;
     return serviceResponse(ctx, res, "inspectProjectRegistration", () =>
-      ctx.json(res, 200, ControlProjectRegistrationState.parse(result.value)),
+      ctx.json(res, 200, registrationAnswer(result.value, input.value)),
     );
   }
 
@@ -305,4 +311,30 @@ function projectWire(input: unknown): ControlProject {
     // F3: disclosed nesting relations (default [] when the service omits them).
     nesting: project["nesting"] ?? [],
   });
+}
+
+/** The probe answers exactly what was asked, whichever service produced it: the
+ * bound record, `candidateMatch` only for a named candidate, folder states only
+ * on the opt-in, and only the record itself while it is absent. Anything else
+ * fails closed instead of reaching a client that did not ask for it. */
+function registrationAnswer(
+  value: unknown,
+  request: { id: string; binding: ControlProjectBinding; candidate?: string; folderState: boolean },
+): ControlProjectRegistrationState {
+  const answer = ControlProjectRegistrationState.parse(value);
+  const present = answer.state === "present";
+  const named = request.candidate !== undefined;
+  const asked: Array<[unknown, boolean]> = [
+    [answer.candidateMatch, present && named],
+    [answer.rootFolder, present && request.folderState],
+    [answer.candidateFolder, present && request.folderState && named],
+  ];
+  if (
+    answer.projectId !== request.id ||
+    answer.storeId !== request.binding.expectedStoreId ||
+    answer.root !== request.binding.expectedRoot ||
+    asked.some(([field, wanted]) => (field !== undefined) !== wanted)
+  )
+    throw new Error("the registration answer does not match its request");
+  return answer;
 }

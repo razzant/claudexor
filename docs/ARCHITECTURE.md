@@ -6047,7 +6047,13 @@ revoked. The barrier record persists two separate facts, both refused typed
 and fail-closed: the writer protocol epoch (foreign epochs refused) and the
 semantic-version floor of the last runtime that PROVED it could serve
 (strictly lower versions refused; equal versions contend normally). The
-barrier survives clean shutdown and is never automatically removed. Startup
+barrier survives clean shutdown and is never automatically removed.
+`claudexor daemon floor [--json]` reads this record without a daemon, token or
+lease, external owners included: `recorded` (floor and epoch), `none_recorded`
+(no data root, no record, or a vacant barrier) or `unreadable` (a non-canonical,
+linked or foreign address, a dangling or unreadable parent of a missing root,
+an invalid record, a foreign epoch, or a served record without a floor or a
+vacant one with a floor). It creates and changes nothing. Startup
 first acquires that authority and binds/proves the real socket and
 Control API with product admission closed. Health, handshake, status, shutdown
 and recovery remain reachable in `recovery_only`; product operations receive
@@ -6118,6 +6124,21 @@ distinct objects — a string difference alone is never `different`, a path that
 no longer names a directory on either side is not that evidence, an
 unresolvable candidate is `unknown` (never `different`), no case normalization
 is promised on any volume, and the resolved form is never returned.
+The explicit opt-in `folderState=include` (its only value) adds what each side
+names on disk now, for a present registration only: `rootFolder`, and
+`candidateFolder` when a candidate is named — `directory`; `missing` only when
+the path itself is absent and its nearest existing parent resolves to a
+directory; `not_directory` for a non-directory at the path or on its way; and
+`unknown` for anything else (a dangling or looping link, a permission or I/O
+error), never `missing`; each parent is read without its final separators, so
+a doubled separator never reads through a link. Links are followed as the kernel follows them, so a
+linked ancestor is read physically. These are facts about now that never fold
+into `candidateMatch` (an equal spelling stays `same` when the folder is gone),
+never answer an unbound or absent request, and are never read by release:
+`missing` is not clearance. The route checks every service answer against its
+request — the bound record, `candidateMatch` only for a named candidate, folder
+states only on the opt-in — and answers `500 invalid_service_response`
+otherwise, so no service implementation adds or drops a field unasked.
 `POST /v2/projects/:id/release` with the same binding archives the registration
 exactly once, inside the same SQL transaction that decides it: it refuses with
 the shared thread fence (`project_has_threads`, the thread untouched), and with
@@ -9877,14 +9898,35 @@ its own bounded `--version` answer under the update controls its ordinary
 children carry, and explicit-override provenance. Runs,
 doctor, inventory and program-derived probes use this owner. It resolves at
 call time, including declared vendor folders, so a newly installed copy is found
-without restarting the daemon. Copilot declares the MSI folder
+without restarting the daemon. The harness PATH searches the engine-managed
+folders and `~/.local/bin` first, then the folders each adapter declares, in
+adapter-id order, then npm, Bun and system folders, and the inherited PATH
+last. Copilot declares the MSI folder
 `{localAppData}/GitHubCopilotCLI` on Windows; selection starts no registry process.
-Overrides remain exact; arbitrary wrappers and
+Overrides remain exact; on Windows the override's name also matches in another
+capitalization when the exact name is absent. Arbitrary wrappers and
 programs outside conventional folders receive their own declared update verb.
 Cursor prefers `cursor-agent` over `agent`, which Grok also uses. On Windows,
 standard npm launchers may still resolve an existing user's native or Node
 entrypoint; the logical vendor entry remains the identity, with its interpreter
 and arguments carried to execution. Custom batch files are not npm launchers.
+A program may declare one script as its `packageLauncher`, which the resolver
+decodes from the declaration and never runs. Cursor declares
+`%LOCALAPPDATA%\cursor-agent\cursor-agent.cmd`. That script, like its
+PowerShell partner, would first promote staged builds; the resolver instead
+picks the build in `versions` with the newest date in its name, as the script
+does, and starts that build's `node.exe` with `index.js` and the values the
+script sets. A build's own `cursor-agent.cmd` or `index.js` selects that build.
+The entry is the selection's identity, so runs, probes and inventory reach the
+same interpreter. Staged and previous folders are not builds, nor is a plain
+file with a dated name. A linked or unreadable dated entry is never started but
+keeps its place in the date order, so when it is newest the root script's
+selection is refused, as with a newest build that lacks its entry or a
+launchable interpreter; an older build is never chosen in its place. A tie at the newest date is refused with both
+explicit choices. The resolver reads the declarations once per resolution;
+where no program declares a package launcher, no candidate gets an extra file
+check. `{localAppData}` reads `LOCALAPPDATA` under any capitalization, as
+Windows does.
 
 `claudexor harness install <id> --yes --json` installs a missing program at the
 vendor's current version. `harness update <id> --yes --json` runs the selected
@@ -9908,9 +9950,15 @@ executed from a temporary file by their declared interpreter. A CLI dry-run
 prepares that disclosure without the install lease or mutation; it can probe the
 selected version and fetch the script. Maintenance uses the real installation
 HOME and the clean runtime environment, preserving declared installation inputs
-such as CODEX_HOME and XDG roots. A credential-profile HOME never chooses the
-installation. Successful execution re-resolves the entry and requires its own
-version answer. A missing answer gets one immediate second read before a
+such as CODEX_HOME and XDG roots. On Windows the vendor command's own PATH, after
+its declared values, starts with SystemRoot's System32, Windows, Wbem and Windows
+PowerShell folders; the inherited entries follow in order, without duplicates of
+those. A bare utility that a vendor script names, such as `tar` in Codex's
+installer, then resolves to the system copy rather than an earlier Git Bash or
+MSYS one (#680). Selection, version probes and runs keep the inherited order; a
+receipt command lists only declared env values. A credential-profile HOME never
+chooses the installation. Successful execution re-resolves the entry and
+requires its own version answer. A missing answer gets one immediate second read before a
 verification decision, including the initial selection, conversion, cleanup and
 exact-version checks. Ordinary profile cleanup runs only after the result answers;
 its acknowledgment includes that observation. Interrupted-hide recovery still runs
@@ -9946,8 +9994,9 @@ naming the observed version; its actual change is recorded and kept, never rolle
 back. An unorderable version is acceptable only when no declared major excludes it. The installer's status and lines remain in the receipt;
 a nonzero exit can complete conversion with a limitation when the resulting
 program passes the same proof; otherwise that exit stays the problem and the
-conversion's own code and message become a limitation. A vendor that already removed npm completes
-conversion when ordinary and masked resolution agree.
+conversion's own code and message become a limitation, unless a Windows hide
+refusal outlasted its retry window (below). A vendor that already removed npm
+completes conversion when ordinary and masked resolution agree.
 An exact-version conversion verifies its second command before retirement too.
 An older-copy refusal names the path and version found first, the selected
 version, the possibility that it shadows the installer's copy, and that
@@ -9972,10 +10021,22 @@ before hide, on each retry and at the hidden path before pruning. The deadline
 is checked after each pause, after revalidating the source, and just before
 rename. It does not cap wake-up latency or a filesystem call already in progress.
 No vendor command or version probe runs in the retry loop. If refusals exhaust the window,
-the first error is returned before any retirement, with the old copy kept; a
-later path or non-retryable error is reported as such. The receipt records the
-qualifying first error's code, the number of
-actual forward rename calls and elapsed time, even if conversion succeeds.
+nothing is retired and the failed move is the problem: its code is the first
+error's, and its message starts with that move and the first error. The
+receipt's `exitCode`, installer exit and `windowsRenameRefusal` context are
+described [with the maintenance receipt](INTEGRATIONS.md#embedded-engine-runtime).
+The rest of the message reads only the final observation. Only if
+it shows the npm copy observed just before the move, at the same path and real
+path and with the same version answer, is that copy called still selected, with
+the same Update, or the same exact version, asked again when nothing uses it and
+`retry_update` required. A missing selection, another path or real path, an
+unread real path, no answer or another version is stated as found, with no
+required action. The engine never repeats the Update itself. A recovery of an
+interrupted conversion refused this way adds that guidance as a limitation only
+when the operation has no problem and the same final proof holds. A later path or
+non-retryable error is reported as such, without these fields. The receipt
+records the qualifying first error's code, the number of actual forward rename
+calls and elapsed time, even if conversion succeeds.
 If a failed commit check cannot restore it, the failure names the restore error
 and the hidden sibling instead of claiming the old copy is back. Each commit
 refusal names what it compared: the previous and current package/launcher
@@ -10047,7 +10108,7 @@ and explicit overrides/PATH may select a different copy.
 | --- | --- | --- |
 | Claude | `~/.local/bin/claude`; `~/.local/share/claude/versions` | `%USERPROFILE%\.local\bin\claude.exe`; `%USERPROFILE%\.local\share\claude` |
 | Codex | `~/.local/bin/codex`; `$CODEX_HOME/packages/standalone` (default `~/.codex`) | `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`; vendor side-by-side releases |
-| Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | Unsupported (#667) |
+| Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | `%LOCALAPPDATA%\cursor-agent`; builds in its `versions` folder, started directly; installation and update stay with Cursor (#667) |
 | Antigravity | `~/.local/bin/agy` | `%LOCALAPPDATA%\agy\bin` |
 | Copilot | `~/.local/bin/copilot` | `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` for the MSI, declared for runs, probes and inventory; WinGet may also provide links |
 | OpenCode | `~/.opencode/bin/opencode` (also `~/.local/bin`) | Unattended installation unsupported (#668) |
@@ -10103,8 +10164,11 @@ is reported as a vendor refusal only while the program still answers and the
 same command also fails directly under the runner environment. A direct success
 or launch error fails the route. Every route is attempted before the proof fails. Windows
 phases share the actual ephemeral runner profile because winget/MSI ignore a
-fictitious LOCALAPPDATA; POSIX uses disposable homes. Native Windows login and
-Agent execution are separate acceptance claims.
+fictitious LOCALAPPDATA; POSIX uses disposable homes. Last, on a GitHub-hosted
+Windows runner, Cursor's own installer installs into a private LOCALAPPDATA;
+the engine must then select that build's entry, read its version, state why
+maintenance stays with Cursor and leave a staged build staged. Native Windows
+login and Agent execution are separate acceptance claims.
 
 Outside required CI, `.github/workflows/copilot-cached-version-proof.yml` runs
 `scripts/copilot-cached-version-proof.mjs` on Linux, macOS and Windows runners

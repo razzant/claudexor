@@ -33,6 +33,20 @@
             "unknown"
           ],
           "description": "Present only when the probe named a candidate folder and the registration is present. same: the candidate is the registration's recorded folder (equal spelling, or resolved to it by the registry's own canonicalization, or the two directories' filesystem identity proves them one). different: the candidate resolved to another directory AND the two directories' own identity proves them distinct — a mere string difference is never enough, and no case normalization is promised on any volume. unknown: the comparison cannot be decided now (unresolvable candidate or unavailable identity evidence); never treated as different. The resolved form is never returned."
+        },
+        "rootFolder": {
+          "type": "string",
+          "enum": [
+            "directory",
+            "missing",
+            "not_directory",
+            "unknown"
+          ],
+          "description": "Present only on folderState=include and a present registration: what the recorded root names on disk now."
+        },
+        "candidateFolder": {
+          "$ref": "#/definitions/ControlProjectRegistrationState/properties/rootFolder",
+          "description": "Present only on folderState=include, a present registration and a named candidate: what the candidate names on disk now."
         }
       },
       "required": [

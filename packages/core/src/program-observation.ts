@@ -4,6 +4,7 @@ import type {
   SelectedHarnessProgram,
 } from "@claudexor/schema";
 import { composeSpawnEnv } from "./env-scope.js";
+import { envPath } from "./launch-refusal.js";
 import { harnessBinaryIdentityOnPath, type WindowsConsolePolicy } from "./runtime-env.js";
 import { sharedLaunch } from "./run-spawn.js";
 import {
@@ -50,8 +51,9 @@ function entryFor(program: HarnessProgram, options: ProgramResolutionOptions) {
     selected.observed.path
       ? harnessBinaryIdentityOnPath(
           selected.observed.path,
-          selected.env.PATH ?? "",
+          envPath(selected.env, options.platform ?? process.platform) ?? "",
           options.platform,
+          selected.env,
         )
       : null,
   ]);
