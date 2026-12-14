@@ -135,6 +135,18 @@ export function bustLoginCredentialState(
   accounts.unusable.noteCredentialChange(loginScope);
   accounts.observations.noteCredentialChange(loginScope);
   bustCredentialStatusCaches(quotaRegistry, accounts);
+  if (harness === "codex") {
+    const quota = quotaRegistry();
+    for (const { target, balances } of quota.readResources()) {
+      if (
+        target.harness === harness &&
+        target.profile_id &&
+        (!profileId || target.profile_id === profileId) &&
+        balances.value
+      )
+        quota.invalidateAccountResources({ harness, profile_id: target.profile_id });
+    }
+  }
   if (harness === "agy" && loginCompleted && profileId) {
     void quotaRegistry()
       .refresh({ harness: "agy", profile_id: profileId }, true)

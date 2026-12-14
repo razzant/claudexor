@@ -584,6 +584,17 @@ credential material stays in Claudexor-owned scoped state, a managed secret
 store, or a vendor/OS-user store declared by platform policy, never in the
 registry row.
 
+For a Codex login, set `allow_credit_spending: true` on its existing
+`credential_profiles` entry in global `config.yaml` to allow text requests
+after included usage reaches 100%. This is off by default. Claudexor requires
+a fresh positive Codex credit balance for that profile. Check with
+`claudexor quota --resources --refresh`. Usage still shows 100% while the
+account can be available. Refresh after upgrading because older spending-limit
+records can be ambiguous. Earlier reserve thresholds still apply below 100%.
+This permission applies to all runs using that profile. OpenAI controls actual
+debits, including during an ongoing request. The setting does not cap charges,
+buy credits, redeem resets, or switch to an API key.
+
 ```bash
 claudexor profiles                         # every account per harness + the informational next-up verdict
 claudexor accounts --json                  # read-only snapshot doorway for agents, with freshness/quota state

@@ -61,12 +61,27 @@ export const CredentialProfile = z
         "Namespaced secret-store name (e.g. claude_oauth:work) for oauth_token/api_key profiles; null for config_dir_login.",
       ),
     enabled: z.boolean().default(true).describe("Disabled profiles are never routable."),
+    allow_credit_spending: z
+      .boolean()
+      .optional()
+      .describe(
+        "Allow a Codex login to continue on a fresh positive purchased-credit balance after included text usage is exhausted. Off unless explicitly enabled.",
+      ),
     created_at: IsoTimestamp.nullable()
       .default(null)
       .describe("When the profile was registered; null for hand-written config entries."),
   })
   .strict()
   .superRefine((profile, ctx) => {
+    if (
+      profile.allow_credit_spending &&
+      (profile.harness_id !== "codex" || profile.credential_kind !== "config_dir_login")
+    )
+      ctx.addIssue({
+        code: "custom",
+        path: ["allow_credit_spending"],
+        message: "Credit spending requires a Codex login profile",
+      });
     if (profile.credential_kind === "config_dir_login") {
       if (!profile.isolation_locator)
         ctx.addIssue({

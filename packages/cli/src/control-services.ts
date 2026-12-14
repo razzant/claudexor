@@ -1,3 +1,4 @@
+import { admissionSnapshots } from "./credit-admission.js";
 /** Bind typed control operations to daemon stores and engine entrypoints. */
 import { mkdirSync } from "node:fs";
 import {
@@ -288,7 +289,11 @@ export function controlServices(
             ...input,
             cwd: NO_PROJECT_ROOT,
             config: loadConfig(NO_PROJECT_ROOT).global,
-            quota: { ...quotaRegistry().read(), honored: accounts.unusable.honored() },
+            quota: {
+              ...quotaRegistry().read(),
+              snapshots: admissionSnapshots(quotaRegistry()),
+              honored: accounts.unusable.honored(),
+            },
             unusable: accounts.unusable.live(),
             loginReadiness: accounts.loginReadiness,
           })

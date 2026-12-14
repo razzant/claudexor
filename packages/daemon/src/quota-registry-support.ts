@@ -13,6 +13,7 @@ import {
   quotaSourceTraits,
   quotaSnapshotIdentity,
   quotaConstraintIdentity,
+  quotaConstraintAppliesToRequestKind,
   type QuotaWindowSupersession,
   QuotaWindowObservation,
   type QuotaConstraint,
@@ -20,6 +21,7 @@ import {
   type QuotaSnapshot,
   type QuotaSource,
 } from "@claudexor/schema";
+import { isCodexCreditWindow } from "./codex-credit-admission.js";
 import { hashJson } from "@claudexor/util";
 import {
   MAX_SNAPSHOT_AGE_MS,
@@ -121,6 +123,21 @@ export function withoutSupersededQuotaConstraints(
     // refused usage or credits returned. Only its own bounded recheck
     // (`cooldown_until`, which no read moves) ends the block.
     if (isReopeningUnknownCooldownId(constraint.id)) return true;
+    // A still-spent Codex text window cannot prove recovery from a dated
+    // text refusal. A positive credit balance may still be insufficient.
+    if (
+      existing.source === "codex_rollout" &&
+      existing.subject.credential_route === "vendor_native" &&
+      existing.subject.subject_id &&
+      constraint.cooldown_until &&
+      quotaConstraintAppliesToRequestKind(constraint, "text") &&
+      observation.constraints.some(
+        (c) =>
+          isCodexCreditWindow(c) &&
+          (constraint.id === "cooldown" || sameQuotaWindow(existing.source, constraint.id, c.id)),
+      )
+    )
+      return true;
     // A generic refusal retained no window identity. For AGY, `/quota` only
     // measures per-model-group windows (Gemini and Third-party), so a partial
     // read (e.g. Gemini only) does not confirm recovery for the rest of the

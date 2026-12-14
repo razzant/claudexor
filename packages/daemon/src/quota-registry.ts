@@ -447,7 +447,13 @@ export class QuotaRegistry {
       this.appendProjectionMarker("direct_mutation", this.now().toISOString());
     }
     const eventSnapshot = credentialRoute
-      ? quotaEventSnapshot(harnessId, credentialRoute, event.data)
+      ? quotaEventSnapshot(
+          harnessId,
+          credentialRoute,
+          event.data,
+          this.snapshots,
+          this.now().getTime(),
+        )
       : null;
     if (eventSnapshot) this.upsert(eventSnapshot);
     if (event.data.rate_limit && credentialRoute && harnessId in REACTIVE_COOLDOWN_SOURCE) {

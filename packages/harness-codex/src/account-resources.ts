@@ -42,7 +42,17 @@ function diagnostic(key: string, value: unknown) {
         : typeof value === "string"
           ? (limitReasons[value] ?? `Rate-limit reason: ${value.replaceAll("_", " ")}`)
           : "No rate-limit reason reported";
-  return { code: typeof value === "string" ? value : key, detail };
+  return {
+    code:
+      key === "spendControlReached"
+        ? value === true
+          ? "spend_control_reached"
+          : "spend_control_not_asserted"
+        : typeof value === "string"
+          ? value
+          : key,
+    detail,
+  };
 }
 
 /** Financial evidence is informational. It never enters quota constraints. */

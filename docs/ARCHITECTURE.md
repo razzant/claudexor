@@ -1536,7 +1536,17 @@ unknown amount/count is null, not zero. Amount strings retain provider units,
 nullable currency and provider-reported `decimal_places`. Reset offer/grant
 `description` is display copy; `clears` retains native scope identifiers. Diagnostic
 codes retain provenance while their detail explains the state, including false/unknown.
-These resources do not enable paid usage or change routing policy.
+Resources alone never authorize paid usage. A Codex login profile can opt in
+with `allow_credit_spending: true`. For that profile the admission projection
+treats spent primary or secondary text windows as having unknown credit
+headroom when the same authenticated read reports fresh positive credits.
+Matching app-server and rollout measurements are covered by that read.
+A dated refusal remains binding while the corresponding window is spent.
+Managed login changes invalidate old balance evidence. Quota views retain the measured ratios and
+show the effective availability. Independent cooldowns, vendor refusals,
+image windows, and earlier usage reserves still bind. No balance is converted
+to headroom, cash or a debit receipt. The next decision reads current policy
+and evidence without rewriting journal events.
 
 `cursor-quota-source` uses the bound vendor file store (macOS HOME, Linux XDG,
 Windows APPDATA; config stays CURSOR_CONFIG_DIR). Source-derived layouts are not

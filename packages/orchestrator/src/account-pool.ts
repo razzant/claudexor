@@ -101,6 +101,7 @@ function freshModelHeadroom(
   model: string | null | undefined,
   requestKind: QuotaRequestKind | undefined,
   now: number,
+  allowCredits: boolean,
 ): number | null {
   let worst: number | null = null;
   for (const snapshot of snapshots) {
@@ -110,7 +111,12 @@ function freshModelHeadroom(
       if (quotaWindowFreshness(snapshot, constraint, now) !== "fresh") continue;
       if (!quotaConstraintAppliesToRequestKind(constraint, requestKind)) continue;
       if (!quotaConstraintAppliesToModel(constraint, model)) continue;
-      if (constraint.used_ratio === null) continue;
+      // A remaining weekly allowance cannot establish included headroom
+      // when the login needs credits for its shorter window (or vice versa).
+      if (constraint.used_ratio === null) {
+        if (allowCredits && snapshot.source === "codex_app_server") return null;
+        continue;
+      }
       const headroom = 1 - constraint.used_ratio;
       if (worst === null || headroom < worst) worst = headroom;
     }
@@ -204,6 +210,7 @@ export function rankAccountPool(args: {
       args.model,
       args.requestKind,
       now,
+      profile.allow_credit_spending === true,
     );
     candidates.push({
       profile,

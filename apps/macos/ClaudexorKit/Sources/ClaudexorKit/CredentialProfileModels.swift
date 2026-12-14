@@ -39,6 +39,7 @@ public struct CredentialProfileEntry: Codable, Sendable, Identifiable, Equatable
         /// `identity` field, projected daemon-side (INV-067).
         public let isolationLocator: String?
         public let enabled: Bool
+        public var allowCreditSpending: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
             case profileId = "profile_id"
@@ -47,6 +48,7 @@ public struct CredentialProfileEntry: Codable, Sendable, Identifiable, Equatable
             case credentialKind = "credential_kind"
             case isolationLocator = "isolation_locator"
             case enabled
+            case allowCreditSpending = "allow_credit_spending"
         }
     }
 

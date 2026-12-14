@@ -1,3 +1,4 @@
+import { creditAwareAvailability } from "./credit-admission.js";
 /** /v2/quota control services over the daemon's QuotaRegistry. */
 import type { QuotaRegistry } from "@claudexor/daemon";
 import {
@@ -7,7 +8,6 @@ import {
   ControlQuotaRefreshRequest,
   accountResourceSourceHarnesses,
   emptyResourceFacet,
-  withQuotaAvailability,
   type ControlQuotaResponse,
   type ControlAccountResourcesResponse,
   type AccountResourceSnapshot,
@@ -67,7 +67,7 @@ export function accountResourcesResponse(
   includeApiKeys = false,
 ): ControlAccountResourcesResponse {
   return {
-    ...withQuotaAvailability(response, scope),
+    ...creditAwareAvailability(registry, response, resources, scope),
     resources: publishedResources(resources, includeApiKeys),
   };
 }
@@ -139,7 +139,7 @@ export function legacyQuotaResponse(
   resources = registry.readResources?.() ?? [],
   scope: AvailabilityScope = {},
 ): ControlQuotaResponse {
-  const decorated = withQuotaAvailability(response, scope);
+  const decorated = creditAwareAvailability(registry, response, resources, scope);
   return {
     ...decorated,
     snapshots: decorated.snapshots.map((snapshot) => {
@@ -157,7 +157,12 @@ export function constraintFreshnessQuotaResponse(
   scope: AvailabilityScope = {},
   resources = registry.readResources?.() ?? [],
 ): ControlQuotaFreshnessResponse {
-  const decorated = withQuotaAvailability(registry.readConstraintFreshness(), scope);
+  const decorated = creditAwareAvailability(
+    registry,
+    registry.readConstraintFreshness(),
+    resources,
+    scope,
+  );
   return ControlQuotaFreshnessResponse.parse({
     ...decorated,
     snapshots: decorated.snapshots.map((snapshot) => {
@@ -225,12 +230,14 @@ export function quotaControlServices(quotaRegistry: () => QuotaRegistry) {
       if (view === "resources") {
         const result = await quotaRegistry().refreshResources(request.target);
         return {
-          ...withQuotaAvailability(result, request),
+          ...creditAwareAvailability(quotaRegistry(), result, result.resources, request),
           resources: publishedResources(result.resources, includeApiKeys),
         };
       }
-      return withQuotaAvailability(
-        legacyQuotaResponse(quotaRegistry(), await quotaRegistry().refresh(request.target)),
+      return legacyQuotaResponse(
+        quotaRegistry(),
+        await quotaRegistry().refresh(request.target),
+        undefined,
         request,
       );
     },

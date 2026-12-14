@@ -59,6 +59,10 @@
                         "default": true,
                         "description": "Disabled profiles are never routable."
                       },
+                      "allow_credit_spending": {
+                        "type": "boolean",
+                        "description": "Allow a Codex login to continue on a fresh positive purchased-credit balance after included text usage is exhausted. Off unless explicitly enabled."
+                      },
                       "created_at": {
                         "anyOf": [
                           {

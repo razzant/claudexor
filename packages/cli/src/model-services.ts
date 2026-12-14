@@ -1,3 +1,4 @@
+import { admissionSnapshots } from "./credit-admission.js";
 import type { ModelAdapter } from "@claudexor/core";
 import { credentialProfilePolicyState } from "@claudexor/core";
 import { loadConfigCached } from "@claudexor/config";
@@ -59,7 +60,10 @@ export function createModelServices(deps: Dependencies) {
   const capabilities = deps.capabilities ?? new ModelCapabilityLedger(unusable.credentials);
   const quotaEvidence = () => ({ ...deps.quota().read(), honored: unusable.honored() });
   // Selection judges each window at the decision, exactly like run admission (#457).
-  const admissionEvidence = () => ({ ...quotaEvidence(), ...deps.quota().readAdmission() });
+  const admissionEvidence = () => ({
+    ...quotaEvidence(),
+    snapshots: admissionSnapshots(deps.quota(), () => config().credential_profiles),
+  });
   const lifetime = new AbortController();
   const readiness = new ModelLoginReadiness(capabilities.credentials);
   const readSignal = (signal?: AbortSignal) =>
@@ -529,7 +533,7 @@ export function createModelServices(deps: Dependencies) {
         signal?: AbortSignal,
       ) => {
         const source = getSource(sourceId);
-        const context = { config: config(), quota: quotaEvidence(), unusable: unusable.live() };
+        const context = { config: config(), quota: admissionEvidence(), unusable: unusable.live() };
         const adapter = registry.get(source.credentialHarness);
         const accounts = await enumerateAccountCatalogs({
           observationKey: `model-source:${sourceId}`,

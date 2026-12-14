@@ -1,3 +1,4 @@
+import { admissionSnapshots } from "./credit-admission.js";
 import { loadConfig } from "@claudexor/config";
 import type { AccountEvidence, QuotaRegistry } from "@claudexor/daemon";
 import { StatusProjectionCache, globalConfigVersion } from "./status-projection-cache.js";
@@ -116,7 +117,7 @@ export function createCredentialProfilesService(
     const [probed, statuses] = await Promise.all([projectProfiles(), readHarnesses()]);
     // Cards keep display freshness; next_up judges each window like run admission (#457).
     const quota = quotaRegistry().read();
-    const admission = quotaRegistry().readAdmission();
+    const admission = admissionSnapshots(quotaRegistry());
     const unusable = accounts.unusable.live();
     const evidence = { ...quota, honored: accounts.unusable.honored() };
     const out = withAccountEvidence(probed, evidence, unusable);
@@ -125,7 +126,7 @@ export function createCredentialProfilesService(
       // Unified account model: the legacy carrier stays PRESENT and empty for
       // strict old clients; routing facts ride accountPools.
       harnessAccounts: [],
-      accountPools: await accountPoolsProjection(NO_PROJECT_ROOT, accounts, admission.snapshots, {
+      accountPools: await accountPoolsProjection(NO_PROJECT_ROOT, accounts, admission, {
         profiles: out,
         statuses,
         quota: evidence,
@@ -158,7 +159,12 @@ export function createCredentialProfilesService(
         accountPools: await accountPoolsProjection(
           NO_PROJECT_ROOT,
           accounts,
-          fencedQuota.admission.snapshots,
+          admissionSnapshots(
+            quotaRegistry(),
+            undefined,
+            fencedQuota.admission.snapshots,
+            fencedQuota.resources,
+          ),
           {
             profiles: out,
             statuses,

@@ -1,3 +1,4 @@
+import { admissionSnapshots } from "./credit-admission.js";
 /**
  * ONE construction owner for the daemon's per-run Orchestrator, hoisted from
  * `claudexord` so the credential-evidence wiring (A7) lives beside the quota
@@ -127,7 +128,7 @@ export function buildRunOrchestrator(args: {
     accountsMigrationGate: args.accountsMigrationGate,
     routingGoal: p.routingGoal,
     // Admission ages each window at the deciding reader (#457); display keeps read().
-    quotaSnapshots: () => quotaStore().readAdmission().snapshots,
+    quotaSnapshots: () => admissionSnapshots(quotaStore(), registered),
     // The absence half of the SAME projection: `auth_revoked` is how the
     // poller reports a vendor rejecting a profile's credential, and run
     // admission is the surface that has to act on it.
