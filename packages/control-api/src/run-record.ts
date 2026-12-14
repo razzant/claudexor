@@ -45,6 +45,8 @@ export interface DaemonFacadeClient {
       clientId?: string;
       idempotencyRequest?: unknown;
       operation?: string;
+      /** The start claim the acceptance must consume (razzant/ouroboros#5147). */
+      startClaim?: string;
     },
   ): Promise<{ id: string; state: string; reused?: boolean }>;
   findAccepted?(
@@ -54,6 +56,7 @@ export interface DaemonFacadeClient {
       clientId?: string;
       operation?: string;
       idempotencyRequest?: unknown;
+      startClaim?: string;
     },
   ): Promise<DaemonRunRecord | null>;
   status(id: string): Promise<DaemonRunRecord>;

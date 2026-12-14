@@ -7,13 +7,7 @@ import type {
   TurnEnqueueProblem,
 } from "@claudexor/schema";
 import { Thread as ThreadSchema, ThreadTurn as ThreadTurnSchema } from "@claudexor/schema";
-import {
-  newId,
-  nowIso,
-  safeProblemContext,
-  safeProblemMessage,
-  safeProblemRequiredActions,
-} from "@claudexor/util";
+import { newId, nowIso } from "@claudexor/util";
 import {
   accountBindingsFrom,
   invalidateCredentialProfileMutation,
@@ -41,10 +35,10 @@ import { syncThreadResourceUsesInTx } from "./resource-uses.js";
 
 import type { CreateThreadInput, CreateTurnInput, UpdateThreadInput } from "../threads.js";
 import { BlobFiles } from "./blob-files.js";
-import { appendPreparedEventInTx, prepareEvent } from "./event-store.js";
-import { globalGeneration, isServedPid, requireServedGeneration } from "./generations.js";
+import { isServedPid, requireServedGeneration } from "./generations.js";
 import { lookupIdempotency } from "./idempotency.js";
 import { runMutation, type MutationContext } from "./mutation.js";
+import { admitTurnClaimInTx, matchTurnStartClaim } from "./start-claims.js";
 import { Obligations } from "./obligations.js";
 import type { PartitionGeneration } from "./partitions.js";
 import { appendEvent } from "./retention.js";
@@ -54,9 +48,11 @@ import {
   applyThreadMutation,
   decodeBody,
   hydrateTurn,
+  pingThreadHeadInTx,
   prepareThreadMutation,
   readThread,
   readTurn,
+  writeTurnEnqueueProblem,
   type PreparedThreadMutation,
 } from "./thread-rows.js";
 
@@ -97,6 +93,7 @@ export class SqlThreadStore {
   applyInTx(tx: MutationContext, prepared: PreparedThreadMutation): void {
     requireServedGeneration(tx, this.generation.pid);
     const time = tx.now().toISOString();
+    admitTurnClaimInTx(tx, this.generation.pid, prepared.mutation.idempotency, time);
     tx.changes.blobChanged(...applyThreadMutation(tx, this.generation.pid, prepared, time));
     // The former full entity event consumes sequence, but has no stream row.
     appendEvent(tx, this.generation.pid, { type: "thread.entities_upserted", payload: null, time });
@@ -120,25 +117,7 @@ export class SqlThreadStore {
   }
 
   pingHeadInTx(tx: MutationContext, threadId: string): void {
-    requireServedGeneration(tx, this.generation.pid);
-    const global = globalGeneration(tx);
-    if (!global || global.status !== "ready")
-      throw new Error("global thread head authority is unavailable");
-    const row = tx
-      .prepare(
-        "UPDATE thread SET head_revision=head_revision+1 WHERE id=? AND pid=? RETURNING head_revision",
-      )
-      .get(threadId, this.generation.pid) as { head_revision: number } | undefined;
-    if (!row) return;
-    const projectId = this.generation.name.startsWith("project:")
-      ? this.generation.name.slice(8)
-      : null;
-    const event = prepareEvent(this.blobs, {
-      type: "thread.head.updated",
-      time: tx.now().toISOString(),
-      payload: { thread_id: threadId, project_id: projectId, revision: row.head_revision },
-    });
-    appendPreparedEventInTx(tx, this.blobs, global.pid, event);
+    pingThreadHeadInTx(tx, this.blobs, this.generation, threadId);
   }
 
   pingHead(threadId: string): void {
@@ -338,9 +317,7 @@ export class SqlThreadStore {
         code: `thread_${thread.state}`,
       });
     }
-    // Count TURNS, not run_ids: run_ids is only filled at bindTurnRun (which lags
-    // the runner), so a second turn created before the first binds would also see
-    // an empty run_ids and wrongly claim "initial" (review #5).
+    // Count turns: a recorded turn may still lack its run.
     const existingTurns =
       Number(
         (
@@ -384,12 +361,14 @@ export class SqlThreadStore {
   ): ThreadTurn | undefined {
     const idempotency = turnIdempotency(this.generation.name, threadId, input);
     if (!idempotency || !isServedPid(this.store, this.generation.pid)) return undefined;
+    matchTurnStartClaim(this.store, this.generation.pid, threadId, idempotency);
     const binding = lookupIdempotency(
       this.store,
       { owner: "turn", pid: this.generation.pid, keyDigest: idempotency.keyDigest },
       idempotency.requestDigest,
     );
     if (!binding) return undefined;
+    matchTurnStartClaim(this.store, this.generation.pid, threadId, idempotency, binding.targetId);
     const turn = this.getTurn(binding.targetId);
     if (!turn) throw new Error(`idempotency record points to missing turn ${binding.targetId}`);
     return turn;
@@ -402,8 +381,6 @@ export class SqlThreadStore {
     if (turn.run_id === runId) return;
     if (turn.run_id) throw turnRunConflict(turnId, turn.run_id, runId);
     const nextTurn = ThreadTurnSchema.parse({ ...turn, run_id: runId, enqueue_error: null });
-    // A binding run supersedes any recorded refusal (the retry path): the
-    // turn is no longer an orphan, so the stale error must not linger.
     const thread = this.getThread(turn.thread_id);
     let nextThread: Thread | undefined;
     if (thread) {
@@ -417,30 +394,29 @@ export class SqlThreadStore {
     this.commit({ turns: [nextTurn], ...(nextThread ? { threads: [nextThread] } : {}) });
   }
 
-  /**
-   * Persist the reason a turn's run could NOT be enqueued/started (trust
-   * refusal, preflight validation, enqueue throw). Only meaningful for a
-   * RUNLESS turn: once a run is bound the turn's honesty lives on the run's
-   * own terminal artifacts, so a late failure report is ignored. One typed
-   * object carries code, retryability, recovery actions, and bounded context;
-   * adding a field cannot silently fall out of a positional callback chain.
-   */
-  setTurnEnqueueError(turnId: string, problem: TurnEnqueueProblem): void {
-    const turn = this.getTurn(turnId);
-    if (!turn || turn.run_id) return;
-    const nextTurn = ThreadTurnSchema.parse({
-      ...turn,
-      enqueue_error: {
-        ...problem,
-        message: safeProblemMessage(problem.message),
-        required_actions: safeProblemRequiredActions(problem.required_actions),
-        context: safeProblemContext(problem.context),
-        failed_at: nowIso(),
-      },
+  setTurnEnqueueError(turnId: string, problem: TurnEnqueueProblem, firstCreateOnly = false): void {
+    runMutation(this.store, (tx) =>
+      this.writeTurnEnqueueErrorInTx(tx, turnId, problem, firstCreateOnly ? "first_create" : "job"),
+    );
+  }
+
+  /** Compose inline outcomes with their authority, without hydrating a prompt. */
+  writeTurnEnqueueErrorInTx(
+    tx: MutationContext,
+    turnId: string,
+    problem: TurnEnqueueProblem,
+    cause: "job" | "first_create" | "seal",
+    at = tx.now().toISOString(),
+  ): void {
+    requireServedGeneration(tx, this.generation.pid);
+    const threadId = writeTurnEnqueueProblem(tx, this.generation.pid, turnId, problem, at, cause);
+    if (!threadId) return;
+    appendEvent(tx, this.generation.pid, {
+      type: "thread.entities_upserted",
+      payload: null,
+      time: at,
     });
-    const thread = this.getThread(turn.thread_id);
-    const nextThread = thread ? ThreadSchema.parse({ ...thread, updated_at: nowIso() }) : undefined;
-    this.commit({ turns: [nextTurn], ...(nextThread ? { threads: [nextThread] } : {}) });
+    this.pingHeadInTx(tx, threadId);
   }
 
   /** Record/refresh a harness's native session; see `makeSessionRecord` (INV-135). */

@@ -33,7 +33,20 @@ import {
 import type { DaemonFacadeClient, DaemonRunRecord } from "./daemon-server.js";
 import { assertContinuationAdmissible, resolveContinuationBody } from "./run-continuation-start.js";
 import { prepareRunStart } from "./run-start-preparation.js";
-import { requireTaskGroupStoreIdentity, respondToAcceptedJob } from "./run-start-receipt.js";
+import {
+  adviseNamedCreateError,
+  NAMED_CREATE_REFUSAL_ADVICE,
+  namedCreateRefusalMessage,
+  OBSERVE_PLAIN_START,
+  StartObservationProblem,
+  startBindingRefusal,
+  startWriteRefusal,
+  requireTaskGroupStoreIdentity,
+  respondToRunCreate,
+  withNamedStart,
+  withReceiptStore,
+  type StartReceiptReader,
+} from "./run-start-receipt.js";
 export {
   acceptedRunReceipt,
   readsRunDeadline,
@@ -327,64 +340,62 @@ function lookupProblemEvidence(error: unknown): Record<string, unknown> {
   };
 }
 
-/**
- * The typed answer to a failed accepted-command read. Only the daemon's canonical key/project
- * refusals are definite; any other failure leaves custody unknown and asks for the same key again.
- */
+/** A failed accepted-command read leaves custody unknown unless the store proved a refusal. */
 export function acceptedLookupFailure(
   error: unknown,
   stage: string,
   extra: Record<string, unknown> = {},
+  remedy: "same_key" | "observe" | "issue" | "settle" = "same_key",
 ): Error {
-  const unregistered = projectNotRegisteredError(error);
+  // An issued claim's target can outlive the currently served registration.
+  const unregistered = remedy === "settle" ? null : projectNotRegisteredError(error);
   if (unregistered) return unregistered;
-  if (
-    error instanceof Error &&
-    "code" in error &&
-    (error.code === "idempotency_conflict" || error.code === "invalid_idempotency_key")
-  ) {
+  if (error instanceof Error && startBindingRefusal(error)) {
     // CommandStore supplies code/status but no retryable property; expose
     // the definite refusal explicitly without changing other lookup errors.
     return Object.assign(error, { retryable: false });
   }
+  if (remedy === "settle") return new StartObservationProblem(error, true, stage);
+  const action =
+    remedy === "observe"
+      ? OBSERVE_PLAIN_START
+      : remedy === "issue"
+        ? "Restore access to the predecessor, then retry claim issuance only within the same store and project generation."
+        : "Retry the same operation with the same Idempotency-Key.";
   return Object.assign(
-    new Error(
-      "idempotency status is temporarily unavailable; retry the same operation with the same Idempotency-Key",
-      { cause: error },
-    ),
+    new Error(`idempotency status is temporarily unavailable. ${action}`, { cause: error }),
     {
       status: 503,
       code: "idempotency_status_unavailable",
       retryable: true,
-      requiredActions: ["Retry the same operation with the same Idempotency-Key."],
+      requiredActions: [action],
       context: safeProblemContext({ stage, cause: lookupProblemEvidence(error), ...extra }),
     },
   );
 }
 
-export interface RunCreateRouteContext {
+export interface RunCreateRouteContext extends StartReceiptReader {
   daemon: DaemonFacadeClient;
   readBody(req: IncomingMessage): Promise<unknown>;
   requestError(res: ServerResponse, error: unknown, fallbackStatus?: 400 | 500): void;
   json(res: ServerResponse, status: number, body: unknown): void;
-  waitForRunStart(jobId: string): Promise<DaemonRunRecord>;
   storeId?: () => string | undefined;
   validateResources?: (refs: NonNullable<ControlRunStartRequest["attachments"]>) => Promise<void>;
   preflightRunRequirements?: (request: ControlRunStartRequest) => Promise<void>;
+  /** Named claim validation and replay (never the plain key-only read). */
+  startClaim?: {
+    id: string;
+    read(body: unknown, key: string): Promise<RecordedControlRunStartRequest>;
+    find(recorded: RecordedControlRunStartRequest, key: string): Promise<DaemonRunRecord | null>;
+  };
 }
 
-/**
- * Preserve a concurrently accepted idempotent command when mutable preflight
- * fails after the first durable lookup missed it. The second lookup is a
- * single race-closing probe, not polling. Only a successful miss preserves
- * the preflight refusal; an unreadable durable index leaves custody unknown
- * and asks the caller to replay the same idempotency key. Only the daemon's
- * canonical key/project refusals establish a definite refusal of THIS body;
- * a conflict may still refer to an earlier accepted command under that key.
- */
+/** One race-closing probe after a preflight failure. A second miss preserves the
+ * refusal; an unreadable index still cannot decide custody. */
 export async function findAcceptedAroundPreflight<T>(
   findAccepted: () => Promise<T | null | undefined>,
   preflight: () => Promise<void>,
+  remedy: "same_key" | "observe" | "settle" = "same_key",
 ): Promise<T | null> {
   const lookup = async (
     stage: "lookup_before_preflight" | "lookup_after_preflight",
@@ -399,6 +410,7 @@ export async function findAcceptedAroundPreflight<T>(
         stage === "lookup_after_preflight"
           ? { preflight: lookupProblemEvidence(preflightError) }
           : {},
+        remedy,
       );
     }
   };
@@ -414,13 +426,8 @@ export async function findAcceptedAroundPreflight<T>(
   return null;
 }
 
-/** POST /v2/runs: validates, deduplicates, durably enqueues, then returns its handle.
- *
- * D10: POST /runs is the ONE-SHOT, THREAD-LESS run surface. A thread turn is
- * ALWAYS created through POST /threads/:id/turns (that route owns scope
- * resolution, turn lineage, and the continuation packet). `threadId` here is
- * therefore refused alongside the other server-owned lineage keys — routing a
- * turn past the turn pipeline would skip continuity entirely. */
+/** POST /v2/runs starts a one-shot run. Thread turns must go through the turn
+ * route, which owns scope, lineage and the continuation packet. */
 export async function handleRunCreate(
   ctx: RunCreateRouteContext,
   req: IncomingMessage,
@@ -430,59 +437,70 @@ export async function handleRunCreate(
   let recorded: RecordedControlRunStartRequest;
   try {
     idempotencyKey = requiredIdempotencyKey(req);
-    recorded = recordedRunStart(await resolveContinuationBody(ctx.daemon, await ctx.readBody(req)));
+    const raw = await ctx.readBody(req);
+    recorded = ctx.startClaim
+      ? await ctx.startClaim.read(raw, idempotencyKey)
+      : recordedRunStart(await resolveContinuationBody(ctx.daemon, raw));
   } catch (error) {
     return ctx.requestError(res, error);
   }
+  // A named read has matched the claim, but a local refusal cannot decide it.
+  const refuse = (error: unknown, fallback?: 400 | 500) =>
+    ctx.requestError(
+      res,
+      ctx.startClaim ? adviseNamedCreateError(error, fallback) : error,
+      fallback,
+    );
+  const invalid = (error: string) =>
+    ctx.json(res, 400, {
+      error: ctx.startClaim ? namedCreateRefusalMessage(error) : error,
+      ...(ctx.startClaim ? { requiredActions: [NAMED_CREATE_REFUSAL_ADVICE] } : {}),
+    });
   let params: ControlRunStartRequest | undefined;
-  // Replay precedes active-schema retirement, filesystem validation, and
-  // mutable capability/resource preflight. Once an older daemon durably
-  // accepted this exact key+historical request, an upgrade must return that
-  // handle instead of abandoning an outcome whose original POST was unknown.
-  // The second probe closes the race where acceptance lands while current
-  // admission is refusing the request. A miss on both probes is the only
-  // authority to emit the retired-profile refusal.
+  // Replay wins before current validation, including when acceptance races refusal.
   try {
     const prior = await findAcceptedAroundPreflight(
       () =>
-        ctx.daemon.findAccepted?.(...acceptedRunQuery(recorded, idempotencyKey)) ??
-        Promise.resolve(null),
+        ctx.startClaim
+          ? withReceiptStore(ctx, () => ctx.startClaim!.find(recorded, idempotencyKey))
+          : (ctx.daemon.findAccepted?.(...acceptedRunQuery(recorded, idempotencyKey)) ??
+            Promise.resolve(null)),
       async () => {
         if (recorded.access === RETIRED_EXTERNAL_SANDBOX_FULL) {
           throw retiredAccessProfileError();
         }
-        await assertContinuationAdmissible(ctx.daemon, recorded);
+        await assertContinuationAdmissible(ctx.daemon, recorded, (read) =>
+          withNamedStart(ctx, "continuation_admission", read, () => false),
+        );
         params = await prepareRunStart(recorded, ctx);
       },
+      ctx.startClaim ? "settle" : "observe",
     );
-    if (prior) return respondToAcceptedJob(ctx, req, res, prior.id);
+    if (prior) return respondToRunCreate(ctx, req, res, prior.id, true);
   } catch (error) {
-    return ctx.requestError(res, error);
+    return refuse(error);
   }
   if (!params) {
-    return ctx.requestError(
-      res,
+    return refuse(
       Object.assign(new Error("run-start admission did not produce an active request"), {
         status: 500,
       }),
     );
   }
   if (params.threadId) {
-    return ctx.json(res, 400, {
-      error:
-        "threadId is not accepted on POST /runs; continue a thread via POST /threads/:id/turns (the turn pipeline owns scope + continuity)",
-    });
+    return invalid(
+      "threadId is not accepted on POST /runs; continue a thread via POST /threads/:id/turns (the turn pipeline owns scope + continuity)",
+    );
   }
   if (params.turnId) {
-    return ctx.json(res, 400, {
-      error: "turnId is not accepted on POST /runs; create the turn via POST /threads/:id/turns",
-    });
+    return invalid(
+      "turnId is not accepted on POST /runs; create the turn via POST /threads/:id/turns",
+    );
   }
   if (params.planRunId) {
-    return ctx.json(res, 400, {
-      error:
-        "planRunId is not accepted on POST /runs; use POST /threads/:id/turns (the turn pipeline implements the plan)",
-    });
+    return invalid(
+      "planRunId is not accepted on POST /runs; use POST /threads/:id/turns (the turn pipeline implements the plan)",
+    );
   }
   if (params.planRef) {
     // The frozen-plan reference is the tamper fence's INPUT: the orchestrator
@@ -490,50 +508,42 @@ export async function handleRunCreate(
     // planRef would let a loopback caller point the plan brief at an
     // arbitrary file with a self-consistent hash. Only the daemon-internal
     // turn pipeline may mint one.
-    return ctx.json(res, 400, {
-      error:
-        "planRef is not accepted on POST /runs; the frozen-plan reference is server-owned and minted by POST /threads/:id/turns at implement time",
-    });
+    return invalid(
+      "planRef is not accepted on POST /runs; the frozen-plan reference is server-owned and minted by POST /threads/:id/turns at implement time",
+    );
   }
   if (params.retryOf) {
-    return ctx.json(res, 400, {
-      error: "retryOf is server-owned; use POST /runs/:id/retry for Exact Retry",
-    });
+    return invalid("retryOf is server-owned; use POST /runs/:id/retry for Exact Retry");
   }
   if (params.parentRunId || params.delegatedFromRunId) {
-    return ctx.json(res, 400, {
-      error:
-        "parentRunId and delegatedFromRunId are server-owned lineage; Delegate children are created only by the scoped belt",
-    });
+    return invalid(
+      "parentRunId and delegatedFromRunId are server-owned lineage; Delegate children are created only by the scoped belt",
+    );
   }
-  let job: { id: string };
+  let job: Awaited<ReturnType<DaemonFacadeClient["enqueue"]>>;
   try {
     requireTaskGroupStoreIdentity(params, ctx.storeId);
-    job = await ctx.daemon.enqueue(params, {
-      idempotencyKey,
-      clientId: "control-api",
-      idempotencyRequest: params,
-    });
+    // A claimed create binds the recorded request its claim and lookup digest; the legacy
+    // create keeps binding the prepared one.
+    const request = params;
+    job = await withNamedStart(
+      ctx,
+      "enqueue_run",
+      () =>
+        ctx.daemon.enqueue(request, {
+          idempotencyKey,
+          clientId: "control-api",
+          idempotencyRequest: ctx.startClaim === undefined ? request : recorded,
+          ...(ctx.startClaim === undefined ? {} : { startClaim: ctx.startClaim.id }),
+        }),
+      (error) => startWriteRefusal(error) && Object(error).code !== "project_not_registered",
+    );
   } catch (error) {
-    // A root unregistered between the lookup and enqueue answers the same
-    // typed refusal as the lookup; every typed enqueue error keeps its facts.
-    return ctx.requestError(res, projectNotRegisteredError(error) ?? error, 500);
+    // A plain create still needs a registered root. A named create has already
+    // matched its claim: losing that registration here does not disprove acceptance.
+    return refuse(projectNotRegisteredError(error) ?? error, 500);
   }
-  try {
-    return await respondToAcceptedJob(ctx, req, res, job.id);
-  } catch (error) {
-    if (
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      error.code === "store_identity_unavailable"
-    )
-      return ctx.requestError(res, error, 500);
-    return ctx.json(res, 500, {
-      error: `job ${job.id} was accepted but its start could not be observed: ${error instanceof Error ? error.message : String(error)}`,
-      jobId: job.id,
-    });
-  }
+  return respondToRunCreate(ctx, req, res, job.id, job.reused === true);
 }
 
 export function requiredIdempotencyKey(req: IncomingMessage): string {

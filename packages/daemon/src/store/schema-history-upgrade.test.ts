@@ -128,10 +128,10 @@ describe.skipIf(!sqlite)("thread-history schema v5", () => {
   it("creates a fresh current store with deferred messages and a minimal answer-present index", () => {
     const db = connect();
     ensureSchema(db);
-    expect(ENGINE_SCHEMA_VERSION).toBe(8);
-    expect(readSchemaIdentity(db).userVersion).toBe(8);
+    expect(ENGINE_SCHEMA_VERSION).toBe(9);
+    expect(readSchemaIdentity(db).userVersion).toBe(9);
     expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({
-      value: "8",
+      value: "9",
     });
     seed(db);
     seedDeferredMessages(db);
@@ -166,6 +166,8 @@ describe.skipIf(!sqlite)("thread-history schema v5", () => {
         deferred_message: drafts,
         turn: turns,
         resource_use: [],
+        // Version 9 adds the empty start-claim table (razzant/ouroboros#5147).
+        start_claim: [],
         meta: [],
       });
       expect(rows(db).meta).toEqual(
@@ -175,7 +177,8 @@ describe.skipIf(!sqlite)("thread-history schema v5", () => {
       );
       // Version 6 adds the membership column and rebuilds both group indexes on it;
       // version 7 adds the resource holders and alters the next-message and turn tables;
-      // version 8 adds the question-delivery column and its covering pending index.
+      // version 8 adds the question-delivery column and its covering pending index;
+      // version 9 adds start claims and a partial index of unfinished turn commands.
       const replaced = new Set([
         "command",
         "command_task_group",
@@ -190,6 +193,13 @@ describe.skipIf(!sqlite)("thread-history schema v5", () => {
         "resource_use_owner",
         "resource_use_sha",
         "interaction_pending_delivery",
+        "start_claim",
+        "sqlite_autoindex_start_claim_1",
+        "start_claim_key",
+        "start_claim_target",
+        "start_claim_age",
+        "start_claim_first_job",
+        "command_nonterminal_turn",
         ...(version < 5 ? ["turn_plan_answer"] : []),
         ...(version === 3
           ? [

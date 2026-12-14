@@ -413,6 +413,8 @@ PRAGMA user_version=3;`);
       deferred_message: [],
       // Version 7 adds the empty holder table of managed resources (#249).
       resource_use: [],
+      // Version 9 adds the empty start-claim table (razzant/ouroboros#5147).
+      start_claim: [],
     });
     expect(membership(db)).toEqual([
       { id: "archived", taskGroupId: null },
@@ -534,6 +536,8 @@ PRAGMA user_version=3;`);
       meta: [],
       deferred_message: [],
       resource_use: [],
+      // Version 9 adds the empty start-claim table (razzant/ouroboros#5147).
+      start_claim: [],
     });
     expect(membership(db)).toEqual([
       { id: "archived", taskGroupId: null },
@@ -583,8 +587,8 @@ PRAGMA user_version=3;`);
   it("fresh DDL indexes membership by the canonical column at the current version", async () => {
     const db = await connect();
     ensureSchema(db);
-    expect(ENGINE_SCHEMA_VERSION).toBe(8);
-    expect(readSchemaIdentity(db).userVersion).toBe(8);
+    expect(ENGINE_SCHEMA_VERSION).toBe(9);
+    expect(readSchemaIdentity(db).userVersion).toBe(9);
     assertGroupIndexes(db);
   });
 
@@ -622,6 +626,8 @@ PRAGMA user_version=3;`);
         ...before,
         deferred_message: [],
         resource_use: [],
+        // Version 9 adds the empty start-claim table (razzant/ouroboros#5147).
+        start_claim: [],
         meta: [],
       });
       assertGroupIndexes(db);
@@ -672,6 +678,8 @@ PRAGMA user_version=3;`);
         ...before,
         deferred_message: [],
         resource_use: [],
+        // Version 9 adds the empty start-claim table (razzant/ouroboros#5147).
+        start_claim: [],
         meta: [],
         account_last_service: [],
       });
@@ -911,6 +919,7 @@ describeStore("engine schema (SYNTHESIS_R5 §5)", () => {
         "command_list",
         "command_list_state",
         "command_maintenance_harness",
+        "command_nonterminal_turn",
         "command_prunable",
         "command_result",
         "command_request_resource",
@@ -930,6 +939,7 @@ describeStore("engine schema (SYNTHESIS_R5 §5)", () => {
         "interaction_pending_delivery",
         "project_root_active",
         "project_current_pid",
+        "start_claim_first_job",
         "turn_run",
         "turn_plan_answer",
         "upload_finalize",

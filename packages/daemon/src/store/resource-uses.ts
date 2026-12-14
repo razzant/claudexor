@@ -169,30 +169,31 @@ export function syncThreadResourceUsesInTx(
  * hold (`from`): the turn has no durable dispatch fact (`dispatched_at`, written
  * with its first accepted product command and kept when command retention prunes
  * that command) and no run. A refusal recorded before any command (a preflight or
- * enqueue failure, or a stop before the first enqueue) leaves the turn undispatched,
- * so its same-key repeat still dispatches it. Any later dispatch (Turn Retry, or a
- * repeat after an accepted one) is a new reference, refused once released.
+ * enqueue failure) leaves the turn undispatched. An otherwise admissible, unsealed
+ * first create can still dispatch it. An explicit Retry after a dispatch is a new
+ * reference, refused once released; an accepted replay creates no reference.
  */
 export function turnDispatchUses(
   sql: SqlReader,
   turnId: string | null,
-): { ids: string[]; from?: ResourceUseHolder } {
+): { ids: string[]; from?: ResourceUseHolder; stalePreJobRefusal?: boolean } {
   if (turnId === null) return { ids: [] };
   const row = sql.prepare("SELECT run_id,dispatched_at,body FROM turn WHERE id=?").get(turnId) as
     { run_id: string | null; dispatched_at: string | null; body: Uint8Array } | undefined;
   if (!row) return { ids: [] };
-  const ids = referencedResourceIds(decodeBody<{ attachments?: unknown }>(row).attachments);
+  const turn = decodeBody<{
+    attachments?: unknown;
+    enqueue_error?: unknown;
+  }>(row);
+  const ids = referencedResourceIds(turn.attachments);
   const dispatched = row.run_id !== null || row.dispatched_at !== null;
-  return dispatched ? { ids } : { ids, from: { owner: "turn", id: turnId } };
-}
-
-/** In the acceptance transaction of a turn's product command: its first one is the
- * turn's durable dispatch fact; a later one keeps the first instant. */
-export function markTurnDispatchedInTx(sql: SqlWriteContext, turnId: string, at: string): void {
-  requireTransaction(sql);
-  sql
-    .prepare("UPDATE turn SET dispatched_at=? WHERE id=? AND dispatched_at IS NULL")
-    .run(at, turnId);
+  return dispatched
+    ? { ids }
+    : {
+        ids,
+        from: { owner: "turn", id: turnId },
+        stalePreJobRefusal: turn.enqueue_error != null,
+      };
 }
 
 /** Thread purge ends the history its turns hold. */

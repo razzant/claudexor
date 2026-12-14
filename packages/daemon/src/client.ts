@@ -71,6 +71,8 @@ export abstract class DaemonRpcMethods {
       clientId?: string;
       idempotencyRequest?: unknown;
       operation?: string;
+      /** The start claim the acceptance must consume (razzant/ouroboros#5147). */
+      startClaim?: string;
     } = {},
   ) {
     return this.call<{ id: string; state: string; reused: boolean }>("claudexor.enqueue", {
@@ -79,6 +81,7 @@ export abstract class DaemonRpcMethods {
       clientId: options.clientId ?? "daemon-client",
       idempotencyRequest: options.idempotencyRequest,
       operation: options.operation,
+      startClaim: options.startClaim,
     });
   }
   status(id: string) {
@@ -108,6 +111,7 @@ export abstract class DaemonRpcMethods {
       clientId?: string;
       operation?: string;
       idempotencyRequest?: unknown;
+      startClaim?: string;
     },
   ) {
     return this.call<Awaited<ReturnType<DaemonRpcMethods["status"]>> | null>(
@@ -118,6 +122,7 @@ export abstract class DaemonRpcMethods {
         clientId: options.clientId ?? "daemon-client",
         operation: options.operation,
         idempotencyRequest: options.idempotencyRequest,
+        ...(options.startClaim === undefined ? {} : { startClaim: options.startClaim }),
       },
     );
   }

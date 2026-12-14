@@ -1,0 +1,55 @@
+{
+  "$ref": "#/definitions/ControlStartClaimSettleRequest",
+  "definitions": {
+    "ControlStartClaimSettleRequest": {
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identity of the durable engine store that holds the claim, stable across restarts. A claim exists only in this store."
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "run.create",
+            "thread.turn.create"
+          ],
+          "description": "The start a claim is for: a one-shot run (POST /v2/runs) or a thread turn (POST /v2/threads/:id/turns)."
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "description": "Non-empty identifier string."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The thread of a turn claim; null for a run claim."
+        },
+        "requestDigest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "The engine's digest of the request the claim binds, the same value its create binds under the Idempotency-Key. Opaque: compare it, never recompute it."
+        },
+        "observeOnly": {
+          "type": "boolean",
+          "const": true,
+          "description": "Read an existing decision without making one."
+        }
+      },
+      "required": [
+        "storeId",
+        "operation",
+        "threadId",
+        "requestDigest"
+      ],
+      "additionalProperties": false,
+      "description": "What the caller recorded for the claim. Settle checks it, and the Idempotency-Key, against the claim before deciding anything."
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}

@@ -52,6 +52,7 @@ interface CommandLookupEnvelope {
   clientId?: unknown;
   operation?: unknown;
   idempotencyRequest?: unknown;
+  startClaim?: unknown;
 }
 
 /** One parser for enqueue replay and the explicit findAccepted RPC. */
@@ -65,6 +66,7 @@ export function findAcceptedCommand(
     clientId: String(input?.clientId ?? "daemon-client"),
     operation: typeof input?.operation === "string" ? input.operation : undefined,
     idempotencyParams: input?.idempotencyRequest,
+    ...(typeof input?.startClaim === "string" ? { startClaim: input.startClaim } : {}),
   });
 }
 

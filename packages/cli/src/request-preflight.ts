@@ -105,6 +105,7 @@ export async function preflightRunGitRequirement(
     RunRequirementsPreflightDependencies,
     "accessDefault" | "gitCapability" | "requiresGit"
   > = {},
+  repairOnly = false,
 ): Promise<void> {
   const requiresGit = dependencies.requiresGit
     ? dependencies.requiresGit(request)
@@ -115,7 +116,7 @@ export async function preflightRunGitRequirement(
       });
   if (!requiresGit) return;
   const git = await (dependencies.gitCapability ?? probeGitCapability)();
-  const blocker = gitCapabilityProblem(git);
+  const blocker = gitCapabilityProblem(git, repairOnly);
   if (!blocker) return;
   throw Object.assign(new Error(blocker.reason), {
     status: 503,
@@ -169,12 +170,16 @@ export function createRunRequirementsPreflight(
       });
     }
     if ((policy.git ?? "eager") === "eager") {
-      await preflightRunGitRequirement(request, {
-        ...dependencies,
-        requiresGit:
-          dependencies.requiresGit ??
-          ((candidate) => runStartRequiresGit(candidate, { effectiveAccess: access })),
-      });
+      await preflightRunGitRequirement(
+        request,
+        {
+          ...dependencies,
+          requiresGit:
+            dependencies.requiresGit ??
+            ((candidate) => runStartRequiresGit(candidate, { effectiveAccess: access })),
+        },
+        heldBy?.owner === "turn",
+      );
     }
     const hasAuxiliaryRoots = (request.execution.auxiliaryWritableRoots?.length ?? 0) > 0;
     const needsManifests = (request.attachments?.length ?? 0) > 0 || request.browser === true;

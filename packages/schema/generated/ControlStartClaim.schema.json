@@ -1,0 +1,72 @@
+{
+  "$ref": "#/definitions/ControlStartClaim",
+  "definitions": {
+    "ControlStartClaim": {
+      "type": "object",
+      "properties": {
+        "claimId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The claim: an opaque id this store issued."
+        },
+        "storeId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identity of the durable engine store that holds the claim, stable across restarts. A claim exists only in this store."
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "run.create",
+            "thread.turn.create"
+          ],
+          "description": "The start a claim is for: a one-shot run (POST /v2/runs) or a thread turn (POST /v2/threads/:id/turns)."
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "description": "Non-empty identifier string."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The thread of a turn claim; null for a run claim."
+        },
+        "requestDigest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "The engine's digest of the request the claim binds, the same value its create binds under the Idempotency-Key. Opaque: compare it, never recompute it."
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "consumed",
+            "settled"
+          ],
+          "description": "open: no start carrying the claim is accepted yet. consumed: a start of this request is accepted. settled: the claim is refused. Settle reads the decision of a consumed or settled claim."
+        },
+        "issuedAt": {
+          "type": "string",
+          "minLength": 1,
+          "description": "When the store issued the claim."
+        }
+      },
+      "required": [
+        "claimId",
+        "storeId",
+        "operation",
+        "threadId",
+        "requestDigest",
+        "state",
+        "issuedAt"
+      ],
+      "additionalProperties": false,
+      "description": "A claim for one exact start request under its Idempotency-Key. Repeating the issue with the same key and request returns the same claim."
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}

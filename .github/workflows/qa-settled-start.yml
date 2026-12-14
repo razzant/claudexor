@@ -1,0 +1,51 @@
+name: Verify start receipts on the reviewed product tree
+on:
+  push:
+    branches: [qa/settle-start-c27a450c-1]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    env:
+      BASE: a39828b81500e7126f1abb9af5055bb43b1d9065
+      PRODUCT_TREE: c27a450cfe6ded5bb19206ebc5a12d74d048390c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the exact product tree, without the temporary workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git log -1 --format=%P)" = "$BASE"
+          git rm -- .github/workflows/qa-settled-start.yml
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          product=$(git -c user.name=Ouroboros -c user.email=311266734+ouroboros-agent@users.noreply.github.com commit-tree "$PRODUCT_TREE" -p "$BASE" -m 'Test the reviewed start-claim tree in isolation')
+          git switch --detach "$product"
+          test "$(git rev-parse HEAD^{tree})" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain)"
+          printf 'product=%s tree=%s base=%s wrapper=%s\n' "$product" "$PRODUCT_TREE" "$BASE" "$GITHUB_SHA"
+      - name: Install pinned pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24.24.0
+      - name: Scan the outgoing range and tracked tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/provision-betterleaks.mjs --dest "$RUNNER_TEMP/betterleaks/betterleaks"
+          export CLAUDEXOR_BETTERLEAKS_PATH="$RUNNER_TEMP/betterleaks/betterleaks"
+          echo "CLAUDEXOR_BETTERLEAKS_PATH=$CLAUDEXOR_BETTERLEAKS_PATH" >> "$GITHUB_ENV"
+          node scripts/publication-scan.mjs --repo . --range "$BASE..$GITHUB_SHA" --tree "$GITHUB_SHA"
+      - run: pnpm install --frozen-lockfile
+      - name: Run the repository's Node and schema gate
+        run: pnpm release:verify:node
+      - name: Confirm no tracked drift
+        run: |
+          git diff --exit-code --stat HEAD
+          test "$(git write-tree)" = "$PRODUCT_TREE"

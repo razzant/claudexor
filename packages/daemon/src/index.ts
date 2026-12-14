@@ -30,6 +30,12 @@ export * from "./runless-turn-recovery.js";
 export * from "./command-authority.js";
 export type { DeferredStartPreparation } from "./deferred-messages.js";
 export * from "./store-contracts.js";
+export type {
+  StartClaimDecision,
+  StartClaimIssue,
+  StartClaimRecord,
+  StartClaimSettle,
+} from "./store/start-claims.js";
 export type { DiskRetentionReferences } from "./store/retention-references.js";
 export { RETENTION_AGE_REVISIT_MS } from "./store/retention-pages.js";
 export { loadEngineRuntime } from "./store/runtime.js";

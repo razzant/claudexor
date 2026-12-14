@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { ControlThreadTurnRequest } from "@claudexor/schema";
 import { commandDigests } from "../../daemon/src/command-store.js";
 import { turnIdempotency } from "../../daemon/src/thread-store-support.js";
+import { startClaimDigests } from "../../daemon/src/store/start-claims.js";
 import { acceptedRunQuery, recordedRunStart } from "./run-start.js";
 import { acceptedTurnCommandQuery } from "./thread-recovery.js";
 import { threadTurnCreateIdempotency } from "./thread-turn-routes.js";
@@ -89,6 +90,27 @@ describe("start lookup canonicalization", () => {
     expect(command(options.idempotencyRequest)).toEqual(command(wrote.request));
     expect(command({ threadId: "th-2", body: TURN_5_1 }).requestDigest).not.toBe(
       command(wrote.request).requestDigest,
+    );
+  });
+
+  it("pins the start-claim digests a client persists to the bindings its claimed creates write", () => {
+    // razzant/ouroboros#5147: a claim binds exactly what its claimed create records.
+    const run = startClaimDigests("partition", "run.create", "key-1", recordedRunStart(RUN_BODY));
+    expect(run).toEqual(runDigests(RUN_5_1, "key-1"));
+    expect(run.requestDigest).toBe(
+      "sha256:81ae1e8064d393e7bfa069bb51000e6ebef7d74bfdcc0d1d7dcf29b005b19edb",
+    );
+    const body = ControlThreadTurnRequest.parse(TURN_BODY);
+    const { request } = threadTurnCreateIdempotency("th-2", body, "key-2");
+    const turn = startClaimDigests("global", "thread.turn.create", "key-2", request);
+    const wrote = {
+      key: "key-2",
+      client: "control-api",
+      request: { threadId: "th-2", body: TURN_5_1 },
+    };
+    expect(turnIdempotency("global", "th-2", wrote)).toMatchObject(turn);
+    expect(turn.requestDigest).toBe(
+      "sha256:ff4bfe79109fc091feecaa4785c6b403a8b1bd920419b598e178bc3653a1b96c",
     );
   });
 });

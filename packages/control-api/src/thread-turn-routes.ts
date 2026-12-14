@@ -1,26 +1,34 @@
 /** Thread-turn creation and refused-turn retry over the existing journal authority. */
 import { createHash } from "node:crypto";
 import type { ServerResponse } from "node:http";
-import {
-  ControlRunStartInfo,
-  ControlRunStartRequest,
-  RunExecution,
-  ControlThreadTurnResponse,
-  strictModelViolation,
-} from "@claudexor/schema";
+import { ControlRunStartRequest, RunExecution, strictModelViolation } from "@claudexor/schema";
 import type { ResourceAttachmentRef, TurnEnqueueProblem } from "@claudexor/schema";
-import type { DaemonFacadeClient, DaemonRunRecord } from "./daemon-server.js";
+import type { DaemonFacadeClient } from "./daemon-server.js";
 import { delegatedThreadExecution } from "./thread-delegated-execution.js";
 import {
   errCode,
   errStatus,
-  preStartRefusalStatus,
   problemFromError,
   RESOURCE_RELEASED,
   turnEnqueueProblemResponse,
 } from "./thread-turn-problems.js";
 import type { RunStartNormalizationOptions } from "./run-start.js";
-import { deadlineReplayRefusal, receiptDeadline, servingStore } from "./run-start-receipt.js";
+import {
+  deadlineReplayRefusal,
+  deadlineReservationRefused,
+  namedCreateRefusalActions,
+  namedCreateRefusalMessage,
+  needsNamedCreateRefusalAdvice,
+  OBSERVE_PLAIN_START,
+  respondToTurnJob,
+  respondToTurnObservationFailure,
+  StartObservationProblem,
+  startBindingRefusal,
+  startWriteRefusal,
+  withNamedStart,
+  withReceiptStore,
+  type StartReceiptReader,
+} from "./run-start-receipt.js";
 import {
   assertLatestThreadTurn,
   assertThreadAdmitsWork,
@@ -39,14 +47,13 @@ type TurnRequirementsPreflight = (
   heldBy?: { owner: "turn"; id: string },
 ) => Promise<void>;
 
-export interface ThreadTurnRouteCtx {
+export interface ThreadTurnRouteCtx extends StartReceiptReader {
   json(res: ServerResponse, status: number, body: unknown): void;
   storeId?: () => string | undefined;
   /** The request opted in to `storeId`; the strict queued receipt must not surprise older clients. */
   wantsStoreId?: boolean;
   /** The request sent `X-Claudexor-Capabilities: 1`: receipts carry an inherited deadline too. */
   readsRunDeadline?: boolean;
-  waitForRunStart(jobId: string): Promise<DaemonRunRecord>;
   readRunArtifactText(runId: string, relPath: string): Promise<string | null>;
   resolveRunArtifactPath(runId: string, relPath: string): Promise<string | null>;
   /** The server's single run-start normalizer (scope/prompt/policy validation). */
@@ -71,93 +78,20 @@ export interface ThreadTurnRouteCtx {
       planHash?: string | null;
       planOverridden?: boolean;
       attachments?: ResourceAttachmentRef[];
-      idempotency?: { key: string; client: string; request: unknown };
+      idempotency?: { key: string; client: string; request: unknown; startClaim?: string };
     },
   ): Promise<unknown>;
   findThreadTurnByIdempotency?: (
     id: string,
-    idempotency: { key: string; client: string; request: unknown },
+    idempotency: { key: string; client: string; request: unknown; startClaim?: string },
   ) => Promise<{ id: string } | null>;
-  setTurnEnqueueError?: (turnId: string, problem: TurnEnqueueProblem) => void;
+  setTurnEnqueueError?: (
+    turnId: string,
+    problem: TurnEnqueueProblem,
+    firstCreateOnly?: boolean,
+  ) => void;
+  startClaim?: string;
   threadTurnChains: Map<string, Promise<void>>;
-}
-
-async function respondToTurnJob(
-  ctx: ThreadTurnRouteCtx,
-  res: ServerResponse,
-  jobId: string,
-  threadId: string,
-  turnId: string,
-): Promise<void> {
-  let rec: DaemonRunRecord;
-  try {
-    rec = await ctx.waitForRunStart(jobId);
-  } catch (error) {
-    return ctx.json(res, 500, {
-      error: `job ${jobId} was accepted but its start could not be observed: ${error instanceof Error ? error.message : String(error)}`,
-      jobId,
-      turnId,
-      threadId,
-    });
-  }
-  const store = ctx.wantsStoreId ? servingStore(ctx.storeId) : {};
-  const deadline = await receiptDeadline(ctx.daemon, rec, ctx.readsRunDeadline ?? false);
-  if (rec.runId && rec.runDir) {
-    return ctx.json(
-      res,
-      200,
-      ControlThreadTurnResponse.parse({
-        ...ControlRunStartInfo.parse({
-          ...store,
-          ...deadline,
-          jobId: rec.id,
-          runId: rec.runId,
-          taskId: rec.taskId,
-          runDir: rec.runDir,
-        }),
-        turnId,
-        threadId,
-      }),
-    );
-  }
-  if (ctx.isTerminalState(rec.state)) {
-    // A pre-start terminal carrying a TYPED refusal code (e.g. the trust gate's
-    // trust_full_access_required) is a client-actionable 4xx, not a 500: the
-    // inline turn card keys its one-click remedy on the CODE, and a 500 would
-    // make embedders retry an unretryable refusal. Infra terminals (no typed
-    // code) stay 5xx so genuine transient failures are still retried.
-    const { storeId: _store, ...errorContext } = rec.errorContext ?? {};
-    return ctx.json(res, preStartRefusalStatus(rec.errorCode, rec.errorStatus), {
-      jobId: rec.id,
-      turnId,
-      threadId,
-      state: rec.state,
-      error: rec.error ?? `run ended pre-start: ${rec.state}`,
-      ...(rec.errorCode ? { code: rec.errorCode } : {}),
-      retryable: rec.errorRetryable ?? true,
-      requiredActions: rec.errorRequiredActions ?? [],
-      context: {
-        ...errorContext,
-        jobId: rec.id,
-        turnId,
-        threadId,
-        ...store,
-        ...deadline, // The durable deadline rides the refusal's context, as on the one-shot route.
-      },
-    });
-  }
-  return ctx.json(
-    res,
-    202,
-    ControlThreadTurnResponse.parse({
-      ...store,
-      ...deadline,
-      jobId: rec.id,
-      turnId,
-      threadId,
-      state: rec.state,
-    }),
-  );
 }
 
 /** The durable key of a turn create. Its read-only lookup derives the same turn and command
@@ -183,13 +117,30 @@ export function handleThreadTurnCreate(
   idempotencyKey: string,
 ): Promise<void> {
   return chainThreadMutation(ctx.threadTurnChains, threadId, async () => {
-    // Once the turn record exists, any later failure in this handler must
-    // land ON the turn (honest inline refusal) — not only in one HTTP
-    // response that a reloading client never sees.
+    // Before command admission, retain the refusal on the already recorded turn.
     let createdTurnId: string | null = null;
+    // Project settlement and repair for this HTTP response only; the stored problem stands.
+    const withSettleAdvice = (problem: TurnEnqueueProblem, error: unknown): TurnEnqueueProblem =>
+      ctx.startClaim && needsNamedCreateRefusalAdvice(error)
+        ? {
+            ...problem,
+            message: namedCreateRefusalMessage(problem.message),
+            required_actions: namedCreateRefusalActions(problem.required_actions),
+          }
+        : problem;
     try {
-      const idempotency = threadTurnCreateIdempotency(threadId, body, idempotencyKey);
-      const replay = await inspectThreadTurnCreateReplay(ctx.daemon, ctx, threadId, idempotency);
+      const idempotency = {
+        ...threadTurnCreateIdempotency(threadId, body, idempotencyKey),
+        ...(ctx.startClaim === undefined ? {} : { startClaim: ctx.startClaim }),
+      };
+      const replay = await withNamedStart(
+        ctx,
+        "lookup_turn",
+        () => inspectThreadTurnCreateReplay(ctx.daemon, ctx, threadId, idempotency),
+        (error) =>
+          startBindingRefusal(error) ||
+          ["thread_turn_not_latest", "thread_turn_already_bound"].includes(errCode(error) ?? ""),
+      );
       const detail = replay.detail;
       if (replay.accepted && replay.existingId) {
         return respondToTurnJob(ctx, res, replay.accepted.id, threadId, replay.existingId);
@@ -221,18 +172,18 @@ export function handleThreadTurnCreate(
         headRunId: thread.head_run_id,
         threadRunIds: thread.run_ids ?? [],
         turns,
+        replayTurnId: replay.existingId,
       });
+      // A named read must observe the run; missing/invalid files on a visible
+      // run still go through the ordinary plan guards.
+      const readPlan = <T>(read: () => Promise<T>) =>
+        withNamedStart(ctx, "read_plan", read, () => false);
       if (answersPlanRunId) {
         assertPlanAnswerQuestionsArtifact(
-          await ctx.readRunArtifactText(answersPlanRunId, "final/questions.json"),
+          await readPlan(() => ctx.readRunArtifactText(answersPlanRunId, "final/questions.json")),
         );
       }
-      // "Implement plan" (D17/D27): the plan is FROZEN at implement time
-      // (sha256 of final/plan.md recorded on the turn and delivered to the
-      // executor as a server-owned planRef file reference) — never
-      // re-embedded into the prompt text, so the visible turn stays a
-      // compact card and an in-place native session cannot see the plan
-      // twice. The plan run must belong to THIS thread.
+      // Freeze the plan hash on the turn. A server-owned reference delivers it without re-embedding.
       let planRef: { runId: string; sha256: string; path: string } | null = null;
       let planHash: string | null = null;
       let planOverridden = false;
@@ -242,29 +193,21 @@ export function handleThreadTurnCreate(
             status: 400,
           });
         }
-        const planText = await ctx.readRunArtifactText(planRunId, "final/plan.md");
+        const planText = await readPlan(() => ctx.readRunArtifactText(planRunId, "final/plan.md"));
         if (!planText || !planText.trim()) {
-          // Fail loudly: "Implement plan" with an unreadable plan must NOT
-          // silently run the bare prompt as agent (review r2 #7).
+          // Never substitute a bare agent prompt for an unreadable plan.
           throw Object.assign(
             new Error(`plan run ${planRunId} has no readable final/plan.md to implement`),
             { status: 400 },
           );
         }
-        // Readiness gate (D17) is enforced at RUN-START by the daemon runner,
-        // NOT with a bespoke early return here (QA-045). A pre-create throw
-        // left NO turn, no idempotency handle, and no replayable refusal — it
-        // violated the honest-refused-turn invariant (INV-093) that every other
-        // pre-run refusal honors. We only record the operator's explicit
-        // override on the turn for provenance; the turn is still created and the
-        // run enqueued. When open questions remain and the override is absent,
-        // the runner refuses the run PRE-START with a typed `plan_not_ready`,
-        // and persists it on the turn. Exact Retry would still name this frozen
-        // plan, so the remedy is a new Implement turn after answering the questions.
+        // The runner owns readiness: `plan_not_ready` must live on the recorded turn (INV-093).
         planOverridden = body["overridePlanReadiness"] === true;
         const digest = createHash("sha256").update(planText, "utf8").digest("hex");
         planHash = digest;
-        const planPath = await ctx.resolveRunArtifactPath(planRunId, "final/plan.md");
+        const planPath = await readPlan(() =>
+          ctx.resolveRunArtifactPath(planRunId, "final/plan.md"),
+        );
         if (!planPath) {
           throw Object.assign(
             new Error(`plan run ${planRunId} artifact path could not be resolved`),
@@ -280,28 +223,22 @@ export function handleThreadTurnCreate(
             : "");
         mode = "agent";
       }
-      // Agent turns run "live" in the execution tree (in-place project or the
-      // thread worktree — the runner resolves which from thread.workspace).
+      // The runner resolves the live execution tree from thread.workspace.
       const isolation =
         body.execution?.workspaceKind === "directory"
           ? (body.execution.isolation ?? (mode === "agent" ? "live" : "envelope"))
           : mode === "agent"
             ? "live"
             : "envelope";
-      // A delegated thread records its effective execution in the immutable
-      // command params, so Retry, Run Again, continuation, /produced and
-      // revert read the same caller-owned address the process actually used.
+      // Keep the caller's execution address immutable for Retry, Run Again, continuation, /produced and revert.
       const delegatedExecution = delegatedThreadExecution(thread.workspace, mode, body.execution);
-      // Sticky routing (pure DTO passthrough; the engine owns all ordering): pool and
-      // primary come from the turn body, else the thread's sticky value, else omit
-      // (the engine then auto-pools ready defaults / falls back to config primary).
+      // Pool and primary: turn, then sticky thread value, then engine defaults. The engine orders the pool.
       const turnPool = Array.isArray(body["harnesses"])
         ? (body["harnesses"] as string[])
         : thread.eligible_harnesses && thread.eligible_harnesses.length > 0
           ? thread.eligible_harnesses
           : undefined;
-      // Inherit the sticky primary ONLY while that pool still contains it (the user
-      // may have dropped it via the "⋯" chips); the engine would refuse it otherwise.
+      // Don't inherit a primary the user removed from this pool.
       const inheritPrimary =
         body["primaryHarness"] === undefined &&
         thread.primary_harness &&
@@ -356,84 +293,120 @@ export function handleThreadTurnCreate(
         // The bound root's existence is revalidated inside the durable job.
         { deferExecutionWorkspaceAvailability: true },
       );
-      // Single-writer: create the turn (run_id=null) BEFORE enqueue and pass
-      // its id in the params; the daemon runner binds the started run to it.
-      // This means a queued-but-not-yet-started turn is still recorded, so we
-      // NEVER cancel the job on a wait timeout (the old #18 race).
-      const turn = (await ctx.createThreadTurn(threadId, prompt, {
-        // No explicit kind: the store auto-detects initial vs followup so the
-        // FIRST turn of a thread is "initial", not "followup" (review #4).
-        parentRunId: thread.head_run_id ?? null,
-        answersPlanRunId,
-        planHash,
-        planOverridden,
-        planRunId,
-        attachments: params.attachments,
-        idempotency,
-      })) as { id: string };
+      // The turn is recorded before enqueue, and the runner binds the run (#18).
+      const turn = (await withNamedStart(
+        ctx,
+        "record_turn",
+        () =>
+          ctx.createThreadTurn(threadId, prompt, {
+            parentRunId: thread.head_run_id ?? null,
+            answersPlanRunId,
+            planHash,
+            planOverridden,
+            planRunId,
+            attachments: params.attachments,
+            idempotency,
+          }),
+        startWriteRefusal,
+      )) as { id: string };
+      if (ctx.receiptGuard) {
+        try {
+          await withReceiptStore(ctx, ctx.receiptGuard.prove);
+        } catch (error) {
+          return respondToTurnObservationFailure(ctx, res, error, "recorded_turn");
+        }
+      }
       createdTurnId = turn.id;
-      // Preflight AFTER the turn exists (W19/INV-093): a refusal lands on the turn
-      // (setTurnEnqueueError, an inline card), not in raw JSON with no turn. The
-      // turn already holds its refs (#249), so a release meanwhile never refuses it.
+      // Preflight follows recording so refusals are inline and refs stay held (#249).
       await (ctx.preflightThreadRunRequirements ?? ctx.preflightRunRequirements)?.(params, {
         owner: "turn",
         id: turn.id,
       });
       // The turn stores resolved immutable resources; enqueue carries no duplicate refs.
       const { attachments: _att, ...enqueueParams } = params;
-      // ENQUEUE phase: a typed refusal recorded no job (retryable:false); a lost
-      // answer (retryable 503) may hide an accepted job, so /retry reads the journal.
       let job: { id: string };
       try {
-        job = await ctx.daemon.enqueue(
-          { ...enqueueParams, turnId: turn.id },
-          {
-            idempotencyKey,
-            clientId: "control-api",
-            operation: "thread.turn.create",
-            idempotencyRequest: { threadId, body },
-          },
+        job = await withNamedStart(
+          ctx,
+          "enqueue_turn",
+          () =>
+            ctx.daemon.enqueue(
+              { ...enqueueParams, turnId: turn.id },
+              {
+                idempotencyKey,
+                clientId: "control-api",
+                operation: "thread.turn.create",
+                idempotencyRequest: idempotency.request,
+                ...(ctx.startClaim === undefined ? {} : { startClaim: ctx.startClaim }),
+              },
+            ),
+          (error) => deadlineReservationRefused(error) || startWriteRefusal(error),
         );
       } catch (err) {
+        if (err instanceof StartObservationProblem || deadlineReservationRefused(err)) throw err;
         const problem = problemFromError(err, Object(err).retryable === true);
+        if (problem.code === "run_deadline_record_unavailable") {
+          // The plain path can also lose its RPC answer. Without the proof,
+          // neither publish a refusal on the turn nor advise another create.
+          return ctx.json(
+            res,
+            errStatus(err, 500),
+            turnEnqueueProblemResponse(
+              { ...problem, required_actions: [OBSERVE_PLAIN_START] },
+              { threadId },
+            ),
+          );
+        }
         try {
-          ctx.setTurnEnqueueError?.(turn.id, problem);
+          ctx.setTurnEnqueueError?.(turn.id, problem, true);
         } catch {
           /* recording the refusal must not mask the original error */
         }
-        // Untyped enqueue throws are INFRA failures (daemon socket down) —
-        // 500, matching POST /runs; typed statuses pass through.
         return ctx.json(
           res,
           errStatus(err, 500),
-          turnEnqueueProblemResponse(problem, { threadId, turnId: turn.id }),
+          turnEnqueueProblemResponse(withSettleAdvice(problem, err), { threadId, turnId: turn.id }),
         );
       }
       return respondToTurnJob(ctx, res, job.id, threadId, turn.id);
     } catch (err) {
-      // PRE-ENQUEUE failures only reach here (plan read, param validation,
-      // turn creation) — the enqueue and status-wait phases return from
-      // their own catches above. When the turn was already recorded, persist
-      // the refusal so a thread reload still shows it (no silent orphan);
-      // no job exists -> retryable:false.
-      const problem = problemFromError(err, false);
+      if (err instanceof StartObservationProblem)
+        return respondToTurnObservationFailure(ctx, res, err, "create_turn");
+      try {
+        ctx.receiptGuard?.assertStore();
+      } catch (error) {
+        return respondToTurnObservationFailure(ctx, res, error, "create_turn");
+      }
+      // There are no command params for Retry after a preflight or proven
+      // reservation refusal. The original HTTP request itself may be retryable.
+      const requestRetryable = Object(err).retryable === true;
+      const problem = problemFromError(err, createdTurnId ? false : requestRetryable);
+      if (deadlineReservationRefused(err)) {
+        delete problem.context.deadlineReservationRefused;
+        problem.required_actions = [
+          ctx.startClaim
+            ? "Restore deadline storage."
+            : "Restore deadline storage before sending a new message.",
+        ];
+      }
       if (createdTurnId) {
         try {
-          ctx.setTurnEnqueueError?.(createdTurnId, problem);
+          ctx.setTurnEnqueueError?.(createdTurnId, problem, true);
         } catch {
           /* recording the refusal must not mask the original error */
         }
       }
-      // Pre-enqueue failures are client errors (validation, preflight refusal) —
-      // errStatus keeps its 400 default; the inline card keys its remedy on the
-      // typed `code` when one is present.
       return ctx.json(
         res,
         errStatus(err),
-        turnEnqueueProblemResponse(problem, {
-          threadId,
-          ...(createdTurnId ? { turnId: createdTurnId } : {}),
-        }),
+        turnEnqueueProblemResponse(
+          withSettleAdvice(problem, err),
+          {
+            threadId,
+            ...(createdTurnId ? { turnId: createdTurnId } : {}),
+          },
+          requestRetryable,
+        ),
       );
     }
   });
@@ -470,9 +443,7 @@ export function handleThreadTurnRetry(
         })
         .sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")));
       const last = jobs[jobs.length - 1];
-      // Before any other refusal, even a non-retryable one recorded on the turn (a
-      // failed preparation's job exists): a turn whose accepted job held a
-      // deadline is refused typed, with the start that carries a new deadline.
+      // A retained deadline forbids replay, even for a pre-run refusal.
       const deadlineRefusal =
         last && (await deadlineReplayRefusal(ctx.daemon, last, "A turn retry", { threadId }));
       if (deadlineRefusal) {
@@ -521,10 +492,7 @@ export function handleThreadTurnRetry(
           { status: 409 },
         );
       }
-      // Retry repairs the TAIL of the conversation only. Re-running an OLDER
-      // refused turn would bind its run as the thread's new head (bindTurnRun
-      // advances head_run_id unconditionally) and silently reorder lineage
-      // that later turns already advanced — refuse loudly instead.
+      // Only the tail can be replayed: bindTurnRun advances the head.
       assertLatestThreadTurn(turns, turnId);
       if (!last) {
         // The refusal happened before any job existed (enqueue itself threw):

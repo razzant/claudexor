@@ -18,7 +18,8 @@ export interface ThreadMutation {
   turns?: ThreadTurn[];
   /** Per-lane checkpoints (INV-137): journaled alongside turns/sessions. */
   checkpoints?: LaneCheckpoint[];
-  idempotency?: { keyDigest: string; requestDigest: string; turnId: string };
+  /** `startClaim`: the start claim this turn write must consume (razzant/ouroboros#5147). */
+  idempotency?: { keyDigest: string; requestDigest: string; turnId: string; startClaim?: string };
   threadCreation?: { keyDigest: string; requestDigest: string; threadId: string };
 }
 
@@ -105,6 +106,7 @@ export function turnIdempotency(
     }),
     requestDigest: hashJson(idempotencyWireProjection(input.request)),
     turnId: "",
+    ...(input.startClaim === undefined ? {} : { startClaim: input.startClaim }),
   };
 }
 

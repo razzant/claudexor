@@ -127,6 +127,7 @@ describe("resolveContinuationBody", () => {
     expect(await read("job-q")).toEqual({
       body: { continueFrom: "job-q", prompt: "" },
       unrecovered: null,
+      unbound: "terminal",
     });
     expect(await read("job-p")).toMatchObject({
       body: { continueFrom: "run-p", scope: { kind: "project", root } },

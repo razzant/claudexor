@@ -8,6 +8,8 @@ export interface FindCommand {
   clientId: string;
   operation?: string;
   idempotencyParams?: unknown;
+  /** Required on every acceptance/replay of a named claim. */
+  startClaim?: string;
 }
 export interface AcceptCommand extends FindCommand {
   id: string;

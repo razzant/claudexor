@@ -260,6 +260,24 @@ describe("managed ordinary resource lifetime (#249)", () => {
     expect(f.store.prepare("SELECT 1 FROM command WHERE turn_id=?").get(turn.id)).toBeUndefined();
     expect(f.graph.threads.getTurn(turn.id)).toMatchObject({ run_id: null, enqueue_error: null });
     expect(code(() => dispatch("job-after-prune", turn.id))).toBe("resource_released");
+    expect(f.uses(managed.resourceId)).not.toContainEqual({
+      owner: "command",
+      owner_id: "job-after-prune",
+    });
+
+    // When the resources still admit, rolling back the closed first dispatch also rolls back
+    // the resource hold it would have taken. Retry, with its own key, remains a distinct action.
+    const live = await f.attached("still-available", "live bytes\n");
+    const liveTurn = f.graph.threads.createTurn(thread.id, "available", {
+      attachments: live.attachments,
+    });
+    dispatch("job-live-first", liveTurn.id);
+    f.graph.pruner.prune(["job-live-first"]);
+    expect(code(() => dispatch("job-live-duplicate", liveTurn.id))).toBe(
+      "thread_turn_initial_dispatch_closed",
+    );
+    expect(f.uses(live.managed.resourceId)).toEqual([{ owner: "turn", owner_id: liveTurn.id }]);
+    expect(dispatch("job-live-retry", liveTurn.id, "thread.turn.retry").reused).toBe(false);
   });
 
   it("never refuses or holds for a delivery of a run's retained result", async () => {
