@@ -212,15 +212,32 @@ the actual command. A successful install requires the selected program to
 answer its own version probe. Re-read doctor/readiness after maintenance.
 Package-manager copies whose own verb only advises retain that sentence in the
 result; the host must not invent a package-manager action. Windows routes cover
-Claude, Codex, Antigravity, Grok and Copilot. Cursor Windows (#667), OpenCode's
+Claude, Codex, Antigravity, Grok and Copilot. Cursor CLI on Windows is installed
+and updated with Cursor's own tools: its actions are unavailable with that
+reason, and the installed build is selected and started (#667). OpenCode's
 second line and unattended Windows installation (#668) remain unsupported.
 OpenCode commands and conversion replacements stay on 1.x; an Update that leaves
 another major selected returns `program_unsupported_major` with its change kept.
 Copilot's Windows MSI
 folder is declared for runs, probes and inventory, so it is found without
 restarting the engine. Copilot Update can return GitHub's unauthenticated
-rate-limit refusal; that vendor sentence is the result. Vendor programs live in vendor directories and
-are pruned by the vendor; see [program maintenance](ARCHITECTURE.md).
+rate-limit refusal; that vendor sentence is the result. On Windows a vendor
+command searches SystemRoot's system folders before the inherited PATH, so a
+Git Bash order cannot hand an installer GNU `tar` (#680); selection and probes
+keep the caller's order. If Windows keeps refusing to move a product npm copy
+aside, conversion removes nothing. The problem code is that move's first error
+(`EPERM`, `EACCES` or `EBUSY`); its message starts with the failed move, and
+context `windowsRenameRefusal` carries `path` and `dest`, masked as the message
+is, `attempts` and `elapsedMs`. `exitCode` is the last vendor command's exit, so
+an exact version that succeeds after a failed installer leaves it 0; the
+installer's own exit stays in the limitations.
+`requiredActions` is `["retry_update"]` only when the final check finds that
+npm copy at the same path and real path still answering the version it gave
+just before the move; otherwise it is empty and the message states only what
+was found. Offer the same operation again only on `retry_update`; the engine
+never repeats it (#672). Vendor
+programs live in vendor directories and are pruned by the vendor; see
+[program maintenance](ARCHITECTURE.md).
 
 Program-derived model lists, including per-account catalogs, carry
 `sourceProgram: {path, version} | null`. Use that field alone to attribute the
@@ -244,6 +261,12 @@ is a working example of that exact-version, exact-build, and checksum contract.
 The host owns install location, daemon config root, process lifecycle, and
 compatible rollback/recovery. Start, handshake, and stop must address the same
 config root/socket; an older runtime cannot bypass the migrated store's semantic floor.
+Before choosing a runtime for an existing root, read that floor with the installed
+runtime's `claudexor daemon floor --json` under the same `CLAUDEXOR_CONFIG_DIR`; it needs
+no daemon, and its output is the generated `DaemonFloorResponse` schema. Only `recorded`
+names a floor; `none_recorded` promises no compatibility and
+`unreadable` is not "no floor". A runtime without the subcommand exits 2 with an invalid
+positional usage error, which is unknown, not absence.
 Portable extraction alone is not a platform-support claim: Windows support
 also requires a native extract, exact-Node probe, isolated daemon handshake,
 and graceful-stop smoke; individual harness and login capabilities keep their
@@ -1597,7 +1620,20 @@ folder, the one the host already chose as its workspace, adds `candidateMatch`
 for a present registration only: the one folder comparison against the
 registered root — `same` / `different` / `unknown`, where `unknown` is never
 `different` (retry or hold, never decide independence from it) and a mere
-string difference is never `different`. The confirming side archives its record
+string difference is never `different`. To learn whether either folder is still
+there, add `folderState=include`: a present registration then also answers
+`rootFolder`, and `candidateFolder` with a candidate — `directory`, `missing`,
+`not_directory` or `unknown`. They describe the disk now and grant nothing:
+`missing` does not clear a busy fence, `unknown` is never `missing`, and
+neither changes `candidateMatch`. `missing` is not proof of deletion: a folder
+on a volume or mount that is absent now reads `missing` as long as the parent
+that remains is a directory. Runtimes older than this opt-in refuse the
+unknown parameter with `400`, so a host pinned to a range of engine versions
+checks `GET /v2/operations` first: the probe lists `folderState` with
+`enum: ["include"]` where it is supported, and the catalog is served even
+while the daemon still answers product routes with `503 daemon_recovery_only`.
+That `503` from the probe means not answered yet, never `absent` or `missing`.
+The confirming side archives its record
 with `POST /v2/projects/:id/release` and the same `expectedStoreId` /
 `expectedRoot` binding in the body; a binding that names another store or root
 changes nothing, and every later call answers `absent` with no second archival.
@@ -2321,8 +2357,9 @@ The ordinary full MCP and acting CLI attach only to that application's daemon.
 Absence returns `daemon_unavailable` without creating a root/token, launching a
 replacement or triggering authentication. Recovery-only admission stays visible;
 recovery reads remain available. Operator `daemon start`, `stop` and
-`rotate-token` refuse with `daemon_lifecycle_external`; the owning application's
-own lifecycle entrypoints remain available. A custom root alone does not select
+`rotate-token` refuse with `daemon_lifecycle_external`, while `daemon floor` still
+reads the recorded floor and changes nothing; the owning application's own
+lifecycle entrypoints remain available. A custom root alone does not select
 external ownership: standalone installations retain ordinary startup behavior.
 
 MCP, CLI fallback examples, plugin doctor and Claude statusline share the command,
@@ -3294,10 +3331,38 @@ PATH, else Cursor's primary `agent` only when its realpath is the installer's
 `…/cursor-agent/versions/<v>/cursor-agent`; that `agent` is spawned by absolute
 path, resolved per call by discovery, doctor, status, models, the API-key
 smoke, runs and login, and never executed to identify it. This fallback covers
-Cursor's POSIX installer layout. On native Windows the shared resolver supports native images and standard npm
-Node entrypoints; Cursor's non-npm `.cmd`/`.ps1` launcher installations are not
-thereby a supported route. This alias fallback does not add Windows `agent.exe`
-discovery or change explicit overrides and the existing `cursor-agent` route.
+Cursor's POSIX installer layout. On native Windows, Cursor's installer puts
+`%LOCALAPPDATA%\cursor-agent` first on the user's PATH. The harness PATH
+searches it as the first of Cursor's declared folders: after the engine-managed
+folders, `~/.local/bin` and the folders of adapters whose ids sort before
+`cursor`, and before the inherited PATH. `LOCALAPPDATA`, the search path,
+`CLAUDEXOR_CURSOR_BIN`, and the scoped `HOME` and Cursor folders below are read
+under any capitalization, from a supplied environment too. Cursor's `.cmd`
+and `.ps1` launchers never run: the engine starts the build in `versions` with
+the newest date in its name (a one- or two-digit month and day, with or without
+a time of day, which orders nothing), as those scripts choose it, through that
+build's own `node.exe` and `index.js`. It sets `CURSOR_INVOKED_AS` as the scripts
+do, and `NODE_COMPILE_CACHE` only when the caller has none. Two builds of the
+newest date are refused with both choices; `CLAUDEXOR_CURSOR_BIN` may name a
+build's `cursor-agent.cmd` or `index.js` and keeps that build selected until it
+is cleared. A root `cursor-agent.cmd` that is not a regular file or cannot be
+read (a missing one gives no answer) and a newest dated entry that is a link,
+even one whose target is gone, cannot be read or lacks its `index.js` or a
+launchable `node.exe` are refused, never replaced by an older build, even one a
+later PATH entry names; a plain file with a dated name is no build. Such a
+refusal stops the launch with `ENOEXEC` (`EFTYPE` when the build's `node.exe`
+is proven not to be a Windows executable image) and every skipped file's
+reason; another program later on the PATH is still found. Builds
+the installer staged for a running agent stay staged until Cursor's own launcher
+promotes them. When no version answers, discovery and doctor add the resolver's
+reason for each skipped file, masked as diagnostics are, and a login that cannot
+start gives the same reason. With a scoped HOME on Windows, runs, model lists
+and the API-key smoke give Cursor `USERPROFILE`, `APPDATA`, `CURSOR_CONFIG_DIR`
+and `CURSOR_DATA_DIR` under that HOME unless the caller set them;
+`LOCALAPPDATA` keeps the installed program. The `agent` launchers are never
+decoded, so Grok's
+`agent` switch cannot take this route, and this alias fallback adds no Windows
+`agent.exe` discovery.
 Wire: `cursor-agent -p --output-format stream-json <sandbox
 args> [--stream-partial-output]` with the composed prompt on piped stdin (no
 positional prompt or native system-prompt flag — instructions ride a delimited

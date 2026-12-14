@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import {
   prepareHarnessCommand,
   normalizedHarnessPath,
@@ -36,6 +36,29 @@ export async function assertNativeRunSelection(program, selected, env, cwd) {
   return native.bin;
 }
 
+/** A copy of `env` with `values` set, replacing each variable under any other
+ * capitalization, since Windows reads environment names case-insensitively. */
+export function withValues(env, values) {
+  const result = { ...env };
+  for (const [key, value] of Object.entries(values)) {
+    for (const name of Object.keys(result))
+      if (name.toUpperCase() === key.toUpperCase()) delete result[name];
+    result[key] = value;
+  }
+  return result;
+}
+
+/** #667: Cursor's Windows installer deletes %LOCALAPPDATA%\cursor-agent and
+ * writes the user's PATH in the registry, which no private folder contains. It
+ * runs only where that user is discarded with the machine: a GitHub-hosted
+ * Windows runner. A self-hosted runner or any other machine refuses here. */
+export function cursorInstallerRefusal(env, platform = process.platform) {
+  if (platform !== "win32") return "Cursor's Windows installer runs only on Windows.";
+  if (env.GITHUB_ACTIONS !== "true" || env.RUNNER_ENVIRONMENT !== "github-hosted")
+    return "Cursor's Windows installer edits the user's PATH; it runs only on a GitHub-hosted runner.";
+  return null;
+}
+
 /** A healthy old program does not prove the engine's update environment worked.
  * Only a direct failure of the same command on the runner establishes a vendor refusal. */
 export function verifyVendorUpdateRefusal(receipt, env, { cwd, spawn = spawnSync }) {
@@ -56,6 +79,43 @@ export function verifyVendorUpdateRefusal(receipt, env, { cwd, spawn = spawnSync
       `Engine update failed but direct vendor refusal was not confirmed (exit ${result.status}${result.error ? `, ${result.error}` : ""}): ${progress}`,
     );
   return { exitCode: result.status, progress };
+}
+
+/** #680: a console started from Git Bash passes MinGW's and MSYS's GNU tools
+ * ahead of the Windows entries. The control shows that the installer's own
+ * interpreter then resolves a bare `tar` to Git's GNU copy, so a passing
+ * install proves the maintenance child's order rather than the runner's. */
+export function gitBashTarControl(env, { gitRoot, systemRoot, cwd, spawn = spawnSync }) {
+  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+  const gnu = join(gitRoot, "usr", "bin");
+  const ordered = {
+    ...env,
+    [key]: [join(gitRoot, "mingw64", "bin"), gnu, env[key]].filter(Boolean).join(delimiter),
+  };
+  const result = spawn(
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "(Get-Command tar -CommandType Application | Select-Object -First 1).Path; tar --version",
+    ],
+    { cwd, env: ordered, encoding: "utf8", timeout: 60_000, windowsHide: true },
+  );
+  const [tar = "", version = ""] = `${result.stdout ?? ""}`
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (
+    result.error ||
+    result.status !== 0 ||
+    dirname(tar).toLowerCase() !== gnu.toLowerCase() ||
+    !version.includes("GNU tar")
+  )
+    throw new Error(
+      `Under the Git Bash order a bare tar must be Git's GNU tar; observed ${JSON.stringify({ status: result.status, error: result.error?.message ?? null, stdout: result.stdout, stderr: result.stderr })}`,
+    );
+  return { env: ordered, control: { tar, version } };
 }
 
 /** CI's Windows Node distribution bundles npm beside node.exe. Run that JS

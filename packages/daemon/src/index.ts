@@ -11,6 +11,7 @@ export {
 export * from "./delegation-admission.js";
 export * from "./writer-lease.js";
 export * from "./root-authority.js";
+export * from "./root-authority-floor.js";
 export * from "./serving-admission.js";
 export * from "./terminate.js";
 export * from "./client.js";

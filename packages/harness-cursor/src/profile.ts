@@ -60,6 +60,66 @@ export function cursorProfilePathEnv(
   };
 }
 
+/**
+ * The folders through which Cursor on Windows keeps user state, given to a
+ * scoped HOME as `cursorProfilePathEnv` gives them to a profile: USERPROFILE,
+ * APPDATA and the config and data folders. LOCALAPPDATA stays, since it holds
+ * the installed program. Empty elsewhere, where HOME alone relocates them.
+ */
+export function cursorWindowsHomeEnv(
+  home: string,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  if (platform !== "win32") return {};
+  return {
+    USERPROFILE: home,
+    APPDATA: join(home, "AppData", "Roaming"),
+    CURSOR_CONFIG_DIR: join(home, ".cursor"),
+    CURSOR_DATA_DIR: join(home, ".cursor"),
+  };
+}
+
+/** The key under which a caller's env gives the variable `name` (upper case):
+ * that exact key, or on Windows, which names variables case-insensitively,
+ * another spelling. An undefined value gives nothing; null is a removal. */
+export function cursorEnvKey(
+  env: EnvMap,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (env[name] !== undefined) return name;
+  if (platform !== "win32") return undefined;
+  return Object.keys(env).find((key) => env[key] !== undefined && key.toUpperCase() === name);
+}
+
+/** The caller's scoped HOME, in the spelling `cursorEnvKey` reads; null when unscoped. */
+export function cursorScopedHome(env: EnvMap = {}, platform = process.platform): string | null {
+  const key = cursorEnvKey(env, "HOME", platform);
+  return (key && env[key]) || null;
+}
+
+/** The default route's child env: the caller's values, and on Windows a scoped
+ * HOME also owns each of those folders the caller left unset (a profile sets
+ * its own). Names read as `cursorEnvKey` reads them; a folder the caller gave
+ * as undefined is unset, so its scoped value replaces that entry. The unscoped
+ * route is unchanged. */
+export function cursorBaseEnv(env: EnvMap = {}, platform = process.platform): EnvMap {
+  const home = cursorScopedHome(env, platform);
+  const owned = Object.entries(home ? cursorWindowsHomeEnv(home, platform) : {}).filter(
+    ([name]) => cursorEnvKey(env, name, platform) === undefined,
+  );
+  const unset = new Set(owned.map(([name]) => name));
+  return {
+    ...Object.fromEntries(Object.entries(env).filter(([key]) => !unset.has(key.toUpperCase()))),
+    ...Object.fromEntries(owned),
+    ...providerScrubEnv(),
+  };
+}
+
+export function cursorNativeEnv(env?: EnvMap): EnvMap {
+  return { ...cursorBaseEnv(env), CURSOR_API_KEY: null };
+}
+
 /** The HOME a native profile child receives (applied attempt evidence). An
  * API-key row and the profile-less route keep the engine-scoped HOME. */
 export function cursorChildHome(spec: Pick<HarnessRunSpec, "credential_profile">): string | null {
@@ -74,7 +134,7 @@ export function cursorChildHome(spec: Pick<HarnessRunSpec, "credential_profile">
 
 /** Exact strict-profile run/probe environment; never bridges the host Keychain. */
 export function cursorProfileRunEnv(profileHome: string, specEnv: EnvMap = {}): EnvMap {
-  const stateHome = specEnv["HOME"] || profileHome;
+  const stateHome = cursorScopedHome(specEnv) ?? profileHome;
   return {
     ...specEnv,
     ...providerScrubEnv(),
@@ -202,7 +262,7 @@ export async function resolveCursorRunRoute(
       env: profileRoute.env,
       key: null,
       nativeAuthed: true,
-      scopedHome: Boolean(spec.env["HOME"]),
+      scopedHome: cursorScopedHome(spec.env) !== null,
       ...(profileRoute.staleAuth ? { staleAuth: profileRoute.staleAuth } : {}),
     };
   const keyOverride = profileRoute?.kind === "api_key" ? profileRoute.key : null;
