@@ -15,6 +15,10 @@ const servers: DaemonControlApiServer[] = [];
 const token = "run-start-test-token";
 const sameKeyAction = "Retry the same operation with the same Idempotency-Key.";
 type Route = "create" | "retry";
+const recoveryAction = (route: Route) =>
+  route === "retry"
+    ? sameKeyAction
+    : "Observe the original request or known job; do not create again on this answer.";
 
 afterEachClosed(async () => {
   // This test's entries, taken before its closes: a late close or a later test never reaches
@@ -234,7 +238,7 @@ describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (
       429,
     ],
   ] as const)(
-    "keeps %s unknown with its cause and the same-key action",
+    "keeps %s unknown with its cause and the operation-specific action",
     async (_name, error, code, status) => {
       const f = await fixture();
       f.findAccepted.mockRejectedValue(error());
@@ -244,7 +248,7 @@ describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (
       expect(problem).toMatchObject({
         code: "idempotency_status_unavailable",
         retryable: true,
-        requiredActions: [sameKeyAction],
+        requiredActions: [recoveryAction(route)],
         context: {
           stage: "lookup_before_preflight",
           cause: {
@@ -295,7 +299,7 @@ describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (
     expect(problem).toMatchObject({
       code: "idempotency_status_unavailable",
       retryable: true,
-      requiredActions: [sameKeyAction],
+      requiredActions: [recoveryAction(route)],
       context: {
         stage: "lookup_after_preflight",
         cause: {

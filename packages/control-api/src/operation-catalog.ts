@@ -24,6 +24,7 @@ import { PROJECT_OPERATION_DRAFTS } from "./project-operation-descriptors.js";
 import { RUN_EVENT_PART_OPERATION_DRAFTS } from "./run-event-part-routes.js";
 import { RUN_DETAIL_OPERATION } from "./run-detail-route.js";
 import { START_OPERATION_DRAFTS, TURN_LOOKUP_OPERATION_DRAFTS } from "./run-start-routes.js";
+import { START_CLAIM_OPERATION_DRAFTS } from "./start-claim-routes.js";
 import { descriptor, jsonOperation as j } from "./operation-descriptor.js";
 import { TASK_GROUP_RUNS_OPERATION_DRAFTS } from "./task-group-routes.js";
 import { HARNESS_MODELS_OPERATION } from "./harness-models-route.js";
@@ -213,6 +214,7 @@ const operations: ControlOperationDescriptor[] = [
     ],
   }),
   ...START_OPERATION_DRAFTS.map(descriptor),
+  ...START_CLAIM_OPERATION_DRAFTS.map(descriptor),
   j("POST", "/v2/runs/wait-many", "read_only", "RunWaitManyInput", "RunWaitManyResult"),
   RUN_DETAIL_OPERATION,
   j("GET", "/v2/runs/:id/time-limit", "read_only", null, "RunTimeLimitSnapshot"),

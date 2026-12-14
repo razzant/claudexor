@@ -4223,7 +4223,7 @@ an answer). A route line keeps its counts; its rounded failed share reads
 
 `POST /v2/handshake` returns top-level `storeId`, the durable engine store's UUID (stable across restarts, absent when unavailable), only to a request sending `X-Claudexor-Store-Identity: 1`, so older strict same-major clients keep the legacy shape; a run 404 is meaningful only together with the same `storeId`. Likewise `capabilities` only to a request sending `X-Claudexor-Capabilities: 1`: `[{name: "run-deadline/1", stopGraceSec, boundary}]` on Linux once the daemon's startup boundary probe finished (`boundary` is `cgroup` or `marker`), an empty list elsewhere.
 
-A run lookup and its admission can name that store, so another store's answer cannot pass for absence. `GET /v2/runs/:id` adds `context.storeId`, the store just read, to its `http_404` problem whenever that store has an identity. With the same request header, which leaves the shape older strict clients parse alone (the queued thread-turn handle is a strict object), `POST /v2/runs`, `POST /v2/runs/:id/retry`, the `rerun_with_feedback` decision, `POST /v2/threads/:id/turns` and its retry name the store that served the accepted job back: top level on a handle, in `context` on a pre-run refusal. A task-group receipt always does. An admission whose store has no identity is still accepted and claims nothing, and so is one whose start could not be read back. A caller keeps the receipt's store and compares it with the 404's. A different or missing store leaves the run unknown. The same store proves only that it retains no such record, never that the run did not start, because retention can remove a record. `claudexor inspect` reports the answering store in its message and `context`. The CLI and MCP send the header, so the CLI's `--json` and NDJSON results, MCP launch and continuation results and `claudexor_thread_turn` handles carry the accepting store. Other run-scoped 404 routes do not name a store, so only this lookup and the [start lookups](#7-control-api), whose answers always name their store, can speak for a store's absence.
+A run lookup and its admission can name that store, so another store's answer cannot pass for absence. `GET /v2/runs/:id` adds `context.storeId`, the store just read, to its `http_404` problem whenever that store has an identity. To preserve strict clients' wire shapes, only with that header do run and thread-turn creates (including [claimed starts](INTEGRATIONS.md#start-claims)), their retries and `rerun_with_feedback` name the accepting store: top level on a handle, in `context` on a pre-run refusal. A task-group receipt always does. An admission whose store has no identity is still accepted and claims nothing, and so is one whose start could not be read back. A caller keeps the receipt's store and compares it with the 404's. A different or missing store leaves the run unknown. The same store proves only that it retains no such record, never that the run did not start, because retention can remove a record. `claudexor inspect` reports the answering store in its message and `context`. The CLI and MCP send the header, so the CLI's `--json` and NDJSON results, MCP launch and continuation results and `claudexor_thread_turn` handles carry the accepting store. Other run-scoped 404 routes do not name a store, so only this lookup and the [start lookups](#7-control-api), whose answers always name their store, can speak for a store's absence.
 
 Retained task-group reads are composed by `sqlControlReadSources` and
 `readTaskGroupRuns`. The `taskGroupPage` method of `SqlCommandQueries` selects group membership
@@ -4352,6 +4352,11 @@ visibility, not a permanent roster. Reads add no execution or approval authority
 - `POST /v2/setup/jobs/:id/input`
 - `POST /v2/setup/jobs/:id/reconcile`
 - `GET /v2/setup/jobs/:id/snapshot`
+- `POST /v2/start-claims/:id/runs`
+- `POST /v2/start-claims/:id/settle`
+- `POST /v2/start-claims/:id/threads/:id/turns`
+- `POST /v2/start-claims/runs`
+- `POST /v2/start-claims/threads/:id/turns`
 - `GET /v2/task-groups/:id/runs`
 - `GET /v2/threads`
 - `POST /v2/threads`
@@ -4705,9 +4710,9 @@ not retry automatically.
   `POST /v2/threads/:id/turns/:turnId/retry` replays the saved command for the
   same refused tail turn through fresh preflight. It requires a settled job
   with replayable parameters and a turn with no run bound. Purged threads
-  and released input resources retain their own admission errors. Binding the
-  new run clears the error. A second refusal replaces it. See the
-  [thread recovery contract](INTEGRATIONS.md#refused-turns) for the HTTP and
+  and released inputs keep their own admission errors. First command acceptance
+  clears stale pre-job refusals. A bound run clears the error; a later refusal
+  replaces it. See [thread recovery](INTEGRATIONS.md#refused-turns) for HTTP and
   stored-turn retry fields.
 - Run-level `POST /v2/runs/:id/retry` is Exact Retry for any settled run that
   held no run-deadline/1 deadline (one that did is refused
@@ -4739,8 +4744,10 @@ not retry automatically.
   historical orphan before enqueue. Already accepted commands remain valid and
   bind in daemon command order even when later turn bubbles exist. If command
   retention has removed that authority while its turn is already bound, replay
-  refuses instead of executing a second unbound run. Thread recovery mutations
-  are serialized per thread, bind a turn to at most one run, preserve
+  refuses instead of executing a second unbound run. For an already-dispatched
+  plain turn with no retained claim, resource admission still reports a released
+  attachment before duplicate-dispatch refusal; neither path commits a new hold.
+  Thread recovery mutations are serialized per thread, bind a turn to at most one run, preserve
   frozen-plan hash/override provenance on Exact Retry, and emit decision/rerun
   audit side effects only for the request that first accepted the command.
 - `POST /v2/runs/lookup` and `POST /v2/threads/:id/turns/lookup` are the
@@ -4761,6 +4768,20 @@ not retry automatically.
   `503 idempotency_status_unavailable` keep their typed problems; a store
   without identity, or one replaced during the read, answers
   `503 store_identity_unavailable`. An engine without the routes answers a bare 404.
+- [Start claims](INTEGRATIONS.md#start-claims) bind one key to a normalized
+  request in its partition generation. A retained exact plain acceptance can
+  become a read-only observation, never a new admission. The transaction that
+  records the claimed command or turn consumes the claim; command admission
+  records the turn's first job ID in that same writer, independent of command
+  retention. Replay checks exact target and generation before returning it.
+  Settlement uses the same writer to seal future admission for an open claim
+  or a turn whose first dispatch is provably absent. It can seal a claim
+  without rewriting a retired thread. Passive observation never decides;
+  explicit Retry has its own key and admission.
+  Claim replies and work separately need a [flusher barrier](#sqlite-engine-store).
+  Stop can end the job's wait without canceling the shared proof or releasing
+  work. The indexed sweeper retains the decision for its idempotency window
+  and while it still fences an original command or possible same-key admission.
 - `GET /v2/trust` + `POST /v2/trust` are the user-level trust surface: the GET
   enumerates per-repo trust files (`~/.claudexor/v3/trust/<repo-hash>.yaml`, each
   stamped with its `repo_root` provenance so the list is human-readable; legacy
@@ -6993,6 +7014,13 @@ kept only for cold import and an independent frozen copy kept for tests.
   resources have no managed lifetime. Fresh DDL and
   the migrated file run the same statements. Older readers refuse the upgraded
   file.
+- Schema version 9 adds `start_claim`, the start claims of §7: one row per
+  claim with its generation, operation, key and request digests, thread,
+  state and times, unique per generation and key digest. The same row can
+  bind a recorded turn's original job or its sealed admission; `observes_existing`
+  distinguishes a previously accepted command from one governed by the claim. The atomic
+  8→9 step creates the claim indexes and the partial index of nonterminal
+  turn commands. Older readers refuse the upgraded file.
 - The flusher worker owns the power-loss barrier. It schedules passes at 200 ms intervals. Each pass
   fsyncs directories registered since the preceding pass, reads `data_version`
   and — whenever anything was committed since
@@ -7086,7 +7114,14 @@ kept only for cold import and an independent frozen copy kept for tests.
   upload/resource rows are reclaimed in cooperative ~25 ms target slices
   (25-receipt / 50-upload sub-steps up to 100 receipts and 200 uploads per call)
   with per-cycle completion latches so completed phases do not restart before
-  sibling cursors wrap. A page
+  sibling cursors wrap. The same pruner and backlog timer walk start claims by
+  `(updated_at, id)`, one page of at most 100 aged candidates per call. Indexed
+  liveness checks keep a claim for nonterminal work or a runless turn whose
+  first dispatch still needs its fence. A page with no eligible claim opens no
+  write transaction; a full protected page still advances. Deletion checks the
+  exact age and liveness again by id in the transaction. A completed sweep is
+  revisited at the next age pass, no sooner than the hourly interval under the
+  same policy and clock. A product command page
   is bounded on that index at both ends: below by its
   keyset position, above by the age cutoff on the creation time the index is
   ordered by. The engine stamps a finish after its creation, in one timestamp

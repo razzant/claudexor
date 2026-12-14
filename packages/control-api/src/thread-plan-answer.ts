@@ -10,6 +10,8 @@ export function assertPlanAnswerSubmission(input: {
   headRunId: string | null;
   threadRunIds: string[];
   turns: Array<Record<string, unknown>>;
+  /** Exact tail replay after the command lookup proved no accepted command for this key. */
+  replayTurnId?: string | null;
 }): void {
   const source = input.sourcePlanRunId;
   if (!source) return;
@@ -47,6 +49,7 @@ export function assertPlanAnswerSubmission(input: {
   const accepted = input.turns.find((turn) => {
     if (turn["answers_plan_run_id"] !== source) return false;
     if (typeof turn["run_id"] === "string") return true;
+    if (input.replayTurnId && turn["id"] === input.replayTurnId) return false;
     const refusal = turn["enqueue_error"] as { retryable?: unknown } | null | undefined;
     return refusal == null || refusal.retryable !== false;
   });

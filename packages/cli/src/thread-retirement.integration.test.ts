@@ -1673,17 +1673,27 @@ describe("a retired thread admits no new work, and replays what it accepted", ()
   it("admits no fresh command naming a purged thread at the daemon's own admission", async () => {
     const f = await fixture();
     const { graph } = f.current();
-    const enqueue = (request: Record<string, unknown>, key: string) =>
+    const enqueue = (request: Record<string, unknown>, key: string, operation: string) =>
       enqueueStaged(
-        { request, idempotencyKey: key, clientId: "control-api", operation: "thread.turn.create" },
+        { request, idempotencyKey: key, clientId: "control-api", operation },
         { commands: graph.commands, stopping: () => false, publish: () => undefined },
       );
     const params = { mode: "ask", prompt: "work", scope: { kind: "none" } };
-    const before = await enqueue({ ...params, threadId: f.thread.id }, "before");
+    const turn = graph.threads.createTurn(f.thread.id, params.prompt);
+    const turnParams = { ...params, threadId: f.thread.id, turnId: turn.id };
+    const dispatch = (key: string) => enqueue(turnParams, key, "thread.turn.create");
+    const before = await dispatch("before");
     expect(before.reused).toBe(false);
     graph.commands.findById(before.id)!.update(before.id, {
       state: "cancelled",
       finishedAt: new Date().toISOString(),
+    });
+    graph.threads.setTurnEnqueueError(turn.id, {
+      code: "user_cancelled",
+      message: "Stopped before the run started.",
+      retryable: true,
+      required_actions: [],
+      context: {},
     });
     const { digest } = (await graph.threads.threadClosure(f.thread.id))!;
     graph.threads.retireThread(
@@ -1698,16 +1708,16 @@ describe("a retired thread admits no new work, and replays what it accepted", ()
       [],
     );
     // An accepted command still answers its own replay.
-    expect(await enqueue({ ...params, threadId: f.thread.id }, "before")).toMatchObject({
+    expect(await dispatch("before")).toMatchObject({
       id: before.id,
       reused: true,
     });
-    await expect(enqueue({ ...params, threadId: f.thread.id }, "after")).rejects.toMatchObject({
+    await expect(dispatch("after")).rejects.toMatchObject({
       code: "thread_purged",
       status: 409,
     });
     // A standalone command is not a thread's work.
-    expect((await enqueue(params, "standalone")).reused).toBe(false);
+    expect((await enqueue(params, "standalone", "run.create")).reused).toBe(false);
     expect(
       (
         f.store.prepare("SELECT count(*) AS n FROM command WHERE thread_id=?").get(f.thread.id) as {

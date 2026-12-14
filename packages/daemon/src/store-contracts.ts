@@ -38,6 +38,12 @@ import type { InteractionContext, InteractionTerminal } from "./interactions.js"
 import type { OperatorDecisionRecord, RecordedOperatorDecision } from "./operator-decisions.js";
 import type { CreateThreadInput, CreateTurnInput, UpdateThreadInput } from "./threads.js";
 import type { JournalQuarantineRequest } from "./journal-recovery-operation.js";
+import type {
+  StartClaimDecision,
+  StartClaimIssue,
+  StartClaimRecord,
+  StartClaimSettle,
+} from "./store/start-claims.js";
 import type { JournalEventPage, JournalEventPageRequest } from "./store/cursors.js";
 import type { ThreadClosure } from "./store/thread-closure.js";
 import type { RetirementRefusal } from "./store/thread-retirement.js";
@@ -204,6 +210,12 @@ export interface ProjectThreadPort {
     id: string,
     input: NonNullable<CreateTurnInput["idempotency"]>,
   ): ThreadTurn | undefined;
+  /** Start claims (razzant/ouroboros#5147); absent on an engine without them. */
+  issueStartClaim?(input: StartClaimIssue): StartClaimRecord;
+  matchStartClaim?(claimId: string, input: StartClaimIssue): StartClaimRecord;
+  settleStartClaim?(input: StartClaimSettle): StartClaimDecision;
+  /** The flusher barrier an issue, settle or claimed create answer waits for. */
+  startClaimsDurable?(): Promise<void>;
   updateThread(id: string, patch: UpdateThreadInput): Thread;
   trashThread(id: string): Thread;
   restoreThread(id: string): Thread;
@@ -240,7 +252,11 @@ export interface ProjectThreadPort {
     turnId?: string;
   };
   bindTurnRun(id: string, runId: string): void;
-  setTurnEnqueueError(id: string, problem: import("@claudexor/schema").TurnEnqueueProblem): void;
+  setTurnEnqueueError(
+    id: string,
+    problem: import("@claudexor/schema").TurnEnqueueProblem,
+    firstCreateOnly?: boolean,
+  ): void;
   resumeMap(
     id: string,
     profileId?: string | null,

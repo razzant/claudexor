@@ -514,6 +514,8 @@ describe("the operation catalog", () => {
         "POST /v2/runs",
         "POST /v2/runs/:id/decision",
         "POST /v2/runs/:id/retry",
+        "POST /v2/start-claims/:id/runs",
+        "POST /v2/start-claims/:id/threads/:id/turns",
         "POST /v2/threads/:id/turns",
         "POST /v2/threads/:id/turns/:id/retry",
       ].sort(),

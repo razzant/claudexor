@@ -1,9 +1,24 @@
-import type { LaneCheckpoint, Session, Thread, ThreadTurn } from "@claudexor/schema";
+import type {
+  LaneCheckpoint,
+  Session,
+  Thread,
+  ThreadTurn,
+  TurnEnqueueProblem,
+} from "@claudexor/schema";
+import {
+  safeProblemContext,
+  safeProblemMessage,
+  safeProblemRequiredActions,
+} from "@claudexor/util";
 import { parseMutation, type ThreadMutation } from "../thread-store-support.js";
 import type { BlobFiles, BodyRef } from "./blob-files.js";
 import { deleteUnownedInlineInTx } from "./blob-files.js";
+import { appendPreparedEventInTx, prepareEvent } from "./event-store.js";
+import { globalGeneration, requireServedGeneration } from "./generations.js";
 import { bindIdempotencyInTx } from "./idempotency.js";
-import { requireTransaction, type SqlWriteContext } from "./mutation.js";
+import { requireTransaction, type MutationContext, type SqlWriteContext } from "./mutation.js";
+import type { PartitionGeneration } from "./partitions.js";
+import { appendEvent } from "./retention.js";
 
 export const encodeBody = (body: unknown): Buffer => Buffer.from(JSON.stringify(body));
 export const decodeBody = <T>(row: { body: Uint8Array }): T =>
@@ -219,4 +234,115 @@ export function hydrateTurn(
     ...decodeBody<Omit<ThreadTurn, "prompt">>(row),
     prompt: blobs.read(row.prompt_sha).toString("utf8"),
   };
+}
+
+/** A changed conversation publishes one revision through the existing head outbox. */
+export function pingThreadHeadInTx(
+  tx: MutationContext,
+  blobs: BlobFiles,
+  generation: Pick<PartitionGeneration, "pid" | "name">,
+  threadId: string,
+): void {
+  const { pid, name } = generation;
+  requireServedGeneration(tx, pid);
+  const global = globalGeneration(tx);
+  if (!global || global.status !== "ready")
+    throw new Error("global thread head authority is unavailable");
+  const row = tx
+    .prepare(
+      "UPDATE thread SET head_revision=head_revision+1 WHERE id=? AND pid=? RETURNING head_revision",
+    )
+    .get(threadId, pid) as { head_revision: number } | undefined;
+  if (!row) return;
+  const event = prepareEvent(blobs, {
+    type: "thread.head.updated",
+    time: tx.now().toISOString(),
+    payload: {
+      thread_id: threadId,
+      project_id: name.startsWith("project:") ? name.slice(8) : null,
+      revision: row.head_revision,
+    },
+  });
+  appendPreparedEventInTx(tx, blobs, global.pid, event);
+}
+
+/** The first accepted create supersedes the turn's pre-job refusal.
+ * A later refusal by the runner remains historical truth and may release its plan. */
+export function markTurnDispatchedInTx(
+  tx: MutationContext,
+  blobs: BlobFiles,
+  generation: Pick<PartitionGeneration, "pid" | "name">,
+  turnId: string,
+  at: string,
+  stalePreJobRefusal: boolean,
+): void {
+  requireTransaction(tx);
+  if (!stalePreJobRefusal) {
+    tx.prepare("UPDATE turn SET dispatched_at=? WHERE id=? AND dispatched_at IS NULL").run(
+      at,
+      turnId,
+    );
+    return;
+  }
+  const row = tx
+    .prepare(
+      `UPDATE turn SET dispatched_at=?,body=CAST(json_set(CAST(body AS TEXT),'$.enqueue_error',NULL) AS BLOB)
+    WHERE id=? AND pid=? AND dispatched_at IS NULL
+      AND EXISTS (SELECT 1 FROM thread WHERE id=turn.thread_id AND pid=turn.pid AND state<>'purged')
+    RETURNING thread_id`,
+    )
+    .get(at, turnId, generation.pid) as { thread_id: string } | undefined;
+  if (!row) return;
+  touchThreadInTx(tx, generation.pid, row.thread_id, at);
+  appendEvent(tx, generation.pid, { type: "thread.entities_upserted", payload: null, time: at });
+  pingThreadHeadInTx(tx, blobs, generation, row.thread_id);
+}
+
+function touchThreadInTx(tx: SqlWriteContext, pid: number, threadId: string, at: string): void {
+  tx.prepare(
+    "UPDATE thread SET updated_at=?,body=CAST(json_set(CAST(body AS TEXT),'$.updated_at',?) AS BLOB) WHERE id=? AND pid=?",
+  ).run(at, at, threadId, pid);
+}
+
+/** A seal closes replay without rewriting its cause. Former remedies remain historical context. */
+export function writeTurnEnqueueProblem(
+  tx: SqlWriteContext,
+  pid: number,
+  turnId: string,
+  problem: TurnEnqueueProblem,
+  at: string,
+  cause: "job" | "first_create" | "seal",
+): string | undefined {
+  requireTransaction(tx);
+  const refusal = JSON.stringify({
+    ...problem,
+    message: safeProblemMessage(problem.message),
+    required_actions: safeProblemRequiredActions(problem.required_actions),
+    context: safeProblemContext(problem.context),
+    failed_at: at,
+  });
+  const row = tx
+    .prepare(
+      `UPDATE turn SET body=CAST(CASE
+      WHEN ?1 AND json_type(CAST(body AS TEXT),'$.enqueue_error')='object'
+      THEN CASE WHEN json_extract(CAST(body AS TEXT),'$.enqueue_error.retryable')=0
+        AND json_array_length(CAST(body AS TEXT),'$.enqueue_error.required_actions')>0
+      THEN CAST(body AS TEXT) ELSE json_set(CAST(body AS TEXT),
+        '$.enqueue_error.retryable',json('false'),
+        '$.enqueue_error.context.previousRequiredActions',
+          json_extract(CAST(body AS TEXT),'$.enqueue_error.required_actions'),
+        '$.enqueue_error.required_actions',json_extract(?2,'$.required_actions')) END
+      ELSE json_set(CAST(body AS TEXT),'$.enqueue_error',json(?2))
+    END AS BLOB)
+    WHERE id=?3 AND pid=?4 AND run_id IS NULL
+      AND EXISTS (SELECT 1 FROM thread WHERE id=turn.thread_id AND pid=?4 AND state<>'purged')
+      AND (NOT ?5 OR (dispatched_at IS NULL AND NOT EXISTS (
+        SELECT 1 FROM start_claim WHERE target_kind='turn' AND target_id=turn.id AND dispatch_sealed_at IS NOT NULL)))
+    RETURNING thread_id`,
+    )
+    .get(Number(cause === "seal"), refusal, turnId, pid, Number(cause === "first_create")) as
+    { thread_id: string } | undefined;
+  if (!row) return;
+  touchThreadInTx(tx, pid, row.thread_id, at);
+  return row.thread_id;
 }

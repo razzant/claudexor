@@ -12,6 +12,7 @@ import {
   continuedRunOf,
   assertDeferredReservation,
   isModelFamilySelector,
+  isTerminalLifecycle,
 } from "@claudexor/schema";
 import { paramsRecord, readFrozenRouting, type DaemonFacadeClient } from "./run-record.js";
 
@@ -51,12 +52,13 @@ export async function resolveContinuationBody(
  * The same resolution, also saying whether it recovered what an accepted create inherited.
  * `unrecovered` is a `continueFrom` no retained record answers to: the body stays raw,
  * while any continuation accepted from it carried that predecessor's keys. Admission never
- * accepts a successor of a run-less predecessor, so for one still retained raw is canonical.
+ * accepts a successor of a run-less predecessor. Ordinary lookup keeps its raw projection;
+ * a claim cannot freeze it while that predecessor may still acquire a run and scope.
  */
 export async function readContinuationBody(
   daemon: Pick<DaemonFacadeClient, "list">,
   body: unknown,
-): Promise<{ body: unknown; unrecovered: string | null }> {
+): Promise<{ body: unknown; unrecovered: string | null; unbound?: "pending" | "terminal" }> {
   if (body && typeof body === "object" && "continueModelInherited" in body) {
     throw Object.assign(new Error("continueModelInherited is server-owned"), { status: 400 });
   }
@@ -64,7 +66,13 @@ export async function readContinuationBody(
   if (from === null || !body || typeof body !== "object" || Array.isArray(body))
     return { body, unrecovered: null };
   const predecessor = continuationPredecessor(from, await daemon.list({ id: from }));
-  if (!predecessor?.runId) return { body, unrecovered: predecessor ? null : from };
+  if (!predecessor) return { body, unrecovered: from };
+  if (!predecessor.runId)
+    return {
+      body,
+      unrecovered: null,
+      unbound: isTerminalLifecycle(predecessor.state) ? "terminal" : "pending",
+    };
   return {
     body: inheritContinuationBody(predecessor, body as Record<string, unknown>),
     unrecovered: null,
@@ -169,10 +177,15 @@ function familyLanes(
 export async function assertContinuationAdmissible(
   daemon: Pick<DaemonFacadeClient, "list" | "deferredMessageProjection">,
   request: unknown,
+  read: <T>(lookup: () => Promise<T>) => Promise<T> = (lookup) => lookup(),
 ): Promise<void> {
   const from = continuedRunOf(request);
   if (from === null) return;
-  assertDeferredReservation(await daemon.deferredMessageProjection?.(from));
-  const refusal = continuationRefusal(request, await daemon.list({ continuationChainOf: from }));
+  if (daemon.deferredMessageProjection)
+    assertDeferredReservation(await read(() => daemon.deferredMessageProjection!(from)));
+  const refusal = continuationRefusal(
+    request,
+    await read(() => daemon.list({ continuationChainOf: from })),
+  );
   if (refusal) throw continuationRefusalError(refusal);
 }

@@ -28,7 +28,7 @@ export interface CreateTurnInput {
   planOverridden?: boolean;
   /** Files/images attached to this turn, already resolved to scoped on-disk paths. */
   attachments?: Attachment[];
-  idempotency?: { key: string; client: string; request: unknown };
+  idempotency?: { key: string; client: string; request: unknown; startClaim?: string };
 }
 
 export interface UpdateThreadInput {

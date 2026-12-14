@@ -18,6 +18,7 @@ import {
   type ModelUploadCursor,
 } from "./retention.js";
 import { RETENTION_AGE_REVISIT_MS } from "./retention-pages.js";
+import { StartClaimPruner } from "./start-claim-retention.js";
 import type { EngineStore } from "./store.js";
 import { collectReleasedBodies } from "./event-store.js";
 import { dropResourceUsesInTx } from "./resource-uses.js";
@@ -101,6 +102,7 @@ export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly Prune
  * Settled model receipts and payloads follow their 24h post-settlement rule (`1A`). */
 export class SqlCommandPruner {
   moreBacklogPending = false;
+  private readonly claims: StartClaimPruner;
   private eventCursor = { time: "", pid: 0, seq: 0 };
   private productCursor: [string, string] = ["", ""];
   private productCursorSetAt: number | null = null;
@@ -126,7 +128,9 @@ export class SqlCommandPruner {
       maxCallMs?: number;
       nowPerf?: () => number;
     } = {},
-  ) {}
+  ) {
+    this.claims = new StartClaimPruner(store);
+  }
 
   hasMoreBacklog(): boolean {
     return this.moreBacklogPending;
@@ -295,8 +299,11 @@ export class SqlCommandPruner {
           }
         }
 
+        // Give claims one bounded page even if the model phases used their slice budget.
+        const claimsMorePending = this.claims.prune(now, retentionMs);
         this.moreBacklogPending =
           productMorePending ||
+          claimsMorePending ||
           !this.cycleReceiptDone ||
           !this.cycleUploadDone ||
           !this.cycleEventsDone ||

@@ -27,7 +27,12 @@ import {
 import { ControlAccountResetRequest } from "@claudexor/schema";
 import { recordedExecutionRoot } from "./run-delivery-state.js";
 import * as objectDelivery from "./run-object-delivery.js";
-import { readRawTextArtifact, safeReadStructuredArtifact } from "./run-artifact-read.js";
+import {
+  artifactReadFault,
+  readRawTextArtifact,
+  safeReadStructuredArtifact,
+} from "./run-artifact-read.js";
+import { isVanishedErrno, safeArtifactPath } from "./artifact-paths.js";
 import {
   controlRunResult,
   markFilesAppliedState,
@@ -78,6 +83,7 @@ import { handleRunDeadlineRoute } from "./run-deadline-routes.js";
 import { handleRunWaitManyRoute } from "./run-wait-many-routes.js";
 import { handleTaskGroupRunsRoute } from "./task-group-routes.js";
 import { handleRunStartRoute } from "./run-start-routes.js";
+import { handleStartClaimRoute, type StartClaimRouteServices } from "./start-claim-routes.js";
 import type { TaskGroupRunsInput, TaskGroupRunsResult } from "@claudexor/schema";
 import type { RunWaitManyHost } from "./run-wait-many.js";
 import {
@@ -231,7 +237,8 @@ export interface DaemonControlApiOptions {
     Partial<ModelRouteServices> &
     Partial<ResourceRouteServices> &
     Partial<MaintenanceRouteServices> &
-    Partial<ProjectRouteServices & ThreadExportRouteServices> & {
+    Partial<ProjectRouteServices & ThreadExportRouteServices> &
+    Partial<StartClaimRouteServices> & {
       harnesses?: (input?: {
         fresh?: boolean;
         includeFakes?: boolean;
@@ -332,12 +339,12 @@ export interface DaemonControlApiOptions {
           planHash?: string | null;
           planOverridden?: boolean;
           attachments?: ResourceAttachmentRef[];
-          idempotency?: { key: string; client: string; request: unknown };
+          idempotency?: { key: string; client: string; request: unknown; startClaim?: string };
         },
       ) => Promise<unknown>;
       findThreadTurnByIdempotency?: (
         id: string,
-        idempotency: { key: string; client: string; request: unknown },
+        idempotency: { key: string; client: string; request: unknown; startClaim?: string },
       ) => Promise<{ id: string } | null>;
       updateThread?: (
         id: string,
@@ -366,6 +373,7 @@ export interface DaemonControlApiOptions {
       setTurnEnqueueError?: (
         turnId: string,
         problem: import("@claudexor/schema").TurnEnqueueProblem,
+        firstCreateOnly?: boolean,
       ) => void;
       listTrust?: (input?: { repoRoot?: string }) => Promise<unknown>;
       updateTrust?: (input: ControlTrustUpdateRequest) => Promise<unknown>;
@@ -777,6 +785,7 @@ export class DaemonControlApiServer {
         this.json(response, status, body),
       requestError: (response: ServerResponse, error: unknown, fallback?: 400 | 500) =>
         this.requestError(response, error, fallback),
+      turnCtx: (request: IncomingMessage) => this.threadTurnRouteCtx(request, true),
     };
     for (const route of [
       handleRunDeadlineRoute,
@@ -790,6 +799,7 @@ export class DaemonControlApiServer {
       handleMaintenanceRoute,
       handleDaemonStatusRoute,
       handleRunStartRoute,
+      handleStartClaimRoute,
     ]) {
       if (await route(dataRoutes, method, path, req, res)) return;
     }
@@ -1985,14 +1995,13 @@ export class DaemonControlApiServer {
     }
   }
 
-  /** One addressed run by job id or run id, or null when it is not retained.
-   * The daemon selects that record before projecting it, so a status poll costs
-   * a reference scan instead of every retained run's redacted params. The exact
-   * match stays here too: an engine older than the query answers with the full
-   * list, and a transport failure THROWS rather than reading as absence. */
-  private async findRun(id: string): Promise<DaemonRunRecord | null> {
+  /** The addressed read uses the serving view (not all retained generations).
+   * Match locally too: engines older than the query can return the full list. */
+  private async findRun(id: string, requireVisible = false): Promise<DaemonRunRecord | null> {
     const runs = await this.opts.daemon.list({ id });
-    return runs.find((r) => r.id === id || r.runId === id) ?? null;
+    const record = runs.find((r) => r.id === id || r.runId === id) ?? null;
+    if (requireVisible && !record) throw new Error("The referenced plan run is not visible.");
+    return record;
   }
 
   /** Persisted Delegate-only descendant graph. `parentRunId` alone is broader
@@ -2077,7 +2086,7 @@ export class DaemonControlApiServer {
     return chainIdleRunMutation(this.threadTurnChains, this.opts.daemon, rec, work);
   }
 
-  private threadTurnRouteCtx(req?: IncomingMessage): ThreadTurnRouteCtx {
+  private threadTurnRouteCtx(req?: IncomingMessage, named = false): ThreadTurnRouteCtx {
     const services = this.opts.services ?? {};
     return {
       json: (res, status, body) => this.json(res, status, body),
@@ -2085,8 +2094,8 @@ export class DaemonControlApiServer {
       wantsStoreId: req ? runStart.wantsStoreIdentity(req) : false,
       readsRunDeadline: req ? runStart.readsRunDeadline(req) : false,
       waitForRunStart: (jobId) => this.waitForRunStart(jobId),
-      readRunArtifactText: (runId, rel) => this.readRunArtifactText(runId, rel),
-      resolveRunArtifactPath: async (runId, rel) => this.resolveRunArtifactPath(runId, rel),
+      readRunArtifactText: (runId, rel) => this.readRunArtifactText(runId, rel, named),
+      resolveRunArtifactPath: (runId, rel) => this.resolveRunArtifactPath(runId, rel, named),
       normalizeStart: runStart.normalizeRunStart,
       preflightRunRequirements: services.preflightRunRequirements,
       preflightThreadRunRequirements: services.preflightThreadRunRequirements,
@@ -2142,19 +2151,21 @@ export class DaemonControlApiServer {
     };
   }
 
-  private async resolveRunArtifactPath(runId: string, rel: string): Promise<string | null> {
-    const rec = await this.findRun(runId);
+  private async resolveRunArtifactPath(runId: string, rel: string, named: boolean) {
+    const rec = await this.findRun(runId, named);
     if (!rec?.runDir) return null;
+    if (named) return safeArtifactPath(rec.runDir, rel);
     const abs = join(rec.runDir, rel);
     return existsSync(abs) ? abs : null;
   }
 
-  private async readRunArtifactText(runId: string, rel: string): Promise<string | null> {
-    const rec = await this.findRun(runId);
+  private async readRunArtifactText(runId: string, rel: string, named: boolean) {
+    const rec = await this.findRun(runId, named);
     if (!rec) return null;
     try {
       return readRawTextArtifact(rec, rel);
-    } catch {
+    } catch (error) {
+      if (named && !isVanishedErrno(error)) throw artifactReadFault(rel, error);
       return null;
     }
   }

@@ -17,12 +17,25 @@ import { SqlEventLedger } from "./event-store.js";
 import { isServedPid } from "./generations.js";
 import { SqlInteractionStore } from "./interactions.js";
 import type { MaintenanceController } from "./maintenance.js";
+import { runMutation } from "./mutation.js";
 import type { Obligations } from "./obligations.js";
 import { SqlOperatorDecisionStore } from "./operator-decisions.js";
 import { partitionById, type PartitionGeneration } from "./partitions.js";
 import { SqlProjectRouter } from "./project-router.js";
 import type { SqlProjectStore } from "./projects.js";
 import { SqlRunEventStore } from "./run-events.js";
+import {
+  issueStartClaimInTx,
+  matchStartClaim,
+  matchSubmittedRunClaim,
+  settleStartClaimInTx,
+  startClaimBarrier,
+  startClaimDigests,
+  startClaimGoverns,
+  submittedStartDigest,
+  type StartClaimIssue,
+  type StartClaimSettle,
+} from "./start-claims.js";
 import type { SqlTerminalFiles } from "./terminal-files.js";
 import type { ThreadClosure } from "./thread-closure.js";
 
@@ -113,7 +126,105 @@ export class SqlCommandRouter
     return this.persistence.pruner.pruneHistory(cap, retentionMs, now);
   }
   hasMoreBacklog(): boolean {
-    return this.persistence.pruner.moreBacklogPending;
+    return this.persistence.pruner.hasMoreBacklog();
+  }
+
+  /** razzant/ouroboros#5147: the claim a claimed create of exactly this request will consume. */
+  issueStartClaim(input: StartClaimIssue) {
+    const generation = this.claimGeneration(input, true);
+    const digests = startClaimDigests(generation.name, input.operation, input.key, input.request);
+    return runMutation(this.store, (tx) =>
+      issueStartClaimInTx(tx, {
+        pid: generation.pid,
+        operation: input.operation,
+        threadId: input.threadId,
+        ...digests,
+        ...(input.submittedRequest === undefined
+          ? {}
+          : {
+              submittedDigest: submittedStartDigest(input.submittedRequest),
+            }),
+        now: tx.now().toISOString(),
+      }),
+    );
+  }
+  /** A claimed create's first check: its claim binds exactly this request and is not sealed. */
+  matchStartClaim(claimId: string, input: StartClaimIssue) {
+    if (input.request === undefined && input.submittedRequest !== undefined)
+      return matchSubmittedRunClaim(this.store, claimId, input.key, input.submittedRequest);
+    const generation = this.claimGeneration(input, false);
+    return matchStartClaim(this.store, claimId, {
+      pid: generation.pid,
+      operation: input.operation,
+      threadId: input.threadId,
+      ...startClaimDigests(generation.name, input.operation, input.key, input.request),
+    });
+  }
+  settleStartClaim(input: StartClaimSettle) {
+    if (input.observeOnly) return settleStartClaimInTx(this.store, { ...input, now: "" });
+    return runMutation(this.store, (tx) =>
+      settleStartClaimInTx(tx, { ...input, now: tx.now().toISOString() }, (pid, turnId, at) => {
+        const generation = partitionById(tx, pid)!;
+        this.threadStore(generation).writeTurnEnqueueErrorInTx(
+          tx,
+          turnId,
+          {
+            code: "thread_turn_initial_dispatch_closed",
+            message: "The original start was closed before a command was accepted.",
+            retryable: false,
+            required_actions: ["Send a new message if you still want to start work."],
+            context: {},
+          },
+          "seal",
+          at,
+        );
+      }),
+    );
+  }
+  /** The barrier an issue or settle answer waits for (INV-143). */
+  startClaimsDurable(): Promise<void> {
+    return startClaimBarrier(() => this.store.flushed());
+  }
+  /** Before a claimed start's work escapes: the barrier proving its acceptance; unproven, the
+   * start fails before its work begins. Null when no claim governs the job: it starts at once. */
+  proveClaimedStart(jobId: string): Promise<void> | null {
+    if (!startClaimGoverns(this.store, jobId)) return null;
+    return this.startClaimsDurable().catch((error: unknown) => {
+      const code = (error as { code?: unknown } | null)?.code;
+      throw Object.assign(
+        new Error(
+          `this claimed start ended before its work began: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+        {
+          code: typeof code === "string" ? code : "store_flush_unavailable",
+          status: 503,
+          retryable: true,
+          requiredActions: [
+            "Settle this exact start claim with its recorded tuple and key before taking another action.",
+          ],
+        },
+      );
+    });
+  }
+  /** The generation a claim's request routes to; a new claim only on a thread that admits work. */
+  private claimGeneration(input: StartClaimIssue, issuing: boolean): PartitionGeneration {
+    if (input.operation === "run.create") return this.generationForRequest(input.request);
+    const id = input.threadId ?? "";
+    const generation = this.generationForThread(id, true);
+    const thread = generation ? this.threadStore(generation).getThread(id) : undefined;
+    if (!generation || !thread)
+      throw Object.assign(new Error(`no such thread: ${id}`), {
+        code: "thread_not_found",
+        status: 404,
+        retryable: false,
+      });
+    if (issuing && (thread.state === "trashed" || thread.state === "purged"))
+      throw Object.assign(new Error(`thread ${id} is ${thread.state}`), {
+        code: `thread_${thread.state}`,
+        status: 409,
+        retryable: false,
+      });
+    return generation;
   }
   ledger(generation: Pick<PartitionGeneration, "pid" | "name" | "epoch">): SqlEventLedger {
     return new SqlEventLedger(this.store, this.projects.blobs, generation);
