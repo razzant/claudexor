@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from "node:path";
 import type { ExtraMcpServer } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
+import { cursorEnvKey, cursorScopedHome } from "./profile.js";
 
 /**
  * Engine-owned MCP injection for cursor-agent (the delegation belt, and any
@@ -39,14 +40,15 @@ const ENGINE_OWNED_MCP_NAMES: readonly string[] = ["claudexor"];
 /** The lane config dir cursor-agent will actually read `mcp.json` from:
  * the explicit CURSOR_CONFIG_DIR when the env carries one (profile routes),
  * else the scoped HOME's `.cursor` (cursor's own default resolution). Null
- * when the env has neither — the HOST ~/.cursor is never touched. */
+ * when the env has neither — the HOST ~/.cursor is never touched. Both names
+ * are read as the run env gives them (`cursorEnvKey`), on Windows in any case. */
 export function resolveCursorMcpConfigDir(
   env: Record<string, string | null | undefined>,
 ): string | null {
-  const explicit = env["CURSOR_CONFIG_DIR"];
+  const explicit = env[cursorEnvKey(env, "CURSOR_CONFIG_DIR") ?? "CURSOR_CONFIG_DIR"];
   if (typeof explicit === "string" && explicit.trim()) return explicit;
-  const home = env["HOME"];
-  if (typeof home === "string" && home.trim()) return join(home, ".cursor");
+  const home = cursorScopedHome(env);
+  if (home?.trim()) return join(home, ".cursor");
   return null;
 }
 
@@ -263,7 +265,8 @@ export function prepareCursorMcpInjection(
     };
   }
   if (servers.length > 0) {
-    env["CURSOR_CONFIG_DIR"] = dir;
+    // The caller's own spelling is pinned, so the child is given one config dir.
+    env[cursorEnvKey(env, "CURSOR_CONFIG_DIR") ?? "CURSOR_CONFIG_DIR"] = dir;
     return { approved: true, disclosures };
   }
   return { approved: false, disclosures };

@@ -1,7 +1,12 @@
-import { lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
-import { Project as ProjectSchema, type Project, type ProjectNesting } from "@claudexor/schema";
-import { isClaudexorOwnedRuntimePath } from "@claudexor/util";
+import { lstatSync, realpathSync, statSync, type BigIntStats, type Stats } from "node:fs";
+import { dirname, isAbsolute, parse, relative, resolve } from "node:path";
+import {
+  Project as ProjectSchema,
+  type ControlProjectFolderState,
+  type Project,
+  type ProjectNesting,
+} from "@claudexor/schema";
+import { errorCode, isClaudexorOwnedRuntimePath } from "@claudexor/util";
 
 interface RegistrationBinding {
   keyDigest: string;
@@ -102,6 +107,68 @@ export function compareFolder(candidate: string, recordedRoot: string): FolderCo
     candidateDirectory.ino === recordedDirectory.ino
     ? "same"
     : "different";
+}
+
+const TRAILING_SEPARATORS = process.platform === "win32" ? /[\\/]+$/ : /\/+$/;
+
+/** `path` without its final separators, its root kept. A final separator would
+ * make lstat follow a final link, and `dirname` keeps one wherever separators
+ * repeat (`/a//b` gives `/a/`). */
+function withoutTrailingSeparators(path: string): string {
+  const { root } = parse(path);
+  return root + path.slice(root.length).replace(TRAILING_SEPARATORS, "");
+}
+
+/** What one probed path names on disk now (#821), from affirmative evidence
+ * only: links that resolve are followed; a dangling or looping link, a
+ * permission or I/O error is `unknown`. A component on the way that is not a
+ * directory makes the path `not_directory`. A path that does not exist is
+ * `missing` only when its nearest existing parent resolves to a directory. A
+ * fact for the caller, never permission: release fences and retention do not
+ * read it, and no spelling of the path or a parent is normalized beyond
+ * trailing separators. */
+export function folderState(path: string): ControlProjectFolderState {
+  if (!isAbsolute(path)) return "unknown";
+  const named = withoutTrailingSeparators(path);
+  let stat: Stats;
+  try {
+    stat = lstatSync(named);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOTDIR") return "not_directory";
+    return code === "ENOENT" ? nearestParentState(named) : "unknown";
+  }
+  return stat.isSymbolicLink() ? resolvedState(named) : directoryState(stat);
+}
+
+function nearestParentState(path: string): ControlProjectFolderState {
+  const parentOf = (child: string) => withoutTrailingSeparators(dirname(child));
+  let parent = parentOf(path);
+  for (let child = path; parent !== child; child = parent, parent = parentOf(parent)) {
+    let stat: Stats;
+    try {
+      stat = lstatSync(parent);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ENOENT") continue;
+      return code === "ENOTDIR" ? "not_directory" : "unknown";
+    }
+    const state = stat.isSymbolicLink() ? resolvedState(parent) : directoryState(stat);
+    return state === "directory" ? "missing" : state;
+  }
+  return "unknown";
+}
+
+function resolvedState(link: string): ControlProjectFolderState {
+  try {
+    return directoryState(statSync(link));
+  } catch {
+    return "unknown";
+  }
+}
+
+function directoryState(stat: Stats): ControlProjectFolderState {
+  return stat.isDirectory() ? "directory" : "not_directory";
 }
 
 /** F2 ghost-project guard: a project root inside the Claudexor

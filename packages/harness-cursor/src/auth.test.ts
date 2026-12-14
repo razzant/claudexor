@@ -560,6 +560,14 @@ describe("cursor API-key smoke parsing", () => {
       expect(result.ok).toBe(true);
       expect(smokeEnv?.["HOME"]).toBe(join(base, "home"));
       expect(smokeEnv?.["CURSOR_API_KEY"]).toBe("cursor-key");
+      // Windows keeps Cursor's user files by USERPROFILE and APPDATA: both move into
+      // the smoke home there. LOCALAPPDATA, which holds the installed program, stays.
+      const windows = process.platform === "win32";
+      expect(smokeEnv?.["USERPROFILE"]).toBe(windows ? join(base, "home") : undefined);
+      expect(smokeEnv?.["APPDATA"]).toBe(
+        windows ? join(base, "home", "AppData", "Roaming") : undefined,
+      );
+      expect(smokeEnv).not.toHaveProperty("LOCALAPPDATA");
       // Unified account model: the host Keychain (where the retired host CLI
       // login lives) is never linked into a Claudexor env — a bridged smoke
       // could silently authenticate with the HOST login instead of the key.

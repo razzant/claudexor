@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { runCliHarness } from "@claudexor/core";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { createCursorAdapter } from "./index.js";
+import { CURSOR_VERSION_UNAVAILABLE } from "./bin.js";
+import { probeCursorDoctorForAccounts } from "./doctor.js";
 import { CURSOR_PROGRAM } from "./program.js";
 import { queryCursorModels } from "./models.js";
 import { smokeIsolatedApiKey } from "./smoke.js";
@@ -52,6 +54,67 @@ ${answer === "refused" ? "echo 'unsupported update switch' >&2; exit 2" : "exit 
     expect(cursorApiKey).not.toHaveBeenCalled();
   },
 );
+
+it("tells the resolver's reason after the missing-version text, in the check and the reasons", async () => {
+  const advisory =
+    "Cannot launch cursor-agent: C:\\Local\\cursor-agent\\cursor-agent.cmd: builds share the newest date";
+  const unexpected = () => {
+    throw new Error("no credential probe after version readiness failed");
+  };
+  const receipt = await probeCursorDoctorForAccounts(
+    { cwd: "/repo" },
+    {
+      detectVersion: async () => null,
+      launchAdvisory: () => advisory,
+      nativeAuthOk: unexpected,
+      cursorApiKey: unexpected,
+      smokeApiKey: unexpected,
+      nativeEnv: unexpected,
+      fileStoreEnv: unexpected,
+    },
+  );
+  const detail = `${CURSOR_VERSION_UNAVAILABLE} ${advisory}`;
+  expect(receipt.report.checks).toEqual([{ id: "installed", status: "fail", detail }]);
+  expect(receipt.report.reasons).toEqual([detail]);
+});
+
+it("tells discovery the same reason, from the adapter's own resolver account", async () => {
+  const advisory =
+    "Cannot launch C:\\Local\\cursor-agent\\cursor-agent.cmd (builds share the newest date)";
+  const unexpected = () => {
+    throw new Error("no credential probe after version readiness failed");
+  };
+  const adapter = createCursorAdapter({
+    detectVersion: async () => null,
+    launchAdvisory: () => advisory,
+    nativeAuthOk: unexpected,
+    cursorApiKey: unexpected,
+  });
+  const detail = `${CURSOR_VERSION_UNAVAILABLE} ${advisory}`;
+  await expect(adapter.discover()).rejects.toThrow(detail);
+  const receipt = await adapter.doctorForAccounts!({ cwd: "/repo" });
+  expect(receipt.report.reasons).toEqual([detail]);
+});
+
+it("masks a credential-shaped token in that reason for doctor and discovery, keeping its cause", async () => {
+  const marker = "ghp_" + "b2".repeat(18);
+  const advisory = (folder: string) =>
+    `Cannot launch C:\\Local\\${folder}\\cursor-agent\\cursor-agent.cmd (builds share the newest date)`;
+  const unexpected = () => {
+    throw new Error("no credential probe after version readiness failed");
+  };
+  const adapter = createCursorAdapter({
+    detectVersion: async () => null,
+    launchAdvisory: () => advisory(marker),
+    nativeAuthOk: unexpected,
+    cursorApiKey: unexpected,
+  });
+  const detail = `${CURSOR_VERSION_UNAVAILABLE} ${advisory("[redacted]")}`;
+  await expect(adapter.discover()).rejects.toThrow(detail);
+  const receipt = await adapter.doctorForAccounts!({ cwd: "/repo" });
+  expect(receipt.report.checks).toEqual([{ id: "installed", status: "fail", detail }]);
+  expect(receipt.report.reasons).toEqual([detail]);
+});
 
 it("sends the declared switch and preserves rejection without rerunning with updates enabled", async () => {
   const root = mkdtempSync(join(tmpdir(), "cursor-child-control-"));

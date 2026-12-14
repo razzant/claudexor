@@ -21,8 +21,9 @@ export function receiptCauseIsConversionEperm(receipt, record, packageRoot) {
     !cause.includes(to)
   )
     return false;
-  // harness-maintenance preserves the hide error directly when the installer
-  // succeeded, otherwise it retains the installer problem plus this limitation.
+  // harness-maintenance makes a hide refusal that outlasted the retry window the
+  // problem, whatever the installer exit; its message quotes the first error.
+  // Earlier receipts kept a failed installer's problem plus this limitation.
   if (receipt.problem?.code === "EPERM") return normalize(receipt.problem.message).includes(cause);
   return (
     receipt.problem?.code === "vendor_command_failed" &&

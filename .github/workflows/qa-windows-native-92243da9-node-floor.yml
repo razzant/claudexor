@@ -1,0 +1,156 @@
+name: QA Ubuntu precommit at the Node floor (tree 92243da9)
+
+# One disposable push: the candidate and this workflow share one commit.
+# The workflow never enters the product tree tested by this job.
+"on":
+  push:
+    branches: ["qa/windows-native-92243da9-node-floor"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-windows-native-92243da9-node-floor
+  cancel-in-progress: false
+
+env:
+  QA_BRANCH: qa/windows-native-92243da9-node-floor
+  QA_WORKFLOW_FILE: .github/workflows/qa-windows-native-92243da9-node-floor.yml
+  QA_PRODUCT_TREE: 92243da9e68198e01fbcdfced291cbaeedfe5b83
+  QA_BASE: 6451beb732ad8e4286d4949fa04a448336ae2799
+  TURBO_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  ubuntu-precommit:
+    name: Ubuntu precommit (Node 24.15.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      QA_RUNNER_OS: Linux
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - &prepare_product
+        name: Verify transport and stage the product without the QA workflow
+        id: product
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == "$QA_RUNNER_OS" ]]
+          [[ "$GITHUB_SERVER_URL" == https://github.com && "$GITHUB_REPOSITORY" == razzant/claudexor ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/$QA_BRANCH" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$QA_BASE" =~ ^[0-9a-f]{40}$ && "$QA_PRODUCT_TREE" =~ ^[0-9a-f]{40}$ ]]
+
+          workspace="$GITHUB_WORKSPACE"
+          evidence="$RUNNER_TEMP/qa-windows-native"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            workspace="$(cygpath -u "$GITHUB_WORKSPACE")"
+            evidence="$(cygpath -u "$RUNNER_TEMP")/qa-windows-native"
+          fi
+          [[ "$PWD" -ef "$workspace" && -d .git && ! -L .git ]]
+          [[ "$(git rev-parse --show-prefix)" == "" ]]
+          [[ "$(git remote get-url origin)" == https://github.com/razzant/claudexor ]]
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse --verify "refs/remotes/origin/$QA_BRANCH")" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 "$GITHUB_SHA")" == "$GITHUB_SHA $QA_BASE" ]]
+          [[ "$(git diff --no-renames --name-status "$QA_BASE" "$GITHUB_SHA" -- "$QA_WORKFLOW_FILE")" == $'A\t'"$QA_WORKFLOW_FILE" ]]
+          initial_status="$(git status --porcelain=v1 --untracked-files=all --ignored)"
+          [[ -z "$initial_status" ]]
+          [[ "$(git write-tree)" == "$(git rev-parse "$GITHUB_SHA^{tree}")" ]]
+
+          git switch --quiet --detach "$GITHUB_SHA"
+          git rm -- "$QA_WORKFLOW_FILE"
+          [[ "$(git write-tree)" == "$QA_PRODUCT_TREE" ]]
+          git reset --soft "$QA_BASE"
+          [[ "$(git rev-parse HEAD)" == "$QA_BASE" ]]
+          [[ ! -e "$QA_WORKFLOW_FILE" && ! -L "$QA_WORKFLOW_FILE" ]]
+
+          mkdir -p "$evidence"
+          printf 'qa_commit %s\nhead %s\nproduct_tree %s\n' \
+            "$GITHUB_SHA" "$QA_BASE" "$QA_PRODUCT_TREE" > "$evidence/identity.txt"
+          cat "$evidence/identity.txt"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        id: node
+        with:
+          node-version: "24.15.0"
+          package-manager-cache: false
+
+      - &verify_product
+        name: Verify the staged tree and on-disk product bytes
+        if: ${{ !cancelled() && steps.product.outcome == 'success' && steps.node.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
+
+          const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
+          const { QA_BASE, QA_PRODUCT_TREE, QA_WORKFLOW_FILE } = process.env;
+          if (git('rev-parse', 'HEAD').trim() !== QA_BASE ||
+              git('write-tree').trim() !== QA_PRODUCT_TREE ||
+              lstatSync(QA_WORKFLOW_FILE, { throwIfNoEntry: false }) ||
+              git('ls-files', '--others', '--exclude-standard', '-z')) {
+            throw new Error('Unexpected HEAD, index, workflow file, or untracked product files');
+          }
+
+          const entries = git('ls-tree', '-r', '-z', QA_PRODUCT_TREE).split('\0').filter(Boolean);
+          for (const entry of entries) {
+            const tab = entry.indexOf('\t');
+            const [mode, type, oid] = entry.slice(0, tab).split(' ');
+            const path = entry.slice(tab + 1);
+            const stat = lstatSync(path);
+            let bytes;
+            if (type === 'blob' && mode === '120000' && stat.isSymbolicLink()) {
+              bytes = readlinkSync(path, { encoding: 'buffer' });
+            } else if (type === 'blob' && ['100644', '100755'].includes(mode) && stat.isFile()) {
+              if (process.platform !== 'win32' && Boolean(stat.mode & 0o100) !== (mode === '100755')) {
+                throw new Error(`Unexpected executable bit: ${path}`);
+              }
+              bytes = readFileSync(path);
+            } else {
+              throw new Error(`Unexpected on-disk type: ${path}`);
+            }
+            const actual = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+            if (actual !== oid) throw new Error(`Product bytes differ: ${path}`);
+          }
+          console.log(`Verified ${entries.length} product paths at ${QA_PRODUCT_TREE}`);
+          JS
+
+      - name: Provision pinned Betterleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --is-shallow-repository)" == false ]]
+          node scripts/provision-betterleaks.mjs --dest "$RUNNER_TEMP/betterleaks/betterleaks"
+          printf 'CLAUDEXOR_BETTERLEAKS_PATH=%s\n' "$RUNNER_TEMP/betterleaks/betterleaks" >> "$GITHUB_ENV"
+
+      - name: Publication scan before dependencies
+        run: node scripts/publication-scan.mjs --repo . --range "$QA_BASE..$GITHUB_SHA" --tree "$QA_PRODUCT_TREE"
+
+      # Use package.json's packageManager, exactly as ci.yml does.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Check versions and install frozen dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(node --version)" == v24.15.0 ]]
+          [[ "pnpm@$(pnpm --version)" == "$(node -p 'require("./package.json").packageManager')" ]]
+          pnpm install --frozen-lockfile
+
+      - name: Run the contributor precommit gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The history-based concept gate reads HEAD, not the staged Bible.
+          git diff --quiet --no-ext-diff "$QA_BASE" "$QA_PRODUCT_TREE" -- CLAUDEXOR_BIBLE.md
+          pnpm release:verify:node
+
+      - *verify_product

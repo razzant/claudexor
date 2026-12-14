@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import type { HarnessProgram, SelectedHarnessProgram } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
+import { envPath } from "./launch-refusal.js";
 import { interpretedCommand } from "./npm-launch.js";
 import {
   normalizedHarnessPath,
@@ -10,6 +11,23 @@ import {
 } from "./runtime-env.js";
 import { runCapture } from "./proc.js";
 
+/** The program's override in `env`; an empty value selects none. The exact name
+ * decides wherever it is set, even to nothing. Windows names variables
+ * case-insensitively, so there a copied environment's other spelling is read
+ * only where the exact name is absent. */
+function programOverride(
+  program: HarnessProgram,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string | null {
+  const name = program.overrideEnv;
+  const key =
+    platform === "win32" && !Object.hasOwn(env, name)
+      ? Object.keys(env).find((spelling) => spelling.toUpperCase() === name.toUpperCase())
+      : name;
+  return (key && env[key]) || null;
+}
+
 /** One launch-name/override/alias choice for runs and every program probe. */
 export function selectProgramLauncher(
   program: HarnessProgram,
@@ -17,8 +35,9 @@ export function selectProgramLauncher(
   resolve: (name: string) => string | null = (name) =>
     resolveHarnessCommandOnPath(name, normalizedHarnessPath(env), process.platform, env).command
       ?.entrypoint ?? null,
+  platform: NodeJS.Platform = process.platform,
 ): string {
-  const override = env[program.overrideEnv];
+  const override = programOverride(program, env, platform);
   if (override) return override;
   for (const launcher of program.launchers) {
     const path = resolve(launcher.name);
@@ -74,16 +93,22 @@ export function selectProgramEntry(
         ...source,
         PATH: normalizedHarnessPath(source, options.nodePath, platform),
       };
+  // A supplied Windows environment may spell its search path `Path`.
   const resolve = (name: string) =>
     resolveHarnessCommandOnPath(
       name,
-      env.PATH ?? "",
+      envPath(env, platform) ?? "",
       platform,
       env,
       options.cwd,
       options.maskedPaths,
     ).command;
-  const bin = selectProgramLauncher(program, source, (name) => resolve(name)?.entrypoint ?? null);
+  const bin = selectProgramLauncher(
+    program,
+    source,
+    (name) => resolve(name)?.entrypoint ?? null,
+    platform,
+  );
   const command = resolve(bin);
   const path = command?.entrypoint ?? null;
   let realPath: string | null = null;
@@ -92,7 +117,7 @@ export function selectProgramEntry(
   } catch {
     /* raced away */
   }
-  const overrideValue = source[program.overrideEnv] || null;
+  const overrideValue = programOverride(program, source, platform);
   const observed: SelectedHarnessProgram = {
     path,
     realPath,

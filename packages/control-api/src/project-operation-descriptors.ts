@@ -1,4 +1,7 @@
-import { ControlProjectRemoveTrashedThreads } from "@claudexor/schema";
+import {
+  ControlProjectRegistrationFolderStateParam,
+  ControlProjectRemoveTrashedThreads,
+} from "@claudexor/schema";
 import type { OperationDraft } from "./operation-draft.js";
 import { queryParam, STORE_IDENTITY_HEADER } from "./operation-parameters.js";
 
@@ -37,6 +40,12 @@ export const PROJECT_OPERATION_DRAFTS: OperationDraft[] = [
         name: "candidate",
         description:
           "The caller's already-admitted workspace choice, as an absolute path; the answer then adds candidateMatch — same (the registered folder), different (proven another directory), or unknown (undecidable now, never a case-normalization promise).",
+      }),
+      queryParam({
+        name: "folderState",
+        enum: [...ControlProjectRegistrationFolderStateParam.options],
+        description:
+          "Opt in to what each side names on disk now, for a present registration: rootFolder, and candidateFolder with a candidate — directory, missing, not_directory or unknown. A fact about now, never permission to release; omission keeps the answer without them.",
       }),
     ],
   },

@@ -31,9 +31,13 @@ import { harnessProgram, harnessProgramAdapter } from "./harness-programs.js";
 import { newestSource, observeNewest } from "./harness-newest.js";
 import {
   productNpmCopy,
+  recoveryRefusalAdvice,
+  renameRefusalProblem,
   replacementProgram,
   retireProductNpmCopy,
   recoverProductNpmCopies,
+  windowsRenameRefusal,
+  type WindowsRenameRefusal,
 } from "./harness-npm-conversion.js";
 import { prepareProgramCommand, previewProgramCommand } from "./harness-program-command.js";
 
@@ -57,6 +61,24 @@ const action = (available: boolean, reason: string, commands: HarnessProgramComm
   reason: available ? null : reason,
   commands: available ? commands : [],
 });
+/** Why Install does not run. It points to Update only where Update has a command
+ * for the selection; otherwise this platform's own reason stands. */
+function installRefusal(
+  program: HarnessProgram,
+  platform: NodeJS.Platform,
+  selection: Pick<SelectedHarnessProgram, "path" | "version">,
+  updates: boolean,
+): string {
+  const data = programPlatform(program, platform);
+  const own = data?.install
+    ? "A program is already selected."
+    : (data?.reasons?.install ?? `${program.id} has no installer for ${platform}.`);
+  if (!selection.path) return own;
+  if (selection.version) return updates ? "A program is already selected; use Update." : own;
+  return updates
+    ? "The selected program cannot answer --version; repair it or use Update before installing."
+    : `The selected program cannot answer --version. ${own}`;
+}
 function programActions(
   program: HarnessProgram,
   selection: SelectedHarnessProgram,
@@ -75,22 +97,22 @@ function programActions(
     converting && data?.exactVersion?.kind === "exec" && data.exactVersion.command === "{program}"
       ? [...preview(data.install), ...preview(data.exactVersion, null)]
       : preview(data?.exactVersion);
+  // An action this platform has no command for gives the platform's own reason,
+  // never a pointer to the other action, which may be unavailable too.
   const actions = {
     install: action(
       !selection.path && !!data?.install,
-      selection.path
-        ? selection.version
-          ? "A program is already selected; use Update."
-          : "The selected program cannot answer --version; repair it or use Update before installing."
-        : (data?.reasons?.install ?? `${harness} has no installer for ${runtime.platform}.`),
+      installRefusal(program, runtime.platform, selection, !!update),
       preview(data?.install),
     ),
     update: action(
       !!selection.path && !!update && !pinnedCopy,
       pinnedCopy
         ? pinnedReason
-        : !selection.path
-          ? "No program is selected; use Install."
+        : !selection.path && update
+          ? data?.install
+            ? "No program is selected; use Install."
+            : `No program is selected. ${installRefusal(program, runtime.platform, selection, false)}`
           : ((converting ? data?.reasons?.install : data?.reasons?.update) ??
             `${harness} has no update command for ${runtime.platform}.`),
       preview(update),
@@ -246,12 +268,13 @@ export async function runHarnessUpdate(
         installerExit: number | null;
       }
     | undefined;
+  let renameRefusal: WindowsRenameRefusal | undefined;
+  let recoveryRefusals: WindowsRenameRefusal[] = [];
   const observe = () =>
     verifyProgramSelection(() => resolveSelectedProgram(program!, runtime!), receipt.limitations);
   let otherBefore: SelectedHarnessProgram | undefined;
   const other = () => {
-    const sourceEnv = { ...runtime!.sourceEnv };
-    delete sourceEnv[program!.overrideEnv];
+    const sourceEnv = { ...runtime!.sourceEnv, [program!.overrideEnv]: "" };
     return resolveSelectedProgram(program!, {
       ...runtime!,
       sourceEnv,
@@ -321,6 +344,7 @@ export async function runHarnessUpdate(
         await options.beforeMutation?.(receipt);
       });
       receipt.limitations.push(...recovered.limitations.map(redactSecrets));
+      recoveryRefusals = recovered.refusals;
       cleaned ||= recovered.changed;
       if (recovered.changed) before = observe();
     }
@@ -336,8 +360,6 @@ export async function runHarnessUpdate(
       // that did not answer, for dry runs too. No command ran or exit is invented.
       verifyFinalSelection = true;
       receipt.ok = true;
-      receipt.after = before;
-      receipt.outcome = "not_changed";
       return receipt;
     }
     const available = programActions(program, before, runtime)[
@@ -446,7 +468,16 @@ export async function runHarnessUpdate(
         conversion = { selection, installerFailure, installerExit };
       }
     } catch (error) {
+      renameRefusal = windowsRenameRefusal(error);
       if (!installerFailure) throw error;
+      // The replacement passed every check before Windows kept refusing the
+      // move, so that refusal is the problem; the exit remains its own fact.
+      if (renameRefusal) {
+        receipt.limitations.push(
+          `The installer exited ${installerExit}: ${redactSecrets(installerFailure.message)}`,
+        );
+        throw error;
+      }
       // The installer's own exit stays the problem; the conversion's reason
       // must not disappear behind it.
       const code = maintenanceProblemCode((error as { code?: unknown } | null)?.code, "");
@@ -468,82 +499,99 @@ export async function runHarnessUpdate(
       retryable: true,
     });
   } finally {
-    if (runtime && program && receipt.before) {
-      // Settle against the last observation, after every mutation. An earlier
-      // missed answer cannot leave a verification error beside a healthy after.
-      receipt.after = verifyFinalSelection ? observe() : resolveSelectedProgram(program, runtime);
-      if (receipt.ok && conversion) {
-        const { selection, installerFailure, installerExit } = conversion;
-        if (changed(selection, receipt.after)) {
-          const shown = ({ path, realPath, version }: SelectedHarnessProgram) =>
-            JSON.stringify({ path, realPath, version });
-          const message = `Final selection after npm conversion differs from the verified replacement: expected ${shown(selection)}, observed ${shown(receipt.after)}.`;
-          if (installerFailure) receipt.limitations.push(redactSecrets(message));
+    try {
+      if (runtime && program && receipt.before) {
+        // Settle against the last observation, after every mutation. An earlier
+        // missed answer cannot leave a verification error beside a healthy after.
+        receipt.after = verifyFinalSelection ? observe() : resolveSelectedProgram(program, runtime);
+        // Guidance for a refused hide reads this final observation, never an earlier one.
+        // A recovery's refusal advises only when no problem of this operation does.
+        if (renameRefusal && receipt.problem)
+          receipt.problem = renameRefusalProblem(
+            receipt.problem,
+            renameRefusal,
+            receipt.after,
+            version,
+          );
+        else if (!conversion && !receipt.problem) {
+          const advice = recoveryRefusalAdvice(recoveryRefusals, receipt.after);
+          if (advice) receipt.limitations.push(advice);
+        }
+        if (receipt.ok && conversion) {
+          const { selection, installerFailure, installerExit } = conversion;
+          if (changed(selection, receipt.after)) {
+            const shown = ({ path, realPath, version }: SelectedHarnessProgram) =>
+              JSON.stringify({ path, realPath, version });
+            const message = `Final selection after npm conversion differs from the verified replacement: expected ${shown(selection)}, observed ${shown(receipt.after)}.`;
+            if (installerFailure) receipt.limitations.push(redactSecrets(message));
+            receipt.ok = false;
+            receipt.problem = ControlProblem.parse({
+              code: installerFailure?.code ?? "conversion_verification_failed",
+              message: redactSecrets(installerFailure?.message ?? message),
+              retryable: true,
+            });
+          } else if (installerFailure) {
+            receipt.limitations.push(
+              `The installer exited ${installerExit}, but conversion completed because the selected replacement answers its version and is not known to be older.`,
+            );
+          }
+        }
+        if (receipt.ok && verifyFinalSelection && (!receipt.after.path || !receipt.after.version)) {
           receipt.ok = false;
           receipt.problem = ControlProblem.parse({
-            code: installerFailure?.code ?? "conversion_verification_failed",
-            message: redactSecrets(installerFailure?.message ?? message),
+            code: "program_verification_failed",
+            message:
+              (options.installOnly && !started && receipt.after.path
+                ? programActions(program, receipt.after, runtime).install.reason
+                : null) ??
+              "The selected program did not answer --version after maintenance and profile cleanup.",
             retryable: true,
           });
-        } else if (installerFailure) {
-          receipt.limitations.push(
-            `The installer exited ${installerExit}, but conversion completed because the selected replacement answers its version and is not known to be older.`,
-          );
         }
+        const otherAfter = other();
+        if (otherBefore) receipt.elsewhere = { before: otherBefore, after: otherAfter };
+        const selectedChanged = changed(receipt.before, receipt.after);
+        const elsewhereChanged = !!otherBefore && changed(otherBefore, otherAfter);
+        receipt.outcome = selectedChanged
+          ? "changed"
+          : elsewhereChanged
+            ? "changed_elsewhere"
+            : receipt.after.version
+              ? "not_changed"
+              : "unknown";
+        receipt.mutation =
+          selectedChanged || elsewhereChanged || cleaned
+            ? "applied"
+            : started && !receipt.ok
+              ? "unknown"
+              : "none";
+        // A plain vendor upgrade may follow the vendor's newest line past the
+        // adapter's declared major. The observed effect stays recorded as is.
+        const major = receipt.after.version?.split(".")[0];
+        if (
+          receipt.ok &&
+          started &&
+          program.majorVersion &&
+          major !== undefined &&
+          Number(major) !== program.majorVersion
+        ) {
+          receipt.ok = false;
+          receipt.problem = ControlProblem.parse({
+            code: "program_unsupported_major",
+            message: `After the vendor command, the selected ${harness} reports ${receipt.after.version}; Claudexor supports only ${program.majorVersion}.x (#668). The installed program was kept; nothing was rolled back.`,
+            retryable: false,
+          });
+        }
+        receipt.limitations = [...new Set(receipt.limitations)];
       }
-      if (receipt.ok && verifyFinalSelection && (!receipt.after.path || !receipt.after.version)) {
-        receipt.ok = false;
-        receipt.problem = ControlProblem.parse({
-          code: "program_verification_failed",
-          message:
-            options.installOnly && !started
-              ? "The selected program cannot answer --version; repair it or use Update before installing."
-              : "The selected program did not answer --version after maintenance and profile cleanup.",
-          retryable: true,
-        });
-      }
-      const otherAfter = other();
-      if (otherBefore) receipt.elsewhere = { before: otherBefore, after: otherAfter };
-      const selectedChanged = changed(receipt.before, receipt.after);
-      const elsewhereChanged = !!otherBefore && changed(otherBefore, otherAfter);
-      receipt.outcome = selectedChanged
-        ? "changed"
-        : elsewhereChanged
-          ? "changed_elsewhere"
-          : receipt.after.version
-            ? "not_changed"
-            : "unknown";
-      receipt.mutation =
-        selectedChanged || elsewhereChanged || cleaned
-          ? "applied"
-          : started && !receipt.ok
-            ? "unknown"
-            : "none";
-      // A plain vendor upgrade may follow the vendor's newest line past the
-      // adapter's declared major. The observed effect stays recorded as is.
-      const major = receipt.after.version?.split(".")[0];
-      if (
-        receipt.ok &&
-        started &&
-        program.majorVersion &&
-        major !== undefined &&
-        Number(major) !== program.majorVersion
-      ) {
-        receipt.ok = false;
-        receipt.problem = ControlProblem.parse({
-          code: "program_unsupported_major",
-          message: `After the vendor command, the selected ${harness} reports ${receipt.after.version}; Claudexor supports only ${program.majorVersion}.x (#668). The installed program was kept; nothing was rolled back.`,
-          retryable: false,
-        });
-      }
-      receipt.limitations = [...new Set(receipt.limitations)];
-    }
-    receipt.phase = "settled";
-    if (program) invalidateProgramObservations(program.id);
-    try {
-      for (const command of preparedCommands) command.dispose();
     } finally {
-      lease?.release();
+      receipt.phase = "settled";
+      if (program) invalidateProgramObservations(program.id);
+      try {
+        for (const command of preparedCommands) command.dispose();
+      } finally {
+        lease?.release();
+      }
     }
   }
   return receipt;
