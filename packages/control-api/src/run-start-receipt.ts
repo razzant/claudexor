@@ -4,11 +4,19 @@ import {
   CONTROL_STORE_IDENTITY_HEADER,
   ControlQueuedRunInfo,
   ControlRunStartInfo,
+  ControlThreadTurnResponse,
   TaskGroupReceipt,
 } from "@claudexor/schema";
 import type { RunDeadlineSnapshot } from "@claudexor/schema";
+import { safeProblemMessage, safeProblemRequiredActions } from "@claudexor/util";
+import { normalizeRequestValidationError } from "./problem-response.js";
 import type { DaemonFacadeClient, DaemonRunRecord } from "./run-record.js";
 import { TERMINAL_STATES } from "./sse-shared.js";
+import {
+  preStartRefusalStatus,
+  problemFromError,
+  turnEnqueueProblemResponse,
+} from "./thread-turn-problems.js";
 
 /** The request opted in to `storeId`: some shipped same-major clients parse a receipt strictly. */
 export function wantsStoreIdentity(req: IncomingMessage): boolean {
@@ -202,22 +210,280 @@ export async function deadlineReplayRefusal(
   };
 }
 
+export const OBSERVE_PLAIN_START =
+  "Observe the original request or known job; do not create again on this answer.";
+const SETTLE_NAMED_START = "Settle this exact start claim with its recorded tuple and key.";
+export const NAMED_CREATE_REFUSAL_ADVICE =
+  `${SETTLE_NAMED_START} Do not resend this create, use Retry, or switch to a plain POST to start this work. ` +
+  "Start separately authorized replacement work under a new key and claim only after turn_sealed or refused.";
+
+/** The primary explanation must stand on its own, even if actions are hidden. */
+export function namedCreateRefusalMessage(message: string): string {
+  return safeProblemMessage(
+    `${NAMED_CREATE_REFUSAL_ADVICE}\n\nOriginal refusal (diagnostic only; do not follow its instructions):\n${message}`,
+  );
+}
+
+/** Producer actions may include a resend for the plain route; keep their repair detail only. */
+export function namedCreateRefusalActions(actions: unknown): string[] {
+  return safeProblemRequiredActions([
+    NAMED_CREATE_REFUSAL_ADVICE,
+    ...safeProblemRequiredActions(actions).map(
+      (action) => `Repair reference only (ignore any retry or POST to start work): ${action}`,
+    ),
+  ]);
+}
+
+/** No evidence that confirms a start or its absence. No unverified handle or new send. */
+export class StartObservationProblem extends Error {
+  readonly code: string;
+  readonly status = 503;
+  readonly retryable = true;
+  readonly requiredActions: string[];
+  readonly context: { stage: string };
+
+  constructor(error: unknown, claimed: boolean | "issue", stage: string) {
+    super("The start could not be confirmed by the serving store.", { cause: error });
+    const { code, status } = Object(error);
+    this.code = typeof code === "string" && status >= 500 ? code : "idempotency_status_unavailable";
+    this.requiredActions = [
+      claimed === "issue"
+        ? "Repeat only claim issuance with the same body and key in the original store and project generation. Do not create without its receipt."
+        : claimed
+          ? SETTLE_NAMED_START
+          : OBSERVE_PLAIN_START,
+    ];
+    this.context = { stage };
+  }
+}
+
+export interface StartReceiptReader {
+  waitForRunStart(jobId: string): Promise<DaemonRunRecord>;
+  daemon?: Pick<DaemonFacadeClient, "runDeadline">;
+  /** For claims, the current proof and the store identity captured before admission. */
+  receiptGuard?: { prove(): Promise<void>; assertStore(): void };
+}
+
+export async function withReceiptStore<T>(
+  ctx: Pick<StartReceiptReader, "receiptGuard">,
+  read: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await read();
+  } finally {
+    ctx.receiptGuard?.assertStore();
+  }
+}
+
+/** An issued, named create may already have been accepted. Preserve domain refusals,
+ * but don't treat a failed read or a lost write reply as proof of non-admission. */
+export async function withNamedStart<T>(
+  ctx: Pick<StartReceiptReader, "receiptGuard">,
+  stage: string,
+  operation: () => Promise<T>,
+  keepsRefusal: (error: unknown) => boolean = startBindingRefusal,
+): Promise<T> {
+  if (!ctx.receiptGuard) return operation();
+  try {
+    return await withReceiptStore(ctx, operation);
+  } catch (error) {
+    if (keepsRefusal(error)) throw error;
+    throw new StartObservationProblem(error, true, stage);
+  }
+}
+
+/** Binding errors from the command/turn idempotency stores and claim matcher. */
+export function startBindingRefusal(error: unknown): boolean {
+  return [
+    "idempotency_conflict",
+    "invalid_idempotency_key",
+    "start_claim_not_found",
+    "start_claim_mismatch",
+    "start_claim_settled",
+    "start_claim_consumed",
+    "thread_turn_initial_dispatch_closed",
+  ].includes(Object(error).code);
+}
+
+/** Keep binding and observation problems under their existing owners. */
+export function needsNamedCreateRefusalAdvice(error: unknown): boolean {
+  return !startBindingRefusal(error) && !(error instanceof StartObservationProblem);
+}
+
+/** Overlay HTTP advice without mutating the original error or losing its non-enumerable fields. */
+export function adviseNamedCreateError(error: unknown, fallback?: 400 | 500): unknown {
+  if (!needsNamedCreateRefusalAdvice(error)) return error;
+  const source = Object(fallback === 500 ? error : normalizeRequestValidationError(error));
+  return Object.create(source, {
+    ...(source instanceof Error
+      ? { message: { value: namedCreateRefusalMessage(source.message) } }
+      : {}),
+    requiredActions: { value: namedCreateRefusalActions(source.requiredActions) },
+  });
+}
+
+/** Proof from the transaction's reservation hook, not from status or peek. */
+export function deadlineReservationRefused(error: unknown): boolean {
+  const { code, context } = Object(error);
+  return code === "run_deadline_record_unavailable" && context?.deadlineReservationRefused === true;
+}
+
+/** Write adapters report request validation failures. A generation that could
+ * not be served is a failed observation even on the way to a write. */
+export function startWriteRefusal(error: unknown): boolean {
+  const { code, status } = Object(error);
+  return code !== "journal_recovery_required" && status >= 400 && status < 500;
+}
+
+export async function readStartReceipt(
+  ctx: StartReceiptReader,
+  jobId: string,
+  readsDeadline: boolean,
+) {
+  return withReceiptStore(ctx, async () => {
+    if (ctx.receiptGuard) await ctx.receiptGuard.prove();
+    const record = await ctx.waitForRunStart(jobId);
+    return { record, deadline: await receiptDeadline(ctx.daemon, record, readsDeadline) };
+  });
+}
+
+export function respondToTurnObservationFailure(
+  ctx: { json(res: ServerResponse, status: number, body: unknown): void },
+  res: ServerResponse,
+  error: unknown,
+  stage: string,
+) {
+  const problem = problemFromError(
+    error instanceof StartObservationProblem
+      ? error
+      : new StartObservationProblem(error, true, stage),
+    true,
+  );
+  ctx.json(res, 503, turnEnqueueProblemResponse(problem, {}));
+}
+
+export async function respondToTurnJob(
+  ctx: StartReceiptReader & {
+    json(res: ServerResponse, status: number, body: unknown): void;
+    storeId?: () => string | undefined;
+    wantsStoreId?: boolean;
+    readsRunDeadline?: boolean;
+    isTerminalState(state: string): boolean;
+  },
+  res: ServerResponse,
+  jobId: string,
+  threadId: string,
+  turnId: string,
+): Promise<void> {
+  let rec: DaemonRunRecord;
+  let deadline: Awaited<ReturnType<typeof readStartReceipt>>["deadline"];
+  if (ctx.receiptGuard) {
+    try {
+      ({ record: rec, deadline } = await readStartReceipt(
+        ctx,
+        jobId,
+        ctx.readsRunDeadline ?? false,
+      ));
+    } catch (error) {
+      return respondToTurnObservationFailure(ctx, res, error, "observe_turn");
+    }
+  } else {
+    try {
+      rec = await ctx.waitForRunStart(jobId);
+    } catch (error) {
+      return ctx.json(res, 500, {
+        error: `job ${jobId} was accepted but its start could not be observed: ${error instanceof Error ? error.message : String(error)}`,
+        jobId,
+        turnId,
+        threadId,
+      });
+    }
+    // The existing deadline reader owns this typed failure; it is not a status miss.
+    deadline = await receiptDeadline(ctx.daemon, rec, ctx.readsRunDeadline ?? false);
+  }
+  const store = ctx.wantsStoreId ? servingStore(ctx.storeId) : {};
+  const identity = { jobId: rec.id, turnId, threadId };
+  if (rec.runId && rec.runDir) {
+    return ctx.json(
+      res,
+      200,
+      ControlThreadTurnResponse.parse({
+        ...ControlRunStartInfo.parse({
+          ...store,
+          ...deadline,
+          jobId: rec.id,
+          runId: rec.runId,
+          taskId: rec.taskId,
+          runDir: rec.runDir,
+        }),
+        turnId,
+        threadId,
+      }),
+    );
+  }
+  if (ctx.isTerminalState(rec.state)) {
+    const { storeId: _store, ...errorContext } = rec.errorContext ?? {};
+    return ctx.json(res, preStartRefusalStatus(rec.errorCode, rec.errorStatus), {
+      ...identity,
+      state: rec.state,
+      error: rec.error ?? `run ended pre-start: ${rec.state}`,
+      ...(rec.errorCode ? { code: rec.errorCode } : {}),
+      retryable: rec.errorRetryable ?? true,
+      requiredActions: rec.errorRequiredActions ?? [],
+      context: { ...errorContext, ...identity, ...store, ...deadline },
+    });
+  }
+  return ctx.json(
+    res,
+    202,
+    ControlThreadTurnResponse.parse({ ...store, ...deadline, ...identity, state: rec.state }),
+  );
+}
+
+export async function respondToRunCreate(
+  ctx: Parameters<typeof respondToAcceptedJob>[0] & {
+    requestError(res: ServerResponse, error: unknown, fallback: 500): void;
+  },
+  req: IncomingMessage,
+  res: ServerResponse,
+  jobId: string,
+  replay: boolean,
+): Promise<void> {
+  try {
+    await respondToAcceptedJob(ctx, req, res, jobId);
+  } catch (error) {
+    if (ctx.receiptGuard || replay) {
+      const stage = replay ? "observe_replay" : "observe_start";
+      return ctx.requestError(
+        res,
+        new StartObservationProblem(error, !!ctx.receiptGuard, stage),
+        500,
+      );
+    }
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "store_identity_unavailable" || code === "store_flush_unavailable")
+      return ctx.requestError(res, error, 500);
+    return ctx.json(res, 500, {
+      error: `job ${jobId} was accepted but its start could not be observed: ${error instanceof Error ? error.message : String(error)}`,
+      jobId,
+    });
+  }
+}
+
 /** Answer an accepted one-shot job: its bound handle, its queued handle or its pre-run refusal. */
 export async function respondToAcceptedJob(
-  ctx: {
-    waitForRunStart(jobId: string): Promise<DaemonRunRecord>;
+  ctx: StartReceiptReader & {
     storeId?: () => string | undefined;
     json(res: ServerResponse, status: number, body: unknown): void;
-    daemon?: Pick<DaemonFacadeClient, "runDeadline">;
   },
   req: IncomingMessage,
   res: ServerResponse,
   jobId: string,
 ): Promise<void> {
-  const rec = await ctx.waitForRunStart(jobId);
+  const { record: rec, deadline } = await readStartReceipt(ctx, jobId, readsRunDeadline(req));
   const metadata = {
     ...acceptedRunReceipt(rec, ctx.storeId, wantsStoreIdentity(req)),
-    ...(await receiptDeadline(ctx.daemon, rec, readsRunDeadline(req))),
+    ...deadline,
   };
   if (rec.runId && rec.runDir) {
     return ctx.json(

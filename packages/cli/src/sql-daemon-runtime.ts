@@ -8,7 +8,7 @@ import {
   type createSqlDaemonServices,
 } from "@claudexor/daemon";
 import type { AuthReadinessService } from "@claudexor/gateway";
-import type { RunScopeEntry } from "@claudexor/core";
+import { waitForRead, type RunScopeEntry } from "@claudexor/core";
 import { redactSecrets } from "@claudexor/util";
 import {
   isModelOperation,
@@ -238,11 +238,36 @@ export function createSqlDaemonExecutors(
     },
     onTurnEnqueueFailed: (turnId: string, problem: TurnEnqueueProblem) =>
       graph.threads.setTurnEnqueueError(turnId, problem),
-    runner: ((params, ctx) =>
-      isModelOperation(params)
-        ? models.operations.execute(params, ctx)
-        : harnessMaintenance.owns(params)
-          ? harnessMaintenance.execute(params, ctx)
-          : agent(params, ctx)) satisfies RunnerFn,
+    // A start claim's accepted work begins only after a barrier proves that acceptance
+    // durable (razzant/ouroboros#5147, INV-143); a failed barrier ends the job before its work.
+    // A Stop during the barrier ends it before work; the normal refused-turn recorder keeps
+    // the typed reason on an unbound turn. The daemon still owns deadline expiry.
+    runner: (async (params, ctx) => {
+      const work = (): Promise<unknown> =>
+        isModelOperation(params)
+          ? models.operations.execute(params, ctx)
+          : harnessMaintenance.owns(params)
+            ? harnessMaintenance.execute(params, ctx)
+            : agent(params, ctx);
+      const proof = graph.threads.proveClaimedStart(ctx.jobId);
+      if (!proof) return work();
+      try {
+        await waitForRead(proof, ctx.signal);
+      } catch (error) {
+        // An accepted command remains observable; a deadline-bearing turn cannot be retried.
+        if (!ctx.signal.aborted && ctx.deadlineScope?.holds())
+          throw Object.assign(error as Error, { turnRetryable: false });
+        throw error;
+      } finally {
+        if (ctx.signal.aborted)
+          throw Object.assign(new Error("Stopped before the run started."), {
+            code: typeof ctx.signal.reason === "string" ? ctx.signal.reason : "user_cancelled",
+            status: 409,
+            // A deadline-bearing job cannot be replayed, even if Stop beat its deadline.
+            retryable: !ctx.deadlineScope?.holds(),
+          });
+      }
+      return work();
+    }) satisfies RunnerFn,
   };
 }

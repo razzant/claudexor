@@ -2022,6 +2022,124 @@
       "error_schema": "ControlProblem"
     },
     {
+      "method": "POST",
+      "path": "/v2/start-claims/:id/runs",
+      "mutating": true,
+      "applicability": "run",
+      "summary": "Start a run as POST /v2/runs does, through the claim issued for this exact body and Idempotency-Key; the acceptance consumes the claim, and a settled claim refuses it.",
+      "auth": "loopback_bearer",
+      "request_schema": "ControlRunStartRequest",
+      "parameters": [
+        {
+          "name": "x-claudexor-store-identity",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive the durable engine store identity as `storeId`; without it the response keeps its earlier shape."
+        },
+        {
+          "name": "x-claudexor-capabilities",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        }
+      ],
+      "response_schema": "ControlRunStartResponse",
+      "error_schema": "ControlProblem"
+    },
+    {
+      "method": "POST",
+      "path": "/v2/start-claims/:id/settle",
+      "mutating": true,
+      "applicability": "global",
+      "summary": "Settle a claim against its recorded tuple and Idempotency-Key: the start it was accepted for, or a refusal sealed so that no create carrying the claim is ever accepted. Repeating it answers the same decision.",
+      "auth": "loopback_bearer",
+      "request_schema": "ControlStartClaimSettleRequest",
+      "parameters": [
+        {
+          "name": "x-claudexor-capabilities",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        }
+      ],
+      "response_schema": "ControlStartClaimSettlement",
+      "error_schema": "ControlProblem"
+    },
+    {
+      "method": "POST",
+      "path": "/v2/start-claims/:id/threads/:id/turns",
+      "mutating": true,
+      "applicability": "thread",
+      "summary": "Create a thread turn as POST /v2/threads/:id/turns does, through the claim issued for this exact body and Idempotency-Key; recording the turn consumes the claim, and a settled claim refuses it.",
+      "auth": "loopback_bearer",
+      "request_schema": "ControlThreadTurnRequest",
+      "parameters": [
+        {
+          "name": "x-claudexor-store-identity",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive the durable engine store identity as `storeId`; without it the response keeps its earlier shape."
+        },
+        {
+          "name": "x-claudexor-capabilities",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        }
+      ],
+      "response_schema": "ControlThreadTurnResponse",
+      "error_schema": "ControlProblem"
+    },
+    {
+      "method": "POST",
+      "path": "/v2/start-claims/runs",
+      "mutating": true,
+      "applicability": "run",
+      "summary": "Issue, before starting, a claim for a POST /v2/runs with this exact body and Idempotency-Key; repeating it answers the same claim.",
+      "auth": "loopback_bearer",
+      "request_schema": "ControlRunStartRequest",
+      "parameters": [],
+      "response_schema": "ControlStartClaim",
+      "error_schema": "ControlProblem"
+    },
+    {
+      "method": "POST",
+      "path": "/v2/start-claims/threads/:id/turns",
+      "mutating": true,
+      "applicability": "thread",
+      "summary": "Issue, before starting, a claim for a turn create on this thread with this exact body and Idempotency-Key; repeating it answers the same claim.",
+      "auth": "loopback_bearer",
+      "request_schema": "ControlThreadTurnRequest",
+      "parameters": [],
+      "response_schema": "ControlStartClaim",
+      "error_schema": "ControlProblem"
+    },
+    {
       "method": "GET",
       "path": "/v2/task-groups/:id/runs",
       "mutating": false,

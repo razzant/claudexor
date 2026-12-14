@@ -57,8 +57,8 @@ export class SqlProjectRouter {
     return this.threadStore(this.projects.global());
   }
 
-  generationForThread(id: string): PartitionGeneration | null {
-    return this.entityGeneration("thread", id);
+  generationForThread(id: string, requireServed = false): PartitionGeneration | null {
+    return this.entityGeneration("thread", id, requireServed);
   }
   generationForTurn(id: string): PartitionGeneration | null {
     return this.entityGeneration("turn", id);
@@ -69,16 +69,20 @@ export class SqlProjectRouter {
   private entityGeneration(
     table: "thread" | "turn" | "command",
     id: string,
+    requireServed = false,
   ): PartitionGeneration | null {
     const row = this.store.prepare(`SELECT pid FROM ${table} WHERE id=?`).get(id) as
       { pid: number } | undefined;
-    return row && isServedPid(this.store, row.pid) ? partitionById(this.store, row.pid) : null;
+    if (!row) return null;
+    if (requireServed) return requireServedGeneration(this.store, row.pid);
+    return isServedPid(this.store, row.pid) ? partitionById(this.store, row.pid) : null;
   }
 
   generationForRequest(params: unknown): PartitionGeneration {
     const input = params as { threadId?: unknown; scope?: unknown } | null;
     if (typeof input?.threadId === "string") {
-      const generation = this.generationForThread(input.threadId);
+      // A retained thread whose generation is unavailable is not a global turn.
+      const generation = this.generationForThread(input.threadId, true);
       if (generation) return generation;
     }
     const scope = input?.scope as { kind?: unknown; root?: unknown } | undefined;
@@ -185,7 +189,7 @@ export class SqlProjectRouter {
     return this.forThread(id)?.sessionsForThread(id) ?? [];
   }
   createTurn(id: string, prompt: string, input: CreateTurnInput = {}) {
-    return this.requireThread(id).createTurn(id, prompt, input);
+    return this.requireThread(id, true).createTurn(id, prompt, input);
   }
   async stageTurnPrompt(id: string, prompt: string): Promise<void> {
     try {
@@ -195,7 +199,7 @@ export class SqlProjectRouter {
     }
   }
   findTurnByIdempotency(id: string, input: NonNullable<CreateTurnInput["idempotency"]>) {
-    return this.requireThread(id).findTurnByIdempotency(id, input);
+    return this.requireThread(id, true).findTurnByIdempotency(id, input);
   }
   updateThread(id: string, patch: UpdateThreadInput) {
     return this.requireThread(id).updateThread(id, patch);
@@ -258,8 +262,9 @@ export class SqlProjectRouter {
   setTurnEnqueueError(
     id: string,
     problem: Parameters<SqlThreadStore["setTurnEnqueueError"]>[1],
+    firstCreateOnly?: boolean,
   ): void {
-    this.requireTurn(id).setTurnEnqueueError(id, problem);
+    this.requireTurn(id).setTurnEnqueueError(id, problem, firstCreateOnly);
   }
   resumeMap(id: string, profileId: string | null = null) {
     return this.requireThread(id).resumeMap(id, profileId);
@@ -406,16 +411,16 @@ export class SqlProjectRouter {
     );
   }
 
-  private forThread(id: string): SqlThreadStore | undefined {
-    const g = this.generationForThread(id);
+  private forThread(id: string, requireServed = false): SqlThreadStore | undefined {
+    const g = this.generationForThread(id, requireServed);
     return g ? this.threadStore(g) : undefined;
   }
   private forTurn(id: string): SqlThreadStore | undefined {
     const g = this.generationForTurn(id);
     return g ? this.threadStore(g) : undefined;
   }
-  private requireThread(id: string): SqlThreadStore {
-    const s = this.forThread(id);
+  private requireThread(id: string, requireServed = false): SqlThreadStore {
+    const s = this.forThread(id, requireServed);
     if (!s) throw Object.assign(new Error(`no such thread: ${id}`), { status: 404 });
     return s;
   }

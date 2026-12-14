@@ -5,7 +5,35 @@ import { StoreSchemaUnsupportedError } from "./errors.js";
 /** `PRAGMA application_id` of every engine store ("CXEN"). */
 export const ENGINE_APPLICATION_ID = 0x4358454e;
 /** `PRAGMA user_version`: the one schema this engine creates and serves. */
-export const ENGINE_SCHEMA_VERSION = 8;
+export const ENGINE_SCHEMA_VERSION = 9;
+
+/** V9's partial-index predicate; change the index with this SQL if command states change. */
+export const START_CLAIM_NONTERMINAL_SQL =
+  "state NOT IN ('succeeded','failed','cancelled','interrupted')";
+
+/** Version 9: start claims (razzant/ouroboros#5147). One claim per request key in a
+ * partition generation: the exact request it binds, and its one decision (consumed by the
+ * command or turn that accepted it, or settled as refused). `updated_at` is the issue or
+ * decision time the existing history retention ages it by. */
+const SCHEMA_V9_SQL = `
+CREATE TABLE start_claim(id TEXT PRIMARY KEY, pid INTEGER NOT NULL, key_digest TEXT NOT NULL,
+  operation TEXT NOT NULL CHECK(operation IN ('run.create','thread.turn.create')), request_digest TEXT NOT NULL,
+  submitted_digest TEXT, thread_id TEXT, state TEXT NOT NULL CHECK(state IN ('open','consumed','settled')),
+  target_kind TEXT CHECK(target_kind IN ('command','turn')), target_id TEXT,
+  first_job_id TEXT, dispatch_sealed_at TEXT, observes_existing INTEGER NOT NULL DEFAULT 0 CHECK(observes_existing IN (0,1)),
+  issued_at TEXT NOT NULL, decided_at TEXT, updated_at TEXT NOT NULL,
+  CHECK((state = 'consumed') = (target_kind IS NOT NULL AND target_id IS NOT NULL)),
+  CHECK((state = 'open') = (decided_at IS NULL)),
+  CHECK(observes_existing = 0 OR (state = 'consumed' AND (target_kind = 'command' OR first_job_id IS NOT NULL))),
+  CHECK((first_job_id IS NULL AND dispatch_sealed_at IS NULL) OR
+    (state = 'consumed' AND target_kind = 'turn' AND (first_job_id IS NULL OR dispatch_sealed_at IS NULL)))) STRICT;
+CREATE UNIQUE INDEX start_claim_key ON start_claim(pid, key_digest);
+CREATE INDEX start_claim_target ON start_claim(target_id);
+CREATE INDEX start_claim_age ON start_claim(updated_at, id);
+CREATE INDEX start_claim_first_job ON start_claim(first_job_id) WHERE first_job_id IS NOT NULL;
+CREATE INDEX command_nonterminal_turn ON command(turn_id)
+  WHERE turn_id IS NOT NULL AND ${START_CLAIM_NONTERMINAL_SQL};
+`;
 
 /** Version 8: each question's delivery (#628) as a scalar of its existing row,
  * `blocking` for every row written before it, and the covering pending index
@@ -192,7 +220,7 @@ CREATE TABLE import_partition(name TEXT PRIMARY KEY, status TEXT NOT NULL, pid I
   previous_frame_hash TEXT, source_size INTEGER, source_mtime TEXT, fingerprint TEXT, records INTEGER, digest TEXT, problem TEXT) STRICT;
 CREATE TABLE unclassified(pid INTEGER NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL, reason TEXT NOT NULL, payload BLOB NOT NULL,
   PRIMARY KEY(pid, seq)) WITHOUT ROWID, STRICT;
-${ACCOUNT_LAST_SERVICE_SQL}${DEFERRED_MESSAGE_SQL}${PLAN_ANSWER_INDEX_SQL}${TASK_GROUP_COLUMN_INDEX_SQL}${SCHEMA_V7_SQL}${SCHEMA_V8_SQL}`;
+${ACCOUNT_LAST_SERVICE_SQL}${DEFERRED_MESSAGE_SQL}${PLAN_ANSWER_INDEX_SQL}${TASK_GROUP_COLUMN_INDEX_SQL}${SCHEMA_V7_SQL}${SCHEMA_V8_SQL}${SCHEMA_V9_SQL}`;
 
 /** Every table the DDL creates, in creation order (for tests and the importer seam). */
 export const ENGINE_TABLES: readonly string[] = Object.freeze(
@@ -213,6 +241,7 @@ const SCHEMA_MIGRATIONS: ReadonlyMap<number, (db: DatabaseSync) => void> = new M
   [5, (db: DatabaseSync) => db.exec(TASK_GROUP_COLUMN_SQL)],
   [6, (db: DatabaseSync) => db.exec(SCHEMA_V7_SQL)],
   [7, (db: DatabaseSync) => db.exec(SCHEMA_V8_SQL)],
+  [8, (db: DatabaseSync) => db.exec(SCHEMA_V9_SQL)],
 ]);
 
 export interface SchemaIdentity {

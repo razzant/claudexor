@@ -222,9 +222,15 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
     // Version 4 adds deferred_message and its four indexes; v5 adds turn_plan_answer.
     // Version 6 moves task-group membership into a column and rebuilds both group
     // indexes on it. Version 8 adds the question-delivery column and its covering
-    // pending index.
+    // pending index. Version 9 adds the start-claim table and indexes for its reads and pruning.
     expect([...ENGINE_TABLES].sort()).toEqual(
-      [...V1_TABLES, "account_last_service", "deferred_message", "resource_use"].sort(),
+      [
+        ...V1_TABLES,
+        "account_last_service",
+        "deferred_message",
+        "resource_use",
+        "start_claim",
+      ].sort(),
     );
 
     const upgraded = await openGraph(root);
@@ -232,7 +238,7 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
       applicationId: ENGINE_APPLICATION_ID,
       userVersion: ENGINE_SCHEMA_VERSION,
     });
-    expect(ENGINE_SCHEMA_VERSION).toBe(8);
+    expect(ENGINE_SCHEMA_VERSION).toBe(9);
     expect(
       upgraded.store
         .prepare(
@@ -253,6 +259,11 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
         "resource_use_owner",
         "resource_use_sha",
         "interaction_pending_delivery",
+        "start_claim_key",
+        "start_claim_target",
+        "start_claim_age",
+        "start_claim_first_job",
+        "command_nonterminal_turn",
       ].sort(),
     );
     const after = dump(upgraded.store.db, V1_TABLES);

@@ -6,6 +6,7 @@ export interface ThreadTurnIdempotency {
   key: string;
   client: string;
   request: unknown;
+  startClaim?: string;
 }
 
 export interface ThreadRecoveryTurnCreateOptions {
@@ -99,6 +100,7 @@ export function acceptedTurnCommandQuery(threadId: string, idempotency: ThreadTu
       clientId: idempotency.client,
       operation: "thread.turn.create",
       idempotencyRequest: idempotency.request,
+      ...(idempotency.startClaim !== undefined ? { startClaim: idempotency.startClaim } : {}),
     },
   ] as const;
 }

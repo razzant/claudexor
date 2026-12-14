@@ -29,7 +29,7 @@ export function threadTurnServices(
         planHash?: string | null;
         planOverridden?: boolean;
         attachments?: ResourceAttachmentRef[];
-        idempotency?: { key: string; client: string; request: unknown };
+        idempotency?: { key: string; client: string; request: unknown; startClaim?: string };
       },
     ) => {
       // A large prompt's body is written off the request thread; the turn
@@ -58,9 +58,42 @@ export function threadTurnServices(
     },
     findThreadTurnByIdempotency: async (
       id: string,
-      idempotency: { key: string; client: string; request: unknown },
+      idempotency: { key: string; client: string; request: unknown; startClaim?: string },
     ) => threads.findTurnByIdempotency(id, idempotency) ?? null,
-    setTurnEnqueueError: (turnId: string, problem: TurnEnqueueProblem) =>
-      threads.setTurnEnqueueError(turnId, problem),
+    setTurnEnqueueError: (turnId: string, problem: TurnEnqueueProblem, firstCreateOnly?: boolean) =>
+      threads.setTurnEnqueueError(turnId, problem, firstCreateOnly),
+    ...startClaimServices(threads),
+  };
+}
+
+type ClaimPort = Required<
+  Pick<
+    ProjectThreadPort,
+    "issueStartClaim" | "matchStartClaim" | "settleStartClaim" | "startClaimsDurable"
+  >
+>;
+const keepsClaims = (threads: ProjectThreadPort): threads is ProjectThreadPort & ClaimPort =>
+  Boolean(
+    threads.issueStartClaim &&
+    threads.matchStartClaim &&
+    threads.settleStartClaim &&
+    threads.startClaimsDurable,
+  );
+
+/** Start claims (razzant/ouroboros#5147), offered only over a store that keeps them. */
+function startClaimServices(threads: ProjectThreadPort) {
+  const port = keepsClaims(threads) ? threads : undefined;
+  return {
+    ...(port && {
+      issueStartClaim: async (input: Parameters<ClaimPort["issueStartClaim"]>[0]) =>
+        port.issueStartClaim(input),
+      matchStartClaim: async (
+        claimId: string,
+        input: Parameters<ClaimPort["matchStartClaim"]>[1],
+      ) => port.matchStartClaim(claimId, input),
+      settleStartClaim: async (input: Parameters<ClaimPort["settleStartClaim"]>[0]) =>
+        port.settleStartClaim(input),
+      startClaimsDurable: () => port.startClaimsDurable(),
+    }),
   };
 }

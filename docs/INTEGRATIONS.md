@@ -1081,9 +1081,86 @@ was lost did without risking a new turn, send its saved body and key to
 `POST /v2/threads/:id/turns/lookup` (one-shot runs: `POST /v2/runs/lookup`)
 once the operation catalog lists it: `found`, `turn_only` or `not_found` in
 the named store, as [ARCHITECTURE](ARCHITECTURE.md#7-control-api) defines.
-`not_found` never authorizes creating it again. A missing workspace makes the turn
+`not_found` never authorizes creating it again; a client that needs that
+answer creates through a [start claim](#start-claims). A missing workspace makes the turn
 fail with a retryable `delegated_workspace_unavailable`; restore it and call
 `POST /v2/threads/:id/turns/:turnId/retry`.
+
+### Start claims
+
+A client that must learn whether a lost create was accepted, and must never
+start that work twice, creates through a start claim
+([ARCHITECTURE](ARCHITECTURE.md#7-control-api) defines it). Use it when
+`GET /v2/operations` lists the five `/v2/start-claims` operations; otherwise
+keep the plain create and the lookups above.
+
+1. Persist the exact body and `Idempotency-Key` before the first send, then
+   send them to `POST /v2/start-claims/runs` (a thread turn:
+   `POST /v2/start-claims/threads/:id/turns`). Persist the answered `claimId`,
+   `storeId`, `operation`, `threadId` and `requestDigest`. The digest binds the
+   normalized request (including inherited continuation fields), not the raw JSON.
+   A predecessor with no bound run gives `409 continuation_predecessor_unbound`
+   and no claim: observe a pending predecessor, but one that ended without a run
+   cannot be continued. `410 continuation_predecessor_not_retained` on issue
+   likewise supplies no claim: the predecessor is not visible to the serving run
+   view (which may exclude a retained generation); check its original receipt.
+   Repeat an unanswered issue only within the same store and generation's retention,
+   before any create. Do not mix claimed and plain sends.
+   If claim issuance returns `409 start_claim_first_dispatch_unknown`
+   for a previous plain turn, use the read-only lookup; do not treat it as
+   permission to send again.
+2. Send the same body and key to `POST /v2/start-claims/:claimId/runs` (or
+   `POST /v2/start-claims/:claimId/threads/:threadId/turns`). An accepted
+   handle is the answer. If it is lost, settle the recorded claim. A one-shot
+   replay that finds the command but cannot read its status returns retryable
+   `503` without a handle, as does an unproven claimed receipt. Observe the
+   original plain request or settle the exact claim; do not create again, even
+   under the same key in a new project generation. A historical barrier failure
+   on an admitted job is its terminal problem, not a failed read of that job.
+   Settle recovers the original acceptance even if the job ended before a run.
+   A failed observation cannot prove non-admission. If the plan run drops out
+   of the serving view, `503` advises settlement; missing or invalid files on a
+   visible run still refuse normally. A validation or preflight refusal after
+   matching the claim applies to this send; neither `retryable` nor a missing
+   turn or job ID decides it. The HTTP message and actions lead with settlement;
+   the original wording is diagnostic only. Ignore any retry or plain POST it
+   names. Recover any accepted command under its original key; only
+   `turn_sealed` or `refused` permits separately authorized replacement work
+   under a new key and claim.
+   `409 start_claim_consumed` and `409 thread_turn_initial_dispatch_closed` also
+   call for settlement, not a new create.
+   `409 start_claim_settled` means the claim was already sealed as refused.
+3. `POST /v2/start-claims/:claimId/settle` with the same key and the body
+   `{storeId, operation, threadId, requestDigest}` answers the decision.
+   `accepted` carries its exact handle. `turn_sealed` carries `turnId` and
+   `sealedAt`: the turn exists but its original command was never accepted
+   and cannot start while the seal is retained, including a same-key plain
+   create on that active thread. After the retention horizon, no missing seal
+   answers what happened. Neither this decision nor a later turn `runId` (which
+   may belong to a distinct Retry) establishes another job's admission.
+   `accepted_unretained` names a pruned record;
+   `accepted_unavailable` names a record in an unserved generation or a turn
+   whose original command is unknown. Both are positive observations, not
+   permission to start again. `refused` means this claim neither accepted a
+   run nor recorded a turn and cannot do so later. Use a new key and claim for
+   separately authorized new work.
+4. A passive watcher sends the same strict body with `observeOnly: true`.
+   Pending returns retryable `409 start_claim_pending` without sealing it.
+   `409 start_claim_mismatch` names the mismatched element in the `field` property of `context`.
+   This, `404 start_claim_not_found` and storage failures do not prove
+   non-admission. `501 start_claims_unavailable` means the store does not
+   implement the protocol. Resolve within idempotency retention (30 days by
+   default); later the decision may be gone.
+
+Deletion never lets a create carrying that old claim ID start. A later settle
+cannot recover its decision, however, and issuing again with the old key can
+mint a new claim once the claim and its request binding are gone. Never use
+that issue or a plain create to recover an unknown outcome. The durability
+guarantee covers crashes and power loss after the barrier. An operator restoring
+an older database can undo the decision while retaining the same `storeId`;
+reconcile with the operator rather than retrying across a known rollback.
+Preflight may run metered diagnostic requests before the command is admitted;
+the claim settles original work admission, not whether diagnostics were free.
 
 ### Refused turns
 
@@ -1099,7 +1176,14 @@ problem adds `context.turnRetryable: true` and the stored turn has
 `enqueueError.retryable: true`. A fresh key on
 `POST /v2/threads/:id/turns/:turnId/retry` starts a new job and preflight for
 the same refused tail turn. The original create key replays its refusal.
-Without a replayable job, send a new message after repair. If a Plan loses a
+Sealing an undispatched start removes obsolete Retry guidance without replacing
+its cause or a prior nonretryable refusal's repair instructions. A claimed job
+stopped or failed at its start barrier cannot offer Retry if it held a deadline,
+even one that had not expired.
+A definite refusal before command acceptance, including failure to reserve its
+deadline, has no command to Retry even if the HTTP request is retryable.
+It leaves the plan open for a new answer after repair. A failed read after
+acceptance does not change the recorded turn. If a Plan loses a
 mandatory file after admission, its run failure records category `project`
 with `code: null` — the released run-failure code enum stays frozen so every
 reader keeps the whole record — and names the execution root, each file and
@@ -3798,13 +3882,14 @@ created on such a root stays unregistered with its commands in the global partit
 while its turns share that root's project namespace with the thread's lanes. An explicitly
 bound host data root keeps its own location.
 
-The current SQLite schema is version 8. Its atomic 7→8 upgrade adds question
+The current SQLite schema is version 9. The atomic 8→9 upgrade adds the start-claim
+table and indexes for claims and unfinished turn commands. The 7→8 upgrade added question
 `delivery` (default `blocking` for existing rows) and a covering pending-delivery
 index. The 6→7 upgrade added managed-resource holders and deferred-message and
 turn-dispatch columns. The 5→6 upgrade backfilled lower-case task-group membership
 and rebuilt its indexes. Earlier steps are 1→2 (account service), 2→3 (task-group
 indexes), 3→4 (deferred messages) and 4→5 (the guarded plan-answer index).
-Reopening version 8 is write-free; older readers refuse an upgraded store. See
+Reopening version 9 is write-free; older readers refuse an upgraded store. See
 [SQLite engine store](ARCHITECTURE.md#sqlite-engine-store) for migration and
 complete-backup downgrade precautions.
 

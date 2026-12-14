@@ -28,10 +28,12 @@ interface EnqueueDeps {
   publish(record: JobRecord): void;
 }
 
-/** A job id, and the creation time its staged bodies carry, fixed before staging. */
+/** A job id, and the creation time its staged bodies carry, fixed before staging; the start
+ * claim the acceptance must consume (razzant/ouroboros#5147), as its caller named it. */
 interface AcceptanceStamp {
   id: string;
   createdAt?: string;
+  startClaim?: string;
 }
 
 type EnqueuePlan =
@@ -111,6 +113,7 @@ function acceptance(
       idempotencyParams: original ?? request,
       operation,
       ...(stamp.createdAt ? { createdAt: stamp.createdAt } : {}),
+      ...(stamp.startClaim === undefined ? {} : { startClaim: stamp.startClaim }),
     },
   };
 }
@@ -144,7 +147,11 @@ export async function enqueueStaged(
     reservation?: CommitReservation;
   },
 ) {
-  const stamp: AcceptanceStamp = { id: newId("job") };
+  const claim = typeof params?.startClaim === "string" ? params.startClaim : undefined;
+  const stamp: AcceptanceStamp = {
+    id: newId("job"),
+    ...(claim === undefined ? {} : { startClaim: claim }),
+  };
   try {
     const plan = planEnqueue(params, { ...deps, stopping: deps.stopping() });
     if (!("replay" in plan)) {
@@ -174,7 +181,21 @@ export async function enqueueStaged(
         // Judged inside the acceptance transaction, after replays: the key binds
         // only if the deadline still holds when the rows are written.
         return store.accept(input, {
-          admit: () => deps.reservation?.reserve(stamp.id, input.params),
+          admit: () => {
+            try {
+              deps.reservation?.reserve(stamp.id, input.params);
+            } catch (error) {
+              // The same code comes from deadline reads. This call alone proves
+              // that the first turn's command transaction refused.
+              if (
+                operation === "thread.turn.create" &&
+                error instanceof Error &&
+                Object(error).code === "run_deadline_record_unavailable"
+              )
+                Object.assign(error, { context: { deadlineReservationRefused: true } });
+              throw error;
+            }
+          },
         });
       },
     });

@@ -9,9 +9,10 @@ import {
 } from "@claudexor/core";
 import { GitCapability, type GitCapability as GitCapabilityValue } from "@claudexor/schema";
 
-const INSTALL_COMMAND_LINE_TOOLS =
-  "Install Apple Command Line Tools with `xcode-select --install`, then retry.";
-const INSTALL_GIT = "Install Git and make it available on PATH, then retry.";
+const REPAIR_COMMAND_LINE_TOOLS = "Install Apple Command Line Tools with `xcode-select --install`";
+const REPAIR_GIT = "Install Git and make it available on PATH";
+const INSTALL_COMMAND_LINE_TOOLS = `${REPAIR_COMMAND_LINE_TOOLS}, then retry.`;
+const INSTALL_GIT = `${REPAIR_GIT}, then retry.`;
 
 export interface GitProbeDependencies {
   resolveGit?: () => string | null;
@@ -28,8 +29,13 @@ export interface GitCapabilityProblem {
 }
 
 /** Canonical user-safe problem for every Git capability consumer. */
-export function gitCapabilityProblem(capability: GitCapabilityValue): GitCapabilityProblem | null {
+export function gitCapabilityProblem(
+  capability: GitCapabilityValue,
+  repairOnly = false,
+): GitCapabilityProblem | null {
   if (capability.status === "available") return null;
+  const repair =
+    capability.status === "developer_tools_stub" ? REPAIR_COMMAND_LINE_TOOLS : REPAIR_GIT;
   const reason =
     capability.status === "developer_tools_stub"
       ? "Git is unavailable because Apple Command Line Tools are not installed."
@@ -39,7 +45,7 @@ export function gitCapabilityProblem(capability: GitCapabilityValue): GitCapabil
   return {
     code: `git_${capability.status}`,
     reason,
-    remediation: capability.remediation,
+    remediation: repairOnly ? `${repair}.` : capability.remediation,
   };
 }
 

@@ -115,13 +115,13 @@ const predecessorNotRetained = (from: string) =>
   );
 
 /** The store this answer speaks for: present before the read and unchanged after it. */
-function storeOf(storeId: RunStartRouteContext["storeId"]): string {
+export function storeOf(storeId: RunStartRouteContext["storeId"]): string {
   const identity = servingStore(storeId).storeId;
   if (identity === undefined)
     throw failure(
       "store_identity_unavailable",
       503,
-      "the durable store identity is unavailable, so no lookup answer can name its store",
+      "the durable store identity is unavailable, so no answer can name its store",
       true,
     );
   return identity;
@@ -147,7 +147,7 @@ function recordedProblem(record: DaemonRunRecord): Pick<ControlStartLookupHandle
   };
 }
 
-function acceptedHandle(
+export function acceptedHandle(
   record: DaemonRunRecord,
   turn: { threadId: string; turnId: string } | Record<string, never> = {},
 ): ControlStartLookupHandle {
@@ -173,8 +173,8 @@ async function readAccepted(
 
 /** The handle with its durable deadline (`receiptDeadline`: the one its request set, or any
  * it holds for a reader that opted in). */
-async function withDeadline(
-  ctx: RunStartRouteContext,
+export async function withDeadline(
+  ctx: Pick<RunStartRouteContext, "daemon">,
   record: DaemonRunRecord,
   handle: ControlStartLookupHandle,
   readsDeadline: boolean,

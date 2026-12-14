@@ -24,6 +24,7 @@ import {
 import { SqlCommandPruner } from "./command-prune.js";
 import { collectReleasedBodies, eventBody, SqlEventLedger } from "./event-store.js";
 import { bindIdempotencyInTx, lookupIdempotency } from "./idempotency.js";
+import { admitStartClaimInTx, matchStartClaim } from "./start-claims.js";
 import {
   MutationPostCommitError,
   requireTransaction,
@@ -35,9 +36,9 @@ import type { PartitionGeneration } from "./partitions.js";
 import type { EngineStore } from "./store.js";
 import type { SqlTerminalFiles } from "./terminal-files.js";
 import { applyTerminalInTx, storedTerminal } from "./run-events.js";
+import { markTurnDispatchedInTx } from "./thread-rows.js";
 import {
   claimResourceUsesInTx,
-  markTurnDispatchedInTx,
   referencedResourceIds,
   turnDispatchUses,
   type ResourceUseHolder,
@@ -126,6 +127,34 @@ export class SqlCommandStore implements CommandStorePort {
     const prior = this.find(input);
     if (prior) return { record: prior, reused: true };
     assertThreadAdmits(tx, prepared.row);
+    const operation = input.operation ?? "run.create";
+    const { turn_id: turnId, thread_id: threadId, kind } = prepared.row;
+    if (
+      (operation === "thread.turn.create" && (!turnId || !threadId || kind !== "product")) ||
+      (input.startClaim !== undefined &&
+        operation === "run.create" &&
+        (turnId || threadId || kind !== "product"))
+    )
+      throw Object.assign(new Error("the start operation does not match its target"), {
+        status: 400,
+      });
+    // The start claim of this exact request (razzant/ouroboros#5147) is consumed here or refuses.
+    const plainDispatchRefusal =
+      (operation === "run.create" || operation === "thread.turn.create") &&
+      admitStartClaimInTx(tx, {
+        pid: this.generation.pid,
+        operation,
+        ...digests,
+        ...(input.startClaim === undefined ? {} : { claimId: input.startClaim }),
+        target:
+          operation === "thread.turn.create" && turnId
+            ? { kind: "turn", id: turnId }
+            : { kind: "command", id: record.id },
+        ...(operation === "thread.turn.create" && turnId && threadId
+          ? { firstTurnJob: { id: record.id, threadId } }
+          : {}),
+        now: record.createdAt,
+      });
     if (prepared.row.kind === "product") {
       const refs = (record.params as { attachments?: unknown } | null)?.attachments;
       const turn = turnDispatchUses(tx, prepared.row.turn_id);
@@ -135,7 +164,16 @@ export class SqlCommandStore implements CommandStorePort {
         [...new Set([...referencedResourceIds(refs), ...turn.ids])],
         resourcesFrom ?? turn.from,
       );
-      if (prepared.row.turn_id) markTurnDispatchedInTx(tx, prepared.row.turn_id, record.createdAt);
+      if (plainDispatchRefusal) throw plainDispatchRefusal;
+      if (turnId)
+        markTurnDispatchedInTx(
+          tx,
+          this.blobs,
+          this.generation,
+          turnId,
+          record.createdAt,
+          operation === "thread.turn.create" && turn.stalePreJobRefusal === true,
+        );
     }
     // The last check before the rows: a refusal rolls the whole acceptance back.
     admit?.();
@@ -212,11 +250,28 @@ export class SqlCommandStore implements CommandStorePort {
   find(input: FindCommand): JobRecord | null {
     validateCommandKey(input.idempotencyKey);
     const { keyDigest, requestDigest } = commandDigests(this.generation.name, input);
+    const operation = input.operation ?? "run.create";
+    const claim = input.startClaim;
+    const check = (target?: string | null) => {
+      if (claim === undefined) return;
+      if (operation !== "run.create" && operation !== "thread.turn.create")
+        throw Object.assign(new Error("start claim cannot be used for this operation"), {
+          status: 400,
+        });
+      matchStartClaim(
+        this.store,
+        claim,
+        { pid: this.generation.pid, operation, keyDigest, requestDigest },
+        typeof target === "string" ? { kind: "command", id: target } : target,
+      );
+    };
+    check();
     const binding = lookupIdempotency(
       this.store,
       { owner: "command", pid: this.generation.pid, keyDigest },
       requestDigest,
     );
+    check(binding?.targetId ?? null);
     if (!binding) return null;
     const record = this.get(binding.targetId);
     if (!record)

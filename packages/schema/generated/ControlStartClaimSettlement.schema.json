@@ -1,0 +1,502 @@
+{
+  "$ref": "#/definitions/ControlStartClaimSettlement",
+  "definitions": {
+    "ControlStartClaimSettlement": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "accepted"
+            },
+            "claimId": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The claim: an opaque id this store issued."
+            },
+            "storeId": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Identity of the durable engine store that holds the claim, stable across restarts. A claim exists only in this store."
+            },
+            "operation": {
+              "type": "string",
+              "enum": [
+                "run.create",
+                "thread.turn.create"
+              ],
+              "description": "The start a claim is for: a one-shot run (POST /v2/runs) or a thread turn (POST /v2/threads/:id/turns)."
+            },
+            "threadId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Non-empty identifier string."
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The thread of a turn claim; null for a run claim."
+            },
+            "requestDigest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "description": "The engine's digest of the request the claim binds, the same value its create binds under the Idempotency-Key. Opaque: compare it, never recompute it."
+            },
+            "decidedAt": {
+              "type": "string",
+              "minLength": 1,
+              "description": "When the claim's decision was recorded: the acceptance for a positive answer, the settle for a refusal."
+            },
+            "handle": {
+              "type": "object",
+              "properties": {
+                "jobId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The accepted daemon job."
+                },
+                "runId": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId/anyOf/0"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Run bound to the job at this read; null while none is bound, or for a job that ended before a run."
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "queued",
+                    "running",
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                    "interrupted"
+                  ],
+                  "description": "The job's lifecycle state at this read."
+                },
+                "runDir": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Run artifact directory; null before a run."
+                },
+                "taskId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Task id; null before it is allocated."
+                },
+                "threadId": {
+                  "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId/anyOf/0",
+                  "description": "Thread of an accepted turn."
+                },
+                "turnId": {
+                  "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId/anyOf/0",
+                  "description": "The accepted turn."
+                },
+                "problem": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Recorded failure message; null when none was kept."
+                    },
+                    "code": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Recorded machine code; null for an untyped failure."
+                    },
+                    "status": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 400,
+                          "maximum": 599
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "HTTP status the start route answers for this failure; null when none is recorded."
+                    },
+                    "retryable": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ],
+                      "description": "The recorded retryability; null when the producer made no claim."
+                    },
+                    "requiredActions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "description": "Bounded actions recorded with the failure."
+                    },
+                    "context": {
+                      "type": "object",
+                      "additionalProperties": {},
+                      "description": "Bounded recorded context; store and task-group identity are not repeated here."
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "code",
+                    "status",
+                    "retryable",
+                    "requiredActions",
+                    "context"
+                  ],
+                  "additionalProperties": false,
+                  "description": "The refusal or failure an accepted job records. A lookup returns it with HTTP 200; it is the job's outcome, not a failure of the read."
+                },
+                "deadline": {
+                  "type": "object",
+                  "properties": {
+                    "at": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "The deadline the engine enforces: the run's own or, when earlier, its Delegate parent's current one; after the terminal, the one it ended under."
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Revision of the run's own deadline; a set must name it."
+                    },
+                    "serverNow": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "The server's wall clock when this answer was made."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "armed",
+                        "enforcing",
+                        "expired",
+                        "closed"
+                      ],
+                      "description": "Linear per run: armed while it is live and its deadline was neither reached nor claimed (the only state a set is accepted in); enforcing once its deadline won and the stop began; expired once the run's terminal followed its deadline; closed after any other terminal."
+                    },
+                    "stopGraceSec": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 30,
+                      "description": "Seconds after `at` by which every process inside the run's boundary is gone (see the capability's `boundary`). Physical limits outside it: a suspended host stops the run when it wakes; a task in uninterruptible kernel I/O (D state) dies once that I/O returns; on the marker boundary a process running as another user, one that cleared its environment after leaving the recorded tree, or (once the run ended normally) one whose environment cannot be read outside that tree, is not found; work handed to another service (a container engine, an already running tmux server, systemd-run) is outside the boundary."
+                    },
+                    "inheritedFrom": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Job id of the Delegate parent (or further ancestor) whose deadline is the effective one, or null."
+                    },
+                    "successorOf": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Job id of the predecessor whose deadline this continuation took at acceptance (it had none of its own, or an earlier live one capped it), or null."
+                    },
+                    "enforcement": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "outcome": {
+                              "type": "string",
+                              "enum": [
+                                "confirmed",
+                                "unresolved"
+                              ],
+                              "description": "confirmed: the warden proved the run's boundary empty and left. unresolved: it stopped trying without that proof (an unclassifiable process, or a member that would not die); `detail` names why."
+                            },
+                            "detail": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "description": "Why membership could not be established; null when confirmed."
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "detail"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The warden's final report on the run's processes; null while it has none."
+                    }
+                  },
+                  "required": [
+                    "at",
+                    "revision",
+                    "serverNow",
+                    "state",
+                    "stopGraceSec",
+                    "inheritedFrom",
+                    "successorOf",
+                    "enforcement"
+                  ],
+                  "additionalProperties": false,
+                  "description": "The run-deadline/1 deadline the job holds, read without any transition from its durable record: one the request set, or, for a reader that sends X-Claudexor-Capabilities: 1, one it inherited (a continuation of a run with a deadline, a Delegate child of one, or a job its deadline ended)."
+                }
+              },
+              "required": [
+                "jobId",
+                "runId",
+                "state"
+              ],
+              "additionalProperties": false,
+              "description": "Durable handle of the job a start request created, read without waiting for it."
+            }
+          },
+          "required": [
+            "status",
+            "claimId",
+            "storeId",
+            "operation",
+            "threadId",
+            "requestDigest",
+            "decidedAt",
+            "handle"
+          ],
+          "additionalProperties": false,
+          "description": "The claim's start was accepted; this is its retained job."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "turn_sealed"
+            },
+            "claimId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/claimId"
+            },
+            "storeId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/storeId"
+            },
+            "operation": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/operation"
+            },
+            "threadId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId"
+            },
+            "requestDigest": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/requestDigest"
+            },
+            "decidedAt": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/decidedAt"
+            },
+            "turnId": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The turn the claimed request recorded."
+            },
+            "sealedAt": {
+              "type": "string",
+              "minLength": 1,
+              "description": "When the store precluded the original command's admission."
+            }
+          },
+          "required": [
+            "status",
+            "claimId",
+            "storeId",
+            "operation",
+            "threadId",
+            "requestDigest",
+            "decidedAt",
+            "turnId",
+            "sealedAt"
+          ],
+          "additionalProperties": false,
+          "description": "The turn was accepted, but the original command was not and never will be. Does not decide distinct explicit retries."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "accepted_unretained"
+            },
+            "claimId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/claimId"
+            },
+            "storeId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/storeId"
+            },
+            "operation": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/operation"
+            },
+            "threadId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId"
+            },
+            "requestDigest": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/requestDigest"
+            },
+            "decidedAt": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/decidedAt"
+            },
+            "acceptedAs": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "job",
+                    "turn"
+                  ]
+                },
+                "id": {
+                  "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId/anyOf/0"
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "turnId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId/anyOf/0",
+              "description": "Non-empty identifier string."
+            }
+          },
+          "required": [
+            "status",
+            "claimId",
+            "storeId",
+            "operation",
+            "threadId",
+            "requestDigest",
+            "decidedAt",
+            "acceptedAs"
+          ],
+          "additionalProperties": false,
+          "description": "The claim's start was accepted and retention has removed that record since. A positive answer, never a refusal."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "accepted_unavailable"
+            },
+            "claimId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/claimId"
+            },
+            "storeId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/storeId"
+            },
+            "operation": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/operation"
+            },
+            "threadId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId"
+            },
+            "requestDigest": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/requestDigest"
+            },
+            "decidedAt": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/decidedAt"
+            },
+            "acceptedAs": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/2/properties/acceptedAs"
+            },
+            "turnId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId/anyOf/0",
+              "description": "Non-empty identifier string."
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "generation_unavailable",
+                "first_dispatch_unknown"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "claimId",
+            "storeId",
+            "operation",
+            "threadId",
+            "requestDigest",
+            "decidedAt",
+            "acceptedAs",
+            "reason"
+          ],
+          "additionalProperties": false,
+          "description": "Accepted, but this generation is not served or the original job cannot be established from retained history."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "refused"
+            },
+            "claimId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/claimId"
+            },
+            "storeId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/storeId"
+            },
+            "operation": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/operation"
+            },
+            "threadId": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/threadId"
+            },
+            "requestDigest": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/requestDigest"
+            },
+            "decidedAt": {
+              "$ref": "#/definitions/ControlStartClaimSettlement/anyOf/0/properties/decidedAt"
+            }
+          },
+          "required": [
+            "status",
+            "claimId",
+            "storeId",
+            "operation",
+            "threadId",
+            "requestDigest",
+            "decidedAt"
+          ],
+          "additionalProperties": false,
+          "description": "Final: this store never accepted a start carrying the claim and never will. Sent only after the decision is durable against power loss."
+        }
+      ],
+      "description": "The recorded decision of a start claim, sent after its power-loss barrier. Record availability may change; the decision does not."
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}
