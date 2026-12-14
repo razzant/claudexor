@@ -107,6 +107,8 @@ export interface BoundProjectRegistrationPort {
     id: string,
     binding: ControlProjectBinding,
     candidate?: string,
+    /** The probe's `folderState` opt-in: also answer each side's folder state. */
+    options?: { folderState?: boolean },
   ): ControlProjectRegistrationState;
   release(id: string, binding: ControlProjectBinding): ControlProjectReleaseReceipt;
 }

@@ -18,6 +18,7 @@ import {
 } from "@claudexor/core";
 import { redactSecrets } from "@claudexor/util";
 import { resolveCursorBin } from "./bin.js";
+import { cursorWindowsHomeEnv } from "./profile.js";
 
 export type CursorApiSmokeResult = { ok: boolean; detail: string };
 
@@ -135,6 +136,9 @@ export async function smokeIsolatedApiKey(
       ...providerScrubEnv(),
       HOME: home,
       XDG_CONFIG_HOME: join(home, ".config"),
+      // Windows keeps Cursor's user state by these folders, as a scoped run does;
+      // LOCALAPPDATA stays, since it holds the installed program the smoke runs.
+      ...cursorWindowsHomeEnv(home),
       CURSOR_API_KEY: key,
     };
     const r = await (options.runCapture ?? runCapture)(
@@ -162,9 +166,10 @@ export async function smokeIsolatedApiKey(
       detail: `isolated cursor-agent API-key smoke failed (exit ${r.code ?? "signal"}): ${redactSecrets(text).trim().split("\n").slice(-3).join(" ").slice(0, 500)}`,
     };
   } catch (err) {
+    const reason = err instanceof Error ? err.message.split("\n")[0]! : String(err);
     return {
       ok: false,
-      detail: `isolated cursor-agent API-key smoke failed (${err instanceof Error ? err.message.split("\n")[0] : String(err)})`,
+      detail: `isolated cursor-agent API-key smoke failed (${redactSecrets(reason)})`,
     };
   } finally {
     await (options.cleanupBase ?? cleanupCursorSmokeBase)(base);

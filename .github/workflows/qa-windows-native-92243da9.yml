@@ -1,0 +1,462 @@
+name: QA Windows native + Ubuntu precommit (tree 92243da9)
+
+# One disposable push: the candidate and this workflow share one commit.
+# The workflow never enters the product tree tested by either job.
+"on":
+  push:
+    branches: ["qa/windows-native-92243da9"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-windows-native-92243da9
+  cancel-in-progress: false
+
+env:
+  QA_BRANCH: qa/windows-native-92243da9
+  QA_WORKFLOW_FILE: .github/workflows/qa-windows-native-92243da9.yml
+  QA_PRODUCT_TREE: 92243da9e68198e01fbcdfced291cbaeedfe5b83
+  QA_BASE: 6451beb732ad8e4286d4949fa04a448336ae2799
+  TURBO_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  ubuntu-precommit:
+    name: Ubuntu precommit (Node 24.24.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      QA_RUNNER_OS: Linux
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - &prepare_product
+        name: Verify transport and stage the product without the QA workflow
+        id: product
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == "$QA_RUNNER_OS" ]]
+          [[ "$GITHUB_SERVER_URL" == https://github.com && "$GITHUB_REPOSITORY" == razzant/claudexor ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/$QA_BRANCH" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$QA_BASE" =~ ^[0-9a-f]{40}$ && "$QA_PRODUCT_TREE" =~ ^[0-9a-f]{40}$ ]]
+
+          workspace="$GITHUB_WORKSPACE"
+          evidence="$RUNNER_TEMP/qa-windows-native"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            workspace="$(cygpath -u "$GITHUB_WORKSPACE")"
+            evidence="$(cygpath -u "$RUNNER_TEMP")/qa-windows-native"
+          fi
+          [[ "$PWD" -ef "$workspace" && -d .git && ! -L .git ]]
+          [[ "$(git rev-parse --show-prefix)" == "" ]]
+          [[ "$(git remote get-url origin)" == https://github.com/razzant/claudexor ]]
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse --verify "refs/remotes/origin/$QA_BRANCH")" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 "$GITHUB_SHA")" == "$GITHUB_SHA $QA_BASE" ]]
+          [[ "$(git diff --no-renames --name-status "$QA_BASE" "$GITHUB_SHA" -- "$QA_WORKFLOW_FILE")" == $'A\t'"$QA_WORKFLOW_FILE" ]]
+          initial_status="$(git status --porcelain=v1 --untracked-files=all --ignored)"
+          [[ -z "$initial_status" ]]
+          [[ "$(git write-tree)" == "$(git rev-parse "$GITHUB_SHA^{tree}")" ]]
+
+          git switch --quiet --detach "$GITHUB_SHA"
+          git rm -- "$QA_WORKFLOW_FILE"
+          [[ "$(git write-tree)" == "$QA_PRODUCT_TREE" ]]
+          git reset --soft "$QA_BASE"
+          [[ "$(git rev-parse HEAD)" == "$QA_BASE" ]]
+          [[ ! -e "$QA_WORKFLOW_FILE" && ! -L "$QA_WORKFLOW_FILE" ]]
+
+          mkdir -p "$evidence"
+          printf 'qa_commit %s\nhead %s\nproduct_tree %s\n' \
+            "$GITHUB_SHA" "$QA_BASE" "$QA_PRODUCT_TREE" > "$evidence/identity.txt"
+          cat "$evidence/identity.txt"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        id: node
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+
+      - &verify_product
+        name: Verify the staged tree and on-disk product bytes
+        if: ${{ !cancelled() && steps.product.outcome == 'success' && steps.node.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
+
+          const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
+          const { QA_BASE, QA_PRODUCT_TREE, QA_WORKFLOW_FILE } = process.env;
+          if (git('rev-parse', 'HEAD').trim() !== QA_BASE ||
+              git('write-tree').trim() !== QA_PRODUCT_TREE ||
+              lstatSync(QA_WORKFLOW_FILE, { throwIfNoEntry: false }) ||
+              git('ls-files', '--others', '--exclude-standard', '-z')) {
+            throw new Error('Unexpected HEAD, index, workflow file, or untracked product files');
+          }
+
+          const entries = git('ls-tree', '-r', '-z', QA_PRODUCT_TREE).split('\0').filter(Boolean);
+          for (const entry of entries) {
+            const tab = entry.indexOf('\t');
+            const [mode, type, oid] = entry.slice(0, tab).split(' ');
+            const path = entry.slice(tab + 1);
+            const stat = lstatSync(path);
+            let bytes;
+            if (type === 'blob' && mode === '120000' && stat.isSymbolicLink()) {
+              bytes = readlinkSync(path, { encoding: 'buffer' });
+            } else if (type === 'blob' && ['100644', '100755'].includes(mode) && stat.isFile()) {
+              if (process.platform !== 'win32' && Boolean(stat.mode & 0o100) !== (mode === '100755')) {
+                throw new Error(`Unexpected executable bit: ${path}`);
+              }
+              bytes = readFileSync(path);
+            } else {
+              throw new Error(`Unexpected on-disk type: ${path}`);
+            }
+            const actual = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+            if (actual !== oid) throw new Error(`Product bytes differ: ${path}`);
+          }
+          console.log(`Verified ${entries.length} product paths at ${QA_PRODUCT_TREE}`);
+          JS
+
+      - name: Provision pinned Betterleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --is-shallow-repository)" == false ]]
+          node scripts/provision-betterleaks.mjs --dest "$RUNNER_TEMP/betterleaks/betterleaks"
+          printf 'CLAUDEXOR_BETTERLEAKS_PATH=%s\n' "$RUNNER_TEMP/betterleaks/betterleaks" >> "$GITHUB_ENV"
+
+      - name: Publication scan before dependencies
+        run: node scripts/publication-scan.mjs --repo . --range "$QA_BASE..$GITHUB_SHA" --tree "$QA_PRODUCT_TREE"
+
+      # Use package.json's packageManager, exactly as ci.yml does.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Check versions and install frozen dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(node --version)" == v24.24.0 ]]
+          [[ "pnpm@$(pnpm --version)" == "$(node -p 'require("./package.json").packageManager')" ]]
+          pnpm install --frozen-lockfile
+
+      - name: Run the contributor precommit gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The history-based concept gate reads HEAD, not the staged Bible.
+          git diff --quiet --no-ext-diff "$QA_BASE" "$QA_PRODUCT_TREE" -- CLAUDEXOR_BIBLE.md
+          pnpm release:verify:node
+
+      - *verify_product
+
+  cases:
+    name: Windows cases (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            node: "24.15.0"
+          - os: windows-latest
+            node: "24.24.0"
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      QA_RUNNER_OS: Windows
+      QA_NODE_VERSION: ${{ matrix.node }}
+      # The selected cases use no ConPTY helper, so the build needs no MSVC.
+      CLAUDEXOR_SKIP_WIN32_CONPTY_BUILD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+
+      - *prepare_product
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        id: node
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+
+      - *verify_product
+
+      - name: Check tool versions
+        run: |
+          $node = (& node --version).Trim()
+          if ($node -ne "v$env:QA_NODE_VERSION") { throw "node is $node, expected v$env:QA_NODE_VERSION" }
+          $pinned = ((Get-Content -Raw package.json | ConvertFrom-Json).packageManager -replace '^pnpm@', '') -replace '\+.*$', ''
+          $pnpm = (& pnpm --version).Trim()
+          if ($pnpm -ne $pinned) { throw "pnpm is $pnpm, expected $pinned" }
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        id: build
+        run: pnpm build
+
+      - name: Write the case runner
+        id: runner
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'qa-windows-native'
+          @'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { resolve } from 'node:path';
+          const [json, contract, summary] = process.argv.slice(2);
+          const need = JSON.parse(readFileSync(contract, 'utf8'));
+          const issues = [];
+          const rows = [];
+          const demanded = new Map(Object.entries(need.expected).map(([file, count]) => [key(file), {file, count}]));
+          function key(file) { return resolve(file).toLowerCase(); }
+          function equalSet(a, b) {
+            return a.length === b.length && new Set(a).size === a.length && a.every(x => b.includes(x));
+          }
+          try {
+            const report = JSON.parse(readFileSync(json, 'utf8'));
+            if (report.success !== true || report.numFailedTestSuites !== 0 || report.numFailedTests !== 0) issues.push('Vitest JSON reports failure');
+            const seen = new Set();
+            let total = 0, passes = 0, skips = 0;
+            for (const entry of report.testResults) {
+              const id = key(entry.name);
+              if (!demanded.has(id) || seen.has(id)) {
+                issues.push(`unexpected or duplicate suite ${entry.name}`);
+                continue;
+              }
+              seen.add(id);
+              const {file, count} = demanded.get(id);
+              const cases = entry.assertionResults;
+              if (!Array.isArray(cases) || entry.status !== 'passed' || entry.message) issues.push(`${file}: suite did not pass: ${entry.message}`);
+              if (!Array.isArray(cases)) continue;
+              const names = cases.map(c => c.fullName);
+              if (new Set(names).size !== names.length || cases.some(c =>
+                  !c.fullName || !c.title || !['passed', 'skipped'].includes(c.status) ||
+                  !Array.isArray(c.failureMessages) || c.failureMessages.length)) issues.push(`${file}: duplicate, malformed, failed or unfinished case`);
+              const passed = cases.filter(c => c.status === 'passed').map(c => c.title);
+              const skipped = cases.filter(c => c.status === 'skipped').map(c => c.title);
+              total += cases.length;
+              passes += passed.length;
+              skips += skipped.length;
+              if (passed.length !== count) issues.push(`${file}: ${passed.length} passed, expected ${count}`);
+              if (need.only.length) {
+                // Regex selection operates on fullName. Prove it ran exactly the
+                // expected CASE titles (not all children of a matched suite).
+                if (!equalSet(passed, need.only) || skipped.some(t => need.only.includes(t))) {
+                  issues.push(`${file}: selected case titles differ: ${JSON.stringify(passed)}`);
+                }
+              } else if (!equalSet(skipped, need.skips[file] ?? [])) {
+                issues.push(`${file}: skip set differs: ${JSON.stringify(skipped)}`);
+              }
+              rows.push(`| ${file} | ${passed.length} | ${skipped.length} | ${need.only.length ? 'exact filtered case titles' : skipped.join('; ')} |`);
+            }
+            for (const [id, {file}] of demanded) if (!seen.has(id)) issues.push(`missing suite ${file}`);
+            if (report.numTotalTests !== total || report.numPassedTests !== passes || report.numPendingTests !== skips || report.numTodoTests !== 0) issues.push('JSON totals disagree with case entries');
+          } catch (e) {
+            issues.push(`could not validate JSON: ${e.message}`);
+          }
+          const output = [`### ${need.label}`, '', '| file | passed | skipped | notes |',
+                          '| --- | ---: | ---: | --- |', ...rows, ...issues.map(x => `- ${x}`)].join('\n') + '\n';
+          writeFileSync(summary, output);
+          if (issues.length) process.exitCode = 1;
+          '@ | Set-Content -Encoding utf8 (Join-Path $dir 'validate-report.mjs')
+          @'
+          param(
+            [Parameter(Mandatory)][string]$Label,
+            [Parameter(Mandatory)][hashtable]$Expected,
+            [hashtable]$Skips = @{},
+            [string[]]$Only = @()
+          )
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($Only.Count -and $Expected.Count -ne 1) { throw 'Only requires one test file' }
+          $root = Join-Path $env:RUNNER_TEMP 'qa-windows-native'
+          $dir = Join-Path $root $Label
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $json = Join-Path $dir 'report.json'
+          $junit = Join-Path $dir 'junit.xml'
+          $argv = @('node_modules/vitest/vitest.mjs', 'run') + @($Expected.Keys) + @(
+            '--maxWorkers=1', '--retry=0', '--reporter=default', '--reporter=json',
+            '--reporter=junit', "--outputFile.json=$json", "--outputFile.junit=$junit")
+          if ($Only.Count) {
+            $pattern = ($Only | ForEach-Object { [regex]::Escape($_).Replace('\ ', ' ').Replace('\#', '#') }) -join '|'
+            $argv += @('-t', "(?:^| )(?:$pattern)$")
+          }
+          @{ label = $Label; expected = $Expected; skips = $Skips; only = @($Only) } |
+            ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $dir 'contract.json')
+          $head = & git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:QA_BASE) { throw 'Unexpected QA checkout HEAD' }
+          $tree = & git write-tree
+          if ($LASTEXITCODE -ne 0 -or $tree -cne $env:QA_PRODUCT_TREE) { throw 'Unexpected QA product index' }
+          @{ argv = $argv; node = (& node --version); pnpm = (& pnpm --version);
+             os = [System.Environment]::OSVersion.VersionString; image = "$env:ImageOS $env:ImageVersion";
+             qa_commit = $env:GITHUB_SHA; head = $head; product_tree = $tree } |
+            ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $dir 'runtime.json')
+          # The worker is ephemeral. The selected tests use only local fixtures;
+          # give each process its own initially empty user folders as well.
+          $old = @{}
+          try {
+            foreach ($name in @('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'LANG')) {
+              $old[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            }
+            foreach ($key in @('home', 'roaming', 'local', 'tmp')) {
+              New-Item -ItemType Directory -Path (Join-Path $dir $key) | Out-Null
+            }
+            $env:HOME = $env:USERPROFILE = Join-Path $dir 'home'
+            $env:APPDATA = Join-Path $dir 'roaming'
+            $env:LOCALAPPDATA = Join-Path $dir 'local'
+            $env:TEMP = $env:TMP = Join-Path $dir 'tmp'
+            $env:LANG = 'C'
+            & node @argv 1> (Join-Path $dir 'stdout.txt') 2> (Join-Path $dir 'stderr.txt')
+            $exit = $LASTEXITCODE
+          } finally {
+            foreach ($name in $old.Keys) { [Environment]::SetEnvironmentVariable($name, $old[$name], 'Process') }
+          }
+          "$exit" | Set-Content -Encoding ascii (Join-Path $dir 'exit.txt')
+          $summary = Join-Path $dir 'summary.md'
+          & node (Join-Path $root 'validate-report.mjs') $json (Join-Path $dir 'contract.json') $summary
+          $validation = $LASTEXITCODE
+          if (Test-Path -LiteralPath $summary) {
+            Get-Content -LiteralPath $summary | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+          if ($exit -ne 0 -or $validation -ne 0 -or -not (Test-Path -LiteralPath $junit -PathType Leaf)) {
+            throw "[$Label] Vitest exit $exit; coverage validator exit $validation; see evidence."
+          }
+          '@ | Set-Content -Encoding utf8 (Join-Path $dir 'run-cases.ps1')
+
+      - name: Native Cursor, installer command, held npm handle
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.runner.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'qa-windows-native\run-cases.ps1') -Label native -Expected @{
+            'packages/harness-cursor/src/win32-launch.test.ts' = 8
+            'packages/cli/src/harness-program-command-win32.test.ts' = 1
+            'packages/cli/src/harness-npm-conversion-win32.test.ts' = 4
+          }
+
+      - name: Stopped CLI root, authority and registration store, HTTP and routes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.runner.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          $skips = @{'packages/daemon/src/root-authority-floor.test.ts' = @(
+            'refuses a marker that is a link, through the barrier reader'
+            'tells an unreadable parent of a missing root from real absence'
+            "passes the barrier reader's permission refusal through without a path"
+          )}
+          & (Join-Path $env:RUNNER_TEMP 'qa-windows-native\run-cases.ps1') -Label store -Skips $skips -Expected @{
+            'packages/cli/src/daemon-floor-stopped-root.test.ts' = 1
+            'packages/cli/src/daemon-floor-command.test.ts' = 4
+            'packages/daemon/src/root-authority-floor.test.ts' = 7
+            'packages/daemon/src/store/project-registration-release.test.ts' = 17
+            'packages/cli/src/project-registration-http.test.ts' = 3
+            'packages/control-api/src/project-registration-routes.test.ts' = 7
+          }
+
+      - name: Portable launcher, scoped environment and conversion evidence
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.runner.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          $skips = @{
+            'packages/core/src/package-launch.test.ts' = @('keeps POSIX environment names exact: `Path` is not the search path there')
+            'packages/cli/src/harness-npm-conversion.test.ts' = @("does not retry a POSIX copy's EPERM")
+          }
+          & (Join-Path $env:RUNNER_TEMP 'qa-windows-native\run-cases.ps1') -Label portable -Skips $skips -Expected @{
+            'packages/core/src/package-launch.test.ts' = 16
+            'packages/core/src/program-version.test.ts' = 23
+            'packages/harness-cursor/src/windows-scoped-env.test.ts' = 11
+            'packages/cli/src/harness-npm-conversion.test.ts' = 49
+          }
+
+      - name: Cursor login capability, no login or vendor spawn
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.runner.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          $only = @(
+            "gives the login spec and setup capability the package's own refusal"
+            'logs in through the build CLAUDEXOR_CURSOR_BIN names, as its own interpreter and entry'
+            'masks a credential-shaped folder name in login diagnostics and keeps their cause'
+          )
+          & (Join-Path $env:RUNNER_TEMP 'qa-windows-native\run-cases.ps1') -Label login -Only $only -Expected @{
+            'packages/cli/src/native-login.test.ts' = 3
+          }
+
+      - name: Cursor missing-program diagnostics (injected resolver)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.runner.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          $only = @(
+            "tells the resolver's reason after the missing-version text, in the check and the reasons"
+            "tells discovery the same reason, from the adapter's own resolver account"
+            'masks a credential-shaped token in that reason for doctor and discovery, keeping its cause'
+          )
+          & (Join-Path $env:RUNNER_TEMP 'qa-windows-native\run-cases.ps1') -Label diagnostics -Only $only -Expected @{
+            'packages/harness-cursor/src/child-update-control.test.ts' = 3
+          }
+
+      - name: Maintenance PATH and missing-program status (injected commands)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.runner.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          $only = @(
+            'starts a Windows installer with the system folders first and keeps probes and evidence on the inherited order (#680)'
+            'gives every Windows maintenance child one PATH with the system folders first (#680)'
+            'lets Windows launch an unclassified installer and reports its actual result (null)'
+            'lets Windows launch an unclassified installer and reports its actual result (ENOENT)'
+            'lets Windows launch an unclassified installer and reports its actual result (EACCES)'
+            "reads Windows Cursor's newest build from Cursor's Windows installer, whole"
+            'reads a Windows override in any spelling for inspection and the install runtime (#667)'
+          )
+          & (Join-Path $env:RUNNER_TEMP 'qa-windows-native\run-cases.ps1') -Label maintenance -Only $only -Expected @{
+            'packages/cli/src/harness-program-platforms.test.ts' = 7
+          }
+
+      - name: Queued-job stream case, six separate runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.runner.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          $runner = Join-Path $env:RUNNER_TEMP 'qa-windows-native\run-cases.ps1'
+          $failures = @()
+          foreach ($i in 1..6) {
+            try {
+              & $runner -Label "queued-stream-$i" -Expected @{'packages/cli/src/sql-store-routes.test.ts' = 1} `
+                -Only "binds a queued job's stream through its committed run start instead of polling status"
+            } catch {
+              $failures += "run ${i}: $($_.Exception.Message)"
+            }
+          }
+          "Queued-job stream case: $(6 - $failures.Count) of 6 runs passed." |
+            Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          if ($failures.Count) { throw ($failures -join "`n") }
+
+      - *verify_product
+
+      - name: Upload the evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-windows-native-92243da9-${{ matrix.os }}-node${{ matrix.node }}
+          # No profile trees, temp files, arbitrary paths produced by tests or full stdout dumps.
+          path: |
+            ${{ runner.temp }}/qa-windows-native/identity.txt
+            ${{ runner.temp }}/qa-windows-native/*/report.json
+            ${{ runner.temp }}/qa-windows-native/*/junit.xml
+            ${{ runner.temp }}/qa-windows-native/*/summary.md
+            ${{ runner.temp }}/qa-windows-native/*/runtime.json
+            ${{ runner.temp }}/qa-windows-native/*/contract.json
+            ${{ runner.temp }}/qa-windows-native/*/exit.txt
+          if-no-files-found: error
+          retention-days: 14

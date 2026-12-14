@@ -24,7 +24,6 @@ import {
   abortSignalFromSpec,
   HarnessUnavailableError,
   promptWithInstructions,
-  providerScrubEnv,
   runCliHarness as runCliHarnessDefault,
 } from "@claudexor/core";
 import { resolveSecret } from "@claudexor/secrets";
@@ -45,7 +44,10 @@ import { coordinatedCursorNativeAuth, cursorFileStoreEnv } from "./status-cache.
 import type { CursorStatusRead } from "./status-cache.js";
 export { clearCursorStatusCache } from "./status-cache.js";
 import {
+  cursorBaseEnv,
   cursorChildHome,
+  cursorNativeEnv,
+  cursorScopedHome,
   probeCursorCredentialAccount,
   probeCursorCredentialProfile,
   resolveCursorRunRoute,
@@ -55,7 +57,7 @@ import {
 export { canonicalCursorProfileHome, cursorProfilePathEnv } from "./profile.js";
 export { readCursorDashboard, CursorDashboardError } from "./quota.js";
 import { prepareCursorMcpInjection } from "./mcp-config.js";
-import { CURSOR_VERSION_UNAVAILABLE, detectCursorVersion, resolveCursorBin } from "./bin.js";
+import { cursorVersionUnavailable, detectCursorVersion, resolveCursorBin } from "./bin.js";
 export { resolveCursorBin } from "./bin.js";
 import {
   smokeIsolatedApiKey,
@@ -143,6 +145,8 @@ function cursorApiKey(env?: Record<string, string | null | undefined>): string |
 
 type CursorRuntimeDeps = CursorApiSmokeDeps & {
   detectVersion: typeof detectCursorVersion;
+  /** The resolver's account of an unanswered version probe; default `cursorLaunchAdvisory`. */
+  launchAdvisory?: () => string | null;
   nativeAuthOk: CursorStatusRead;
   cursorApiKey: typeof cursorApiKey;
   listCursorModels: CursorModelLister;
@@ -150,14 +154,6 @@ type CursorRuntimeDeps = CursorApiSmokeDeps & {
   /** INV-146: profile secrets are resolved transiently, never logged. */
   resolveProfileSecret: (ref: string) => string | null;
 };
-
-function cursorBaseEnv(env?: EnvMap): EnvMap {
-  return { ...(env ?? {}), ...providerScrubEnv() };
-}
-
-function cursorNativeEnv(env?: EnvMap): EnvMap {
-  return { ...cursorBaseEnv(env), CURSOR_API_KEY: null };
-}
 
 async function resolveCursorAuthRoute(
   deps: CursorRuntimeDeps,
@@ -176,7 +172,7 @@ async function resolveCursorAuthRoute(
   scopedHome: boolean;
 }> {
   const env = cursorBaseEnv(input.env);
-  const scopedHome = Boolean(input.env?.["HOME"]);
+  const scopedHome = cursorScopedHome(input.env) !== null;
   const authPreference = input.authPreference ?? "auto";
   const key = authPreference === "subscription" ? null : deps.cursorApiKey(input.env);
   // D-U3: a native session is probed ONLY in an env that explicitly selects
@@ -228,6 +224,7 @@ export function createCursorAdapter(deps: Partial<CursorRuntimeDeps> = {}): Harn
   const doctorForAccounts = (spec: DoctorSpec) =>
     probeCursorDoctorForAccounts(spec, {
       detectVersion: runtime.detectVersion,
+      launchAdvisory: runtime.launchAdvisory,
       nativeAuthOk: runtime.nativeAuthOk,
       cursorApiKey: runtime.cursorApiKey,
       smokeApiKey: (key, fresh) => smokeCursorApiKey(runtime, key, fresh),
@@ -260,9 +257,9 @@ export function createCursorAdapter(deps: Partial<CursorRuntimeDeps> = {}): Harn
 
     async discover(): Promise<HarnessManifest> {
       const version = await runtime.detectVersion();
-      if (version === null) {
-        throw new HarnessUnavailableError(CURSOR_VERSION_UNAVAILABLE);
-      }
+      // As doctor does: the resolver's own reason follows the missing answer.
+      if (version === null)
+        throw new HarnessUnavailableError(cursorVersionUnavailable(runtime.launchAdvisory));
       // D-U3: there is no default native session to detect (the host Keychain
       // is never probed); manifest source availability reads the key only.
       // Account rows prove their native sessions through their own profile
@@ -445,7 +442,7 @@ async function* runCursor(
   // Typed disclosures for content the reconcile deliberately preserved
   // (unreadable, quarantined, or orphaned lanes); the detail names the case.
   for (const detail of injection.disclosures) {
-    const payload = { code: "cursor_mcp_config_disclosure", detail };
+    const payload = { code: "cursor_mcp_config_disclosure", detail: redactSecrets(detail) };
     yield { type: "message", session_id: spec.session_id, ts: nowIso(), payload };
   }
   if (injection.approved) args.push("--approve-mcps");

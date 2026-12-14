@@ -15,8 +15,15 @@ import {
   type StatOptions,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { ControlProblem, type SelectedHarnessProgram } from "@claudexor/schema";
+import { redactSecrets } from "@claudexor/util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runHarnessUpdate } from "./harness-maintenance.js";
+import { runHarnessUpdate, type MaintenanceOptions } from "./harness-maintenance.js";
+import {
+  recoveryRefusalAdvice,
+  renameRefusalProblem,
+  type WindowsRenameRefusal,
+} from "./harness-npm-conversion.js";
 import { executable, result, vendorFixture } from "./test-support/vendor-program-fixture.js";
 
 type HideHandle = ReturnType<typeof import("@claudexor/core").hideProgramPaths>;
@@ -114,7 +121,14 @@ const image = (path: string) => {
 /** Exercise the real maintenance receipt; the installer and version probes are scripted. */
 function conversionFixture(platform: "win32" | "darwin" = "win32", installerExit = 0) {
   const w = vendorFixture();
-  const versions = { old: "1.0.0", afterInstaller: "1.0.0" };
+  // The old copy's answer; afterRefusal, when set, is its answer once a hide was refused.
+  const versions = {
+    old: "1.0.0",
+    afterInstaller: "1.0.0",
+    afterRefusal: undefined as string | undefined,
+    // The vendor copy's answer, which its own exact-version command changes.
+    replacement: "2.0.0",
+  };
   w.program.versionScheme = "semver";
   roots.push(w.home);
   const windows = platform === "win32";
@@ -159,12 +173,24 @@ function conversionFixture(platform: "win32" | "darwin" = "win32", installerExit
     if (args[0] === "--version") {
       const old = bin === entry || bin === launcher;
       faults.log.push(old ? "probe old" : "probe new");
-      const ordinary = faults.log.includes("install") ? versions.afterInstaller : versions.old;
-      return result(old ? ordinary : "2.0.0");
+      const refused = faults.log.some((event) => event.startsWith("rename refused"));
+      const ordinary =
+        refused && versions.afterRefusal !== undefined
+          ? versions.afterRefusal
+          : faults.log.includes("install")
+            ? versions.afterInstaller
+            : versions.old;
+      return result(old ? ordinary : versions.replacement);
     }
     if (args[0] === "query") {
       faults.log.push("probe registry");
       return result("", 1);
+    }
+    if (args[0] === "update") {
+      // The vendor copy's exact-version command, `update --version <version>`.
+      faults.log.push("exact");
+      versions.replacement = args.at(-1)!;
+      return result(`Updated to ${versions.replacement}`);
     }
     faults.log.push("install");
     if (windows) image(installed);
@@ -173,13 +199,15 @@ function conversionFixture(platform: "win32" | "darwin" = "win32", installerExit
   }) as typeof spawnSync;
   faults.packageRoot = pkg;
   return {
+    home: w.home,
     pkg,
     entry,
     launcher,
     installed,
     versions,
     hidden: `${pkg}.claudexor-converted`,
-    update: () => runHarnessUpdate(w.program.id, undefined, w.options),
+    update: (version?: string, extra: Partial<MaintenanceOptions> = {}) =>
+      runHarnessUpdate(w.program.id, version, { ...w.options, ...extra }),
   };
 }
 
@@ -316,18 +344,216 @@ describe("Windows npm conversion hide refusals", () => {
     faults.refusals = ["EPERM", ...Array<string>(64).fill("EACCES")];
     const time = virtualTime();
     const receipt = await copy.update();
+    const attempts = renames().length;
     expect(receipt).toMatchObject({
       ok: false,
-      problem: { code: "EPERM", message: expect.stringContaining("synthetic refusal, rename") },
-      after: { path: copy.entry, version: "1.0.0" },
+      exitCode: 0,
+      problem: { code: "EPERM", requiredActions: ["retry_update"] },
+      after: { path: copy.entry, realPath: copy.entry, version: "1.0.0" },
     });
-    expect(renames().length).toBeGreaterThan(1);
+    // The failed move, not the installer, is the problem; its first error stays exact.
+    expect(receipt.problem?.context).toEqual({
+      windowsRenameRefusal: { path: copy.pkg, dest: copy.hidden, attempts, elapsedMs: 2_000 },
+    });
+    expect(receipt.problem?.message).toBe(
+      `Npm conversion could not move the old npm package aside: EPERM: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${attempts} attempts within 2000 ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Run the same Update again when nothing is using it.`,
+    );
+    expect(attempts).toBeGreaterThan(1);
     expect(faults.refusals.length).toBeGreaterThan(0);
     expect(time.elapsed()).toBe(2_000);
     expectRetryReceipt(receipt.limitations, "EPERM", 2_000);
     expectNoRetrySpawns();
     expectOldCopy(copy);
   });
+
+  it.each([
+    { version: undefined, retry: "Run the same Update again" },
+    { version: "2.0.0", retry: "Request 2.0.0 again" },
+  ])(
+    "keeps an exhausted refusal as the problem beside a failed installer ($retry)",
+    async ({ version, retry }) => {
+      const copy = conversionFixture("win32", 17);
+      faults.refusals = Array<string>(64).fill("EBUSY");
+      virtualTime();
+      const receipt = await copy.update(version);
+      expect(receipt).toMatchObject({
+        ok: false,
+        exitCode: 17,
+        target: version ? { kind: "version", version } : { kind: "latest", version: null },
+        problem: {
+          code: "EBUSY",
+          requiredActions: ["retry_update"],
+          context: { windowsRenameRefusal: { path: copy.pkg, dest: copy.hidden } },
+        },
+        after: { path: copy.entry, version: "1.0.0" },
+      });
+      expect(receipt.problem?.message).toMatch(
+        /^Npm conversion could not move the old npm package aside: EBUSY: synthetic refusal, rename /,
+      );
+      expect(receipt.problem?.message.endsWith(`${retry} when nothing is using it.`)).toBe(true);
+      // The installer's exit stays recorded as its own fact, apart from the move.
+      expect(receipt.limitations).toContain("The installer exited 17: Installed vendor copy");
+      expect(receipt.problem?.message).not.toContain("exited 17");
+      expect(receipt.limitations.join(" ")).not.toContain("npm copy conversion failed");
+      expectNoRetrySpawns();
+      expectOldCopy(copy);
+    },
+  );
+
+  it("keeps both commands' outcomes when the exact version follows a failed installer", async () => {
+    const copy = conversionFixture("win32", 17);
+    faults.refusals = Array<string>(64).fill("EBUSY");
+    virtualTime();
+    const receipt = await copy.update("2.1.0");
+    const attempts = renames().length;
+    // exitCode is the last command's: the exact version succeeded after the failed installer.
+    expect(receipt).toMatchObject({
+      ok: false,
+      exitCode: 0,
+      target: { kind: "version", version: "2.1.0" },
+      problem: {
+        code: "EBUSY",
+        requiredActions: ["retry_update"],
+        context: {
+          windowsRenameRefusal: { path: copy.pkg, dest: copy.hidden, attempts, elapsedMs: 2_000 },
+        },
+      },
+      after: { path: copy.entry, version: "1.0.0" },
+    });
+    expect(receipt.commands.map((command) => command.args)).toEqual([
+      [],
+      ["update", "--version", "2.1.0"],
+    ]);
+    expect(receipt.problem?.message).toBe(
+      `Npm conversion could not move the old npm package aside: EBUSY: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${attempts} attempts within 2000 ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Request 2.1.0 again when nothing is using it.`,
+    );
+    // The installer's exit stays in the limitations, once as the exit and once beside the move.
+    expect(receipt.limitations).toContain("Vendor installer exit status: 17.");
+    expect(receipt.limitations).toContain("The installer exited 17: Installed vendor copy");
+    expect(receipt.limitations.join(" ")).not.toContain("npm copy conversion failed");
+    // One installer call and one exact-version command; nothing repeats either.
+    expect(faults.log.filter((event) => event === "exact")).toHaveLength(1);
+    expectRetryReceipt(receipt.limitations, "EBUSY", 2_000);
+    expectNoRetrySpawns();
+    expectOldCopy(copy);
+  });
+
+  it.each([
+    {
+      answer: "",
+      facts: "is still selected but did not answer --version.",
+    },
+    {
+      answer: "1.1.0",
+      facts: "is still selected but now reports 1.1.0; just before the move it reported 1.0.0.",
+    },
+  ])(
+    "offers no repeat when the old copy's final answer is '$answer'",
+    async ({ answer, facts }) => {
+      const copy = conversionFixture();
+      copy.versions.afterRefusal = answer;
+      faults.refusals = Array<string>(64).fill("EPERM");
+      virtualTime();
+      const receipt = await copy.update();
+      expect(receipt).toMatchObject({
+        ok: false,
+        problem: { code: "EPERM", requiredActions: [] },
+        after: { path: copy.entry, realPath: copy.entry, version: answer || null },
+      });
+      expect(receipt.problem?.message).toBe(
+        `Npm conversion could not move the old npm package aside: EPERM: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${renames().length} attempts within 2000 ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) ${facts}`,
+      );
+      expectRetryReceipt(receipt.limitations, "EPERM", 2_000);
+      expectOldCopy(copy);
+    },
+  );
+
+  it("advises after an interrupted conversion's recovery is refused for the whole window", async () => {
+    const copy = conversionFixture();
+    // The killed conversion left the package at its sibling beside a working vendor copy.
+    cpSync(copy.pkg, copy.hidden, { recursive: true });
+    rmSync(copy.pkg, { recursive: true });
+    image(copy.installed);
+    faults.refusals = Array<string>(64).fill("EPERM");
+    virtualTime();
+    const receipt = await copy.update(undefined, { installOnly: true });
+    expect(receipt).toMatchObject({
+      ok: true,
+      problem: null,
+      after: { path: copy.entry, version: "1.0.0" },
+    });
+    expect(receipt.limitations).toContain(
+      `Npm conversion recovery could not move ${copy.pkg} aside: Windows refused all ${renames().length} attempts within 2000 ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Run Update when nothing is using it.`,
+    );
+    // The recovery's own first error stays recorded before the advice.
+    expect(receipt.limitations).toContainEqual(
+      expect.stringMatching(/^Npm conversion recovery at .*: EPERM: synthetic refusal, rename /),
+    );
+    expect(faults.log).not.toContain("install");
+    expectOldCopy(copy);
+  });
+
+  it("gives no recovery advice when the restored copy no longer answers", async () => {
+    const copy = conversionFixture();
+    cpSync(copy.pkg, copy.hidden, { recursive: true });
+    rmSync(copy.pkg, { recursive: true });
+    image(copy.installed);
+    copy.versions.afterRefusal = "";
+    faults.refusals = Array<string>(64).fill("EPERM");
+    virtualTime();
+    const receipt = await copy.update(undefined, { installOnly: true });
+    expect(receipt).toMatchObject({
+      ok: false,
+      problem: { code: "program_verification_failed" },
+      after: { path: copy.entry, version: null },
+    });
+    expect(receipt.limitations.join(" ")).not.toContain("Npm conversion recovery could not move");
+    expect(receipt.limitations).toContainEqual(
+      expect.stringMatching(/^Npm conversion recovery at .*: EPERM: synthetic refusal, rename /),
+    );
+    expectOldCopy(copy);
+  });
+
+  it.each([false, true])(
+    "settles Install of a restored copy that does not answer and frees the lock (selection gone: %s)",
+    async (gone) => {
+      const copy = conversionFixture();
+      // A killed conversion left the package at its sibling and no vendor copy: nothing is
+      // selected until recovery restores the package, which then does not answer.
+      cpSync(copy.pkg, copy.hidden, { recursive: true });
+      rmSync(copy.pkg, { recursive: true });
+      copy.versions.old = "";
+      const receipt = await copy.update(undefined, {
+        installOnly: true,
+        lock: true,
+        credentialProfiles: [],
+        // Stands in for a removal after Install chose to verify the selection, before settlement.
+        planProfileProgramCleanup: () => {
+          if (gone) for (const path of [copy.pkg, copy.launcher]) rmSync(path, { recursive: true });
+          return { paths: [], limitations: [], execute: () => ({ removed: [], limitations: [] }) };
+        },
+      });
+      expect(receipt).toMatchObject({
+        ok: false,
+        phase: "settled",
+        before: { path: null },
+        after: { path: gone ? null : copy.entry, version: null },
+        problem: {
+          code: "program_verification_failed",
+          message: gone
+            ? "The selected program did not answer --version after maintenance and profile cleanup."
+            : "The selected program cannot answer --version; repair it or use Update before installing.",
+        },
+        commands: [],
+        exitCode: null,
+      });
+      // Restored, never replaced: no installer ran and no vendor copy appeared.
+      expect(faults.log).not.toContain("install");
+      expect(existsSync(copy.installed)).toBe(false);
+      if (!gone) expectOldCopy(copy);
+      expect(existsSync(join(copy.home, ".claudexor/harness-install.lock"))).toBe(false);
+    },
+  );
 
   it.each(["wake", "launcher proof", "sibling check"] as const)(
     "does not start a retry when the deadline passes during the %s",
@@ -349,7 +575,10 @@ describe("Windows npm conversion hide refusals", () => {
         };
       });
       const receipt = await copy.update();
-      expect(receipt).toMatchObject({ ok: false, problem: { code: "EPERM" } });
+      expect(receipt).toMatchObject({
+        ok: false,
+        problem: { code: "EPERM", requiredActions: ["retry_update"] },
+      });
       expect(lateRead).toBe(where !== "wake");
       expect(renames()).toEqual(["rename refused EPERM"]);
       expect(time.wait).toHaveBeenCalledOnce();
@@ -372,6 +601,8 @@ describe("Windows npm conversion hide refusals", () => {
       problem: { code },
       after: { path: copy.entry, version: "1.0.0" },
     });
+    // Only a refusal that outlasted the window is typed for a repeated Update.
+    expect([receipt.problem?.requiredActions, receipt.problem?.context]).toEqual([[], {}]);
     expect(renames()).toEqual(refusals.map((refusal) => `rename refused ${refusal}`));
     if (refusals.length === 1) {
       expect(time.wait).not.toHaveBeenCalled();
@@ -471,6 +702,7 @@ describe("Windows npm conversion hide refusals", () => {
         code: change === "occupied sibling" ? "maintenance_failed" : "conversion_source_changed",
       },
     });
+    expect(receipt.problem?.requiredActions).toEqual([]);
     expect(renames()).toEqual(["rename refused EPERM"]);
     expect(time.wait).toHaveBeenCalledOnce();
     expectRetryReceipt(receipt.limitations, "EPERM", time.elapsed());
@@ -616,4 +848,148 @@ describe("npm conversion hide ownership", () => {
       expectOldCopy(copy);
     },
   );
+});
+
+describe("Windows rename refusal guidance", () => {
+  const root = "/prefix/node_modules/@fixture/harness";
+  const entry = `${root}/bin/fixture-harness.exe`;
+  const vendor = "/home/.vendor/bin/fixture-harness.exe";
+  const refusal: WindowsRenameRefusal = {
+    path: root,
+    dest: `${root}.claudexor-converted`,
+    attempts: 9,
+    elapsedMs: 2_000,
+    npmEntry: { path: entry, realPath: entry, version: "1.0.0" },
+  };
+  const first = ControlProblem.parse({
+    code: "EPERM",
+    message: `EPERM: operation not permitted, rename '${root}' -> '${root}.claudexor-converted'`,
+    retryable: true,
+  });
+  const selected = (change: Partial<SelectedHarnessProgram> = {}): SelectedHarnessProgram => ({
+    path: entry,
+    realPath: entry,
+    version: "1.0.0",
+    versionOutput: "1.0.0",
+    overrideEnv: null,
+    overrideValue: null,
+    ...change,
+  });
+  const window = "Windows refused all 9 attempts within 2000 ms, so conversion removed nothing.";
+  const answering = `The npm copy at ${entry} (real path ${entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open.`;
+
+  it.each([null, "1.0.1"])(
+    "offers a typed repeat only for the still answering copy (%s)",
+    (version) => {
+      const retry = version ? `Request ${version} again` : "Run the same Update again";
+      expect(renameRefusalProblem(first, refusal, selected(), version)).toEqual({
+        ...first,
+        message: `Npm conversion could not move the old npm package aside: ${first.message}. ${window} ${answering} ${retry} when nothing is using it.`,
+        requiredActions: ["retry_update"],
+        context: {
+          windowsRenameRefusal: {
+            path: root,
+            dest: `${root}.claudexor-converted`,
+            attempts: 9,
+            elapsedMs: 2_000,
+          },
+        },
+      });
+      expect(recoveryRefusalAdvice([refusal], selected())).toBe(
+        `Npm conversion recovery could not move ${root} aside: ${window} ${answering} Run Update when nothing is using it.`,
+      );
+    },
+  );
+
+  it.each([
+    {
+      state: "no selection",
+      after: { path: null, realPath: null, version: null, versionOutput: null },
+      facts: "The final check found no selected program.",
+    },
+    {
+      state: "another program",
+      after: { path: vendor, realPath: vendor, version: "2.0.0", versionOutput: "2.0.0" },
+      facts: `The final check selects ${vendor} (real path ${vendor}), which reports 2.0.0, not the npm copy at ${entry} (real path ${entry}).`,
+    },
+    {
+      state: "another real path",
+      after: { realPath: vendor },
+      facts: `The final check selects ${entry} (real path ${vendor}), which reports 1.0.0, not the npm copy at ${entry} (real path ${entry}).`,
+    },
+    {
+      state: "an unread real path",
+      after: { realPath: null },
+      facts: `The final check selects ${entry} but could not read its real path.`,
+    },
+    {
+      state: "a mute copy",
+      after: { version: null, versionOutput: null },
+      facts: `The npm copy at ${entry} (real path ${entry}) is still selected but did not answer --version.`,
+    },
+    {
+      state: "another answer",
+      after: { version: "1.1.0", versionOutput: "1.1.0" },
+      facts: `The npm copy at ${entry} (real path ${entry}) is still selected but now reports 1.1.0; just before the move it reported 1.0.0.`,
+    },
+  ])("states only the facts for $state", ({ after, facts }) => {
+    const problem = renameRefusalProblem(first, refusal, selected(after), "1.0.1");
+    expect(problem).toMatchObject({ code: "EPERM", retryable: true, requiredActions: [] });
+    expect(problem.message).toBe(
+      `Npm conversion could not move the old npm package aside: ${first.message}. ${window} ${facts}`,
+    );
+    expect(recoveryRefusalAdvice([refusal], selected(after))).toBeNull();
+  });
+
+  it("redacts credential-shaped text in the guidance", () => {
+    const token = `ghp_${"a1".repeat(18)}`;
+    const leaked = `/home/${token}/fixture-harness.exe`;
+    const shown = renameRefusalProblem(
+      first,
+      { ...refusal, npmEntry: { ...refusal.npmEntry, path: leaked, realPath: leaked } },
+      selected({ path: leaked, realPath: leaked }),
+      null,
+    );
+    expect(shown.requiredActions).toEqual(["retry_update"]);
+    expect(shown.message).not.toContain(token);
+  });
+
+  it("masks the move's paths in the whole serialized problem and keeps the refusal exact", () => {
+    const token = `ghp_${"b2".repeat(18)}`;
+    const leakedRoot = `/home/${token}/node_modules/@fixture/harness`;
+    const leakedEntry = `${leakedRoot}/bin/fixture-harness.exe`;
+    const exact: WindowsRenameRefusal = {
+      path: leakedRoot,
+      dest: `${leakedRoot}.claudexor-converted`,
+      attempts: 9,
+      elapsedMs: 2_000,
+      npmEntry: { path: leakedEntry, realPath: leakedEntry, version: "1.0.0" },
+    };
+    const kept = structuredClone(exact);
+    // As the engine builds it: the thrown move's own message, already masked.
+    const thrown = ControlProblem.parse({
+      ...first,
+      message: redactSecrets(
+        `EPERM: operation not permitted, rename '${exact.path}' -> '${exact.dest}'`,
+      ),
+    });
+    const after = selected({ path: leakedEntry, realPath: leakedEntry });
+    const shown = renameRefusalProblem(thrown, exact, after, null);
+    expect(JSON.stringify(shown)).not.toContain(token);
+    expect(shown).toEqual({
+      ...thrown,
+      message: expect.stringMatching(/^Npm conversion could not move the old npm package aside: /),
+      requiredActions: ["retry_update"],
+      context: {
+        windowsRenameRefusal: {
+          path: redactSecrets(exact.path),
+          dest: redactSecrets(exact.dest),
+          attempts: 9,
+          elapsedMs: 2_000,
+        },
+      },
+    });
+    // Only the problem's copies are masked; the refusal the engine works with stays exact.
+    expect(exact).toEqual(kept);
+  });
 });

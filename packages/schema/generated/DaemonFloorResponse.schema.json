@@ -1,0 +1,146 @@
+{
+  "$ref": "#/definitions/DaemonFloorResponse",
+  "definitions": {
+    "DaemonFloorResponse": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean",
+              "const": true
+            },
+            "status": {
+              "type": "string",
+              "const": "recorded"
+            },
+            "floor": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Lowest engine version (x.y.z) that may serve this root."
+            },
+            "epoch": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "description": "The record's writer epoch."
+            }
+          },
+          "required": [
+            "ok",
+            "status",
+            "floor",
+            "epoch"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "$ref": "#/definitions/DaemonFloorResponse/anyOf/0/properties/ok"
+            },
+            "status": {
+              "type": "string",
+              "const": "none_recorded"
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "data_root_absent",
+                "marker_absent",
+                "vacant"
+              ]
+            }
+          },
+          "required": [
+            "ok",
+            "status",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "$ref": "#/definitions/DaemonFloorResponse/anyOf/0/properties/ok"
+            },
+            "status": {
+              "type": "string",
+              "const": "unreadable"
+            },
+            "reason": {
+              "type": "string",
+              "const": "invalid_marker"
+            },
+            "detail": {
+              "type": "string",
+              "description": "The barrier reader's refusal; names no path."
+            }
+          },
+          "required": [
+            "ok",
+            "status",
+            "reason",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "$ref": "#/definitions/DaemonFloorResponse/anyOf/0/properties/ok"
+            },
+            "status": {
+              "type": "string",
+              "const": "unreadable"
+            },
+            "reason": {
+              "type": "string",
+              "const": "unsupported_epoch"
+            },
+            "recordedEpoch": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            }
+          },
+          "required": [
+            "ok",
+            "status",
+            "reason",
+            "recordedEpoch"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "$ref": "#/definitions/DaemonFloorResponse/anyOf/0/properties/ok"
+            },
+            "status": {
+              "type": "string",
+              "const": "unreadable"
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "unsafe_path",
+                "served_without_floor",
+                "vacant_with_floor"
+              ]
+            }
+          },
+          "required": [
+            "ok",
+            "status",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}

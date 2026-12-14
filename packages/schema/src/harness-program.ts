@@ -42,6 +42,35 @@ export const HarnessNewestSource = z
   .strict();
 export type HarnessNewestSource = z.infer<typeof HarnessNewestSource>;
 
+/**
+ * A vendor launcher script that only starts its own build's bundled
+ * interpreter with an entry file. The engine starts that pair itself and never
+ * runs the script. Recognized only inside `root`. Builds are ordered by the
+ * date the `build` pattern captures in its `year`, `month` and `day` groups;
+ * builds sharing the newest date need an explicit choice.
+ */
+export const HarnessPackageLauncher = z
+  .object({
+    /** Folder template, as in `launcherDirs`. */
+    root: z.string(),
+    /** The vendor script's file name in `root` and in each build. */
+    script: z.string(),
+    /** Folder of builds inside `root`. */
+    builds: z.string(),
+    /** A build folder's whole name. */
+    build: z.string(),
+    /** The bundled interpreter's file name in each build. */
+    interpreter: z.string(),
+    /** The file that interpreter runs, in each build. */
+    entry: z.string(),
+    /** Values the script always sets for its child. */
+    env: z.record(z.string()).optional(),
+    /** Values the script sets only when the caller has none; folder templates. */
+    defaults: z.record(z.string()).optional(),
+  })
+  .strict();
+export type HarnessPackageLauncher = z.infer<typeof HarnessPackageLauncher>;
+
 export const HarnessProgramPlatform = z
   .object({
     /** Folder templates may use {env:NAME}; absent vendor inputs omit that folder. */
@@ -60,6 +89,7 @@ export const HarnessProgramPlatform = z
       })
       .strict()
       .optional(),
+    packageLauncher: HarnessPackageLauncher.optional(),
   })
   .strict();
 export type HarnessProgramPlatform = z.infer<typeof HarnessProgramPlatform>;
