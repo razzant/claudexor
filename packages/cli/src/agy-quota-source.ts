@@ -7,6 +7,7 @@ import {
   AGY_CAPABILITY_PROFILE,
   AGY_QUOTA_MODEL_GROUPS,
   agyProfileRunEnv,
+  agyVendorRefusalStatus,
   canonicalAgyProfileHome,
   classifyAgyPrintResult,
   isAgyProfileKeychainUnsafe,
@@ -17,9 +18,11 @@ import {
 import {
   QuotaConstraint as QuotaConstraintSchema,
   quotaModelPrefixMatches,
+  type CredentialProfile,
 } from "@claudexor/schema";
 import type { QuotaAbsence, QuotaConstraint, QuotaSnapshot, QuotaSubject } from "@claudexor/schema";
 import { noProjectRepoRoot, redactSecrets } from "@claudexor/util";
+import type { CurrentLoginReadiness } from "./model-login-readiness.js";
 import {
   emitQuotaDiagnostic,
   unknownQuotaScopeReason,
@@ -44,6 +47,7 @@ export async function refreshAgyQuota(
     prepareProfileKeychain?: (home: string) => void;
     diagnostic?: QuotaDiagnosticSink;
     now?: () => Date;
+    loginReadiness?: CurrentLoginReadiness;
   } = {},
   cycle?: QuotaRefreshCycle,
 ): Promise<QuotaRefreshResult> {
@@ -71,6 +75,7 @@ export async function refreshAgyQuota(
       const home = candidate.home;
       try {
         const env = agyProfileRunEnv(home, options.baseEnv ?? process.env);
+        const login = { profile: candidate.profile, readiness: options.loginReadiness };
         const prepare =
           options.prepareProfileKeychain ??
           ((profileHome: string): void =>
@@ -97,11 +102,12 @@ export async function refreshAgyQuota(
         // Capture acquisition time before invoking `/quota` (and strictly
         // before the follow-up `/model` read), matching Claude/Codex sources
         // so a reactive 429 arriving while `/quota` or `/model` is in flight
-        // is never falsely superseded by an earlier `/quota` snapshot.
-        const quotaObservedAt = now().toISOString();
-        const parsed = await readAgyQuota(bin, env, options.platform);
+        // is never falsely superseded by an earlier `/quota` snapshot. Its
+        // revocation is dated the same: a refusal asked later is newer (#793).
+        const askedAt = now().toISOString();
+        const parsed = await readAgyQuota(bin, env, options.platform, login);
         if (parsed.kind === "auth_revoked")
-          return { absence: agyAbsence(candidate.subjectId, "auth_revoked", parsed.detail) };
+          return { absence: agyAbsence(candidate.subjectId, parsed.kind, parsed.detail, askedAt) };
         if (parsed.kind !== "constraints")
           return { absence: agyAbsence(candidate.subjectId, "refresh_failed", parsed.detail) };
         const note = parsed.unknownScopes.map(unknownQuotaScopeReason).join("; ") || undefined;
@@ -119,7 +125,7 @@ export async function refreshAgyQuota(
         // this profile is actually set to, which the vendor answers for free.
         const beforeModel = prepareFailure();
         if (beforeModel) return { absence: beforeModel };
-        const selected = await readAgySelectedModel(bin, env, options.platform);
+        const selected = await readAgySelectedModel(bin, env, options.platform, login);
         return {
           note,
           snapshot: {
@@ -131,7 +137,7 @@ export async function refreshAgyQuota(
             },
             constraints: scopeUnspecifiedModel(parsed.constraints, selected),
             source: "agy_command_usage" as const,
-            observed_at: quotaObservedAt,
+            observed_at: askedAt,
             freshness: "fresh" as const,
           },
         };
@@ -294,8 +300,9 @@ async function readAgySelectedModel(
   bin: string,
   env: Record<string, string | null | undefined>,
   platform?: NodeJS.Platform,
+  login?: AgyLogin,
 ): Promise<string | null> {
-  const result = await readAgyCommand(bin, "/model", env, platform);
+  const result = await readAgyCommand(bin, "/model", env, platform, login);
   if (result.kind !== "success") return null;
   const command = result.envelope["command"];
   if (!command || typeof command !== "object" || Array.isArray(command)) return null;
@@ -337,6 +344,7 @@ function scopeUnspecifiedModel(
 interface AgyQuotaCandidate {
   home: string;
   subjectId: string;
+  profile: CredentialProfile;
 }
 
 function agyQuotaCandidates(platform: NodeJS.Platform = process.platform): {
@@ -379,6 +387,7 @@ function agyQuotaCandidates(platform: NodeJS.Platform = process.platform): {
       candidates.push({
         home: canonicalAgyProfileHome(profile.isolation_locator),
         subjectId: profile.profile_id,
+        profile,
       });
     } catch (err) {
       absences.push(
@@ -406,13 +415,9 @@ function agyAbsence(
   subjectId: string,
   reason: QuotaAbsence["reason"],
   detail: string,
+  observedAt = new Date().toISOString(),
 ): QuotaAbsence {
-  return {
-    subject: agySubject(subjectId),
-    reason,
-    detail,
-    observed_at: new Date().toISOString(),
-  };
+  return { subject: agySubject(subjectId), reason, detail, observed_at: observedAt };
 }
 
 /** A measured window of a quota group the adapter does not recognize. */
@@ -433,18 +438,25 @@ type AgyQuotaParse =
   | { kind: "auth_revoked"; detail: string }
   | { kind: "failed"; detail: string };
 
-/**
- * Shared adapter-owned bounded runner/classifier. No token/keyring precheck:
+type AgyLogin = { profile: CredentialProfile; readiness?: CurrentLoginReadiness };
+
+/** Shared adapter-owned bounded runner/classifier. No token/keyring precheck:
  * only the vendor envelope proves auth, and every operational failure stays a
- * refresh failure rather than a false logout.
- */
+ * refresh failure rather than a false logout. Ordered from its question, only
+ * the vendor's explicit refusal of the profile reaches login readiness (#793). */
 async function readAgyCommand(
   bin: string,
   command: "/model" | "/quota",
   env: Record<string, string | null | undefined>,
   platform?: NodeJS.Platform,
+  login?: AgyLogin,
 ): Promise<AgyPrintClassification> {
-  return classifyAgyPrintResult(await runAgyPrintCommand(bin, command, env, { platform }));
+  const refused = login?.readiness?.()?.observeVendorRefusal(login.profile);
+  const askedAt = new Date().toISOString();
+  const result = classifyAgyPrintResult(await runAgyPrintCommand(bin, command, env, { platform }));
+  if (login && (result.kind === "unauthenticated" || result.kind === "unsupported_location"))
+    refused?.(agyVendorRefusalStatus(login.profile.profile_id, result, askedAt));
+  return result;
 }
 
 /** Spawn the vendor's own `/quota` slash command and parse it tolerantly. */
@@ -452,10 +464,12 @@ async function readAgyQuota(
   bin: string,
   env: Record<string, string | null | undefined>,
   platform?: NodeJS.Platform,
+  login?: AgyLogin,
 ): Promise<AgyQuotaParse> {
-  const result = await readAgyCommand(bin, "/quota", env, platform);
+  const result = await readAgyCommand(bin, "/quota", env, platform, login);
   if (result.kind === "unauthenticated") return { kind: "auth_revoked", detail: result.detail };
-  if (result.kind === "probe_failed") return { kind: "failed", detail: result.detail };
+  // A location refusal (#793) is a failed read, never a revocation or a window.
+  if (result.kind !== "success") return { kind: "failed", detail: result.detail };
   return parseAgyQuotaSuccessEnvelope(result.envelope);
 }
 
@@ -478,7 +492,7 @@ export function parseAgyQuotaEnvelope(raw: string): AgyQuotaParse {
   });
   if (classified.kind === "unauthenticated")
     return { kind: "auth_revoked", detail: classified.detail };
-  if (classified.kind === "probe_failed") return { kind: "failed", detail: classified.detail };
+  if (classified.kind !== "success") return { kind: "failed", detail: classified.detail };
   return parseAgyQuotaSuccessEnvelope(classified.envelope);
 }
 

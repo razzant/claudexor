@@ -169,6 +169,16 @@ enum AccountResourcePresentation {
         reason == "no_source" ? "No quota-window source (no_source); account resources may be reported separately" : reason
     }
 
+    /// A quota absence's own line. A detail its row already states as the main
+    /// explanation (#793's refusal) is named, not repeated; Source details keep the rest.
+    static func absenceLine(_ absence: QuotaAbsence, shownAbove: String? = nil) -> String {
+        if absence.reason == "no_source" { return quotaAbsenceReason(absence.reason) }
+        let reason = absence.reason.replacingOccurrences(of: "_", with: " ")
+        guard let detail = absence.detail else { return reason }
+        guard let shownAbove, !detail.isEmpty, shownAbove.contains(detail) else { return detail }
+        return "Quota \(reason) for the reason shown above."
+    }
+
     static func sourceDetails<Value>(_ facet: ResourceFacet<Value>) -> String {
         var parts = ["Freshness: \(facet.freshness.rawValue)",
                      "Source: \(facet.source ?? "Not reported")",

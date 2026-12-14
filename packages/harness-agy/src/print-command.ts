@@ -21,6 +21,7 @@ import {
   type ProcessTreeTerminationOutcome,
 } from "@claudexor/core";
 import { redactSecrets, wholeCharPrefix } from "@claudexor/util";
+import { AGY_UNSUPPORTED_LOCATION, provesUnsupportedLocation } from "./eligibility.js";
 
 export const AGY_PRINT_TIMEOUT_MS = 30_000;
 export const AGY_PRINT_STREAM_LIMIT_BYTES = 256 * 1024;
@@ -39,6 +40,8 @@ export type AgyPrintCommandResult =
       signal: NodeJS.Signals | null;
       stdout: string;
       stderr: string;
+      /** stderr reached its end within its bound: the whole stream, not a forced drain. */
+      stderrComplete?: true;
     }
   | {
       kind: "failed";
@@ -486,12 +489,15 @@ export async function runAgyPrintCommand(
     signal: outcome.signal,
     stdout: capturedOut,
     stderr: capturedErr,
+    ...(stderrEnded && !stderr.overflowed ? { stderrComplete: true as const } : {}),
   };
 }
 
 export type AgyPrintClassification =
   | { kind: "success"; envelope: Record<string, unknown> }
   | { kind: "unauthenticated"; detail: string }
+  /** Signed in, refused where the account is (#793); detail is the fixed vendor sentence. */
+  | { kind: "unsupported_location"; detail: string }
   | { kind: "probe_failed"; detail: string };
 
 const RECOGNIZED_AUTH_REJECTIONS = [
@@ -507,18 +513,21 @@ const RECOGNIZED_AUTH_REJECTIONS = [
 // probe failure, never credential-rejection proof.
 const RECOGNIZED_PROBE_FAILURES = ["authentication failed or timed out"] as const;
 
-function vendorError(envelope: Record<string, unknown>): string | null {
+/** The envelope's vendor error: null when it names none, undefined when it
+ * carries one in a shape this reader does not know. */
+function vendorError(envelope: Record<string, unknown>): string | null | undefined {
   const error = envelope["error"];
-  if (typeof error === "string" && error.trim()) return error.trim();
-  if (error && typeof error === "object" && !Array.isArray(error)) {
+  if (error === undefined || error === null || typeof error === "string")
+    return error?.trim() || null;
+  if (typeof error === "object" && !Array.isArray(error)) {
     const message = (error as Record<string, unknown>)["message"];
     if (typeof message === "string" && message.trim()) return message.trim();
   }
-  return null;
+  return undefined;
 }
 
 /** The recognized phrase the vendor error opens with, never the rest of its words. */
-function recognizedPhrase(detail: string | null, phrases: readonly string[]): string | null {
+function recognizedPhrase(detail: string | null | undefined, phrases: readonly string[]) {
   const normalized = detail?.trim().toLowerCase().replaceAll(/\s+/g, " ") ?? "";
   return (
     phrases.find(
@@ -561,6 +570,12 @@ export function classifyAgyPrintResult(result: AgyPrintCommandResult): AgyPrintC
   const error = vendorError(record);
   const rejection = status === "ERROR" ? recognizedPhrase(error, RECOGNIZED_AUTH_REJECTIONS) : null;
   if (rejection) return { kind: "unauthenticated", detail: rejection };
+  // #793: only this probe's own words may prove the location refusal, after
+  // auth; nothing else it wrote is shown.
+  const known = (line: string) =>
+    recognizedPhrase(line, [...RECOGNIZED_AUTH_REJECTIONS, ...RECOGNIZED_PROBE_FAILURES]) !== null;
+  if (status === "ERROR" && provesUnsupportedLocation(result, error, known))
+    return { kind: "unsupported_location", detail: AGY_UNSUPPORTED_LOCATION };
   let cause = "agy returned an unsuccessful status";
   if (status === "SUCCESS") {
     cause = Number.isInteger(result.code)

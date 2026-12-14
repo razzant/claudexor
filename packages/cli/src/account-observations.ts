@@ -11,24 +11,49 @@ import { probeCredentialProfileStatus } from "@claudexor/orchestrator";
 import {
   AccountIdentity as AccountIdentitySchema,
   CredentialProfileStatus as ProfileStatusSchema,
+  isUnsupportedLocationStatus,
   type CredentialProfile,
+  type CredentialProfileStatus,
 } from "@claudexor/schema";
 import { claudeAccountIdentity } from "@claudexor/harness-claude";
 import { codexAccountIdentity } from "@claudexor/harness-codex";
 import { registerStatusProjection, STATUS_PROJECTION_TTL_MS } from "./status-projection-cache.js";
-import type { ModelLoginReadiness } from "./model-login-readiness.js";
+import type { CurrentLoginReadiness, ModelLoginReadiness } from "./model-login-readiness.js";
 
 interface Observation<T> {
   value: T;
   at: number;
 }
+/** #793: a read's observation and the newest vendor refusal that the card it
+ * started or joined, or a same-program card that replaced it, has taken since
+ * (each asked after that card's own question), read when asked. */
+type Read<T> = Observation<T> & {
+  later: () => Observation<CredentialAccountProbeReceipt> | undefined;
+};
+/** A display read's receipt and its later refusal (`Read.later`), displayed alike. */
+export type DisplayRead = CredentialAccountProbeReceipt & {
+  later: () => CredentialAccountProbeReceipt | undefined;
+};
 interface Entry {
+  /** When this observation began (before its program was known): the fence
+   * that keeps a delayed `--version` answer from displacing a later read. */
   sequence: number;
   fingerprint: string;
+  /** The profile it reads (#793): another binding's refusal never answers it. */
+  binding: string;
   promise: Promise<Observation<unknown>>;
   pending: boolean;
   controller?: AbortController;
   readers?: number;
+  /** #793: when the vendor was asked for the answer it holds or awaits. */
+  asked?: number;
+  /** #793: a vendor refusal asked after the card's own question. */
+  refusal?: Observation<CredentialAccountProbeReceipt>;
+  /** #793: whether the answer it holds is a location refusal; unknown while its
+   * own read is in flight and it holds no location refusal. */
+  located?: boolean;
+  /** #793: the same-program card that replaced it, which asks after it. */
+  next?: Entry;
 }
 
 /** Display acquisition is cold-once, including failure. TTL ages evidence; it
@@ -59,6 +84,15 @@ class AccountObservations {
     return ++this.sequence;
   }
 
+  /** #793: order one physical question about `profile`. A card's own read
+   * (identified by its abort signal) records it as the question it awaits. */
+  asking(profile: CredentialProfile, signal?: AbortSignal): number {
+    const asked = this.startObservation();
+    const entry = this.entries.get(profileKey(profile));
+    if (signal && entry?.controller?.signal === signal) entry.asked = asked;
+    return asked;
+  }
+
   /** One harness's observations only (e.g. after its CLI was replaced). */
   invalidateHarness(harnessId: string): void {
     this.harnessGenerations.set(harnessId, (this.harnessGenerations.get(harnessId) ?? 0) + 1);
@@ -83,12 +117,18 @@ class AccountObservations {
     generation: string,
     program?: ProgramObservation,
     sequence = this.startObservation(),
+    asked = sequence,
   ): void {
     if (generation !== this.generationFor(profile.harness_id)) return;
-    const key = [globalConfigPath(), "profile", profile.harness_id, profile.profile_id].join("\0");
-    // The display acquisition already receives this same adapter response.
+    const key = profileKey(profile);
+    // The display acquisition already receives this same adapter response, and
+    // an answer the vendor was asked for later is newer than this one.
     const current = this.entries.get(key);
-    if (current?.pending || (current && current.sequence > sequence)) return;
+    if (
+      current?.pending ||
+      (current && (current.sequence > sequence || (current.asked ?? 0) > asked))
+    )
+      return;
     const status = ProfileStatusSchema.safeParse(receipt.status);
     if (
       !status.success ||
@@ -96,12 +136,49 @@ class AccountObservations {
       status.data.harness_id !== profile.harness_id
     )
       return;
-    this.entries.set(key, {
+    this.replace(key, {
       sequence,
       fingerprint: JSON.stringify([profile, program?.key ?? "no-program"]),
+      binding: JSON.stringify(profile),
       pending: false,
+      asked,
+      located: isUnsupportedLocationStatus(status.data),
       promise: Promise.resolve({ value: { ...receipt, status: status.data }, at: Date.now() }),
     });
+  }
+
+  /** #793: an explicit vendor refusal that another necessary read of this
+   * binding met (an agy quota cycle's) is its card's answer when the vendor was
+   * asked after the card's own question, a sign-in rejection only in place of a
+   * location refusal (any other stays with its poller and login readiness): it
+   * replaces a settled answer, or that of a read still in flight as it settles.
+   * It never touches when that read began, so a program change still re-reads.
+   * A card keeps its own answer when its question is newer, it reads another
+   * binding, credentials changed, or it has not asked yet; a binding with no
+   * card yet acquires on its next read. */
+  observeVendorRefusal(profile: CredentialProfile): (status: CredentialProfileStatus) => void {
+    const key = profileKey(profile);
+    const binding = JSON.stringify(profile);
+    const generation = this.generationFor(profile.harness_id);
+    const asked = this.startObservation();
+    return (status) => {
+      const current = this.entries.get(key);
+      if (!current || current.binding !== binding || (current.asked ?? Infinity) > asked) return;
+      const located = isUnsupportedLocationStatus(status);
+      if (
+        generation !== this.generationFor(profile.harness_id) ||
+        status.profile_id !== profile.profile_id ||
+        status.harness_id !== profile.harness_id ||
+        (!located && current.located === false)
+      )
+        return;
+      const value = { status, identity: profileAccountIdentity(profile) };
+      current.asked = asked;
+      current.refusal = { value, at: Date.now() };
+      // Over a read in flight, a sign-in rejection waits for that read's answer.
+      if (located || current.located) current.located = located;
+      if (!current.pending) current.promise = Promise.resolve(current.refusal);
+    };
   }
 
   async read<T>(
@@ -111,7 +188,7 @@ class AccountObservations {
     fresh = false,
     program?: HarnessProgram,
     signal: AbortSignal = new AbortController().signal,
-  ): Promise<Observation<T>> {
+  ): Promise<Read<T>> {
     signal.throwIfAborted();
     const key = [globalConfigPath(), kind, profile.harness_id, profile.profile_id].join("\0");
     const generation = this.generationFor(profile.harness_id);
@@ -142,6 +219,7 @@ class AccountObservations {
       readers: 0,
       sequence,
       fingerprint,
+      binding: JSON.stringify(profile),
       pending: true,
       promise: Promise.resolve(null as never),
     };
@@ -160,7 +238,11 @@ class AccountObservations {
             new Error("Account observation changed during acquisition; refresh again"),
             { code: "account_observation_superseded" },
           );
-        return { value, at: Date.now() };
+        // #793: a refusal asked after this read's own question is its newer
+        // answer. Settled from here, a later one replaces it in place.
+        entry.pending = false;
+        settle(entry, value);
+        return entry.refusal ?? { value, at: Date.now() };
       })
       .catch((error: unknown) => {
         const code = (error as { code?: string } | null)?.code;
@@ -175,15 +257,28 @@ class AccountObservations {
       })
       .finally(() => {
         entry.pending = false;
+        settle(entry);
       });
-    this.entries.set(key, entry);
+    this.replace(key, entry);
     return this.wait<T>(key, entry, signal);
   }
 
-  private async wait<T>(key: string, entry: Entry, signal: AbortSignal): Promise<Observation<T>> {
+  /** #793: a same-program successor passes on the refusals it takes to the
+   * reads of the card it replaced; another program or binding, or a cleared
+   * slot (credential or harness change), passes on none. */
+  private replace(key: string, entry: Entry): void {
+    const current = this.entries.get(key);
+    if (current?.fingerprint === entry.fingerprint) current.next = entry;
+    this.entries.set(key, entry);
+  }
+
+  private async wait<T>(key: string, entry: Entry, signal: AbortSignal): Promise<Read<T>> {
     entry.readers = (entry.readers ?? 0) + 1;
     try {
-      return (await waitForRead(entry.promise, signal)) as Observation<T>;
+      const observed = (await waitForRead(entry.promise, signal)) as Observation<T>;
+      // Settled: `observeVendorRefusal` sets a refusal only on the card holding
+      // the slot, this one or a successor.
+      return { ...observed, later: () => latest(entry) };
     } finally {
       entry.readers -= 1;
       if (entry.pending && entry.readers === 0) {
@@ -204,6 +299,45 @@ export function profileAccountIdentity(profile: CredentialProfile) {
   return null;
 }
 
+function profileKey(profile: CredentialProfile): string {
+  return [globalConfigPath(), "profile", profile.harness_id, profile.profile_id].join("\0");
+}
+
+/** #793: a read's own answer decides a sign-in rejection asked while it was in
+ * flight, which stays only in place of a location refusal; an error is none. */
+function settle(entry: Entry, value?: unknown): void {
+  if (entry.located !== undefined) return;
+  const located = isUnsupportedLocationStatus(
+    (value as { status?: CredentialProfileStatus } | undefined)?.status,
+  );
+  if (!located) entry.refusal = undefined;
+  entry.located = located && !entry.refusal;
+}
+
+/** #793: the newest refusal of a card and its successors, skipping a sign-in
+ * rejection that a successor's own read still in flight may yet decide. */
+function latest(entry: Entry): Observation<CredentialAccountProbeReceipt> | undefined {
+  let refusal: Observation<CredentialAccountProbeReceipt> | undefined;
+  for (let card: Entry | undefined = entry; card; card = card.next)
+    if (card.refusal && card.located !== undefined) refusal = card.refusal;
+  return refusal;
+}
+
+/** #793: the agy quota cycle's explicit vendor refusals reach login readiness
+ * and, as `observeVendorRefusal` admits them, the card of the binding read. */
+export function withDisplayedRefusals(readiness?: CurrentLoginReadiness): CurrentLoginReadiness {
+  return () => ({
+    observeVendorRefusal: (profile) => {
+      const retire = readiness?.()?.observeVendorRefusal(profile);
+      const show = accountObservations.observeVendorRefusal(profile);
+      return (status) => {
+        retire?.(status);
+        show(status);
+      };
+    },
+  });
+}
+
 /** One acquisition shared by profile hydration and account-catalog display. */
 export async function displayAccountObservation(
   profile: CredentialProfile,
@@ -211,7 +345,7 @@ export async function displayAccountObservation(
   fresh = false,
   signal?: AbortSignal,
   readiness?: ModelLoginReadiness,
-): Promise<CredentialAccountProbeReceipt> {
+): Promise<DisplayRead> {
   const observed = await accountObservations.read(
     "profile",
     profile,
@@ -264,17 +398,33 @@ export async function displayAccountObservation(
     adapter?.program,
     signal,
   );
+  const later = () => {
+    const refusal = observed.later();
+    return refusal && displayed(refusal);
+  };
+  return { ...displayed(observed), later };
+}
+
+/** An observation as a display read shows it: past the TTL it keeps what the
+ * probe observed and states when that was. */
+function displayed(
+  observed: Observation<CredentialAccountProbeReceipt>,
+): CredentialAccountProbeReceipt {
   const age = Math.max(0, Date.now() - observed.at);
   if (age <= STATUS_PROJECTION_TTL_MS) return observed.value;
+  const { detail = "" } = observed.value.status;
+  const checked = `Last checked ${new Date(observed.at).toISOString()}`;
   return {
     ...observed.value,
     status: {
       ...observed.value.status,
       // Retain what the probe observed. Display age does not revoke that fact
       // or decide whether the binding may make its first catalog read. Actual
-      // run admission performs its own probe outside this display cache.
-      detail:
-        `Last checked ${new Date(observed.at).toISOString()}; refresh to verify current readiness. ${observed.value.status.detail ?? ""}`.trim(),
+      // run admission performs its own probe outside this display cache. A
+      // typed vendor refusal (#793) keeps its sentence first: no refresh cures it.
+      detail: isUnsupportedLocationStatus(observed.value.status)
+        ? `${detail} ${checked}.`.trim()
+        : `${checked}; refresh to verify current readiness. ${detail}`.trim(),
     },
   };
 }
@@ -306,6 +456,7 @@ export function retainAccountProbeObservations(adapter: HarnessAdapter): Harness
             const program = adapter.program
               ? await observeHarnessProgram(adapter.program)
               : undefined;
+            const asked = accountObservations.asking(args[0], args[1]);
             const status = await profileProbe(...args);
             if (program) assertSameProgram(program, await observeHarnessProgram(adapter.program));
             accountObservations.observeProfile(
@@ -314,6 +465,7 @@ export function retainAccountProbeObservations(adapter: HarnessAdapter): Harness
               generation,
               program,
               sequence,
+              asked,
             );
             return status;
           },
@@ -329,9 +481,17 @@ export function retainAccountProbeObservations(adapter: HarnessAdapter): Harness
             const program = adapter.program
               ? await observeHarnessProgram(adapter.program)
               : undefined;
+            const asked = accountObservations.asking(args[0], args[1]);
             const receipt = await accountProbe(...args);
             if (program) assertSameProgram(program, await observeHarnessProgram(adapter.program));
-            accountObservations.observeProfile(args[0], receipt, generation, program, sequence);
+            accountObservations.observeProfile(
+              args[0],
+              receipt,
+              generation,
+              program,
+              sequence,
+              asked,
+            );
             return receipt;
           },
         }

@@ -76,10 +76,11 @@ export class OrchestratorCredentials {
 
   /** Run start reuses a dated positive login probe under the rule raw-model
    * selection uses (INV-135, owner decision 2026-11-18); a host without that owner
-   * keeps the adapter's physical probe. Mid-run rotation keeps physical probes. */
-  runStartProbe(adapter: HarnessAdapter | undefined): ProfileProbe | undefined {
+   * keeps the adapter's physical probe. Mid-run `rotation` keeps physical probes. */
+  runStartProbe(adapter: HarnessAdapter | undefined, rotation?: true): ProfileProbe | undefined {
     if (!adapter?.probeCredentialProfile) return undefined;
-    return this.host.runStartProbe?.(adapter) ?? adapter.probeCredentialProfile.bind(adapter);
+    const physical = adapter.probeCredentialProfile.bind(adapter);
+    return this.host.runStartProbe?.(adapter, rotation) ?? physical;
   }
 
   /** The EXPLICIT pin (INV-135): strict. Null = unpinned (preflightProfile). */
@@ -180,7 +181,7 @@ export class OrchestratorCredentials {
       policy: this.profilePolicy(input.repoRoot, harnessId),
       current,
       excluded,
-      probe: adapter?.probeCredentialProfile?.bind(adapter),
+      probe: this.runStartProbe(adapter, true),
       quota: this.vendorQuotaObservations(),
       unusable: this.host.credentialUnusable(),
       model,
@@ -214,7 +215,7 @@ export class OrchestratorCredentials {
         route: credentialExecutionSubject(adapter.id, spec).route,
         quota,
         transients,
-        probe: adapter.probeCredentialProfile?.bind(adapter),
+        probe: this.runStartProbe(adapter, true),
         // #363: a verdict about a credential the try no longer holds — a
         // login or profile change landed since it spawned — is not recorded.
         record: (obs) => {

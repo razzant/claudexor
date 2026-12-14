@@ -52,6 +52,7 @@ import {
   AdmissionProfileProbes,
   OrchestratorCredentials,
   reviewerProfileResolver,
+  type CredentialResolutionHost,
 } from "./orchestrator-credentials.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import type { InRunContinuity } from "./inrun-continuity.js";
@@ -438,8 +439,7 @@ export interface OrchestratorDeps {
   credentialEvidence?: CredentialEvidenceAuthority;
   /** #363 cross-run pre-progress refusal memory; it only orders the pool. */
   preProgressRefusals?: PreProgressRefusalMemory;
-  /** Run-start login probes through the dated positive owner (INV-135); absent: physical. */
-  runStartProbe?: (adapter: HarnessAdapter) => HarnessAdapter["probeCredentialProfile"];
+  runStartProbe?: CredentialResolutionHost["runStartProbe"];
   /** Typed per-harness run refusal while that harness's unified-accounts
    * migration is incomplete (crash between phases; INV-137). Null = not blocked. */
   accountsMigrationGate?: (harnessId: string) => { reason: string } | null;
@@ -1135,7 +1135,7 @@ export class Orchestrator {
     credentialObserverFactory: () => this.deps.credentialObserverFactory,
     credentialEvidence: () => this.deps.credentialEvidence,
     preProgressRefusals: () => this.deps.preProgressRefusals,
-    runStartProbe: (adapter) => this.deps.runStartProbe?.(adapter),
+    runStartProbe: (adapter, rotation) => this.deps.runStartProbe?.(adapter, rotation),
     authPreferenceForHarness: (repoRoot, harnessId, runPreference) =>
       this.authPreferenceForHarness(repoRoot, harnessId, runPreference),
   });

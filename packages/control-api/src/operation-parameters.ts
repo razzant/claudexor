@@ -5,6 +5,7 @@ import {
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   CONTROL_CAPTURE_PROVENANCE_HEADER,
+  CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
   QuotaRequestKind,
 } from "@claudexor/schema";
@@ -104,6 +105,13 @@ export const QUOTA_SOURCES_HEADER = headerParam({
   enum: ["1"],
   description:
     "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved.",
+});
+
+export const PROFILE_REASONS_HEADER = headerParam({
+  name: CONTROL_PROFILE_REASONS_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode.",
 });
 
 export const FAILURE_CODES_HEADER = headerParam({

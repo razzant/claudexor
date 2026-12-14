@@ -66,7 +66,9 @@ import { persistSetupLoginPermit, setupLoginDeadlines } from "./setup-login-perm
 import {
   graceVerifyAfterDeadline,
   isUrlDisclosureLoginMode,
+  refusedProfileLogin,
   submitSetupLoginInput,
+  unverifiedLoginMessage,
 } from "./setup-login-completion.js";
 import { setupRunnerFailureOutcome } from "./setup-runner-outcome.js";
 import { hasUnconfirmedSetupTermination } from "./setup-job-reducer.js";
@@ -491,6 +493,8 @@ export function createSetupJobManager(opts: SetupJobManagerOptions) {
           jobId,
           `profile ${latest.harness}/${job.profileId}: ${profileStatus?.availability ?? "unknown"}; verification ${profileStatus?.verification ?? "not_run"}`,
         );
+        const refused = refusedProfileLogin(profileStatus);
+        if (refused) return void finish(jobId, "failed", "auth_not_ready", refused, loginEvidence);
         if (verified && now().getTime() <= deadline) {
           // Same contract as `claudexor profiles login`: the doctor probe IS
           // the verification truth for a scoped profile. The capability smoke
@@ -548,9 +552,7 @@ export function createSetupJobManager(opts: SetupJobManagerOptions) {
       jobId,
       "failed",
       "auth_not_ready",
-      `${latest.harness} ${
-        job.profileId ? `profile "${job.profileId}"` : "native session"
-      } could not be verified within ${Math.round(verifyTimeoutMs / 1000)}s of the login command completing. The sign-in itself may still have succeeded — recheck Harness Doctor before retrying${lastDetail ? ` (last probe: ${lastDetail})` : "."}`,
+      unverifiedLoginMessage(grace, latest.harness, job.profileId, verifyTimeoutMs, lastDetail),
       loginEvidence,
     );
   }

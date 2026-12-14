@@ -3185,6 +3185,33 @@ extension ClaudexorKitTests {
                 .status.verificationSource == "local_store")
     }
 
+    /// #793: a signed-in account the vendor refuses where it is carries a typed
+    /// reason beside `available + failed + vendor`; a daemon without it decodes
+    /// to nil, never to a guessed reason, and `isUnsupportedLocation` reads the
+    /// known reason only in that pairing.
+    @Test func credentialProfileStatusCarriesItsTypedVendorReason() throws {
+        let status = { (json: String) in try JSONDecoder().decode(CredentialProfileEntry.self, from: Data("""
+        {"profile":{"profile_id":"work","harness_id":"agy","display_name":"Work",
+         "credential_kind":"config_dir_login","isolation_locator":"/tmp/x","secret_ref":null,
+         "enabled":true,"created_at":"2026-07-18T00:00:00Z"},"status":{\(json)}}
+        """.utf8)).status }
+        let refused = try status(#""availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"unsupported_location","detail":"Not available in your location.""#)
+        #expect(refused.verificationReason == "unsupported_location" && refused.isUnsupportedLocation)
+        #expect(refused.availability == "available" && refused.verification == "failed")
+        let older = try status(#""availability":"available","verification":"failed","verification_source":"vendor""#)
+        #expect(older.verificationReason == nil && !older.isUnsupportedLocation)
+        // Empty or unknown values, a missing source and a contradicting status read as no reason.
+        for unread in [
+            #""availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"""#,
+            #""availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"future_reason""#,
+            #""availability":"available","verification":"failed","verification_reason":"unsupported_location""#,
+            #""availability":"available","verification":"passed","verification_source":"vendor","verification_reason":"unsupported_location""#,
+            #""availability":"unavailable","verification":"failed","verification_source":"vendor","verification_reason":"unsupported_location""#,
+        ] {
+            #expect(try !status(unread).isUnsupportedLocation)
+        }
+    }
+
     /// A spent subscription window states its reopen time STRUCTURALLY. While
     /// the DTO dropped it, every surface was pushed back to reading "resets …"
     /// out of safeMessage — the prose-parsing the typed field exists to end.

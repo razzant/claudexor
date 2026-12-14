@@ -317,6 +317,7 @@ export function controlServices(
       bustStatusCaches,
       activeLoginJob: (harnessId, profileId) =>
         activeProfileLoginJob(setupJobs, harnessId, profileId),
+      loginReadiness: accounts.loginReadiness,
     }),
     // POST /accounts-migration/rollback — the supported downgrade path's
     // first step (unified account model): surgically reverses the startup
@@ -348,7 +349,7 @@ export function controlServices(
       return {
         profile,
         status: vendorVerifiedProfileStatus(
-          await profileDoctorStatus(profile),
+          await profileDoctorStatus(profile, undefined, accounts.loginReadiness),
           quotaRegistry().read(),
         ),
       };

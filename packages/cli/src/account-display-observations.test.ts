@@ -383,6 +383,48 @@ describe("Accounts display acquisition", () => {
     expect(f.probe).toHaveBeenCalledTimes(1);
   });
 
+  it("ages a typed vendor refusal without advising a refresh, and nothing else (#793)", async () => {
+    const f = fixture();
+    f.probe.mockResolvedValue({
+      ...f.passed,
+      verification: "failed",
+      verification_source: "vendor",
+      verification_reason: "unsupported_location",
+      detail: "Fixture vendor sentence.",
+      last_verified_at: null,
+    });
+    await displayAccountObservation(f.profile, f.adapter);
+    vi.setSystemTime(Date.now() + STATUS_PROJECTION_TTL_MS + 1);
+    const later = await displayAccountObservation(f.profile, f.adapter);
+    expect(later.status).toMatchObject({
+      verification_reason: "unsupported_location",
+      detail: "Fixture vendor sentence. Last checked 2026-10-04T12:00:00.000Z.",
+    });
+    // An ordinary failure keeps the shared age prefix and its refresh advice.
+    f.probe.mockResolvedValue({ ...f.passed, verification: "failed", detail: "Fixture failure." });
+    await displayAccountObservation(f.profile, f.adapter, true);
+    vi.setSystemTime(Date.now() + STATUS_PROJECTION_TTL_MS + 1);
+    expect((await displayAccountObservation(f.profile, f.adapter)).status.detail).toMatch(
+      /^Last checked \S+; refresh to verify current readiness\. Fixture failure\.$/,
+    );
+    expect(f.probe).toHaveBeenCalledTimes(2);
+  });
+
+  it("ages a reason outside its supported tuple like any failure (#793)", async () => {
+    const f = fixture();
+    f.probe.mockResolvedValue({
+      ...f.passed,
+      verification: "failed",
+      verification_reason: "unsupported_location",
+      detail: "Fixture failure.",
+    });
+    await displayAccountObservation(f.profile, f.adapter);
+    vi.setSystemTime(Date.now() + STATUS_PROJECTION_TTL_MS + 1);
+    expect((await displayAccountObservation(f.profile, f.adapter)).status.detail).toMatch(
+      /^Last checked \S+; refresh to verify current readiness\. Fixture failure\.$/,
+    );
+  });
+
   it("reprojects current credential rejection and recovery without latching either display verdict", async () => {
     const f = fixture();
     expect((await f.service.credentialProfiles()).profiles[0]?.status.verification).toBe("passed");

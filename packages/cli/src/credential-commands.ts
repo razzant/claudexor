@@ -18,6 +18,7 @@ import {
   ControlSecretMutationResponse,
   ControlSecretSetRequest,
   ControlSetupJob,
+  isUnsupportedLocationStatus,
 } from "@claudexor/schema";
 import { streamDurableLogin } from "./setup-login-inline.js";
 import { terminalLoginFallback } from "./setup-login-fallback.js";
@@ -44,6 +45,13 @@ async function stdinText(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
   return Buffer.concat(chunks).toString("utf8").trim();
+}
+
+/** Availability with the engine's typed refusal reason, in its one supported tuple (#793). */
+function profileState(status: { availability: string; verification_reason?: string }): string {
+  return isUnsupportedLocationStatus(status)
+    ? `${status.availability} (${status.verification_reason})`
+    : status.availability;
 }
 
 /**
@@ -99,7 +107,7 @@ export async function accountsCommandWithDeps(
     print("  no registered credential profiles");
   } else {
     for (const { profile, status, identity } of snapshot.profiles) {
-      const state = profile.enabled ? status.availability : "disabled";
+      const state = profile.enabled ? profileState(status) : "disabled";
       const principal = identity?.email ? ` (${identity.email})` : "";
       print(`  ${profile.harness_id}/${profile.profile_id}: ${state}${principal}`);
       if (status.detail) print(`    ${status.detail}`);
@@ -272,7 +280,7 @@ export async function profilesCommandWithDeps(
               (p) => p.profile.harness_id === harness && p.profile.profile_id === profileId,
             );
             const status = after?.status;
-            return `${harness}/${profileId}: ${status?.availability ?? "unknown"}${status?.detail ? ` — ${status.detail}` : ""}`;
+            return `${harness}/${profileId}: ${status ? profileState(status) : "unknown"}${status?.detail ? ` — ${status.detail}` : ""}`;
           },
         },
         { ...deps, ensureDaemon: deps.ensureDaemon ?? ensureDaemon },
@@ -305,7 +313,7 @@ export async function profilesCommandWithDeps(
     if (json) printJson({ profile: after?.profile ?? profile, status: status ?? null });
     else
       print(
-        `${harness}/${profileId}: ${status?.availability ?? "unknown"}${status?.detail ? ` — ${status.detail}` : ""}`,
+        `${harness}/${profileId}: ${status ? profileState(status) : "unknown"}${status?.detail ? ` — ${status.detail}` : ""}`,
       );
     return status?.verification === "passed" ? 0 : 1;
   }
@@ -486,7 +494,7 @@ export async function profilesCommandWithDeps(
     const rows = byHarness.get(harnessId) ?? [];
     if (rows.length === 0) print("  (no accounts)");
     for (const { profile, status } of rows) {
-      const state = profile.enabled ? status.availability : "disabled";
+      const state = profile.enabled ? profileState(status) : "disabled";
       print(
         `  ${profile.profile_id} [${profile.credential_kind}] ${state}${status.detail ? ` — ${status.detail}` : ""}`,
       );

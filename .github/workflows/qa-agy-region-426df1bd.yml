@@ -1,0 +1,293 @@
+name: "QA #793: Antigravity location refusal (candidate tree 426df1bd)"
+
+# One-use QA transport. A single commit on top of the base adds this workflow
+# and the helpers under qa-793/ to the candidate tree. Each job removes them,
+# proves that exactly the candidate tree remains, and stages it on the base,
+# the state a contributor commits from. A helper is read from the transport
+# commit only after the candidate has been checked on disk, and it is gone
+# again before the last check.
+"on":
+  push:
+    branches: ["qa/agy-region-426df1bd"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-agy-region-426df1bd
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  QA_BRANCH: qa/agy-region-426df1bd
+  QA_WORKFLOW_FILE: .github/workflows/qa-agy-region-426df1bd.yml
+  QA_HELPERS: qa-793
+  QA_BASE: a39828b81500e7126f1abb9af5055bb43b1d9065
+  QA_PRODUCT_TREE: 426df1bd84bc75ab6711e8ab9e17e8f4e87a0c22
+  TURBO_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  ubuntu:
+    name: "Ubuntu: contributor gate, then HTTP bodies from the build"
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    env:
+      QA_RUNNER_OS: Linux
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - &stage
+        name: Check the transport commit and stage the candidate on the base
+        id: candidate
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == "$QA_RUNNER_OS" ]]
+          [[ "$GITHUB_SERVER_URL" == https://github.com && "$GITHUB_REPOSITORY" == razzant/claudexor ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/$QA_BRANCH" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$QA_BASE" =~ ^[0-9a-f]{40}$ && "$QA_PRODUCT_TREE" =~ ^[0-9a-f]{40}$ ]]
+
+          # A clean full checkout of exactly the pushed commit, whose only parent is the base.
+          [[ "$PWD" -ef "$GITHUB_WORKSPACE" && -d .git && ! -L .git ]]
+          [[ "$(git rev-parse --show-prefix)" == "" ]]
+          [[ "$(git remote get-url origin)" == https://github.com/razzant/claudexor ]]
+          [[ "$(git rev-parse --is-shallow-repository)" == false ]]
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse --verify "refs/remotes/origin/$QA_BRANCH")" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 "$GITHUB_SHA")" == "$GITHUB_SHA $QA_BASE" ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all --ignored)" ]]
+          [[ "$(git write-tree)" == "$(git rev-parse "$GITHUB_SHA^{tree}")" ]]
+
+          # The commit adds exactly the transport files to the candidate tree.
+          transport=(
+            "$QA_WORKFLOW_FILE"
+            "$QA_HELPERS/AccountRowLocationRefusalRenderQA.swift"
+            "$QA_HELPERS/credential-profile-wire.config.ts"
+            "$QA_HELPERS/credential-profile-wire.test.ts"
+          )
+          added="$(git diff --no-renames --name-status "$QA_BASE" "$GITHUB_SHA" -- "$QA_WORKFLOW_FILE" "$QA_HELPERS" | LC_ALL=C sort)"
+          [[ "$added" == "$(printf 'A\t%s\n' "${transport[@]}" | LC_ALL=C sort)" ]]
+          git switch --quiet --detach "$GITHUB_SHA"
+          git rm --quiet -- "${transport[@]}"
+          [[ "$(git write-tree)" == "$QA_PRODUCT_TREE" ]]
+
+          # Stage the candidate on the base, as a contributor does before committing.
+          git reset --quiet --soft "$QA_BASE"
+          [[ "$(git rev-parse --verify HEAD)" == "$QA_BASE" ]]
+          for path in "$QA_WORKFLOW_FILE" "$QA_HELPERS" .toolchain; do
+            [[ ! -e "$path" && ! -L "$path" ]]
+          done
+          printf 'transport commit %s\nHEAD %s\nindex tree %s\n' "$GITHUB_SHA" "$QA_BASE" "$QA_PRODUCT_TREE"
+
+      - &setup_node
+        name: Set up the pinned Node
+        id: node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Verify the staged candidate before the gate
+        id: verified
+        run: &verify |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { execFileSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { lstatSync, readFileSync } from "node:fs";
+
+          const git = (...args) => execFileSync("git", args, { encoding: "utf8" });
+          const { QA_BASE, QA_PRODUCT_TREE, QA_WORKFLOW_FILE, QA_HELPERS } = process.env;
+          const fail = (message) => {
+            throw new Error(message);
+          };
+          if (git("rev-parse", "--verify", "HEAD").trim() !== QA_BASE) fail("HEAD is not the base");
+          if (git("write-tree").trim() !== QA_PRODUCT_TREE) fail("The index is not the candidate tree");
+          for (const path of [QA_WORKFLOW_FILE, QA_HELPERS, ".toolchain"]) {
+            if (lstatSync(path, { throwIfNoEntry: false })) fail(`QA transport path present: ${path}`);
+          }
+          const untracked = git("ls-files", "--others", "--exclude-standard", "-z").split("\0").filter(Boolean);
+          if (untracked.length > 0) fail(`Untracked files: ${untracked.join(", ")}`);
+
+          // Every tracked path is a regular file with the candidate's bytes and mode.
+          const entries = git("ls-tree", "-r", "-z", QA_PRODUCT_TREE).split("\0").filter(Boolean);
+          for (const entry of entries) {
+            const tab = entry.indexOf("\t");
+            const [mode, type, oid] = entry.slice(0, tab).split(" ");
+            const path = entry.slice(tab + 1);
+            const stat = lstatSync(path, { throwIfNoEntry: false });
+            if (type !== "blob" || !["100644", "100755"].includes(mode) || !stat?.isFile()) {
+              fail(`Unexpected entry or file type: ${mode} ${type} ${path}`);
+            }
+            if (Boolean(stat.mode & 0o100) !== (mode === "100755")) fail(`Unexpected executable bit: ${path}`);
+            const bytes = readFileSync(path);
+            const onDisk = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+            if (onDisk !== oid) fail(`Bytes differ from the candidate: ${path}`);
+          }
+          console.log(`HEAD is ${QA_BASE}; the index and ${entries.length} files on disk are ${QA_PRODUCT_TREE}`);
+          JS
+
+      - name: Provision the pinned Betterleaks
+        run: |
+          set -euo pipefail
+          node scripts/provision-betterleaks.mjs --dest "$RUNNER_TEMP/betterleaks/betterleaks"
+          printf 'CLAUDEXOR_BETTERLEAKS_PATH=%s\n' "$RUNNER_TEMP/betterleaks/betterleaks" >> "$GITHUB_ENV"
+
+      # Scans the transport commit, helpers included, and the candidate tree.
+      - name: Publication scan before dependencies
+        run: node scripts/publication-scan.mjs --repo . --range "$QA_BASE..$GITHUB_SHA" --tree "$QA_PRODUCT_TREE"
+
+      # pnpm comes from the packageManager field in package.json, as in ci.yml.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Check tool versions and install frozen dependencies
+        id: install
+        run: |
+          set -euo pipefail
+          [[ "$(node --version)" == "v$(cat .node-version)" ]]
+          [[ "pnpm@$(pnpm --version)" == "$(node -p 'require("./package.json").packageManager')" ]]
+          pnpm install --frozen-lockfile
+
+      - name: Run the contributor gate once
+        id: gate
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          # The concept gate walks commits, and here they end at the base, so it
+          # cannot see a staged Bible edit. The candidate has none.
+          git diff --quiet --no-ext-diff "$QA_BASE" "$QA_PRODUCT_TREE" -- CLAUDEXOR_BIBLE.md
+          pnpm release:verify:node
+
+      - name: Verify the candidate after the gate
+        id: after_gate
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: *verify
+
+      # Also runs after an unrelated gate failure, as long as the files the
+      # build read are still exactly the candidate.
+      - name: Capture the 12 HTTP bodies from the built packages
+        id: wire
+        if: ${{ !cancelled() && steps.after_gate.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          trap 'rm -rf .toolchain' EXIT
+          mkdir -p ".toolchain/$QA_HELPERS"
+          for name in credential-profile-wire.config.ts credential-profile-wire.test.ts; do
+            git cat-file blob "$GITHUB_SHA:$QA_HELPERS/$name" > ".toolchain/$QA_HELPERS/$name"
+          done
+          mkdir "$RUNNER_TEMP/qa-wire"
+          export QA_WIRE_OUTPUT="$RUNNER_TEMP/qa-wire/credential-profile-wire.json"
+          export QA_VITE_CACHE="$RUNNER_TEMP/qa-vite-cache"
+          # vitest.setup.ts creates the test's Claudexor config dir under TMPDIR.
+          TMPDIR="$(mktemp -d "$RUNNER_TEMP/qa-tmp.XXXXXX")"
+          export TMPDIR
+          pnpm exec vitest run --config ".toolchain/$QA_HELPERS/credential-profile-wire.config.ts"
+          [[ "$(ls -A "$RUNNER_TEMP/qa-wire")" == "credential-profile-wire.json" ]]
+          sha256sum "$QA_WIRE_OUTPUT"
+
+      - name: Verify the candidate after the helpers are removed
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && steps.node.outcome == 'success' }}
+        run: *verify
+
+      - name: Upload the HTTP bodies
+        if: ${{ !cancelled() && steps.wire.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: credential-profile-wire-426df1bd
+          path: ${{ runner.temp }}/qa-wire/credential-profile-wire.json
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    name: "macOS: account rows rendered offscreen, related Swift tests"
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      QA_RUNNER_OS: macOS
+    steps:
+      - *checkout
+      - *stage
+      - *setup_node
+
+      - name: Verify the staged candidate before the tests
+        id: verified
+        run: *verify
+
+      - name: Related ClaudexorKit tests
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          swift --version
+          swift test --package-path apps/macos/ClaudexorKit \
+            --filter 'AccountResourceTests|credentialProfileStatusCarriesItsTypedVendorReason'
+
+      - name: Related ClaudexorApp tests
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          tests=(
+            RemoteRoutingTests
+            RemoteLoginTests
+            retryFollowsTheSetupJobsOwnRefusedAccount
+            agyLocationRefusalShowsItsSentenceOnceAndNeverStartsALogin
+            accountReadinessRequiresExactPassedSourceVerification
+            autoLoginRequiresProvenIdleRecovery
+            loginTooltipUsesTheDeclaredTransport
+            primaryCTAFollowsTheCauseLadder
+            remoteLocationRefusalNamesItsConnection
+            quotaAbsenceNamesTheRefusalShownAboveOnce
+            refusedAccountLoginIsNeverTheMarkedPrimary
+            profileReadinessNamesTheRefusalAndItsAge
+            jobMessageNamesTheRefusalShownAbove
+            jobStatusLineNeverContradictsItself
+            deviceLoginReconcilesOnlyTheKnownProtocolFalseNegative
+          )
+          swift test --package-path apps/macos/ClaudexorApp --filter "$(IFS='|'; printf '%s' "${tests[*]}")"
+
+      - name: Render the account rows offscreen in light and dark
+        id: render
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          helper=apps/macos/ClaudexorApp/Tests/ClaudexorAppTests/AccountRowLocationRefusalRenderQA.swift
+          output="$RUNNER_TEMP/qa-render"
+          [[ ! -e "$helper" && ! -L "$helper" && ! -e "$output" ]]
+          trap 'rm -f "$helper"' EXIT
+          git cat-file blob "$GITHUB_SHA:$QA_HELPERS/AccountRowLocationRefusalRenderQA.swift" > "$helper"
+          status=0
+          CX_LOCATION_REFUSAL_RENDER_QA=1 CX_LOCATION_REFUSAL_RENDER_OUTPUT="$output" \
+            swift test --package-path apps/macos/ClaudexorApp --filter AccountRowLocationRefusalRenderQA || status=$?
+          # Complete evidence is kept even when an expectation failed; the step still fails.
+          if [[ "$(LC_ALL=C ls -A "$output" 2>/dev/null)" != $'agy-rows-dark.png\nagy-rows-light.png\nmanifest.json' ]]; then
+            echo "::error::The render test did not write exactly the two PNGs and the manifest"
+            exit 1
+          fi
+          (cd "$output" && shasum -a 256 agy-rows-dark.png agy-rows-light.png manifest.json)
+          echo "evidence=complete" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Verify the candidate after the helper is removed
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && steps.node.outcome == 'success' }}
+        run: *verify
+
+      - name: Upload the rendered rows
+        if: ${{ !cancelled() && steps.render.outputs.evidence == 'complete' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: account-rows-render-426df1bd
+          path: |
+            ${{ runner.temp }}/qa-render/agy-rows-light.png
+            ${{ runner.temp }}/qa-render/agy-rows-dark.png
+            ${{ runner.temp }}/qa-render/manifest.json
+          if-no-files-found: error
+          retention-days: 30

@@ -217,7 +217,7 @@ export function buildRunOrchestrator(args: {
     credentialUnusable: () => credentialUnusableLedger.live(),
     credentialEvidence: credentialUnusableLedger,
     preProgressRefusals: refusalMemory(args.accounts, registered),
-    runStartProbe: readiness && ((adapter) => readiness.runStartProbe(adapter)),
+    runStartProbe: readiness && ((adapter, rotation) => readiness.runStartProbe(adapter, rotation)),
     reviewerPanel: p.reviewerPanel,
     reviewerModels:
       p.reviewerModels && typeof p.reviewerModels === "object" ? p.reviewerModels : undefined,

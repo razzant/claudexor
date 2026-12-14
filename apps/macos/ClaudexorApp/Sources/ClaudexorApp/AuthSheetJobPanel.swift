@@ -25,6 +25,12 @@ struct AuthSheetJobPanel: View {
     var deviceAuthFallback: AuthSheetPresentation.DeviceAuthFallback? = nil
     var startTerminalFallback: () -> Void = {}
     var targetMismatchMessage: String? = nil
+    /// A job of an account the vendor refused where it is (#793): a new login is
+    /// no cure, so not even the advanced Retry invites one; the message names the
+    /// sentence the readiness panel shows above instead of repeating it, and its
+    /// help keeps it whole.
+    var refusal = AuthSheetPresentation.JobRefusal()
+    private var offersRetry: Bool { refusal.retryOffered && job.canRetry }
 
     /// M9-UX item 4: the terminal command + Guide/Retry are secondary detail,
     /// collapsed by default so the live-login controls stay the clear focus.
@@ -47,7 +53,8 @@ struct AuthSheetJobPanel: View {
                         .foregroundStyle(Self.color(job.state))
                 }
 
-                Text(job.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(AuthSheetPresentation.jobMessage(job.message, refusalShown: refusal.refusalShown))
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled).help(job.message)
 
                 if let targetMismatchMessage {
                     Label(targetMismatchMessage, systemImage: "person.crop.circle.badge.exclamationmark")
@@ -101,7 +108,7 @@ struct AuthSheetJobPanel: View {
                 }
 
                 primaryActionsRow
-                if job.command != nil || job.canRetry || job.guideUrl != nil {
+                if job.command != nil || offersRetry || job.guideUrl != nil {
                     DisclosureRow("Advanced — terminal command & guide", isExpanded: $showAdvanced) {
                         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                             if let command = job.command {
@@ -164,7 +171,7 @@ struct AuthSheetJobPanel: View {
 
     @ViewBuilder private var advancedActionsRow: some View {
         HStack(spacing: Theme.Spacing.sm) {
-            if job.canRetry {
+            if offersRetry {
                 Button("Retry", action: retryJob)
                     .buttonStyle(.bordered)
                     .disabled(actionInFlight || activeStateUnknown)

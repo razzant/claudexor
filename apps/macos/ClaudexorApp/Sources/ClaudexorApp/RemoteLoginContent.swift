@@ -29,17 +29,19 @@ struct RemoteLoginContent: View {
                         Text(job.message).font(.callout).textSelection(.enabled)
                         if job.isTerminal {
                             let presentation = RemoteDeviceLoginTerminalPresentation(
-                                jobState: job.state,
-                                selectionReason: job.authCapability?.receipt?.selectionReason,
-                                effectiveRoute: job.authCapability?.receipt?.effective,
-                                effectiveSource: job.authCapability?.receipt?.effectiveSource,
-                                nativeSessionVerified: session.readiness?.nativeSessionVerified == true,
-                                harnessRoutable: session.readiness?.harnessRoutable == true)
+                                job: job, readiness: session.readiness)
                             Label(presentation.label, systemImage: presentation.systemImage)
                                 .foregroundStyle(presentation.color)
                             if presentation == .readyWithWarning {
                                 Text("The account is signed in and ready. An extra setup check failed.")
                                     .font(.caption).foregroundStyle(.secondary)
+                            }
+                            // This job's own account, refreshed once it ended (#793):
+                            // its refusal beside the job's outcome, never in place of it.
+                            if let refusal = session.readiness?.refusal {
+                                Text(refusal.line(beside: job.message))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
                             }
                         }
                     } else {

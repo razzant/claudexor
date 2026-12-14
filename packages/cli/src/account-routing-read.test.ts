@@ -529,3 +529,61 @@ describe("CLI and MCP consumers of the additive read", () => {
     expect(validate(degraded)).toBe(true);
   });
 });
+
+describe("a typed vendor refusal over the real HTTP path (#793)", () => {
+  it("reaches the CLI and MCP through their opt-in header; a reader without it keeps the earlier shape", async () => {
+    const agy = {
+      ...profile,
+      harness_id: "agy",
+      isolation_locator: "/tmp/claudexor-routing-read/agy",
+    };
+    const refused = {
+      ...status,
+      harness_id: "agy",
+      verification: "failed",
+      verification_source: "vendor",
+      verification_reason: "unsupported_location",
+      detail: "Fixture vendor sentence.",
+    };
+    const profiles = [{ profile: agy, status: refused, identity: null }];
+    const refusedListing = ControlCredentialProfilesResponse.parse({ ...listing, profiles });
+    const refusedSnapshot = ControlCredentialProfilesSnapshotResponse.parse({
+      ...snapshot,
+      profiles,
+    });
+    const { verification_reason, ...legacyStatus } = refusedListing.profiles[0]!.status;
+    expect(verification_reason).toBe("unsupported_location");
+    const server = new DaemonControlApiServer({
+      token: "fixture",
+      daemon: {} as DaemonFacadeClient,
+      services: {
+        credentialProfiles: vi.fn(async (input?: { snapshot?: boolean }) =>
+          input?.snapshot ? refusedSnapshot : refusedListing,
+        ),
+        accountRoutingEvidence: vi.fn(async () => evidence),
+      },
+    });
+    const { host, port } = await server.start();
+    closers.push(() => server.stop());
+    target.addr = { baseUrl: `http://${host}:${port}`, token: "fixture" };
+    for (const path of ["/v2/credential-profiles", "/v2/credential-profiles?snapshot=true"]) {
+      const plain = await fetch(`${target.addr.baseUrl}${path}`, { headers });
+      expect(((await plain.json()) as typeof listing).profiles[0]!.status).toEqual(legacyStatus);
+    }
+    let out = capture();
+    expect(await accountsCommandWithDeps(parseArgs(["accounts"]), false)).toBe(0);
+    expect(out()).toContain(
+      "  agy/work: available (unsupported_location)\n    Fixture vendor sentence.",
+    );
+    vi.restoreAllMocks();
+    out = capture();
+    expect(await profilesCommandWithDeps(parseArgs(["profiles"]), false)).toBe(0);
+    expect(out()).toContain(
+      "  work [config_dir_login] available (unsupported_location) — Fixture vendor sentence.",
+    );
+    const joined = await catalogQuery("__accounts");
+    expect(joined["profiles"]).toEqual(refusedListing.profiles);
+    const validate = new Ajv({ strict: false, allErrors: true }).compile(accountsOutput());
+    expect(validate(joined), JSON.stringify(validate.errors)).toBe(true);
+  });
+});
