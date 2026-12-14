@@ -8,7 +8,12 @@ import {
   type ControlOperationDescriptor,
   ControlHarnessSetupHarness,
 } from "@claudexor/schema";
-import { queryParam, resumeHeader, STORE_IDENTITY_HEADER } from "./operation-parameters.js";
+import {
+  PROFILE_REASONS_HEADER,
+  queryParam,
+  resumeHeader,
+  STORE_IDENTITY_HEADER,
+} from "./operation-parameters.js";
 import {
   CAPABILITIES_HEADER,
   FAILURE_CODES_HEADER,
@@ -113,7 +118,7 @@ const operations: ControlOperationDescriptor[] = [
     "mutating",
     "ControlCredentialProfileCreateRequest",
     "ControlCredentialProfileCreateResponse",
-    { idempotency: "natural" },
+    { idempotency: "natural", parameters: [PROFILE_REASONS_HEADER] },
   ),
   j(
     "PATCH",
@@ -121,7 +126,7 @@ const operations: ControlOperationDescriptor[] = [
     "mutating",
     "ControlCredentialProfileUpdateRequest",
     "ControlCredentialProfileUpdateResponse",
-    { idempotency: "natural" },
+    { idempotency: "natural", parameters: [PROFILE_REASONS_HEADER] },
   ),
   j(
     "DELETE",

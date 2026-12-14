@@ -179,6 +179,101 @@ describe("account-scoped harness model inventory", () => {
     expect(f.models).not.toHaveBeenCalled();
   });
 
+  it("names a vendor location refusal as such, never as a sign-in problem (#793)", async () => {
+    const f = fixture();
+    f.adapter.probeCredentialProfile = async (profile) => ({
+      profile_id: profile.profile_id,
+      harness_id: profile.harness_id,
+      availability: "available",
+      verification: "failed",
+      verification_source: "vendor",
+      verification_reason: "unsupported_location",
+      detail: "fixture vendor sentence",
+      last_verified_at: null,
+    });
+    const response = await harnessAccountModels(f.input);
+    expect(response.accounts[0]).toMatchObject({
+      availability: "unavailable",
+      problem: { code: "account_location_unsupported" },
+    });
+    expect(JSON.stringify(response.accounts[0]?.problem)).not.toContain("fixture");
+    expect(f.models).not.toHaveBeenCalled();
+  });
+
+  it("answers an older quota rejection with a newer location refusal, per account (#793)", async () => {
+    const f = fixture();
+    const refusedAt = "2026-12-13T10:00:01.000Z";
+    f.adapter.probeCredentialProfile = async (profile) =>
+      profile.profile_id === "a"
+        ? {
+            profile_id: "a",
+            harness_id: profile.harness_id,
+            availability: "available",
+            verification: "failed",
+            verification_source: "vendor",
+            verification_reason: "unsupported_location",
+            detail: "fixture vendor sentence",
+            last_verified_at: refusedAt,
+          }
+        : {
+            profile_id: profile.profile_id,
+            harness_id: profile.harness_id,
+            availability: "available",
+            verification: "passed",
+            verification_source: "local_store",
+            last_verified_at: null,
+          };
+    const rejected = (subject_id: string, observed_at: string) => ({
+      subject: {
+        harness: "fake-success",
+        credential_route: "vendor_native" as const,
+        plan_label: null,
+        subject_id,
+      },
+      reason: "auth_revoked" as const,
+      detail: "fixture quota rejection",
+      observed_at,
+    });
+    const codes = async (at: string) => {
+      accountObservations.invalidate();
+      const response = await harnessAccountModels({
+        ...f.input,
+        quota: { snapshots: [], absences: [rejected("a", at), rejected("b", at)] },
+      });
+      return response.accounts.map((row) => row.problem?.code);
+    };
+    // The sibling's own rejection stays a sign-in problem either way.
+    expect(await codes("2026-12-13T10:00:00.000Z")).toEqual([
+      "account_location_unsupported",
+      "auth_required",
+    ]);
+    // A rejection as new as the refusal, or newer, still asks for a sign-in.
+    for (const at of [refusedAt, "2026-12-13T10:00:02.000Z"])
+      expect(await codes(at)).toEqual(["auth_required", "auth_required"]);
+  });
+
+  it("never states the location refusal from a partial or stale tuple (#793)", async () => {
+    const f = fixture();
+    for (const partial of [
+      { availability: "unknown", verification: "not_run", stale: true },
+      { availability: "available", verification: "failed", verification_source: "local_store" },
+    ] as const) {
+      accountObservations.invalidate();
+      f.adapter.probeCredentialProfile = async (profile) => ({
+        profile_id: profile.profile_id,
+        harness_id: profile.harness_id,
+        verification_source: "vendor",
+        verification_reason: "unsupported_location",
+        detail: "fixture vendor sentence",
+        last_verified_at: null,
+        ...partial,
+      });
+      const problem = (await harnessAccountModels(f.input)).accounts[0]?.problem;
+      expect(problem?.code).not.toBe("account_location_unsupported");
+      expect(problem?.message).toBe("The account has no verified current catalog credential");
+    }
+  });
+
   it("filters account rows by the requested credential route and rejects a conflicting pin", async () => {
     const f = fixture();
     f.input.config.credential_profiles[1] = CredentialProfile.parse({

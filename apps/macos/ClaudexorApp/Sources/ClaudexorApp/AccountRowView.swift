@@ -84,6 +84,11 @@ struct AccountRowView: View {
         }
         var details: [AlignedRowDetail] = []
         details.append(quotaDetail)
+        // #793: the vendor's fixed sentence, its "Last checked" age and any "Last known"
+        // label are a refused row's main fact; the limit leaves the popover room for all.
+        if let reason = row.refusalDetail {
+            details.append(AlignedRowDetail(102, reason, emphasis: .warning, lineLimit: 7))
+        }
         // Model-scoped routing evidence, never a readiness verdict.
         if let refusals = AccountsPresentation.refusalLine(
             row.refusalMarks, credentialUnusable: row.credentialUnusable) {
@@ -109,7 +114,7 @@ struct AccountRowView: View {
     }
 
     private var readinessHelp: String {
-        let summary = row.verified ? "Verified" : "Not verified — log in"
+        let summary = row.readinessSummary
         guard let detail = row.hiddenReadinessDetail else { return summary }
         return "\(summary)\n\(detail)"
     }
@@ -179,14 +184,14 @@ struct AccountRowView: View {
     }
 
     private var manageButton: some View {
-        Button(row.verified ? "Manage" : "Log in", action: login)
+        Button(row.offersLogin ? "Log in" : "Manage", action: login)
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(loginDisabled)
             .fixedSize()
-            .help(row.verified
-                ? "Manage this account's vendor login."
-                : "Start the official vendor login for this account.")
+            .help(row.offersLogin
+                ? "Start the official vendor login for this account."
+                : "Manage this account's vendor login.")
     }
 
     /// The delete control, or a clear spacer that still holds the column (so the

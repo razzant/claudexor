@@ -1024,6 +1024,57 @@ describe("vendor credential observation (honest profile verification)", () => {
     expect(withVendorCredentialObservation(local, null)).toEqual(local);
   });
 
+  it("lets a revocation replace a typed location refusal, reason included (#793)", () => {
+    const refused = {
+      ...local,
+      verification: "failed",
+      verification_source: "vendor",
+      verification_reason: "unsupported_location",
+    } as const;
+    const status = withVendorCredentialObservation(
+      refused,
+      vendorCredentialObservation({ snapshots: [], absences: [revoked] }, "claude", "work"),
+    );
+    expect(status).toMatchObject({ verification: "failed", detail: "oauth/usage responded 401" });
+    expect(status).not.toHaveProperty("verification_reason");
+    // Without a revocation the probe's typed reason stands.
+    expect(withVendorCredentialObservation(refused, null)).toEqual(refused);
+  });
+
+  it("keeps a location refusal dated strictly after the rejection, nothing else (#793)", () => {
+    const rejection = vendorCredentialObservation(
+      { snapshots: [], absences: [revoked] },
+      "claude",
+      "work",
+    );
+    const refusedAt = (last_verified_at: string | null) =>
+      ({
+        ...local,
+        verification: "failed",
+        verification_source: "vendor",
+        verification_reason: "unsupported_location",
+        detail: "fixture vendor sentence",
+        last_verified_at,
+      }) as const;
+    const newer = refusedAt("2026-07-17T12:00:01Z");
+    expect(withVendorCredentialObservation(newer, rejection)).toEqual(newer);
+    for (const status of [
+      refusedAt("2026-07-17T12:00:00Z"),
+      refusedAt("2026-07-17T11:59:59Z"),
+      refusedAt(null),
+      { ...newer, stale: true },
+      { ...newer, verification_source: "local_store" },
+      { ...newer, availability: "unavailable" },
+    ] as const) {
+      const composed = withVendorCredentialObservation(status, rejection);
+      expect(composed).toMatchObject({
+        verification: "failed",
+        detail: "oauth/usage responded 401",
+      });
+      expect(composed).not.toHaveProperty("verification_reason");
+    }
+  });
+
   it("keeps an expired-refreshable profile locally passed and admissible", () => {
     const observation = vendorCredentialObservation(
       { snapshots: [], absences: [awaitingVendorRefresh] },
@@ -1092,6 +1143,26 @@ describe("run admission reads the vendor's verdict, not just the local store", (
       quota: { snapshots: [], absences: [revoked] },
     });
     expect(verdict).toBe("oauth/usage responded 401");
+  });
+
+  it("refuses with a newer location refusal's own sentence, not the older rejection (#793)", async () => {
+    const verdict = await selectedProfileAvailability({
+      registry: [work],
+      profileId: "work",
+      harnessId: "claude",
+      probe: async () => ({
+        profile_id: "work",
+        harness_id: "claude",
+        availability: "available",
+        verification: "failed",
+        verification_source: "vendor",
+        verification_reason: "unsupported_location",
+        detail: "fixture vendor sentence",
+        last_verified_at: "2026-07-17T12:00:01Z",
+      }),
+      quota: { snapshots: [], absences: [revoked] },
+    });
+    expect(verdict).toBe("fixture vendor sentence");
   });
 
   it("still admits when the poller has no verdict for that subject", async () => {

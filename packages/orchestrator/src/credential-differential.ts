@@ -27,6 +27,7 @@ import type {
   QuotaAbsence,
   CredentialRoute,
 } from "@claudexor/schema";
+import { isUnsupportedLocationStatus } from "@claudexor/schema";
 import { staticRotationCandidates, type ProfilePolicy } from "./credential-profile-rotation.js";
 import {
   probeCredentialProfileStatus,
@@ -209,7 +210,9 @@ export async function differentialSubjectVerdict(args: {
       await probeCredentialProfileStatus(args.profile, args.probe),
       quota,
     );
-    if (status.verification === "failed") {
+    // A typed location refusal (#793) describes the account where it is now;
+    // each probe reads it again, so it never becomes an hour-long mark.
+    if (status.verification === "failed" && !isUnsupportedLocationStatus(status)) {
       return observation(ctx, "verification_failed", "local_probe", null, status.detail ?? null);
     }
   }

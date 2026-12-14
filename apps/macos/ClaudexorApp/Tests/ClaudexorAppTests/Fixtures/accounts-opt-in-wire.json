@@ -95,6 +95,15 @@
             "enum": ["1"],
             "schemaRef": null,
             "description": "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved."
+          },
+          {
+            "name": "x-claudexor-profile-reasons",
+            "location": "header",
+            "required": false,
+            "repeatable": false,
+            "enum": ["1"],
+            "schemaRef": null,
+            "description": "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode."
           }
         ],
         "responseSchema": "ControlCredentialProfilesQueryResponse",

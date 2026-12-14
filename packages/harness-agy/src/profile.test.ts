@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HarnessRunSpec, type CredentialProfile } from "@claudexor/schema";
 import { claudexorOwnedRoot } from "@claudexor/util";
 import { createAgyAdapter } from "./index.js";
+import { AGY_UNSUPPORTED_LOCATION } from "./eligibility.js";
 import { AgyProfileKeychainError } from "./keychain.js";
 import {
   agyProfileLoginIdentity,
@@ -166,6 +167,146 @@ describe("agy profile route and vendor probe", () => {
       availability: "unavailable",
       verification: "failed",
       verification_source: "vendor",
+    });
+  });
+
+  describe("location refusal from a scripted child (#793)", () => {
+    const S = AGY_UNSUPPORTED_LOCATION;
+    // The lines #793 quotes from agy's own log; no live stream was captured.
+    const issueLog = [
+      "I1212 10:00:00.000001   4242 printmode.go:494] Print mode: authenticated as person@example.com",
+      `server_oauth.go:133] Account ineligible: ${S}`,
+      `printmode.go:298] Print mode: eligibility check failed: Eligibility check failed: ${S}`,
+    ];
+    const other = "server_oauth.go:133] Account ineligible: fixture other reason";
+    const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
+    async function probe(stdout: object, stderr: string[], end = "exit 1") {
+      const lines = stderr.map(quote).join(" ");
+      const { home } = fixture(
+        `#!/bin/sh\nprintf '%s\\n' ${lines} >&2\nprintf '%s\\n' ${quote(JSON.stringify(stdout))}\n${end}\n`,
+      );
+      return probeAgyCredentialProfile(profile(home), {
+        runModelProbe: defaultAgyModelProbe,
+        prepareProfileKeychain: () => undefined,
+      });
+    }
+
+    it.each([
+      ["the issue's lines beside no error", { status: "ERROR" }, issueLog, "exit 1"],
+      [
+        "the issue's lines beside a null error",
+        { status: "ERROR", error: null },
+        issueLog,
+        "exit 1",
+      ],
+      [
+        "the issue's lines beside a generic error",
+        { status: "ERROR", error: "fixture generic failure" },
+        issueLog,
+        "exit 1",
+      ],
+      ["the sentence alone as the error", { status: "ERROR", error: S }, [], "exit 1"],
+      [
+        "the inner verdict as the error, even at exit 0",
+        { status: "ERROR", error: { message: `Eligibility check failed: ${S}` } },
+        [],
+        "exit 0",
+      ],
+    ])("types %s as signed in but unusable", async (_, stdout, stderr, end) => {
+      const asked = Date.now();
+      const { last_verified_at: dated, ...status } = await probe(stdout, stderr, end);
+      expect(status).toEqual({
+        profile_id: "work",
+        harness_id: "agy",
+        availability: "available",
+        verification: "failed",
+        verification_source: "vendor",
+        verification_reason: "unsupported_location",
+        detail: S,
+      });
+      // The vendor's verdict is dated within this probe.
+      expect(Date.parse(dated ?? "")).toBeGreaterThanOrEqual(asked);
+      expect(Date.parse(dated ?? "")).toBeLessThanOrEqual(Date.now());
+    });
+
+    it("dates the refusal when the vendor was asked, never when it answered", async () => {
+      const { home } = fixture("#!/bin/sh\nexit 0\n");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+        const status = await probeAgyCredentialProfile(profile(home), {
+          runModelProbe: async () => {
+            vi.setSystemTime(new Date("2026-12-13T10:00:05.000Z"));
+            return { kind: "unsupported_location", detail: S };
+          },
+          prepareProfileKeychain: () => undefined,
+        });
+        expect(status).toMatchObject({
+          verification_reason: "unsupported_location",
+          last_verified_at: "2026-12-13T10:00:00.000Z",
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ["another eligibility verdict", { status: "ERROR" }, [...issueLog, other], "exit 1"],
+      ["a non-location verdict", { status: "ERROR" }, [other], "exit 1"],
+      [
+        "a verdict ending in the sentence after another",
+        { status: "ERROR", error: `Account ineligible: ${S}` },
+        [`${other}. ${S}`],
+        "exit 1",
+      ],
+      ["the issue's lines alone at exit 0", { status: "ERROR" }, issueLog, "exit 0"],
+      ["a wrapped sentence", { status: "ERROR", error: `Error: ${S}` }, [], "exit 1"],
+      ["an unreadable error", { status: "ERROR", error: { code: 7 } }, issueLog, "exit 1"],
+      [
+        "private text",
+        { status: "ERROR", error: "fixture person@example.com" },
+        ["fixture me"],
+        "exit 1",
+      ],
+    ])("keeps %s a generic failure that quotes nothing", async (_, stdout, stderr, end) => {
+      const status = await probe(stdout, stderr, end);
+      expect(status).toMatchObject({
+        availability: "unknown",
+        verification: "not_run",
+        detail: `agy returned an unsuccessful status (${end}; status ERROR)`,
+      });
+      expect(JSON.stringify(status)).not.toMatch(/fixture|person@|location/);
+    });
+
+    it("keeps a signal, auth first and a SUCCESS that logged the same lines", async () => {
+      const killed = await probe({ status: "ERROR" }, issueLog, "kill -TERM $$");
+      expect(killed).toMatchObject({
+        availability: "unknown",
+        detail: "agy exited by signal SIGTERM",
+      });
+      const auth = { status: "ERROR", error: "authentication required. Run agy to log in" };
+      const rejected = await probe(auth, issueLog);
+      expect(rejected).toMatchObject({ availability: "unavailable", verification: "failed" });
+      const success = { status: "SUCCESS", command: { data: { id: "fixture-model" } } };
+      const accepted = await probe(success, issueLog, "exit 0");
+      expect(accepted).toMatchObject({ availability: "available", verification: "passed" });
+      for (const status of [killed, rejected, accepted])
+        expect(JSON.stringify(status)).not.toMatch(/person@|location|verification_reason/);
+    });
+
+    it("never reads the lines of a stream cut at its bound", async () => {
+      const logged = issueLog.map(quote).join(" ");
+      const { bin, home } = fixture(
+        `#!/bin/sh\nprintf '%s\\n' '{"status":"ERROR"}'\nprintf '%s\\n' ${logged} ${quote("x".repeat(200))} >&2\nexec sleep 30\n`,
+      );
+      const result = await runAgyPrintCommand(bin, "/model", agyProfileRunEnv(home), {
+        maxStderrBytes: issueLog.join("\n").length + 16,
+      });
+      expect(result).toMatchObject({ kind: "failed", reason: "output_overflow" });
+      const classified = classifyAgyModelProbeResult(result);
+      expect(classified).toMatchObject({ kind: "probe_failed" });
+      expect(JSON.stringify(classified)).toMatch(/exceeded its bounded stream limit on stderr/);
+      expect(JSON.stringify(classified)).not.toMatch(/person@|location/);
     });
   });
 
@@ -686,6 +827,173 @@ describe("shared agy print classifier", () => {
     });
     // A rejection phrase under another status proves nothing about the credential.
     expect(completed('{"status":"SUCCESS","error":"token expired"}', 1).kind).toBe("probe_failed");
+  });
+
+  describe("location refusal (#793)", () => {
+    const S = AGY_UNSUPPORTED_LOCATION;
+    const refused = { kind: "unsupported_location", detail: S };
+    // The two forms #793 quotes from agy's log, after their Go source headers.
+    const quoted = [
+      `Account ineligible: ${S}`,
+      `Print mode: eligibility check failed: Eligibility check failed: ${S}`,
+    ];
+    // As the envelope's own error, the sentence alone, the second line without
+    // its `Print mode: ` prefix or its inner verdict also say it.
+    const stripped = `eligibility check failed: Eligibility check failed: ${S}`;
+    const stated = [...quoted, S, stripped, `Eligibility check failed: ${S}`];
+    const envelope = (error: unknown, status = "ERROR") =>
+      JSON.stringify(error === undefined ? { status } : { status, error });
+    const drained = (
+      stderr: string,
+      complete = true,
+      stdout = envelope(undefined),
+      code: number | null = 1,
+    ) =>
+      classifyAgyPrintResult({
+        kind: "completed",
+        code,
+        signal: null,
+        stdout,
+        stderr,
+        ...(complete ? { stderrComplete: true as const } : {}),
+      });
+
+    it.each(stated)("types a stated form as the vendor error at any exit: %s", (error) => {
+      expect(completed(envelope(error), 1)).toEqual(refused);
+      // The vendor's own answer, like an auth rejection: also at exit 0, 2 or none.
+      for (const code of [0, 2, null])
+        expect(completed(envelope({ message: ` ${error} ` }), code)).toEqual(refused);
+    });
+
+    it("never types a fragment, wrapped or quoted prose, another status or an auth rejection", () => {
+      for (const error of [
+        S.slice(0, 60),
+        `Error: ${S}`,
+        `"${quoted[0]}"`,
+        `${S} Contact your administrator.`,
+        `Account ineligible: ${S.toLowerCase()}`,
+        `account ineligible: ${S}`,
+        "Account ineligible: fixture other reason",
+        // A second verdict is not hidden by ending in the same sentence.
+        `Account ineligible: fixture other reason. ${S}`,
+        `Eligibility check failed: fixture other reason. ${quoted[0]}`,
+        `Error: Account ineligible: fixture other reason; ${S}`,
+      ])
+        expect(completed(envelope(error), 1).kind).toBe("probe_failed");
+      expect(completed(envelope(`authentication required: ${S}`), 1).kind).toBe("unauthenticated");
+      // A SUCCESS envelope is success or a nonzero-exit failure, never a refusal.
+      expect(completed(envelope(quoted[0], "SUCCESS"), 1).kind).toBe("probe_failed");
+    });
+
+    it("weighs the envelope's error with every line the same probe wrote to stderr", () => {
+      const line = `server_oauth.go:133] ${quoted[0]}`;
+      const otherVerdict = "Account ineligible: fixture other reason";
+      // A quoted error outranks unrelated lines, also beside a cut stream.
+      expect(drained("fixture unrelated line", true, envelope(quoted[1]))).toEqual(refused);
+      expect(drained("fixture cut line", false, envelope(quoted[1]))).toEqual(refused);
+      // A complete stream's quoted line proves it beside no, null or generic error.
+      for (const error of [undefined, null, "fixture generic failure"])
+        expect(drained(line, true, envelope(error))).toEqual(refused);
+      // An error this reader cannot read might say anything else.
+      for (const error of [{ code: 7 }, {}, ["fixture"], 7])
+        expect(drained(line, true, envelope(error)).kind).toBe("probe_failed");
+      // On stderr the sentence alone or a shorter verdict proves nothing, nor refutes.
+      for (const alone of [
+        S,
+        `printmode.go:298] Eligibility check failed: ${S}`,
+        `printmode.go:298] ${stripped}`,
+      ]) {
+        expect(drained(alone).kind).toBe("probe_failed");
+        expect(drained(alone, true, envelope(quoted[0]))).toEqual(refused);
+      }
+      // Conflicting evidence on either side leaves it generic, even when it
+      // ends in the same sentence.
+      expect(drained(otherVerdict, false, envelope(quoted[1])).kind).toBe("probe_failed");
+      expect(drained(`${otherVerdict}. ${S}`, true, envelope(S)).kind).toBe("probe_failed");
+      expect(drained(line, true, envelope(otherVerdict)).kind).toBe("probe_failed");
+      expect(drained(line, true, envelope("authentication failed or timed out"))).toEqual({
+        kind: "probe_failed",
+        detail:
+          "agy returned an unsuccessful status (exit 1; status ERROR): authentication failed or timed out",
+      });
+    });
+
+    it("weighs only the verdict words without case, never a variant as proof alone", () => {
+      // The same sentence after the same verdict words in another case is no
+      // other verdict beside the vendor's own error.
+      for (const variant of [
+        `printmode.go:298] Print mode: eligibility check failed: ${S}`,
+        `server_oauth.go:133] ACCOUNT INELIGIBLE: ${S}`,
+      ]) {
+        expect(drained(variant, true, envelope(S))).toEqual(refused);
+        expect(drained(variant, false, envelope({ message: quoted[1] }))).toEqual(refused);
+        // Neither as the error nor on stderr does a variant prove it by itself.
+        expect(drained(variant).kind).toBe("probe_failed");
+        const unprefixed = variant.slice(variant.indexOf("] ") + 2);
+        expect(completed(envelope(unprefixed), 1).kind).toBe("probe_failed");
+      }
+      // The sentence itself is still exact, and other reasons still refute.
+      for (const conflict of [
+        `Print mode: eligibility check failed: ${S.toUpperCase()}`,
+        `Print mode: eligibility check failed: fixture other reason. ${S}`,
+        `account ineligible: ${S} fixture`,
+      ])
+        expect(drained(conflict, true, envelope(S)).kind).toBe("probe_failed");
+    });
+
+    it("reads a complete stderr through Go log headers, never a cut one", () => {
+      const lines = [
+        "I1212 10:00:00.000001   4242 printmode.go:494] Print mode: authenticated as fixture-account",
+        `E1212 10:00:00.000002   4242 server_oauth.go:133] ${quoted[0]}`,
+        `printmode.go:298] ${quoted[1]}`,
+      ].join("\n");
+      expect(drained(lines)).toEqual(refused);
+      expect(drained(`${lines}\r\n`)).toEqual(refused);
+      // A forced drain is not the whole stream.
+      expect(drained(lines, false)).not.toEqual(refused);
+      // A SUCCESS envelope or a signal death keeps its own meaning.
+      expect(drained(lines, true, envelope(undefined, "SUCCESS"), 1).kind).toBe("probe_failed");
+      expect(
+        classifyAgyPrintResult({
+          kind: "completed",
+          code: null,
+          signal: "SIGKILL",
+          stdout: envelope(undefined),
+          stderr: lines,
+          stderrComplete: true,
+        }),
+      ).toEqual({ kind: "probe_failed", detail: "agy exited by signal SIGKILL" });
+    });
+
+    it("takes stderr alone only at the exit #793 reports, never 0, another or no code", () => {
+      const line = `server_oauth.go:133] ${quoted[0]}`;
+      // Circumstantial beside the envelope: exit 0 contradicts ERROR and a
+      // missing code does not show a normal end.
+      for (const code of [0, 2, null])
+        expect(drained(line, true, envelope(undefined), code).kind).toBe("probe_failed");
+      expect(drained(line, true, envelope("fixture generic failure"), 0)).toEqual({
+        kind: "probe_failed",
+        detail: "agy returned an unsuccessful status (exit 0; status ERROR)",
+      });
+      expect(drained(line, true, envelope(undefined), 1)).toEqual(refused);
+    });
+
+    it("lets any other eligibility verdict or known phrase in the stream make it ambiguous", () => {
+      const exact = `server_oauth.go:133] ${quoted[0]}`;
+      for (const other of [
+        "server_oauth.go:133] Account ineligible: fixture other reason",
+        "Eligibility check failed: fixture other reason",
+        // A verdict counts anywhere in a line, in any case, after any prefix.
+        "[fixture] account ineligible: fixture other reason",
+        "authentication required. Run agy to log in",
+        "Authentication failed or timed out: fixture",
+      ]) {
+        const classified = drained(`${exact}\n${other}`);
+        expect(classified.kind).toBe("probe_failed");
+        expect(JSON.stringify(classified)).not.toContain("fixture");
+      }
+      expect(drained("unrelated fixture stderr").kind).toBe("probe_failed");
+    });
   });
 });
 

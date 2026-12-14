@@ -209,7 +209,10 @@ export async function main(): Promise<void> {
       graph: {
         purgeFiles: startupPurgeEffect(noProjectRepoRoot(), laneCredentialStores, abort.signal),
         log,
-        refreshers: quotaRefreshers(diagnostics.logQuotaObservation),
+        refreshers: quotaRefreshers(
+          diagnostics.logQuotaObservation,
+          () => executors?.models.loginReadiness,
+        ),
         subjects: quotaSubjectUniverseFromConfig,
         pacerStore: quotaPacerFileStore(daemonDir()),
       },

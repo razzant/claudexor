@@ -95,6 +95,75 @@ describe("shared account evidence composition", () => {
       ),
     ).toMatchObject({ verification: "failed", verification_source: "local_store" });
   });
+  it("lets an observed refusal replace a probe's typed location reason (#793)", () => {
+    const located = {
+      ...status,
+      verification: "failed",
+      verification_source: "vendor",
+      verification_reason: "unsupported_location",
+      detail: "fixture vendor sentence",
+    } as const;
+    const composed = composeCredentialProfileEvidence(located, evidence([refusal()]));
+    expect(composed).toMatchObject({ verification: "failed", detail: "rejected" });
+    expect(composed).not.toHaveProperty("verification_reason");
+    expect(composeCredentialProfileEvidence(located, evidence([]))).toMatchObject({
+      verification_reason: "unsupported_location",
+      detail: "fixture vendor sentence",
+    });
+  });
+  it("names no sign-in cure for a location refusal newer than the quota rejection (#793)", () => {
+    const rejected = (observed_at: string) => ({
+      snapshots: [],
+      absences: [
+        {
+          subject: {
+            harness: "claude",
+            subject_id: "work",
+            credential_route: "vendor_native" as const,
+            plan_label: null,
+          },
+          reason: "auth_revoked" as const,
+          observed_at,
+          detail: "quota rejection",
+        },
+      ],
+    });
+    const located = {
+      ...status,
+      verification: "failed",
+      verification_source: "vendor",
+      verification_reason: "unsupported_location",
+      detail: "fixture vendor sentence",
+      last_verified_at: "2026-12-13T10:00:01.000Z",
+    } as const;
+    const compose = (
+      input: CredentialProfileStatus,
+      at: string,
+      unusable: CredentialUnusableObservation[] = [],
+    ) => {
+      const notes: string[] = [];
+      const composed = composeCredentialProfileEvidence(
+        input,
+        { ...evidence(unusable), quota: rejected(at) },
+        (cause) => notes.push(cause),
+      );
+      return { composed, notes };
+    };
+    const older = compose(located, "2026-12-13T10:00:00.000Z");
+    expect(older).toEqual({ composed: located, notes: [] });
+    // Listings that compose twice keep it too.
+    expect(compose(older.composed, "2026-12-13T10:00:00.000Z")).toEqual(older);
+    for (const at of ["2026-12-13T10:00:01.000Z", "2026-12-13T10:00:02.000Z"]) {
+      const { composed, notes } = compose(located, at);
+      expect(composed).toMatchObject({ verification: "failed", detail: "quota rejection" });
+      expect(composed).not.toHaveProperty("verification_reason");
+      expect(notes).toEqual(["auth"]);
+    }
+    // An observed sign-in refusal still replaces it with its cure.
+    const observed = compose(located, "2026-12-13T10:00:00.000Z", [refusal()]);
+    expect(observed.composed).toMatchObject({ detail: "rejected" });
+    expect(observed.notes).toEqual(["auth"]);
+  });
   it("model-only and route-only refusals do not poison unrelated choices", () => {
     const scoped = evidence([refusal({ model: "model-a", code: "capability_refused" })]);
     expect(composeCredentialProfileEvidence(status, scoped).verification).toBe("passed");

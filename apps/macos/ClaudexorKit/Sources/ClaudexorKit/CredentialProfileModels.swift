@@ -62,12 +62,27 @@ public struct CredentialProfileEntry: Codable, Sendable, Identifiable, Equatable
         /// and effective platform credential policy.
         /// Dropping it made `passed` read as vendor-confirmed on every client.
         public let verificationSource: String
+        /// Why the vendor refused a signed-in account, when it said so in a form
+        /// the engine recognizes (#793). The raw wire value; consumers read it
+        /// through `isUnsupportedLocation`. nil when the daemon gave none or predates it.
+        public let verificationReason: String?
         public let detail: String?
         public let lastVerifiedAt: String?
+
+        /// The one typed reason this client knows (#793), only where the wire
+        /// contract puts it: `unsupported_location` beside `available`, `failed`
+        /// and `vendor`. The vendor signed the account in but does not serve it
+        /// where it is, and a new login is not the remedy. Any other, empty or
+        /// unpaired value reads as no reason, as on a daemon that sends none.
+        public var isUnsupportedLocation: Bool {
+            verificationReason == "unsupported_location" && availability == "available"
+                && verification == "failed" && verificationSource == "vendor"
+        }
 
         enum CodingKeys: String, CodingKey {
             case availability, verification, detail
             case verificationSource = "verification_source"
+            case verificationReason = "verification_reason"
             case lastVerifiedAt = "last_verified_at"
         }
 
@@ -79,6 +94,7 @@ public struct CredentialProfileEntry: Codable, Sendable, Identifiable, Equatable
             // claim is the honest default, never "vendor".
             verificationSource =
                 try c.decodeIfPresent(String.self, forKey: .verificationSource) ?? "local_store"
+            verificationReason = try c.decodeIfPresent(String.self, forKey: .verificationReason)
             detail = try c.decodeIfPresent(String.self, forKey: .detail)
             lastVerifiedAt = try c.decodeIfPresent(String.self, forKey: .lastVerifiedAt)
         }

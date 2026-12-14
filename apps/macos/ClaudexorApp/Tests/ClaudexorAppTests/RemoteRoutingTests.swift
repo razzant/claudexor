@@ -266,6 +266,18 @@ import Testing
             nativeSessionVerified: false,
             harnessRoutable: false
         ) == .verified)
+
+        // A finished command whose account is not ready (#793: perhaps signed in but
+        // refused where it is) is no failed login; every other failure still is.
+        func ended(_ reason: SetupJobOutcomeReason?) -> RemoteDeviceLoginTerminalPresentation {
+            RemoteDeviceLoginTerminalPresentation(
+                jobState: .failed, outcomeReason: reason, selectionReason: nil, effectiveRoute: nil,
+                effectiveSource: nil, nativeSessionVerified: false, harnessRoutable: false)
+        }
+        #expect(ended(.authNotReady) == .notReady)
+        #expect(ended(.authNotReady).label == "Setup ended — account not ready")
+        #expect(ended(.commandFailed) == .failed && ended(.commandFailed).label == "Login failed")
+        #expect(ended(nil) == .failed)
     }
 
     @Test func profileReadinessUsesTheExactProfile() throws {
@@ -281,5 +293,49 @@ import Testing
         #expect(RemoteNativeLoginReadiness.profile(failed) == .init(
             nativeSessionVerified: false, harnessRoutable: false))
 
+        // #793: the job's exact account, refreshed once it ended, keeps its refusal in the
+        // Accounts row's words beside the job's own outcome, the vendor's sentence once.
+        let refused = try JSONDecoder().decode(
+            CredentialProfileEntry.self,
+            from: Data(#"{"profile":{"profile_id":"work","harness_id":"agy","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"unsupported_location","detail":"Not available in your location.","last_verified_at":null}}"#.utf8))
+        let readiness = RemoteNativeLoginReadiness.profile(refused, place: "through build-box")
+        #expect(!readiness.nativeSessionVerified && !readiness.harnessRoutable)
+        #expect(readiness.refusal?.line(beside: "agy login exited with code 1")
+            == "Signed in — not available through build-box. Not available in your location.")
+        #expect(readiness.refusal?.line(beside: "agy: Not available in your location.")
+            == "Signed in — not available through build-box")
+        // Any other failure, and a harness-level readiness, carries none.
+        #expect(RemoteNativeLoginReadiness.profile(failed).refusal == nil)
+        #expect(RemoteNativeLoginReadiness(nativeSessionVerified: false, harnessRoutable: false)
+            .refusal == nil)
+    }
+
+    @Test func failedLoginBesideALocationRefusalReadsAsItsCommandsResult() throws {
+        func readiness(_ status: String) throws -> RemoteNativeLoginReadiness {
+            let json = #"{"profile":{"profile_id":"work","harness_id":"agy","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":"# + status + "}"
+            let entry = try JSONDecoder().decode(CredentialProfileEntry.self, from: Data(json.utf8))
+            return .profile(entry, place: "through build-box")
+        }
+        let refused = try readiness(#"{"availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"unsupported_location","detail":"Not available in your location.","last_verified_at":null}"#)
+        let rejected = try readiness(#"{"availability":"unavailable","verification":"failed","verification_source":"vendor","detail":"authentication required","last_verified_at":null}"#)
+        func ended(_ readiness: RemoteNativeLoginReadiness?, exitCode: Int? = 1)
+            -> RemoteDeviceLoginTerminalPresentation {
+            RemoteDeviceLoginTerminalPresentation(job: SetupJob(
+                jobId: "setup-work", harness: .agy, action: .login, state: .failed, phase: .completed,
+                outcome: SetupJobOutcome(reason: .commandFailed, exitCode: exitCode),
+                message: "agy login exited with code 1", createdAt: "2026-12-12T10:00:00Z",
+                profileId: "work"), readiness: readiness)
+        }
+        // #793: the job's exact account, refreshed once it ended, is signed in but refused
+        // where it is, so its failed command reads by that command's own result.
+        #expect(refused.refusal != nil)
+        #expect(ended(refused) == .commandResult("Failed (exit 1)"))
+        #expect(ended(refused).label == "Failed (exit 1)")
+        #expect(ended(refused).systemImage == "xmark.circle")
+        #expect(ended(refused, exitCode: nil).label == "Failed (command failed)")
+        // Without that refusal (another failure, or no readiness yet) it is a failed login.
+        #expect(rejected.refusal == nil)
+        #expect(ended(rejected) == .failed && ended(rejected).label == "Login failed")
+        #expect(ended(nil) == .failed)
     }
 }

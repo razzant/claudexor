@@ -7,6 +7,8 @@ import { refreshAgyQuota } from "./agy-quota-source.js";
 import { refreshCursorQuota } from "./cursor-quota-source.js";
 import { refreshOpenRouterKeyAllowance } from "./openrouter-key-source.js";
 import type { QuotaDiagnosticSink } from "./quota-refresh-diagnostics.js";
+import type { CurrentLoginReadiness } from "./model-login-readiness.js";
+import { withDisplayedRefusals } from "./account-observations.js";
 
 export interface QuotaRefresherRegistration {
   readonly source: QuotaSource | keyof typeof ACCOUNT_RESOURCE_REFRESH_SOURCES;
@@ -19,6 +21,7 @@ export interface QuotaRefresherRegistration {
   readonly refresh: (
     cycle?: QuotaRefreshCycle,
     diagnostic?: QuotaDiagnosticSink,
+    loginReadiness?: CurrentLoginReadiness,
   ) => ReturnType<QuotaVendorRefresher["refresh"]>;
 }
 
@@ -29,7 +32,8 @@ export interface QuotaRefresherRegistration {
  * poll-floor controls) and the diagnostic sink; the claude OAuth source also
  * reads the cycle kind (an explicit foreground refresh re-presents a token it
  * remembers as rejected). The local statusline spool answers only untargeted
- * cycles. */
+ * cycles. The agy reads also tell login readiness and the read binding's
+ * Accounts card the vendor's explicit refusals (#793). */
 export const QUOTA_REFRESHER_REGISTRATIONS = [
   {
     source: "codex_app_server",
@@ -52,8 +56,18 @@ export const QUOTA_REFRESHER_REGISTRATIONS = [
   {
     source: "agy_command_usage",
     vendor: "agy",
-    refresh: (cycle?: QuotaRefreshCycle, diagnostic?: QuotaDiagnosticSink) =>
-      refreshAgyQuota(diagnostic ? { diagnostic } : {}, cycle),
+    refresh: (
+      cycle?: QuotaRefreshCycle,
+      diagnostic?: QuotaDiagnosticSink,
+      loginReadiness?: CurrentLoginReadiness,
+    ) =>
+      refreshAgyQuota(
+        {
+          ...(diagnostic ? { diagnostic } : {}),
+          loginReadiness: withDisplayedRefusals(loginReadiness),
+        },
+        cycle,
+      ),
   },
   {
     source: "cursor_dashboard",
@@ -69,9 +83,12 @@ export const QUOTA_REFRESHER_REGISTRATIONS = [
   },
 ] as const satisfies readonly QuotaRefresherRegistration[];
 
-export function quotaRefreshers(diagnostic?: QuotaDiagnosticSink): QuotaVendorRefresher[] {
+export function quotaRefreshers(
+  diagnostic?: QuotaDiagnosticSink,
+  loginReadiness?: CurrentLoginReadiness,
+): QuotaVendorRefresher[] {
   return QUOTA_REFRESHER_REGISTRATIONS.map(({ vendor, refresh }) => ({
     vendor,
-    refresh: (cycle) => refresh(cycle, diagnostic),
+    refresh: (cycle) => refresh(cycle, diagnostic, loginReadiness),
   }));
 }
