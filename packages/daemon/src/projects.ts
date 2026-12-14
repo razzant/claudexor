@@ -109,14 +109,19 @@ export function compareFolder(candidate: string, recordedRoot: string): FolderCo
     : "different";
 }
 
-const TRAILING_SEPARATORS = process.platform === "win32" ? /[\\/]+$/ : /\/+$/;
-
 /** `path` without its final separators, its root kept. A final separator would
  * make lstat follow a final link, and `dirname` keeps one wherever separators
  * repeat (`/a//b` gives `/a/`). */
 function withoutTrailingSeparators(path: string): string {
   const { root } = parse(path);
-  return root + path.slice(root.length).replace(TRAILING_SEPARATORS, "");
+  const isWindows = process.platform === "win32";
+  let end = path.length;
+  while (end > root.length) {
+    const last = path[end - 1];
+    if (last !== "/" && !(isWindows && last === "\\")) break;
+    end--;
+  }
+  return path.slice(0, end);
 }
 
 /** What one probed path names on disk now (#821), from affirmative evidence
