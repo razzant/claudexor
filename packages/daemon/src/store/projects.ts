@@ -17,6 +17,7 @@ import {
   canonicalRoot,
   assertNotClaudexorOwned,
   compareFolder,
+  folderState,
   parseMutation,
   projectNesting,
   validateKey,
@@ -334,11 +335,14 @@ export class SqlProjectStore {
    * `absent` is one state covering archived, missing and never-existed rows.
    * With a candidate, the answer adds the one folder comparison's verdict
    * against the registration's recorded root — the caller's pre-START fact for
-   * its already-admitted workspace choice. */
+   * its already-admitted workspace choice. The `folderState` opt-in adds what
+   * each side names on disk now, only after the binding held and only for a
+   * present registration; release never reads it. */
   inspectRegistration(
     id: string,
     binding: ControlProjectBinding,
     candidate?: string,
+    options?: { folderState?: boolean },
   ): ControlProjectRegistrationState {
     const { project, ...receipt } = this.boundRegistration(id, binding);
     return {
@@ -346,6 +350,12 @@ export class SqlProjectStore {
       state: project ? ("present" as const) : ("absent" as const),
       ...(project && candidate !== undefined
         ? { candidateMatch: compareFolder(candidate, project.root) }
+        : {}),
+      ...(project && options?.folderState
+        ? {
+            rootFolder: folderState(project.root),
+            ...(candidate !== undefined ? { candidateFolder: folderState(candidate) } : {}),
+          }
         : {}),
     };
   }

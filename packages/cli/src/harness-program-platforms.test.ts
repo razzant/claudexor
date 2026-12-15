@@ -1,6 +1,6 @@
 import childProcess, { spawnSync, type SpawnSyncOptions } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   defineHarnessProgram,
@@ -13,10 +13,12 @@ import {
   observeHarnessProgram,
   invalidateProgramObservations,
 } from "@claudexor/core";
-import { HarnessRunSpec, type HarnessProgram } from "@claudexor/schema";
+import { HarnessRunSpec, type HarnessProgram, type HarnessProgramCommand } from "@claudexor/schema";
 import { harnessPrograms } from "./harness-programs.js";
+import { installerRuntime } from "./harness-install-runtime.js";
 import { inspectHarness, runHarnessUpdate } from "./harness-maintenance.js";
 import { newestSource, observeNewest } from "./harness-newest.js";
+import { prepareProgramCommand } from "./harness-program-command.js";
 import {
   SCRIPT,
   executable,
@@ -40,6 +42,13 @@ function image(path: string) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, bytes);
 }
+/** The stock folders below SystemRoot, in the order a maintenance child searches them. */
+const systemFolders = (root: string) => [
+  join(root, "System32"),
+  root,
+  join(root, "System32/Wbem"),
+  join(root, "System32/WindowsPowerShell/v1.0"),
+];
 
 describe("adapter vendor declarations", () => {
   it("derives all seven local programs, with no fixture stamps in install commands", () => {
@@ -209,6 +218,135 @@ describe("adapter vendor declarations", () => {
         );
     },
   );
+  it("starts a Windows installer with the system folders first and keeps probes and evidence on the inherited order (#680)", async () => {
+    const w = vendorFixture();
+    roots.push(w.home);
+    const declared = programs.find((program) => program.id === "codex")!;
+    const program = defineHarnessProgram({
+      ...declared,
+      launchers: [{ name: "fixture-codex" }],
+      overrideEnv: "FIXTURE_CODEX_BIN",
+    });
+    const root = join(w.home, "Windows");
+    const system = systemFolders(root);
+    const git = join(w.home, "Git");
+    const quoted = `"${join(git, "mingw64/bin")}"`;
+    const duplicate = `${join(root, "system32")}/`;
+    // A console started from Git Bash: its GNU tools before the system folders.
+    const sourceEnv = {
+      HOME: w.home,
+      LOCALAPPDATA: join(w.home, "Local"),
+      SystemRoot: root,
+      Path: [join(git, "usr/bin"), quoted, duplicate, join(w.home, "tools")].join(delimiter),
+    };
+    image(join(git, "usr/bin/powershell.exe"));
+    image(join(system[3]!, "powershell.exe"));
+    const installed = join(w.home, "Local/Programs/OpenAI/Codex/bin/fixture-codex.exe");
+    const probes: Array<string | undefined> = [];
+    const installs: Array<{ bin: string; env: NodeJS.ProcessEnv }> = [];
+    const options = {
+      ...w.options,
+      program,
+      platform: "win32" as const,
+      sourceEnv,
+      spawn: ((bin: string, args: readonly string[] = [], opts: SpawnSyncOptions = {}) => {
+        if (asksVersion(program, args)) {
+          probes.push(opts.env?.PATH);
+          return result("codex-cli 1.2.3\n");
+        }
+        installs.push({ bin, env: opts.env! });
+        image(installed);
+        return result("Installed vendor copy");
+      }) as typeof spawnSync,
+    };
+    const receipt = await runHarnessUpdate("codex", undefined, options);
+    expect(receipt).toMatchObject({
+      ok: true,
+      outcome: "changed",
+      after: { path: installed, version: "1.2.3" },
+    });
+    const inherited = installerRuntime(program, options).environment.PATH!;
+    const powershell = join(system[3]!, "powershell.exe");
+    expect(installs).toHaveLength(1);
+    expect(installs[0]!.bin).toBe(powershell);
+    const child = installs[0]!.env;
+    expect(Object.keys(child).filter((key) => key.toUpperCase() === "PATH")).toEqual(["PATH"]);
+    expect(child.PATH).toBe(
+      [...system, ...inherited.split(delimiter).filter((entry) => entry !== duplicate)].join(
+        delimiter,
+      ),
+    );
+    expect(child.PATH!.split(delimiter)).toContain(quoted);
+    expect(probes.length).toBeGreaterThan(0);
+    expect(new Set(probes)).toEqual(new Set([inherited]));
+    expect(receipt.commands).toEqual([
+      expect.objectContaining({ binary: powershell, env: { CODEX_NON_INTERACTIVE: "1" } }),
+    ]);
+  });
+  it("gives every Windows maintenance child one PATH with the system folders first (#680)", async () => {
+    const w = vendorFixture();
+    roots.push(w.home);
+    const root = join(w.home, "Windows");
+    const system = systemFolders(root);
+    const tools = join(w.home, "tools");
+    const selected = join(w.home, "vendor/fixture.exe");
+    image(selected);
+    const path = (...entries: string[]) => entries.join(delimiter);
+    const child = async (
+      environment: NodeJS.ProcessEnv,
+      command: HarnessProgramCommand = { kind: "exec", command: "winget", args: ["upgrade"] },
+      platform: NodeJS.Platform = "win32",
+    ) => {
+      const spawned: Array<{ bin: string; env: NodeJS.ProcessEnv }> = [];
+      const runtime = {
+        ...installerRuntime(w.program, { ...w.options, platform }),
+        environment,
+        spawn: ((bin: string, _args: readonly string[] = [], opts: SpawnSyncOptions = {}) => {
+          spawned.push({ bin, env: opts.env! });
+          return result();
+        }) as typeof spawnSync,
+      };
+      const prepared = await prepareProgramCommand(command, runtime, selected, null);
+      try {
+        prepared.run();
+      } finally {
+        prepared.dispose();
+      }
+      return { ...spawned[0]!, evidence: prepared.evidence };
+    };
+    // Node passes the first spelling in sort order, PATH before Path, as the only PATH.
+    const both = await child({
+      Path: "ignored",
+      PATH: path(`"${tools}"`, `${join(root, "system32")}/`),
+      SYSTEMROOT: root,
+      CODEX_HOME: "kept",
+    });
+    // An OS alias such as winget stays a name for CreateProcess to resolve, and
+    // the evidence keeps only declared values.
+    expect([both.bin, both.evidence.binary, both.evidence.env]).toEqual(["winget", "winget", {}]);
+    expect(both.env).toEqual({
+      SYSTEMROOT: root,
+      CODEX_HOME: "kept",
+      PATH: path(...system, `"${tools}"`),
+    });
+    // An unusable SystemRoot yields to windir; a lone Path becomes PATH.
+    expect((await child({ Path: tools, SystemRoot: "Windows", windir: root })).env).toEqual({
+      SystemRoot: "Windows",
+      windir: root,
+      PATH: path(...system, tools),
+    });
+    // Without a system root nothing is guessed; other platforms keep their order.
+    expect((await child({ Path: tools })).env).toEqual({ Path: tools });
+    expect((await child({ PATH: tools, SYSTEMROOT: root }, undefined, "linux")).env).toEqual({
+      PATH: tools,
+      SYSTEMROOT: root,
+    });
+    const update = await child(
+      { PATH: tools, SYSTEMROOT: root },
+      { kind: "exec", command: "{program}", args: ["update"] },
+    );
+    expect(update).toMatchObject({ bin: selected, env: { PATH: path(...system, tools) } });
+  });
   it("selects the Copilot MSI folder for inventory and native runs without discovery children", async () => {
     const w = vendorFixture();
     roots.push(w.home);
@@ -261,6 +399,29 @@ describe("adapter vendor declarations", () => {
       asyncSpawn.mockRestore();
       invalidateProgramObservations(program.id);
     }
+  });
+  it("reads a Windows override in any spelling for inspection and the install runtime (#667)", async () => {
+    const w = vendorFixture();
+    roots.push(w.home);
+    const program = programs.find((p) => p.id === "copilot")!;
+    const chosen = join(w.home, "Chosen/copilot.exe");
+    image(chosen);
+    const spawn = vi.fn((_bin: string, args: readonly string[] = []) =>
+      asksVersion(program, args) ? result("copilot 1.0.109.") : result("", 1),
+    );
+    // A copy of a Windows environment keeps the spelling it was given.
+    const options = {
+      ...w.options,
+      program,
+      platform: "win32" as const,
+      sourceEnv: { ...w.options.sourceEnv, Claudexor_Copilot_Bin: chosen },
+      spawn: spawn as unknown as typeof spawnSync,
+    };
+    const expected = { path: chosen, overrideEnv: "CLAUDEXOR_COPILOT_BIN", overrideValue: chosen };
+    expect((await inspectHarness("copilot", options)).selection).toMatchObject(expected);
+    const runtime = installerRuntime(program, options);
+    expect(selectProgramEntry(program, runtime).observed).toMatchObject(expected);
+    invalidateProgramObservations(program.id);
   });
   it.each([null, "ENOENT", "EACCES"])(
     "lets Windows launch an unclassified installer and reports its actual result (%s)",
@@ -442,7 +603,7 @@ echo "${id} 1.2.3"
     const w = vendorFixture();
     roots.push(w.home);
     for (const [id, issue] of [
-      ["cursor", "#667"],
+      ["cursor", "Cursor's Windows installer"],
       ["opencode", "#668"],
     ]) {
       const declared = programs.find((p) => p.id === id)!;
@@ -504,5 +665,26 @@ echo "${id} 1.2.3"
       expect(fetcher).toHaveBeenCalledOnce();
       if (program.id === "agy") expect(source.url).toContain("darwin_arm64.json");
     }
+  });
+  it("reads Windows Cursor's newest build from Cursor's Windows installer, whole", async () => {
+    const cursor = programs.find((program) => program.id === "cursor")!;
+    for (const version of ["2026.12.10-bbb5732", "2026.12.10-14-30-00-bbb5732"]) {
+      // The POSIX installer's form must not be read for Windows.
+      const body = `# versions/2026.11.10-abc123/linux\n$version = '${version}'\n`;
+      const fetcher = vi.fn(async (_url: string | URL | Request) => new Response(body));
+      expect(await observeNewest(cursor, "win32", "x64", fetcher)).toMatchObject({
+        status: "available",
+        source: "https://cursor.com/install?win32=true",
+        version,
+      });
+      expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+        "https://cursor.com/install?win32=true",
+      ]);
+    }
+    const posixOnly = vi.fn(async () => new Response("versions/2026.11.10-abc123/linux\n"));
+    expect(await observeNewest(cursor, "win32", "x64", posixOnly)).toMatchObject({
+      status: "unavailable",
+      problem: { message: "Vendor source did not contain an exact version" },
+    });
   });
 });

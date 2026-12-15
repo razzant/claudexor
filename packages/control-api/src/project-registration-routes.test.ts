@@ -64,6 +64,7 @@ describe("paired project registration routes", () => {
         expect.objectContaining({ name: "expectedStoreId", required: true }),
         expect.objectContaining({ name: "expectedRoot", required: true }),
         expect.objectContaining({ name: "candidate", required: false }),
+        expect.objectContaining({ name: "folderState", required: false, enum: ["include"] }),
       ],
     });
     expect(
@@ -198,6 +199,116 @@ describe("paired project registration routes", () => {
     );
     expect(repeated.status).toBe(400);
     expect(inspect).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for folder states only on the explicit opt-in, keeping the legacy call", async () => {
+    const bound = { projectId: "prj-1", storeId: "store-1", root: "/repo/a" };
+    const inspect = vi.fn(
+      async (
+        _id: string,
+        _binding: unknown,
+        candidate?: string,
+        options?: { folderState: true },
+      ) => ({
+        ...bound,
+        state: "present",
+        ...(candidate !== undefined ? { candidateMatch: "unknown" as const } : {}),
+        ...(options?.folderState
+          ? {
+              rootFolder: "missing" as const,
+              ...(candidate !== undefined ? { candidateFolder: "not_directory" as const } : {}),
+            }
+          : {}),
+      }),
+    );
+    const call = await serve({ inspectProjectRegistration: inspect });
+    const pair = "expectedStoreId=store-1&expectedRoot=%2Frepo%2Fa";
+    const rootOnly = await call.probe(`${pair}&folderState=include`);
+    expect(rootOnly.status).toBe(200);
+    expect(await rootOnly.json()).toEqual({ ...bound, state: "present", rootFolder: "missing" });
+    const both = await call.probe(`${pair}&candidate=%2Frepo%2Fa%2Ffile&folderState=include`);
+    expect(await both.json()).toEqual({
+      ...bound,
+      state: "present",
+      candidateMatch: "unknown",
+      rootFolder: "missing",
+      candidateFolder: "not_directory",
+    });
+    const legacy = await call.probe(`${pair}&candidate=%2Frepo%2Fa%2Ffile`);
+    expect(await legacy.json()).toEqual({ ...bound, state: "present", candidateMatch: "unknown" });
+    expect(inspect.mock.calls).toEqual([
+      [
+        "prj-1",
+        { expectedStoreId: "store-1", expectedRoot: "/repo/a" },
+        undefined,
+        { folderState: true },
+      ],
+      [
+        "prj-1",
+        { expectedStoreId: "store-1", expectedRoot: "/repo/a" },
+        "/repo/a/file",
+        { folderState: true },
+      ],
+      ["prj-1", { expectedStoreId: "store-1", expectedRoot: "/repo/a" }, "/repo/a/file"],
+    ]);
+    expect(inspect.mock.calls[2]).toHaveLength(3);
+    for (const query of [
+      `${pair}&folderState=yes`,
+      `${pair}&folderState=`,
+      `${pair}&folderState=include&folderState=include`,
+      `expectedStoreId=store-1&folderState=include`,
+    ]) {
+      const bad = await call.probe(query);
+      expect(bad.status, query).toBe(400);
+    }
+    expect(inspect).toHaveBeenCalledTimes(3);
+  });
+
+  it("refuses a service answer that does not match its request, old or new", async () => {
+    const bound = { projectId: "prj-1", storeId: "store-1", root: "/repo/a" };
+    const pair = "expectedStoreId=store-1&expectedRoot=%2Frepo%2Fa";
+    const cases: Array<[string, Record<string, unknown>]> = [
+      // A service that adds folder states nobody asked for never reaches an old client.
+      [pair, { ...bound, state: "present", rootFolder: "directory" }],
+      // An older service that ignores the opt-in cannot pass a state-free answer off as one.
+      [`${pair}&folderState=include`, { ...bound, state: "present" }],
+      [
+        `${pair}&candidate=%2Fb&folderState=include`,
+        { ...bound, state: "present", candidateMatch: "same", rootFolder: "directory" },
+      ],
+      // No comparison without a candidate, and nothing beyond the record while absent.
+      [pair, { ...bound, state: "present", candidateMatch: "same" }],
+      [`${pair}&folderState=include`, { ...bound, state: "absent", rootFolder: "missing" }],
+      [`${pair}&candidate=%2Fb`, { ...bound, state: "absent", candidateMatch: "unknown" }],
+      // Another record than the bound one.
+      [pair, { ...bound, root: "/repo/b", state: "present" }],
+      [pair, { ...bound, storeId: "store-2", state: "present" }],
+      [pair, { ...bound, projectId: "prj-2", state: "present" }],
+    ];
+    for (const [query, answer] of cases) {
+      const call = await serve({ inspectProjectRegistration: vi.fn(async () => answer) });
+      const response = await call.probe(query);
+      expect(response.status, JSON.stringify(answer)).toBe(500);
+      expect(await response.json()).toMatchObject({ code: "invalid_service_response" });
+    }
+    // An absent registration answers the record alone, opt-in or not.
+    const absent = await serve({
+      inspectProjectRegistration: vi.fn(async () => ({ ...bound, state: "absent" })),
+    });
+    const archived = await absent.probe(`${pair}&candidate=%2Fb&folderState=include`);
+    expect(archived.status).toBe(200);
+    expect(await archived.json()).toEqual({ ...bound, state: "absent" });
+    // A typed refusal from the binding check passes through untouched.
+    const mismatch = Object.assign(new Error("this project binding names another durable store"), {
+      code: "store_mismatch",
+      status: 409,
+    });
+    const refused = await serve({
+      inspectProjectRegistration: vi.fn().mockRejectedValue(mismatch),
+    });
+    const answer = await refused.probe(`${pair}&folderState=include`);
+    expect(answer.status).toBe(409);
+    expect(await answer.json()).toMatchObject({ code: "store_mismatch" });
   });
 
   it("releases with the body binding, passing typed refusals through", async () => {

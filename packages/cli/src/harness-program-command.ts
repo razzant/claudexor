@@ -1,12 +1,48 @@
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { prepareHarnessCommand, programPath } from "@claudexor/core";
+import { delimiter, isAbsolute, join } from "node:path";
+import { prepareHarnessCommand, programPath, rawPathEntries } from "@claudexor/core";
 import type { HarnessProgramCommand, HarnessMaintenanceCommand } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 import type { InstallerRuntime } from "./harness-install-runtime.js";
 import { readVendorBytes } from "./harness-newest.js";
+
+/** The head of Windows' stock machine PATH, below SystemRoot. */
+const WINDOWS_SYSTEM_FOLDERS = ["System32", "", "System32/Wbem", "System32/WindowsPowerShell/v1.0"];
+
+/**
+ * A Windows maintenance child searches the system folders first, as a console
+ * that Windows opens does. A vendor installer naming a bare system utility, as
+ * Codex's names `tar`, then runs System32's copy rather than the GNU one an
+ * earlier Git Bash or MSYS entry provides (#680). Selection, version probes and
+ * runs keep the inherited order. Without an absolute SystemRoot or windir the
+ * environment stays as it is.
+ */
+function windowsSystemFirst(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  // A child receives one value per name: Node keeps the first key in sort order.
+  const keys = Object.keys(env).sort();
+  const value = (name: string) => {
+    const key = keys.find((candidate) => candidate.toUpperCase() === name);
+    return key === undefined ? undefined : env[key];
+  };
+  const root = [value("SYSTEMROOT"), value("WINDIR")].find((dir) => !!dir && isAbsolute(dir));
+  if (!root) return env;
+  const system = WINDOWS_SYSTEM_FOLDERS.map((folder) => join(root, folder));
+  const comparable = (entry: string) =>
+    entry
+      .replace(/^["']|["']$/g, "")
+      .replaceAll("/", "\\")
+      .replace(/\\+$/, "")
+      .toLowerCase();
+  const listed = new Set(system.map(comparable));
+  // Other entries keep their text, quotes included, and their order.
+  const inherited = rawPathEntries(value("PATH") ?? "", "win32").filter(
+    (entry) => !listed.has(comparable(entry)),
+  );
+  const rest = Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH");
+  return { ...Object.fromEntries(rest), PATH: [...system, ...inherited].join(delimiter) };
+}
 
 /** Resolve display arguments without fetching scripts or executing anything. */
 export function previewProgramCommand(
@@ -70,10 +106,12 @@ export async function prepareProgramCommand(
       binary = replace(command.command);
       args = command.args.map(replace);
     }
-    const environment = { ...runtime.environment, ...env };
+    const declared = { ...runtime.environment, ...env };
+    const environment = runtime.platform === "win32" ? windowsSystemFirst(declared) : declared;
     // An external Windows command may be an OS app execution alias rather than
     // a readable image. Let CreateProcess resolve it; selected vendor programs
-    // still use the shared resolver/interpreter contract.
+    // and the script interpreter still use the shared resolver/interpreter
+    // contract, on the child's own PATH.
     const invocation =
       runtime.platform === "win32" && command.kind === "exec" && command.command !== "{program}"
         ? { binary, args, env: environment }

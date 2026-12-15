@@ -10,14 +10,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { userConfigDir } from "@claudexor/util";
 import {
   NATIVE_LOGIN_INPUTS,
   nativeLoginDisplayCommand,
   nativeLoginEnv,
   nativeLoginSpec,
+  nativeLoginUnavailableDetail,
 } from "./native-login.js";
+import { projectSetupLoginCapability } from "./setup-login-capability.js";
 import {
   CLAUDE_MANAGED_LOGIN,
   createClaudeAdapter,
@@ -476,5 +478,139 @@ describe("native login specs", () => {
     expect(nativeLoginEnv("codex", { HOME: "/daemon/home" }).CODEX_HOME).toBe(
       defaultNativeCodexHome(),
     );
+  });
+});
+
+/**
+ * Cursor's Windows package, decided by the resolver as on Windows. Nothing here
+ * runs and no login starts: scripts are inert text and node.exe is only the PE
+ * shape the resolver requires. LOCALAPPDATA and HOME name the fixture, and no
+ * inherited PATH is searched.
+ */
+describe("Cursor's Windows package at login", () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
+
+  /** The PE minimum shape: `MZ`, then `PE\0\0` at e_lfanew. */
+  const image = (): Buffer => {
+    const bytes = Buffer.alloc(512);
+    bytes.write("MZ", 0, "latin1");
+    bytes.writeUInt32LE(0x80, 0x3c);
+    bytes.write("PE\0\0", 0x80, "latin1");
+    return bytes;
+  };
+
+  /** A supplied LOCALAPPDATA, or a named folder in one, whose package holds two
+   * builds of one date. */
+  const tiedPackage = (folder?: string) => {
+    const made = realpathSync(mkdtempSync(join(tmpdir(), "cursor-login-package-")));
+    roots.push(made);
+    const local = folder ? join(made, folder) : made;
+    const root = join(local, "cursor-agent");
+    const builds = ["2026.12.10-01-02-03-bbb", "2026.12.10-aaa"].map((name) =>
+      join(root, "versions", name),
+    );
+    for (const build of builds) {
+      mkdirSync(build, { recursive: true });
+      writeFileSync(join(build, "node.exe"), image());
+      writeFileSync(join(build, "index.js"), "never executed\n");
+      writeFileSync(join(build, "cursor-agent.cmd"), "never executed\r\n");
+    }
+    writeFileSync(join(root, "cursor-agent.cmd"), "never executed\r\n");
+    const home = join(local, "home");
+    mkdirSync(home);
+    vi.stubEnv("LOCALAPPDATA", local);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.stubEnv("PATH", "");
+    vi.stubEnv("CODEX_INSTALL_DIR", undefined);
+    vi.stubEnv("CLAUDEXOR_CURSOR_BIN", undefined);
+    vi.stubEnv("NODE_COMPILE_CACHE", undefined);
+    return { local, root, builds };
+  };
+
+  /** Surfaces that read `process.platform` report win32 for the duration of `run`. */
+  const onWindows = async <T>(run: () => Promise<T>): Promise<T> => {
+    const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...original, value: "win32" });
+    try {
+      return await run();
+    } finally {
+      Object.defineProperty(process, "platform", original);
+    }
+  };
+
+  const adapter = createCursorAdapter();
+  const capability = () =>
+    projectSetupLoginCapability("cursor", {
+      getAdapter: () => adapter,
+      // Cursor's login takes no input, so no terminal is ever probed for it.
+      resolveTerminalTransport: () => {
+        throw new Error("a Cursor login needs no terminal probe");
+      },
+    });
+
+  it("gives the login spec and setup capability the package's own refusal", async () => {
+    const { root, builds } = tiedPackage();
+    const choices = builds.map((build) => join(build, "cursor-agent.cmd"));
+    const refusal = `Cannot launch ${join(root, "cursor-agent.cmd")} (builds 2026.12.10-01-02-03-bbb, 2026.12.10-aaa share the newest date, and builds are ordered by date only; set CLAUDEXOR_CURSOR_BIN to ${choices.join(" or ")}, which keeps that build selected until the variable is cleared)`;
+    await onWindows(async () => {
+      expect(nativeLoginSpec("cursor")).toBeNull();
+      // Not a verdict on the root script, which the package never runs.
+      expect(nativeLoginUnavailableDetail("cursor")).toBe(refusal);
+      expect(await capability()).toEqual({
+        status: "vendor_binary_unavailable",
+        backend: null,
+        capability: null,
+        detail: refusal,
+      });
+    });
+  });
+
+  it("masks a credential-shaped folder name in login diagnostics and keeps their cause", async () => {
+    const marker = "ghp_" + "b2".repeat(18);
+    const { local, root, builds } = tiedPackage(marker);
+    const choices = builds.map((build) => join(build, "cursor-agent.cmd"));
+    const skipped = `${join(root, "cursor-agent.cmd")} (builds 2026.12.10-01-02-03-bbb, 2026.12.10-aaa share the newest date, and builds are ordered by date only; set CLAUDEXOR_CURSOR_BIN to ${choices.join(" or ")}, which keeps that build selected until the variable is cleared)`;
+    const masked = skipped.replaceAll(marker, "[redacted]");
+    await onWindows(async () => {
+      expect(nativeLoginUnavailableDetail("cursor")).toBe(`Cannot launch ${masked}`);
+      expect(await capability()).toMatchObject({ detail: `Cannot launch ${masked}` });
+      // Another installation on PATH still logs in; its advisory is masked the same way.
+      const elsewhere = join(dirname(local), "elsewhere");
+      mkdirSync(elsewhere);
+      writeFileSync(join(elsewhere, "cursor-agent.exe"), image());
+      vi.stubEnv("PATH", elsewhere);
+      expect(nativeLoginSpec("cursor")).toMatchObject({
+        binary: join(elsewhere, "cursor-agent.exe"),
+        launchAdvisory: `Using ${join(elsewhere, "cursor-agent.exe")}; skipped ${masked}`,
+      });
+    });
+  });
+
+  it("logs in through the build CLAUDEXOR_CURSOR_BIN names, as its own interpreter and entry", async () => {
+    const { local, builds } = tiedPackage();
+    const chosen = builds[1]!;
+    vi.stubEnv("CLAUDEXOR_CURSOR_BIN", join(chosen, "cursor-agent.cmd"));
+    await onWindows(async () => {
+      expect(nativeLoginSpec("cursor")).toEqual({
+        binary: join(chosen, "index.js"),
+        interpreter: {
+          binary: join(chosen, "node.exe"),
+          args: [],
+          env: {
+            NODE_COMPILE_CACHE: join(local, "cursor-compile-cache"),
+            CURSOR_INVOKED_AS: "cursor-agent.cmd",
+          },
+        },
+        args: ["login"],
+        displayCommand: "cursor-agent login",
+        loginMode: "url_disclosure",
+      });
+      expect(await capability()).toMatchObject({ status: "ready", backend: "direct" });
+    });
   });
 });

@@ -26,7 +26,7 @@ import {
 import { AGY_MANAGED_LOGIN, canonicalAgyProfileHome } from "@claudexor/harness-agy";
 import { GROK_MANAGED_LOGIN, grokProfileEnv, resolveGrokBin } from "@claudexor/harness-grok";
 import type { ManagedLogin } from "@claudexor/schema";
-import { ensureDir } from "@claudexor/util";
+import { ensureDir, redactSecrets } from "@claudexor/util";
 import { basename, isAbsolute } from "node:path";
 
 export interface NativeLoginSpec {
@@ -159,7 +159,7 @@ export function nativeLoginSpec(
   const resolved = resolution ? resolution.command?.entrypoint : resolver(name);
   const launch = {
     ...(resolution?.command?.interpreter ? { interpreter: resolution.command.interpreter } : {}),
-    ...(resolution?.advisory ? { launchAdvisory: resolution.advisory } : {}),
+    ...(resolution?.advisory ? { launchAdvisory: redactSecrets(resolution.advisory) } : {}),
   };
   if (!resolved || !isAbsolute(resolved)) return null;
   if (harness === "codex") {
@@ -341,8 +341,10 @@ export function nativeLoginEnv(
   return env;
 }
 
-/** Same resolver evidence when login cannot produce a runnable command. */
+/** Same resolver evidence, masked as diagnostics are, when login cannot produce
+ * a runnable command. */
 export function nativeLoginUnavailableDetail(harness: string): string | null {
   const definition = NATIVE_LOGIN_DEFINITIONS[harness];
-  return definition ? brokenInstallAdvisory(definition.binaryName(resolveHarnessBinary)) : null;
+  const detail = definition && brokenInstallAdvisory(definition.binaryName(resolveHarnessBinary));
+  return detail ? redactSecrets(detail) : null;
 }

@@ -74,6 +74,24 @@ export const ControlProjectBinding = z
   .strict();
 export type ControlProjectBinding = z.infer<typeof ControlProjectBinding>;
 
+/** What one side of the registration probe names on disk now (#821). */
+export const ControlProjectFolderState = z
+  .enum(["directory", "missing", "not_directory", "unknown"])
+  .describe(
+    "directory: the path names a directory now, through links that resolve. missing: nothing is at the path now, and its nearest existing parent resolves to a directory. not_directory: something other than a directory is at the path, or a parent on its way is not a directory. unknown: anything else (a dangling or looping link, a permission or I/O error); never missing. A fact about now: never permission to release, never folded into candidateMatch.",
+  );
+export type ControlProjectFolderState = z.infer<typeof ControlProjectFolderState>;
+
+/** The exact `folderState` query opt-in of GET /v2/projects/:id/registration (#821). */
+export const ControlProjectRegistrationFolderStateParam = z
+  .enum(["include"])
+  .describe(
+    "include: a present registration also answers rootFolder, and candidateFolder when a candidate is named. Omission keeps the answer without folder states.",
+  );
+export type ControlProjectRegistrationFolderStateParam = z.infer<
+  typeof ControlProjectRegistrationFolderStateParam
+>;
+
 const boundRegistration = z
   .object({
     projectId: Id,
@@ -95,6 +113,12 @@ export const ControlProjectRegistrationState = boundRegistration.extend({
     .describe(
       "Present only when the probe named a candidate folder and the registration is present. same: the candidate is the registration's recorded folder (equal spelling, or resolved to it by the registry's own canonicalization, or the two directories' filesystem identity proves them one). different: the candidate resolved to another directory AND the two directories' own identity proves them distinct — a mere string difference is never enough, and no case normalization is promised on any volume. unknown: the comparison cannot be decided now (unresolvable candidate or unavailable identity evidence); never treated as different. The resolved form is never returned.",
     ),
+  rootFolder: ControlProjectFolderState.optional().describe(
+    "Present only on folderState=include and a present registration: what the recorded root names on disk now.",
+  ),
+  candidateFolder: ControlProjectFolderState.optional().describe(
+    "Present only on folderState=include, a present registration and a named candidate: what the candidate names on disk now.",
+  ),
 });
 export type ControlProjectRegistrationState = z.infer<typeof ControlProjectRegistrationState>;
 

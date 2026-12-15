@@ -177,8 +177,10 @@ An old-looking version alone is not a compatibility refusal.
 Receipts record actual commands, script URL/size/hash, before/after identity and
 vendor diagnostics. A successful install requires the program to answer its own
 version probe. Windows has vendor routes for Claude, Codex, Antigravity, Grok and
-Copilot; Cursor Windows (#667) and OpenCode's unattended Windows installation and
-second line (#668) remain unsupported. OpenCode stays on 1.x. A package-manager
+Copilot. Cursor CLI installed with Cursor's own Windows installer runs from its
+newest installed build, and its installation and updates stay with Cursor (#667).
+OpenCode's unattended Windows installation and second line (#668) remain
+unsupported. OpenCode stays on 1.x. A package-manager
 copy's updater may only advise; that sentence is the result. Vendor programs
 live in [vendor directories](docs/ARCHITECTURE.md) and are pruned by the vendor.
 

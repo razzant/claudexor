@@ -1137,6 +1137,62 @@ ${answers ? "echo 1.5.0" : "exit 1"}
     expect((await runHarnessUpdate("fixture", "2.0.0", w.options)).ok).toBe(false);
     expect(existsSync(old.pkg)).toBe(true);
   });
+  it("gives a platform's own reason for an action it has no command for, selected or not", async () => {
+    const w = world();
+    delete w.program.platforms.darwin!.install;
+    delete w.program.platforms.darwin!.update;
+    const reasons = {
+      install: "The fixture vendor installs this program itself (#fixture).",
+      update: "The fixture vendor updates this program itself (#fixture).",
+    };
+    w.program.platforms.darwin!.reasons = reasons;
+    const unavailable = (reason: string) => ({ available: false, reason, commands: [] });
+    const none = await inspectHarness("fixture", w.options);
+    expect(none.selection.path).toBeNull();
+    expect(none.actions.install).toEqual(unavailable(reasons.install));
+    // Not "use Install": that action is unavailable here as well.
+    expect(none.actions.update).toEqual(unavailable(reasons.update));
+    executable(w.installed);
+    const selected = await inspectHarness("fixture", w.options);
+    expect(selected.selection.path).toBe(w.installed);
+    // Not "use Update": that action is unavailable here as well.
+    expect(selected.actions.install).toEqual(unavailable(reasons.install));
+    expect(selected.actions.update).toEqual(unavailable(reasons.update));
+    // A selected program that does not answer: Install and its receipt say the same.
+    writeFileSync(w.installed, "#!/bin/sh\nexit 3\n");
+    const mute = await inspectHarness("fixture", w.options);
+    expect(mute.selection).toMatchObject({ path: w.installed, version: null });
+    const unanswered = `The selected program cannot answer --version. ${reasons.install}`;
+    expect(mute.actions.install).toEqual(unavailable(unanswered));
+    const receipt = await runHarnessUpdate("fixture", undefined, {
+      ...w.options,
+      installOnly: true,
+    });
+    expect(receipt).toMatchObject({
+      ok: false,
+      commands: [],
+      problem: { code: "program_verification_failed", message: unanswered },
+    });
+  });
+  it("points Update to Install only where this platform has an installer", async () => {
+    const w = world();
+    // As OpenCode 1.x on Windows: an update command and no installer.
+    delete w.program.platforms.darwin!.install;
+    const reason = "The fixture vendor installs this program itself (#fixture).";
+    w.program.platforms.darwin!.reasons = { install: reason };
+    const none = await inspectHarness("fixture", w.options);
+    expect(none.selection.path).toBeNull();
+    expect(none.actions.install).toEqual({ available: false, reason, commands: [] });
+    expect(none.actions.update).toMatchObject({
+      available: false,
+      reason: `No program is selected. ${reason}`,
+    });
+    // A selected program there still updates, so Install points to Update as before.
+    executable(w.installed);
+    const selected = await inspectHarness("fixture", w.options);
+    expect(selected.actions.update.available).toBe(true);
+    expect(selected.actions.install.reason).toBe("A program is already selected; use Update.");
+  });
   it("acknowledges profile cleanup paths before removal and records effects even when the program stays unchanged", async () => {
     const w = world();
     executable(w.installed);
