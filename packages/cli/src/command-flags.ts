@@ -329,7 +329,7 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
   valueFlag(
     "instructions-file",
     "<file>",
-    "Read --instructions from a file (avoids ARG_MAX and ps leakage)",
+    "Read instructions from a file; Grok still receives them as a command-line argument",
   ),
   valueFlag("attach", "<path[,path...]>", "Attach file(s) to ask/agent/best-of/plan"),
   valueFlag(

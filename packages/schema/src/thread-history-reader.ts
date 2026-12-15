@@ -15,7 +15,7 @@ interface RunFactHolder {
 const engineStop = (facts: RunOutcomeFacts): RunOutcomeFacts =>
   facts.reason === "run_deadline_expired" ? { ...facts, reason: "host_cancelled" } : facts;
 
-/** A failure without a post-6.6.4 code and refusal (`delivery_unknown`, `provider_refused`);
+/** A failure without a code or refusal from POST_6_6_4_FAILURE_CODES;
  * its category, message and next actions still say what happened and what to do. */
 function releasedFailure(failure: RunFailure): RunFailure {
   const newCode = failure.code !== null && POST_6_6_4_FAILURE_CODES.has(failure.code);

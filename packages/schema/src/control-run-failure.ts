@@ -30,6 +30,7 @@ export const RunFailureCode = z
      * member reopens — or null when any member's reset is unknown. */
     "credential_pool_exhausted",
     "input_too_large",
+    "process_argument_too_large",
     /* A raw-api packet refused before its request was sent (#147): a project
      * mandatory file is missing/unreadable/sensitive or absent from the bound
      * base tree, or the mandatory content cannot fit the model's KNOWN window. */
@@ -101,9 +102,7 @@ export const RunFailureCode = z
   );
 export type RunFailureCode = z.infer<typeof RunFailureCode>;
 
-/** Request header opting run reads into failure vocabulary added after 6.6.4:
- * `delivery_unknown` and `provider_refused` as a `RunFailure.code` and as a
- * `requestRefusal` kind.
+/** Request header opting run reads into POST_6_6_4_FAILURE_CODES.
  * Without it the failure keeps its category, message and next actions, with
  * code null and no refusal, which 6.6.4 strict readers accept. Value `1`. */
 export const CONTROL_FAILURE_CODES_HEADER = "x-claudexor-failure-codes";
@@ -113,6 +112,7 @@ export const CONTROL_FAILURE_CODES_HEADER = "x-claudexor-failure-codes";
 export const POST_6_6_4_FAILURE_CODES: ReadonlySet<string> = new Set([
   "delivery_unknown",
   "provider_refused",
+  "process_argument_too_large",
 ]);
 
 /** A vendor's OWN typed failure, forwarded as evidence. `code` is opaque: no

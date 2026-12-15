@@ -20,7 +20,7 @@ import {
 } from "@claudexor/schema";
 import { orderedAppender, redactSecrets } from "@claudexor/util";
 import { poolFailure, redactVendorFailure, lastVendorSentence } from "./pool-attempt-evidence.js";
-import { vendorFailureAction } from "./harnessFailure.js";
+import { inputFailureActions, vendorFailureAction } from "./harnessFailure.js";
 import type { OrchestratorResult } from "./orchestrator.js";
 import { resumableTerminal, type ContinuityTerminalFacts } from "./continuity-terminal.js";
 import { terminalOutcomeFacts } from "./terminalOutcome.js";
@@ -130,12 +130,8 @@ export function writeFailure(
         !failure.quotaRefusal
           ? [vendorFailureAction(vendor)]
           : []),
-        ...(failure.code === "input_too_large"
-          ? [
-              "Fit the input to the reported transport limit or supply source references",
-              "Choose another compatible harness if the complete input must remain inline",
-            ]
-          : failure.code === "vendor_cli_too_old"
+        ...(inputFailureActions(failure) ??
+          (failure.code === "vendor_cli_too_old"
             ? [
                 `Update the Claude Code CLI${installation ? ` at ${installation}` : ""}`,
                 "Use harness maintenance Update for claude (CLI: claudexor harness update claude --yes), then decide whether to retry the requested model",
@@ -172,7 +168,7 @@ export function writeFailure(
                             "List the route's models with `claudexor models --harness <id>`",
                             "Save one once with `claudexor settings set harness.<id>.default_model <model>`, or pass it for this run",
                           ]
-                        : (failure.nextActions ?? [])),
+                        : (failure.nextActions ?? []))),
         ...(failure.captureFailure ? (failure.nextActions ?? []) : []),
       ]),
     ],
@@ -193,11 +189,9 @@ export interface DeclaredFailure {
 
 export function requestRefusalFailure(requestRefusal: HarnessRequestRefusal): DeclaredFailure {
   return {
-    // Only an oversized input is the request's own fault; a vendor's explicit
-    // not-retryable verdict is that harness's own error; the other causes are
-    // the installed vendor CLI or its configuration.
     category:
-      requestRefusal.kind === "input_too_large"
+      requestRefusal.kind === "input_too_large" ||
+      requestRefusal.kind === "process_argument_too_large"
         ? "validation"
         : requestRefusal.kind === "vendor_not_retryable" ||
             requestRefusal.kind === "delivery_unknown" ||

@@ -124,6 +124,104 @@ describe("pre-run login evidence", () => {
   });
 });
 
+describe("Grok argument size preflight", () => {
+  const measured = { limit: 131_072, source: "linux_max_arg_strlen", unit: "utf8_bytes" } as const;
+  const instructions = "rules-fixture\n" + "r".repeat(155_000 - 14);
+
+  it.each(["run", "review"] as const)("refuses %s before login or native start", async (method) => {
+    const probeLogin = vi.fn(ready);
+    const runCli = vi.fn();
+    const adapter = createGrokAdapter({ probeLogin, runCli, argumentLimit: () => measured });
+    const events = await collect(
+      adapter[method]!(spec({ instructions, resume_session_id: "old" })),
+    );
+    expect(events).toMatchObject([
+      {
+        type: "error",
+        credential_profile_id: "grok-evidence",
+        error:
+          "Grok task not started: --rules needs 155001 UTF-8 bytes including NUL; Linux allows 131072 per argument.",
+        request_refusal: {
+          ...measured,
+          kind: "process_argument_too_large",
+          argument: "--rules",
+          actual: 155_001,
+        },
+      },
+      { type: "completed" },
+    ]);
+    expect(
+      events.some(
+        (event) =>
+          event.credential_source || event.transient || event.payload?.exit_code !== undefined,
+      ),
+    ).toBe(false);
+    expect(JSON.stringify(events)).not.toContain("rules-fixture");
+    expect(probeLogin).not.toHaveBeenCalled();
+    expect(runCli).not.toHaveBeenCalled();
+  });
+
+  it("preserves auth/profile and pre-existing cancellation precedence", async () => {
+    const abort = new AbortController();
+    abort.abort();
+    const argumentLimit = vi.fn(() => measured);
+    const probeLogin = vi.fn(ready);
+    const runCli = vi.fn();
+    const adapter = createGrokAdapter({ argumentLimit, probeLogin, runCli });
+    await expect(
+      collect(adapter.run(spec({ instructions, credential_profile: null }))),
+    ).rejects.toThrow("credential profile");
+    await expect(
+      collect(adapter.run(spec({ instructions, auth_preference: "api_key" }))),
+    ).rejects.toThrow("subscription authentication");
+    expect(
+      await collect(adapter.run(spec({ instructions, extra: { abortSignal: abort.signal } }))),
+    ).toMatchObject([{ type: "completed", aborted: true }]);
+    expect(argumentLimit).not.toHaveBeenCalled();
+    expect(probeLogin).not.toHaveBeenCalled();
+    expect(runCli).not.toHaveBeenCalled();
+  });
+
+  it("checks and forwards the same serialized schema on resume, counting JSON escaping", async () => {
+    const object = { description: '🙂\n"\\', type: "string" };
+    const serialized = JSON.stringify(object);
+    const actual = Buffer.byteLength(serialized) + 1;
+    const toJSON = vi.fn(() => object);
+    const input = spec({
+      instructions: "system only\n",
+      output_schema: { toJSON },
+      resume_session_id: "old",
+    });
+    const runCli = vi.fn(async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
+      const arg = (flag: string) => opts.args[opts.args.indexOf(flag) + 1];
+      expect(arg("--json-schema")).toBe(serialized);
+      expect(arg("--rules")).toBe(input.instructions);
+      expect(arg("--resume")).toBe("old");
+      expect(readFileSync(arg("--prompt-file")!, "utf8")).toBe(input.prompt);
+    });
+    const probeLogin = vi.fn(ready);
+    const adapter = (limit: number) =>
+      createGrokAdapter({
+        argumentLimit: () => ({ ...measured, limit }),
+        probeLogin,
+        runCli,
+      });
+    const rejected = await collect(adapter(actual - 1).review!(input));
+    expect(rejected[0]?.request_refusal).toMatchObject({
+      argument: "--json-schema",
+      actual,
+      limit: actual - 1,
+    });
+    expect(probeLogin).not.toHaveBeenCalled();
+    expect(runCli).not.toHaveBeenCalled();
+    expect(toJSON).toHaveBeenCalledTimes(1);
+    await collect(adapter(actual).run(input));
+    expect(toJSON).toHaveBeenCalledTimes(2);
+    expect(probeLogin).toHaveBeenCalledTimes(1);
+    expect(runCli).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("shared effort placement", () => {
   it.each([
     ["none", "low", "floor"],

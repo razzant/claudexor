@@ -1,6 +1,6 @@
-/** Actual Grok parser -> CLI run loop -> adapter -> Orchestrator. Only the
- * vendor executable (a Node child printing the recorded 1.0.67 frames) and the
- * login probe are replaced; no normalized events are injected. */
+/** Actual Grok parser -> CLI run loop -> adapter -> Orchestrator. A Node child
+ * prints the recorded 1.0.67 frames and the login probe is a double; no
+ * normalized events are injected. The argv tests measure their bound separately. */
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -47,6 +47,7 @@ async function runGrok(
     pool?: boolean;
     stderr?: string;
     ledger?: CredentialUnusableLedger;
+    ask?: { instructions: string; prompt: string; simulateLinux4KiB?: boolean };
   } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "cx-grok-subscription-"));
@@ -86,6 +87,7 @@ async function runGrok(
     }),
   );
   const launches: CliRunLoopOptions[] = [];
+  const receiptPath = join(root, "received.json");
   const adapter = createGrokAdapter({
     detectVersion: async () => "1.0.67",
     probeLogin: async () => ({
@@ -93,17 +95,32 @@ async function runGrok(
       models: [],
       detail: "Grok CLI reported a grok.com login",
     }),
+    ...(setup.ask?.simulateLinux4KiB
+      ? {
+          argumentLimit: () =>
+            ({ unit: "utf8_bytes", limit: 131_072, source: "linux_max_arg_strlen" }) as const,
+        }
+      : {}),
     runCli: (options) => {
       launches.push(options);
+      const readArgs = setup.ask
+        ? `const fs = require('node:fs'); const args = process.argv.slice(1);` +
+          `const value = (flag) => args[args.indexOf(flag) + 1];` +
+          `const prompt = fs.readFileSync(value('--prompt-file'), 'utf8');` +
+          `fs.writeFileSync(${JSON.stringify(receiptPath)}, JSON.stringify({` +
+          `rules: value('--rules'), prompt, promptInArgv: args.some(arg => arg.includes(prompt)) }));`
+        : "";
       return runCliHarness({
         ...options,
         bin: process.execPath,
         args: [
           "-e",
-          `for (const frame of ${JSON.stringify(frames)}) console.log(JSON.stringify(frame));` +
+          readArgs +
+            `for (const frame of ${JSON.stringify(frames)}) console.log(JSON.stringify(frame));` +
             (setup.stderr
               ? `process.stderr.write(${JSON.stringify(setup.stderr + "\n")}); process.exitCode = 1;`
               : ""),
+          ...(setup.ask ? ["--", ...options.args] : []),
         ],
       });
     },
@@ -126,8 +143,14 @@ async function runGrok(
   }).run({
     repoRoot: root,
     ...(setup.pool ? {} : { workspaceKind: "directory" as const, inPlace: true }),
-    mode: "agent",
-    prompt: "Reply with just OK",
+    ...(setup.ask
+      ? {
+          mode: "ask" as const,
+          prompt: setup.ask.prompt,
+          instructions: setup.ask.instructions,
+          access: "readonly" as const,
+        }
+      : { mode: "agent" as const, prompt: "Reply with just OK" }),
     harnesses: ["grok"],
     ...(setup.model ? { models: { grok: setup.model } } : {}),
     ...(setup.pool ? {} : { credentialProfileId: profile.profile_id }),
@@ -158,6 +181,8 @@ async function runGrok(
     attempt,
     home,
     profile,
+    receiptPath,
+    root,
   };
 }
 
@@ -165,6 +190,80 @@ const rotations = (events: RunEvent[]) =>
   events.filter((event) => event.type === "route.profile.rotated");
 
 describe("Grok subscription run through the real Orchestrator", () => {
+  it("refuses an oversized --rules argument for a short readonly Ask without losing evidence or rotating", async () => {
+    const linux = process.platform === "linux";
+    // Independent oracle on Linux: the adapter reads the real /proc/self/auxv;
+    // never replace a missing or broken native measurement in that lane.
+    const limit = linux
+      ? 32 * Number(execFileSync("getconf", ["PAGESIZE"], { encoding: "utf8" }))
+      : 131_072;
+    expect(limit).toBeGreaterThan(0);
+    const prefix = "synthetic rules fixture\n";
+    const instructions = prefix + "x".repeat(Math.max(155_000, limit) - prefix.length);
+    const prompt = "Reply with just OK";
+    const run = await runGrok(recorded, {
+      pool: true,
+      ask: { instructions, prompt, simulateLinux4KiB: !linux },
+    });
+    const refusal = {
+      kind: "process_argument_too_large",
+      argument: "--rules",
+      actual: instructions.length + 1,
+      limit,
+      unit: "utf8_bytes",
+      source: "linux_max_arg_strlen",
+    };
+    expect(run.result.lifecycle, run.result.summary).toBe("failed");
+    expect(run.failure).toMatchObject({
+      category: "validation",
+      code: refusal.kind,
+      requestRefusal: refusal,
+      resetsAt: null,
+      vendorFailure: null,
+      safeMessage: expect.stringContaining(
+        `--rules needs ${refusal.actual} UTF-8 bytes including NUL; Linux allows ${limit} per argument`,
+      ),
+      nextActions: [
+        expect.stringContaining("context/task.yaml"),
+        expect.stringContaining("compatible input transport"),
+      ],
+    });
+    expect(run.failure.safeMessage.length).toBeLessThan(160);
+    expect(JSON.stringify(run.failure)).not.toContain(prefix.trim());
+    expect(run.telemetry.attempts).toHaveLength(1);
+    expect(run.telemetry.attempts[0].request_refusal).toEqual(refusal);
+    expect(run.telemetry.attempts[0].auth_source ?? null).toBeNull();
+    const contract = new ArtifactStore(run.root).readYaml(
+      join(run.result.runDir, "context", "task.yaml"),
+    );
+    expect(contract).toMatchObject({ user_intent: { raw: prompt }, instructions });
+    expect(run.harnessEvents.filter((event) => event.type === "error")).toHaveLength(1);
+    expect(
+      run.harnessEvents.some(
+        (event) =>
+          ["started", "usage"].includes(event.type) || event.credential_source || event.final,
+      ),
+    ).toBe(false);
+    expect(rotations(run.runEvents)).toEqual([]);
+    expect(run.launches).toEqual([]);
+    expect(existsSync(run.receiptPath)).toBe(false);
+  });
+
+  it("still passes separated prompt and additive rules byte for byte to a real child in a readonly Ask", async () => {
+    const instructions = 'Rules marker: 雪🙂, "quotes" and a backslash \\\nKeep this newline.\n';
+    const prompt = "A brief question, with an accent: où?\n";
+    const run = await runGrok(recorded, { ask: { instructions, prompt } });
+    expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
+    expect(run.launches).toHaveLength(1);
+    expect(run.launches[0]?.spec.access).toBe("readonly");
+    expect(JSON.parse(readFileSync(run.receiptPath, "utf8"))).toEqual({
+      rules: instructions,
+      prompt,
+      promptInArgv: false,
+    });
+    expect(run.failure).toBeNull();
+  });
+
   it("places max effort, confirms the session source, keeps cash unknown and names the real HOME", async () => {
     const run = await runGrok(recorded);
     expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
