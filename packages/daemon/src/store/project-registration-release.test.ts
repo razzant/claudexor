@@ -342,9 +342,14 @@ describe("paired project registration (engine side)", () => {
             [`${dangling}\\\\inside`, "unknown", "unknown"],
             [`${dangling}/\\nested\\/inside`, "unknown", "unknown"],
             [`${file}\\\\inside`, "unknown", "not_directory"],
+            [`${dangling}/\\`, "unknown", "unknown"],
           ] as Array<[string, string, string]>)
         : []),
     ];
+    if (process.platform !== "win32") {
+      // A backslash at the end of a POSIX component is part of its name.
+      cases.push([`${path("literal-backslash\\")}/`, "different", "directory"]);
+    }
     for (const [candidate, candidateMatch, candidateFolder] of cases) {
       expect(facts(candidate), candidate).toEqual({
         ...bound,
