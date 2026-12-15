@@ -5,6 +5,7 @@ import type {
 } from "@claudexor/schema";
 import { quotaSourceTraits } from "@claudexor/schema";
 import {
+  refusalOutdatesRevocation,
   vendorCredentialObservation,
   withVendorCredentialObservation,
   type VendorQuotaObservations,
@@ -104,13 +105,16 @@ export function composeCredentialProfileEvidence(
     : null;
   const composed = withVendorCredentialObservation(status, vendor);
   const refusal = applicableCredentialUnusable(status, evidence);
-  if (refusal ? refusal.code === "auth_revoked" : vendor?.outcome === "revoked")
-    noteRefusal?.("auth");
+  // A newer location refusal (#793) answers an older quota rejection: no sign-in cure.
+  const revoked = vendor?.outcome === "revoked" && !refusalOutdatesRevocation(status, vendor);
+  if (refusal ? refusal.code === "auth_revoked" : revoked) noteRefusal?.("auth");
   else if (refusal?.code === "capability_refused" && refusal.model !== null) noteRefusal?.("model");
   else if (!composed.stale && composed.availability === "unavailable") noteRefusal?.("unavailable");
   if (!refusal) return composed;
+  // The observed refusal replaces the verdict and detail; a probe's typed reason (#793) goes too.
+  const { verification_reason: _reason, ...probed } = composed;
   return {
-    ...composed,
+    ...probed,
     verification: "failed",
     verification_source: refusal.source === "local_probe" ? "local_store" : "vendor",
     detail: refusal.detail ?? `credential is unusable (${refusal.code})`,

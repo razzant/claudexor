@@ -121,6 +121,117 @@ import Testing
         #expect(AuthSheetPresentation.nativeLoginHelp(
             family: .agy, verified: false, setupLogin: .unavailable)
             .contains("no managed"))
+        // #793: an account refused where it is is managed, never called verified or cured by a login.
+        let refused = AuthSheetPresentation.nativeLoginHelp(
+            family: .agy, verified: false, refused: true, setupLogin: .inApp)
+        #expect(refused.contains("does not change where this account is available"))
+        #expect(!refused.contains("verified") && !refused.contains("sign-in"))
+    }
+
+    /// #793: a refused account's login only manages it, so its button is neither the
+    /// filled primary nor marked with a checkmark; every other target keeps its own.
+    @Test func refusedAccountLoginIsNeverTheMarkedPrimary() {
+        #expect(AuthSheetPresentation.nativeLoginButton(verified: false, refused: true)
+            == .init(title: "Manage Login", symbol: "person.crop.circle", prominent: false))
+        #expect(AuthSheetPresentation.nativeLoginButton(verified: false, refused: false)
+            == .init(title: "Log in", symbol: "person.crop.circle.badge.checkmark", prominent: true))
+        #expect(AuthSheetPresentation.nativeLoginButton(verified: true, refused: false)
+            == .init(title: "Manage Login", symbol: "person.crop.circle.badge.checkmark", prominent: true))
+    }
+
+    /// #793 on a profile sheet: the refusal reads in the Accounts row's words, as the
+    /// last one while Accounts readiness is stale; any other status stays raw.
+    @Test func profileReadinessNamesTheRefusalAndItsAge() throws {
+        let sentence = "Not available in your location. Last checked 2026-12-12T10:00:00.000Z."
+        func status(_ availability: String, _ verification: String, reason: String? = nil)
+            throws -> CredentialProfileEntry.Status {
+            try JSONDecoder().decode(CredentialProfileEntry.Status.self, from: Data("""
+                {"availability":"\(availability)","verification":"\(verification)",
+                 "verification_source":"vendor","detail":"\(sentence)"
+                 \(reason.map { ",\"verification_reason\":\"\($0)\"" } ?? "")}
+                """.utf8))
+        }
+        let refused = try status("available", "failed", reason: "unsupported_location")
+        let fresh = AuthSheetPresentation.profileReadiness(refused, fresh: true)
+        #expect(fresh.line == "Signed in — not available in this location" && fresh.detail == sentence)
+        let stale = AuthSheetPresentation.profileReadiness(refused, fresh: false)
+        #expect(stale.line == "Readiness unknown — last check: signed in, not available in this location")
+        #expect(stale.detail == "Last known: " + sentence)
+        let others = try [status("available", "failed"), status("unknown", "not_run", reason: "unsupported_location")]
+        for other in others {
+            for isFresh in [true, false] {
+                let readiness = AuthSheetPresentation.profileReadiness(other, fresh: isFresh)
+                #expect(readiness.line == "\(other.availability) · verification \(other.verification)")
+                #expect(readiness.detail == sentence)
+            }
+        }
+    }
+
+    /// #793: beside the account's current refusal, a job's message names the exact
+    /// sentence the readiness panel shows instead of quoting it again; every other
+    /// word stays, and anything short of that exact sentence is left whole.
+    @Test func jobMessageNamesTheRefusalShownAbove() {
+        let sentence = "Your current account is not eligible for Antigravity, because it is not "
+            + "currently available in your location."
+        let tail = "agy login command failed. Last output: printmode.go:298] Print mode: eligibility check failed: "
+            + "Eligibility check failed: "
+        #expect(AuthSheetPresentation.jobMessage(tail + sentence, refusalShown: sentence)
+            == tail + "(the vendor's sentence shown above)")
+        #expect(AuthSheetPresentation.jobMessage(tail + sentence, refusalShown: nil) == tail + sentence)
+        #expect(AuthSheetPresentation.jobMessage(tail + sentence, refusalShown: "") == tail + sentence)
+        let aged = sentence + " Last checked 2026-12-12T10:00:00.000Z."
+        #expect(AuthSheetPresentation.jobMessage(tail + sentence, refusalShown: aged) == tail + sentence)
+        let other = "agy login command failed. Last output: network unreachable"
+        #expect(AuthSheetPresentation.jobMessage(other, refusalShown: sentence) == other)
+    }
+
+    /// #793: Retry follows the setup job's OWN account (harness and resolved profile),
+    /// whichever sheet shows it. A recovered job of refused `a` offers none on its own
+    /// sheet, the family sheet or account `b`'s, and its message names the sentence
+    /// only beside `a`'s own current readiness. A job of `b`, or of another harness's
+    /// same-named account, keeps its ordinary Retry, even beside refused `a`.
+    @Test func retryFollowsTheSetupJobsOwnRefusedAccount() throws {
+        let sentence = "Your current account is not eligible for Antigravity, because it is not "
+            + "currently available in your location."
+        func entry(_ harness: String, _ id: String, refused: Bool) -> String {
+            """
+            {"profile":{"profile_id":"\(id)","harness_id":"\(harness)","display_name":"\(id)",
+              "credential_kind":"config_dir_login","enabled":true},
+             "status":{"availability":"available","verification":"\(refused ? "failed" : "passed")",
+              "verification_source":"vendor","detail":"\(refused ? sentence : "Accepted.")"
+              \(refused ? ",\"verification_reason\":\"unsupported_location\"" : "")},
+             "identity":null}
+            """
+        }
+        let rows = [entry("agy", "a", refused: true), entry("agy", "b", refused: false),
+                    entry("cursor", "a", refused: false)]
+        let accounts = try JSONDecoder().decode(
+            [CredentialProfileEntry].self, from: Data("[\(rows.joined(separator: ","))]".utf8))
+        func login(_ harness: SetupHarness, _ profileId: String) -> SetupJob {
+            SetupJob(jobId: "setup-\(profileId)", harness: harness, action: .login, state: .failed,
+                phase: .completed, message: "agy login command failed. Last output: " + sentence,
+                createdAt: "2026-12-12T10:00:00Z", profileId: profileId)
+        }
+        func refusal(_ job: SetupJob, sheet: String?, harness: String = "agy", fresh: Bool = true)
+            -> AuthSheetPresentation.JobRefusal {
+            AuthSheetPresentation.jobRefusal(job, sheetHarnessId: harness, sheetProfileId: sheet,
+                accounts: accounts, readinessFresh: fresh)
+        }
+        let a = login(.agy, "a"), b = login(.agy, "b")
+        #expect(a.canRetry && b.canRetry)
+        // Its own sheet: no Retry; the sentence is named only while the panel above shows it current.
+        #expect(refusal(a, sheet: "a") == .init(retryOffered: false, refusalShown: sentence))
+        #expect(refusal(a, sheet: "a", fresh: false) == .init(retryOffered: false, refusalShown: nil))
+        // The family sheet and another account's sheet: still no Retry, and the message stays whole.
+        for sheet in [nil, "b"] as [String?] {
+            let shown = refusal(a, sheet: sheet)
+            #expect(shown == .init(retryOffered: false, refusalShown: nil))
+            #expect(AuthSheetPresentation.jobMessage(a.message, refusalShown: shown.refusalShown) == a.message)
+        }
+        // An unrefused account's job keeps the ordinary Retry, whichever sheet shows it.
+        for sheet in [nil, "a", "b"] as [String?] { #expect(refusal(b, sheet: sheet) == .init()) }
+        // The match includes the job's harness: a same-named account elsewhere is not refused.
+        #expect(refusal(login(.cursor, "a"), sheet: "a", harness: "cursor") == .init())
     }
 
     /// Recheck ran `refreshAuthReadinessAfterSetupLifecycle`, which returns

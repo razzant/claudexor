@@ -296,7 +296,7 @@ disciplines call sites kept getting wrong, so they cannot get them wrong again:
   **single-line** (`AlignedRowText.singleLine` collapses all whitespace/newline
   runs) with `.truncationMode(.tail)`, and the full text is always reachable via
   `.help`. The one exception is a call site that bounds a wrap for a fact a single
-  truncated line would hide (`lineLimit`, today only the Accounts refusal detail);
+  truncated line would hide (`lineLimit`, today only the Accounts refusal details);
   it wraps inside its own Grid cell. A detail can therefore never wrap into
   fragments that interleave the trailing controls. The identity cell absorbs the row's slack
   (`.frame(maxWidth: .infinity, alignment: .leading)` +
@@ -692,7 +692,16 @@ frequency and volume are. The contracts:
     row): a readiness dot (ready means that exact source is
     `available + passed`, never aggregate harness health), its name, ONE compact
     quota line (worst account-wide text window % + reset, or the scoped fallback
-    below), one "Log in" / "Manage" action, an
+    below), one "Log in" / "Manage" action (a row whose status pairs the reason
+    `unsupported_location` with `available + failed` from `vendor`, the only
+    pairing read as that refusal, shows the vendor's sentence in full, with its
+    check time once aged, as a caution detail of up to seven lines and offers
+    "Manage"; its status summary names the place by connection, "in this
+    location" or "through" the remote host, never a region; after a failed Accounts refresh
+    its readiness reads unknown and the sentence stays as "Last known: …", still
+    without a login; a quota absence repeating that sentence points to it
+    instead; its sheet never calls it verified or starts a login itself, and a
+    remote login starts only from a confirmation naming the account and host), an
     **Enabled** toggle that includes/excludes the account from the harness's
     routing pool (a disabled account is never routable; there is NO user-settable
     "active" account — an unpinned run routes through the quota-aware pool of
@@ -1523,7 +1532,20 @@ views in the shared design-system files; screens compose them.
   Done demoted beside it; secondary actions stay bordered in their panels.
   A setup job speaks with ONE merged status line (state+phase+outcome —
   "Waiting for you to finish the login", "Login verified", "Failed (exit
-  1)", "Process termination is unconfirmed"); "Extend login wait (15 min)"
+  1)", "Process termination is unconfirmed"), stated once: its message lives
+  in the job panel, not again in the sheet's status. `auth_not_ready` reads
+  "Setup ended — account not ready" there and on a remote login's result, since
+  a vendor may refuse a signed-in account no login cures (#793); a remote
+  login's result keeps its own outcome and message and adds, once, the refusal
+  of that job's exact account as refreshed after it ended, in the Accounts
+  row's words with the vendor's sentence unless the message already has it,
+  and beside that refusal labels the job with this same merged line ("Failed
+  (exit 1)" for a failed command), not "Login failed";
+  for such an account the readiness panel uses the Accounts row's words, Manage
+  Login is a plain bordered button, a job of that account offers no Retry on any sheet
+  (another account's job keeps it), and on its own sheet, while the refusal is
+  current, the job message names the exact sentence shown above instead of
+  quoting it again (its help keeps the message whole). "Extend login wait (15 min)"
   is offered only for a live login. For account-capable harnesses, the ONE
   `AccountsSurface` owns each row's Log in/Manage action — no duplicate login
   CTA. A healthy sheet closes with the always-visible header Done; the footer

@@ -6,6 +6,8 @@ import ClaudexorKit
 // mutations and passes actions in as closures, mirroring AuthSheetJobPanel).
 struct AuthSheetNativeSetupPanel: View {
     let targetVerified: Bool
+    /// Signed in but refused where it is (#793): managed like a verified login, never called one.
+    let targetRefused: Bool
     let newSetupDisabled: Bool
     let actionInFlight: Bool
     /// Nil = the harness's default store target; non-nil = an account row's own store.
@@ -16,21 +18,31 @@ struct AuthSheetNativeSetupPanel: View {
     let runLogin: () -> Void
     let recheck: () -> Void
 
+    private var login: AuthSheetPresentation.NativeLoginButton {
+        AuthSheetPresentation.nativeLoginButton(verified: targetVerified, refused: targetRefused)
+    }
+
+    private var loginButton: some View {
+        Button(action: runLogin) { Label(login.title, systemImage: login.symbol) }
+            .controlSize(.large)
+            .disabled(newSetupDisabled)
+            .help(AuthSheetPresentation.nativeLoginHelp(
+                family: family, verified: targetVerified, refused: targetRefused,
+                setupLogin: setupLogin))
+    }
+
     var body: some View {
         Panel {
             VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 SectionLabel("Native setup", systemImage: "person.crop.circle")
-                // M9-UX item 4: Log in is THE filled primary; Recheck the quiet secondary.
+                // M9-UX item 4: Log in is THE filled primary (never for #793's refused
+                // account); Recheck the quiet secondary.
                 HStack(spacing: Theme.Spacing.sm) {
-                    Button(action: runLogin) {
-                        Label(targetVerified ? "Manage Login" : "Log in", systemImage: "person.crop.circle.badge.checkmark")
+                    if login.prominent {
+                        loginButton.buttonStyle(.borderedProminent).tint(Theme.accentSolid)
+                    } else {
+                        loginButton.buttonStyle(.bordered)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accentSolid)
-                    .controlSize(.large)
-                    .disabled(newSetupDisabled)
-                    .help(AuthSheetPresentation.nativeLoginHelp(
-                        family: family, verified: targetVerified, setupLogin: setupLogin))
 
                     Button(action: recheck) {
                         Label("Recheck", systemImage: "arrow.clockwise")

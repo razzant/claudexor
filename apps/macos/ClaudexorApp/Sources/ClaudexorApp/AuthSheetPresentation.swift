@@ -48,15 +48,17 @@ enum AuthSheetPresentation {
 
     /// Auto-start is safe only after recovery positively proves that no active
     /// setup job exists. A nil job paired with streamLost is unknown state, not
-    /// permission to create a possible duplicate.
+    /// permission to create a possible duplicate. A target refused where it is
+    /// (#793) never starts a login implicitly; its sheet keeps the explicit one.
     static func shouldAutoStartLogin(
         requested: Bool,
         consumed: Bool,
         lifecycle: SetupLifecycleSnapshot,
-        targetVerified: Bool
+        targetVerified: Bool,
+        targetRefused: Bool = false
     ) -> Bool {
         requested && !consumed && lifecycle.connection == .idle
-            && lifecycle.job == nil && !targetVerified
+            && lifecycle.job == nil && !targetVerified && !targetRefused
     }
 
     static func showsGlobalApiKeyPanel(profileId: String?, secretName: String?) -> Bool {
@@ -260,6 +262,15 @@ enum AuthSheetPresentation {
             offersBrowserCallback: harness == .codex)
     }
 
+    /// The native login button: the filled primary, except for an account the
+    /// vendor refused where it is (#793), whose login only manages it.
+    struct NativeLoginButton: Equatable { let title: String; let symbol: String; let prominent: Bool }
+    static func nativeLoginButton(verified: Bool, refused: Bool) -> NativeLoginButton {
+        if refused { return NativeLoginButton(title: "Manage Login", symbol: "person.crop.circle", prominent: false) }
+        return NativeLoginButton(title: verified ? "Manage Login" : "Log in",
+                                 symbol: "person.crop.circle.badge.checkmark", prominent: true)
+    }
+
     /// Hover help for the native-setup panel's Log in / Manage Login button.
     /// Copy follows the engine-projected setupLogin capability instead of
     /// guessing transport from the harness family: in-app jobs name this sheet,
@@ -268,9 +279,14 @@ enum AuthSheetPresentation {
     static func nativeLoginHelp(
         family: HarnessFamily,
         verified: Bool,
+        refused: Bool = false,
         setupLogin: HarnessSetupLoginCapability = .legacyAbsent
     ) -> String {
         if verified { return "Open the native \(family.label) login flow to manage the verified session." }
+        // #793: signed in but refused where it is; a login there only manages the account.
+        if refused {
+            return "Open the native \(family.label) login flow to manage this account's login. A new login does not change where this account is available."
+        }
         switch setupLogin {
         case .inApp:
             return "Start the native \(family.label) sign-in in this sheet."
@@ -359,6 +375,7 @@ enum AuthSheetPresentation {
         healthOk: Bool,
         nativeSupported: Bool,
         nativeReady: Bool,
+        nativeRefused: Bool = false,
         keyStored: Bool,
         streamLost: Bool,
         jobActive: Bool,
@@ -371,8 +388,56 @@ enum AuthSheetPresentation {
         // verified-but-degraded one. Storing a key belongs to the NON-native
         // path only: a missing fallback key is normalized as `skip`, never
         // evidence that the key caused the degraded state (F4 triad sol #1).
-        if nativeSupported { return nativeReady ? .retryProbe : .login }
+        // A typed vendor refusal (#793) has no login cure: nothing to press.
+        if nativeSupported { return nativeReady ? .retryProbe : nativeRefused ? .done : .login }
         return keyStored ? .retryProbe : .storeKey
+    }
+
+    /// A profile sheet's readiness line and detail. #793's refusal reads in the
+    /// Accounts row's words, as the last one while Accounts readiness is stale;
+    /// any other status stays as the engine reported it.
+    static func profileReadiness(
+        _ status: CredentialProfileEntry.Status, fresh: Bool
+    ) -> (line: String, detail: String?) {
+        guard status.isUnsupportedLocation else {
+            return ("\(status.availability) · verification \(status.verification)", status.detail)
+        }
+        return (AccountsPresentation.refusalSummary(last: !fresh),
+                fresh ? status.detail : status.detail.map(AccountsPresentation.lastKnown))
+    }
+
+    /// `auth_not_ready`: the command finished, the account was not ready. Neutral,
+    /// since a vendor may refuse a signed-in account (#793) that no login cures.
+    static let notReadyLine = "Setup ended — account not ready"
+
+    /// A job's message beside its account's current refusal (#793): the exact
+    /// sentence the readiness panel shows is named, not quoted again; every other
+    /// word, the command's own output included, stays.
+    static func jobMessage(_ message: String, refusalShown: String?) -> String {
+        guard let refusalShown, !refusalShown.isEmpty else { return message }
+        return message.replacingOccurrences(of: refusalShown, with: "(the vendor's sentence shown above)")
+    }
+
+    /// A setup job whose OWN account (its harness and server-resolved profile) the
+    /// vendor refused where it is (#793), on whichever sheet shows it: no Retry,
+    /// which would only start that account's login again. Its message names the
+    /// sentence only where the readiness panel above shows that same account's,
+    /// while current. A job of any other account keeps both, whatever was opened.
+    struct JobRefusal: Equatable {
+        var retryOffered = true
+        var refusalShown: String?
+    }
+
+    static func jobRefusal(
+        _ job: SetupJob, sheetHarnessId: String, sheetProfileId: String?,
+        accounts: [CredentialProfileEntry], readinessFresh: Bool
+    ) -> JobRefusal {
+        guard let own = accounts.first(where: {
+            $0.profile.harnessId == job.harness.rawValue && $0.profile.profileId == job.profileId
+        })?.status, own.isUnsupportedLocation else { return JobRefusal() }
+        let shownAbove = readinessFresh && job.harness.rawValue == sheetHarnessId
+            && job.profileId == sheetProfileId
+        return JobRefusal(retryOffered: false, refusalShown: shownAbove ? own.detail : nil)
     }
 
     /// ONE human status for a setup job: the phase while it lives, a single
@@ -408,6 +473,7 @@ enum AuthSheetPresentation {
                 return "Process termination is unconfirmed"
             }
             if let code = exitCode, code != 0 { return "Failed (exit \(code))" }
+            if outcomeReason == SetupJobOutcomeReason.authNotReady.rawValue { return notReadyLine }
             if let reason = outcomeReason, !reason.isEmpty, reason != "completed" {
                 return "Failed (\(reason.replacingOccurrences(of: "_", with: " ")))"
             }

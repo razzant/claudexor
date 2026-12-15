@@ -44,6 +44,9 @@ import ClaudexorKit
             requested: true, consumed: true, lifecycle: idle, targetVerified: false))
         #expect(!AuthSheetPresentation.shouldAutoStartLogin(
             requested: true, consumed: false, lifecycle: idle, targetVerified: true))
+        // #793: an account refused where it is never starts a login implicitly.
+        #expect(!AuthSheetPresentation.shouldAutoStartLogin(
+            requested: true, consumed: false, lifecycle: idle, targetVerified: false, targetRefused: true))
     }
 
     @Test func activeRunSaysWorkingAndFoldsRetryIntoTheStateWord() {
@@ -225,11 +228,13 @@ import ClaudexorKit
 @Suite struct AuthSheetPresentationTests {
     private func cta(
         healthOk: Bool = false, nativeSupported: Bool = true, nativeReady: Bool = false,
+        nativeRefused: Bool = false,
         keyStored: Bool = false, streamLost: Bool = false, jobActive: Bool = false,
         blocksReplacement: Bool = false
     ) -> AuthSheetPresentation.PrimaryCTA {
         AuthSheetPresentation.primaryCTA(
             healthOk: healthOk, nativeSupported: nativeSupported, nativeReady: nativeReady,
+            nativeRefused: nativeRefused,
             keyStored: keyStored, streamLost: streamLost, jobActive: jobActive,
             blocksReplacement: blocksReplacement)
     }
@@ -439,6 +444,10 @@ import ClaudexorKit
         // Non-native path: the key IS the credential — store it, then re-probe.
         #expect(cta(nativeSupported: false) == .storeKey)
         #expect(cta(nativeSupported: false, keyStored: true) == .retryProbe)
+        // #793: a typed vendor refusal of a signed-in account has no login
+        // cure, so nothing is pressed for it; unknown process state still wins.
+        #expect(cta(nativeRefused: true) == .done)
+        #expect(cta(nativeRefused: true, streamLost: true) == .reconnect)
     }
 
     @Test func jobStatusLineNeverContradictsItself() {
@@ -454,9 +463,14 @@ import ClaudexorKit
         #expect(AuthSheetPresentation.jobStatusLine(
             state: .failed, phase: .completed, outcomeReason: "command_failed", exitCode: 1
         ) == "Failed (exit 1)")
+        // A finished command whose account is not ready (#793: perhaps signed in
+        // but refused where it is) reads neutral, never as a failed login.
         #expect(AuthSheetPresentation.jobStatusLine(
             state: .failed, phase: .completed, outcomeReason: "auth_not_ready", exitCode: 0
-        ) == "Failed (auth not ready)")
+        ) == "Setup ended — account not ready")
+        #expect(AuthSheetPresentation.jobStatusLine(
+            state: .failed, phase: .completed, outcomeReason: "capability_verification_failed", exitCode: 0
+        ) == "Failed (capability verification failed)")
         // The unconfirmed-termination special case keeps its exact warning.
         #expect(AuthSheetPresentation.jobStatusLine(
             state: .interruptedUnknown, phase: .completed,

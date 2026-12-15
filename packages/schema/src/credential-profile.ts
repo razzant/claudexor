@@ -127,6 +127,14 @@ export const CredentialProfileStatus = z
       .describe(
         "How the verification verdict was reached: local_store = the binding's required local state or managed secret is present (says nothing about a token being live); vendor = the vendor answered under the exact binding environment and effective platform credential policy.",
       ),
+    /** #793: why the vendor refused a signed-in account, when it said so in a
+     * recognized exact form. HTTP readers opt in (`x-claudexor-profile-reasons`). */
+    verification_reason: z
+      .enum(["unsupported_location"])
+      .optional()
+      .describe(
+        "Typed vendor reason, only beside availability available, verification failed and verification_source vendor: unsupported_location = the vendor signed the account in but does not offer its service to it in its current location; a new login is not the remedy. HTTP readers receive it only with x-claudexor-profile-reasons: 1.",
+      ),
     /** A bounded last-known-good transport observation. */
     stale: z
       .boolean()
@@ -160,6 +168,21 @@ export const CredentialProfileStatus = z
   .strict()
   .describe("Doctor-owned readiness projection for one credential profile; never durable config.");
 export type CredentialProfileStatus = z.infer<typeof CredentialProfileStatus>;
+
+/** #793: whether a status states the location refusal in its one supported
+ * shape: available, failed, vendor, and current. A partial or stale tuple is
+ * no evidence of that reason. */
+export function isUnsupportedLocationStatus(
+  status?: Readonly<Record<string, unknown>> | null,
+): boolean {
+  return (
+    status?.verification_reason === "unsupported_location" &&
+    status.availability === "available" &&
+    status.verification === "failed" &&
+    status.verification_source === "vendor" &&
+    status.stale !== true
+  );
+}
 
 /** Why an observed credential is unusable, in the OBSERVER's typed vocabulary:
  * `auth_revoked` = the vendor rejected the credential itself (a credential-specific rejection);
@@ -431,6 +454,11 @@ export const ControlHarnessAccounts = z
     "Per-harness accounts authority: native CLI-login state + the informational next-up identity.",
   );
 export type ControlHarnessAccounts = z.infer<typeof ControlHarnessAccounts>;
+
+/** Opt-in HTTP request header (value `1`) for `verification_reason` (#793). Without
+ * it every profile status of a listing, snapshot, create or update response
+ * omits the field, keeping the exact shape strict older readers decode. */
+export const CONTROL_PROFILE_REASONS_HEADER = "x-claudexor-profile-reasons";
 
 /** Control response: every registered profile with its doctor projection, plus
  * the per-harness accounts authority (native CLI-login row + next-up identity). */

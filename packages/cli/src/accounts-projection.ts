@@ -30,25 +30,34 @@ import type { HarnessStatus } from "@claudexor/gateway";
 import type { AccountEvidence } from "@claudexor/daemon";
 import { credentialProfilePolicyState } from "@claudexor/core";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
-import { displayAccountObservation, profileAccountIdentity } from "./account-observations.js";
+import {
+  displayAccountObservation,
+  profileAccountIdentity,
+  type DisplayRead,
+} from "./account-observations.js";
 import { seedProfileFingerprints } from "./model-clean-sibling.js";
 import { buildGateway, buildRegistry } from "./registry.js";
 
 /**
  * Doctor readiness projection for one credential profile (INV-135) — the ONE
  * live probe the accounts response and the profile mutation receipts share.
- * Adapters without profile support report an honest unknown.
+ * Adapters without profile support report an honest unknown. Like an Accounts
+ * refresh, its refusal retires a dated sign-in confirmation (#793).
  */
 export async function profileDoctorStatus(
   profile: CredentialProfile,
   platform: NodeJS.Platform = process.platform,
+  readiness?: ModelLoginReadiness,
 ): Promise<CredentialProfileStatus> {
   const adapter = buildRegistry().get(profile.harness_id);
   const policy = credentialProfilePolicyState({ adapter, registry: [profile], platform });
   if (!profile.enabled && disabledProfileSharesOsUserCredential(policy)) {
     return inactiveProfileStatus(profile, "This profile is disabled and was not probed.");
   }
-  return probeCredentialProfileStatus(profile, adapter?.probeCredentialProfile?.bind(adapter));
+  const probe =
+    adapter?.probeCredentialProfile &&
+    (readiness?.runStartProbe(adapter, true) ?? adapter.probeCredentialProfile.bind(adapter));
+  return probeCredentialProfileStatus(profile, probe);
 }
 
 function inactiveProfileStatus(
@@ -76,7 +85,8 @@ export function disabledProfileSharesOsUserCredential(
  * Accounts projection for one named profile. A rich adapter owns readiness and
  * identity in ONE call; adapters without it keep the existing doctor + owned-
  * store identity path. A malformed rich receipt loses identity and fails
- * closed through the shared readiness wrapper.
+ * closed through the shared readiness wrapper. Only a row that read carries
+ * `later` (#793), its newest refusal since (`Read.later`); no wire object may carry it.
  */
 export async function profileAccountProjection(
   profile: CredentialProfile,
@@ -88,6 +98,7 @@ export async function profileAccountProjection(
   profile: CredentialProfile;
   status: CredentialProfileStatus;
   identity: AccountIdentity | null;
+  later?: DisplayRead["later"];
 }> {
   const adapter = buildRegistry().get(profile.harness_id);
   const cardinality = credentialProfilePolicyState({ adapter, registry, platform });

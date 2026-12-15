@@ -63,6 +63,29 @@ struct AccountRowModel: Identifiable {
     /// drives the row's secondary line (`identityLine`); nil when the source
     /// does not disclose identity or an older daemon omits it.
     var identity: AccountIdentity? = nil
+    /// The vendor signed this account in but refuses it where it is (#793,
+    /// `CredentialProfileEntry.Status.isUnsupportedLocation`). No login cures
+    /// it, so the row offers Manage, never a login prompt, and shows the
+    /// vendor's sentence in full: `.current` on fresh readiness, `.last` with the
+    /// sentence Accounts kept through a failed refresh, its readiness unknown now.
+    var locationRefusal: LocationRefusal? = nil
+    enum LocationRefusal: Equatable { case current, last(String?) }
+    /// Where it was refused, named by the connection ("through <host>" remotely), never by region.
+    var refusalPlace = "in this location"
+
+    var locationRefused: Bool { locationRefusal != nil }
+    /// Only an unverified row the vendor has not refused where it is invites a login.
+    var offersLogin: Bool { !verified && !locationRefused }
+    /// A refused row's own detail: the vendor's sentence (with its age), its main fact.
+    var refusalDetail: String? {
+        guard case .last(let sentence)? = locationRefusal else { return locationRefused ? detail : nil }
+        return sentence.map(AccountsPresentation.lastKnown)
+    }
+    /// The status marker summary.
+    var readinessSummary: String {
+        guard !verified, let locationRefusal else { return verified ? "Verified" : "Not verified — log in" }
+        return AccountsPresentation.refusalSummary(last: locationRefusal != .current, place: refusalPlace)
+    }
 
     /// The row's identity line: "email · plan", or whichever single field the
     /// daemon disclosed. nil falls back to the readiness detail.
@@ -73,7 +96,7 @@ struct AccountRowModel: Identifiable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
     var secondaryLines: [String] {
-        let visibleDetail = identityLine == nil || !verified ? detail : nil
+        let visibleDetail = (identityLine == nil || !verified) && locationRefusal != .current ? detail : nil
         return [identityLine, visibleDetail]
             .compactMap { $0 }
             .reduce(into: []) { lines, value in
@@ -262,6 +285,9 @@ enum AccountsPresentation {
     static func rows(model: AppModel) -> [AccountRowModel] {
         let groups = QuotaPresentation.groups(from: model.activeQuotaResponse?.snapshots ?? [])
         let accountsReadinessFresh = model.activeAccountsReadinessFresh
+        let place = model.activeExecutionLocation.remoteConnectionID.map { id in
+            "through \(model.remoteConnections.first { $0.id == id }?.displayName ?? "the remote host")"
+        } ?? "in this location"
         return model.activeCredentialProfiles.map { entry in
             let availability = accountsReadinessFresh ? entry.status.availability : "unknown"
             let verification = accountsReadinessFresh ? entry.status.verification : "not_run"
@@ -292,9 +318,54 @@ enum AccountsPresentation {
                 credentialUnusable: model.accountsRoutingEvidence.credentialUnusable(
                     harnessId: entry.profile.harnessId, profileId: entry.profile.profileId,
                     at: model.activeExecutionLocation),
-                identity: entry.identity
+                identity: entry.identity,
+                // A failed refresh keeps the last refusal as such: unknown now, no login.
+                locationRefusal: entry.status.isUnsupportedLocation
+                    ? (accountsReadinessFresh ? .current : .last(entry.status.detail)) : nil,
+                refusalPlace: place
             )
         }
+    }
+
+    /// #793's refusal of a signed-in account in one vocabulary for a row and its sheet:
+    /// the current refusal, or the last one Accounts kept while readiness is unknown.
+    static func refusalSummary(last: Bool, place: String = "in this location") -> String {
+        last ? "Readiness unknown — last check: signed in, not available \(place)"
+            : "Signed in — not available \(place)"
+    }
+    static func lastKnown(_ detail: String) -> String { "Last known: \(detail)" }
+
+    /// The sheet a row's action opens; a refused row's (#793) never starts a login by itself.
+    static func authSheetTarget(for row: AccountRowModel) -> AuthSheetTarget {
+        AuthSheetTarget(family: row.family, profileId: row.profileId, autoStartLogin: !row.locationRefused)
+    }
+
+    /// A row's action: locally that sheet; at a remote location the native login
+    /// at once, except a refused row's (#793), which waits for `RemoteLoginConfirmation`.
+    enum RowAction: Equatable { case sheet(AuthSheetTarget), remoteLogin, confirmRemoteLogin }
+    static func rowAction(for row: AccountRowModel, remote: Bool) -> RowAction {
+        guard remote else { return .sheet(authSheetTarget(for: row)) }
+        return row.locationRefused ? .confirmRemoteLogin : .remoteLogin
+    }
+
+    /// A refused remote row's login, fixed when its confirmation opens: it names
+    /// the account and host, and confirming starts exactly this login there,
+    /// whatever location is active by then.
+    struct RemoteLoginConfirmation: Equatable {
+        let connectionID: UUID
+        let harness: SetupHarness
+        let profileID: String
+        let title: String
+        let message: String
+    }
+    static func remoteLoginConfirmation(
+        for row: AccountRowModel, connectionID: UUID, harness: SetupHarness, host: String?
+    ) -> RemoteLoginConfirmation {
+        RemoteLoginConfirmation(
+            connectionID: connectionID, harness: harness, profileID: row.profileId,
+            title: "Start a new \(row.family.label) login for \(row.displayName) on \(host ?? "the remote host")?",
+            message: [row.refusalDetail, "A new login does not change where this account is available."]
+                .compactMap { $0 }.joined(separator: " "))
     }
 
     /// The next-up badge copy: `next_up` is the configured default model's first pool candidate.

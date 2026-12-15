@@ -20,6 +20,7 @@ import { handleDeferredMessageRoute } from "./deferred-message-routes.js";
 import {
   forCredentialProfilesQuotaReader,
   handleAccountResourceRoute,
+  profileReasonsView,
   wantsQuotaSources,
   type AccountRoutingEvidenceInclude,
   type ResourceRead,
@@ -1633,10 +1634,10 @@ export class DaemonControlApiServer {
     if (method === "GET" && path === "/credential-profiles") {
       try {
         const query = parseCredentialProfilesSnapshotQuery(url);
-        res.setHeader("Vary", CONTROL_QUOTA_SOURCES_HEADER);
+        const reasons = profileReasonsView(req, res, CONTROL_QUOTA_SOURCES_HEADER);
         const optIn = wantsQuotaSources(req);
         return this.service(res, "credentialProfiles", query.input, query.schema, (parsed) =>
-          forCredentialProfilesQuotaReader(parsed, optIn),
+          reasons(forCredentialProfilesQuotaReader(parsed, optIn)),
         );
       } catch (error) {
         return this.requestError(res, error);
@@ -1655,6 +1656,7 @@ export class DaemonControlApiServer {
         "createCredentialProfile",
         body,
         ControlCredentialProfileCreateResponse,
+        profileReasonsView(req, res),
       );
     }
     const profileMutateMatch = /^\/credential-profiles\/([^/]+)\/([^/]+)$/.exec(path);
@@ -1675,6 +1677,7 @@ export class DaemonControlApiServer {
           enabled: body.enabled,
         },
         ControlCredentialProfileUpdateResponse,
+        profileReasonsView(req, res),
       );
     }
     if (method === "DELETE" && profileMutateMatch) {

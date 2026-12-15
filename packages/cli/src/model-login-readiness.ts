@@ -30,6 +30,11 @@ function confirmedSignOut(
     : undefined;
 }
 
+/** #793: how an Accounts quota source reaches the daemon's current login
+ * readiness, if one serves it, so the vendor's refusals retire a dated login. */
+export type CurrentLoginReadiness = () =>
+  Pick<ModelLoginReadiness, "observeVendorRefusal"> | undefined;
+
 type LoginRead = {
   status: CredentialProfileStatus;
   stillCurrent?: RecentAskReadinessCheck;
@@ -84,9 +89,39 @@ export class ModelLoginReadiness {
   /** Run start's login probe for one adapter, under the rule raw-model selection
    * uses (INV-135, owner decision 2026-11-18): the same owner, key and positives.
    * An adapter that versions no login files can never reuse one: it keeps its own
-   * probe, without this owner's program observation. */
-  runStartProbe(adapter: HarnessAdapter): NonNullable<HarnessAdapter["probeCredentialProfile"]> {
-    if (!adapter.credentialProfileIdentity) return adapter.probeCredentialProfile!.bind(adapter);
+   * probe, without this owner's program observation. A `rotation` (or differential)
+   * check stays physical and never creates a positive; like an Accounts refresh,
+   * its answer can retire a dated one. */
+  runStartProbe(
+    adapter: HarnessAdapter,
+    rotation?: true,
+  ): NonNullable<HarnessAdapter["probeCredentialProfile"]> {
+    const physical = adapter.probeCredentialProfile!.bind(adapter);
+    if (!adapter.credentialProfileIdentity) return physical;
+    if (rotation)
+      return adapter.recentAskReadinessMaxAgeMs === undefined
+        ? physical
+        : async (profile, signal, options) => {
+            const finish = this.observeDisplayProbe(profile, true);
+            let timedOut = false;
+            let status: CredentialProfileStatus;
+            try {
+              status = await physical(profile, signal, {
+                ...options,
+                onLocalTimeout: () => {
+                  timedOut = true;
+                  options?.onLocalTimeout?.();
+                },
+              });
+            } catch (error) {
+              // As in an admission probe: a check that failed, not one its
+              // caller left, retires the dated fact without a reason.
+              if (!signal?.aborted) finish(undefined);
+              throw error;
+            }
+            finish(status, timedOut);
+            return status;
+          };
     const unbounded = new AbortController().signal;
     return (profile, signal = unbounded, options) =>
       this.probe(profile, adapter, signal, {
@@ -97,10 +132,13 @@ export class ModelLoginReadiness {
       });
   }
 
-  /** Order a physical Accounts probe with admission probes. Its refusal can retire a login. */
+  /** Order a physical Accounts probe with admission probes. Any answer but a
+   * success or a quiet local timeout retires a login; a check that threw
+   * (`undefined`) does too. */
   observeDisplayProbe(profile: CredentialProfile, recentAsk = false) {
     const publish = this.positives.observe(scopeOf(profile.harness_id, profile.profile_id));
-    return (status: CredentialProfileStatus, localTimeout = false) => {
+    return (status: CredentialProfileStatus | undefined, localTimeout = false) => {
+      if (!status) return publish();
       // Refresh itself still shows unknown on timeout. An inconclusive local
       // timeout neither renews a dated fact nor erases it like a refusal would.
       if (!isQuietTimeout(status, localTimeout)) {
@@ -108,6 +146,17 @@ export class ModelLoginReadiness {
           publish(undefined, recentAsk ? confirmedSignOut(profile, status) : undefined);
         else if (recentAsk) publish("preserve");
       }
+    };
+  }
+
+  /** #793: order one read of an Accounts quota cycle with admission probes. Only
+   * the vendor's explicit refusal of this profile reaches readiness, and only to
+   * retire a dated login, a sign-out with its reason. No such read dates one. */
+  observeVendorRefusal(profile: CredentialProfile) {
+    const publish = this.positives.observe(scopeOf(profile.harness_id, profile.profile_id));
+    return (refusal: CredentialProfileStatus) => {
+      if (refusal.verification_source === "vendor" && refusal.verification === "failed")
+        publish(undefined, confirmedSignOut(profile, refusal));
     };
   }
 

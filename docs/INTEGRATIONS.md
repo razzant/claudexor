@@ -3840,6 +3840,60 @@ observed exit, signal, envelope status or system error. Only recognized
 vendor phrases are shown; unknown stdout and stderr are not copied into the
 diagnostic. A `SUCCESS` envelope with a nonzero exit is a probe failure. Only a
 recognized authentication rejection indicates that sign-in is needed.
+Google's refusal of a signed-in account in its current location (#793) is
+typed only from the same probe's own words, and only when its envelope says
+`ERROR`. The envelope's error proves it at any exit as exactly one of the two
+lines #793 quotes from agy's log, `Account ineligible: <sentence>` and
+`Print mode: eligibility check failed: Eligibility check failed: <sentence>`,
+or as the sentence alone or after `Eligibility check failed: ` or
+`eligibility check failed: Eligibility check failed: `. Otherwise a stderr
+line proves it only as exactly one of those two lines (a Go log header
+allowed), and only when stderr was read to its end and agy exited 1, as #793
+reports. A recognized authentication rejection as the error still asks for
+sign-in. Another eligibility verdict, even one ending in the same sentence, or
+another recognized phrase, in the error or on any captured stderr line,
+contradicts the refusal and leaves a probe failure, as an unreadable error
+does; stderr not read to its end can contradict but never prove it.
+Claudexor never reads agy's log file, so a refusal written only there stays a
+probe failure; the two lines in #793 are a report from that log, not captured
+`/model` output. A proven refusal makes the profile `available + failed` from
+`vendor` with `verification_reason: "unsupported_location"` and that fixed
+sentence as its only detail: no hour-long mark, and `/quota` reads it as a
+failed read. The reason counts only in that tuple, never on a stale status:
+only there does the CLI print it beside the availability, and an aged status
+keeps the sentence first with its check time instead of refresh advice. Any
+sign-in check that sees it, including a mid-run rotation check, retires the
+account's recent sign-in confirmation. So does an Accounts quota cycle's
+`/quota` or `/model` read that sees it or an authentication rejection, ordered
+by when each read began: a rejection retires it as a sign-out with its reason,
+the refusal never as one. The refusal also becomes the Accounts status of the
+binding that cycle read, beside any quota it measured and with no further vendor
+call, when the vendor was asked after that card's own check, until a later one;
+a rejection does so only in place of a refusal.
+Answers reach a card in the order the vendor was asked, not the order reads
+began (a read may first wait for the program's version): an earlier question,
+or an answer about another binding, including the same profile before its
+settings changed, never replaces the card's, and a card not yet shown gets its
+own first read, since the cycle creates none. A refusal dated after
+that cycle's rejection of the same credential binding (kind, secret name,
+locator and creation time; an Enabled toggle keeps it) is its newer answer and
+keeps its diagnosis; an equal, older or undated one yields to the rejection.
+After a profile is removed and added again, a rejection of its new binding
+never replaces the refusal shown on a row read from the old one. A managed
+login whose command completes ends with the
+sentence when the profile's own probe sees it, at once or at its grace
+re-probe. A login command that fails keeps its own exit and output; the
+profile's state is then the separate result its sheet, the app's remote login
+sheet for that exact job or the CLI reads after the job ends. A setup attached
+in the system SSH terminal (`client_pty`) reads no profile when it exits, only
+Harness Doctor. Credential-profile HTTP reads carry the
+reason only with `x-claudexor-profile-reasons: 1`
+(`Vary`). Without the header a status keeps its earlier exact shape, so every
+earlier reader still decodes it, but that guarantee does not extend to what the
+reader shows: an earlier client sees an ordinary `available + failed` status,
+which some present as a sign-in prompt whatever its detail says, while a
+reason-aware client shows the sentence and offers management instead. Deploy a
+reason-aware client first, then an engine that can supply the reason.
 A timeout leaves authentication unknown. A local token file cannot establish
 readiness.
 

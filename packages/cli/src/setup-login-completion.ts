@@ -6,7 +6,11 @@
  * logged, or persisted anywhere durable (the userCode rule, INV-146).
  */
 import { existsSync } from "node:fs";
-import { ControlSetupJobInputRequest, type ControlSetupJob } from "@claudexor/schema";
+import {
+  ControlSetupJobInputRequest,
+  isUnsupportedLocationStatus,
+  type ControlSetupJob,
+} from "@claudexor/schema";
 import { ACTIVE_SETUP_STATES } from "./setup-job-projection.js";
 import {
   SETUP_LOGIN_PROTOCOL_VERSION,
@@ -97,24 +101,60 @@ export function submitSetupLoginInput(deps: SetupLoginInputDeps, input: unknown)
  * code is delivered. Bounded, so a vendor that hangs is still terminated. */
 const INPUT_EXCHANGE_GRACE_MS = 3 * 60_000;
 
+type ProfileLoginStatus = {
+  harness_id?: string;
+  profile_id?: string;
+  availability?: string;
+  verification?: string;
+  verification_source?: string;
+  verification_reason?: string;
+  stale?: boolean;
+  detail?: string;
+};
+
+/** A scoped profile's typed vendor refusal (#793) ends its login job at once
+ * with the vendor's own sentence, never a re-login or recheck suggestion. Only
+ * the reason's one supported tuple counts; a partial or stale one does not. */
+export function refusedProfileLogin(status: ProfileLoginStatus | null | undefined): string | null {
+  if (!status || !isUnsupportedLocationStatus(status)) return null;
+  return `${status.harness_id} profile "${status.profile_id}" signed in, but the vendor refused the account: ${status.detail ?? status.verification_reason}`;
+}
+
+/** The failure of a login whose verification never passed: the final probe's
+ * typed refusal when it saw one, otherwise the honest timeout. */
+export function unverifiedLoginMessage(
+  grace: Awaited<ReturnType<typeof graceVerifyAfterDeadline>>,
+  harness: string,
+  profileId: string | null | undefined,
+  verifyTimeoutMs: number,
+  lastDetail: string | undefined,
+): string {
+  if (grace && typeof grace === "object") return grace.refused;
+  return `${harness} ${
+    profileId ? `profile "${profileId}"` : "native session"
+  } could not be verified within ${Math.round(verifyTimeoutMs / 1000)}s of the login command completing. The sign-in itself may still have succeeded — recheck Harness Doctor before retrying${lastDetail ? ` (last probe: ${lastDetail})` : "."}`;
+}
+
 /** Post-deadline grace verification: one bounded final probe after the verify
- * window closed. Returns which oracle confirmed, or null (the honest timeout
- * stands). Probe failures read as null — the grace pass is best-effort. */
+ * window closed. Returns which oracle confirmed, the scoped profile's typed
+ * refusal, or null (the honest timeout stands). Probe failures read as null —
+ * the grace pass is best-effort. */
 export async function graceVerifyAfterDeadline(input: {
   profileId: string | null;
-  probeProfile: () => Promise<{ availability?: string; verification?: string } | null>;
+  probeProfile: () => Promise<ProfileLoginStatus | null>;
   probeNative: () => Promise<{
     source?: string;
     availability?: string;
     verification?: string;
   } | null>;
-}): Promise<"profile_verified" | "native_verified" | null> {
+}): Promise<"profile_verified" | "native_verified" | { refused: string } | null> {
   try {
     if (input.profileId) {
       const status = await input.probeProfile();
-      return status?.availability === "available" && status.verification === "passed"
-        ? "profile_verified"
-        : null;
+      if (status?.availability === "available" && status.verification === "passed")
+        return "profile_verified";
+      const refused = refusedProfileLogin(status);
+      return refused ? { refused } : null;
     }
     const readiness = await input.probeNative();
     return readiness?.source === "native_session" &&

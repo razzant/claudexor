@@ -1349,7 +1349,19 @@ metered (`finite_zero` at a $0 limit). Plan, Agent, Deep Scan, review and the
 manual `doctor` and `auth` probes stay full.
 An absent/logged-out source is `unavailable + not_run`; a probe failure that
 cannot decide source presence is `unknown + not_run`; present but wrong or
-unusable source material is `available + failed`.
+unusable source material is `available + failed`. A vendor's exactly recognized
+reason for refusing a signed-in account adds `verification_reason`
+(`unsupported_location`, #793): no login cures it, so a reason-aware client
+shows it and offers management instead of a sign-in prompt. Engine readers
+honour it only beside `available + failed` from `vendor` on a status that is
+not stale (`isUnsupportedLocationStatus`), the macOS app only beside those
+three values. HTTP readers
+receive it only with `x-claudexor-profile-reasons: 1` (`Vary`; profile listing,
+snapshot, create and update); without it the status keeps its earlier exact
+shape, which earlier readers still decode but some present as a sign-in
+prompt. The Antigravity entry of the
+[harness stream reference](INTEGRATIONS.md#harness-stream-reference) gives the
+deployment order.
 Claude's native `auth status` probe keeps that distinction under transient
 child-process or Keychain transport failure: concurrent reads of one exact
 `(binary, config-dir)` store share one bounded probe, a retry stays inside the
@@ -3630,7 +3642,8 @@ unknown fingerprint keeps fresh discovery and cannot authorize native
 continuation reuse.
 Raw model selection and run start (the admission pass, the account preflight,
 billing verification and reviewer seats; mid-run rotation still probes
-physically) share one admission-grade positive login observation per store
+physically, and an Antigravity answer there can only retire a dated proof)
+share one admission-grade positive login observation per store
 graph (`model-login-readiness.ts`), keyed by the exact profile and locator, the
 adapter's non-secret store versions, credential generation, and
 `observeHarnessProgram` identity/version. Unknown identity never authorizes reuse.
@@ -3638,8 +3651,12 @@ Positive hits under the shared doctor TTL (`CLAUDEXOR_DOCTOR_TTL_MS`, default
 90 seconds) never renew the physical date. The Antigravity adapter instead
 always probes physically. Only the confirmed quiet probe timeout preserves
 its prior dated proof without republishing it; Accounts refresh still reports
-unknown and never treats that date as a fresh success. A definitive refusal or
-another inconclusive result retires it. A result across a store/program change
+unknown and never treats that date as a fresh success. Any other answer but a
+success retires it, and so does a check that threw, unless its caller left it
+or a credential or program change ended it: an abandoned check is no denial.
+An Antigravity Accounts quota cycle's `/quota` or `/model` read retires it only
+on the vendor's own refusal or authentication rejection, ordered by when the
+read began, and never dates one. A result across a store/program change
 cannot renew the old proof. The [INV-135 pool rule](#credential-profiles-inv-135-unified-account-model)
 rechecks the exact dated binding, current eligibility, usable credential and
 quota just before the one Ask handoff; it does not re-run the login or prove

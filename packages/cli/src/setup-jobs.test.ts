@@ -25,6 +25,7 @@ import {
 import type {
   AuthSourceKind,
   AuthSourceReadiness,
+  CredentialProfileStatus,
   CredentialRoute,
   HarnessRunSpec,
   SetupNativeCommandErrorCode,
@@ -2920,6 +2921,183 @@ describe("setup jobs for credential profiles (INV-135)", () => {
     expect(done.message).toContain('profile "work"');
     expect(capability.runs).toHaveLength(0);
     await manager.shutdown();
+  });
+
+  it.each([
+    ["at once", 1],
+    ["from the grace re-probe after the window", 16],
+  ] as const)(
+    "ends %s with the vendor's typed refusal of the signed-in account (#793)",
+    async (when, expected) => {
+      process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg");
+      registerConfigDirProfile({ harnessId: "codex", profileId: "work" });
+      let ms = Date.now();
+      let probes = 0;
+      const group = processGroupFixture();
+      const capability = capabilityVerifier(() => new Date(ms));
+      const manager = createSetupJobManager({
+        store: new SetupJobStore(join(root, "store"), { now: () => new Date(ms) }),
+        rootDir: join(root, "store"),
+        platform: "darwin",
+        runnerPath: "/tmp/setup-login-runner.js",
+        openTerminal: fakeOpener,
+        now: () => new Date(ms),
+        verifyTimeoutMs: 30_000,
+        verifyPollMs: 2_000,
+        monitorPollMs: 1,
+        processGroups: group.service,
+        authCapabilityVerifier: capability.verifier,
+        sleep: async (delay) => {
+          ms += delay;
+        },
+        probeAuthSource: async () => {
+          throw new Error("a profile job must NEVER probe the default native session");
+        },
+        probeCredentialProfile: async (harness, profileId) => {
+          probes += 1;
+          const pending = when !== "at once" && probes < expected;
+          return {
+            profile_id: profileId,
+            harness_id: harness,
+            availability: pending ? "unknown" : "available",
+            verification: pending ? "not_run" : "failed",
+            verification_source: pending ? "local_store" : "vendor",
+            ...(pending ? {} : { verification_reason: "unsupported_location" as const }),
+            detail: pending ? "Fixture probe pending." : "Fixture vendor sentence.",
+            last_verified_at: null,
+          };
+        },
+      });
+      await manager.start();
+      const job = manager.create({ ...LOGIN_REQUEST, profileId: "work" });
+      await permitAndFinishNativeCommand(
+        manager,
+        job.jobId,
+        group.leader,
+        new Date(ms).toISOString(),
+      );
+      expect(await waitForTerminal(manager, job.jobId)).toBe("failed");
+      const done = manager.status({ jobId: job.jobId });
+      expect(done.outcome?.reason).toBe("auth_not_ready");
+      expect(done.message).toBe(
+        'codex profile "work" signed in, but the vendor refused the account: Fixture vendor sentence.',
+      );
+      // Never a recheck or login advice; in the window, no waiting it out either.
+      expect(probes).toBe(expected);
+      expect(capability.runs).toHaveLength(0);
+      await manager.shutdown();
+    },
+  );
+
+  // Synthetic agy-shaped jobs: the vendor's own login vehicle may exit nonzero
+  // before any verification, and only a completed command reads the profile.
+  describe("an Antigravity profile login (#793)", () => {
+    const SENTENCE =
+      "Your current account is not eligible for Antigravity, because it is not currently available in your location.";
+    const refused: CredentialProfileStatus = {
+      profile_id: "work",
+      harness_id: "agy",
+      availability: "available",
+      verification: "failed",
+      verification_source: "vendor",
+      verification_reason: "unsupported_location",
+      detail: SENTENCE,
+      last_verified_at: null,
+    };
+    let oldAgyBin: string | undefined;
+
+    beforeEach(() => {
+      process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg-agy-793");
+      oldAgyBin = process.env.CLAUDEXOR_AGY_BIN;
+      const fakeAgy = join(root, "fake-agy-793");
+      writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      chmodSync(fakeAgy, 0o700);
+      process.env.CLAUDEXOR_AGY_BIN = fakeAgy;
+      registerConfigDirProfile({ harnessId: "agy", profileId: "work" });
+    });
+
+    afterEach(() => {
+      if (oldAgyBin === undefined) delete process.env.CLAUDEXOR_AGY_BIN;
+      else process.env.CLAUDEXOR_AGY_BIN = oldAgyBin;
+    });
+
+    async function agyLogin(
+      status: CredentialProfileStatus,
+      result: { exitCode: number; outputTail?: string },
+    ) {
+      let ms = Date.now();
+      let probes = 0;
+      const group = processGroupFixture();
+      const manager = createSetupJobManager({
+        store: new SetupJobStore(join(root, "store-agy-793"), { now: () => new Date(ms) }),
+        rootDir: join(root, "store-agy-793"),
+        platform: "darwin",
+        runnerPath: "/tmp/setup-login-runner.js",
+        openTerminal: fakeOpener,
+        spawn: (() => fakeOpener()) as unknown as typeof import("node:child_process").spawn,
+        now: () => new Date(ms),
+        verifyTimeoutMs: 10_000,
+        verifyPollMs: 2_000,
+        monitorPollMs: 1,
+        processGroups: group.service,
+        sleep: async (delay) => {
+          ms += delay;
+        },
+        probeAuthSource: async () => {
+          throw new Error("a profile job must NEVER probe the default native session");
+        },
+        probeCredentialProfile: async () => {
+          probes += 1;
+          return status;
+        },
+      });
+      await manager.start();
+      const job = manager.create({
+        harness: "agy",
+        action: "login",
+        authRequest: "subscription",
+        profileId: "work",
+      });
+      const observedAt = new Date(ms).toISOString();
+      writeRunnerStateV2(manager, job.jobId, group.leader, "awaiting_permit", observedAt);
+      await waitForPhase(manager, job.jobId, "awaiting_user");
+      writeRunnerStateV2(manager, job.jobId, group.leader, "running", observedAt);
+      writeRunnerResultV2(manager, job.jobId, result);
+      const state = await waitForTerminal(manager, job.jobId);
+      const done = manager.status({ jobId: job.jobId });
+      await manager.shutdown();
+      return { state, done, probes };
+    }
+
+    it("keeps a failed command's own exit and output, never reading the profile", async () => {
+      // Even the refusal's own words in the vendor's last output prove no
+      // account state; the profile's later read is a separate result.
+      const tail = `printmode.go:298] Print mode: eligibility check failed: Eligibility check failed: ${SENTENCE}`;
+      const login = await agyLogin(refused, { exitCode: 1, outputTail: tail });
+      expect(login.state).toBe("failed");
+      expect(login.done.outcome).toMatchObject({ reason: "command_failed", exitCode: 1 });
+      expect(login.done.message).toBe(`agy login command failed. Last output: ${tail}`);
+      expect(login.probes).toBe(0);
+    });
+
+    it("ends a completed command with the profile's refusal, never as signed out", async () => {
+      const login = await agyLogin(refused, { exitCode: 0 });
+      expect(login.state).toBe("failed");
+      expect(login.done.outcome?.reason).toBe("auth_not_ready");
+      expect(login.done.message).toBe(
+        `agy profile "work" signed in, but the vendor refused the account: ${SENTENCE}`,
+      );
+      expect(login.probes).toBe(1);
+    });
+
+    it("reads a reason outside its supported tuple as no refusal", async () => {
+      const partial = { ...refused, verification_source: "local_store" as const };
+      const login = await agyLogin(partial, { exitCode: 0 });
+      expect(login.done.outcome?.reason).toBe("auth_not_ready");
+      expect(login.done.message).toContain('agy profile "work" could not be verified within 10s');
+      expect(login.done.message).not.toContain("refused");
+      expect(login.probes).toBeGreaterThan(1);
+    });
   });
 });
 

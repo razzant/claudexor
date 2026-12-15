@@ -8,6 +8,10 @@ import type {
 import { CredentialGeneration } from "@claudexor/daemon";
 import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { displayAccountObservation } from "./account-observations.js";
+import { profileDoctorStatus } from "./accounts-projection.js";
+
+const registry = vi.hoisted(() => new Map<string, unknown>());
+vi.mock("./registry.js", () => ({ buildRegistry: () => registry }));
 
 vi.mock("@claudexor/core", async (load) => ({
   ...(await load<typeof import("@claudexor/core")>()),
@@ -31,7 +35,8 @@ function fixture() {
   const generation = new CredentialGeneration(() => false);
   const owner = new ModelLoginReadiness(generation);
   let identity = "named-store-1";
-  let outcome: "accepted" | "denied" | "local_timeout" | "unknown" = "accepted";
+  let outcome: "accepted" | "denied" | "location" | "local_timeout" | "unknown" | "throws" =
+    "accepted";
   let physicalProbes = 0;
   const adapter = {
     id: "agy",
@@ -39,7 +44,19 @@ function fixture() {
     credentialProfileIdentity: async () => identity,
     probeCredentialProfile: async (p, _signal, options): Promise<CredentialProfileStatus> => {
       physicalProbes++;
+      if (outcome === "throws") throw new Error("fixture probe failure");
       if (outcome === "local_timeout") options?.onLocalTimeout?.();
+      if (outcome === "location")
+        return {
+          profile_id: p.profile_id,
+          harness_id: p.harness_id,
+          availability: "available",
+          verification: "failed",
+          verification_source: "vendor",
+          verification_reason: "unsupported_location",
+          detail: "fixture location refusal",
+          last_verified_at: null,
+        };
       return {
         profile_id: p.profile_id,
         harness_id: p.harness_id,
@@ -58,7 +75,11 @@ function fixture() {
     "id" | "recentAskReadinessMaxAgeMs" | "credentialProfileIdentity" | "probeCredentialProfile"
   >;
   const start = owner.runStartProbe(adapter as unknown as HarnessAdapter);
+  const rotation = owner.runStartProbe(adapter as unknown as HarnessAdapter, true);
+  registry.set("agy", adapter);
   return {
+    rotate: (p = profile, signal?: AbortSignal) => rotation(p, signal),
+    receipt: () => profileDoctorStatus(profile, "darwin", owner),
     probe: (
       p = profile,
       options: CredentialProfileProbeOptions = { allowRecentAfterTimeout: true },
@@ -215,6 +236,127 @@ describe("Antigravity dated sign-in evidence (#785)", () => {
       const target =
         reason === "different row" ? { ...profile, profile_id: "other-fixture" } : profile;
       expect(await f.probe(target)).not.toHaveProperty("stale_basis");
+    } finally {
+      f.close();
+    }
+  });
+});
+
+describe("Antigravity location refusal seen by a rotation check (#793)", () => {
+  const sibling = { ...profile, profile_id: "sibling" };
+
+  it("retires only that binding's dated sign-in, without a sign-out, until a new success", async () => {
+    const f = fixture();
+    try {
+      await f.probe();
+      await f.probe(sibling);
+      f.setOutcome("location");
+      expect(await f.rotate()).toMatchObject({
+        availability: "available",
+        verification: "failed",
+        verification_reason: "unsupported_location",
+      });
+      f.setOutcome("local_timeout");
+      f.advance(1_000);
+      const checks: RecentAskReadinessCheck[] = [];
+      const quiet = await f.probe(profile, {
+        allowRecentAfterTimeout: true,
+        onRecentAfterTimeout: (check) => checks.push(check),
+      });
+      expect(quiet).toMatchObject({ availability: "unknown", verification: "not_run" });
+      expect(quiet).not.toHaveProperty("stale_basis");
+      expect(checks).toEqual([]);
+      expect(await f.probe(sibling)).toMatchObject({ stale_basis: "last_positive_after_timeout" });
+      // A rotation success never dates a sign-in; the next run-start success does.
+      f.setOutcome("accepted");
+      await f.rotate();
+      f.setOutcome("local_timeout");
+      expect(await f.probe()).not.toHaveProperty("stale_basis");
+      f.setOutcome("accepted");
+      await f.probe();
+      f.setOutcome("local_timeout");
+      expect(await f.probe()).toMatchObject({ stale_basis: "last_positive_after_timeout" });
+      expect(f.probes()).toBe(9);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("is retired by an account receipt's own check as well", async () => {
+    const f = fixture();
+    try {
+      await f.probe();
+      f.setOutcome("location");
+      expect(await f.receipt()).toMatchObject({ verification_reason: "unsupported_location" });
+      f.setOutcome("local_timeout");
+      expect(await f.probe()).not.toHaveProperty("stale_basis");
+      expect(f.probes()).toBe(3);
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each([
+    ["a sign-in denial, as a sign-out", "denied", { signedOut: "fixture signed out" }],
+    ["an unknown that is no quiet timeout", "unknown", false],
+    ["a quiet local timeout, which keeps it", "local_timeout", true],
+  ] as const)(
+    "answers a waiting quiet Ask after a rotation check sees %s",
+    async (_, outcome, expected) => {
+      const f = fixture();
+      try {
+        await f.probe();
+        f.setOutcome("local_timeout");
+        const checks: RecentAskReadinessCheck[] = [];
+        await f.probe(profile, {
+          allowRecentAfterTimeout: true,
+          onRecentAfterTimeout: (check) => checks.push(check),
+        });
+        expect(checks).toHaveLength(1);
+        f.setOutcome(outcome);
+        await f.rotate();
+        expect(await checks[0]!()).toEqual(expected);
+      } finally {
+        f.close();
+      }
+    },
+  );
+
+  it("retires it when the check itself fails, never when its caller left it", async () => {
+    const f = fixture();
+    try {
+      await f.probe();
+      f.setOutcome("throws");
+      const left = new AbortController();
+      left.abort();
+      await expect(f.rotate(profile, left.signal)).rejects.toThrow("fixture probe failure");
+      f.setOutcome("local_timeout");
+      expect(await f.probe()).toMatchObject({ stale_basis: "last_positive_after_timeout" });
+      f.setOutcome("throws");
+      await expect(f.rotate()).rejects.toThrow("fixture probe failure");
+      f.setOutcome("local_timeout");
+      expect(await f.probe()).not.toHaveProperty("stale_basis");
+    } finally {
+      f.close();
+    }
+  });
+
+  it("ends a waiting quiet Ask's admission as not current, never as signed out", async () => {
+    const f = fixture();
+    try {
+      await f.probe();
+      f.setOutcome("local_timeout");
+      await f.rotate();
+      const checks: RecentAskReadinessCheck[] = [];
+      await f.probe(profile, {
+        allowRecentAfterTimeout: true,
+        onRecentAfterTimeout: (check) => checks.push(check),
+      });
+      expect(checks).toHaveLength(1);
+      expect(await checks[0]!()).toBe(true);
+      f.setOutcome("location");
+      await f.rotate();
+      expect(await checks[0]!()).toBe(false);
     } finally {
       f.close();
     }

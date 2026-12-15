@@ -721,6 +721,68 @@ describe("claudexor accounts snapshot (read-only agent doorway)", () => {
     expect(stdout).not.toContain("quota refresh skipped for claude/work");
     expect(stdout).not.toContain("routing evidence unavailable");
   });
+
+  it("names the typed vendor refusal beside the availability (#793)", async () => {
+    let stdout = "";
+    vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+      stdout += String(chunk);
+      return true;
+    }) as never);
+    const refused = {
+      ...snapshot.profiles[0]!,
+      status: {
+        profile_id: "work",
+        harness_id: "claude",
+        availability: "available",
+        verification: "failed",
+        verification_source: "vendor",
+        verification_reason: "unsupported_location",
+        detail: "Fixture vendor sentence.",
+      },
+    };
+    const code = await accountsCommandWithDeps(parseArgs(["accounts"]), false, {
+      daemonGet: async (path: string) =>
+        path ===
+        "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true"
+          ? { refusals: [], lastService: [], overloads: [], duplicateIdentities: [] }
+          : { ...snapshot, profiles: [refused] },
+    });
+    expect(code).toBe(0);
+    expect(stdout).toContain("claude/work: available (unsupported_location)");
+    expect(stdout).toContain("    Fixture vendor sentence.");
+  });
+
+  it.each([
+    ["a stale observation", { stale: true }],
+    ["a local check", { verification_source: "local_store" }],
+    ["a passed check", { verification: "passed" }],
+  ])("names no reason outside its supported tuple, as on %s (#793)", async (_label, partial) => {
+    let stdout = "";
+    vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+      stdout += String(chunk);
+      return true;
+    }) as never);
+    const status = {
+      profile_id: "work",
+      harness_id: "claude",
+      availability: "available",
+      verification: "failed",
+      verification_source: "vendor",
+      verification_reason: "unsupported_location",
+      detail: "Fixture vendor sentence.",
+      ...partial,
+    };
+    const code = await accountsCommandWithDeps(parseArgs(["accounts"]), false, {
+      daemonGet: async (path: string) =>
+        path ===
+        "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true"
+          ? { refusals: [], lastService: [], overloads: [], duplicateIdentities: [] }
+          : { ...snapshot, profiles: [{ ...snapshot.profiles[0]!, status }] },
+    });
+    expect(code).toBe(0);
+    expect(stdout).toContain("claude/work: available");
+    expect(stdout).not.toContain("(unsupported_location)");
+  });
 });
 
 describe("removeProfileFromRegistry (INV-135 removal owner)", () => {
