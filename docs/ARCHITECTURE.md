@@ -1298,6 +1298,21 @@ evidence with reason `readiness_preferred`, preventing a silent paid-route
 switch. Native/subscription runs scrub provider API-key, token, cloud-route, and
 endpoint-override env vars unless the selected route explicitly needs one,
 preventing accidental API billing or source substitution.
+
+Set `CODEX_CA_CERTIFICATE` to an absolute path on the host that runs the
+daemon, in the environment that starts it. Native Codex inherits this extra CA
+path even in `clean` mode. A relative path can resolve in another directory,
+such as the sign-in job's artifact directory. If the daemon is already running,
+an export before `claudexor auth login` does not change the daemon's environment
+or that of its sign-in runner. The `client_pty` attach
+path (`claudexor setup attach`) instead takes the value from the connecting
+process's environment, and the macOS external Terminal uses the daemon's path
+only if its own `CODEX_CA_CERTIFICATE` is unset and its `SSL_CERT_FILE` is
+empty or unset. This preserves the Terminal's trust choice: Codex prefers a
+non-empty `CODEX_CA_CERTIFICATE` over `SSL_CERT_FILE`.
+Claudexor does not read or copy the file, derive this variable from Node's CA
+setting, or change provider credential and endpoint filtering.
+
 Every Codex/Claude/Cursor doctor report is also a typed producer of
 `auth_sources`: source material availability (`available | unavailable |
 unknown`) and route verification (`passed | failed | not_run`) are independent.
