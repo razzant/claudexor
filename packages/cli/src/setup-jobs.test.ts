@@ -771,12 +771,14 @@ describe("setup jobs", () => {
     expect(script.indexOf("IFS= read -r _")).toBeLessThan(script.indexOf('exit "$status"'));
   });
 
-  it("carries the daemon's disposable native store into the Terminal handoff", () => {
+  it("carries the daemon's disposable Codex store and CA path into the Terminal handoff", () => {
     const previousHome = process.env.HOME;
     const previousNativeHome = process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
+    const previousCa = process.env.CODEX_CA_CERTIFICATE;
     const previousKey = process.env.OPENAI_API_KEY;
     process.env.HOME = join(root, "disposable home");
     process.env.CLAUDEXOR_CODEX_NATIVE_HOME = join(root, "disposable codex");
+    process.env.CODEX_CA_CERTIFICATE = join(root, "fixture's CA.pem");
     process.env.OPENAI_API_KEY = "must-not-enter-terminal-script";
     try {
       const manager = createSetupJobManager({
@@ -792,6 +794,9 @@ describe("setup jobs", () => {
       expect(script).toContain(
         `export CLAUDEXOR_CODEX_NATIVE_HOME='${join(root, "disposable codex")}'`,
       );
+      expect(script).toContain(
+        `export CODEX_CA_CERTIFICATE='${join(root, `fixture'"'"'s CA.pem`)}'`,
+      );
       expect(script).not.toContain("must-not-enter-terminal-script");
       expect(script).not.toContain("OPENAI_API_KEY");
     } finally {
@@ -799,6 +804,8 @@ describe("setup jobs", () => {
       else process.env.HOME = previousHome;
       if (previousNativeHome === undefined) delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
       else process.env.CLAUDEXOR_CODEX_NATIVE_HOME = previousNativeHome;
+      if (previousCa === undefined) delete process.env.CODEX_CA_CERTIFICATE;
+      else process.env.CODEX_CA_CERTIFICATE = previousCa;
       if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = previousKey;
     }

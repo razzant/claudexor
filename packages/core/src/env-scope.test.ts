@@ -61,6 +61,7 @@ describe("composeBaseEnv (env_inheritance)", () => {
     XDG_DATA_HOME: "/unrelated/data",
     HTTPS_PROXY: "http://proxy:8080",
     NODE_EXTRA_CA_CERTS: "/etc/ca.pem",
+    CODEX_CA_CERTIFICATE: "/etc/codex ca.pem",
   };
 
   it("mirror_native copies the whole parent env", () => {
@@ -72,6 +73,7 @@ describe("composeBaseEnv (env_inheritance)", () => {
     expect(env.PATH?.split(":")).toContain("/usr/bin");
     expect(env.SECRET_THING).toBe("leak");
     expect(env.OPENAI_API_KEY).toBe("sk-xxx");
+    expect(env.CODEX_CA_CERTIFICATE).toBe(source.CODEX_CA_CERTIFICATE);
   });
 
   it("clean keeps only the minimal allowlist (agent isolation): no arbitrary or provider vars leak", () => {
@@ -93,6 +95,14 @@ describe("composeBaseEnv (env_inheritance)", () => {
     // Proxy + TLS-CA infra vars survive clean mode (egress/TLS must keep working).
     expect(env.HTTPS_PROXY).toBe("http://proxy:8080");
     expect(env.NODE_EXTRA_CA_CERTS).toBe("/etc/ca.pem");
+    expect(env.CODEX_CA_CERTIFICATE).toBe(source.CODEX_CA_CERTIFICATE);
+  });
+
+  it("does not derive a Codex CA from the Node CA when no Codex CA is configured", () => {
+    const parent = { NODE_EXTRA_CA_CERTS: "/etc/ca.pem" };
+    const env = composeBaseEnv("clean", parent, NO_RUNNER);
+    expect(env.NODE_EXTRA_CA_CERTS).toBe(parent.NODE_EXTRA_CA_CERTS);
+    expect(env).not.toHaveProperty("CODEX_CA_CERTIFICATE");
   });
 });
 

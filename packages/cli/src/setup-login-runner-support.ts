@@ -166,6 +166,7 @@ export function runnerBootstrapEnv(source: NodeJS.ProcessEnv = process.env): Nod
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS",
+    "CODEX_CA_CERTIFICATE",
     ...WINDOWS_RUNTIME_ENV_KEYS,
   ]);
 }

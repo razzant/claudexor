@@ -223,8 +223,9 @@ export function nativeLoginDisplayCommand(harness: string): string | null {
 
 /**
  * Terminal opens a setup script in the GUI app's login environment rather than
- * the daemon's. Restore only non-secret paths that select the same native store
- * post-login verification will probe; provider credentials stay excluded.
+ * the daemon's. Restore the non-secret paths for the native store and Codex's
+ * TLS trust. Codex prefers CODEX_CA_CERTIFICATE over SSL_CERT_FILE, so a
+ * daemon fallback must not shadow a Terminal SSL_CERT_FILE path.
  */
 export function nativeLoginTerminalExports(
   harness: string,
@@ -233,7 +234,7 @@ export function nativeLoginTerminalExports(
   const keys = [
     "HOME",
     "TMPDIR",
-    ...(harness === "codex" ? ["CLAUDEXOR_CODEX_NATIVE_HOME"] : []),
+    ...(harness === "codex" ? ["CLAUDEXOR_CODEX_NATIVE_HOME", "CODEX_CA_CERTIFICATE"] : []),
     ...(harness === "claude" ? ["CLAUDEXOR_CLAUDE_NATIVE_DIR"] : []),
   ];
   return keys
@@ -242,7 +243,12 @@ export function nativeLoginTerminalExports(
       (entry): entry is readonly [string, string] =>
         typeof entry[1] === "string" && entry[1].length > 0,
     )
-    .map(([key, value]) => `export ${key}='${value.replaceAll("'", `'"'"'`)}'\n`)
+    .map(([key, value]) => {
+      const assignment = `export ${key}='${value.replaceAll("'", `'"'"'`)}'`;
+      return key === "CODEX_CA_CERTIFICATE"
+        ? `if [ -z "\${${key}+x}" ] && [ -z "\${SSL_CERT_FILE:-}" ]; then ${assignment}; fi\n`
+        : `${assignment}\n`;
+    })
     .join("");
 }
 
@@ -277,6 +283,7 @@ export function nativeLoginEnv(
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS",
+    ...(harness === "codex" ? ["CODEX_CA_CERTIFICATE"] : []),
     ...WINDOWS_RUNTIME_ENV_KEYS,
   ];
   const env = pickAllowlistedEnv(runtime, allowed);

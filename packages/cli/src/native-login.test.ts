@@ -1,4 +1,5 @@
 import { GROK_MANAGED_LOGIN, createGrokAdapter } from "@claudexor/harness-grok";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -17,6 +18,7 @@ import {
   nativeLoginDisplayCommand,
   nativeLoginEnv,
   nativeLoginSpec,
+  nativeLoginTerminalExports,
   nativeLoginUnavailableDetail,
 } from "./native-login.js";
 import { projectSetupLoginCapability } from "./setup-login-capability.js";
@@ -302,6 +304,7 @@ describe("native login specs", () => {
       PATH: "/custom/bin",
       HTTPS_PROXY: "http://proxy.example",
       NODE_EXTRA_CA_CERTS: "/ca.pem",
+      CODEX_CA_CERTIFICATE: "/fixture/codex ca.pem",
       OPENAI_API_KEY: "secret-openai",
       CODEX_ACCESS_TOKEN: "secret-codex-token",
       ANTHROPIC_API_KEY: "secret-anthropic",
@@ -329,6 +332,7 @@ describe("native login specs", () => {
     expect(env.OPENAI_BASE_URL).toBeUndefined();
     expect(env.HTTPS_PROXY).toBe("http://proxy.example");
     expect(env.NODE_EXTRA_CA_CERTS).toBe("/ca.pem");
+    expect(env.CODEX_CA_CERTIFICATE).toBe("/fixture/codex ca.pem");
     expect(env.PATH).toContain("/custom/bin");
     expect(env.CODEX_HOME).toBe(defaultNativeCodexHome());
   });
@@ -339,13 +343,60 @@ describe("native login specs", () => {
       CODEX_HOME: "/stale/scoped/codex",
       CLAUDE_CONFIG_DIR: "/stale/scoped/claude",
       CURSOR_API_KEY: "must-be-scrubbed",
+      NODE_EXTRA_CA_CERTS: "/fixture/node ca.pem",
     };
-    expect(nativeLoginEnv("codex", source).CODEX_HOME).toBe(defaultNativeCodexHome());
-    expect(nativeLoginEnv("claude", source).CLAUDE_CONFIG_DIR).toBe(defaultNativeClaudeConfigDir());
+    const codex = nativeLoginEnv("codex", source);
+    expect(codex.CODEX_HOME).toBe(defaultNativeCodexHome());
+    expect(codex).not.toHaveProperty("CODEX_CA_CERTIFICATE");
+    const claude = nativeLoginEnv("claude", {
+      ...source,
+      CODEX_CA_CERTIFICATE: "/fixture/codex.pem",
+    });
+    expect(claude.CLAUDE_CONFIG_DIR).toBe(defaultNativeClaudeConfigDir());
+    expect(claude).not.toHaveProperty("CODEX_CA_CERTIFICATE");
     // D-U3: cursor has no default store — a login without a row's file-store
     // HOME would land in the HOST Keychain, so it refuses instead.
     expect(() => nativeLoginEnv("cursor", source)).toThrow(/no default credential store/);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "adds a quoted Codex CA fallback only when Terminal has no CA selection of its own",
+    () => {
+      const ca = "/fixture/owner's CA.pem";
+      const terminalCa = "/fixture/terminal's SSL CA.pem";
+      const source = { CODEX_CA_CERTIFICATE: ca, OPENAI_API_KEY: "fixture-only" };
+      const read = (harness: string, parent: NodeJS.ProcessEnv, terminal: NodeJS.ProcessEnv) => {
+        const exports = nativeLoginTerminalExports(harness, parent);
+        const child = spawnSync("/bin/bash", ["-uc", `${exports}exec /usr/bin/env`], {
+          env: terminal,
+          encoding: "utf8",
+        });
+        expect(child.status).toBe(0);
+        const rows = child.stdout.split("\n");
+        expect(rows).not.toContain("OPENAI_API_KEY=fixture-only");
+        return rows.filter((row) => /^(CODEX_CA_CERTIFICATE|SSL_CERT_FILE)=/.test(row)).sort();
+      };
+      expect(read("codex", source, {})).toEqual([`CODEX_CA_CERTIFICATE=${ca}`]);
+      expect(read("codex", source, { SSL_CERT_FILE: terminalCa })).toEqual([
+        `SSL_CERT_FILE=${terminalCa}`,
+      ]);
+      expect(read("codex", source, { SSL_CERT_FILE: "" })).toEqual([
+        `CODEX_CA_CERTIFICATE=${ca}`,
+        "SSL_CERT_FILE=",
+      ]);
+      expect(read("codex", source, { CODEX_CA_CERTIFICATE: "/fixture/override.pem" })).toEqual([
+        "CODEX_CA_CERTIFICATE=/fixture/override.pem",
+      ]);
+      expect(
+        read("codex", source, { CODEX_CA_CERTIFICATE: "", SSL_CERT_FILE: terminalCa }),
+      ).toEqual(["CODEX_CA_CERTIFICATE=", `SSL_CERT_FILE=${terminalCa}`]);
+      expect(read("codex", source, { CODEX_CA_CERTIFICATE: "" })).toEqual([
+        "CODEX_CA_CERTIFICATE=",
+      ]);
+      expect(read("codex", {}, {})).toEqual([]);
+      expect(read("claude", source, {})).toEqual([]);
+    },
+  );
 
   it("pins a named Cursor login to its own file store without changing the default route", () => {
     const profiles = join(userConfigDir(), "profiles");
