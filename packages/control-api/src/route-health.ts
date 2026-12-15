@@ -34,7 +34,7 @@ import type { RouteHealthFacts } from "./route-health-facts.js";
 import { summarizeRunPage } from "./run-list.js";
 
 /** Route health as a reader without `x-claudexor-failure-codes: 1` reads it: a
- * post-6.6.4 code group (`delivery_unknown`, `provider_refused`) keeps its
+ * group in POST_6_6_4_FAILURE_CODES keeps its
  * category, message and count with code null. */
 export function routeHealthForReader(
   health: ControlRouteHealth,

@@ -21,6 +21,7 @@ import {
 import { CLAUDEXOR_VERSION, nowIso, redactSecrets } from "@claudexor/util";
 import { detectGrokVersion, resolveGrokBin } from "./bin.js";
 import { grokAccessArgs } from "./access.js";
+import { grokArgumentLimit, grokArgumentRefusal } from "./argument-size.js";
 import { GROK_EFFORTS, probeGrokLogin, type GrokLoginProbe } from "./models.js";
 import { GROK_PROFILE_REQUIRED, grokRouteEnv } from "./profile.js";
 import { createGrokParser, grokFailure } from "./parse.js";
@@ -65,6 +66,7 @@ const defaults = {
   detectVersion: detectGrokVersion,
   probeLogin: probeGrokLogin,
   runCli: runCliHarness,
+  argumentLimit: grokArgumentLimit,
 };
 type Runtime = typeof defaults;
 
@@ -292,6 +294,37 @@ async function* runGrok(
     );
   }
   const abortSignal = abortSignalFromSpec(spec);
+  if (abortSignal?.aborted) {
+    yield { type: "completed", session_id: spec.session_id, ts: nowIso(), aborted: true };
+    return;
+  }
+  const instructions = spec.instructions;
+  const jsonSchema = spec.output_schema ? JSON.stringify(spec.output_schema) : undefined;
+  const refusal = grokArgumentRefusal(
+    instructions || jsonSchema ? runtime.argumentLimit() : undefined,
+    [
+      ["--rules", instructions],
+      ["--json-schema", jsonSchema],
+    ],
+  );
+  if (refusal) {
+    const ts = nowIso();
+    const { argument, actual, limit, source } = refusal;
+    const size =
+      source === "linux_max_arg_strlen"
+        ? `${actual} UTF-8 bytes including NUL; Linux allows ${limit} per argument`
+        : `${actual} UTF-16 code units including NUL; Windows allows ${limit} for the entire command line`;
+    yield {
+      type: "error",
+      session_id: spec.session_id,
+      ts,
+      error: `Grok task not started: ${argument} needs ${size}.`,
+      payload: { code: refusal.kind },
+      request_refusal: refusal,
+    };
+    yield { type: "completed", session_id: spec.session_id, ts };
+    return;
+  }
   const probe = await probeOrUnknown(runtime, env, abortSignal);
   if (abortSignal?.aborted) {
     yield { type: "completed", session_id: spec.session_id, ts: nowIso(), aborted: true };
@@ -323,11 +356,11 @@ async function* runGrok(
     "streaming-messages-json",
     ...grokAccessArgs(spec),
   ];
-  if (spec.instructions) args.push("--rules", spec.instructions);
+  if (instructions) args.push("--rules", instructions);
   if (spec.model_hint) args.push("-m", spec.model_hint);
   if (effort.submitted) args.push("--reasoning-effort", effort.submitted);
   if (spec.max_turns !== null) args.push("--max-turns", String(spec.max_turns));
-  if (spec.output_schema) args.push("--json-schema", JSON.stringify(spec.output_schema));
+  if (jsonSchema !== undefined) args.push("--json-schema", jsonSchema);
   if (spec.resume_session_id) args.push("--resume", spec.resume_session_id);
   if (spec.tool_permission_policy.web === "off" || spec.external_context_policy === "off") {
     args.push("--disable-web-search");

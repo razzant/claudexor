@@ -105,15 +105,32 @@ describe("claudexor_run_result final-messages opt-in", () => {
     },
   );
 
-  it("keeps a turn's failure readable on the external MCP history wire", async () => {
-    const createdAt = "2026-11-25T00:00:00.000Z";
-    const failure = RunFailure.parse({
+  it.each([
+    RunFailure.parse({
       category: "cancelled",
       code: "delivery_unknown",
       safeMessage: "The POST may have been billed",
       requestRefusal: { kind: "delivery_unknown", source: "raw_api_post", reason: "aborted" },
       nextActions: ["Check provider activity before retrying"],
-    });
+    }),
+    RunFailure.parse({
+      category: "validation",
+      code: "process_argument_too_large",
+      safeMessage:
+        "Grok task not started: --rules needs 155001 UTF-8 bytes including NUL; Linux allows 131072 per argument.",
+      requestRefusal: {
+        kind: "process_argument_too_large",
+        source: "linux_max_arg_strlen",
+        argument: "--rules",
+        unit: "utf8_bytes",
+        actual: 155_001,
+        limit: 131_072,
+      },
+      nextActions: ["Open context/task.yaml"],
+    }),
+  ])("keeps a turn's $code failure readable on the external MCP history wire", async (failure) => {
+    const createdAt = "2026-11-25T00:00:00.000Z";
+    const state = failure.code === "delivery_unknown" ? "cancelled" : "failed";
     const revision = { epoch: "6f1e2b4c-0d3a-4c5e-9f70-1a2b3c4d5e6f", sequence: 1 };
     const count = { value: 0, coverage: "complete" };
     const textBytes = Buffer.byteLength(failure.safeMessage);
@@ -127,7 +144,7 @@ describe("claudexor_run_result final-messages opt-in", () => {
         latestTurnId: "first-turn",
         latestOrdinal: 1,
         latestAdmission: null,
-        headRun: { runId: "run-head", run: { state: "cancelled" } },
+        headRun: { runId: "run-head", run: { state } },
         headRunStatus: "available",
         sessions: [],
         sessionsComplete: true,
@@ -142,7 +159,7 @@ describe("claudexor_run_result final-messages opt-in", () => {
           revision,
           promptInfo: { textBytes: 0, totalTextBytes: 0, truncated: false },
           run: {
-            state: "cancelled",
+            state,
             failure,
             toolCount: count,
             fileCount: count,
@@ -173,9 +190,14 @@ describe("claudexor_run_result final-messages opt-in", () => {
       "claudexor_thread_history",
     );
     const readable = ThreadHistoryPage.parse(result?.structuredContent).turns[0]?.run?.failure;
-    expect(readable).toMatchObject({ code: null, nextActions: failure.nextActions });
+    expect(readable).toMatchObject({
+      code: null,
+      safeMessage: failure.safeMessage,
+      nextActions: failure.nextActions,
+    });
+    expect(readable).not.toHaveProperty("requestRefusal");
     expect(released664Reader("RunFailure")(readable)).toBe(true);
-    expect(page.turns[0]?.run?.failure?.code).toBe("delivery_unknown");
+    expect(page.turns[0]?.run?.failure?.code).toBe(failure.code);
   });
 
   it("declares a boolean opt-in on the result read only and forwards it only when true", async () => {

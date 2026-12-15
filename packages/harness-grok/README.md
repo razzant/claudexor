@@ -48,8 +48,9 @@ provider, and every other outcome (timeout, signal, cancellation, nonzero exit
 after that line, output truncated by a lingering child, a binary that cannot
 start, any other text) leave the account `unknown`, never a dead credential.
 Words such as "unauthorized" can come from a proxy or backend rather than the
-account, so no text is read as a refusal. Each run repeats the check first; an
-unknown result ends that start with a typed retryable error before Grok runs.
+account, so no text is read as a refusal. Before launching a task that passes
+the argument-size check below, the adapter repeats the login check; an unknown
+result ends that start with a typed retryable error.
 A failed run is not read as an authentication verdict either: Grok documents
 no authentication error code, and its guide says it refreshes credentials and
 retries a request the server answers with 401. Error or stderr text such as
@@ -121,13 +122,26 @@ and `minimal` up to `low`, and an unknown word is refused before spawn. The
 1.0.70 guide also names `none`, `minimal` and `max`, accepted only by models
 whose menu lists them; no per-model menu is read, so they are not sent. Native
 `--max-turns`, `--json-schema`, additive `--rules` and `--resume` are
-forwarded, and task text uses a private `--prompt-file`. Instructions keep the
-`--rules` system channel with their exact bytes: Grok documents no file form
-of it, and moving them into the task file would make them task text. Like the
-`--json-schema` value, they are therefore process arguments, visible in
-process listings and bounded by the platform's command-line limit (about 32K
-characters on Windows); a launch over it fails to start instead of dropping
-them. `--instructions-file` keeps them off Claudexor's own command line only.
+forwarded, and task text uses a private `--prompt-file`. The additive rules
+stay unchanged, including when passed with `--resume`; whether Grok applies new
+rules to existing history is vendor-owned. Grok offers no documented file form
+of `--rules`; `--system-prompt-file` replaces its system prompt, and moving
+rules into the task file would make them task text. `--instructions-file` keeps
+rules off Claudexor's own command line only. These rules and the serialized
+output schema are still Grok process arguments, visible in process listings.
+
+The adapter checks both arguments before its own login probe or task launch.
+On Linux a single argument, including its terminating NUL, cannot exceed 32
+pages (`MAX_ARG_STRLEN`). The adapter reads the actual page size from
+`/proc/self/auxv`; 4 KiB pages give a 131,072-byte limit. On Windows the
+argument alone must not exceed the entire command line's 32,767 UTF-16
+code units including NUL; this is not a Windows per-argument limit or a
+guarantee that the full line fits. The check does not estimate aggregate
+argv/environment or quoting overhead, or guess a bound on macOS or when the
+Linux page size is unknown. A known overflow returns `process_argument_too_large`
+without truncating or rewriting either value. The run's original instructions
+remain in `context/task.yaml`; edit the source instructions or schema before
+retrying, or select a harness whose transport can carry the unchanged request.
 
 `streaming-messages-json` supplies startup/model/session evidence, messages,
 paired tool calls and results, successful file edits, the typed final and one

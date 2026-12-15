@@ -314,13 +314,14 @@ never proves that no process ran. The run summary projects them as `routeControl
 Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
 account-readiness fields in HTTP run summaries, run detail and thread history.
 The default wire shape remains readable by 6.2.0 clients. Send
-`X-Claudexor-Failure-Codes: 1` to read `delivery_unknown` and `provider_refused`
-as `failure.code` and `failure.requestRefusal`, and in route health as
-`topFailures[].code`; without it such a failure keeps its category, message and next actions with `code: null`,
-which 6.6.4 readers decode. External MCP clients
+`X-Claudexor-Failure-Codes: 1` to read post-6.6.4 `failure.code` and
+`failure.requestRefusal` values (such as `delivery_unknown`, `provider_refused`
+and `process_argument_too_large`), and the corresponding `topFailures[].code`
+in route health. Without it such a failure keeps its category, message and next
+actions, with `code: null` and no `requestRefusal`, which 6.6.4 readers decode. External MCP clients
 can request the enriched structured result with `includeRouteReceipt: true` on
 `claudexor_run_result`; the ordinary tools can display it as text. MCP keeps
-the released failure vocabulary independently of the route opt-in.
+this legacy failure projection independently of the route opt-in.
 
 `claudexor inspect <run_id> --json`
 projects the run artifacts: output-ready state, the task contract, the
@@ -3846,7 +3847,12 @@ readiness.
 **Grok Build (`grok`)** — wire: `grok --no-auto-update --prompt-file <file>
 --cwd <cwd> --output-format streaming-messages-json` plus the access flags in
 the [adapter README](../packages/harness-grok/README.md) (`--resume <id>`
-resumes on the same named account). Events: the `system/init` frame → `started`
+resumes on the same named account). An argument that provably exceeds the local
+OS limit is refused before the adapter's login probe or launch. For
+`process_argument_too_large`, `failure.requestRefusal` reports `argument`,
+`actual`, `limit`, `unit`, and the OS limit `source`; see the
+[argument-size contract](../packages/harness-grok/README.md#models-effort-and-protocol).
+Events: the `system/init` frame → `started`
 (native session id, model); it is also the only confirmation of the scoped tool
 policy and of the credential source (`apiKeySource`). A contradicting frame ends
 the try; a source other than `oauth` is the typed `credential_source_unconfirmed`

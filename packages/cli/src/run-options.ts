@@ -150,8 +150,8 @@ export function parseReviewFlags(
 
 /**
  * Per-run system instructions from `--instructions "<text>"` or
- * `--instructions-file <path>` (mutually exclusive; the file form avoids
- * ARG_MAX and keeps long instructions out of the process argv / `ps`).
+ * `--instructions-file <path>` (mutually exclusive). The file form keeps the text
+ * off Claudexor's command line; Grok still receives it through `--rules`.
  */
 export function resolveInstructions(args: ParsedArgs): string | undefined {
   const inline = flagStr(args, "instructions");

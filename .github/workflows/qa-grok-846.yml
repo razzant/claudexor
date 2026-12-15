@@ -1,0 +1,187 @@
+name: "QA #846 Ubuntu portable gate"
+
+# Render only a1a0888e3a2cbe9525c07b0600add628797b9f0a (product index tree) and c99c5737865851c84fb2e0d1831f3780e0123203 (sole parent commit).
+# The disposable commit includes the candidate plus this workflow. The product check does not.
+"on":
+  push:
+    branches: ["qa/grok-846-a1a0888e3a2cbe9525c07b0600add628797b9f0a"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-grok-846
+  cancel-in-progress: false
+
+env:
+  QA_PRODUCT_TREE: "a1a0888e3a2cbe9525c07b0600add628797b9f0a"
+  QA_BASE: "c99c5737865851c84fb2e0d1831f3780e0123203"
+  QA_WORKFLOW_FILE: .github/workflows/qa-grok-846.yml
+  TURBO_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  ubuntu-precommit:
+    if: github.repository == 'razzant/claudexor'
+    name: Ubuntu precommit (Node 24.24.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the push to the exact transport and strip its workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          [[ "$GITHUB_SERVER_URL" == https://github.com && "$GITHUB_REPOSITORY" == razzant/claudexor ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/qa/grok-846-$QA_PRODUCT_TREE" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$QA_BASE" =~ ^[0-9a-f]{40}$ && "$QA_PRODUCT_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PWD" -ef "$GITHUB_WORKSPACE" && -d .git && ! -L .git ]]
+          [[ "$(git remote get-url origin)" == https://github.com/razzant/claudexor ]]
+          [[ "$(git rev-parse --is-shallow-repository)" == false ]]
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 "$GITHUB_SHA")" == "$GITHUB_SHA $QA_BASE" ]]
+          [[ "$(git diff --no-renames --name-status "$QA_BASE" "$GITHUB_SHA" -- "$QA_WORKFLOW_FILE")" == $'A\t'"$QA_WORKFLOW_FILE" ]]
+          initial_status="$(git status --porcelain=v1 --untracked-files=all --ignored)"
+          [[ -z "$initial_status" ]]
+          [[ "$(git write-tree)" == "$(git rev-parse --verify "$GITHUB_SHA^{tree}")" ]]
+          git switch --quiet --detach "$GITHUB_SHA"
+          git rm -- "$QA_WORKFLOW_FILE"
+          [[ "$(git write-tree)" == "$QA_PRODUCT_TREE" ]]
+          printf 'Transport commit: `%s`\n\nStaged product tree: `%s`\n\nParent commit: `%s`\n\n' \
+            "$GITHUB_SHA" "$QA_PRODUCT_TREE" "$QA_BASE" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+
+      - name: Check the committed change, provision Betterleaks, and scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(node --version)" == v24.24.0 ]]
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          # The gate's range walk reads the actual change; its duplicate-ID check reads HEAD.
+          node scripts/concept-gate.mjs --range "$QA_BASE..$GITHUB_SHA"
+          scanner="$RUNNER_TEMP/betterleaks/betterleaks"
+          node scripts/provision-betterleaks.mjs --dest "$scanner"
+          export CLAUDEXOR_BETTERLEAKS_PATH="$scanner"
+          node scripts/publication-scan.mjs --repo . --range "$QA_BASE..$GITHUB_SHA" --tree "$QA_PRODUCT_TREE"
+          printf 'CLAUDEXOR_BETTERLEAKS_PATH=%s\n' "$scanner" >> "$GITHUB_ENV"
+          # Match the contributor precommit geometry: base HEAD, candidate index and worktree.
+          git reset --soft "$QA_BASE"
+
+      # Use package.json's packageManager pin, as in ci.yml. No shared dependency cache.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+
+      - name: Install frozen dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          [[ "$(node --version)" == v24.24.0 ]]
+          [[ "pnpm@$(pnpm --version)" == "$(node -p 'require("./package.json").packageManager')" ]]
+          pnpm install --frozen-lockfile
+
+      # OS control only: it shows what the Linux kernel does with one long
+      # "--rules"-shaped argument when no program has started. The runner's Node
+      # binary stands in for Grok, so no account or model call is involved. It does
+      # not exercise the Grok adapter or the orchestrator; the product gate below does.
+      - name: Native Linux argument-length control (synthetic, offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          control="$(mktemp --suffix=.mjs "$RUNNER_TEMP/arg-limit.XXXXXX")"
+          cat > "$control" <<'JS'
+          import { execFileSync, spawnSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { writeFileSync } from 'node:fs';
+          import { strict as assert } from 'node:assert';
+          const page = Number(execFileSync('getconf', ['PAGE_SIZE']));
+          assert.equal(page, 4096);
+          const limit = 32 * page;
+          console.log(`Linux page ${page} bytes; MAX_ARG_STRLEN ${limit} bytes incl. NUL`);
+          const prompt = 'short question';
+          writeFileSync('q.txt', prompt, {flag: 'wx'});
+          const child = `
+            const a = process.argv.slice(1);
+            require('node:assert/strict').deepEqual([a[0], a[2], a[3]], ['--rules','--prompt-file','q.txt']);
+            process.stdout.write(JSON.stringify([require('node:crypto').createHash('sha256').update(a[1]).digest('hex'),require('node:fs').readFileSync(a[3], 'utf8')]));`;
+          for (const unit of ['a', 'π', '𝛑']) {
+            for (const n of [limit - 1, limit, 155000]) {
+              const width = Buffer.byteLength(unit);
+              const value = unit.repeat(Math.floor(n / width)) + 'b'.repeat(n % width);
+              assert.equal(Buffer.byteLength(value), n);
+              const r = spawnSync(process.execPath, ['-e', child, '--', '--rules', value, '--prompt-file', 'q.txt'], { encoding: 'utf8', timeout: 15000, env: {} });
+              if (n < limit) {
+                assert.equal(r.status, 0);
+                assert.deepEqual(JSON.parse(r.stdout), [createHash('sha256').update(value).digest('hex'), prompt]);
+              } else {
+                assert.equal(r.error?.code, 'E2BIG');
+              }
+              console.log(`PASS: ${width}-byte units, ${n} bytes: ${r.error?.code ?? 'intact'}`);
+            }
+          }
+          JS
+          d="$(mktemp -d "$RUNNER_TEMP/argv.XXXXXX")"
+          (cd "$d" && node "$control") | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the full staged contributor gate and recheck the product
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          verify_product() {
+            [[ "$(git rev-parse --verify HEAD)" == "$QA_BASE" ]]
+            [[ "$(git write-tree)" == "$QA_PRODUCT_TREE" ]]
+            [[ ! -e "$QA_WORKFLOW_FILE" && ! -L "$QA_WORKFLOW_FILE" ]]
+            # Verify raw Linux worktree bytes/modes, not Git stat-cache or clean-filter output.
+            python3 -I - <<'PY'
+          import hashlib, os, stat, subprocess
+
+          def git(*args):
+              return subprocess.check_output(("git", *args))
+
+          if git("ls-files", "--others", "--exclude-standard", "-z"):
+              raise SystemExit("Unexpected untracked product files")
+          entries = git("ls-tree", "-r", "-z", os.environ["QA_PRODUCT_TREE"]).split(b"\0")[:-1]
+          dirs = set()
+          for entry in entries:
+              meta, path = entry.split(b"\t", 1)
+              mode, kind, oid = meta.split()
+              directory = os.path.dirname(path)
+              while directory and directory not in dirs:
+                  if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                      raise SystemExit(f"Unexpected parent directory type: {directory!r}")
+                  dirs.add(directory)
+                  directory = os.path.dirname(directory)
+              info = os.lstat(path)
+              if kind == b"blob" and mode == b"120000" and stat.S_ISLNK(info.st_mode):
+                  data = os.readlink(path)
+              elif kind == b"blob" and mode in (b"100644", b"100755") and stat.S_ISREG(info.st_mode):
+                  if bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+                      raise SystemExit(f"Unexpected executable bit: {path!r}")
+                  with open(path, "rb") as src:
+                      data = src.read()
+              else:
+                  raise SystemExit(f"Unexpected on-disk type: {path!r}")
+              actual = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest().encode("ascii")
+              if actual != oid:
+                  raise SystemExit(f"Product bytes differ: {path!r}")
+          print(f"Verified {len(entries)} product paths at {os.environ['QA_PRODUCT_TREE']}")
+          PY
+            printf '%s: product HEAD/index/bytes verified.\n\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+          }
+          verify_product Before
+          rc=0
+          pnpm release:verify:node || rc=$?
+          printf 'Portable gate exit: `%s`\n\n' "$rc" >> "$GITHUB_STEP_SUMMARY"
+          verify_product After
+          exit "$rc"
