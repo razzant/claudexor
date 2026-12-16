@@ -1,16 +1,16 @@
-import { admissionSnapshots } from "./credit-admission.js";
 import { loadConfig } from "@claudexor/config";
 import type { AccountEvidence, QuotaRegistry } from "@claudexor/daemon";
 import { StatusProjectionCache, globalConfigVersion } from "./status-projection-cache.js";
 import { normalizeReadiness, type HarnessStatus } from "@claudexor/gateway";
 import { probeGitCapability } from "@claudexor/workspace";
 import { noProjectRepoRoot } from "@claudexor/util";
-import type {
-  CredentialProfile,
-  CredentialProfileStatus,
-  CredentialRoute,
-  CredentialUnusableObservation,
-  ModelScopedCredentialUnusable,
+import {
+  isUnsupportedLocationStatus,
+  type CredentialProfile,
+  type CredentialProfileStatus,
+  type CredentialRoute,
+  type CredentialUnusableObservation,
+  type ModelScopedCredentialUnusable,
 } from "@claudexor/schema";
 import {
   composeCredentialProfileEvidence,
@@ -114,10 +114,11 @@ export function createCredentialProfilesService(
       { fresh },
     );
   const buildPollResponse = async () => {
-    const [probed, statuses] = await Promise.all([projectProfiles(), readHarnesses()]);
+    const [rows, statuses] = await Promise.all([projectProfiles(), readHarnesses()]);
+    const probed = rows.map(({ later: _later, ...row }) => row);
     // Cards keep display freshness; next_up judges each window like run admission (#457).
     const quota = quotaRegistry().read();
-    const admission = admissionSnapshots(quotaRegistry());
+    const admission = quotaRegistry().readAdmission().snapshots;
     const unusable = accounts.unusable.live();
     const evidence = { ...quota, honored: accounts.unusable.honored() };
     const out = withAccountEvidence(probed, evidence, unusable);
@@ -129,7 +130,7 @@ export function createCredentialProfilesService(
       accountPools: await accountPoolsProjection(NO_PROJECT_ROOT, accounts, admission, {
         profiles: out,
         statuses,
-        quota: evidence,
+        quota: unrevoked(evidence),
         unusable,
       }),
     };
@@ -141,13 +142,16 @@ export function createCredentialProfilesService(
   }) => {
     if (input?.snapshot === true) {
       accountObservations.invalidateCatalogs();
-      const [probed, statuses, git, fencedQuota] = await Promise.all([
+      const [settled, statuses, git, fencedQuota] = await Promise.all([
         projectProfiles(true),
         readHarnesses(true),
         probeGitCapability(),
         quotaRegistry().refreshWithCursor(),
       ]);
+      // #793: a vendor refusal the card each row read took after that read settled.
+      const probed = settled.map(({ later, ...row }) => ({ ...row, ...later?.() }));
       const rawQuota = fencedQuota.response;
+      const quotaScope = { admission: fencedQuota.admission.snapshots };
       const unusable = accounts.unusable.live();
       const evidence = { ...rawQuota, honored: accounts.unusable.honored() };
       const out = withAccountEvidence(probed, evidence, unusable);
@@ -159,16 +163,11 @@ export function createCredentialProfilesService(
         accountPools: await accountPoolsProjection(
           NO_PROJECT_ROOT,
           accounts,
-          admissionSnapshots(
-            quotaRegistry(),
-            undefined,
-            fencedQuota.admission.snapshots,
-            fencedQuota.resources,
-          ),
+          fencedQuota.admission.snapshots,
           {
             profiles: out,
             statuses,
-            quota: evidence,
+            quota: unrevoked(evidence),
             unusable,
           },
         ),
@@ -180,10 +179,10 @@ export function createCredentialProfilesService(
                 quotaRegistry(),
                 rawQuota,
                 fencedQuota.resources,
-                {},
+                quotaScope,
                 input.includeApiKeys === true,
               )
-            : legacyQuotaResponse(quotaRegistry(), rawQuota, fencedQuota.resources),
+            : legacyQuotaResponse(quotaRegistry(), rawQuota, fencedQuota.resources, quotaScope),
         quotaEventCursor: fencedQuota.quotaEventCursor,
       };
     }
@@ -266,6 +265,9 @@ export function createCredentialProfilesService(
  * the quota poller already has one. Applied before `harnessAccounts` is built
  * so the routing identity (`next_up`) and the listed status can never disagree:
  * a revoked profile must not be advertised as who the next run routes to.
+ * #793: a quota read rejects the binding its profile names when it runs. A row
+ * read before the profile named another binding keeps its location refusal
+ * beside that rejection; both refuse routing, and every other verdict yields.
  */
 function withAccountEvidence<
   T extends { profile: CredentialProfile; status: CredentialProfileStatus },
@@ -274,15 +276,53 @@ function withAccountEvidence<
   quota: VendorQuotaObservations,
   unusable: readonly CredentialUnusableObservation[],
 ): T[] {
+  // The config is read only for a location refusal its subject's rejection would replace.
+  let named: Set<string> | undefined;
+  const unnamed = (profile: CredentialProfile) => {
+    named ??= new Set(
+      loadConfig(NO_PROJECT_ROOT).global.credential_profiles.map(credentialBinding),
+    );
+    return !named.has(credentialBinding(profile));
+  };
+  const displaced = ({ profile, status }: T) =>
+    isUnsupportedLocationStatus(status) &&
+    quota.absences.some(
+      (row) =>
+        row.reason === "auth_revoked" &&
+        row.subject.harness === profile.harness_id &&
+        row.subject.subject_id === profile.profile_id,
+    ) &&
+    unnamed(profile);
   return entries.map((entry) => ({
     ...entry,
     status: composeCredentialProfileEvidence(entry.status, {
-      quota,
+      quota: displaced(entry) ? unrevoked(quota) : quota,
       unusable,
       model: null,
       route: profileRoute(entry.profile),
     }),
   }));
+}
+
+/** The quota without the vendor's credential rejections. `withAccountEvidence`
+ * already composed each into its row's status, or deliberately did not (#793),
+ * so the pools re-judge rows by this and add only the default model's evidence:
+ * next_up then explains a row as it is listed. */
+function unrevoked(quota: VendorQuotaObservations): VendorQuotaObservations {
+  return { ...quota, absences: quota.absences.filter((row) => row.reason !== "auth_revoked") };
+}
+
+/** The binding a row names, as service history keys it (`accountBindingDigest`):
+ * an Enabled toggle keeps it; another kind, secret, home or creation does not. */
+function credentialBinding(profile: CredentialProfile): string {
+  return JSON.stringify([
+    profile.harness_id,
+    profile.profile_id,
+    profile.credential_kind,
+    profile.secret_ref,
+    profile.isolation_locator,
+    profile.created_at,
+  ]);
 }
 
 /** The credential route a registered row's runs use. */

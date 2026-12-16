@@ -92,6 +92,7 @@ export function projectBulkJob(
             includeFinalMessages: job.input.includeFinalMessages,
             includeEarlierAssistantOutput: job.input.includeEarlierAssistantOutput,
             includeTimelineFacts: job.input.includeTimelineFacts,
+            includeCreditAdmissions: job.input.accountCredits === true,
           },
         );
         return JSON.stringify({

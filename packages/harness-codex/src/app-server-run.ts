@@ -13,6 +13,7 @@ import {
   CodexRpcError,
   CodexServerRequestRefusal,
   codexAppServerEvents,
+  codexAppServerQuota,
   codexAppServerReply,
   codexRequestRefusal,
   createCodexSteer,
@@ -36,6 +37,7 @@ import { CodexApprovals } from "./app-server-approvals.js";
 import { CodexAsyncQuestions } from "./app-server-async-questions.js";
 import { CodexAutoReview } from "./app-server-auto-review.js";
 import { codexNotificationReaders, startCodexThread, startCodexTurn } from "./app-server-start.js";
+import { admitCodexPhysicalSend, CodexDispatchRefusal } from "./processing-session.js";
 import { CodexContextWindow } from "./app-server-context-window.js";
 import { codexRootParseState, codexTurnSandboxPolicy } from "./app-server-session.js";
 import {
@@ -67,6 +69,7 @@ export async function* runCodexAppServer(
   const run = input.spawn ?? spawnProcess;
   const abort = new AbortController();
   const rpc = new CodexRpcRequests((frame, method) => codexAppServerReply(frame, method, program));
+  const quota = codexAppServerQuota(input);
   const notifications: JsonObject[] = [];
   const notificationWaiter: { wake?: () => void } = {};
   let io: ChildStdin | null = null;
@@ -78,6 +81,7 @@ export async function* runCodexAppServer(
   let processStopped = false;
   let completedAnswer = false;
   let nativeThreadId: string | null = input.spec.resume_session_id ?? null;
+  let threadModel: string | null = null;
   // Ownership binds a resumed root up front; cancellation RPCs wait for the reply.
   let threadConfirmed = false;
   let threadDispatched = false;
@@ -186,6 +190,7 @@ export async function* runCodexAppServer(
       return;
     }
     if (typeof object["method"] === "string") {
+      quota.observe(object);
       observeOwnNotification(object);
       steer.observeEcho(object);
       enqueue(object);
@@ -246,9 +251,7 @@ export async function* runCodexAppServer(
     }
   })();
   void process.catch(() => {});
-  // taint=false keeps benign turn/steer refusals out of harness_reported_error.
   const request = async (method: string, params: JsonObject, taint = true): Promise<JsonObject> => {
-    // Once ready, write synchronously with the caller's last authority check.
     if (!io)
       await Promise.race([
         spawned,
@@ -257,11 +260,9 @@ export async function* runCodexAppServer(
         }),
       ]);
     const threadRequest = method === "thread/start" || method === "thread/resume";
-    if (
-      (threadRequest || ["config/read", "model/list", "turn/start"].includes(method)) &&
-      !owned.live()
-    )
-      throw new Error("Codex app-server stopped before dispatch");
+    const needsLive = threadRequest || ["config/read", "model/list", "turn/start"].includes(method);
+    if (needsLive && !owned.live()) throw new Error("Codex app-server stopped before dispatch");
+    if (method === "turn/start") admitCodexPhysicalSend(input, threadModel);
     const sent = threadRequest ? contextWindow.requestSentHandler(params) : undefined;
     if (threadRequest) threadDispatched = true;
     return rpc.request(io!, method, params, taint, sent);
@@ -359,8 +360,8 @@ export async function* runCodexAppServer(
     const rootWasUnknown = nativeThreadId === null;
     nativeThreadId = threadId;
     threadConfirmed = true;
-    // Nothing has consumed this queue yet. Classify startup state effects in
-    // arrival order now that start named the root; resume was bound upfront.
+    threadModel = typeof threadResult["model"] === "string" ? threadResult["model"] : null;
+    // Start now names the root; replay its queued startup facts in order.
     if (rootWasUnknown) notifications.forEach(observeOwnNotification);
     await waitForCodexMcp(requiredMcpStatuses, nextNotification);
     await waitForCodexBrowser({
@@ -371,7 +372,6 @@ export async function* runCodexAppServer(
       abandoned: () => nativeSystemError,
       nextArrival: (timeoutMs) => notificationArrival(notificationWaiter, timeoutMs),
     });
-    // Explicit auxiliary roots ride only the turn policy (app-server-session.ts).
     const sandboxPolicy = codexTurnSandboxPolicy(input.spec, threadResult["sandbox"]);
     const { event: started, replyNamedTurn } = await startCodexTurn({
       spec: input.spec,
@@ -381,7 +381,6 @@ export async function* runCodexAppServer(
       request,
       nextNotification,
     });
-    // On a resumed thread only the reply proves which root turn is this run's.
     const ownTurn = replyNamedTurn || !input.spec.resume_session_id;
     yield program.event(contextWindow.start(compaction.anchor(started), ownTurn));
     yield* browserStartup.takeEvents(input.spec.session_id);
@@ -426,6 +425,7 @@ export async function* runCodexAppServer(
             autoReview.events(notification) ??
             steer.deliveredEvents(notification) ??
             compaction.events(notification) ??
+            quota.events(notification) ??
             codexAppServerEvents(notification, input.spec.session_id, parseState);
           if (mapped) {
             for (const event of mapped) {
@@ -557,6 +557,8 @@ export async function* runCodexAppServer(
       return;
     }
     const aborted = cancellation.requested;
+    if (!aborted && !cleanup.unconfirmed && error instanceof CodexDispatchRefusal)
+      throw error.cause;
     const failure = processFailure ?? cancellation.failure ?? error;
     const serverRefusal = failure instanceof CodexServerRequestRefusal ? failure : null;
     if (serverRefusal) harnessReportedError = true;

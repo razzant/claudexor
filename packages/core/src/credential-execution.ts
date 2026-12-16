@@ -71,6 +71,16 @@ export type CredentialExecutionObserverFactory = (
 ) => CredentialExecutionObserver;
 
 const FACTORY_KEY = "credentialExecutionObserverFactory";
+const ARRIVAL = Symbol("credential observation at arrival");
+type ArrivalEvent = HarnessEvent & { [ARRIVAL]?: symbol };
+const arrivalObservers = new WeakMap<HarnessRunSpec["extra"], (event: ArrivalEvent) => void>();
+
+/** A native transport may receive an admission fact while its event consumer
+ * is suspended. Let the same bound observer see it now, without yielding out
+ * of order or changing the event's serialized shape. */
+export function observeCredentialEventOnArrival(spec: HarnessRunSpec, event: HarnessEvent): void {
+  arrivalObservers.get(spec.extra)?.(event);
+}
 
 export function bindCredentialExecutionObserverFactory(
   spec: HarnessRunSpec,
@@ -121,8 +131,23 @@ export async function* observeCredentialExecution(
     (typeof stored === "function" ? (stored as CredentialExecutionObserverFactory) : undefined);
   let observer: CredentialExecutionObserver | undefined;
   let removeFence: (() => void) | undefined;
+  const arrivalIdentity = Symbol();
+  const observe = (event: HarnessEvent): void => {
+    try {
+      observer?.observe(event);
+    } catch {
+      // The injected daemon factory owns diagnostic reporting.
+    }
+  };
+  const observeOnArrival = (event: ArrivalEvent): void => {
+    if (event[ARRIVAL] === arrivalIdentity) return;
+    // A symbol survives shallow event decoration but never JSON serialization.
+    event[ARRIVAL] = arrivalIdentity;
+    observe(event);
+  };
   try {
     observer = create?.(credentialExecutionSubject(harnessId, spec));
+    if (observer) arrivalObservers.set(spec.extra, observeOnArrival);
     const current = observer?.bindingCurrent?.bind(observer);
     // Installed before the first pull: a lazy adapter reads its spec then.
     if (current) removeFence = installCredentialBindingFence(spec, current);
@@ -131,26 +156,19 @@ export async function* observeCredentialExecution(
   }
   try {
     for await (const event of source) {
-      try {
-        observer?.observe(event);
-      } catch {
-        // The injected daemon factory owns diagnostic reporting.
-      }
+      if ((event as ArrivalEvent)[ARRIVAL] !== arrivalIdentity) observe(event);
       yield event;
     }
   } catch (error) {
-    try {
-      observer?.observe({
-        type: "error",
-        session_id: spec.session_id,
-        ts: new Date().toISOString(),
-        error: "native execution stream failed",
-      });
-    } catch {
-      // Preserve the source exception, including its original custody.
-    }
+    observe({
+      type: "error",
+      session_id: spec.session_id,
+      ts: new Date().toISOString(),
+      error: "native execution stream failed",
+    });
     throw error;
   } finally {
+    if (arrivalObservers.get(spec.extra) === observeOnArrival) arrivalObservers.delete(spec.extra);
     removeFence?.();
     try {
       observer?.finish();

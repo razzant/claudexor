@@ -59,7 +59,12 @@ import {
 // The package publishes only what other packages consume. The profile probe,
 // the route resolver and the stream parser are reached through the adapter
 // this file returns, so re-exporting them would be a dead public surface.
-export { AGY_BIN, agyProfileRunEnv, canonicalAgyProfileHome } from "./profile.js";
+export {
+  AGY_BIN,
+  agyProfileRunEnv,
+  agyVendorRefusalStatus,
+  canonicalAgyProfileHome,
+} from "./profile.js";
 export { isAgyProfileKeychainUnsafe, prepareAgyProfileKeychain } from "./keychain.js";
 export {
   classifyAgyPrintResult,

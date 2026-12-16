@@ -149,6 +149,7 @@ export const CLEAN_ENV_ALLOWLIST: readonly string[] = [
   "all_proxy",
   "no_proxy",
   "NODE_EXTRA_CA_CERTS",
+  "CODEX_CA_CERTIFICATE",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
   "REQUESTS_CA_BUNDLE",

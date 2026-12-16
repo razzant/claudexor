@@ -11,6 +11,7 @@ export {
 export * from "./delegation-admission.js";
 export * from "./writer-lease.js";
 export * from "./root-authority.js";
+export * from "./root-authority-floor.js";
 export * from "./serving-admission.js";
 export * from "./terminate.js";
 export * from "./client.js";
@@ -66,7 +67,8 @@ export { currentGeneration } from "./store/partitions.js";
 export { encodeJournalCursor, decodeJournalCursor } from "./store/cursors.js";
 export type { JournalEventPage, JournalEventPageRequest } from "./store/cursors.js";
 export * from "./quota-registry.js";
-export { codexCreditAdmission } from "./codex-credit-admission.js";
+export { codexCreditCoverageProblem, codexCreditPayerId } from "./codex-credit-admission.js";
+export type { CreditRetirement } from "./codex-credit-retirement.js";
 export * from "./quota-poll-lanes.js";
 export { quotaPacerFileStore } from "./quota-poll-pacer.js";
 export * from "./credential-unusable-ledger.js";

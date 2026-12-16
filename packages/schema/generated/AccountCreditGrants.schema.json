@@ -1,0 +1,62 @@
+{
+  "$ref": "#/definitions/AccountCreditGrants",
+  "definitions": {
+    "AccountCreditGrants": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "client": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+          },
+          "harness_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Harness family of the account."
+          },
+          "profile_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Login profile the consent binds to."
+          },
+          "profile_binding": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$",
+            "description": "Digest of the non-secret profile registration, independent of its enabled state."
+          },
+          "payer_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Opaque identity of the confirmed subscriber and account pair."
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Revision of this consent state; changes when the consent or binding changes."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether this binding currently consents to credit use."
+          }
+        },
+        "required": [
+          "client",
+          "harness_id",
+          "profile_id",
+          "profile_binding",
+          "payer_id",
+          "revision",
+          "enabled"
+        ],
+        "additionalProperties": false,
+        "description": "Stored credit consent for one client, account and payer binding."
+      },
+      "description": "Private credit consents per client, account and payer; an absent file means no grants."
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}

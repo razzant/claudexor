@@ -23,7 +23,11 @@ export {
   type SoftObservationMarks,
   type SoftObservationRecord,
 } from "./account-observations-ordering.js";
-export { resolveAccountForRun, type AccountPoolCause } from "./account-resolution.js";
+export {
+  resolveAccountForRun,
+  type AccountPoolCause,
+  type AccountResolutionContext,
+} from "./account-resolution.js";
 export * from "./credential-execution.js";
 export * from "./account-evidence.js";
 export { profileQuotaBlock } from "./credential-cooldown.js";

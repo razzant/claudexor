@@ -14,6 +14,7 @@ import {
   terminalDetailFields,
 } from "./delegation-output.js";
 import { projectTerminalDetailFields } from "./run-facts-projection.js";
+import { creditAdmissionLines, creditAttempts } from "./account-credits-output.js";
 import {
   projectRunFailure,
   projectRunRoute,
@@ -43,6 +44,7 @@ export function terminalRunDetailLines(detail: Record<string, unknown> | null): 
       : []),
     ...terminalRunRouteLines(detail),
     ...terminalDelegationLines(projectDelegation(detail)),
+    ...creditAdmissionLines(creditAttempts(detail)),
   ];
 }
 
@@ -100,6 +102,7 @@ export function projectTerminalRunOutput(
 ): Record<string, unknown> {
   const route = projectRunRoute(detail);
   const routeControls = projectRunRouteControls(detail);
+  const creditAdmissions = creditAttempts(detail);
   return {
     ...(out.runId ? {} : taskGroupReceiptMetadata(out.errorContext)),
     ...acceptedReceiptMetadata(out),
@@ -116,6 +119,7 @@ export function projectTerminalRunOutput(
     ...(route ? { route } : {}),
     ...(routeControls ? { routeControls } : {}),
     ...terminalDetailFields(detail),
+    ...(creditAdmissions.length ? { creditAdmissions, creditDebit: "unobserved" } : {}),
     // Unified identity binding (S2): like the control-api projection, the CLI
     // asserts the receipt's lifecycle against the settled daemon job state —
     // the daemon job state IS the run lifecycle (D8) once terminal.

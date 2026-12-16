@@ -117,6 +117,8 @@ struct AccountsPopover: View {
     @Binding var isPresented: Bool
 
     @State private var showQuotaDetail = false
+    /// A refused remote account's login (#793), held exactly as its confirmation opened.
+    @State private var remoteLoginConfirmation: AccountsPresentation.RemoteLoginConfirmation?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -134,25 +136,7 @@ struct AccountsPopover: View {
                     } else {
                         // Every row is a registry row (unified account model), so
                         // every login targets that exact account.
-                        AccountsSurface(family: nil) { row in
-                            if let connectionID = model.activeExecutionLocation.remoteConnectionID,
-                               let harness = SetupHarness(rawValue: row.family.setupHarnessId)
-                            {
-                                Task {
-                                    await model.startRemoteLogin(
-                                        connectionID: connectionID,
-                                        harness: harness,
-                                        profileID: row.profileId)
-                                }
-                            } else {
-                                // Routed model-level so the AuthSheet survives this
-                                // popover dismissing.
-                                model.authSheetTarget = AuthSheetTarget(
-                                    family: row.family, profileId: row.profileId,
-                                    autoStartLogin: true)
-                            }
-                            isPresented = false
-                        }
+                        AccountsSurface(family: nil) { login($0) }
                         AccountsAutoBalanceControl()
                     }
                 }
@@ -168,6 +152,51 @@ struct AccountsPopover: View {
         .popover(isPresented: $showQuotaDetail, arrowEdge: .trailing) {
             QuotaDetailView().environment(model).frame(width: 420, height: 460)
         }
+        // `presenting`: the actions get the target captured at opening (SwiftUI clears the state first).
+        .confirmationDialog(
+            remoteLoginConfirmation?.title ?? "Start a new login?",
+            isPresented: Binding(
+                get: { remoteLoginConfirmation != nil }, set: { if !$0 { remoteLoginConfirmation = nil } }),
+            titleVisibility: .visible,
+            presenting: remoteLoginConfirmation
+        ) { target in
+            Button("Start login") {
+                startRemoteLogin(connectionID: target.connectionID, harness: target.harness,
+                                 profileID: target.profileID)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { target in
+            Text(target.message)
+        }
+    }
+
+    /// A row's action (`AccountsPresentation.rowAction`). The sheet is routed
+    /// model-level so it survives this popover dismissing.
+    private func login(_ row: AccountRowModel) {
+        let connectionID = model.activeExecutionLocation.remoteConnectionID
+        let harness = SetupHarness(rawValue: row.family.setupHarnessId)
+        switch AccountsPresentation.rowAction(for: row, remote: connectionID != nil && harness != nil) {
+        case .sheet(let target):
+            model.authSheetTarget = target
+            isPresented = false
+        case .remoteLogin:
+            if let connectionID, let harness {
+                startRemoteLogin(connectionID: connectionID, harness: harness, profileID: row.profileId)
+            }
+        case .confirmRemoteLogin:
+            if let connectionID, let harness {
+                remoteLoginConfirmation = AccountsPresentation.remoteLoginConfirmation(
+                    for: row, connectionID: connectionID, harness: harness,
+                    host: model.remoteConnections.first { $0.id == connectionID }?.displayName)
+            }
+        }
+    }
+
+    /// The native login of exactly this account on exactly this host; the
+    /// model drops it if that connection is gone, never retargeting it.
+    private func startRemoteLogin(connectionID: UUID, harness: SetupHarness, profileID: String) {
+        Task { await model.startRemoteLogin(connectionID: connectionID, harness: harness, profileID: profileID) }
+        isPresented = false
     }
 
     private var header: some View {
@@ -179,9 +208,7 @@ struct AccountsPopover: View {
             }
             .buttonStyle(.borderless)
             .help("All quota windows and provenance")
-            Button {
-                Task { _ = await model.refreshAccounts() }
-            } label: {
+            Button { model.refreshAccountsAndCredits() } label: {
                 if model.activeAccountsLoadState == .loading {
                     ProgressView().controlSize(.mini)
                 } else {
@@ -281,6 +308,7 @@ struct AccountsSurface: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            accountCreditReadNotice(model: model)
             accountsList
             ForEach(apiKeyRouteDisclosures, id: \.self) { harness in
                 Label(
@@ -307,6 +335,9 @@ struct AccountsSurface: View {
             if width > 0 { accountContentWidth = width }
         }
         .task { await model.ensureCredentialProfilesLoaded() }
+        .onChange(of: model.activeAccountCreditConnection, initial: true) { _, connection in
+            if let connection { Task { await model.refreshAccountCredits(connection) } }
+        }
         .onAppear {
             guard quotaSubscription == nil else { return }
             quotaSubscription = model.beginAccountsQuotaSubscription()

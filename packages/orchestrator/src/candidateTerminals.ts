@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { EventLog } from "@claudexor/event-log";
-import { isBudgetTerminal, type BudgetLedger } from "@claudexor/budget";
+import type { BudgetLedger } from "@claudexor/budget";
 import { makeOutcomeFacts, type ModeKind, type RunOutcomeFacts } from "@claudexor/schema";
 import type { OrchestratorResult } from "./orchestrator.js";
 import {
@@ -17,7 +17,8 @@ import {
 import { publishRunDirectoryCandidate } from "./directoryCandidate.js";
 import * as secretDiff from "./secretDiff.js";
 import { classifyBudgetFailure, budgetFailureRecord, type BudgetDenial } from "./budgetFailure.js";
-import { cancelledNextActions, failTerminally, writeFailure } from "./runTerminalResults.js";
+import { failTerminally, writeFailure } from "./runTerminalResults.js";
+export { convergenceAuthor } from "./convergenceFailure.js";
 import { decisionBudgetSummary } from "./decisionBudget.js";
 import {
   attemptVendorFailure,
@@ -243,89 +244,13 @@ export function convergenceCause(
   facts: RunOutcomeFacts,
   budgetSpeaks: boolean,
 ): string | null {
-  const block = facts.review === "blocked" || facts.checks === "failed";
   const executor =
-    lastRun?.errored && facts.reason === "not_converged" && !budgetSpeaks && !block
+    lastRun?.errored && facts.reason === "not_converged" && !budgetSpeaks
       ? candidateCause(lastRun)
       : null;
   // The attempt's own cause leads; a refused publication of its files follows it.
   const lines = [executor, unpublishedResult(lastRun)?.detail].filter(Boolean);
   return lines.length > 0 ? lines.join("\n") : null;
-}
-
-/**
- * The convergence terminal names the last attempt (its harness and id, which
- * `writeFailure` records as the failure's author) only for that attempt's own
- * failure. A run-wide budget stop, a cancel or a decision is no attempt's: it
- * names none, and a budget mapping then names the lane it refused itself.
- */
-export function convergenceAuthor(
-  lastRun: CandidateRun | null | undefined,
-  facts: RunOutcomeFacts,
-  decisionBlock: boolean,
-  cause: string | null,
-  declared: unknown,
-): { harnessId: string | null; attemptId: string | null } {
-  const own =
-    facts.lifecycle === "failed" &&
-    !decisionBlock &&
-    !isBudgetTerminal(facts.reason) &&
-    (cause !== null || declared !== undefined || lastRun?.errored === true);
-  return own && lastRun
-    ? { harnessId: lastRun.harnessId, attemptId: lastRun.attemptId }
-    : { harnessId: null, attemptId: null };
-}
-
-/** Remediation for the last convergence round; the caller still owns budget
- * and publication overrides. An old refusal never replaces a newer terminal. */
-export function convergenceFailureGuidance(
-  lastRun: CandidateRun | null | undefined,
-  facts: RunOutcomeFacts,
-  decisionBlock: boolean,
-  budgetSpeaks: boolean,
-): { billing: boolean; nextActions: string[] } {
-  const capture = lastRun?.captureRefusal;
-  const billing =
-    lastRun?.errored === true &&
-    lastRun.telemetry.billingRefused === true &&
-    facts.reason === "not_converged" &&
-    !decisionBlock &&
-    !budgetSpeaks &&
-    !capture;
-  if (billing)
-    return {
-      billing,
-      nextActions: harnessFailureNextActions("config_error", lastRun.telemetry.transientFailures),
-    };
-  if (facts.lifecycle === "cancelled")
-    return { billing, nextActions: cancelledNextActions(facts.reason) };
-  if (decisionBlock)
-    return {
-      billing,
-      nextActions: [
-        "Review the blocking findings on the run's turn",
-        "Accept the risk to apply this exact patch, or discard the change",
-      ],
-    };
-  if (facts.reason === "stuck_no_progress")
-    return {
-      billing,
-      nextActions: [
-        "Inspect the stable patch",
-        "Inspect the failing gate output",
-        "Fix the gate or provide a different repair instruction",
-      ],
-    };
-  return {
-    billing,
-    nextActions: capture
-      ? captureRefusalNextActions(capture)
-      : [
-          "Open diagnostics",
-          "Inspect latest patch and review findings",
-          "Retry with more attempts or a narrower prompt",
-        ],
-  };
 }
 
 /** A review/arbitration failure still owns the completed candidates' continuity

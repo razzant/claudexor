@@ -28,6 +28,8 @@ export interface ModelAdapterContext {
   typedRefusals?: boolean;
   /** Account evidence must ignore a provider content refusal even for legacy callers. */
   onContentRefusal?: () => void;
+  /** An authenticated text response reported no credits. No amount or headers leave the adapter. */
+  onCreditDepletion?: (observedAt: string) => void;
   /** Durably mark dispatch immediately before the single inference POST. */
   onDispatch: (route: ModelRoute) => Promise<void>;
 }
@@ -39,7 +41,10 @@ export interface ModelImageFacet {
   readonly capability: ImageGenerationCapability;
   invoke(
     request: ImageCallRequest,
-    context: Omit<ModelAdapterContext, "catalog" | "typedRefusals" | "onContentRefusal"> & {
+    context: Omit<
+      ModelAdapterContext,
+      "catalog" | "typedRefusals" | "onContentRefusal" | "onCreditDepletion"
+    > & {
       imageTurnId: string;
       onQuota?: (snapshot: QuotaSnapshot) => void;
     },
@@ -53,7 +58,10 @@ export interface ModelAdapter {
   /** What a valid catalog miss proves; omitted keeps authoritative admission. */
   readonly inventoryAbsence?: ModelInventoryAbsence;
   catalog(
-    context: Omit<ModelAdapterContext, "onDispatch" | "typedRefusals" | "onContentRefusal">,
+    context: Omit<
+      ModelAdapterContext,
+      "onDispatch" | "typedRefusals" | "onContentRefusal" | "onCreditDepletion"
+    >,
   ): Promise<ControlModelCatalogResponse>;
   invoke(request: ModelCallRequest, context: ModelAdapterContext): Promise<ModelCallResult>;
   readonly image?: ModelImageFacet;

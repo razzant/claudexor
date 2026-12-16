@@ -39,11 +39,27 @@ import { ResponseFailureCapture } from "./failure-evidence.js";
 import { RequestDelivery } from "./request-delivery.js";
 import { codexRequestCompression, encodeRequestBody } from "./request-compression.js";
 import { boundReached, CODEX_RESPONSE_BOUNDS } from "./response-bounds.js";
+import { textAccountDenialProblem } from "./response-failure.js";
 import { codexModelEffortResolution } from "./model-effort.js";
 import { createCodexImageFacet } from "./images.js";
+import { codexCreditsDepleted } from "./quota.js";
 
 const ENDPOINT = "https://chatgpt.com/backend-api/codex";
 const TURN_FORMAT = "codex.turn.v1";
+
+/** The vendor's Responses credit snapshot requires both flags; balance is optional. */
+function codexResponseCreditsDepleted(headers: Headers): boolean {
+  const readNegativeFlag = (name: string) => {
+    const value = headers.get(name)?.toLowerCase();
+    return value === "false" || value === "0" ? false : undefined;
+  };
+  return codexCreditsDepleted({
+    hasCredits: readNegativeFlag("x-codex-credits-has-credits"),
+    unlimited: readNegativeFlag("x-codex-credits-unlimited"),
+    balance: headers.get("x-codex-credits-balance")?.trim() || null,
+  });
+}
+
 /** Transport state belongs to a caller's live turn, never to assistant history. */
 function prepareTurnContinuation(
   native: ModelNativeContinuation | null | undefined,
@@ -291,7 +307,9 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
           const receivedAt = now();
           const result = emptyModelResult({ ...route, model: null });
           const error = await capture.readRefusal(response);
-          const problem = authenticatedProblem(response, error, auth, receivedAt);
+          const problem =
+            textAccountDenialProblem(response.status, error, response.headers, receivedAt) ??
+            authenticatedProblem(response, error, auth, receivedAt);
           const refusal = contentRefusalProblem(problem, error, refusals);
           if (refusal) {
             result.problem = refusal;
@@ -331,6 +349,8 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
           }
           return withTurnState(capture.finish(result));
         }
+        if (context.onCreditDepletion && codexResponseCreditsDepleted(response.headers))
+          context.onCreditDepletion(new Date(now()).toISOString());
         // Capture before reading the stream. A truncated body still owns this
         // same turn, and an already captured first header wins on later calls.
         const turnState = response.headers.get("x-codex-turn-state");

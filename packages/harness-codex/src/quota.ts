@@ -95,20 +95,25 @@ function parseCodexRateLimits(
 }
 
 /** Notifications update their reported windows only; they do not replace the
- * full inventory or certify another bucket's unknown model applicability. */
+ * full inventory or certify another bucket's unknown model applicability.
+ * An explicit depletion can revoke a bound proof; no event establishes one. */
 export function codexRateLimitEvents(value: unknown, sessionId: string): HarnessEvent[] {
   const response = objectOrNull(value);
   if (!response) return [];
   const ts = nowIso();
   return rateLimitBuckets(response).flatMap(([fallbackId, bucket]) => {
     const id = textOrNull(bucket["limitId"]) ?? fallbackId;
+    const depleted =
+      response["rateLimitsByLimitId"] == null &&
+      codexQuotaRequestKind(id) === "text" &&
+      codexCreditsDepleted(bucket["credits"]);
     const [snapshot] = parseCodexRateLimits(
       { rateLimits: { ...bucket, limitId: id } },
       new Date(ts),
       null,
       true,
     );
-    return (snapshot?.constraints ?? []).map((constraint): HarnessEvent => {
+    const events = (snapshot?.constraints ?? []).map((constraint): HarnessEvent => {
       const event: HarnessEvent = { type: "status", session_id: sessionId, ts };
       // The ordinary Codex bucket is account-wide. A named additional bucket
       // is not a model alias contract; retain its evidence without inventing one.
@@ -133,7 +138,26 @@ export function codexRateLimitEvents(value: unknown, sessionId: string): Harness
       }
       return event;
     });
+    if (depleted) {
+      // Codex sends sparse updates, including an absent window. Preserve only
+      // the typed negative, not money, identity, or a fabricated quota window.
+      const event = (events[0] ??= { type: "status", session_id: sessionId, ts });
+      event.payload = { codex_credits_depleted: true };
+    }
+    return events;
   });
+}
+
+/** Both false flags are evidence even when the provider omits the amount.
+ * An inconsistent or malformed amount does not invalidate a bound proof. */
+export function codexCreditsDepleted(value: unknown): boolean {
+  const credits = objectOrNull(value);
+  const balance = credits?.["balance"];
+  return (
+    credits?.["hasCredits"] === false &&
+    credits["unlimited"] === false &&
+    (balance === null || (typeof balance === "string" && /^(?:0+(?:\.0+)?|\.0+)$/.test(balance)))
+  );
 }
 
 function fullRateLimitBuckets(

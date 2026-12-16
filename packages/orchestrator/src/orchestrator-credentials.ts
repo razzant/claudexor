@@ -13,7 +13,7 @@ import type {
   CredentialUnusableObservation,
   HarnessRunSpec,
   QuotaAbsence,
-  QuotaSnapshot,
+  QuotaAdmissionSnapshot,
 } from "@claudexor/schema";
 import type { loadConfig } from "@claudexor/config";
 import type {
@@ -56,7 +56,7 @@ export function reviewerProfileResolver(
 export interface CredentialResolutionHost {
   config(repoRoot: string): ReturnType<typeof loadConfig>;
   registry(): AdapterRegistry;
-  quotaSnapshots(): readonly QuotaSnapshot[];
+  quotaSnapshots(): readonly QuotaAdmissionSnapshot[];
   quotaAbsences(): readonly QuotaAbsence[];
   credentialUnusable(): readonly CredentialUnusableObservation[];
   recordCredentialUnusable(obs: CredentialUnusableObservation): void;
@@ -64,8 +64,9 @@ export interface CredentialResolutionHost {
   credentialEvidence?(): CredentialEvidenceAuthority | undefined;
   /** #363 cross-run pre-progress refusal memory (absent = nothing remembered). */
   preProgressRefusals(): PreProgressRefusalMemory | undefined;
-  /** The dated positive login owner's probe for run start (absent = physical probe). */
-  runStartProbe?(adapter: HarnessAdapter): ProfileProbe | undefined;
+  /** Run-start login probes through the dated positive owner (INV-135), or a
+   * physical rotation check that can only retire a positive. Absent: physical. */
+  runStartProbe?(adapter: HarnessAdapter, rotation?: true): ProfileProbe | undefined;
   authPreferenceForHarness(
     repoRoot: string,
     harnessId: string,

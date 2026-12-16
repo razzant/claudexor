@@ -13,15 +13,8 @@ import {
   ModelCapabilityLedger,
   QuotaRegistry,
 } from "@claudexor/daemon";
+import { createCodexAdapter, createCodexModelAdapter } from "@claudexor/harness-codex";
 import {
-  createCodexAdapter,
-  createCodexModelAdapter,
-  parseCodexRateLimitsResponse,
-  parseCodexAccountResources,
-} from "@claudexor/harness-codex";
-import {
-  AccountResourceSnapshot,
-  emptyResourceFacet,
   ControlGcReceipt,
   ControlProblem,
   CredentialProfile,
@@ -340,37 +333,6 @@ async function fixture(
 }
 
 describe("production model service composition", () => {
-  it("admits a pinned model call only while that login opts into its fresh credits", async () => {
-    const f = await fixture();
-    const at = new Date();
-    const payload = {
-      rateLimits: {
-        limitId: "codex",
-        primary: { usedPercent: 100, resetsAt: Math.floor(at.getTime() / 1000) + 3600 },
-        credits: { hasCredits: true, balance: "3" },
-      },
-    };
-    f.quota.upsert(parseCodexRateLimitsResponse(payload, at, "a")[0]!);
-    vi.spyOn(f.quota, "readResources").mockReturnValue([
-      AccountResourceSnapshot.parse({
-        spending: emptyResourceFacet(),
-        diagnostics: emptyResourceFacet(),
-        resets: emptyResourceFacet(),
-        ...parseCodexAccountResources(payload, "a", at),
-      }),
-    ]);
-    const run = () => f.run({ mode: "pin", profileId: "a" });
-    expect((await run()).problem?.code).toBe("subscription_window_exhausted");
-    f.cfg.credential_profiles[0]!.allow_credit_spending = true;
-    expect((await run()).dispatch.route?.credentialProfileId).toBe("a");
-    expect((await f.services.routes.modelAccountCatalog("codex")).accounts[0]?.availability).toBe(
-      "available",
-    );
-    f.cfg.credential_profiles[0]!.allow_credit_spending = false;
-    expect((await run()).problem?.code).toBe("subscription_window_exhausted");
-    expect(f.invoke).toHaveBeenCalledTimes(1);
-  });
-
   it("model operations and catalog selection judge each window at the decision (#457)", async () => {
     const f = await fixture();
     f.cfg.harnesses.codex = GlobalConfig.parse({

@@ -32,6 +32,7 @@ import {
 import { candidatesFor } from "./candidates.js";
 import { listArtifacts } from "./artifact-serve-routes.js";
 import { runExecutionRoot } from "./run-execution-root.js";
+import { wireCreditAdmissions } from "./account-credits-read.js";
 
 import {
   effectiveTerminalFacts,
@@ -283,12 +284,17 @@ export function detailFor(
     includeFinalMessages,
     includeEarlierAssistantOutput,
     includeTimelineFacts,
+    includeCreditAdmissions,
   }: {
     retentionProblem?: string | null;
     includeFinalMessages?: boolean | undefined;
     includeEarlierAssistantOutput?: boolean | undefined;
     /** `includeTimelineFacts=true`: harness.event rows keep their typed facts. */
     includeTimelineFacts?: boolean | undefined;
+    /** `includeCreditAdmissions=true`: the reader sent the account-credits
+     * header, so each attempt also reports the credit admissions it actually
+     * selected. Omitted readers keep the released strict shape. */
+    includeCreditAdmissions?: boolean | undefined;
   } = {},
 ): ControlRunDetail {
   // Capture the resume fence before projection. Events arriving during queued
@@ -328,6 +334,12 @@ export function detailFor(
       processing: attempt.processing,
       processingCostBasis: attempt.processing_cost_basis,
       usageCost: attempt.usage_cost,
+      ...(includeCreditAdmissions === true
+        ? (() => {
+            const creditAdmissions = wireCreditAdmissions(attempt.credit_admissions);
+            return creditAdmissions === undefined ? {} : { creditAdmissions };
+          })()
+        : {}),
     })),
     summary: {
       ...summary,

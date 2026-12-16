@@ -125,6 +125,7 @@
                             "subscription_window_exhausted",
                             "credential_pool_exhausted",
                             "input_too_large",
+                            "process_argument_too_large",
                             "raw_context_mandatory_unavailable",
                             "raw_context_exceeds_window",
                             "model_catalog_unavailable",

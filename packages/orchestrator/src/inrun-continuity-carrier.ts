@@ -454,6 +454,11 @@ export async function rotateAttemptProfile(input: {
     quotaSnapshots: deps.quotaSnapshots,
     probeReadyProfiles: () => deps.probeReadyProfiles(runSpec, triedProfiles),
     ...deps.rotationObservations(runSpec, facts.newTransients, facts.refusal),
+    creditAdmission:
+      (runSpec.model_hint ?? null) === deps.route?.quotaAdmission.model
+        ? deps.route?.readAccountCredits
+        : undefined,
+    allowsCreditRotation: (credit) => deps.route?.checkCreditPolicy?.(credit) === undefined,
     triedProfiles,
     ...inRunRotationArgs(facts, forceEligible),
     // This try's own limit (with the window it named) when it saw one.

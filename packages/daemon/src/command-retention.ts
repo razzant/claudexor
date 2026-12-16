@@ -1,3 +1,4 @@
+import { makeOutcomeFacts, needsDecision, type RunOutcomeFacts } from "@claudexor/schema";
 import type { JobRecord } from "./job-record.js";
 
 /** A terminal run that still needs a human decision: its lifecycle SUCCEEDED
@@ -6,8 +7,16 @@ import type { JobRecord } from "./job-record.js";
  * survive age/cap pruning (otherwise the operator loses the run they need to
  * accept-risk / rerun before its evidence is gone). */
 export function isNeedsDecision(record: JobRecord): boolean {
-  const result = record.result as { facts?: { review?: unknown; checks?: unknown } } | null;
+  if (record.state !== "succeeded") return false;
+  // For runtime terminals the command state is bound to the durable outcome;
+  // imported results may have only one review/check field and no lifecycle.
+  const result = record.result as {
+    facts?: Partial<Pick<RunOutcomeFacts, "review" | "checks">>;
+  } | null;
   const facts = result && typeof result === "object" ? result.facts : undefined;
   if (!facts || typeof facts !== "object") return false;
-  return facts.review === "blocked" || facts.checks === "failed";
+  return needsDecision(
+    makeOutcomeFacts(record.state, { review: facts.review, checks: facts.checks }),
+    false,
+  );
 }

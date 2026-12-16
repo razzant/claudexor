@@ -77,6 +77,7 @@ public struct StartRunRequest: Codable, Sendable {
     /// Thread linkage (chat/session-first): a run is a turn inside a thread.
     public var threadId: String?
     public var authPreference: String?
+    public var creditApproval: CreditApproval?
 
     public init(prompt: String, mode: String? = nil, scope: RunScope = .none,
                 execution: RunExecution = RunExecution(), harnesses: [String]? = nil,
@@ -88,7 +89,7 @@ public struct StartRunRequest: Codable, Sendable {
                 web: String? = nil,
                 tests: [TestCommandInvocation]? = nil, protectedPathApprovals: [ProtectedPathApproval]? = nil,
                 attempts: Int? = nil, untilClean: Bool? = nil, swarm: Bool? = nil, create: Bool? = nil,
-                threadId: String? = nil, authPreference: String? = nil) {
+                threadId: String? = nil, authPreference: String? = nil, creditApproval: CreditApproval? = nil) {
         self.prompt = prompt
         self.mode = mode
         self.scope = scope
@@ -115,6 +116,7 @@ public struct StartRunRequest: Codable, Sendable {
         self.create = create
         self.threadId = threadId
         self.authPreference = authPreference
+        self.creditApproval = creditApproval
     }
 }
 

@@ -14,6 +14,21 @@ export const OPS_COMMAND_SPECS_BEFORE_REMOTE = [
     stability: "stable",
   },
   {
+    id: "account-credits",
+    usageArgs:
+      "[list | enable <harness/profile_id> <payer-id> | revoke <harness/profile_id> <payer-id>] [--json]",
+    positionalPatterns: [
+      { min: 0, max: 0 },
+      { prefix: ["list"], min: 1, max: 1 },
+      { prefix: ["enable"], min: 3, max: 3 },
+      { prefix: ["revoke"], min: 3, max: 3 },
+    ],
+    summary: "Show or change purchased-credit permissions for Claudexor CLI and macOS",
+    flags: ["json"],
+    mutability: "ops",
+    stability: "stable",
+  },
+  {
     id: "quota",
     positionalPatterns: [
       { min: 0, max: 0 },
@@ -122,9 +137,10 @@ export const OPS_COMMAND_SPECS_BEFORE_REMOTE = [
       { prefix: ["status"], min: 1, max: 1 },
       { prefix: ["stop"], min: 1, max: 1 },
       { prefix: ["logs"], min: 1, max: 1 },
+      { prefix: ["floor"], min: 1, max: 1 },
       { prefix: ["rotate-token"], min: 1, max: 1 },
     ],
-    usageArgs: "start|status|stop|logs|rotate-token",
+    usageArgs: "start|status|stop|logs|floor|rotate-token",
     summary: "Managed local daemon (claudexord)",
     flags: ["json"],
     mutability: "ops",

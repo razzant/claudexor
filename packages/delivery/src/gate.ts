@@ -10,7 +10,7 @@ import type {
   WorkspaceFilesManifest,
 } from "@claudexor/schema";
 import { parseUnifiedDiff } from "@claudexor/core";
-import { reviewAllowsApply } from "@claudexor/schema";
+import { needsDecision, reviewAllowsApply } from "@claudexor/schema";
 import { pathGuard } from "@claudexor/policy";
 import { sha256 } from "@claudexor/util";
 
@@ -93,21 +93,21 @@ export const EXACT_PATCH_UNAVAILABLE_MESSAGE =
  * decision the daemon will refuse (a not-verified run needs a gate/review, not
  * a risk override). Keyed on the decision facts when present.
  */
-function applyHint(
-  decision: DecisionRecord | null,
-  lifecycle: string | null,
-  /** A files result: its Apply always builds and checks a fresh copy first. */
-  files = false,
-): string {
+function applyHint({ decision, workProduct }: ApplyGateInput): string {
   const facts = decision?.facts ?? null;
-  if (facts) {
+  if (facts?.lifecycle === "failed" && facts.reason === "cost_unverifiable") {
+    return "The run's cost could not be verified against its spending limit. Check any retained output and the provider's usage before starting a new request. Rerunning unchanged won't verify this run's cost and may incur new charges.";
+  }
+  if (facts?.lifecycle === "succeeded") {
+    // A files result's Apply always builds and checks a fresh copy first.
+    const files = workProduct?.kind === "files";
     // D-16 work_state veto (INV-116): the model itself reported the work is not
     // finished — point at supplying the input / re-running, never a review or a
     // risk override (accepting a reviewed blocker is a different axis).
-    if (facts.lifecycle === "succeeded" && facts.work_state?.state === "needs_input") {
+    if (facts.work_state?.state === "needs_input") {
       return "Provide the input the run reported it needs, then re-run.";
     }
-    if (facts.lifecycle === "succeeded" && facts.work_state?.state === "incomplete") {
+    if (facts.work_state?.state === "incomplete") {
       return "Re-run until the run reports the work is complete.";
     }
     // A final check that could not even build or prove its copy (a copy without
@@ -132,7 +132,7 @@ function applyHint(
       decision?.final_verify?.gates_passed !== false
     )
       return "Re-run the task to check it again, or accept the risk for this exact result and apply: Apply rebuilds and rechecks it first.";
-    if (facts.review === "blocked" || facts.checks === "failed") {
+    if (needsDecision(facts, false)) {
       // A blocked run already completed its (verified) review — pointing back at
       // "run a review first" is a dead loop (QA-032B). The real next step is the
       // typed risk override; the fresh final check then runs at apply time.
@@ -146,10 +146,7 @@ function applyHint(
     }
     if (facts.noChanges) return "This run made no changes, so there is nothing to apply.";
   }
-  if (lifecycle && lifecycle !== "succeeded") {
-    return "Re-run until the change finishes successfully.";
-  }
-  return "Re-run until the change finishes successfully.";
+  return "Check the run diagnostics and any retained output.";
 }
 
 /**
@@ -227,7 +224,7 @@ export function validateApplyGate(input: ApplyGateInput): string | null {
   if (input.state && input.state !== "succeeded" && !override) {
     // Plain human message (F5); the machine axes stay on the decision facts /
     // ApplyEligibility.state that callers read alongside this string.
-    return `This change can't be applied yet — the run is still ${input.state}. ${applyHint(input.decision, input.state, input.workProduct?.kind === "files")}`;
+    return `This change can't be applied yet — the run is still ${input.state}. ${applyHint(input)}`;
   }
   if (!input.decision) return "A completed run is required before this change can be applied.";
   // D-16 work_state veto (INV-116): a model-attested needs_input/incomplete
@@ -249,7 +246,7 @@ export function validateApplyGate(input: ApplyGateInput): string | null {
     // Jargon soup rewritten to plain language (F5). The raw axes (lifecycle,
     // review, checks) remain the machine detail on `decision.facts` and the
     // typed `ApplyEligibility` projection — not embedded in this human line.
-    return `This change isn't ready to apply yet. ${applyHint(input.decision, input.state ?? null, input.workProduct?.kind === "files")}`;
+    return `This change isn't ready to apply yet. ${applyHint(input)}`;
   }
   // FinalVerifier consumer (INV-115): a patch that FAILED to apply onto a
   // fresh tree at its own base is factually undeliverable — no operator
@@ -386,13 +383,15 @@ export function deriveApplyEligibility(input: ApplyGateInput): ApplyEligibility 
     ? workVeto
     : !facts
       ? (input.state ?? null)
-      : facts.review === "blocked" || facts.checks === "failed"
-        ? "needs_review"
-        : facts.review === "not_run" || facts.checks === "not_configured"
-          ? "not_verified"
-          : facts.noChanges
-            ? "no_changes"
-            : "ok";
+      : facts.lifecycle !== "succeeded"
+        ? facts.lifecycle
+        : needsDecision(facts, false)
+          ? "needs_review"
+          : facts.review === "not_run" || facts.checks === "not_configured"
+            ? "not_verified"
+            : facts.noChanges
+              ? "no_changes"
+              : "ok";
   if (reason === null) {
     // A hash-bound risk override on a blocked run whose FinalVerifier was
     // skipped by construction is eligible; the fresh final check runs at apply
@@ -408,11 +407,7 @@ export function deriveApplyEligibility(input: ApplyGateInput): ApplyEligibility 
     eligible: false,
     state,
     reason,
-    requiredAction: applyHint(
-      input.decision,
-      input.state ?? null,
-      input.workProduct?.kind === "files",
-    ),
+    requiredAction: applyHint(input),
   };
 }
 

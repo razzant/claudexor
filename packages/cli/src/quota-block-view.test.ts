@@ -32,6 +32,7 @@ function fixture(scope: Partial<QuotaConstraint>) {
     () =>
       ({
         read: () => raw,
+        readAdmission: () => ({ snapshots: raw.snapshots }),
         readResources: () => [],
         readConstraintFreshness: () => ({
           ...raw,

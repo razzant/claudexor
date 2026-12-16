@@ -222,6 +222,50 @@
                     }
                   },
                   "additionalProperties": false
+                },
+                "packageLauncher": {
+                  "type": "object",
+                  "properties": {
+                    "root": {
+                      "type": "string"
+                    },
+                    "script": {
+                      "type": "string"
+                    },
+                    "builds": {
+                      "type": "string"
+                    },
+                    "build": {
+                      "type": "string"
+                    },
+                    "interpreter": {
+                      "type": "string"
+                    },
+                    "entry": {
+                      "type": "string"
+                    },
+                    "env": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      }
+                    },
+                    "defaults": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "root",
+                    "script",
+                    "builds",
+                    "build",
+                    "interpreter",
+                    "entry"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "required": [

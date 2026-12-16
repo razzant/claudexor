@@ -1,4 +1,5 @@
 import type { EventLedger } from "./store-contracts.js";
+import { CODEX_INCLUDED_USAGE, type CodexIncludedUsage } from "./codex-included-usage.js";
 import { RESOURCES_OBSERVED, WINDOW_SUPERSEDED } from "./quota-registry-replay.js";
 import { sha256 } from "@claudexor/util";
 import {
@@ -20,9 +21,11 @@ import {
   ControlQuotaFreshnessResponse,
   QuotaSnapshot as QuotaSnapshotSchema,
   emptyResourceFacet,
+  observedResourceFacet,
   type AccountResourceObservation,
   type AccountResourceTarget,
   type AccountTarget,
+  type HarnessEvent,
   type QuotaAbsence,
   type QuotaSnapshot,
   type QuotaWindowSupersession,
@@ -56,6 +59,15 @@ export function mergeResources(
     const old = result[key];
     if (next.last_attempt_at && old.last_attempt_at && next.last_attempt_at < old.last_attempt_at)
       continue;
+    // An absent facet from a complete bound Codex read, or a read that lost
+    // payer attribution, is not a transport failure preserving old figures.
+    const replaceMissingCodexFacet =
+      update.target.harness === "codex" &&
+      update.target.profile_id !== null &&
+      key !== "diagnostics" &&
+      next.source === "codex_app_server" &&
+      (next.last_error === "payer_unconfirmed" ||
+        next.last_error === "not_reported_for_confirmed_payer");
     if (key === "resets" && update.resets?.value && result.resets.value) {
       const reported = new Set(update.resets.value.map((offer) => offer.id));
       const resolved = new Set(update.resets_resolved_ids ?? []);
@@ -74,7 +86,7 @@ export function mergeResources(
     }
     Object.assign(result, {
       [key]:
-        next.value === null
+        next.value === null && !replaceMissingCodexFacet
           ? {
               ...old,
               last_attempt_at: next.last_attempt_at,
@@ -243,10 +255,43 @@ export function recordAccountResourceObservation(
   resources: Map<string, AccountResourceSnapshot>,
   observation: AccountResourceObservation,
 ): void {
-  const key = resourceKey(observation.target);
-  const snapshot = mergeResources(resources.get(key), observation);
+  writeAccountResourceSnapshot(
+    journal,
+    resources,
+    mergeResources(resources.get(resourceKey(observation.target)), observation),
+  );
+}
+
+export function writeAccountResourceSnapshot(
+  journal: EventLedger,
+  resources: Map<string, AccountResourceSnapshot>,
+  snapshot: AccountResourceSnapshot,
+): void {
   journal.append(RESOURCES_OBSERVED, { version: 1, observation: snapshot });
-  resources.set(key, snapshot);
+  resources.set(resourceKey(snapshot.target), snapshot);
+}
+
+export function recordAccountUsageEvent(
+  journal: EventLedger,
+  resources: Map<string, AccountResourceSnapshot>,
+  harness: string,
+  event: HarnessEvent,
+): boolean {
+  if (
+    !event.account_usage ||
+    !event.credential_profile_id ||
+    event.credential_route !== "vendor_native"
+  )
+    return false;
+  recordAccountResourceObservation(journal, resources, {
+    target: { harness, profile_id: event.credential_profile_id },
+    diagnostics: observedResourceFacet(
+      event.account_usage,
+      "claude_rate_limit_event",
+      new Date(event.ts),
+    ),
+  });
+  return true;
 }
 
 export interface QuotaProjectionState {
@@ -263,10 +308,12 @@ function commitSnapshotBatch(
   updates: readonly QuotaSnapshot[],
   supersessions: readonly QuotaWindowSupersession[],
   observedAtFor: (snapshot: QuotaSnapshot) => ReadonlyMap<string, number> | undefined,
+  includedUsage?: CodexIncludedUsage,
 ): void {
   const records = [
     ...updates.flatMap(quotaSnapshotRecords),
     ...supersessions.map((payload) => ({ type: WINDOW_SUPERSEDED, payload })),
+    ...(includedUsage ? [{ type: CODEX_INCLUDED_USAGE, payload: includedUsage }] : []),
   ];
   if (records.length === 1) journal.append(records[0]!.type, records[0]!.payload);
   else journal.appendBatch(records);
@@ -305,21 +352,26 @@ export function recordQuotaUpsert(
   value: QuotaSnapshot,
   now: Date,
   incomingConstraintObservedAt?: ReadonlyMap<string, number>,
-): void {
+  includedUsageDenied?: (observation: QuotaSnapshot) => boolean,
+  includedUsage?: CodexIncludedUsage,
+): boolean {
   const valueSnapshot = QuotaSnapshotSchema.parse(value);
   const key = snapshotKey(valueSnapshot);
   const cutoff = state.supersededWindows.get(key);
-  if (cutoff && Date.parse(cutoff.observed_at) > Date.parse(valueSnapshot.observed_at)) return;
+  if (cutoff && Date.parse(cutoff.observed_at) > Date.parse(valueSnapshot.observed_at))
+    return false;
   const current = state.snapshots.get(key);
-  if (current && Date.parse(current.observed_at) > Date.parse(valueSnapshot.observed_at)) return;
+  if (current && Date.parse(current.observed_at) > Date.parse(valueSnapshot.observed_at))
+    return false;
   const { snapshot, updates, supersessions, reconciled } = reconcileQuotaSnapshot(
     valueSnapshot,
     [...state.snapshots.values()],
     now,
     state.cooldownObservedAt,
     incomingConstraintObservedAt,
+    includedUsageDenied,
   );
-  if (!reconciled && current && sameQuotaEvidence(current, snapshot)) {
+  if (!reconciled && !includedUsage && current && sameQuotaEvidence(current, snapshot)) {
     applyQuotaSnapshot(
       state.snapshots,
       state.supersededWindows,
@@ -327,11 +379,17 @@ export function recordQuotaUpsert(
       snapshot,
       incomingConstraintObservedAt,
     );
-    return;
+    return true;
   }
-  commitSnapshotBatch(journal, state, updates, supersessions, (update) =>
-    snapshotKey(update) === key ? incomingConstraintObservedAt : undefined,
+  commitSnapshotBatch(
+    journal,
+    state,
+    updates,
+    supersessions,
+    (update) => (snapshotKey(update) === key ? incomingConstraintObservedAt : undefined),
+    includedUsage,
   );
+  return true;
 }
 
 export function removeQuotaSubject(

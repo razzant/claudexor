@@ -39,7 +39,8 @@ extension AppModel {
         let original = remoteTasks[locationID]?.first { $0.id == id || $0.resolvedRunId == id }
         guard original != nil || selectedThreadAuthorizesColdRun(id) else { return false }
         do {
-            let detail = try await requestClient.runDetail(runId: id, includeEarlierAssistantOutput: true)
+            let detail = try await requestClient.runDetail(
+                runId: id, includeEarlierAssistantOutput: true, includeCreditAdmissions: true)
             guard selectedExecutionLocation == locationID,
                   gateway(for: locationID) === requestClient,
                   remoteRunDetailLoadTokens[loadKey] == loadToken

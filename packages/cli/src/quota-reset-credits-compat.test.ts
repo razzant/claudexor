@@ -49,6 +49,7 @@ function producer(count: number | null) {
   };
   const registry = {
     read: () => raw,
+    readAdmission: () => ({ snapshots: raw.snapshots }),
     readConstraintFreshness: () => projected,
     readResources: () => resources,
   };

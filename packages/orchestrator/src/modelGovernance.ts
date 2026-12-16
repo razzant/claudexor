@@ -1,3 +1,5 @@
+import { admitCurrentProfileDispatch, markProfileDispatchStarted } from "./processing-dispatch.js";
+export { admitCurrentProfileDispatch };
 /**
  * STRICT run-preflight model gate (INV-104): every route that resolved an
  * explicit model (per-run map or per-harness settings default) must pass its
@@ -55,7 +57,6 @@
  * dispatch that did not come through run admission: nothing is read or sent. When
  * the model it sends is the instance's own choice, the run says where that came from.
  */
-import { billingKnowledgeForAuthRoute } from "@claudexor/budget";
 import { modelTruthRefusal } from "./model-truth-refusal.js";
 import type { AuthVerification, EffortResolution, PaidFallback } from "@claudexor/schema";
 import type {
@@ -79,7 +80,6 @@ import {
   hasModelInventoryForRoute,
   supportsModelFamilySelectors,
   prepareHarnessProcessing,
-  admitPreparedProcessing,
   observeCredentialExecution,
   withDispatchModelCatalog,
 } from "@claudexor/core";
@@ -98,11 +98,17 @@ import {
   type RawContextPacket,
 } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
-import { pinnedNativeSpawn, withheldCostBasis } from "./auth-route-classification.js";
 import { routeControlsEvent, type RouteControlSource } from "./routeControls.js";
 import { engineModelHandoff } from "./model-handoff.js";
 import { stampObservedModelCatalogMatch, type ModelHandoff } from "./observed-model-telemetry.js";
 import * as familyAccount from "./family-account-admission.js";
+import {
+  admitRunCreditDispatch,
+  selectedRunCredit,
+  type RunCreditReader,
+} from "./run-credit-dispatch.js";
+import type { CreditPolicyCheck } from "./lane-admission.js";
+import type { AttemptTelemetry } from "./attemptTelemetry.js";
 
 export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> {
   adapter: HarnessAdapter;
@@ -139,7 +145,15 @@ export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> 
   authRouteEstimate: "local_session" | "api_key" | null;
   /** Effective account after profile preflight/rotation. Model truth must come
    * from this same identity, never the default credential store. */
-  quotaAdmission: { profile: CredentialProfile | null; pinnedNative?: true; recentTimeout?: true };
+  quotaAdmission: {
+    profile: CredentialProfile | null;
+    model?: string | null;
+    pinnedNative?: true;
+    recentTimeout?: true;
+    credit?: import("@claudexor/schema").CreditAdmission;
+  };
+  readAccountCredits?: RunCreditReader;
+  checkCreditPolicy?: CreditPolicyCheck;
   billingVerificationForProfile?: (profile: CredentialProfile) => Promise<AuthVerification>;
   assertCurrentAskReadiness?: (spec: HarnessRunSpec) => Promise<void>;
   /** This account's quota verdict on a family selector's resolved member (family-account-admission.ts). */
@@ -373,55 +387,6 @@ export async function assertRouteModelsAllowed(
   }
 }
 
-/** Refresh account evidence and admit one send without replacing captured Processing. */
-export async function admitCurrentProfileDispatch(
-  routed: Pick<ModelGovernedRoute, "billingVerificationForProfile" | "paidFallback"> &
-    Partial<Pick<ModelGovernedRoute, "diagnosticGeneration" | "quotaAdmission">> & {
-      singleNativeDispatch?: boolean;
-    },
-  spec: HarnessRunSpec,
-  deferDispatchMarker = false,
-): Promise<void> {
-  if (spec.credential_profile && routed.billingVerificationForProfile) {
-    // The dispatched row can differ from admission after rotation/model fallback.
-    // Default-store readiness and the original row's entitlement never follow it.
-    spec.extra["routeBillingKnowledge"] = billingKnowledgeForAuthRoute({
-      route:
-        spec.credential_profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
-      verification: await routed.billingVerificationForProfile(spec.credential_profile),
-    });
-  }
-  // A withheld $0 Ask (readiness-probe.ts) prices THIS send by its own proof only: a named row by
-  // its fresh verification above, a profileless one by the verified native pin while it still
-  // spawns strictly on that login. Neither preference, history nor a receipt's "included" class
-  // stands for anything else, and preparedCost reprices even a send that carries no receipt.
-  if (routed.diagnosticGeneration === "forbidden") {
-    if (!spec.credential_profile)
-      spec.extra["routeBillingKnowledge"] = pinnedNativeSpawn(routed.quotaAdmission, spec)
-        ? "subscription_entitlement"
-        : "unknown";
-    if (spec.processing_cost_basis)
-      spec.processing_cost_basis = withheldCostBasis(
-        "forbidden",
-        spec.extra["routeBillingKnowledge"] === "subscription_entitlement",
-        spec.processing_cost_basis,
-      );
-  }
-  spec.extra["paidFallback"] = routed.paidFallback;
-  // A readiness-timeout or single-send admission spends its one native send here (agy continuation, #818).
-  if (routed.quotaAdmission?.recentTimeout || routed.singleNativeDispatch)
-    spec.extra["singleNativeDispatch"] = true;
-  else delete spec.extra["singleNativeDispatch"];
-  await admitPreparedProcessing(spec);
-  // A run cancelled during the awaits above is not sent: no physical-send mark.
-  if (!deferDispatchMarker && !abortSignalFromSpec(spec)?.aborted) markProfileDispatchStarted(spec);
-}
-
-function markProfileDispatchStarted(spec: HarnessRunSpec): void {
-  const markStarted = spec.extra["markPhysicalDispatchStarted"];
-  if (typeof markStarted === "function") (markStarted as () => void)();
-}
-
 export { isDispatchRefusal, type DispatchRefusal } from "./dispatch-refusal.js";
 
 /**
@@ -443,6 +408,7 @@ export async function* runModelGovernedRoute(
     rawContext?: (capacity: RawRequestCapacity | null) => Promise<RawContextPacket>;
     fallbackFrom?: string | null | undefined;
     onHandoff?: (handoff: ModelHandoff) => void;
+    telemetry?: AttemptTelemetry;
   } = {},
 ): AsyncIterable<HarnessEvent> {
   const missingModel = missingRouteModel(routed.adapter, spec.model_hint);
@@ -481,7 +447,8 @@ export async function* runModelGovernedRoute(
     catalog = prepared.catalog ?? [];
     spec = { ...spec, processing: prepared.receipt, processing_cost_basis: prepared.costBasis };
   }
-  spec = familyAccount.admitFamilyMember(spec, nativeModel, routed.familyMemberBlock);
+  const credit = selectedRunCredit(spec, routed.quotaAdmission);
+  if (!credit) spec = familyAccount.admitFamilyMember(spec, nativeModel, routed.familyMemberBlock);
   const model = spec.model_hint?.trim();
   const unverified: string[] = [];
   const instanceChoice = routed.adapter.modelRequirement?.instanceChoice;
@@ -529,8 +496,17 @@ export async function* runModelGovernedRoute(
     const capacity = routed.adapter.rawRequestCapacity?.(spec, rows) ?? null;
     spec = { ...spec, raw_context_packet: await dispatch.rawContext(capacity) };
   }
+  const rows =
+    truth?.aliasRows ??
+    (truth?.observation?.status === "listed" ? truth.observation.models : catalog);
   const assertCurrentAsk = routed.assertCurrentAskReadiness;
-  await admitCurrentProfileDispatch(routed, spec, assertCurrentAsk !== undefined);
+  if (credit) {
+    // The credit path validates all independent live quota/credential facts
+    // via the same authority that selects it; ordinary member admission cannot
+    // consume a spent window. Keep the prepared spec's metadata local to this try.
+    spec = { ...spec, extra: { ...spec.extra } };
+    await admitRunCreditDispatch(routed, spec, credit, dispatch.telemetry, rows);
+  } else await admitCurrentProfileDispatch(routed, spec, assertCurrentAsk !== undefined);
   if (spec.processing?.reason === "processing_control_unavailable") {
     yield {
       type: "status",
@@ -578,12 +554,6 @@ export async function* runModelGovernedRoute(
     markProfileDispatchStarted(spec);
   }
   const sent = truth?.observation ? withDispatchModelCatalog(spec, truth.observation) : spec;
-  // A known alias resolves to the same catalog id. Keep vendor-reported labels
-  // out of this determination: only an explicit engine override is a fallback,
-  // and only live rows can prove it (engineModelHandoff).
-  const rows =
-    truth?.aliasRows ??
-    (truth?.observation?.status === "listed" ? truth.observation.models : catalog);
   dispatch.onHandoff?.(engineModelHandoff(dispatch.fallbackFrom, sent, rows, preparedEffort));
   const events = stampObservedModelCatalogMatch(
     routed.adapter.run(sent),

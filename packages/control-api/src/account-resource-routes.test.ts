@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
   QuotaSource,
   withQuotaAvailability,
@@ -8,6 +9,7 @@ import {
 } from "@claudexor/schema";
 import {
   forCredentialProfilesQuotaReader,
+  forProfileReasonReader,
   forQuotaSourceReader,
   handleAccountResourceRoute,
 } from "./account-resource-routes.js";
@@ -307,6 +309,128 @@ describe("resource wire negotiation and direct reset route", () => {
       ).toContainEqual(
         expect.objectContaining({
           name: CONTROL_QUOTA_SOURCES_HEADER,
+          location: "header",
+          enum: ["1"],
+        }),
+      );
+    }
+  });
+});
+
+describe("typed vendor reason negotiation (#793)", () => {
+  const profile = {
+    profile_id: "work",
+    harness_id: "agy",
+    display_name: "Work",
+    credential_kind: "config_dir_login",
+    isolation_locator: "/fixture/profiles/agy-work",
+    secret_ref: null,
+    enabled: true,
+    created_at: null,
+  };
+  const status = {
+    profile_id: "work",
+    harness_id: "agy",
+    availability: "available",
+    verification: "failed",
+    verification_source: "vendor",
+    verification_reason: "unsupported_location",
+    detail: "Fixture vendor sentence.",
+    last_verified_at: null,
+  };
+  const { verification_reason: _reason, ...legacyStatus } = status;
+
+  it("keeps the exact earlier status shape for readers that did not opt in", () => {
+    const listing = { profiles: [{ profile, status, identity: null }], harnessAccounts: [] };
+    const older = forProfileReasonReader(listing, false) as typeof listing;
+    expect(older.profiles[0]?.status).toEqual(legacyStatus);
+    expect(Object.keys(older.profiles[0]!)).toEqual(["profile", "status", "identity"]);
+    expect(forProfileReasonReader(listing, true)).toBe(listing);
+    expect(forProfileReasonReader({ profile, status }, false)).toEqual({
+      profile,
+      status: legacyStatus,
+    });
+    const passed = { profile, status: legacyStatus };
+    expect(forProfileReasonReader(passed, false)).toBe(passed);
+  });
+
+  it("serves every listing variant and receipt per reader, varying on the header", async () => {
+    const listing = { profiles: [{ profile, status, identity: null }], harnessAccounts: [] };
+    const git = {
+      status: "available",
+      version: "git version test",
+      detail: null,
+      remediation: null,
+    };
+    const server = new DaemonControlApiServer({
+      token: "fixture",
+      daemon: {} as unknown as DaemonFacadeClient,
+      services: {
+        credentialProfiles: async (input) =>
+          input?.snapshot
+            ? {
+                ...listing,
+                accountPools: [],
+                harnesses: [],
+                git,
+                quota: input.view === "resources" ? { ...raw, resources: [] } : raw,
+                quotaEventCursor: "fixture-cursor",
+              }
+            : { ...listing, accountPools: [] },
+        createCredentialProfile: async () => ({ profile, status }),
+        updateCredentialProfile: async () => ({ profile, status }),
+      },
+    });
+    servers.push(server);
+    const { host, port } = await server.start();
+    // A reader without the reasons opt-in still sends another opt-in header.
+    const call = async (method: string, path: string, optIn: boolean, body?: unknown) => {
+      const response = await fetch(`http://${host}:${port}/v2${path}`, {
+        method,
+        headers: {
+          Authorization: "Bearer fixture",
+          "X-Claudexor-Protocol-Major": "3",
+          "Content-Type": "application/json",
+          ...(method === "POST" ? { "Idempotency-Key": `fixture-${optIn}` } : {}),
+          [optIn ? CONTROL_PROFILE_REASONS_HEADER : CONTROL_QUOTA_SOURCES_HEADER]: "1",
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      expect(response.status).toBe(200);
+      const vary = method === "GET" ? `${CONTROL_QUOTA_SOURCES_HEADER}, ` : "";
+      expect(response.headers.get("vary")).toBe(`${vary}${CONTROL_PROFILE_REASONS_HEADER}`);
+      return (await response.json()) as { status?: unknown; profiles?: { status: unknown }[] };
+    };
+    for (const optIn of [false, true]) {
+      const expected = optIn ? status : legacyStatus;
+      for (const query of ["", "?snapshot=true", "?snapshot=true&view=resources"])
+        expect((await call("GET", `/credential-profiles${query}`, optIn)).profiles).toEqual([
+          { profile, status: expected, identity: null },
+        ]);
+      const created = await call("POST", "/credential-profiles", optIn, {
+        harnessId: "agy",
+        profileId: "work",
+      });
+      expect(created.status).toEqual(expected);
+      const updated = await call("PATCH", "/credential-profiles/agy/work", optIn, {
+        enabled: true,
+      });
+      expect(updated.status).toEqual(expected);
+    }
+  });
+
+  it("advertises the opt-in header on every operation that returns a profile status", () => {
+    for (const [method, path] of [
+      ["GET", "/v2/credential-profiles"],
+      ["POST", "/v2/credential-profiles"],
+      ["PATCH", "/v2/credential-profiles/:harness/:profileId"],
+    ] as const) {
+      expect(
+        OPERATION_CATALOG.operations.find((o) => o.method === method && o.path === path)
+          ?.parameters,
+      ).toContainEqual(
+        expect.objectContaining({
+          name: CONTROL_PROFILE_REASONS_HEADER,
           location: "header",
           enum: ["1"],
         }),

@@ -217,8 +217,8 @@ extension AppModel {
             return "Run Again requires an explicit access choice."
         }
         do {
-            let result = try await requestClient.startRunAgain(
-                request: draft.request, prompt: prompt, access: access?.wire)
+            let result = try await sendNewRunAgain(draft.request, prompt: prompt, access: access?.wire,
+                                                   using: requestClient, at: locationID)
             guard isCurrentGateway(requestClient, at: locationID) else {
                 threadStatus =
                     "Run Again was accepted, but the engine connection changed before it could be refreshed."

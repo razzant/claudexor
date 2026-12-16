@@ -25,7 +25,20 @@ const limitReasons: Record<string, string> = {
   workspace_owner_usage_limit_reached: "Workspace owner spending limit reached",
   workspace_member_usage_limit_reached: "Workspace member spending limit reached",
 };
+
+export function codexWorkspaceUsageLimit(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    value !== "rate_limit_reached" &&
+    Object.hasOwn(limitReasons, value)
+  );
+}
+
 function diagnostic(key: string, value: unknown) {
+  if (value !== null && key === "spendControlReached" && typeof value !== "boolean")
+    return { code: "spend_control_invalid", detail: "Invalid spending-limit state" };
+  if (value !== null && key === "rateLimitReachedType" && typeof value !== "string")
+    return { code: "rate_limit_reason_invalid", detail: "Invalid rate-limit reason" };
   const detail =
     key === "spendControlReached"
       ? value === true
@@ -35,12 +48,14 @@ function diagnostic(key: string, value: unknown) {
           : "Spending-limit state not reported"
       : key === "ordinaryUsageAllowed"
         ? value === true
-          ? "Subscription usage allowed"
+          ? "Included subscription usage allowed"
           : value === false
-            ? "Subscription usage unavailable"
-            : "Subscription usage permission not reported"
+            ? "Included subscription usage denied"
+            : "Included subscription usage permission not confirmed"
         : typeof value === "string"
-          ? (limitReasons[value] ?? `Rate-limit reason: ${value.replaceAll("_", " ")}`)
+          ? Object.hasOwn(limitReasons, value)
+            ? limitReasons[value]!
+            : `Rate-limit reason: ${value.replaceAll("_", " ")}`
           : "No rate-limit reason reported";
   return {
     code:
@@ -60,6 +75,7 @@ export function parseCodexAccountResources(
   value: unknown,
   profileId: string,
   at: Date,
+  verifiedOrdinaryUsage?: boolean | null,
 ): AccountResourceObservation {
   const root = obj(value) ?? {};
   const byId = obj(root["rateLimitsByLimitId"]);
@@ -102,11 +118,20 @@ export function parseCodexAccountResources(
         resets_at: time(limit["resetsAt"]),
         reason: bool(bucket["spendControlReached"]) === true ? "Spending limit reached" : null,
       });
-    for (const key of ["spendControlReached", "ordinaryUsageAllowed", "rateLimitReachedType"]) {
+    for (const key of ["spendControlReached", "rateLimitReachedType"]) {
       const value = bucket[key];
       if (key in bucket) diagnostics.push(diagnostic(key, value));
     }
   }
+  if ("ordinaryUsageAllowed" in root)
+    diagnostics.push(
+      diagnostic(
+        "ordinaryUsageAllowed",
+        verifiedOrdinaryUsage === undefined
+          ? bool(root["ordinaryUsageAllowed"])
+          : verifiedOrdinaryUsage,
+      ),
+    );
   const facet = <T>(value: T) => observedResourceFacet(value, "codex_app_server", at);
   if (balances.length) result.balances = facet(balances);
   if (spending.length) result.spending = facet(spending);

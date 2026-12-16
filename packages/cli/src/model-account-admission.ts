@@ -1,4 +1,5 @@
 import {
+  credentialProfilePolicyState,
   observeHarnessProgram,
   type AdapterRegistry,
   type ModelAdapter,
@@ -9,6 +10,7 @@ import {
   probeCredentialProfileStatus,
   profileStatusAdmits,
   resolveAccountForRun,
+  type AccountPoolCause,
   resolveCredentialProfile,
   composeCredentialProfileEvidence,
   applicableCredentialUnusable,
@@ -17,18 +19,31 @@ import {
 } from "@claudexor/orchestrator";
 import {
   GlobalConfig,
+  type ControlProblem,
+  type CreditAdmission,
   type CredentialProfile,
   type CredentialUnusableObservation,
   type ModelAccountChoice,
+  type ModelRoutingEvidence,
   type QuotaRequestKind,
   type QuotaSnapshot,
 } from "@claudexor/schema";
+import { errorCode } from "@claudexor/util";
+import { boundPreferredProfileId, resolveWithBoundFallback } from "./model-clean-sibling.js";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
-import { modelError, modelRefusal } from "./model-service-refusals.js";
+import type { Dependencies, ModelSource } from "./model-service-dependencies.js";
+import {
+  modelError,
+  modelRefusal,
+  poolExhausted,
+  refusalProblem,
+} from "./model-service-refusals.js";
+
+type AccountResolutionContext = Parameters<typeof resolveAccountForRun>[0];
 
 /** Pin/pool readiness only. Mutable decision facts are re-read after awaits;
  * this consumes raw observations, never account display projections. */
-export async function admitModelAccount(args: {
+async function admitModelAccount(args: {
   source: { credentialHarness: string; adapter: Pick<ModelAdapter, "id"> };
   account: ModelAccountChoice;
   model: string | null;
@@ -145,7 +160,9 @@ function credentialRefusal(
  * as admission refuses every account), an unknown or disabled row, a revoked or
  * unusable credential, then live usage against the admission-time headroom policy.
  * Marks only reorder; selection reads them live. No probe or vendor read. */
-export async function liveAccountRefusal(args: {
+export type ModelAccountJudgement = { refusal: Error | null; creditAdmission?: CreditAdmission };
+
+async function liveAccountRefusal(args: {
   sourceId: string;
   harnessId: string;
   profileId: string;
@@ -155,17 +172,22 @@ export async function liveAccountRefusal(args: {
   policy: GlobalConfig["harnesses"][string]["profile_policy"];
   quota: VendorQuotaObservations & { snapshots: readonly QuotaSnapshot[] };
   unusable: readonly CredentialUnusableObservation[];
-}): Promise<Error | null> {
+  /** The request's credit view of this account; absent keeps the ordinary refusal. */
+  creditAdmission?: AccountResolutionContext["creditAdmission"];
+  observations?: AccountResolutionContext["observations"];
+  fingerprints?: AccountResolutionContext["fingerprints"];
+}): Promise<ModelAccountJudgement> {
   const { harnessId, model, quota, unusable } = args;
   if (args.config.harnesses[harnessId]?.enabled === false) throw sourceDisabled();
   let row: CredentialProfile;
   try {
     row = pinnedRow(args.config, harnessId, args.profileId);
   } catch (error) {
-    return error as Error;
+    return { refusal: error as Error };
   }
   const refusal = credentialRefusal(args.sourceId, row, quota, unusable, model);
-  if (refusal) return refusal;
+  if (refusal) return { refusal };
+  let creditAdmission: CreditAdmission | undefined;
   try {
     await resolveAccountForRun({
       harnessId,
@@ -183,13 +205,178 @@ export async function liveAccountRefusal(args: {
       defaultRoute: null,
       nativeCredentialsDisabled: true,
       authPreference: "subscription",
+      creditAdmission: args.creditAdmission,
+      observations: args.observations,
+      fingerprints: args.fingerprints,
+      onCreditSelected: (admission) => {
+        creditAdmission = admission;
+      },
       notePoolApiKeyRoute: () => {},
       emit: () => {},
     });
-    return null;
+    return { refusal: null, creditAdmission };
   } catch (error) {
     // The strict pin's own typed quota refusal, exactly as a repeat throws it.
-    if (error instanceof Error && "problem" in error) return error;
+    if (error instanceof Error && "problem" in error) return { refusal: error };
     throw error;
   }
+}
+
+/** Credential admission for raw model catalogs, text and images. The shared
+ * resolver owns pool and pin policy; this layer narrows it to managed logins. */
+export function createModelAccountAdmission(args: {
+  deps: Pick<Dependencies, "quota" | "observations" | "unusable" | "lastService">;
+  capabilities: NonNullable<Dependencies["capabilities"]>;
+  config: () => GlobalConfig;
+  registry: AdapterRegistry;
+  readiness: ModelLoginReadiness;
+}) {
+  const { deps, capabilities, config, registry, readiness } = args;
+  const { observations, unusable } = deps;
+  const quotaEvidence = () => ({ ...deps.quota().read(), honored: unusable.honored() });
+  // Selection judges each window at the decision, exactly like run admission (#457).
+  const admissionEvidence = () => ({ ...quotaEvidence(), ...deps.quota().readAdmission() });
+  const admitAccount = (
+    source: ModelSource,
+    account: ModelAccountChoice,
+    model: string | null,
+    signal: AbortSignal,
+  ) =>
+    admitModelAccount({
+      source,
+      account,
+      model,
+      signal,
+      config,
+      registry,
+      readiness,
+      quotaEvidence,
+      unusable,
+    });
+  const recheck = (
+    admitted: Awaited<ReturnType<typeof admitAccount>>,
+    model: string | null,
+    requestKind: QuotaRequestKind,
+    profileId: string,
+    creditAdmission?: AccountResolutionContext["creditAdmission"],
+    quota = admissionEvidence(),
+  ) =>
+    liveAccountRefusal({
+      ...admitted,
+      profileId,
+      model,
+      requestKind,
+      config: config(),
+      quota,
+      unusable: unusable.live(),
+      creditAdmission,
+      ...(creditAdmission
+        ? {
+            observations: observations.live(),
+            fingerprints: observations.fingerprintsFor(admitted.harnessId),
+          }
+        : {}),
+    });
+  const pickAccount = async (input: {
+    account: ModelAccountChoice;
+    model: string | null;
+    admitted: Awaited<ReturnType<typeof admitAccount>>;
+    excluded: Set<string>;
+    catalogRefusals: Map<string, ControlProblem>;
+    requestKind: QuotaRequestKind;
+    poolEvents?: ModelRoutingEvidence["poolEvents"];
+    admissionCauses?: Set<AccountPoolCause>;
+    creditAdmission?: AccountResolutionContext["creditAdmission"];
+  }): Promise<CredentialProfile> => {
+    const { account, model, admitted, excluded, catalogRefusals, requestKind, creditAdmission } =
+      input;
+    const { sourceId, harnessId, policy, profiles, probe, pinnedProfile } = admitted;
+    for (;;) {
+      const currentQuota = admissionEvidence();
+      const obsRows = observations.live();
+      const fingerprints = observations.fingerprintsFor(harnessId);
+      const boundId = boundPreferredProfileId({
+        account,
+        harnessId,
+        model,
+        capabilities,
+        observations: obsRows,
+        fingerprints,
+      });
+      let profile: CredentialProfile | null;
+      try {
+        profile = await resolveWithBoundFallback({
+          account,
+          boundId,
+          excluded,
+          signal: admitted.signal,
+          isPoolExhausted: (error) => errorCode(error) === "credential_pool_exhausted",
+          run: (boundProfileId) =>
+            resolveAccountForRun({
+              harnessId,
+              registry: profiles,
+              policy,
+              profileCardinality: credentialProfilePolicyState({
+                adapter: registry.get(harnessId),
+                registry: profiles,
+              }),
+              snapshots: currentQuota.snapshots,
+              requestKind,
+              quota: currentQuota,
+              unusable: unusable.live(),
+              observations: obsRows,
+              fingerprints,
+              lastService: deps.lastService,
+              probe,
+              pinnedProfile,
+              boundProfileId,
+              threadId: null,
+              model,
+              excludedProfileIds: excluded,
+              defaultRoute: null,
+              // No unregistered/default login or API-key route for raw models.
+              nativeCredentialsDisabled: true,
+              authPreference: "subscription",
+              creditAdmission,
+              notePoolApiKeyRoute: () => {},
+              noteKnownPoolCause: (cause) => void input.admissionCauses?.add(cause),
+              emit: (type, payload) => void input.poolEvents?.push({ type, payload }),
+            }),
+        });
+      } catch (error) {
+        admitted.signal.throwIfAborted();
+        if (errorCode(error) !== "credential_pool_exhausted") throw error;
+        // A live block outranks an earlier refusal of this selection.
+        const causes = new Map(catalogRefusals);
+        for (const [id, refusal] of causes) {
+          const { refusal: live } = await recheck(
+            admitted,
+            model,
+            requestKind,
+            id,
+            creditAdmission,
+            currentQuota,
+          );
+          causes.set(id, live ? refusalProblem(live) : refusal);
+        }
+        throw poolExhausted(sourceId, error, causes);
+      }
+      if (!profile)
+        throw modelError("model_account_unavailable", "Connect a managed account for model calls");
+      // A pin is checked against live facts after reading its catalog. An
+      // unpinned pick used a snapshot from before its login probes as well.
+      if (pinnedProfile) return profile;
+      const { refusal } = await recheck(
+        admitted,
+        model,
+        requestKind,
+        profile.profile_id,
+        creditAdmission,
+      );
+      if (!refusal) return profile;
+      catalogRefusals.set(profile.profile_id, refusalProblem(refusal));
+      excluded.add(profile.profile_id);
+    }
+  };
+  return { admitAccount, recheck, pickAccount, quotaEvidence, admissionEvidence };
 }

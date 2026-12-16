@@ -69,6 +69,119 @@ function ctx(overrides: Partial<AccountResolutionContext> = {}): AccountResoluti
   };
 }
 
+describe("account credits are an explicit, last same-model native tier", () => {
+  const native = (id: string) => profileRow({ profile_id: id, harness_id: "codex" });
+  const a = native("a");
+  const b = native("b");
+  const spent = (id: string, constraint: Partial<QuotaConstraint> = {}): QuotaSnapshot => ({
+    subject: {
+      harness: "codex",
+      credential_route: "vendor_native",
+      plan_label: null,
+      subject_id: id,
+    },
+    source: "codex_app_server",
+    freshness: "fresh",
+    observed_at: new Date().toISOString(),
+    constraints: [
+      {
+        id: "codex:primary",
+        label: "Included",
+        used_ratio: 1,
+        window_seconds: 3600,
+        resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+        cooldown_until: null,
+        applies_to_request_kinds: ["text", "image"],
+        ...constraint,
+      },
+    ],
+  });
+  const testContext = (snapshots = [spent("a")]) => {
+    const onCreditSelected = vi.fn();
+    const creditAdmission = vi.fn((profile: CredentialProfile) => ({
+      client: "test",
+      profileId: profile.profile_id,
+      payerId: `payer-${profile.profile_id}`,
+      harnessId: "codex",
+    }));
+    return ctx({
+      harnessId: "codex",
+      registry: [a, b],
+      snapshots,
+      quota: { snapshots, absences: [] },
+      model: "m1",
+      policy: { limit_action: "auto", rotation_eligible: [], headroom_threshold: 1 },
+      boundProfileId: "a",
+      creditAdmission,
+      onCreditSelected,
+    });
+  };
+
+  it("exhausted bound payer yields to an ordinary sibling, even when marked and without a quota read", async () => {
+    const c = testContext();
+    c.refusals = [
+      {
+        harness_id: "codex",
+        profile_id: "b",
+        requested_model: "m1",
+        observed_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ];
+    expect(await resolveAccountForRun(c)).toBe(b);
+    expect(c.creditAdmission).not.toHaveBeenCalled();
+    expect(c.onCreditSelected).not.toHaveBeenCalled();
+    expect(c.events).toContainEqual(expect.objectContaining({ type: "route.account.lane_switch" }));
+  });
+
+  it("keeps the winning paid bound payer and records exhaustion without inventing headroom", async () => {
+    const c = testContext([spent("a"), spent("b")]);
+    expect(await resolveAccountForRun(c)).toBe(a);
+    expect(c.onCreditSelected).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ profileId: "a" }),
+    );
+    expect(c.events).toContainEqual({
+      type: "route.account.pool_selected",
+      payload: { harness_id: "codex", profile_id: "a", quota: "exhausted" },
+    });
+    expect(c.snapshots[0]?.constraints[0]?.used_ratio).toBe(1);
+  });
+
+  it("a strict paid pin never rotates, and old or image callers cannot lift its refusal", async () => {
+    const c = testContext();
+    c.pinnedProfile = a;
+    expect(await resolveAccountForRun(c)).toBe(a);
+    expect(c.onCreditSelected).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ profileId: "a" }),
+    );
+    await expect(resolveAccountForRun({ ...c, requestKind: "image" })).rejects.toMatchObject({
+      code: "subscription_window_exhausted",
+    });
+    await expect(resolveAccountForRun({ ...c, creditAdmission: undefined })).rejects.toMatchObject({
+      code: "subscription_window_exhausted",
+    });
+    expect(c.onCreditSelected).toHaveBeenCalledTimes(1);
+  });
+
+  it("never promotes an owner reserve or live provider cooldown to a credit selection", async () => {
+    const c = testContext([
+      spent("a", { used_ratio: null, cooldown_until: new Date(Date.now() + 60_000).toISOString() }),
+    ]);
+    c.pinnedProfile = a;
+    await expect(resolveAccountForRun(c)).rejects.toMatchObject({
+      quotaRefusal: { basis: "provider_cooldown" },
+    });
+    const reserve = testContext([spent("a", { used_ratio: 0.9 })]);
+    reserve.pinnedProfile = a;
+    reserve.policy.headroom_threshold = 0.85;
+    await expect(resolveAccountForRun(reserve)).rejects.toMatchObject({
+      quotaRefusal: { basis: "owner_reserve" },
+    });
+    expect(c.creditAdmission).not.toHaveBeenCalled();
+    expect(reserve.creditAdmission).not.toHaveBeenCalled();
+  });
+});
+
 describe("resolveAccountForRun pool terminal evidence (#558)", () => {
   const LATER = "2099-06-01T00:00:00.000Z";
   const FUTURE = "2099-01-01T00:05:00.000Z";

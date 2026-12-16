@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
+  AccountCreditClient,
+  ControlAccountCreditsResponse,
+  ControlAccountCreditsUpdateRequest,
   ControlAccountResourcesResponse,
   ControlAccountRoutingEvidenceResponse,
   ControlQuotaFreshnessResponse,
@@ -18,7 +22,12 @@ import type { OperationDraft } from "./operation-draft.js";
 import { quotaReadViewQuery, resourceViewQuery } from "./catalog-query.js";
 import { assertOnlyQueryParams, optionalBooleanQuery, singleQuery } from "./query.js";
 import { requiredIdempotencyKey } from "./run-start.js";
-import { queryParam, QUOTA_READ_PARAMETERS, QUOTA_SOURCES_HEADER } from "./operation-parameters.js";
+import {
+  PROFILE_REASONS_HEADER,
+  queryParam,
+  QUOTA_READ_PARAMETERS,
+  QUOTA_SOURCES_HEADER,
+} from "./operation-parameters.js";
 
 /** Whether the caller opted into post-6.6.4 `QuotaSource` names (`agy_rate_limit`). */
 export function wantsQuotaSources(req: IncomingMessage): boolean {
@@ -63,6 +72,35 @@ export function forCredentialProfilesQuotaReader(parsed: unknown, optIn: boolean
   };
 }
 
+/** Strict earlier readers keep the exact status shape: without the opt-in, the
+ * reason leaves the `status` of a create or update receipt and of every
+ * listing, snapshot or resources row. The verdict, source and detail stay. */
+export function forProfileReasonReader(parsed: unknown, optIn: boolean): unknown {
+  const legacy = (row: unknown): unknown => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return row;
+    const status = (row as Record<string, unknown>)["status"];
+    if (!status || typeof status !== "object" || !("verification_reason" in status)) return row;
+    const { verification_reason: _reason, ...kept } = status as Record<string, unknown>;
+    return { ...row, status: kept };
+  };
+  if (optIn || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return parsed;
+  const record = legacy(parsed) as Record<string, unknown>;
+  const profiles = record["profiles"];
+  return Array.isArray(profiles) ? { ...record, profiles: profiles.map(legacy) } : record;
+}
+
+/** A credential-profile response's view for this request's reader (#793),
+ * varying on the reasons opt-in after the given request headers. */
+export function profileReasonsView(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ...vary: string[]
+): (parsed: unknown) => unknown {
+  res.setHeader("Vary", [...vary, CONTROL_PROFILE_REASONS_HEADER].join(", "));
+  const optIn = req.headers[CONTROL_PROFILE_REASONS_HEADER] === "1";
+  return (parsed) => forProfileReasonReader(parsed, optIn);
+}
+
 function forAccountResetQuotaReader(
   parsed: ControlAccountResetResponse,
   optIn: boolean,
@@ -77,6 +115,16 @@ export interface AccountRoutingEvidenceInclude {
   capabilities?: boolean;
   credentialUnusable?: boolean;
   observations?: boolean;
+}
+
+export interface AccountCreditRouteServices {
+  accountCredits?: (input: {
+    client: string;
+    model?: string;
+  }) => Promise<ControlAccountCreditsResponse>;
+  updateAccountCredits?: (
+    input: ControlAccountCreditsUpdateRequest,
+  ) => Promise<ControlAccountCreditsResponse>;
 }
 
 /** Selectors a resources route hands its service beside the request body. */
@@ -112,6 +160,34 @@ const readParameters = [
   QUOTA_SOURCES_HEADER,
 ];
 export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
+  {
+    method: "GET",
+    path: "/v2/account-credits",
+    mutability: "read_only",
+    requestSchema: null,
+    responseSchema: "ControlAccountCreditsResponse",
+    responseKind: "json",
+    parameters: [
+      queryParam({
+        name: "client",
+        required: true,
+        description:
+          "Consent namespace for this application: 1–64 lowercase letters, numbers, hyphens or underscores, beginning with a letter or number.",
+      }),
+      queryParam({
+        name: "model",
+        description: "Optional exact text model for credit eligibility.",
+      }),
+    ],
+  },
+  {
+    method: "PATCH",
+    path: "/v2/account-credits",
+    mutability: "mutating",
+    requestSchema: "ControlAccountCreditsUpdateRequest",
+    responseSchema: "ControlAccountCreditsResponse",
+    responseKind: "json",
+  },
   {
     method: "GET",
     path: "/v2/accounts/routing-evidence",
@@ -162,6 +238,7 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
       }),
       INCLUDE_API_KEYS_PARAMETER,
       QUOTA_SOURCES_HEADER,
+      PROFILE_REASONS_HEADER,
     ],
   },
   {
@@ -209,7 +286,8 @@ interface Context {
   services?: Pick<
     NonNullable<DaemonControlApiOptions["services"]>,
     "accountRoutingEvidence" | "quota" | "refreshQuota" | "createAccountReset" | "accountReset"
-  >;
+  > &
+    AccountCreditRouteServices;
   readBody: (req: IncomingMessage) => Promise<unknown>;
   json: (res: ServerResponse, status: number, body: unknown) => void;
   requestError: (res: ServerResponse, error: unknown) => void;
@@ -230,6 +308,23 @@ export async function handleAccountResourceRoute(
   res: ServerResponse,
 ): Promise<boolean> {
   try {
+    if (method === "GET" && path === "/account-credits") {
+      assertOnlyQueryParams(url, ["client", "model"]);
+      const client = AccountCreditClient.parse(singleQuery(url, "client"));
+      const model = singleQuery(url, "model");
+      if (model !== undefined && !model.trim())
+        throw new Error("Account-credit model must not be blank");
+      const payload = await required(ctx.services?.accountCredits)({ client, model });
+      ctx.json(res, 200, ControlAccountCreditsResponse.parse(payload));
+      return true;
+    }
+    if (method === "PATCH" && path === "/account-credits") {
+      assertOnlyQueryParams(url, []);
+      const input = ControlAccountCreditsUpdateRequest.parse(await ctx.readBody(req));
+      const payload = await required(ctx.services?.updateAccountCredits)(input);
+      ctx.json(res, 200, ControlAccountCreditsResponse.parse(payload));
+      return true;
+    }
     if (method === "GET" && path === "/accounts/routing-evidence") {
       assertOnlyQueryParams(url, [
         "includeCapabilities",

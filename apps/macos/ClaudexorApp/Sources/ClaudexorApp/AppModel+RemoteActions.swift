@@ -4,13 +4,34 @@ import Foundation
 struct RemoteNativeLoginReadiness: Equatable {
     let nativeSessionVerified: Bool
     let harnessRoutable: Bool
+    /// The refreshed account's own #793 refusal where it is (signed in, not
+    /// served there); nil for any other status and on the harness-level path.
+    var refusal: Refusal? = nil
 
-    static func profile(_ entry: CredentialProfileEntry) -> Self {
+    /// The Accounts row's words for it and the vendor's sentence.
+    struct Refusal: Equatable {
+        let summary: String
+        let sentence: String?
+
+        /// Beside a finished job, the sentence once: a job message that already
+        /// carries it keeps it, and this line names only the refusal.
+        func line(beside message: String) -> String {
+            guard let sentence, !sentence.isEmpty, !message.contains(sentence) else { return summary }
+            return "\(summary). \(sentence)"
+        }
+    }
+
+    static func profile(_ entry: CredentialProfileEntry, place: String = "in this location") -> Self {
         let available = entry.status.availability == "available"
         let verified = available && entry.status.verification == "passed"
         return Self(
             nativeSessionVerified: verified,
-            harnessRoutable: entry.profile.enabled && verified)
+            harnessRoutable: entry.profile.enabled && verified,
+            refusal: entry.status.isUnsupportedLocation
+                ? Refusal(
+                    summary: AccountsPresentation.refusalSummary(last: false, place: place),
+                    sentence: entry.status.detail)
+                : nil)
     }
 }
 
@@ -381,7 +402,10 @@ extension AppModel {
             if let actionLease {
                 guard remoteActionIsCurrent(actionLease, client: client) else { return nil }
             }
-            let readiness = RemoteNativeLoginReadiness.profile(entry)
+            // Named by the connection, as the Accounts row names it (#793).
+            let host = remoteConnections.first { $0.id == connectionID }?.displayName
+            let readiness = RemoteNativeLoginReadiness.profile(
+                entry, place: "through \(host ?? "the remote host")")
             remoteConnectionMessages[connectionID] =
                 readiness.nativeSessionVerified && readiness.harnessRoutable
                 ? "\(label) account is signed in and ready."

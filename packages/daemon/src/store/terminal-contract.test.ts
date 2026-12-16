@@ -1,5 +1,5 @@
 import { readEventReplayBatch } from "../../../control-api/src/event-replay-batch.js";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
@@ -25,6 +25,7 @@ import { SqlCommandStore } from "./commands.js";
 import { SqlCommandPruner } from "./command-prune.js";
 import { SqlEventLedger } from "./event-store.js";
 import { writeExternalFile } from "./external-files.js";
+import { setGlobalGenerationInTx } from "./generations.js";
 import { Obligations } from "./obligations.js";
 import { createPartition, currentGeneration } from "./partitions.js";
 import { SqlRunEventStore, storedTerminal } from "./run-events.js";
@@ -34,6 +35,8 @@ import { settleJobError } from "../job-settlement.js";
 import { applyTerminalInTx } from "./run-events.js";
 import { applyCommandInTx, commandRow, prepareCommandRow } from "./command-rows.js";
 import { runMutation } from "./mutation.js";
+import { readThreadClosure, readThreadClosureDocument } from "./thread-closure.js";
+import { SqlThreadStore } from "./threads.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
 const syncSpies = vi.hoisted(() => ({ fsyncSync: vi.fn(), fdatasyncSync: vi.fn() }));
@@ -143,7 +146,7 @@ async function runtime(root: string, io: ConstructorParameters<typeof SqlTermina
   });
   return { store, generation, blobs, obligations, files, commands };
 }
-async function fixture() {
+async function fixture(bindThread = false) {
   const root = mkdtempSync(join(tmpdir(), "cx-sql-terminal-"));
   removals.push(() => rmSync(root, { recursive: true, force: true }));
   const runDir = join(root, "run");
@@ -162,13 +165,23 @@ async function fixture() {
       appendLine(path, line);
     },
   });
+  if (bindThread) runMutation(f.store, (tx) => setGlobalGenerationInTx(tx, f.generation.pid));
+  const threads = new SqlThreadStore(f.store, f.blobs, f.generation, f.obligations);
+  const thread = bindThread ? threads.createThread({ mode: "agent", repoRoot: root }) : null;
+  const turn = thread ? threads.createTurn(thread.id, "fixture") : null;
   f.commands.accept({
     id: "job",
-    params: { mode: "agent", prompt: "fixture" },
+    params: {
+      mode: "agent",
+      prompt: "fixture",
+      ...(thread && turn ? { threadId: thread.id, turnId: turn.id } : {}),
+    },
+    ...(turn ? { operation: "thread.turn.create" } : {}),
     idempotencyKey: "key",
     clientId: "fixture",
   });
   f.commands.update("job", { state: "running", runId: "run", taskId: "task", runDir });
+  if (turn) threads.bindTurnRun(turn.id, "run");
   const events = new SqlRunEventStore(new SqlEventLedger(f.store, f.blobs, f.generation));
   const persisted = vi.fn((event: RunEvent) => events.record(event));
   const log = new EventLog(join(runDir, "events.jsonl"), "run", "task", persisted);
@@ -188,6 +201,7 @@ async function fixture() {
   log.emit("run.created", { mode: "agent", prompt: "fixture" });
   return {
     ...f,
+    threadId: thread?.id,
     root,
     runDir,
     log,
@@ -435,6 +449,94 @@ describe("SQL terminal transaction and real EventLog", () => {
       needs_decision: 1,
     });
   });
+
+  it.each([
+    ["failed", "review"],
+    ["failed", "checks"],
+    ["succeeded", "review"],
+    ["succeeded", "checks"],
+  ] as const)(
+    "persists a %s repair terminal with prior %s evidence and the right thread hold",
+    async (lifecycle, blocker) => {
+      const f = await fixture(true);
+      const reviewBlocked = blocker === "review";
+      const failed = lifecycle === "failed";
+      // The accepted first candidate survived a refused next launch. Only the
+      // lifecycle and cause differ from a completed run that stopped for a decision.
+      const outcome = makeOutcomeFacts(lifecycle, {
+        reason: failed ? "harness_failed" : reviewBlocked ? "review_blocked" : "checks_failed",
+        review: reviewBlocked ? "blocked" : "not_run",
+        review_requested: false,
+        checks: reviewBlocked ? "not_configured" : "failed",
+      });
+      const runFacts = validateRunFactsInvariants({
+        ...facts(),
+        outcome,
+        deliverable: {
+          present: true,
+          kind: "patch",
+          path: "final/patch.diff",
+          producer_attempt_id: "a01",
+        },
+        participants: {
+          planners: 0,
+          attempts: [
+            {
+              attempt_id: "a01",
+              harness_id: "fake",
+              role: "candidate",
+              deliverable_present: true,
+              status: "blocked",
+            },
+          ],
+        },
+        ...(!reviewBlocked
+          ? {
+              gates: {
+                configured: true,
+                required: 1,
+                total: 1,
+                executed: true,
+                state: "failed",
+                receipt_attempt_id: "a01",
+              },
+            }
+          : {}),
+        review: {
+          state: outcome.review,
+          blockers: Number(reviewBlocked),
+          blocker_ids: reviewBlocked ? ["terraform-policy"] : [],
+        },
+        required_actions: requiredActionsFor(outcome, false),
+      });
+      const event = RunEvent.parse({
+        ...terminal(),
+        type: failed ? "run.failed" : "run.blocked",
+        payload: { lifecycle, reason: outcome.reason, facts: outcome, run_facts: runFacts },
+      });
+      const patch = "diff --git a/terraform/main.tf b/terraform/main.tf\n";
+      writeFileSync(join(f.runDir, "final", "patch.diff"), patch);
+      expect(f.commands.persistTerminal("job", event, null)).toEqual({ state: "materialized" });
+      expect(f.commands.get("job")).toMatchObject({ state: lifecycle, result: { facts: outcome } });
+      const closure = readThreadClosure(f.store, f.threadId!)!;
+      expect(closure.turns).toMatchObject([{ runId: "run" }]);
+      expect(
+        JSON.parse(
+          readThreadClosureDocument(f.store, f.blobs, f.threadId!, "terminal:run")!.toString(),
+        ),
+      ).toEqual(event);
+      expect(readFileSync(join(f.runDir, "final", "patch.diff"), "utf8")).toBe(patch);
+      expect({
+        needsDecision: commandRow(f.store, "job")!.needs_decision,
+        holds: closure.holds,
+      }).toEqual({
+        needsDecision: failed ? 0 : 1,
+        holds: failed
+          ? []
+          : [expect.objectContaining({ code: "closure_awaiting_decision", subject: "run" })],
+      });
+    },
+  );
 
   it("T-TRM-3: SIGKILL after SQL commit leaves an obligation that a fresh process state repairs", async () => {
     const root = mkdtempSync(join(tmpdir(), "cx-sql-kill-"));

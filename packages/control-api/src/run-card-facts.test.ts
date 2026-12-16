@@ -130,14 +130,30 @@ describe.each([
     code: "provider_refused" as const,
     requestRefusal: { kind: "provider_refused", source: "raw_api_answer", cause: "content_filter" },
   },
+  {
+    code: "process_argument_too_large" as const,
+    requestRefusal: {
+      kind: "process_argument_too_large",
+      source: "linux_max_arg_strlen",
+      argument: "--rules",
+      unit: "utf8_bytes",
+      actual: 155_001,
+      limit: 131_072,
+    },
+  },
 ])("a $code failure for this answer's reader", ({ code, requestRefusal }) => {
+  const overflow = code === "process_argument_too_large";
   const failure = RunFailure.parse({
     phase: "executing",
-    category: "harness_error",
+    category: overflow ? "validation" : "harness_error",
     code,
     requestRefusal,
-    safeMessage: "the provider did not give the requested answer",
-    nextActions: ["Read the retained output before running it again"],
+    safeMessage: overflow
+      ? "Grok task not started: --rules needs 155001 UTF-8 bytes including NUL; Linux allows 131072 per argument."
+      : "the provider did not give the requested answer",
+    nextActions: [
+      overflow ? "Open context/task.yaml" : "Read the retained output before running it again",
+    ],
   });
   const released = { ...failure, code: null };
   delete (released as Partial<RunFailure>).requestRefusal;
@@ -178,14 +194,14 @@ describe.each([
 
   it("reads a route health group of that code as code null for a released doctor", () => {
     const route = {
-      harnessId: "openrouter",
+      harnessId: overflow ? "grok" : "openrouter",
       access: "readonly",
       runs: 1,
       succeeded: 0,
       failed: 1,
       cancelled: 0,
       other: 0,
-      topFailures: [{ category: "harness_error", code, message: "m", count: 1 }],
+      topFailures: [{ category: failure.category, code, message: failure.safeMessage, count: 1 }],
     };
     const health = {
       windowDays: 7,
@@ -198,7 +214,7 @@ describe.each([
     } as ControlRouteHealth;
     expect(routeHealthForReader(health, true)).toBe(health);
     const earlier = routeHealthForReader(health, false);
-    expect(earlier.routes[0]!.topFailures[0]!.code).toBeNull();
+    expect(earlier.routes[0]!.topFailures[0]).toEqual({ ...route.topFailures[0], code: null });
     expect(released664Reader("ControlRouteHealth")(earlier)).toBe(true);
     expect(released664Reader("ControlRouteHealth")(health)).toBe(false);
   });
@@ -215,7 +231,9 @@ describe("Vary names only the headers that change each read", () => {
     const runReads =
       "x-claudexor-capabilities, x-claudexor-route-receipt, x-claudexor-failure-codes";
     expect(vary("GET", "/runs")).toBe(runReads);
-    expect(vary("GET", "/runs/run-1")).toBe(runReads);
+    // Only the run detail carries attempt evidence, so only it varies on the
+    // account-credits read header.
+    expect(vary("GET", "/runs/run-1")).toBe(`${runReads}, x-claudexor-account-credits`);
     expect(vary("GET", "/threads/thread-1")).toBe("x-claudexor-capabilities");
     expect(vary("POST", "/runs")).toBeUndefined();
   });

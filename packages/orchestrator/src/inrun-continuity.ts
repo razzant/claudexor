@@ -1,3 +1,4 @@
+import { stopUncertainPaidContinuation } from "./run-credit-dispatch.js";
 /** Agent and Ask share one per-attempt continuation owner. Before progress,
  * existing fresh-retry/rotation rules apply. After progress, limits move the
  * session to another account (or a packet), as does a hop target's proven account
@@ -272,6 +273,7 @@ export class InRunContinuity {
         });
       return { kind: "break" };
     }
+    if (stopUncertainPaidContinuation(facts)) return this.breakWith("other");
     if (facts.requestRefused || facts.telemetry.billingRefused) return this.breakWith("other");
     // A known permission refusal is not repaired by replaying the same rights
     // or rotating accounts. Keep its answer and ordinary continuation evidence.

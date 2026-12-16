@@ -1,12 +1,12 @@
 import { cachedLoad } from "./config-cache.js";
 import { ConfigParseError } from "./config-error.js";
 import { concurrencyEnv, concurrencySources, omitImplicitConcurrency } from "./concurrency.js";
-import { renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod/v3";
 import { parse as yamlParse, stringify as yamlStringify } from "yaml";
-import type { ResolvedConfig } from "@claudexor/schema";
+import type { AccountCreditGrant, ResolvedConfig } from "@claudexor/schema";
 import {
   GlobalConfig,
   ProjectConfig,
@@ -24,12 +24,24 @@ import {
   userConfigDir,
   writeText,
 } from "@claudexor/util";
+import {
+  readAccountCreditGrants,
+  retireRemovedCodexCreditGrants,
+  writeAccountCreditGrants,
+} from "./account-credit-store.js";
+import { withConfigLock } from "./config-lock.js";
 
 export function globalConfigDir(): string {
   return userConfigDir();
 }
 
 export { ConfigParseError } from "./config-error.js";
+export {
+  AccountCreditStoreError,
+  accountCreditGrantsPath,
+  creditProfileBinding,
+  readAccountCreditGrants,
+} from "./account-credit-store.js";
 
 /** Short stable hash of a repo root path, used to key user-local trust files. */
 export function repoHash(repoRoot: string): string {
@@ -468,57 +480,6 @@ export async function listTrustConfigs(): Promise<Array<{ path: string; config: 
 }
 
 /**
- * Two-writer safety: run `fn` while holding an advisory lock file
- * (O_EXCL create; stale after 10s). ONE owner of the locking discipline —
- * every read-mutate-write config cycle (global config, per-repo trust files)
- * must go through here so concurrent daemon and CLI writers can never
- * interleave into torn YAML or lose one writer's fields.
- */
-function withConfigLock<T>(path: string, fn: () => T): T {
-  const lockPath = `${path}.lock`;
-  const LOCK_STALE_MS = 10_000;
-  const deadline = Date.now() + LOCK_STALE_MS;
-  for (;;) {
-    try {
-      writeFileSync(lockPath, String(process.pid), { flag: "wx", mode: 0o600 });
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      let heldSince = 0;
-      try {
-        heldSince = statSync(lockPath).mtimeMs;
-      } catch {
-        continue; // holder just released; retry immediately
-      }
-      if (Date.now() - heldSince > LOCK_STALE_MS) {
-        // Stale lock from a crashed writer: break it loudly-in-band.
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          /* raced with another breaker */
-        }
-        continue;
-      }
-      if (Date.now() > deadline) {
-        throw new Error(`config lock at ${lockPath} is held by another writer; retry in a moment`);
-      }
-      // Sleep 25ms without spinning the event loop (Atomics.wait is the
-      // standard synchronous sleep; config writes are rare and brief).
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      /* already broken as stale */
-    }
-  }
-}
-
-/**
  * The A6 serialize rule: `limit_action: auto` is NEVER persisted — ABSENT
  * means auto (the schema default), so writing the materialized default would
  * only (a) freeze today's default spelling into the durable file and (b) break
@@ -545,16 +506,40 @@ export function updateGlobalConfig(mutator: (config: GlobalConfig) => GlobalConf
   path: string;
   config: GlobalConfig;
 } {
-  const path = globalConfigPath();
-  ensureDir(globalConfigDir());
-  return withConfigLock(path, () => {
-    const raw = stripRetiredKeys(readYaml(path), RETIRED_CONFIG_KEYS) ?? {};
-    const current = parseStrict(GlobalConfig, raw, path);
+  return withGlobalConfigDocument((current, path, raw) => {
+    const priorProfiles = structuredClone(current.credential_profiles);
     const next = GlobalConfig.parse(mutator(current));
+    retireRemovedCodexCreditGrants(priorProfiles, next.credential_profiles);
     const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
     writeText(tmp, yamlStringify(omitImplicitConcurrency(stripAutoLimitActions(next), raw)));
     renameSync(tmp, path);
     return { path, config: next };
+  });
+}
+
+/** Compare and write private grants under the same lock as registry changes.
+ * The mutator sees the current registry, and this path never writes YAML. */
+export function updateAccountCreditGrants(
+  mutator: (
+    grants: readonly AccountCreditGrant[],
+    config: GlobalConfig,
+  ) => readonly AccountCreditGrant[],
+): void {
+  withGlobalConfigDocument((config) => {
+    const grants = readAccountCreditGrants();
+    const next = mutator(grants, config);
+    if (next !== grants) writeAccountCreditGrants(next);
+  });
+}
+
+function withGlobalConfigDocument<T>(
+  fn: (current: GlobalConfig, path: string, raw: unknown) => T,
+): T {
+  const path = globalConfigPath();
+  ensureDir(globalConfigDir());
+  return withConfigLock(path, () => {
+    const raw = stripRetiredKeys(readYaml(path), RETIRED_CONFIG_KEYS) ?? {};
+    return fn(parseStrict(GlobalConfig, raw, path), path, raw);
   });
 }
 

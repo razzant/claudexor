@@ -84,28 +84,65 @@ describe("resolveCursorBin", () => {
     expect(resolveCursorBin({}, () => null)).toBe("cursor-agent");
   });
 
-  it("finds no launcher in the current Windows install, which has only script launchers", () => {
-    // %LOCALAPPDATA%\cursor-agent as the current install.ps1 (2026.09.26-dd393fe)
-    // leaves it for its x64 and arm64 packages: they contain no
-    // `cursor-agent.exe`, so its conditional `.exe` alias copy does not run,
-    // leaving `.cmd`/`.ps1` launchers, their `agent.*` copies, and the
-    // `node.exe` they start through PowerShell. Claudexor never spawns a
-    // harness through a shell, so neither name resolves under the win32 rule.
-    // Resolution only: nothing here is executed.
-    const root = join(sandbox(), "cursor-agent");
-    for (const name of ["cursor-agent.cmd", "cursor-agent.ps1", "agent.cmd", "agent.ps1"])
-      exe(join(root, name));
-    for (const name of ["cursor-agent.cmd", "cursor-agent.ps1", "node.exe", "index.js"])
-      exe(join(root, "versions", "2026.09.26-dd393fe", name));
+  it("starts the newest Windows build's own node.exe and index.js, never a script or agent", () => {
+    // %LOCALAPPDATA%\cursor-agent as Cursor's Windows installer leaves it: its
+    // packages contain no `cursor-agent.exe`, only `.cmd`/`.ps1` scripts, their
+    // `agent.*` copies (which another CLI may take over), and each build's
+    // node.exe and index.js. Resolution only: nothing here is executed.
+    const local = sandbox();
+    const root = windowsInstall(local);
+    const newest = join(root, "versions", "2026.12.10-bbb5732");
+    const env = { HOME: local, LOCALAPPDATA: local, PATH: "" };
+    const resolve = (name: string) => resolveHarnessBinary(name, env, "/no/such/node", "win32");
     const looked: string[] = [];
     const bin = resolveCursorBin({}, (name) => {
       looked.push(name);
-      return resolveHarnessBinary(name, { HOME: root, PATH: root }, "/no/such/node", "win32");
+      return resolve(name);
+    });
+    expect(bin).toBe("cursor-agent");
+    expect(looked).toEqual(["cursor-agent"]);
+    expect(resolve("cursor-agent")).toBe(join(newest, "index.js"));
+    expect(resolve("agent")).toBeNull();
+  });
+
+  it("finds no launcher when the same Windows layout is outside %LOCALAPPDATA%", () => {
+    // Only the installer's own folder is decoded; elsewhere the scripts stay
+    // unsupported, so neither name resolves.
+    const elsewhere = sandbox();
+    const root = windowsInstall(elsewhere);
+    const looked: string[] = [];
+    const bin = resolveCursorBin({}, (name) => {
+      looked.push(name);
+      const env = { HOME: root, LOCALAPPDATA: join(elsewhere, "Local"), PATH: root };
+      return resolveHarnessBinary(name, env, "/no/such/node", "win32");
     });
     expect(bin).toBe("cursor-agent");
     expect(looked).toEqual(["cursor-agent", "agent"]);
   });
 });
+
+/** The PE minimum shape the injected-win32 resolver requires of node.exe. */
+function image(path: string): void {
+  const bytes = Buffer.alloc(512);
+  bytes.write("MZ", 0, "latin1");
+  bytes.writeUInt32LE(0x80, 0x3c);
+  bytes.write("PE\0\0", 0x80, "latin1");
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+}
+
+/** Cursor's Windows install under `local`: root scripts and two dated builds. */
+function windowsInstall(local: string): string {
+  const root = join(local, "cursor-agent");
+  for (const name of ["cursor-agent.cmd", "cursor-agent.ps1", "agent.cmd", "agent.ps1"])
+    exe(join(root, name));
+  for (const build of ["2026.11.22-e9042b2", "2026.12.10-bbb5732"]) {
+    for (const name of ["cursor-agent.cmd", "cursor-agent.ps1", "index.js"])
+      exe(join(root, "versions", build, name));
+    image(join(root, "versions", build, "node.exe"));
+  }
+  return root;
+}
 
 // install.sh links `~/.local/bin/agent` and `cursor-agent` into
 // `versions/<v>/cursor-agent`, and the realpath rule is proven over real

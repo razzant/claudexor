@@ -20,6 +20,8 @@ import { insertEventInTx } from "./retention.js";
 import { bindIdempotencyInTx } from "./idempotency.js";
 import { importSetupBindingInTx } from "./setup-bindings.js";
 import { ImportContext, importError } from "./import-context.js";
+import { CODEX_INCLUDED_USAGE } from "../codex-included-usage.js";
+import { CODEX_CREDIT_RETIREMENT } from "../codex-credit-retirement.js";
 
 const EVENT_ONLY = new Set([
   "quota.projection.updated",
@@ -29,6 +31,8 @@ const EVENT_ONLY = new Set([
   "quota.resources.observed",
   "quota.window.observed",
   "quota.window.superseded",
+  CODEX_INCLUDED_USAGE,
+  CODEX_CREDIT_RETIREMENT,
   "quota.subject.removed",
   "thread.head.updated",
   "setup.job.log",

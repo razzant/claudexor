@@ -26,7 +26,7 @@ import {
 import { AGY_MANAGED_LOGIN, canonicalAgyProfileHome } from "@claudexor/harness-agy";
 import { GROK_MANAGED_LOGIN, grokProfileEnv, resolveGrokBin } from "@claudexor/harness-grok";
 import type { ManagedLogin } from "@claudexor/schema";
-import { ensureDir } from "@claudexor/util";
+import { ensureDir, redactSecrets } from "@claudexor/util";
 import { basename, isAbsolute } from "node:path";
 
 export interface NativeLoginSpec {
@@ -159,7 +159,7 @@ export function nativeLoginSpec(
   const resolved = resolution ? resolution.command?.entrypoint : resolver(name);
   const launch = {
     ...(resolution?.command?.interpreter ? { interpreter: resolution.command.interpreter } : {}),
-    ...(resolution?.advisory ? { launchAdvisory: resolution.advisory } : {}),
+    ...(resolution?.advisory ? { launchAdvisory: redactSecrets(resolution.advisory) } : {}),
   };
   if (!resolved || !isAbsolute(resolved)) return null;
   if (harness === "codex") {
@@ -223,8 +223,9 @@ export function nativeLoginDisplayCommand(harness: string): string | null {
 
 /**
  * Terminal opens a setup script in the GUI app's login environment rather than
- * the daemon's. Restore only non-secret paths that select the same native store
- * post-login verification will probe; provider credentials stay excluded.
+ * the daemon's. Restore the non-secret paths for the native store and Codex's
+ * TLS trust. Codex prefers CODEX_CA_CERTIFICATE over SSL_CERT_FILE, so a
+ * daemon fallback must not shadow a Terminal SSL_CERT_FILE path.
  */
 export function nativeLoginTerminalExports(
   harness: string,
@@ -233,7 +234,7 @@ export function nativeLoginTerminalExports(
   const keys = [
     "HOME",
     "TMPDIR",
-    ...(harness === "codex" ? ["CLAUDEXOR_CODEX_NATIVE_HOME"] : []),
+    ...(harness === "codex" ? ["CLAUDEXOR_CODEX_NATIVE_HOME", "CODEX_CA_CERTIFICATE"] : []),
     ...(harness === "claude" ? ["CLAUDEXOR_CLAUDE_NATIVE_DIR"] : []),
   ];
   return keys
@@ -242,7 +243,12 @@ export function nativeLoginTerminalExports(
       (entry): entry is readonly [string, string] =>
         typeof entry[1] === "string" && entry[1].length > 0,
     )
-    .map(([key, value]) => `export ${key}='${value.replaceAll("'", `'"'"'`)}'\n`)
+    .map(([key, value]) => {
+      const assignment = `export ${key}='${value.replaceAll("'", `'"'"'`)}'`;
+      return key === "CODEX_CA_CERTIFICATE"
+        ? `if [ -z "\${${key}+x}" ] && [ -z "\${SSL_CERT_FILE:-}" ]; then ${assignment}; fi\n`
+        : `${assignment}\n`;
+    })
     .join("");
 }
 
@@ -277,6 +283,7 @@ export function nativeLoginEnv(
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS",
+    ...(harness === "codex" ? ["CODEX_CA_CERTIFICATE"] : []),
     ...WINDOWS_RUNTIME_ENV_KEYS,
   ];
   const env = pickAllowlistedEnv(runtime, allowed);
@@ -341,8 +348,10 @@ export function nativeLoginEnv(
   return env;
 }
 
-/** Same resolver evidence when login cannot produce a runnable command. */
+/** Same resolver evidence, masked as diagnostics are, when login cannot produce
+ * a runnable command. */
 export function nativeLoginUnavailableDetail(harness: string): string | null {
   const definition = NATIVE_LOGIN_DEFINITIONS[harness];
-  return definition ? brokenInstallAdvisory(definition.binaryName(resolveHarnessBinary)) : null;
+  const detail = definition && brokenInstallAdvisory(definition.binaryName(resolveHarnessBinary));
+  return detail ? redactSecrets(detail) : null;
 }

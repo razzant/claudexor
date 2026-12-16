@@ -292,11 +292,27 @@ describe("SQL state through real control HTTP and SSE", () => {
     };
     writeFileSync(join(runDir, "events.jsonl"), JSON.stringify(created) + "\n");
     commands.update("job", { state: "running", runId: "run", runDir, taskId: "task" });
-    await vi.waitFor(() => expect(s.state.text).toContain("event: run.created"));
+    // The committed notice alone re-reads this job, once, and binds the run it names.
+    await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+    expect(status.mock.calls).toEqual([["job"], ["job"]]);
+    expect(await status.mock.results[1]!.value).toMatchObject({
+      state: "running",
+      runId: "run",
+      runDir,
+    });
+    // The stream opened without a run dir, so this is the first event replay and
+    // it starts the lazy bulk worker. That start can take seconds on a loaded
+    // machine; the bound covers it, and the frame must arrive whole and alone.
+    const frame = `id: 1\nevent: run.created\ndata: ${JSON.stringify(created)}\n\n`;
+    await vi.waitFor(
+      () => expect(s.state.text, "first replay after the bind").toBe(": connected\n\n" + frame),
+      { timeout: 5_000 },
+    );
+    expect(s.state.done).toBe(false);
     expect(status).toHaveBeenCalledTimes(2);
     commands.update("job", { state: "cancelled", finishedAt: new Date().toISOString() });
     await vi.waitFor(() => expect(s.state.done).toBe(true));
-    expect(s.state.text).toContain("event: end");
+    expect(s.state.text).toBe(": connected\n\n" + frame + "event: end\ndata: {}\n\n");
     expect(status).toHaveBeenCalledTimes(2);
   });
 

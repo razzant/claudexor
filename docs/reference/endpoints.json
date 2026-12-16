@@ -15,6 +15,49 @@
     },
     {
       "method": "GET",
+      "path": "/v2/account-credits",
+      "mutating": false,
+      "applicability": "global",
+      "summary": "List per-account credit consent and eligibility for an application.",
+      "auth": "loopback_bearer",
+      "request_schema": null,
+      "parameters": [
+        {
+          "name": "client",
+          "in": "query",
+          "required": true,
+          "repeatable": false,
+          "enum": null,
+          "schema_ref": null,
+          "description": "Consent namespace for this application: 1–64 lowercase letters, numbers, hyphens or underscores, beginning with a letter or number."
+        },
+        {
+          "name": "model",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": null,
+          "schema_ref": null,
+          "description": "Optional exact text model for credit eligibility."
+        }
+      ],
+      "response_schema": "ControlAccountCreditsResponse",
+      "error_schema": "ControlProblem"
+    },
+    {
+      "method": "PATCH",
+      "path": "/v2/account-credits",
+      "mutating": true,
+      "applicability": "global",
+      "summary": "Enable or revoke one payer-bound credit consent using its current revision.",
+      "auth": "loopback_bearer",
+      "request_schema": "ControlAccountCreditsUpdateRequest",
+      "parameters": [],
+      "response_schema": "ControlAccountCreditsResponse",
+      "error_schema": "ControlProblem"
+    },
+    {
+      "method": "GET",
       "path": "/v2/account-pools",
       "mutating": false,
       "applicability": "global",
@@ -200,6 +243,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved."
+        },
+        {
+          "name": "x-claudexor-profile-reasons",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode."
         }
       ],
       "response_schema": "ControlCredentialProfilesQueryResponse",
@@ -213,7 +267,19 @@
       "summary": "Create a credential profile for a harness.",
       "auth": "loopback_bearer",
       "request_schema": "ControlCredentialProfileCreateRequest",
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-profile-reasons",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode."
+        }
+      ],
       "response_schema": "ControlCredentialProfileCreateResponse",
       "error_schema": "ControlProblem"
     },
@@ -237,7 +303,19 @@
       "summary": "Toggle a credential profile's enabled state (the accounts Enabled row).",
       "auth": "loopback_bearer",
       "request_schema": "ControlCredentialProfileUpdateRequest",
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-profile-reasons",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode."
+        }
+      ],
       "response_schema": "ControlCredentialProfileUpdateResponse",
       "error_schema": "ControlProblem"
     },
@@ -259,7 +337,7 @@
             "1"
           ],
           "schema_ref": null,
-          "description": "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
+          "description": "Send `1` to read post-6.6.4 failure vocabulary, including `delivery_unknown`, `provider_refused` and `process_argument_too_large`, as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
         }
       ],
       "response_schema": "ControlRouteHealth",
@@ -681,6 +759,17 @@
           ],
           "schema_ref": null,
           "description": "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence."
+        },
+        {
+          "name": "x-claudexor-account-credits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the credit admissions an attempt actually selected (`attemptExecution[].creditAdmissions` on a run detail, `dispatch.creditAdmission` on a model operation). Omission keeps the released response shape; the header never grants an approval."
         }
       ],
       "response_schema": "ControlModelOperationDetail",
@@ -706,6 +795,17 @@
           ],
           "schema_ref": null,
           "description": "Include recorded pre-dispatch step and process timings. Omitted or false preserves the earlier strict operation shape."
+        },
+        {
+          "name": "x-claudexor-account-credits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the credit admissions an attempt actually selected (`attemptExecution[].creditAdmissions` on a run detail, `dispatch.creditAdmission` on a model operation). Omission keeps the released response shape; the header never grants an approval."
         }
       ],
       "response_schema": "ControlModelOperationDetail",
@@ -719,7 +819,19 @@
       "summary": "Acknowledge the exact result digest and release temporary model bytes.",
       "auth": "loopback_bearer",
       "request_schema": "ControlModelOperationAckRequest",
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-account-credits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the credit admissions an attempt actually selected (`attemptExecution[].creditAdmissions` on a run detail, `dispatch.creditAdmission` on a model operation). Omission keeps the released response shape; the header never grants an approval."
+        }
+      ],
       "response_schema": "ControlModelOperationDetail",
       "error_schema": "ControlProblem"
     },
@@ -731,7 +843,19 @@
       "summary": "Cancel an existing model operation; settled results remain settled.",
       "auth": "loopback_bearer",
       "request_schema": "ControlModelOperationControlRequest",
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-account-credits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the credit admissions an attempt actually selected (`attemptExecution[].creditAdmissions` on a run detail, `dispatch.creditAdmission` on a model operation). Omission keeps the released response shape; the header never grants an approval."
+        }
+      ],
       "response_schema": "ControlModelOperationDetail",
       "error_schema": "ControlProblem"
     },
@@ -745,6 +869,89 @@
       "request_schema": null,
       "parameters": [],
       "response_schema": null,
+      "error_schema": "ControlProblem"
+    },
+    {
+      "method": "POST",
+      "path": "/v2/model-operations/lookup",
+      "mutating": false,
+      "applicability": "global",
+      "summary": "Read an accepted model operation using its original create identity; never enqueue.",
+      "auth": "loopback_bearer",
+      "request_schema": "ControlModelOperationCreateRequest",
+      "parameters": [
+        {
+          "name": "requestKind",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "image"
+          ],
+          "schema_ref": null,
+          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture and typed refusals. Absent from this descriptor means the engine has no image operations."
+        },
+        {
+          "name": "captureEffortEvidence",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "Retain typed effort preparation and observation evidence in the private result. Omitted or false preserves the legacy result shape; the choice is bound to idempotency."
+        },
+        {
+          "name": "captureFailureEvidence",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "Retain exact failed-response bytes and exception details in the private result. Omitted or false preserves the legacy result shape."
+        },
+        {
+          "name": "captureRoutingEvidence",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "Attach account-routing evidence (selection reason, differential outcome, pool events) to the result, receipt and detail. Omitted or false preserves the legacy shapes for strict clients; the choice is bound to idempotency. Capability refusal facts in problem.context are not gated."
+        },
+        {
+          "name": "typedRefusals",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence."
+        },
+        {
+          "name": "x-claudexor-account-credits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the credit admissions an attempt actually selected (`attemptExecution[].creditAdmissions` on a run detail, `dispatch.creditAdmission` on a model operation). Omission keeps the released response shape; the header never grants an approval."
+        }
+      ],
+      "response_schema": "ControlModelOperationDetail",
       "error_schema": "ControlProblem"
     },
     {
@@ -820,6 +1027,15 @@
           "enum": null,
           "schema_ref": "ModelCallRequest#/properties/model",
           "description": "Select one account through this model's authentication, quota and source inventory policy; omitted discovers without a model constraint."
+        },
+        {
+          "name": "creditClient",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": null,
+          "schema_ref": "CreditApproval#/properties/client",
+          "description": "With requestedModel, select using this client's credit consent after ordinary subscriptions. Admits a catalog read, never a generation; cannot combine with account view."
         }
       ],
       "response_schema": "ControlModelCatalogQueryResponse",
@@ -1009,6 +1225,17 @@
           "enum": null,
           "schema_ref": null,
           "description": "The caller's already-admitted workspace choice, as an absolute path; the answer then adds candidateMatch — same (the registered folder), different (proven another directory), or unknown (undecidable now, never a case-normalization promise)."
+        },
+        {
+          "name": "folderState",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "include"
+          ],
+          "schema_ref": null,
+          "description": "Opt in to what each side names on disk now, for a present registration: rootFolder, and candidateFolder with a candidate — directory, missing, not_directory or unknown. A fact about now, never permission to release; omission keeps the answer without them."
         }
       ],
       "response_schema": "ControlProjectRegistrationState",
@@ -1311,7 +1538,7 @@
             "1"
           ],
           "schema_ref": null,
-          "description": "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
+          "description": "Send `1` to read post-6.6.4 failure vocabulary, including `delivery_unknown`, `provider_refused` and `process_argument_too_large`, as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
         }
       ],
       "response_schema": "ControlRunListResponse",
@@ -1428,7 +1655,18 @@
             "1"
           ],
           "schema_ref": null,
-          "description": "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
+          "description": "Send `1` to read post-6.6.4 failure vocabulary, including `delivery_unknown`, `provider_refused` and `process_argument_too_large`, as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
+        },
+        {
+          "name": "x-claudexor-account-credits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to read the credit admissions an attempt actually selected (`attemptExecution[].creditAdmissions` on a run detail, `dispatch.creditAdmission` on a model operation). Omission keeps the released response shape; the header never grants an approval."
         }
       ],
       "response_schema": "ControlRunDetail",
@@ -2406,7 +2644,7 @@
             "1"
           ],
           "schema_ref": null,
-          "description": "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
+          "description": "Send `1` to read post-6.6.4 failure vocabulary, including `delivery_unknown`, `provider_refused` and `process_argument_too_large`, as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers."
         }
       ],
       "response_schema": "ThreadHistoryPage",

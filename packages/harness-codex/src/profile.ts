@@ -63,7 +63,10 @@ export function codexAccountIdentity(home: string | null | undefined): AccountId
  * Uses the exact same formula and consistency checks as `prepareCodexModelAuth`;
  * never reads outside the owned root and never returns token material.
  */
-export function codexAccountFingerprint(home: string | null | undefined): string | null {
+export function codexAccountFingerprint(
+  home: string | null | undefined,
+  expectedAccountId?: string,
+): string | null {
   if (!home || !home.trim() || !isWithinOwnedRoot(home)) return null;
   try {
     const authPath = canonicalIsolationLocator(
@@ -81,7 +84,8 @@ export function codexAccountFingerprint(home: string | null | undefined): string
       typeof accessToken !== "string" ||
       !accessToken ||
       typeof accountId !== "string" ||
-      !accountId
+      !accountId.trim() ||
+      (expectedAccountId !== undefined && accountId !== expectedAccountId)
     )
       return null;
     const access = decodeJwtClaims(accessToken);
@@ -97,7 +101,7 @@ export function codexAccountFingerprint(home: string | null | undefined): string
       typeof identity["https://api.openai.com/auth"] === "object"
         ? (identity["https://api.openai.com/auth"] as Record<string, unknown>)
         : null;
-    const str = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
+    const str = (v: unknown) => (typeof v === "string" && v.trim() ? v : null);
     const accessPrincipal = str(accessAuth?.chatgpt_user_id) ?? str(accessAuth?.user_id);
     const identityPrincipal = str(identityAuth?.chatgpt_user_id) ?? str(identityAuth?.user_id);
     const principal = accessPrincipal ?? identityPrincipal ?? str(identity?.sub);

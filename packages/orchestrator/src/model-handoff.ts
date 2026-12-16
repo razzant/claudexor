@@ -2,6 +2,24 @@ import { observedModelCatalogMatch } from "@claudexor/core";
 import type { EffortResolution, HarnessModel, HarnessRunSpec } from "@claudexor/schema";
 import type { ModelHandoff } from "./observed-model-telemetry.js";
 
+/** Only live catalog identities establish whether different spellings differ. */
+export function catalogModelsDiffer(
+  first: string,
+  second: string,
+  rows: readonly HarnessModel[],
+  profileId: string | null,
+): boolean | null {
+  if (first === second) return false;
+  const liveIdentity = (name: string) => {
+    const id = observedModelCatalogMatch(name, rows, profileId)?.id ?? name;
+    const row = rows.find((item) => item.origin !== "hint" && item.id === id);
+    return row ? row.resolved_model || row.id : undefined;
+  };
+  const a = liveIdentity(first);
+  const b = liveIdentity(second);
+  return a !== undefined && b !== undefined ? a !== b : null;
+}
+
 /**
  * What the engine hands ONE native try's adapter, decided from that spawn's own
  * catalog read. Only the engine's own override (`fallbackFrom`, a budget
@@ -30,19 +48,18 @@ export function engineModelHandoff(
   const native = carried !== null && carried !== submitted ? carried : null;
   if (fallbackFrom === undefined || submitted === null || fallbackFrom === submitted)
     return { submitted, native, modelFallback: false };
-  const profileId = sent.credential_profile?.profile_id ?? null;
-  const liveIdentity = (name: string): string | undefined => {
-    const id = observedModelCatalogMatch(name, rows, profileId)?.id ?? name;
-    const row = rows.find((item) => item.origin !== "hint" && item.id === id);
-    return row ? row.resolved_model || row.id : undefined;
-  };
-  const original = fallbackFrom === null ? undefined : liveIdentity(fallbackFrom);
-  const replacement = liveIdentity(submitted);
   return {
     submitted,
     native,
     modelFallback:
-      original !== undefined && replacement !== undefined ? original !== replacement : null,
+      fallbackFrom === null
+        ? null
+        : catalogModelsDiffer(
+            fallbackFrom,
+            submitted,
+            rows,
+            sent.credential_profile?.profile_id ?? null,
+          ),
     fallbackFrom,
   };
 }

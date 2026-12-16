@@ -278,10 +278,10 @@ final class AppModel {
     @ObservationIgnored var settingsLoadTokens: [ExecutionLocationID: UUID] = [:]
     var quotaResponse: ControlQuotaResponse?
     var remoteQuotaResponses: [ExecutionLocationID: ControlQuotaResponse] = [:]
-    /// Display freshness is intentionally separate from routing authority.
-    /// Stale values may remain visible, but can never make `next_up` current.
+    /// Last-known display remains visible without making `next_up` authoritative.
     var accountsQuotaDisplayStates: [ExecutionLocationID: AccountsQuotaDisplayState] = [:]
     let accountResourceActions: AccountsResourceActions
+    let accountCreditControls = AccountCreditControls()
     let accountsRoutingEvidence = AccountsRoutingEvidenceState()
     @ObservationIgnored var accountsQuotaDisplayGenerations: [ExecutionLocationID: UInt64] = [:]
     /// Per account, the binding changes (key or presence) seen: committed snapshots and acknowledged own writes.
@@ -415,12 +415,12 @@ final class AppModel {
         return eventDateFormatterFractional.date(from: raw) ?? eventDateFormatter.date(from: raw)
     }
 
-    /// Reconnect seam (X30 test fence): adopt a client exactly as tryConnect
-    /// does after discovery, without the discovery I/O.
+    /// Reconnect seam (X30 test fence): adopt a client without discovery I/O.
     func adoptClientForReconnect(_ newClient: GatewayClient) {
         if client !== newClient {
             retireRunApplicability(at: .local)
             retireHarnessProjection(at: .local)
+            accountCreditControls.retire(at: .local)
         }
         client = newClient
     }
@@ -729,7 +729,7 @@ final class AppModel {
                                       untilClean: flags.untilClean ? true : nil,
                                       swarm: flags.swarm ? true : nil,
                                       create: flags.create ? true : nil)
-            let result = try await client.startRun(req)
+            let result = try await startNewRun(req, using: client)
             switch result {
             case .started(let info):
                 // Swap the optimistic row for one keyed by the real run id.
@@ -1355,7 +1355,7 @@ final class AppModel {
                     isRelevant: completionIsRelevant)
                 return false
             }
-            result = try await requestClient.sendTurn(threadId: threadId, body: ThreadTurnRequest(
+            result = try await sendNewTurn(ThreadTurnRequest(
                 prompt: prompt,
                 mode: mode.apiValue,
                 answersPlanRunId: answersPlanRunId,
@@ -1396,7 +1396,7 @@ final class AppModel {
                 protectedPathApprovals: options.protectedPathApprovals,
                 authPreference: options.authRoute,
                 effort: options.effort
-            ))
+            ), threadId: threadId, using: requestClient, at: locationID)
         } catch {
             // A REFUSED turn is not a lost turn: when the server persisted the
             // refusal on a recorded turn (the error body carries its turnId),

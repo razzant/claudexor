@@ -286,15 +286,52 @@ npm for each of the four declared product packages. A failed Update counts as a
 vendor refusal only when the program still answers and the identical command
 also fails directly under the runner environment; a direct success or launch
 error fails the route. A known older
-replacement must preserve npm and is reported as a guarded refusal. Every route
-is attempted before the script fails. Versions come only from the programs.
+replacement must preserve npm and is reported as a guarded refusal. On Windows,
+Codex installs from a Git Bash PATH (Git's MinGW and MSYS tools first) only after
+a control shows that PowerShell under that PATH resolves a bare `tar` to Git's
+GNU tar (#680). The conversion route judges the receipt of its one Update and
+never repeats it (#672). Every route is attempted before the script fails.
+Versions come only from the programs.
 Windows phases run in order against the ephemeral runner's actual profile and
 standard folders, because winget/MSI ignore a fictitious LOCALAPPDATA; POSIX uses
 disposable homes. The script requires GitHub Actions and must never run on an
 operator machine. These facts establish no login, model or app-server compatibility.
-Cursor Windows (#667) and OpenCode unattended Windows installation/second line
-(#668) remain absent capabilities. Existing standard npm launcher resolution is
-still tested; custom batch programs are not interpreted as npm launchers.
+Cursor's Windows installer deletes `%LOCALAPPDATA%\cursor-agent` and puts it first
+on the user's PATH in the registry, so the product never runs it (#667). The
+proof's `launch` route runs it once, after every other route, and only when
+`cursorInstallerRefusal` finds a GitHub-hosted Windows runner: a self-hosted
+runner or any other machine refuses before any download. It installs into a
+fresh private LOCALAPPDATA and Cursor config folder under the proof's root and
+fails if the runner's own `%LOCALAPPDATA%\cursor-agent` appears or disappears.
+The engine must select the installed build's `index.js`, prepare a run on that
+build's own `node.exe`, read its version, state both maintenance reasons, read
+the newest version from the same installer and leave a staged `.new` folder
+unpromoted. `win32-launch.test.ts` in `packages/harness-cursor` lays out that
+installation from its own files, with the test's Node as each build's
+`node.exe`, and checks the started process, arguments, stdin and variables,
+also for the API-key smoke and a clean profile run, which keep the daemon's
+`LOCALAPPDATA`. OpenCode unattended Windows installation/second
+line (#668) remains an absent capability. Existing standard npm launcher
+resolution is still tested; custom batch programs are not interpreted as npm
+launchers.
+`harness-npm-conversion-win32.test.ts` holds a Codex or Copilot npm entry with
+the test's own file handle and proves the hold only when Windows refuses the
+hide's own move of that package to its `.claudexor-converted` sibling. It
+releases the handle in the first retry pause, where the Update converts, or
+after a refused Update that must keep the npm copy and offer `retry_update`; a
+second, explicit Update then converts.
+`harness-program-command-win32.test.ts` runs a vendor PowerShell script beside a
+controlled wrong `tar`. Neither seeks or stops another process.
+No CI step runs the native Windows cases of these suites or of the folder state
+and data floor queries (#820, #821): the Windows step lists its suites by name,
+and the full suite runs only on Linux, where those cases are skipped. To qualify
+a change to them, run on native Windows after `pnpm build`, with no credentials;
+the stopped-root case starts the built CLI and no daemon:
+
+```sh
+pnpm vitest run packages/harness-cursor/src/win32-launch.test.ts packages/core/src/package-launch.test.ts packages/harness-cursor/src/windows-scoped-env.test.ts packages/cli/src/harness-npm-conversion-win32.test.ts packages/cli/src/harness-program-command-win32.test.ts packages/daemon/src/root-authority-floor.test.ts packages/daemon/src/store/project-registration-release.test.ts packages/cli/src/project-registration-http.test.ts packages/cli/src/daemon-floor-command.test.ts packages/cli/src/daemon-floor-stopped-root.test.ts
+pnpm vitest run packages/cli/src/native-login.test.ts -t "Cursor's Windows package at login"
+```
 
 The Windows leg also carries TEST-ONLY diagnostics for the intermittent Copilot
 npm->native conversion failure (#672). `scripts/c672/prepare-rename-capture.mjs`
@@ -772,11 +809,14 @@ cannot serve falls back to ordinary service with its reason; an exact native
 treated as an exact request.
 Allowance admission is not a debit receipt. A ChatGPT plan can spend purchased
 credits beyond its included limits for Standard as well as Fast, and no Codex
-transport reports that debit, so every verified Codex subscription cost basis
-declares `debit: "unobserved"`. That work completes under unlimited, positive and
+transport reports that debit, so the ordinary included cost basis declares
+`debit: "unobserved"`. Ordinary included work completes under unlimited, positive and
 `finite(0)` caps with its reported cash unknown, never inferred as exact zero, in
 the run budget and the decision record alike; the finite cap governs only
 controllable cash and promises no provider-credit limit.
+Treat [explicit native credit admission](ARCHITECTURE.md#native-credit-admission)
+as a paid route for budget purposes. A verified login must not downgrade that
+route to the ordinary included basis during adapter preparation.
 API, unknown and premium routes, an earlier paid interval without a receipt, and
 actual cash receipts keep their meaning, including `cost_unverifiable`.
 Resolve native controls and mode-qualified billing before ranking and reservation;

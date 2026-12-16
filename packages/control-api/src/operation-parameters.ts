@@ -5,6 +5,7 @@ import {
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   CONTROL_CAPTURE_PROVENANCE_HEADER,
+  CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
   QuotaRequestKind,
 } from "@claudexor/schema";
@@ -106,11 +107,18 @@ export const QUOTA_SOURCES_HEADER = headerParam({
     "Send `1` to receive post-6.6.4 `QuotaSource` names such as `agy_rate_limit`. Without it, `agy_rate_limit` snapshots are projected as `claude_api_retry` (same reactive trait row, accepted by 6.6.4 strict readers) with their subject, constraints, model scope and availability preserved.",
 });
 
+export const PROFILE_REASONS_HEADER = headerParam({
+  name: CONTROL_PROFILE_REASONS_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode.",
+});
+
 export const FAILURE_CODES_HEADER = headerParam({
   name: CONTROL_FAILURE_CODES_HEADER,
   enum: ["1"],
   description:
-    "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers.",
+    "Send `1` to read post-6.6.4 failure vocabulary, including `delivery_unknown`, `provider_refused` and `process_argument_too_large`, as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers.",
 });
 
 export const REPLY_PROJECTION_HEADER = headerParam({

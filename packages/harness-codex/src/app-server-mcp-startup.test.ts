@@ -1,4 +1,4 @@
-import type { spawnProcess } from "@claudexor/core";
+import { observeCredentialExecution, type spawnProcess } from "@claudexor/core";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
 import { CodexAppServerController, runCodexAppServer } from "./app-server-run.js";
@@ -21,6 +21,7 @@ function fakeAppServer(opts: {
   beforeThreadReply?: Frame[];
   beforeTurnReply?: Frame[];
   threadMethod?: string;
+  threadModel?: string;
   threadStatus?: string;
   dieWithCode?: () => number | null;
 }) {
@@ -41,7 +42,7 @@ function fakeAppServer(opts: {
         if (request.method === "initialize") push({ id: request.id, result: {} });
         else if (request.method === (opts.threadMethod ?? "thread/start")) {
           for (const frame of opts.beforeThreadReply ?? []) push(frame);
-          push({ id: request.id, result: { thread: { id: THREAD } } });
+          push({ id: request.id, result: { thread: { id: THREAD }, model: opts.threadModel } });
           for (const frame of opts.afterThreadReply ?? []) push(frame);
         } else if (request.method === "turn/start") {
           for (const frame of opts.beforeTurnReply ?? []) push(frame);
@@ -133,6 +134,136 @@ const startup = (events: HarnessEvent[]): HarnessEvent[] =>
   events.filter((event) => event.payload?.["code"] === "codex_browser_startup");
 
 describe("Codex selected Browser startup (claudexor#215)", () => {
+  it.each([
+    { name: "browser", usedPercent: 100 },
+    { name: "required_one", usedPercent: 100 },
+    { name: "browser", usedPercent: 17 },
+  ])(
+    "observes queued $name startup quota at $usedPercent percent before the ordinary turn write",
+    async ({ name, usedPercent }) => {
+      const server = fakeAppServer({ afterThreadReply: [status(name, "starting")] });
+      const refusal = Object.assign(new Error("Fixture included quota exhausted; turn not sent"), {
+        code: "subscription_window_exhausted",
+      });
+      const observed: HarnessEvent[] = [];
+      let ratioAtCheck: number | null | undefined;
+      const assertNativeSendQuota = vi.fn(() => {
+        ratioAtCheck = observed.at(-1)?.quota?.constraints[0]?.used_ratio;
+        if (ratioAtCheck === 1) throw refusal;
+      });
+      const spec = browserSpec({
+        extra: { assertNativeSendQuota },
+        ...(name === "browser"
+          ? {}
+          : {
+              browser: null,
+              extra_mcp_servers: [
+                { name, command: "/bin/echo", args: [], env: {}, required: true },
+              ],
+            }),
+      });
+      const source = runCodexAppServer({
+        bin: "codex",
+        args: [],
+        spec,
+        managedSubscription: true,
+        env: {},
+        spawn: server.spawn,
+      });
+      const pending = collect(
+        observeCredentialExecution("codex", spec, source, () => ({
+          observe: (event) => {
+            if (event.quota) observed.push(event);
+          },
+          finish() {},
+        })),
+      );
+      await until(() => methods(server.writes).includes("thread/start"));
+      expect(methods(server.writes)).not.toContain("turn/start");
+      const usage = (inputTokens: number) => ({
+        method: "thread/tokenUsage/updated",
+        params: { threadId: THREAD, tokenUsage: { last: { inputTokens } } },
+      });
+      server.push(usage(11));
+      server.push({
+        method: "account/rateLimits/updated",
+        params: {
+          rateLimits: {
+            limitId: "codex",
+            primary: {
+              usedPercent,
+              windowDurationMins: 300,
+              resetsAt: Math.floor(Date.now() / 1000) + 3_600,
+            },
+          },
+        },
+      });
+      server.push(usage(12));
+      server.push(status(name, "ready"));
+      if (usedPercent === 100) {
+        await expect(pending).rejects.toBe(refusal);
+        expect(methods(server.writes)).not.toContain("turn/start");
+      } else {
+        const events = await pending;
+        expect(methods(server.writes).filter((method) => method === "turn/start")).toHaveLength(1);
+        expect(events[0]?.type).toBe("started");
+        expect(
+          events
+            .filter((event) => event.quota || event.usage)
+            .map((event) => event.quota?.constraints[0]?.used_ratio ?? event.usage?.input_tokens),
+        ).toEqual([11, 0.17, 12]);
+      }
+      expect(assertNativeSendQuota).toHaveBeenCalledTimes(1);
+      expect(ratioAtCheck).toBe(usedPercent / 100);
+      expect(observed).toEqual([
+        expect.objectContaining({
+          credential_route: "vendor_native",
+          quota: expect.objectContaining({
+            constraints: [expect.objectContaining({ used_ratio: usedPercent / 100 })],
+          }),
+        }),
+      ]);
+    },
+  );
+
+  it.each([
+    { threadMethod: "thread/start", threadModel: null },
+    { threadMethod: "thread/start", threadModel: "fixture-native-default" },
+    { threadMethod: "thread/resume", threadModel: "fixture-native-resumed" },
+  ])(
+    "checks native-credit admission with model from $threadMethod ($threadModel) immediately before turn/start",
+    async ({ threadMethod, threadModel }) => {
+      const server = fakeAppServer({
+        threadMethod,
+        ...(threadModel ? { threadModel } : {}),
+        afterThreadReply: [status("browser", "starting")],
+      });
+      const revoked = new Error("fixture payer revoked");
+      const beforeAccountCreditSend = vi.fn(() => {
+        throw revoked;
+      });
+      const pending = collect(
+        runCodexAppServer({
+          bin: "codex",
+          args: [],
+          env: {},
+          spawn: server.spawn,
+          spec: browserSpec({
+            extra: { beforeAccountCreditSend },
+            ...(threadMethod === "thread/resume" ? { resume_session_id: THREAD } : {}),
+          }),
+        }),
+      );
+      await until(() => methods(server.writes).includes(threadMethod));
+      expect(beforeAccountCreditSend).not.toHaveBeenCalled();
+      expect(methods(server.writes)).not.toContain("turn/start");
+      server.push(status("browser", "ready"));
+      await expect(pending).rejects.toBe(revoked);
+      expect(beforeAccountCreditSend).toHaveBeenCalledExactlyOnceWith(null, threadModel);
+      expect(methods(server.writes)).not.toContain("turn/start");
+    },
+  );
+
   it("holds turn/start until Browser is ready, then records it in the started run", async () => {
     const server = fakeAppServer({ afterThreadReply: [status("browser", "starting")] });
     const run = collect(

@@ -55,12 +55,13 @@ public extension GatewayClient {
     }
 
     /// Submit the schema-owned editable draft without narrowing it through a
-    /// hand-maintained Swift request mirror. Only the user-edited prompt is
-    /// replaced; future nested controls survive byte-for-shape.
+    /// hand-maintained Swift request mirror. Request-local consent is never
+    /// inherited from a draft; even a new launch needs an explicit fresh value.
     func startRunAgain(
         request draft: JSONValue,
         prompt: String,
-        access: String? = nil
+        access: String? = nil,
+        creditApproval: CreditApproval? = nil
     ) async throws -> RunStartResult {
         let encoded = try Self.encoder.encode(draft)
         guard var object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
@@ -68,6 +69,10 @@ public extension GatewayClient {
         }
         object["prompt"] = prompt
         if let access { object["access"] = access }
+        object.removeValue(forKey: "creditApproval")
+        if let creditApproval {
+            object["creditApproval"] = try JSONSerialization.jsonObject(with: Self.encoder.encode(creditApproval))
+        }
         var req = request("runs", method: "POST")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: object)

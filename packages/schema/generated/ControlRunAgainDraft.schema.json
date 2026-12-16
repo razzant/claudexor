@@ -574,6 +574,33 @@
               ],
               "description": "Explicit per-run credential profile id; null FORCES the engine-default ladder past a thread-sticky profile; unknown/disabled ids refuse, never default."
             },
+            "creditApproval": {
+              "type": "object",
+              "properties": {
+                "client": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+                },
+                "revisions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "Opaque revision of one enabled consent."
+                  },
+                  "minItems": 1,
+                  "description": "Revisions of the enabled consents this request may draw on."
+                }
+              },
+              "required": [
+                "client",
+                "revisions"
+              ],
+              "additionalProperties": false,
+              "description": "Enabled account-credit consents (revisions) this request may continue on; omitted or absent means no paid continuation."
+            },
             "delegate": {
               "type": "boolean",
               "description": "Agent-only: inject the Claudexor delegation belt so the harness can spawn bounded isolated sub-runs; non-agent modes refuse, while known belt or harness unavailability degrades before start to ordinary Agent with a durable warning."

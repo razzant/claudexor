@@ -29,6 +29,14 @@ export const HarnessRequestRefusal = z
       native_code: z.string().min(1),
     }),
     z.object({
+      kind: z.literal("process_argument_too_large"),
+      argument: z.enum(["--rules", "--json-schema"]),
+      unit: z.enum(["utf8_bytes", "utf16_code_units"]),
+      actual: z.number().int().positive().safe().describe("Argument value size including NUL."),
+      limit: z.number().int().positive().safe().describe("Operating system limit including NUL."),
+      source: z.enum(["linux_max_arg_strlen", "windows_create_process_w"]),
+    }),
+    z.object({
       kind: z.literal("vendor_cli_too_old"),
       native_code: z.literal("claude_code_version_too_old"),
       source: z.literal("claude_stdout"),
@@ -86,7 +94,7 @@ export const HarnessRequestRefusal = z
     }),
   ])
   .describe(
-    "Request refusal that stops retries and account rotation on its harness: vendor-attested input, executable and credential-source causes and an explicit vendor not-retryable verdict, a raw API request carrying native media whose POST was attempted and may have reached the provider without a usable answer (it may have been processed and billed), or a raw API answer that is the provider's explicit refusal instead of the requested patch (its words are the attempt's final message and its usage is kept), each with its own evidence.",
+    "Request refusal that stops retries and account rotation on its harness: a proved local process-argument overflow before launch, vendor-attested input, executable and credential-source causes and an explicit vendor not-retryable verdict, a raw API request carrying native media whose POST was attempted and may have reached the provider without a usable answer (it may have been processed and billed), or a raw API answer that is the provider's explicit refusal instead of the requested patch (its words are the attempt's final message and its usage is kept), each with its own evidence.",
   );
 export type HarnessRequestRefusal = z.infer<typeof HarnessRequestRefusal>;
 

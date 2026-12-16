@@ -46,13 +46,14 @@ struct AuthSheet: View {
             $0.profile.harnessId == family.setupHarnessId && $0.profile.profileId == profileId
         }?.status
     }
-    /// What "logged in" means for THIS sheet's target store. Mirrors the
-    /// engine's verification predicate: available AND a PASSED probe — a
-    /// present-but-wrong login (available + failed) is not "verified".
+    /// "Logged in" for THIS target store: the engine's available AND PASSED probe; available + failed is not.
     private var targetVerified: Bool {
         guard profileId != nil else { return nativeReady }
         return profileStatus?.availability == "available" && profileStatus?.verification == "passed"
     }
+    /// Signed in but refused where it is (#793, `isUnsupportedLocation`): explained and managed,
+    /// never called verified or prompted.
+    private var targetRefused: Bool { profileStatus?.isUnsupportedLocation == true }
     private var nativeHarness: SetupHarness? { SetupHarness(rawValue: family.setupHarnessId) }
     private var job: SetupJob? { lifecycle.job }
     private var setupTarget: AuthSheetPresentation.SetupTarget {
@@ -114,7 +115,7 @@ struct AuthSheet: View {
                         family: family,
                         profileId: profileId,
                         targetVerified: targetVerified,
-                        profileStatus: profileStatus,
+                        profileStatus: profileStatus, readinessFresh: model.activeAccountsReadinessFresh,
                         isReady: isReady,
                         info: currentInfo)
                     if nativeHarness != nil, !supportsAccountsPanel { nativeSetupPanel }
@@ -125,10 +126,7 @@ struct AuthSheet: View {
                             loginDisabled: newSetupDisabled,
                             // Every row is a registry row (unified account
                             // model) — drill into that exact account's login.
-                            login: { row in
-                                model.authSheetTarget = AuthSheetTarget(
-                                    family: row.family, profileId: row.profileId, autoStartLogin: true)
-                            },
+                            login: { model.authSheetTarget = AccountsPresentation.authSheetTarget(for: $0) },
                             // The empty-family bootstrap sign-in: a profile-less
                             // login the engine resolves onto the
                             // `<harness>-default` row (K.4).
@@ -249,7 +247,7 @@ struct AuthSheet: View {
     // The native-setup panel is pure rendering in AuthSheetNativeSetupPanel.swift.
     private var nativeSetupPanel: some View {
         AuthSheetNativeSetupPanel(
-            targetVerified: targetVerified,
+            targetVerified: targetVerified, targetRefused: targetRefused,
             newSetupDisabled: newSetupDisabled,
             actionInFlight: actionInFlight,
             profileId: profileId, family: family,
@@ -275,7 +273,9 @@ struct AuthSheet: View {
             reconnect: { Task { await reconnectSetupState() } },
             deviceAuthFallback: AuthSheetPresentation.deviceAuthFallback(job: job),
             startTerminalFallback: { Task { await startTerminalFallback() } },
-            targetMismatchMessage: setupTargetMismatchMessage
+            targetMismatchMessage: setupTargetMismatchMessage,
+            refusal: AuthSheetPresentation.jobRefusal(job, sheetHarnessId: family.setupHarnessId, sheetProfileId: profileId,
+                accounts: model.activeCredentialProfiles, readinessFresh: model.activeAccountsReadinessFresh)
         )
     }
 
@@ -303,7 +303,7 @@ struct AuthSheet: View {
         return AuthSheetPresentation.primaryCTA(
             healthOk: isReady,
             nativeSupported: nativeHarness != nil,
-            nativeReady: targetVerified,
+            nativeReady: targetVerified, nativeRefused: targetRefused,
             keyStored: secretName.map { name in model.activeStoredSecrets.contains { $0.name == name } } ?? false,
             streamLost: lifecycle.connection == .streamLost,
             jobActive: hasActiveJob,
@@ -342,7 +342,7 @@ struct AuthSheet: View {
             requested: autoStartLogin,
             consumed: didAutoStartLogin,
             lifecycle: lifecycle,
-            targetVerified: targetVerified)
+            targetVerified: targetVerified, targetRefused: targetRefused)
         {
             didAutoStartLogin = true
             await runLogin()
@@ -354,7 +354,7 @@ struct AuthSheet: View {
         for await next in updates {
             if Task.isCancelled { break }
             lifecycle = next
-            if let job = next.job { status = job.message }
+            if next.job != nil { status = "" } // its panel states job.message once
             // No job but a lastError means a DEFINITIVE rejection (e.g. the 409
             // login-conflict) — surface the daemon's reason in the always-visible
             // footer status instead of swallowing it.

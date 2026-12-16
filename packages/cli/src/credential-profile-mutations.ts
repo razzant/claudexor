@@ -8,7 +8,7 @@
  */
 import { existsSync, rmSync } from "node:fs";
 import { join, sep } from "node:path";
-import { loadConfig, updateGlobalConfig } from "@claudexor/config";
+import { loadConfig, readAccountCreditGrants, updateGlobalConfig } from "@claudexor/config";
 import {
   canonicalIsolationLocator,
   credentialProfilePolicyProblem,
@@ -26,6 +26,7 @@ import {
   removeAccountsMigrationRecord,
 } from "./accounts-unified-migration.js";
 import { profileDoctorStatus } from "./accounts-projection.js";
+import type { ModelLoginReadiness } from "./model-login-readiness.js";
 import { canonicalProfileLoginDir, isConfigDirLoginHarness } from "./config-dir-login-harnesses.js";
 import { assertCredentialProfileRegistered } from "./profile-compatibility.js";
 import { removeProfileFromRegistry } from "./profile-registration.js";
@@ -51,6 +52,8 @@ export interface CredentialProfileMutationDeps {
     keepsBinding?: boolean;
   }) => void;
   activeLoginJob: (harnessId: string, profileId: string) => ControlSetupJob | undefined;
+  /** The receipt's refusal retires a dated sign-in confirmation (#793). */
+  loginReadiness?: ModelLoginReadiness;
   /** Deterministic platform-policy tests; production uses process.platform. */
   platform?: NodeJS.Platform;
 }
@@ -139,7 +142,7 @@ export function credentialProfileMutations(deps: CredentialProfileMutationDeps) 
         // Same vendor overlay the listing applies: a single-profile response
         // must not re-declare a revoked credential `passed` (INV-135 honesty).
         status: vendorVerifiedProfileStatus(
-          await profileDoctorStatus(updated, deps.platform),
+          await profileDoctorStatus(updated, deps.platform, deps.loginReadiness),
           deps.quotaRegistry().read(),
         ),
       };
@@ -161,11 +164,18 @@ export function credentialProfileMutations(deps: CredentialProfileMutationDeps) 
           { status: 409 },
         );
       }
-      assertCredentialProfileRegistered(
-        loadConfig(NO_PROJECT_ROOT).global.credential_profiles,
-        harnessId,
-        profileId,
-      );
+      const profiles = loadConfig(NO_PROJECT_ROOT).global.credential_profiles;
+      assertCredentialProfileRegistered(profiles, harnessId, profileId);
+      if (
+        harnessId === "codex" &&
+        profiles.some(
+          (p) =>
+            p.harness_id === harnessId &&
+            p.profile_id === profileId &&
+            p.credential_kind === "config_dir_login",
+        )
+      )
+        readAccountCreditGrants(); // refuse known storage faults before deleting owned material
       deps.threads.invalidateCredentialProfile(harnessId, profileId);
       // INV-034 lifecycle owner (b): the deleted account's durable per-lane
       // read-only homes must not survive to be resumed. Sweep them across every

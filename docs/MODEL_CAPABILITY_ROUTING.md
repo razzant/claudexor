@@ -54,7 +54,10 @@ and that account has neither a capability row nor a live refusal or overload/ser
 observation for the model,
 it stays first even when its catalog does not list the model (catalogs can lag).
 A marked account remains usable as a last fallback. Catalog acquisition failure
-does not become an advisory miss.
+does not become an advisory miss. For a request with current credit approval,
+finish ordinary selection, including its selectable fallbacks, before trying
+the [native-credit tier](ARCHITECTURE.md#native-credit-admission). A pin never
+changes accounts. Catalog discovery is separate from a generation's approval.
 
 ## Content refusals
 
@@ -157,9 +160,10 @@ A mark's `since` names its episode: renewals and probes keep it, while service
 on that account, a catalog or identity change, eviction or a daemon restart
 starts a new one. A host can therefore tell one ongoing case from a new one.
 When `modelMarks` also holds the refusing account, `alternativeRemains=false`
-means every eligible account carries a capability mark for the model. Eligible
-means selectable now: enabled, signed in, within quota and with a readable
-catalog, so an account whose window is spent is not counted until it resets.
+means every eligible account carries a capability mark for the model. For this
+retry signal an eligible alternative is an ordinary candidate: enabled, signed
+in, within quota and with a readable catalog. A credit grant does not turn a
+spent window into ordinary quota.
 The rule never fires while the last unmarked account keeps refusing in words no
 rule recognizes: nothing can confirm such an account.
 

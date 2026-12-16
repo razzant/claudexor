@@ -1,13 +1,20 @@
-import type { ModelImageFacet } from "@claudexor/core";
+import type { ModelAdapterContext, ModelImageFacet } from "@claudexor/core";
 import { redactSecrets } from "@claudexor/util";
-import type { CredentialUnusableLedger, QuotaRegistry } from "@claudexor/daemon";
+import {
+  codexCreditPayerId,
+  type CredentialUnusableLedger,
+  type QuotaRegistry,
+} from "@claudexor/daemon";
 import { createCredentialExecutionObserver } from "@claudexor/orchestrator";
 import {
   ModelFailureFact,
   type ControlProblem,
+  type CredentialProfile,
   type HarnessEvent,
+  type ModelRoute,
   type ModelUsage,
 } from "@claudexor/schema";
+import type { Dependencies } from "./model-service-dependencies.js";
 
 /** Bind at the real catalog/inference boundary, before any provider work.
  * Raw models translate their typed result into the same observation owner
@@ -74,15 +81,18 @@ export function bindModelAccountEvidence(args: {
         failureCause !== null
           ? failureCause === "quota" || failureCause === "rate_limit" || failureCause === "auth"
           : !isServerFailure;
-      if (
-        !isServerFailure &&
-        allowsPacing &&
-        (typeof context.resetsAt === "string" || typeof context.retryAfterMs === "number")
-      ) {
+      const dated =
+        typeof context.resetsAt === "string" || typeof context.retryAfterMs === "number";
+      // A typed Codex quota refusal without timing can be an exhausted credit
+      // balance. Feed it to the existing bounded recheck, not a quota reset.
+      const undatedUsageRefusal =
+        dispatched && args.harnessId === "codex" && failureCause === "quota" && !dated;
+      if (!isServerFailure && allowsPacing && (dated || undatedUsageRefusal)) {
         event.rate_limit = {
           applies_to_request_kinds: ["text"],
           resets_at: typeof context.resetsAt === "string" ? context.resetsAt : null,
           retry_delay_ms: typeof context.retryAfterMs === "number" ? context.retryAfterMs : null,
+          ...(undatedUsageRefusal ? { reopening: "unknown" as const } : {}),
         };
       }
       observer.observe(event);
@@ -117,6 +127,46 @@ export function bindModelAccountEvidence(args: {
       if (!args.authenticationOnly && args.unusable.current(binding))
         args.quota().ingest(args.harnessId, event);
     },
+  };
+}
+
+/** Bind the authenticated route once at dispatch. The quota owner checks the
+ * still-current payer and can only invalidate older paired credit evidence. */
+export function bindModelCreditDepletion(
+  profile: CredentialProfile,
+  route: ModelRoute,
+  { unusable, quota, warn }: Pick<Dependencies, "unusable" | "quota" | "warn">,
+): ModelAdapterContext["onCreditDepletion"] {
+  const { profile_id: profileId } = profile;
+  if (
+    profile.harness_id !== "codex" ||
+    profile.credential_kind !== "config_dir_login" ||
+    route.source !== "codex" ||
+    route.credentialProfileId !== profileId ||
+    !route.accountFingerprint
+  )
+    return undefined;
+  const { accountFingerprint } = route;
+  const { credentials } = unusable;
+  const generation = credentials.bindingGeneration("codex", profileId);
+  return (ts) => {
+    if (credentials.bindingGeneration("codex", profileId) !== generation) return;
+    try {
+      quota().ingest(
+        "codex",
+        {
+          type: "status",
+          session_id: "model-operation",
+          ts,
+          credential_route: "vendor_native",
+          credential_profile_id: profileId,
+          payload: { codex_credits_depleted: true },
+        },
+        codexCreditPayerId(accountFingerprint),
+      );
+    } catch (error) {
+      warn?.(`Model credit evidence was not recorded: ${redactSecrets(String(error))}`);
+    }
   };
 }
 

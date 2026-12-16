@@ -1,11 +1,23 @@
-import { describe, expect, it, vi } from "vitest";
-import { PlanQuestion } from "@claudexor/schema";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CONTROL_PROTOCOL_MAJOR, PlanQuestion } from "@claudexor/schema";
 import {
   collectPlanAnswers,
   composePlanAnswerPrompt,
   resolvePlanAnswer,
+  runPlanQuestionLoop,
   type PlanAnswerIo,
 } from "./plan-question-loop.js";
+
+vi.mock("node:readline/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:readline/promises")>()),
+  createInterface: () => ({ question: async () => "1", close: () => undefined }),
+}));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 const q = (
   over: Partial<PlanQuestion> & { id: string; kind: PlanQuestion["kind"] },
@@ -117,3 +129,51 @@ describe("collectPlanAnswers", () => {
     expect(question).toHaveBeenCalledTimes(3);
   });
 });
+
+it.each([0, 1.25])(
+  "carries an explicit $%s cap to the follow-up POST without credits",
+  async (maxUsd) => {
+    const addr = { baseUrl: "http://fixture.invalid", token: "synthetic" };
+    vi.stubEnv("CLAUDEXOR_DAEMON_OWNER", "standalone");
+    vi.spyOn(process, "stdin", "get").mockReturnValue({ isTTY: true } as typeof process.stdin);
+    const fetchFixture = vi.fn(async (url: string, init: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/v2/runs/plan-a") {
+        return Response.json({
+          planReadiness: { state: "needs_answers", questionCount: 1 },
+          planQuestions: [single],
+        });
+      }
+      if (path === "/v2/operations") {
+        return Response.json({ protocolMajor: CONTROL_PROTOCOL_MAJOR, operations: [] });
+      }
+      if (path === "/v2/threads/thread-a/turns" && init.method === "POST") {
+        return Response.json({ jobId: "job", runId: null, runDir: null }, { status: 202 });
+      }
+      throw new Error(`Unexpected fixture address ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchFixture);
+    const client = { status: vi.fn().mockResolvedValue({ state: "failed" }) };
+    await runPlanQuestionLoop({
+      client: client as never,
+      addr,
+      threadId: "thread-a",
+      runId: "plan-a",
+      interactive: true,
+      paidBudget: { kind: "finite", maxUsd },
+    });
+    const posts = fetchFixture.mock.calls.filter(([, init]) => init.method === "POST");
+    expect(posts).toHaveLength(1);
+    const body = JSON.parse(String(posts[0]?.[1].body));
+    expect(body).toMatchObject({
+      mode: "plan",
+      answersPlanRunId: "plan-a",
+      paidBudget: { kind: "finite", maxUsd },
+      prompt: expect.stringContaining("Postgres"),
+    });
+    expect(body).not.toHaveProperty("creditApproval");
+    expect(fetchFixture.mock.calls.filter(([url]) => url.endsWith("/v2/operations"))).toHaveLength(
+      maxUsd === 0 ? 0 : 1,
+    );
+  },
+);

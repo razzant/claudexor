@@ -10,6 +10,7 @@ import {
 import {
   ControlProblem,
   REOPENING_UNKNOWN_REFUSAL_CODE,
+  isUnsupportedLocationStatus,
   type AccountCatalogAvailability,
   type CredentialProfile,
   type CredentialUnusableObservation,
@@ -101,9 +102,11 @@ async function accountAvailability(
   );
   if (!profileStatusAdmits(profile, status)) {
     const refusal = applicableCredentialUnusable(status, evidence);
+    // #793: signed in but refused where it is; sign-in guidance would not help.
+    const location = isUnsupportedLocationStatus(status);
     const revoked = refusal
       ? refusal.code === "auth_revoked"
-      : status.verification_source === "vendor" && status.verification === "failed";
+      : !location && status.verification_source === "vendor" && status.verification === "failed";
     const unknown = !revoked && (status.availability === "unknown" || status.stale === true);
     return {
       ...row,
@@ -113,10 +116,14 @@ async function accountAvailability(
           ? "catalog_account_status_unknown"
           : revoked
             ? "auth_required"
-            : refusal
-              ? "credential_unusable"
-              : "auth_unavailable",
-        "The account has no verified current catalog credential",
+            : location
+              ? "account_location_unsupported"
+              : refusal
+                ? "credential_unusable"
+                : "auth_unavailable",
+        location
+          ? "The vendor does not offer its service to this signed-in account in its current location"
+          : "The account has no verified current catalog credential",
         { observedAt: status.last_verified_at },
       ),
       canReadCatalog: false,

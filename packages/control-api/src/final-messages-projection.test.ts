@@ -291,6 +291,15 @@ describe("final-messages discovery and bytes over HTTP", () => {
             schemaRef: null,
             description: expect.stringContaining("accepted by 6.6.4 strict readers"),
           },
+          {
+            name: "x-claudexor-account-credits",
+            location: "header",
+            required: false,
+            repeatable: false,
+            enum: ["1"],
+            schemaRef: null,
+            description: expect.stringContaining("credit admissions an attempt actually selected"),
+          },
         ],
       });
       const readAs620 = releasedRunReader("ControlRunDetail");

@@ -25,7 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { loadConfig, updateGlobalConfig } from "@claudexor/config";
+import { loadConfig, readAccountCreditGrants, updateGlobalConfig } from "@claudexor/config";
 import { normalizeThroughExistingAncestor } from "@claudexor/core";
 import { claudeAccountIdentity, defaultNativeClaudeConfigDir } from "@claudexor/harness-claude";
 import { codexAccountIdentity, defaultNativeCodexHome } from "@claudexor/harness-codex";
@@ -472,6 +472,7 @@ export function rollbackAccountsUnifiedMigration(
     const record = Object.prototype.hasOwnProperty.call(file, target) ? file[target] : undefined;
     if (!record) continue;
     const rowId = record.row_id;
+    if (target === "codex") readAccountCreditGrants();
     // Phase ROLLING_BACK persists BEFORE the first reverse step: a crash
     // mid-rollback must not leave a record whose phase claims a completed
     // forward migration while continuity is half-reversed. The startup

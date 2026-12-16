@@ -287,6 +287,48 @@ describe("differentialSubjectVerdict (A7 — dead credential vs spent quota)", (
         }),
     });
     expect(verdict).toMatchObject({ code: "verification_failed", source: "local_probe" });
+    // A typed location refusal (#793) is read again by every probe, never marked for an hour.
+    await expect(
+      differentialSubjectVerdict({
+        harnessId: "agy",
+        profile: { ...work, harness_id: "agy" },
+        model: null,
+        quota: emptyQuota,
+        transients: [],
+        probe: (profile) =>
+          Promise.resolve({
+            profile_id: profile.profile_id,
+            harness_id: profile.harness_id,
+            availability: "available",
+            verification: "failed",
+            verification_source: "vendor",
+            verification_reason: "unsupported_location",
+            detail: "fixture vendor sentence",
+            last_verified_at: null,
+          }),
+      }),
+    ).resolves.toBeNull();
+    // Only that reason's supported tuple counts; an impossible one stays a failure.
+    await expect(
+      differentialSubjectVerdict({
+        harnessId: "agy",
+        profile: { ...work, harness_id: "agy" },
+        model: null,
+        quota: emptyQuota,
+        transients: [],
+        probe: (profile) =>
+          Promise.resolve({
+            profile_id: profile.profile_id,
+            harness_id: profile.harness_id,
+            availability: "unavailable",
+            verification: "failed",
+            verification_source: "vendor",
+            verification_reason: "unsupported_location",
+            detail: "fixture rejection",
+            last_verified_at: null,
+          }),
+      }),
+    ).resolves.toMatchObject({ code: "verification_failed", source: "local_probe" });
     // The default subject has no per-profile probe surface: no evidence, no verdict.
     await expect(
       differentialSubjectVerdict({

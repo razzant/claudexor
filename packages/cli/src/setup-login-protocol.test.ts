@@ -44,6 +44,7 @@ beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "setup protocol with spaces ")));
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
@@ -217,6 +218,7 @@ else fs.writeFileSync('observed.json', JSON.stringify({ args: process.argv.slice
     const { manifestPath } = prepare("#!/bin/sh\nexit 0\n");
     const safeEnvironment = {
       CLAUDEXOR_CODEX_NATIVE_HOME: join(root, "disposable-codex-home"),
+      CODEX_CA_CERTIFICATE: join(root, "codex ca.pem"),
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
       LC_CTYPE: "en_US.UTF-8",
@@ -226,6 +228,7 @@ else fs.writeFileSync('observed.json', JSON.stringify({ args: process.argv.slice
     };
     const secrets = {
       OPENAI_API_KEY: "provider-secret",
+      OPENAI_BASE_URL: "https://fixture.invalid",
       ANTHROPIC_API_KEY: "provider-secret",
       GOOGLE_API_KEY: "provider-secret",
       CLAUDEXOR_DAEMON_TOKEN: "control-secret",
@@ -971,6 +974,9 @@ describe("D-17 device-code runner worker", () => {
       userCode: "SECR-ET99",
     };
 
+    const ca = join(root, "codex ca.pem");
+    vi.stubEnv("CODEX_CA_CERTIFICATE", ca);
+    vi.stubEnv("OPENAI_BASE_URL", "https://fixture.invalid");
     let appServerOptions: SpawnOptions | undefined;
     const exit = await runSetupLoginWorker(manifestPath, {
       processGroupService: processGroups(),
@@ -983,6 +989,8 @@ describe("D-17 device-code runner worker", () => {
     expect(exit).toBe(0);
     // No Terminal: the console-less worker's app-server opens no console window.
     expect(appServerOptions).toMatchObject({ stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    expect(appServerOptions?.env?.CODEX_CA_CERTIFICATE).toBe(ca);
+    expect(appServerOptions?.env).not.toHaveProperty("OPENAI_BASE_URL");
     expect(appServerOptions?.detached).toBeFalsy(); // it stays in the worker's process group
 
     // The one-time code rides ONLY the transient sidecar.

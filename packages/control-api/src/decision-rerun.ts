@@ -60,6 +60,9 @@ export async function rerunWithFeedback(
     retryOf: _retryOf,
     protectedPathApprovals: _protectedPathApprovals,
     deferredDefaults: _deferredDefaults,
+    // A decision rerun is a NEW run with no caller body: the source's
+    // per-request credit approval is never inherited (#842).
+    creditApproval: _creditApproval,
     ...original
   } = source;
   let params: ControlRunStartRequest;
@@ -164,9 +167,13 @@ export async function rerunWithFeedback(
     // request that durably accepted the command owns this audit side effect;
     // same-key replays return the same run without duplicating history.
     if (job.reused === false) {
+      const omittedControls = [
+        ...(_deferredDefaults ? ["deferredDefaults"] : []),
+        ...(_creditApproval ? ["creditApproval"] : []),
+      ];
       ctx.appendAudit(rec, {
         decision: body.action,
-        ...(_deferredDefaults ? { omitted_controls: ["deferredDefaults"] } : {}),
+        ...(omittedControls.length > 0 ? { omitted_controls: omittedControls } : {}),
         ...(run.runId ? { new_run_id: run.runId } : { new_job_id: run.id }),
       });
     }

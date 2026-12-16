@@ -34,6 +34,7 @@ export { gcCommand } from "./gc-command.js";
 import { harnessListPath, requestedHarnesses, unknownHarnesses } from "./ops-harness-selection.js";
 import { CliError, controlProblemError, renderCliFailure, usageError } from "./cli-error.js";
 import { accountsCommand, profilesCommand, secretsCommand } from "./credential-commands.js";
+import { daemonFloorCommand } from "./daemon-floor-command.js";
 import { CLI_DAEMON_LAUNCH_SOURCES, launchDetachedDaemon } from "./daemon-launch.js";
 import { reportDaemonStartReady } from "./daemon-start-report.js";
 import { daemonLoopLine, daemonStoreLine } from "./daemon-status-report.js";
@@ -102,6 +103,7 @@ export function dispatchOpsCommand(
 export async function daemonCommand(args: ParsedArgs, json: boolean): Promise<number> {
   daemonOwner();
   const sub = args._[1] ?? "status";
+  if (sub === "floor") return daemonFloorCommand(json);
   if (["start", "stop", "rotate-token"].includes(sub)) assertOperatorDaemonLifecycle();
   if (sub === "start") {
     // Probe FIRST: with a live daemon the spawned child dies on the singleton
@@ -283,7 +285,7 @@ export async function daemonCommand(args: ParsedArgs, json: boolean): Promise<nu
     }
     return renderCliFailure(
       json,
-      usageError("usage: claudexor daemon start|status|stop|logs|rotate-token"),
+      usageError("usage: claudexor daemon start|status|stop|logs|floor|rotate-token"),
     );
   } catch (err) {
     const message = `claudexord not reachable (${err instanceof Error ? err.message : String(err)})`;

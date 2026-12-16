@@ -8,6 +8,8 @@ export interface SkippedLaunchCandidate {
   reason: string;
   /** The provable non-image this candidate would have run (itself, a target, an interpreter). */
   image?: string;
+  /** Refused by its program's declared package launcher (#667), not the generic rule. */
+  packaged?: true;
 }
 
 /**
@@ -123,9 +125,11 @@ const REINSTALL = "the install is incomplete or damaged, reinstall it";
  * search could otherwise start a file nobody selected or inspected (an image in
  * the cwd or under a relative PATH entry), or when the search would reach a
  * provable non-image. The message leads with the refused file and the verdict,
- * so a bounded copy keeps both. An unsupported launcher script keeps ENOEXEC.
- * Otherwise null: the OS keeps its own search, which finds nothing (ENOENT) or
- * nothing proven broken.
+ * so a bounded copy keeps both. An unsupported launcher script keeps ENOEXEC,
+ * and so does a declared package that refused its own builds: the OS search
+ * would otherwise take that package's reason away, or start a file of it that
+ * nobody selected. Otherwise null: the OS keeps its own search, which finds
+ * nothing (ENOENT) or nothing proven broken.
  */
 export function windowsLaunchRefusal(
   bin: string,
@@ -147,11 +151,12 @@ export function windowsLaunchRefusal(
       : undefined;
   const refused = searched ?? skipped.find((item) => item.image !== undefined);
   if (refused?.image === undefined) {
-    if (!script) return null;
+    const packaged = skipped.find((item) => item.packaged);
+    if (!script && !packaged) return null;
     const message = skipped.length
       ? `Cannot launch ${describeSkipped(skipped)}`
       : `Unsupported Windows launcher: ${bin}`;
-    return { code: "ENOEXEC", path: bin, message };
+    return { code: "ENOEXEC", path: packaged?.path ?? bin, message };
   }
   const via = refused.path === refused.image ? "" : ` (run by ${refused.path})`;
   const others = skipped.filter((item) => item !== refused);

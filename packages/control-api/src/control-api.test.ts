@@ -886,6 +886,12 @@ describe("DaemonControlApiServer", () => {
           location: "header",
           enum: ["1"],
         }),
+        // #793: the typed vendor reason of a status is negotiated too.
+        expect.objectContaining({
+          name: "x-claudexor-profile-reasons",
+          location: "header",
+          enum: ["1"],
+        }),
       ]);
       expect(credentialProfiles?.responseSchema).toBe("ControlCredentialProfilesQueryResponse");
       const models = ops.find((o) => o.path === "/v2/harnesses/:id/models");

@@ -1,0 +1,52 @@
+{
+  "$ref": "#/definitions/ControlAccountCreditsUpdateRequest",
+  "definitions": {
+    "ControlAccountCreditsUpdateRequest": {
+      "type": "object",
+      "properties": {
+        "client": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+        },
+        "harnessId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Harness family of the account."
+        },
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Login profile the consent binds to."
+        },
+        "payerId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Opaque identity of the confirmed subscriber and account pair, as last read."
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Revision of the consent as last read."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "true grants the consent for this binding; false revokes it."
+        }
+      },
+      "required": [
+        "client",
+        "harnessId",
+        "profileId",
+        "payerId",
+        "revision",
+        "enabled"
+      ],
+      "additionalProperties": false,
+      "description": "Request body for PATCH /v2/account-credits."
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}

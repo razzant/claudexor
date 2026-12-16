@@ -136,6 +136,7 @@ export interface AgyProfileProbeDeps {
 export type AgyModelProbe =
   | { kind: "authenticated"; modelId: string | null }
   | { kind: "unauthenticated"; detail: string }
+  | { kind: "unsupported_location"; detail: string }
   | { kind: "local_timeout"; detail: string }
   | { kind: "probe_failed"; detail: string };
 
@@ -165,7 +166,8 @@ export async function defaultAgyModelProbe(
  * diagnostic string cannot substitute for it. */
 export function classifyAgyModelProbeResult(result: AgyPrintCommandResult): AgyModelProbe {
   const classified = classifyAgyPrintResult(result);
-  if (classified.kind === "unauthenticated") return classified;
+  if (classified.kind === "unauthenticated" || classified.kind === "unsupported_location")
+    return classified;
   if (classified.kind === "probe_failed") {
     return result.kind === "failed" && result.reason === "timed_out" && result.quietLocalTimeout
       ? { kind: "local_timeout", detail: classified.detail }
@@ -183,6 +185,38 @@ export function classifyAgyModelProbeResult(result: AgyPrintCommandResult): AgyM
   return typeof id === "string" && id.trim()
     ? { kind: "authenticated", modelId: id }
     : { kind: "probe_failed", detail: "agy model envelope carried no model id" };
+}
+
+/** The status of the vendor's explicit refusal of one profile, for the doctor
+ * probe and the quota cycle's reads alike (#793). A rejected sign-in is
+ * unavailable. A location refusal is signed in but unusable, dated when the
+ * vendor was asked; the fixed sentence is its whole detail, no login a cure. */
+export function agyVendorRefusalStatus(
+  profileId: string,
+  refusal: { kind: "unauthenticated" | "unsupported_location"; detail: string },
+  askedAt: string,
+): CredentialProfileStatus {
+  const vendor = {
+    profile_id: profileId,
+    harness_id: "agy",
+    verification: "failed",
+    verification_source: "vendor",
+  };
+  return CredentialProfileStatusSchema.parse(
+    refusal.kind === "unauthenticated"
+      ? {
+          ...vendor,
+          availability: "unavailable",
+          detail: `Antigravity rejected the named binding credential: ${refusal.detail}`,
+        }
+      : {
+          ...vendor,
+          availability: "available",
+          verification_reason: "unsupported_location",
+          detail: refusal.detail,
+          last_verified_at: askedAt,
+        },
+  );
 }
 
 /**
@@ -224,6 +258,9 @@ export async function probeAgyCredentialProfile(
       error instanceof Error ? error.message : String(error),
     ).slice(0, 300);
   }
+  // When the vendor was asked: a refusal is dated no later than its question,
+  // so evidence observed while it ran is never older than it (#793).
+  const askedAt = nowIso();
   const probe = await deps.runModelProbe(route.env, abortSignal);
   // The id comes from the vendor's stdout: the detail names it only when it is
   // one of the adapter's own model hints, never an arbitrary value (#709).
@@ -245,14 +282,8 @@ export async function probeAgyCredentialProfile(
           : ""),
       last_verified_at: nowIso(),
     });
-  if (probe.kind === "unauthenticated")
-    return CredentialProfileStatusSchema.parse({
-      ...base,
-      availability: "unavailable",
-      verification: "failed",
-      verification_source: "vendor",
-      detail: `Antigravity rejected the named binding credential: ${probe.detail}`,
-    });
+  if (probe.kind === "unauthenticated" || probe.kind === "unsupported_location")
+    return agyVendorRefusalStatus(profile.profile_id, probe, askedAt);
   if (probe.kind === "local_timeout" && !keychainSetupWarning) deps.onLocalTimeout?.();
   return CredentialProfileStatusSchema.parse({
     ...base,

@@ -3,6 +3,11 @@ export { appendRunAuditEvent } from "./run-audit.js";
 export { readRunEventFacts, readRunFinalMessages } from "./run-event-facts.js";
 export { readRunEarlierAssistantOutputView } from "./primary-output.js";
 export { controlRoute } from "./run-card-facts.js";
+export {
+  ACCOUNT_CREDITS_HEADER,
+  ACCOUNT_CREDITS_HEADER_PARAM,
+  readsAccountCredits,
+} from "./account-credits-read.js";
 export * from "./control-protocol.js";
 export * from "./operation-catalog.js";
 export { readTaskGroupRuns } from "./task-group-routes.js";

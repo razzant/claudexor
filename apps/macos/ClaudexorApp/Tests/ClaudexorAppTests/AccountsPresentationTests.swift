@@ -110,6 +110,171 @@ import Testing
         #expect(notice.message == nil)
     }
 
+    /// #793 through the real projection, with agy's real rows (no machine-readable
+    /// identity): an account the vendor refused where it is shows that sentence
+    /// once, in full, opens its sheet without a login and confirms a remote one by
+    /// account and host; a failed refresh keeps it as the last refusal until a newer
+    /// answer replaces it; an ordinary agy failure, a verified row and a reason the
+    /// contract does not pair keep theirs.
+    @MainActor
+    @Test func agyLocationRefusalShowsItsSentenceOnceAndNeverStartsALogin() throws {
+        let model = AppModel(client: nil, requestNotificationAuthorization: false)
+        let sentence = "Your current account is not eligible for Antigravity, because it is not "
+            + "currently available in your location. Last checked 2026-12-12T10:00:00.000Z."
+        let failure = "agy returned an unsuccessful status (exit 1; status ERROR)"
+        let accepted = "Antigravity accepted the named binding; whether the credential is backed "
+            + "by a keyring or file is not inferred"
+        func entry(_ id: String, _ availability: String, _ verification: String, _ detail: String,
+                   reason: String? = nil) -> String {
+            """
+            {"profile":{"profile_id":"\(id)","harness_id":"agy","display_name":"\(id)",
+              "credential_kind":"config_dir_login","enabled":true},
+             "status":{"availability":"\(availability)","verification":"\(verification)",
+              "verification_source":"vendor","detail":"\(detail)"
+              \(reason.map { ",\"verification_reason\":\"\($0)\"" } ?? "")},
+             "identity":null}
+            """
+        }
+        let refusedJSON = entry("refused", "available", "failed", sentence, reason: "unsupported_location")
+        let failingJSON = entry("failing", "unknown", "not_run", failure)
+        let verifiedJSON = entry("verified", "available", "passed", accepted)
+        model.credentialProfiles = try JSONDecoder().decode(
+            [CredentialProfileEntry].self, from: Data("[\(refusedJSON),\(failingJSON),\(verifiedJSON)]".utf8))
+        let rows = AccountsPresentation.rows(model: model)
+        let refused = try #require(rows.first { $0.profileId == "refused" })
+        let failing = try #require(rows.first { $0.profileId == "failing" })
+        let verified = try #require(rows.first { $0.profileId == "verified" })
+
+        #expect(refused.locationRefused && !refused.offersLogin && refused.readiness == .unavailable)
+        #expect(refused.refusalDetail == sentence)
+        #expect(refused.secondaryLines.isEmpty)
+        #expect(refused.readinessSummary == "Signed in — not available in this location")
+        // Its sheet opens without a login; remotely a login waits for a confirmation
+        // that names the account and host and keeps that exact target.
+        #expect(AccountsPresentation.rowAction(for: refused, remote: false)
+            == .sheet(AuthSheetTarget(family: .agy, profileId: "refused", autoStartLogin: false)))
+        #expect(AccountsPresentation.rowAction(for: refused, remote: true) == .confirmRemoteLogin)
+        let hostID = UUID()
+        let confirmation = AccountsPresentation.remoteLoginConfirmation(
+            for: refused, connectionID: hostID, harness: .agy, host: "build-box")
+        #expect(confirmation.connectionID == hostID && confirmation.harness == .agy
+            && confirmation.profileID == "refused")
+        #expect(confirmation.title == "Start a new Antigravity login for refused on build-box?")
+        #expect(confirmation.message == sentence + " A new login does not change where this account is available.")
+
+        #expect(!failing.locationRefused && failing.offersLogin && failing.refusalDetail == nil)
+        #expect(failing.secondaryLines == [failure])
+        #expect(AccountsPresentation.rowAction(for: failing, remote: false)
+            == .sheet(AuthSheetTarget(family: .agy, profileId: "failing", autoStartLogin: true)))
+        #expect(AccountsPresentation.rowAction(for: failing, remote: true) == .remoteLogin)
+        #expect(!verified.offersLogin && verified.refusalDetail == nil)
+        #expect(verified.secondaryLines == [accepted])
+        #expect(AccountsPresentation.authSheetTarget(for: verified).autoStartLogin)
+
+        // A failed refresh claims no current readiness, yet keeps the last refusal as
+        // the last one: labelled so, still no login invitation here or remotely.
+        model.accountsReadinessAuthorityFresh[model.activeExecutionLocation] = false
+        let staleRows = AccountsPresentation.rows(model: model)
+        let stale = try #require(staleRows.first { $0.profileId == "refused" })
+        #expect(stale.readiness == .unknown && stale.locationRefusal == .last(sentence) && !stale.offersLogin)
+        #expect(stale.refusalDetail == "Last known: " + sentence)
+        #expect(stale.secondaryLines == ["Readiness is stale; refresh Accounts."])
+        #expect(stale.readinessSummary
+            == "Readiness unknown — last check: signed in, not available in this location")
+        #expect(AccountsPresentation.rowAction(for: stale, remote: false)
+            == .sheet(AuthSheetTarget(family: .agy, profileId: "refused", autoStartLogin: false)))
+        #expect(AccountsPresentation.rowAction(for: stale, remote: true) == .confirmRemoteLogin)
+        #expect(AccountsPresentation.remoteLoginConfirmation(
+            for: stale, connectionID: hostID, harness: .agy, host: "build-box").message
+            == "Last known: " + sentence + " A new login does not change where this account is available.")
+        // Only the refusal is kept: a stale ordinary failure still invites its login.
+        let staleFailing = try #require(staleRows.first { $0.profileId == "failing" })
+        #expect(staleFailing.locationRefusal == nil && staleFailing.offersLogin)
+        #expect(AccountsPresentation.rowAction(for: staleFailing, remote: true) == .remoteLogin)
+
+        // A newer answer replaces the kept refusal: a fresh status without it offers
+        // the login again, and a fresh pass is simply verified.
+        model.accountsReadinessAuthorityFresh[model.activeExecutionLocation] = true
+        model.credentialProfiles = try JSONDecoder().decode([CredentialProfileEntry].self, from: Data(
+            "[\(entry("refused", "unknown", "not_run", failure)),\(entry("again", "available", "passed", accepted))]"
+                .utf8))
+        let replaced = try #require(AccountsPresentation.rows(model: model).first { $0.profileId == "refused" })
+        #expect(replaced.locationRefusal == nil && replaced.offersLogin && replaced.refusalDetail == nil)
+        #expect(replaced.secondaryLines == [failure] && replaced.readinessSummary == "Not verified — log in")
+        #expect(AccountsPresentation.rowAction(for: replaced, remote: true) == .remoteLogin)
+        let passed = try #require(AccountsPresentation.rows(model: model).first { $0.profileId == "again" })
+        #expect(passed.locationRefusal == nil && !passed.offersLogin && passed.readinessSummary == "Verified")
+
+        // Only the contract's pairing counts: a reason this build does not know, or
+        // the known one beside another status, reads as none and keeps the login.
+        let others = [entry("future", "available", "failed", failure, reason: "future_reason"),
+                      entry("unpaired", "unknown", "not_run", failure, reason: "unsupported_location")]
+        model.credentialProfiles = try JSONDecoder().decode(
+            [CredentialProfileEntry].self, from: Data("[\(others.joined(separator: ","))]".utf8))
+        let unread = AccountsPresentation.rows(model: model)
+        #expect(unread.count == 2)
+        for row in unread {
+            #expect(!row.locationRefused && row.offersLogin && row.refusalDetail == nil)
+            #expect(row.secondaryLines == [failure] && row.readinessSummary == "Not verified — log in")
+        }
+    }
+
+    /// #793 at a remote location: the summary names the connection the vendor answered
+    /// through, by its nickname or alias, and never a region it cannot know.
+    @MainActor
+    @Test func remoteLocationRefusalNamesItsConnection() throws {
+        let model = AppModel(client: nil, requestNotificationAuthorization: false)
+        let json = """
+            [{"profile":{"profile_id":"work","harness_id":"agy","display_name":"work",
+              "credential_kind":"config_dir_login","enabled":true},
+              "status":{"availability":"available","verification":"failed","verification_source":"vendor",
+              "verification_reason":"unsupported_location","detail":"Not available in your location."},
+              "identity":null}]
+            """
+        let entries = try JSONDecoder().decode([CredentialProfileEntry].self, from: Data(json.utf8))
+        func summary(at location: ExecutionLocationID) throws -> String {
+            model.draftExecutionLocation = location
+            model.remoteCredentialProfiles[location] = entries
+            return try #require(AccountsPresentation.rows(model: model).first).readinessSummary
+        }
+        let alias = RemoteConnection(sshAlias: "build-box")
+        let named = RemoteConnection(sshAlias: "gpu-7", nickname: "Lab Mac")
+        model.remoteConnections = [alias, named]
+        #expect(try summary(at: alias.locationID) == "Signed in — not available through build-box")
+        #expect(try summary(at: named.locationID) == "Signed in — not available through Lab Mac")
+        #expect(try summary(at: .remote(UUID())) == "Signed in — not available through the remote host")
+        model.accountsReadinessAuthorityFresh[named.locationID] = false
+        #expect(try summary(at: named.locationID)
+            == "Readiness unknown — last check: signed in, not available through Lab Mac")
+    }
+
+    /// #793: an expanded refused card states the vendor's sentence once; a quota
+    /// absence that repeats it is named, and any other absence keeps its own words.
+    @Test func quotaAbsenceNamesTheRefusalShownAboveOnce() throws {
+        let sentence = "Your current account is not eligible for Antigravity, because it is not "
+            + "currently available in your location."
+        let shown = sentence + " Last checked 2026-12-12T10:00:00.000Z."
+        func absence(_ reason: String, _ detail: String?) throws -> QuotaAbsence {
+            try JSONDecoder().decode(QuotaAbsence.self, from: Data("""
+                {"subject":{"harness":"agy","credential_route":"vendor_native","subject_id":"work",
+                 "plan_label":null},"reason":"\(reason)","detail":\(detail.map { "\"\($0)\"" } ?? "null"),
+                 "observed_at":"2026-12-12T10:00:00.000Z"}
+                """.utf8))
+        }
+        let repeated = try absence("refresh_failed", sentence)
+        let named = "Quota refresh failed for the reason shown above."
+        #expect(AccountResourcePresentation.absenceLine(repeated, shownAbove: shown) == named)
+        #expect(AccountResourcePresentation.absenceLine(repeated, shownAbove: "Last known: " + shown) == named)
+        #expect(AccountResourcePresentation.absenceLine(repeated) == sentence)
+        let other = try absence("refresh_failed", "agy quota envelope had no groups")
+        #expect(AccountResourcePresentation.absenceLine(other, shownAbove: shown) == "agy quota envelope had no groups")
+        let bare = try absence("not_logged_in", nil)
+        #expect(AccountResourcePresentation.absenceLine(bare, shownAbove: shown) == "not logged in")
+        let unsourced = try absence("no_source", nil)
+        #expect(AccountResourcePresentation.absenceLine(unsourced, shownAbove: shown)
+            == AccountResourcePresentation.quotaAbsenceReason("no_source"))
+    }
+
     @MainActor
     @Test func enabledActionRidesTheProfilePatchRouteForEveryRow() async {
         // Unified account model: EVERY row's Enabled toggle is the profile
@@ -166,12 +331,15 @@ import Testing
     @MainActor
     @Test func accountReadinessRequiresExactPassedSourceVerification() throws {
         let model = AppModel(client: nil, requestNotificationAuthorization: false)
-        func seed(availability: String, verification: String, detail: String? = nil) throws {
+        func seed(
+            availability: String, verification: String, detail: String? = nil, reason: String? = nil
+        ) throws {
             let json = """
             [{"profile":{"profile_id":"work","harness_id":"claude","display_name":"Work",
               "credential_kind":"config_dir_login","enabled":true},
               "status":{"availability":"\(availability)","verification":"\(verification)",
-              "detail":\(detail.map { "\"\($0)\"" } ?? "null"),"last_verified_at":null}}]
+              "detail":\(detail.map { "\"\($0)\"" } ?? "null"),"last_verified_at":null
+              \(reason.map { ",\"verification_reason\":\"\($0)\"" } ?? "")}}]
             """
             model.credentialProfiles = try JSONDecoder().decode(
                 [CredentialProfileEntry].self, from: Data(json.utf8))
@@ -181,6 +349,15 @@ import Testing
         var row = try #require(AccountsPresentation.rows(model: model).first)
         #expect(row.readiness == .unavailable)
         #expect(!row.verified)
+        #expect(row.offersLogin)
+
+        // #793: the typed reason counts only beside a vendor answer; this status
+        // names no source (`local_store`), so it reads as none and keeps the login.
+        try seed(availability: "available", verification: "failed", detail: "Not here.",
+                 reason: "unsupported_location")
+        row = try #require(AccountsPresentation.rows(model: model).first)
+        #expect(row.readiness == .unavailable && !row.verified && row.offersLogin)
+        #expect(!row.locationRefused && row.refusalDetail == nil)
 
         try seed(availability: "available", verification: "not_run")
         row = try #require(AccountsPresentation.rows(model: model).first)

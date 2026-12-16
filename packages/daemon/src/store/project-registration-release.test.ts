@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -41,6 +42,11 @@ let root: string,
   store: EngineStore,
   blobs: BlobFiles,
   obligations: Obligations,
+  persistence: {
+    obligations: Obligations;
+    terminalFiles: SqlTerminalFiles;
+    pruner: SqlCommandPruner;
+  },
   sql: SqlProjectStore,
   router: SqlProjectRouter;
 beforeEach(async () => {
@@ -53,6 +59,13 @@ beforeEach(async () => {
   obligations = new Obligations(store);
   store.transaction(() => setGlobalGenerationInTx(store, createPartition(store, "global").pid));
   blobs = new BlobFiles(store);
+  // One terminal-files handler and one pruner per store, shared by every
+  // generation's command store, as the daemon wires them (sql-daemon-services.ts).
+  persistence = {
+    obligations,
+    terminalFiles: new SqlTerminalFiles(store, obligations),
+    pruner: new SqlCommandPruner(store, blobs),
+  };
   sql = new SqlProjectStore(store, blobs, obligations);
   router = new SqlProjectRouter(sql);
 });
@@ -111,12 +124,7 @@ function oneOffCommands(): SqlCommandStore {
 }
 
 function commandsOn(generation: PartitionGeneration): SqlCommandStore {
-  return new SqlCommandStore(store, blobs, generation, {
-    isLive: () => true,
-    obligations,
-    pruner: new SqlCommandPruner(store, blobs),
-    terminalFiles: new SqlTerminalFiles(store, obligations),
-  });
+  return new SqlCommandStore(store, blobs, generation, { ...persistence, isLive: () => true });
 }
 
 /** The reserved-slot owner of one generation, wired like the daemon's. */
@@ -260,8 +268,9 @@ describe("paired project registration (engine side)", () => {
       state: "present",
       candidateMatch: "same",
     });
+    // Directory links as junctions, which Windows creates without the symlink privilege.
     const alias = join(root, "origin-alias");
-    symlinkSync(project.root, alias);
+    symlinkSync(project.root, alias, "junction");
     expect(probe(alias).candidateMatch).toBe("same");
     // A really different directory: different, proven by the objects' identity.
     expect(probe(path("other")).candidateMatch).toBe("different");
@@ -274,11 +283,139 @@ describe("paired project registration (engine side)", () => {
     // The registered folder moved and its old path relaid to it: still one folder.
     const moved = join(root, "origin-moved");
     renameSync(project.root, moved);
-    symlinkSync(moved, project.root);
+    symlinkSync(moved, project.root, "junction");
     expect(probe(moved).candidateMatch).toBe("same");
     expect(probe(alias).candidateMatch).toBe("same");
     // Without a candidate the answer keeps its plain shape.
     expect("candidateMatch" in probe()).toBe(false);
+  });
+
+  it("answers what each side names on disk only on the opt-in, from affirmative evidence", () => {
+    const { project, storeId } = register("origin", "facts");
+    const binding = { expectedStoreId: storeId!, expectedRoot: project.root };
+    const facts = (candidate?: string) =>
+      sql.inspectRegistration(project.id, binding, candidate, { folderState: true });
+    const bound = { projectId: project.id, storeId, root: project.root, state: "present" };
+    expect(sql.inspectRegistration(project.id, binding, project.root)).toEqual({
+      ...bound,
+      candidateMatch: "same",
+    });
+    expect(facts()).toEqual({ ...bound, rootFolder: "directory" });
+    expect(facts(project.root)).toEqual({
+      ...bound,
+      candidateMatch: "same",
+      rootFolder: "directory",
+      candidateFolder: "directory",
+    });
+    const file = join(root, "plain.txt");
+    writeFileSync(file, "not a folder\n");
+    // Directory links as junctions: Windows creates them without the symlink
+    // privilege (a missing target too) and lstat reports them as links; POSIX
+    // ignores the type.
+    const dangling = join(root, "dangling");
+    symlinkSync(join(root, "nowhere"), dangling, "junction");
+    const alias = join(root, "origin-alias");
+    symlinkSync(project.root, alias, "junction");
+    const cases: Array<[string, string, string]> = [
+      [join(root, "vanished"), "unknown", "missing"],
+      [join(root, "vanished", "deeper"), "unknown", "missing"],
+      [`${join(root, "vanished")}/`, "unknown", "missing"],
+      [file, "unknown", "not_directory"],
+      [join(file, "inside"), "unknown", "not_directory"],
+      [dangling, "unknown", "unknown"],
+      [`${dangling}/`, "unknown", "unknown"],
+      [join(dangling, "inside"), "unknown", "unknown"],
+      [alias, "same", "directory"],
+      [path("other"), "different", "directory"],
+      // Repeated separators, sent as written: each parent is probed without its
+      // final separators, so a dangling link is never read through (#821).
+      [`${dangling}//inside`, "unknown", "unknown"],
+      [`${dangling}///nested//inside`, "unknown", "unknown"],
+      [`${path("other")}/../dangling//inside`, "unknown", "unknown"],
+      [`${path("other")}//inside`, "unknown", "missing"],
+      [`${join(root, "vanished")}//inside`, "unknown", "missing"],
+      [`${alias}//inside`, "unknown", "missing"],
+      [`${file}//inside`, "unknown", "not_directory"],
+      // Windows also separates with backslashes, alone or mixed.
+      ...(process.platform === "win32"
+        ? ([
+            [`${dangling}\\\\inside`, "unknown", "unknown"],
+            [`${dangling}/\\nested\\/inside`, "unknown", "unknown"],
+            [`${file}\\\\inside`, "unknown", "not_directory"],
+            [`${dangling}/\\`, "unknown", "unknown"],
+          ] as Array<[string, string, string]>)
+        : []),
+    ];
+    if (process.platform !== "win32") {
+      // A backslash at the end of a POSIX component is part of its name.
+      cases.push([`${path("literal-backslash\\")}/`, "different", "directory"]);
+    }
+    for (const [candidate, candidateMatch, candidateFolder] of cases) {
+      expect(facts(candidate), candidate).toEqual({
+        ...bound,
+        candidateMatch,
+        rootFolder: "directory",
+        candidateFolder,
+      });
+    }
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const locked = path("locked");
+      chmodSync(locked, 0o000);
+      try {
+        expect(facts(join(locked, "inside")).candidateFolder).toBe("unknown");
+        expect(facts(`${locked}//inside`).candidateFolder).toBe("unknown");
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    }
+    // The recorded root deleted: missing now, and its own spelling stays `same`.
+    rmSync(project.root, { recursive: true });
+    expect(facts(project.root)).toEqual({
+      ...bound,
+      candidateMatch: "same",
+      rootFolder: "missing",
+      candidateFolder: "missing",
+    });
+    expect(facts(alias)).toMatchObject({ candidateMatch: "unknown", candidateFolder: "unknown" });
+    writeFileSync(project.root, "a file now\n");
+    expect(facts()).toEqual({ ...bound, rootFolder: "not_directory" });
+    // An unbound request learns nothing; an archived registration answers the record alone.
+    expect(
+      refusalOf(() =>
+        sql.inspectRegistration(project.id, { ...binding, expectedStoreId: "0000" }, file, {
+          folderState: true,
+        }),
+      ),
+    ).toEqual({ code: "store_mismatch", status: 409 });
+    expect(sql.release(project.id, binding).state).toBe("released");
+    expect(facts(project.root)).toEqual({ ...bound, state: "absent" });
+  });
+
+  it("never reads a missing folder as clearance: held work still refuses release", () => {
+    const p = register("one", "p");
+    const r = register("two", "r");
+    const binding = { expectedStoreId: p.storeId!, expectedRoot: p.project.root };
+    const own = commandsOf(p.project.id);
+    liveWorkspaceCommand(own, "job-own");
+    const gone = join(root, "gone-workspace");
+    rmSync(p.project.root, { recursive: true });
+    expect(
+      sql.inspectRegistration(p.project.id, binding, gone, { folderState: true }),
+    ).toMatchObject({
+      candidateMatch: "unknown",
+      rootFolder: "missing",
+      candidateFolder: "missing",
+    });
+    // Each refusal below has exactly one live holder; the final release proves
+    // nothing else held. First P's own live work, with P's folder missing.
+    expect(refusalOf(() => sql.release(p.project.id, binding)).code).toBe("project_has_active_run");
+    own.update("job-own", { state: "succeeded", finishedAt: new Date().toISOString() });
+    // Then only another generation's live work, naming a folder that is missing now.
+    const other = commandsOf(r.project.id);
+    liveWorkspaceCommand(other, "job-gone", gone);
+    expect(refusalOf(() => sql.release(p.project.id, binding)).code).toBe("project_has_active_run");
+    other.update("job-gone", { state: "succeeded", finishedAt: new Date().toISOString() });
+    expect(sql.release(p.project.id, binding).state).toBe("released");
   });
 
   it("releases exactly once, repeats answer absent, and never reuses the released id", () => {
@@ -337,9 +474,10 @@ describe("paired project registration (engine side)", () => {
     const r = register("two", "r");
     const rCommands = commandsOf(r.project.id);
     // A live command in R's generation whose recorded workspace IS P's folder,
-    // spelled through a symlink: the workspace fence holds P's release.
+    // spelled through a directory link (a junction, also on Windows without the
+    // symlink privilege): the workspace fence holds P's release.
     const alias = join(root, "one-alias");
-    symlinkSync(p.project.root, alias);
+    symlinkSync(p.project.root, alias, "junction");
     liveWorkspaceCommand(rCommands, "job-r", alias);
     expect(
       refusalOf(() =>

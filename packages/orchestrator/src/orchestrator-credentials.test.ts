@@ -317,9 +317,14 @@ describe("reviewer seat account preflight (#532)", () => {
 
   it("run start asks the host's dated positive owner; mid-run rotation keeps the physical probe", async () => {
     const owner: Array<{ profileId: string; options: unknown }> = [];
-    const { probes, credentials } = seats(true, (adapter) => (profile, signal, options) => {
-      owner.push({ profileId: profile.profile_id, options });
-      return adapter.probeCredentialProfile!(profile, signal, options);
+    const rotations: string[] = [];
+    const { probes, credentials } = seats(true, (adapter, rotation) => {
+      // #793: the owner only learns of a rotation; a host that declines keeps it physical.
+      if (rotation) return void rotations.push(adapter.id);
+      return (profile, signal, options) => {
+        owner.push({ profileId: profile.profile_id, options });
+        return adapter.probeCredentialProfile!(profile, signal, options);
+      };
     });
     const input = { repoRoot: "/repo" } as RunInput;
     expect(await credentials.preflightProfile(input, "stub", null, undefined, null)).not.toBeNull();
@@ -327,7 +332,9 @@ describe("reviewer seat account preflight (#532)", () => {
     expect(owner).toContainEqual({ profileId: "a", options: { pinned: true } });
     expect(owner.map((call) => call.profileId)).toEqual(expect.arrayContaining(["a", "b"]));
     expect(probes).toHaveLength(owner.length);
+    expect(rotations).toEqual([]);
     await credentials.readyProfileIdsForRotation(input, "stub", null);
+    expect(rotations).toEqual(["stub"]);
     expect(probes.length).toBeGreaterThan(owner.length);
   });
 

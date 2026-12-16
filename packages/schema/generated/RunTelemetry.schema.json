@@ -322,6 +322,59 @@
                     "properties": {
                       "kind": {
                         "type": "string",
+                        "const": "process_argument_too_large"
+                      },
+                      "argument": {
+                        "type": "string",
+                        "enum": [
+                          "--rules",
+                          "--json-schema"
+                        ]
+                      },
+                      "unit": {
+                        "type": "string",
+                        "enum": [
+                          "utf8_bytes",
+                          "utf16_code_units"
+                        ]
+                      },
+                      "actual": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991,
+                        "description": "Argument value size including NUL."
+                      },
+                      "limit": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991,
+                        "description": "Operating system limit including NUL."
+                      },
+                      "source": {
+                        "type": "string",
+                        "enum": [
+                          "linux_max_arg_strlen",
+                          "windows_create_process_w"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "argument",
+                      "unit",
+                      "actual",
+                      "limit",
+                      "source"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
                         "const": "vendor_cli_too_old"
                       },
                       "native_code": {
@@ -488,7 +541,7 @@
                     "additionalProperties": false
                   }
                 ],
-                "description": "Request refusal that stops retries and account rotation on its harness: vendor-attested input, executable and credential-source causes and an explicit vendor not-retryable verdict, a raw API request carrying native media whose POST was attempted and may have reached the provider without a usable answer (it may have been processed and billed), or a raw API answer that is the provider's explicit refusal instead of the requested patch (its words are the attempt's final message and its usage is kept), each with its own evidence."
+                "description": "Request refusal that stops retries and account rotation on its harness: a proved local process-argument overflow before launch, vendor-attested input, executable and credential-source causes and an explicit vendor not-retryable verdict, a raw API request carrying native media whose POST was attempted and may have reached the provider without a usable answer (it may have been processed and billed), or a raw API answer that is the provider's explicit refusal instead of the requested patch (its words are the attempt's final message and its usage is kept), each with its own evidence."
               },
               "effort_resolution": {
                 "type": "object",
@@ -1003,6 +1056,44 @@
                 "type": "string",
                 "minLength": 1,
                 "description": "Harness that ran the attempt."
+              },
+              "credit_admissions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "client": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+                    },
+                    "harness_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Harness family of the admitted account."
+                    },
+                    "profile_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Credential profile that was admitted on credits."
+                    },
+                    "payer_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "description": "Opaque identity of the confirmed subscriber and account pair; never an email."
+                    }
+                  },
+                  "required": [
+                    "client",
+                    "harness_id",
+                    "profile_id",
+                    "payer_id"
+                  ],
+                  "additionalProperties": false,
+                  "description": "One credit admission recorded on an attempt, in admission order."
+                },
+                "description": "Credit admissions of this attempt in admission order, including on errors and rotations; absent when the attempt had none."
               },
               "fallback_from_harness": {
                 "anyOf": [

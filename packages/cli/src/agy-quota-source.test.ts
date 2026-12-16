@@ -70,6 +70,15 @@ describe("parseAgyQuotaEnvelope", () => {
     expect(out).toMatchObject({ kind: "failed" });
   });
 
+  it("reads the vendor's location refusal as a failed quota read, never a revocation (#793)", () => {
+    const sentence =
+      "Your current account is not eligible for Antigravity, because it is not currently available in your location.";
+    const out = parseAgyQuotaEnvelope(
+      JSON.stringify({ status: "ERROR", error: `Account ineligible: ${sentence}` }),
+    );
+    expect(out).toEqual({ kind: "failed", detail: sentence });
+  });
+
   it("never throws on garbage input", () => {
     expect(parseAgyQuotaEnvelope("not json").kind).toBe("failed");
     expect(parseAgyQuotaEnvelope("{}").kind).toBe("failed");
@@ -444,6 +453,45 @@ esac
       expect(out.absences?.[0]).toMatchObject({ reason: "refresh_failed" });
     },
   );
+
+  // #793: this file reaches the classifier through the built harness-agy
+  // package, so these two pin the build actually linked, not only its source.
+  const REFUSAL =
+    "Your current account is not eligible for Antigravity, because it is not currently available in your location.";
+
+  it("reads the bare vendor sentence as its error into the failed read at exit 0 (#793)", async () => {
+    const { bin } = scaffold({
+      token: true,
+      script: `#!/bin/sh\necho '${JSON.stringify({ status: "ERROR", error: REFUSAL })}'\nexit 0\n`,
+    });
+    const out = await refresh({ bin });
+    expect(out.snapshots).toEqual([]);
+    expect(out.absences).toEqual([
+      expect.objectContaining({ reason: "refresh_failed", detail: REFUSAL }),
+    ]);
+  });
+
+  it("never reads the quoted log lines on stderr as the refusal at exit 0 (#793)", async () => {
+    const { bin } = scaffold({
+      token: true,
+      script: [
+        "#!/bin/sh",
+        `echo '{"status":"ERROR"}'`,
+        `echo 'server_oauth.go:133] Account ineligible: ${REFUSAL}' >&2`,
+        `echo 'printmode.go:298] Print mode: eligibility check failed: Eligibility check failed: ${REFUSAL}' >&2`,
+        "exit 0",
+        "",
+      ].join("\n"),
+    });
+    const out = await refresh({ bin });
+    expect(out.snapshots).toEqual([]);
+    expect(out.absences).toEqual([
+      expect.objectContaining({
+        reason: "refresh_failed",
+        detail: "agy returned an unsuccessful status (exit 0; status ERROR)",
+      }),
+    ]);
+  });
 
   it("bounds the profile fan-out to 3 concurrent vendor probes", async () => {
     // Several accounts stay the point of the feature, but a large registry

@@ -11270,10 +11270,16 @@ describe("Orchestrator", () => {
     );
   });
 
+  const councilCashUsd = 0.001;
+
   // Council (INV-031): a planner that emits DRAFT questions on intent=plan and
   // a DIFFERENT merged set on intent=synthesize, so the "parser runs on the
   // merge output only" promise is verifiable — draft questions must not leak.
-  function councilPlannerAdapter(id: string, draftMarker: string): HarnessAdapter {
+  function councilPlannerAdapter(
+    id: string,
+    draftMarker: string,
+    cashReceipts?: "all" | "drafts-only",
+  ): HarnessAdapter {
     return {
       id,
       async discover() {
@@ -11295,7 +11301,12 @@ describe("Orchestrator", () => {
       },
       async *run(spec) {
         const ts = new Date().toISOString();
-        yield { type: "started", session_id: spec.session_id, ts };
+        yield {
+          type: "started",
+          session_id: spec.session_id,
+          ts,
+          ...(cashReceipts ? { credential_route: "managed_api_key" as const } : {}),
+        };
         const text =
           spec.intent === "synthesize"
             ? [
@@ -11313,6 +11324,14 @@ describe("Orchestrator", () => {
                 `- [text] Draft-only question ${draftMarker}?`,
               ].join("\n");
         yield { type: "message", session_id: spec.session_id, ts, text };
+        if (cashReceipts === "all" || (cashReceipts === "drafts-only" && spec.intent === "plan")) {
+          yield {
+            type: "usage",
+            session_id: spec.session_id,
+            ts,
+            usage: { cost_usd: councilCashUsd, cost_basis: { kind: "cash", source: "fixture" } },
+          };
+        }
         yield { type: "completed", session_id: spec.session_id, ts };
       },
     };
@@ -11323,8 +11342,8 @@ describe("Orchestrator", () => {
     const eventTypes: string[] = [];
     const orch = new Orchestrator({
       registry: new Map<string, HarnessAdapter>([
-        ["planner-a", councilPlannerAdapter("planner-a", "A")],
-        ["planner-b", councilPlannerAdapter("planner-b", "B")],
+        ["planner-a", councilPlannerAdapter("planner-a", "A", "all")],
+        ["planner-b", councilPlannerAdapter("planner-b", "B", "all")],
       ]),
       reviewers: [],
     });
@@ -11338,6 +11357,7 @@ describe("Orchestrator", () => {
       onEvent: (event) => eventTypes.push(event.type),
     });
     expect(legacyOutcome(res)).toBe("success");
+    expect(res.spendUsd).toBeCloseTo(3 * councilCashUsd, 8);
     // Drafts landed as FILE-backed artifacts, one per member.
     expect(existsSync(join(res.runDir, "council", "draft-planner-a.md"))).toBe(true);
     expect(existsSync(join(res.runDir, "council", "draft-planner-b.md"))).toBe(true);
@@ -11395,8 +11415,8 @@ describe("Orchestrator", () => {
     const repo = await initRepo();
     const orch = new Orchestrator({
       registry: new Map<string, HarnessAdapter>([
-        ["planner-a", councilPlannerAdapter("planner-a", "A")],
-        ["planner-b", councilPlannerAdapter("planner-b", "B")],
+        ["planner-a", councilPlannerAdapter("planner-a", "A", "all")],
+        ["planner-b", councilPlannerAdapter("planner-b", "B", "all")],
       ]),
       reviewers: [],
     });
@@ -11410,6 +11430,7 @@ describe("Orchestrator", () => {
     });
 
     expect(legacyOutcome(res)).toBe("success");
+    expect(res.spendUsd).toBeCloseTo(2 * councilCashUsd, 8);
     const membership = new ArtifactStore(repo).readYaml<{
       requested: number;
       drafted: number;
@@ -11421,9 +11442,44 @@ describe("Orchestrator", () => {
     expect(
       readRunEvents(res.runDir).some(
         (event) =>
-          event.type === "budget.lease.created" && event.payload["denied"] === "estimate_headroom",
+          event.type === "budget.lease.created" &&
+          event.payload["attempt_id"] === "p02" &&
+          event.payload["denied"] === "estimate_headroom",
       ),
     ).toBe(true);
+  });
+
+  it("council keeps a metered merge without a cash receipt only as a diagnostic plan", async () => {
+    const repo = await initRepo();
+    const orch = new Orchestrator({
+      registry: new Map<string, HarnessAdapter>([
+        ["planner-a", councilPlannerAdapter("planner-a", "A", "drafts-only")],
+        ["planner-b", councilPlannerAdapter("planner-b", "B", "all")],
+      ]),
+      reviewers: [],
+    });
+    const res = await orch.run({
+      repoRoot: repo,
+      prompt: "design the feature",
+      mode: "plan",
+      council: true,
+      harnesses: ["planner-a", "planner-b"],
+      paidBudget: { kind: "finite", maxUsd: 1.5 },
+    });
+
+    expect(res.facts).toMatchObject({ lifecycle: "failed", reason: "cost_unverifiable" });
+    expect(res.spendUsd).toBeCloseTo(2 * councilCashUsd, 8);
+    expect(readRunFacts(repo, res).presentation).toEqual({
+      state: "diagnostic",
+      primary: { kind: "report", path: "final/diagnostic-plan.md" },
+    });
+    expect(readFileSync(join(res.runDir, "final", "diagnostic-plan.md"), "utf8")).toContain(
+      "- [single] Merged decision? :: keep :: drop",
+    );
+    for (const file of ["plan.md", "questions.json", "work_product.yaml"]) {
+      expect(existsSync(join(res.runDir, "final", file)), file).toBe(false);
+    }
+    expect(readRunEvents(res.runDir).some((event) => event.type === "plan.questions")).toBe(false);
   });
 
   it("council degrades honestly when a member fails but the merge still runs", async () => {

@@ -10,7 +10,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadConfig, updateGlobalConfig } from "@claudexor/config";
+import {
+  accountCreditGrantsPath,
+  creditProfileBinding,
+  loadConfig,
+  readAccountCreditGrants,
+  updateAccountCreditGrants,
+  updateGlobalConfig,
+} from "@claudexor/config";
 import { defaultNativeClaudeConfigDir } from "@claudexor/harness-claude";
 import { defaultNativeCodexHome } from "@claudexor/harness-codex";
 import { laneHomeDir } from "@claudexor/workspace";
@@ -360,6 +367,16 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     seedCodexLogin();
     const { stores, calls } = stubStores();
     runAccountsUnifiedMigration(stores);
+    const grant = {
+      client: "claudexor",
+      harness_id: "codex",
+      profile_id: "codex-default",
+      profile_binding: creditProfileBinding(registryRows()[0]!),
+      payer_id: "synthetic-payer",
+      revision: "synthetic-revision",
+      enabled: true,
+    };
+    updateAccountCreditGrants(() => [grant]);
     // Disable the migrated row the unified way first, so rollback must carry
     // that state back onto the deprecated key.
     updateGlobalConfig((config) => ({
@@ -371,6 +388,7 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     const receipts = rollbackAccountsUnifiedMigration(stores);
     expect(receipts.map((r) => [r.harness_id, r.row_id])).toEqual([["codex", "codex-default"]]);
     expect(registryRows()).toEqual([]);
+    expect(readAccountCreditGrants()).toEqual([]);
     const cfg = loadConfig(noProjectRepoRoot()).global;
     expect(cfg.harnesses["codex"]?.native_credentials_enabled).toBe(false);
     expect(readAccountsMigrationFile()).toEqual({});
@@ -379,6 +397,20 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     // A later new-engine start re-migrates cleanly.
     const again = runAccountsUnifiedMigration(stubStores().stores);
     expect(again.map((r) => r.row_id)).toEqual(["codex-default"]);
+  });
+
+  it("does not move Codex continuity or clear its registry while grant state is unreadable", () => {
+    seedCodexLogin();
+    const { stores, calls } = stubStores();
+    runAccountsUnifiedMigration(stores);
+    writeFileSync(accountCreditGrantsPath(), "null\n");
+    expect(() => rollbackAccountsUnifiedMigration(stores, "codex")).toThrow(
+      expect.objectContaining({ status: 503, code: "account_credit_store_unavailable" }),
+    );
+    expect(readAccountsMigrationFile().codex?.phase).toBe("completed");
+    expect(calls.rolledBack).toEqual([]);
+    expect(registryRows().map((p) => p.profile_id)).toEqual(["codex-default"]);
+    expect(readFileSync(accountCreditGrantsPath(), "utf8")).toBe("null\n");
   });
 
   it.each(["missing-harness", "toString", "constructor", "__proto__"])(

@@ -10,7 +10,7 @@ changing Claudexor.
 
 | Surface | Current role | Stability |
 |---|---|---|
-| CLI | Human and automation entrypoint: run verbs (init, ask — `--deep-scan` for the research sweep — agent — `--delegate` for the delegation belt — best-of, plan, create), run inspection/recovery (inspect, follow, thread, runs-wait, task-group-runs, next-message, next-message-read, retry, run-again, apply, decision, review, thread-retire), attachment ingress (store-identity, upload-import, upload-create, upload-import-local, upload-status, upload-finalize, upload-cancel), ops (project, models, harness, scanner, doctor, quota, account-reset, accounts, plugin, daemon, gc, auth, secrets, profiles, settings, trust, setup, remote, release), and agent introspection (capabilities, about, `help --json`). `runs-wait` observes existing handles read-only through `--targets-json` and optional `--wait-ms`, with `--json` or `--json-stream` output. `task-group-runs` reads one bounded retained group page. `next-message` creates, replaces or clears an authorized one-shot draft; `next-message-read` reads its bounded content and editing handles. | Stable contract: the verb/flag surface (`help --json`) and `--json` output keys on run paths (add-only). JSON support exists on primary machine-readable paths, not every subcommand. |
+| CLI | Human and automation entrypoint: run verbs (init, ask — `--deep-scan` for the research sweep — agent — `--delegate` for the delegation belt — best-of, plan, create), run inspection/recovery (inspect, follow, thread, runs-wait, task-group-runs, next-message, next-message-read, retry, run-again, apply, decision, review, thread-retire), attachment ingress (store-identity, upload-import, upload-create, upload-import-local, upload-status, upload-finalize, upload-cancel), ops (project, models, harness, scanner, doctor, quota, account-reset, [account-credits](#account-credit-consent), accounts, plugin, daemon, gc, auth, secrets, profiles, settings, trust, setup, remote, release), and agent introspection (capabilities, about, `help --json`). `runs-wait` observes existing handles read-only through `--targets-json` and optional `--wait-ms`, with `--json` or `--json-stream` output. `task-group-runs` reads one bounded retained group page. `next-message` creates, replaces or clears an authorized one-shot draft; `next-message-read` reads its bounded content and editing handles. | Stable contract: the verb/flag surface (`help --json`) and `--json` output keys on run paths (add-only). JSON support exists on primary machine-readable paths, not every subcommand. |
 | Daemon and control API | Local durable queue, Agent runs, caller-owned model and image operations, artifacts, SSE events, settings, harness status, secrets metadata, apply, and run control. | Stable contract: endpoints and DTOs per `docs/reference/endpoints.json` + generated schemas (add-only fields). Loopback + bearer token only. |
 | MCP server | Exposes Claudexor tools to MCP clients. `claudexor_runs_wait` projects the same read-only observation with `targets: [{runId, seen?}]` and optional `waitMs`. | Stable contract: the tool set with input/output schemas. Tool list follows the implementation, not old docs. |
 | ACP server | Lets compatible editors or agents talk to Claudexor as a local agent surface. | Experimental (may change in minors, disclosed in the CHANGELOG). |
@@ -41,6 +41,25 @@ local history before acknowledging custody. See [lifecycle and
 capacity](ARCHITECTURE.md#caller-owned-model-operations) and [transport
 limitations](FEATURES.md).
 
+If a create response is lost before you receive the operation id, discover
+`POST /v2/model-operations/lookup` in `GET /v2/operations`. Send the original
+`Idempotency-Key`, create body (including the original `creditApproval`, if
+present), and create query flags. The endpoint reads the accepted command only;
+it neither checks nor releases the uploaded bytes, even if the input was already
+released. A hit returns `200 ControlModelOperationDetail` with the same id and
+current result custody. `X-Claudexor-Account-Credits: 1` exposes any recorded
+`dispatch.creditAdmission`, even after consent is revoked; the header does not
+authorize spending. With the id, use the ordinary detail and result GETs.
+
+`409 idempotency_conflict` means the key names a different request.
+`404 model_operation_not_found` only means this read found no retained command;
+the first request may still be in flight, or its receipt may have expired. If a
+potentially paid create has an unknown outcome, neither a miss, an unavailable
+lookup nor a downgrade to an engine without it permits another create POST.
+An older strict engine may also return 404 for a retained operation created
+with `creditApproval`, even if the send used included usage. Use a supporting
+engine to recover it within retention; the 404 is not evidence of data loss.
+
 For images, discover `requestKind=image` on the create operation and the
 source's `imageGeneration` facet in the accounts view. The query value is the
 string `image`; the create descriptor's description names the separate generated
@@ -62,6 +81,10 @@ catalog. Keep unknown model metadata unknown, and keep acquisition failures
 distinct. The response adds declared client-version facts; without the opt-in,
 the legacy envelope remains unchanged. This is permission to attempt, not evidence
 that a generation completed or that an older uncertain request can be replayed.
+For credit-aware catalog selection, negotiate the optional `creditClient`
+parameter and use it only with an exact `requestedModel` on selected-account
+discovery (not `view=accounts`). It reads that client's saved grants for catalog
+selection; a later generation still needs its own [approval](#account-credit-consent).
 
 Processing uses the optional `processingPreference` contract and the
 [single advisory rule](DEVELOPMENT.md#processing-preference). Discover account
@@ -212,15 +235,32 @@ the actual command. A successful install requires the selected program to
 answer its own version probe. Re-read doctor/readiness after maintenance.
 Package-manager copies whose own verb only advises retain that sentence in the
 result; the host must not invent a package-manager action. Windows routes cover
-Claude, Codex, Antigravity, Grok and Copilot. Cursor Windows (#667), OpenCode's
+Claude, Codex, Antigravity, Grok and Copilot. Cursor CLI on Windows is installed
+and updated with Cursor's own tools: its actions are unavailable with that
+reason, and the installed build is selected and started (#667). OpenCode's
 second line and unattended Windows installation (#668) remain unsupported.
 OpenCode commands and conversion replacements stay on 1.x; an Update that leaves
 another major selected returns `program_unsupported_major` with its change kept.
 Copilot's Windows MSI
 folder is declared for runs, probes and inventory, so it is found without
 restarting the engine. Copilot Update can return GitHub's unauthenticated
-rate-limit refusal; that vendor sentence is the result. Vendor programs live in vendor directories and
-are pruned by the vendor; see [program maintenance](ARCHITECTURE.md).
+rate-limit refusal; that vendor sentence is the result. On Windows a vendor
+command searches SystemRoot's system folders before the inherited PATH, so a
+Git Bash order cannot hand an installer GNU `tar` (#680); selection and probes
+keep the caller's order. If Windows keeps refusing to move a product npm copy
+aside, conversion removes nothing. The problem code is that move's first error
+(`EPERM`, `EACCES` or `EBUSY`); its message starts with the failed move, and
+context `windowsRenameRefusal` carries `path` and `dest`, masked as the message
+is, `attempts` and `elapsedMs`. `exitCode` is the last vendor command's exit, so
+an exact version that succeeds after a failed installer leaves it 0; the
+installer's own exit stays in the limitations.
+`requiredActions` is `["retry_update"]` only when the final check finds that
+npm copy at the same path and real path still answering the version it gave
+just before the move; otherwise it is empty and the message states only what
+was found. Offer the same operation again only on `retry_update`; the engine
+never repeats it (#672). Vendor
+programs live in vendor directories and are pruned by the vendor; see
+[program maintenance](ARCHITECTURE.md).
 
 Program-derived model lists, including per-account catalogs, carry
 `sourceProgram: {path, version} | null`. Use that field alone to attribute the
@@ -244,6 +284,12 @@ is a working example of that exact-version, exact-build, and checksum contract.
 The host owns install location, daemon config root, process lifecycle, and
 compatible rollback/recovery. Start, handshake, and stop must address the same
 config root/socket; an older runtime cannot bypass the migrated store's semantic floor.
+Before choosing a runtime for an existing root, read that floor with the installed
+runtime's `claudexor daemon floor --json` under the same `CLAUDEXOR_CONFIG_DIR`; it needs
+no daemon, and its output is the generated `DaemonFloorResponse` schema. Only `recorded`
+names a floor; `none_recorded` promises no compatibility and
+`unreadable` is not "no floor". A runtime without the subcommand exits 2 with an invalid
+positional usage error, which is unknown, not absence.
 Portable extraction alone is not a platform-support claim: Windows support
 also requires a native extract, exact-Node probe, isolated daemon handshake,
 and graceful-stop smoke; individual harness and login capabilities keep their
@@ -291,13 +337,14 @@ never proves that no process ran. The run summary projects them as `routeControl
 Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
 account-readiness fields in HTTP run summaries, run detail and thread history.
 The default wire shape remains readable by 6.2.0 clients. Send
-`X-Claudexor-Failure-Codes: 1` to read `delivery_unknown` and `provider_refused`
-as `failure.code` and `failure.requestRefusal`, and in route health as
-`topFailures[].code`; without it such a failure keeps its category, message and next actions with `code: null`,
-which 6.6.4 readers decode. External MCP clients
+`X-Claudexor-Failure-Codes: 1` to read post-6.6.4 `failure.code` and
+`failure.requestRefusal` values (such as `delivery_unknown`, `provider_refused`
+and `process_argument_too_large`), and the corresponding `topFailures[].code`
+in route health. Without it such a failure keeps its category, message and next
+actions, with `code: null` and no `requestRefusal`, which 6.6.4 readers decode. External MCP clients
 can request the enriched structured result with `includeRouteReceipt: true` on
 `claudexor_run_result`; the ordinary tools can display it as text. MCP keeps
-the released failure vocabulary independently of the route opt-in.
+this legacy failure projection independently of the route opt-in.
 
 `claudexor inspect <run_id> --json`
 projects the run artifacts: output-ready state, the task contract, the
@@ -578,15 +625,27 @@ body to compute `state` against the model the caller intends to spend
 is `claudexor quota [--refresh] --json`. Request-kind availability selection is
 HTTP-only (`requestKind` on GET/POST quota); CLI and MCP retain text-default
 availability. JSON retains raw image constraints; CLI text has only vendor labels.
+For a named Codex account, a current payer-bound denial of included text usage
+can change otherwise available quota to `exhausted` in quota views and the
+Accounts snapshot: `blocking_constraints: ["codex:ordinary_usage_denied"]`,
+`resets_at: null`. The measured ratio and dated blocks are unchanged; temporarily
+losing payer proof does not remove the [current denial](ARCHITECTURE.md#native-credit-admission).
+For the same native Codex text scope, a fresh 100% window with no reset also
+projects `exhausted` with `resets_at: null`, but names the measured window's ID
+in `blocking_constraints`. This uses the exact admission model scope and leaves
+dated blocks and independent provider refusals in place. It does not authorize credits.
 Typed account resources are opt-in: request `view=resources` on either quota
 operation, or on `GET /v2/credential-profiles` with `snapshot=true`. Detect the query
 parameter in the operation catalog. The rich quota response adds `resources`, with
 independent balances, spending, reset offers and diagnostic facets per exact account.
 POST quota accepts `target: {harness, profile_id}` for selected-account refresh.
 The CLI equivalent is `claudexor quota --resources --refresh --profile claude/work --json`.
-Amounts preserve decimal strings, units and nullable provider scale/currency; failed
-reads retain stale values rather than inventing zero. Render reset descriptions and
-contextual diagnostic details instead of raw native scope/reason identifiers.
+Amounts preserve decimal strings, units and nullable provider scale/currency.
+Failed reads can retain last-known values. For named Codex accounts, a poll
+with unconfirmed payer evidence clears financial facets; a confirmed payer's
+unreported facets are also cleared. These clears are null/unknown and dated to
+the poll, so a later failure cannot restore the old amount. Render contextual
+diagnostics rather than native identifiers.
 Per-window freshness is a separate GET-only opt-in: `GET /v2/quota` with query
 `view=constraint_freshness` returns `ControlQuotaFreshnessResponse`, the legacy shape
 with a required `freshness` (`fresh`, `stale` or `unknown`) on every constraint, so an
@@ -606,10 +665,10 @@ this read.
 `resources` retains independently dated facets, and required
 `availability_scope: {basis: "quota_block", model: string|null, requestKind: "text"|"image"}` echoes the
 exact supplied model and effective request kind (omitted means null/text).
-The basis names the existing `profileQuotaBlock` quota-blocking projection,
-including its deliberately loose alias matching and declared prefixes; it is not
-a promise of all dispatch/admission checks. BudgetLedger threshold/model checks
-are distinct. Null is the unspecified vendor route, not a claim about all models.
+The basis names the existing `profileQuotaBlock` clock-based projection, with the
+named Codex cases above. Clock-based matching retains its loose aliases and declared
+prefixes. This is not a promise of all dispatch checks or configured reserves.
+Null is the unspecified vendor route, not a claim about all models.
 An old/partial response without this echo is not proof selectors were honored.
 The three earlier views are unchanged. The combined view keeps the freshness-view
 `reset_credits` compatibility label; its typed reset offer is the same count, not additive inventory.
@@ -645,6 +704,70 @@ request, while Claude `already_used` is not proof of this operation's success.
 The CLI uses `claudexor account-reset claude/work --offer claude_granted --grant <id>
 --idempotency-key <key> --json`; `--operation <id>` reads its receipt. This direct
 operation does not need an inference slot and never changes billing settings.
+
+### Account credit consent
+
+Discover both GET and PATCH `/v2/account-credits` by method and path in the
+operation catalog. `GET /v2/account-credits` reads one row per supported login
+profile for the required `client` query parameter. The optional `model` query
+parameter narrows the text eligibility check to an exact model. The client slug
+namespaces consent within a trusted engine bearer; it does not restrict what
+other holders of that bearer can do. The standalone CLI and macOS app both use
+`claudexor`.
+
+In the standalone CLI, use `claudexor account-credits list` to read the current
+bindings. Use `claudexor account-credits enable <harness/profile_id> <payer-id>`
+or `claudexor account-credits revoke <harness/profile_id> <payer-id>` with the
+exact payer ID from that list. Enabling requires an interactive terminal; type
+`enable` to confirm the displayed payer. All three actions accept `--json`,
+which does not bypass confirmation. If a host application owns the daemon,
+use its account-credit settings instead.
+
+Read `mode`, `enabled` and `eligible` separately. `native_credits` covers Codex
+text; `provider_managed` covers Claude Code information only. `enabled` describes
+the grant, and `eligible` describes current evidence for considering it. Neither
+guarantees dispatch. `credits_unavailable` means the conditions for using credits
+are not met now, even if the balance is positive. `payerId` is opaque; show
+`payerLabel` to the operator.
+To grant or revoke, PATCH `{client, harnessId, profileId, payerId, revision,
+enabled}` using the selected row's exact payer and revision. A missing current
+payer prevents enabling. When an unverified or changed binding still shows
+the previous grant, it is revocable only, using its original payer and revision.
+A confirmed replacement retires the previous grant; the replacement starts off.
+On HTTP 409 or a lost PATCH response, re-read the current state before deciding
+whether to submit another change. A grant changes neither the profile's Enabled
+status nor vendor settings. `account_credit_store_unavailable` (HTTP 503)
+means consent could not be read or written; do not treat it as an off grant.
+Older engines without the controls ignore the grant file and do not apply its
+permissions or revocations. Existing migration and rollback rules still apply;
+do not restore an older grant file to read history.
+
+A new run, thread turn or raw text operation can include the optional top-level
+`creditApproval: {client, revisions: ["<enabled-revision>"]}`. For raw text put it
+beside `request` in the create body, outside the uploaded input. Send only current
+revisions for that client within its budget authority. Raw calls are subject to
+engine account policy, but their monetary ceiling is the caller's responsibility.
+An explicit CLI Plan `--max-usd` also applies to answer turns within the same
+command, independently of approval support. See how
+[run limits interact with unreported credit charges](ARCHITECTURE.md#native-credit-admission).
+Leave approval out on older engines, Exact Retry, deferred drafts, and clients
+without budget and receipt support. Standalone MCP and ACP do not forward it.
+Reusing an idempotency key or start claim preserves the original request, not a
+new or expanded approval. To send new work from an editable draft or a previous
+run, obtain a new approval rather than copying the old one.
+
+On supporting operations add `X-Claudexor-Account-Credits: 1` to read credit
+admission evidence: `dispatch.creditAdmission` in raw operation receipts, or
+`attemptExecution[].creditAdmissions[]` in run detail. This header grants no
+permission. Check dispatch state separately; an admission may precede a refusal
+or never reach the provider. No observed debit means unknown, not zero or a
+price derived from the balance. Omitting the header keeps strict legacy receipt
+shapes. Account and quota views report included availability, not permission
+to spend credits. In run detail, read `reason` in the `outcome` object under
+`runFacts`, or in `outcomeFacts` under `summary`. It can be `cost_unverifiable`
+even when the `code` in `summary`'s `failure` object is null. Inspect retained
+output and provider usage before sending again. Plan and Council may return a
+[diagnostic report](ARCHITECTURE.md#plan) without a plan to implement or answer.
 
 Control quota snapshots also carry a server-derived `snapshot_id` for stable
 presentation identity. Native incremental sources (`claude_rate_limit_event`,
@@ -1681,7 +1804,20 @@ folder, the one the host already chose as its workspace, adds `candidateMatch`
 for a present registration only: the one folder comparison against the
 registered root — `same` / `different` / `unknown`, where `unknown` is never
 `different` (retry or hold, never decide independence from it) and a mere
-string difference is never `different`. The confirming side archives its record
+string difference is never `different`. To learn whether either folder is still
+there, add `folderState=include`: a present registration then also answers
+`rootFolder`, and `candidateFolder` with a candidate — `directory`, `missing`,
+`not_directory` or `unknown`. They describe the disk now and grant nothing:
+`missing` does not clear a busy fence, `unknown` is never `missing`, and
+neither changes `candidateMatch`. `missing` is not proof of deletion: a folder
+on a volume or mount that is absent now reads `missing` as long as the parent
+that remains is a directory. Runtimes older than this opt-in refuse the
+unknown parameter with `400`, so a host pinned to a range of engine versions
+checks `GET /v2/operations` first: the probe lists `folderState` with
+`enum: ["include"]` where it is supported, and the catalog is served even
+while the daemon still answers product routes with `503 daemon_recovery_only`.
+That `503` from the probe means not answered yet, never `absent` or `missing`.
+The confirming side archives its record
 with `POST /v2/projects/:id/release` and the same `expectedStoreId` /
 `expectedRoot` binding in the body; a binding that names another store or root
 changes nothing, and every later call answers `absent` with no second archival.
@@ -2405,8 +2541,9 @@ The ordinary full MCP and acting CLI attach only to that application's daemon.
 Absence returns `daemon_unavailable` without creating a root/token, launching a
 replacement or triggering authentication. Recovery-only admission stays visible;
 recovery reads remain available. Operator `daemon start`, `stop` and
-`rotate-token` refuse with `daemon_lifecycle_external`; the owning application's
-own lifecycle entrypoints remain available. A custom root alone does not select
+`rotate-token` refuse with `daemon_lifecycle_external`, while `daemon floor` still
+reads the recorded floor and changes nothing; the owning application's own
+lifecycle entrypoints remain available. A custom root alone does not select
 external ownership: standalone installations retain ordinary startup behavior.
 
 MCP, CLI fallback examples, plugin doctor and Claude statusline share the command,
@@ -3378,10 +3515,38 @@ PATH, else Cursor's primary `agent` only when its realpath is the installer's
 `…/cursor-agent/versions/<v>/cursor-agent`; that `agent` is spawned by absolute
 path, resolved per call by discovery, doctor, status, models, the API-key
 smoke, runs and login, and never executed to identify it. This fallback covers
-Cursor's POSIX installer layout. On native Windows the shared resolver supports native images and standard npm
-Node entrypoints; Cursor's non-npm `.cmd`/`.ps1` launcher installations are not
-thereby a supported route. This alias fallback does not add Windows `agent.exe`
-discovery or change explicit overrides and the existing `cursor-agent` route.
+Cursor's POSIX installer layout. On native Windows, Cursor's installer puts
+`%LOCALAPPDATA%\cursor-agent` first on the user's PATH. The harness PATH
+searches it as the first of Cursor's declared folders: after the engine-managed
+folders, `~/.local/bin` and the folders of adapters whose ids sort before
+`cursor`, and before the inherited PATH. `LOCALAPPDATA`, the search path,
+`CLAUDEXOR_CURSOR_BIN`, and the scoped `HOME` and Cursor folders below are read
+under any capitalization, from a supplied environment too. Cursor's `.cmd`
+and `.ps1` launchers never run: the engine starts the build in `versions` with
+the newest date in its name (a one- or two-digit month and day, with or without
+a time of day, which orders nothing), as those scripts choose it, through that
+build's own `node.exe` and `index.js`. It sets `CURSOR_INVOKED_AS` as the scripts
+do, and `NODE_COMPILE_CACHE` only when the caller has none. Two builds of the
+newest date are refused with both choices; `CLAUDEXOR_CURSOR_BIN` may name a
+build's `cursor-agent.cmd` or `index.js` and keeps that build selected until it
+is cleared. A root `cursor-agent.cmd` that is not a regular file or cannot be
+read (a missing one gives no answer) and a newest dated entry that is a link,
+even one whose target is gone, cannot be read or lacks its `index.js` or a
+launchable `node.exe` are refused, never replaced by an older build, even one a
+later PATH entry names; a plain file with a dated name is no build. Such a
+refusal stops the launch with `ENOEXEC` (`EFTYPE` when the build's `node.exe`
+is proven not to be a Windows executable image) and every skipped file's
+reason; another program later on the PATH is still found. Builds
+the installer staged for a running agent stay staged until Cursor's own launcher
+promotes them. When no version answers, discovery and doctor add the resolver's
+reason for each skipped file, masked as diagnostics are, and a login that cannot
+start gives the same reason. With a scoped HOME on Windows, runs, model lists
+and the API-key smoke give Cursor `USERPROFILE`, `APPDATA`, `CURSOR_CONFIG_DIR`
+and `CURSOR_DATA_DIR` under that HOME unless the caller set them;
+`LOCALAPPDATA` keeps the installed program. The `agent` launchers are never
+decoded, so Grok's
+`agent` switch cannot take this route, and this alias fallback adds no Windows
+`agent.exe` discovery.
 Wire: `cursor-agent -p --output-format stream-json <sandbox
 args> [--stream-partial-output]` with the composed prompt on piped stdin (no
 positional prompt or native system-prompt flag — instructions ride a delimited
@@ -3775,13 +3940,72 @@ observed exit, signal, envelope status or system error. Only recognized
 vendor phrases are shown; unknown stdout and stderr are not copied into the
 diagnostic. A `SUCCESS` envelope with a nonzero exit is a probe failure. Only a
 recognized authentication rejection indicates that sign-in is needed.
+Google's refusal of a signed-in account in its current location (#793) is
+typed only from the same probe's own words, and only when its envelope says
+`ERROR`. The envelope's error proves it at any exit as exactly one of the two
+lines #793 quotes from agy's log, `Account ineligible: <sentence>` and
+`Print mode: eligibility check failed: Eligibility check failed: <sentence>`,
+or as the sentence alone or after `Eligibility check failed: ` or
+`eligibility check failed: Eligibility check failed: `. Otherwise a stderr
+line proves it only as exactly one of those two lines (a Go log header
+allowed), and only when stderr was read to its end and agy exited 1, as #793
+reports. A recognized authentication rejection as the error still asks for
+sign-in. Another eligibility verdict, even one ending in the same sentence, or
+another recognized phrase, in the error or on any captured stderr line,
+contradicts the refusal and leaves a probe failure, as an unreadable error
+does; stderr not read to its end can contradict but never prove it.
+Claudexor never reads agy's log file, so a refusal written only there stays a
+probe failure; the two lines in #793 are a report from that log, not captured
+`/model` output. A proven refusal makes the profile `available + failed` from
+`vendor` with `verification_reason: "unsupported_location"` and that fixed
+sentence as its only detail: no hour-long mark, and `/quota` reads it as a
+failed read. The reason counts only in that tuple, never on a stale status:
+only there does the CLI print it beside the availability, and an aged status
+keeps the sentence first with its check time instead of refresh advice. Any
+sign-in check that sees it, including a mid-run rotation check, retires the
+account's recent sign-in confirmation. So does an Accounts quota cycle's
+`/quota` or `/model` read that sees it or an authentication rejection, ordered
+by when each read began: a rejection retires it as a sign-out with its reason,
+the refusal never as one. The refusal also becomes the Accounts status of the
+binding that cycle read, beside any quota it measured and with no further vendor
+call, when the vendor was asked after that card's own check, until a later one;
+a rejection does so only in place of a refusal.
+Answers reach a card in the order the vendor was asked, not the order reads
+began (a read may first wait for the program's version): an earlier question,
+or an answer about another binding, including the same profile before its
+settings changed, never replaces the card's, and a card not yet shown gets its
+own first read, since the cycle creates none. A refusal dated after
+that cycle's rejection of the same credential binding (kind, secret name,
+locator and creation time; an Enabled toggle keeps it) is its newer answer and
+keeps its diagnosis; an equal, older or undated one yields to the rejection.
+After a profile is removed and added again, a rejection of its new binding
+never replaces the refusal shown on a row read from the old one. A managed
+login whose command completes ends with the
+sentence when the profile's own probe sees it, at once or at its grace
+re-probe. A login command that fails keeps its own exit and output; the
+profile's state is then the separate result its sheet, the app's remote login
+sheet for that exact job or the CLI reads after the job ends. A setup attached
+in the system SSH terminal (`client_pty`) reads no profile when it exits, only
+Harness Doctor. Credential-profile HTTP reads carry the
+reason only with `x-claudexor-profile-reasons: 1`
+(`Vary`). Without the header a status keeps its earlier exact shape, so every
+earlier reader still decodes it, but that guarantee does not extend to what the
+reader shows: an earlier client sees an ordinary `available + failed` status,
+which some present as a sign-in prompt whatever its detail says, while a
+reason-aware client shows the sentence and offers management instead. Deploy a
+reason-aware client first, then an engine that can supply the reason.
 A timeout leaves authentication unknown. A local token file cannot establish
 readiness.
 
 **Grok Build (`grok`)** — wire: `grok --no-auto-update --prompt-file <file>
 --cwd <cwd> --output-format streaming-messages-json` plus the access flags in
 the [adapter README](../packages/harness-grok/README.md) (`--resume <id>`
-resumes on the same named account). Events: the `system/init` frame → `started`
+resumes on the same named account). An argument that provably exceeds the local
+OS limit is refused before the adapter's login probe or launch. For
+`process_argument_too_large`, `failure.requestRefusal` reports `argument`,
+`actual`, `limit`, `unit`, and the OS limit `source`; see the
+[argument-size contract](../packages/harness-grok/README.md#models-effort-and-protocol).
+Events: the `system/init` frame → `started`
 (native session id, model); it is also the only confirmation of the scoped tool
 policy and of the credential source (`apiKeySource`). A contradicting frame ends
 the try; a source other than `oauth` is the typed `credential_source_unconfirmed`

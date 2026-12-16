@@ -15,11 +15,13 @@ import { BulkExecutor } from "./bulk-executor.js";
 import { requestGone } from "./request-liveness.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { trackRequest } from "./request-timing.js";
-import { parseRunDetailQuery, serveRunDetail } from "./run-detail-route.js";
+import { runDetailReadOptions, serveRunDetail } from "./run-detail-route.js";
 import { handleDeferredMessageRoute } from "./deferred-message-routes.js";
 import {
   forCredentialProfilesQuotaReader,
   handleAccountResourceRoute,
+  type AccountCreditRouteServices,
+  profileReasonsView,
   wantsQuotaSources,
   type AccountRoutingEvidenceInclude,
   type ResourceRead,
@@ -234,6 +236,7 @@ export interface DaemonControlApiOptions {
   /** Internal storage fact; a committed terminal may still need its file effects. */
   terminalFilesPending?: (runIdOrCommandId: string) => boolean;
   services?: DeliveryCommandServices &
+    AccountCreditRouteServices &
     Partial<ModelRouteServices> &
     Partial<ResourceRouteServices> &
     Partial<MaintenanceRouteServices> &
@@ -884,9 +887,9 @@ export class DaemonControlApiServer {
 
     const runDetailMatch = /^\/runs\/([^/]+)$/.exec(path);
     if (method === "GET" && runDetailMatch) {
-      let detailQuery: ReturnType<typeof parseRunDetailQuery>;
+      let detailQuery: ReturnType<typeof runDetailReadOptions>;
       try {
-        detailQuery = parseRunDetailQuery(url);
+        detailQuery = runDetailReadOptions(url, req);
       } catch (error) {
         return this.requestError(res, error);
       }
@@ -1222,12 +1225,8 @@ export class DaemonControlApiServer {
                   runRepoRoot(rec) ?? repoRoot,
                 );
                 if (!revert.reverted) {
-                  // QA-051: emit a FULL ControlProblem. The raw workspace reason
-                  // concatenates a stable English explanation with locale-
-                  // dependent Git stderr; that vendor diagnostic must not BE the
-                  // semantic message. Present a stable English message + typed
-                  // reason code, and keep the redacted, bounded stderr as
-                  // context evidence the client can inspect deliberately.
+                  // QA-051: keep the ControlProblem message English and its reason typed.
+                  // Locale-dependent Git stderr belongs in redacted, bounded detail.
                   const problem = revertRefusedProblem(
                     revert.reason,
                     revert.reasonCode,
@@ -1633,10 +1632,10 @@ export class DaemonControlApiServer {
     if (method === "GET" && path === "/credential-profiles") {
       try {
         const query = parseCredentialProfilesSnapshotQuery(url);
-        res.setHeader("Vary", CONTROL_QUOTA_SOURCES_HEADER);
+        const reasons = profileReasonsView(req, res, CONTROL_QUOTA_SOURCES_HEADER);
         const optIn = wantsQuotaSources(req);
         return this.service(res, "credentialProfiles", query.input, query.schema, (parsed) =>
-          forCredentialProfilesQuotaReader(parsed, optIn),
+          reasons(forCredentialProfilesQuotaReader(parsed, optIn)),
         );
       } catch (error) {
         return this.requestError(res, error);
@@ -1655,6 +1654,7 @@ export class DaemonControlApiServer {
         "createCredentialProfile",
         body,
         ControlCredentialProfileCreateResponse,
+        profileReasonsView(req, res),
       );
     }
     const profileMutateMatch = /^\/credential-profiles\/([^/]+)\/([^/]+)$/.exec(path);
@@ -1675,6 +1675,7 @@ export class DaemonControlApiServer {
           enabled: body.enabled,
         },
         ControlCredentialProfileUpdateResponse,
+        profileReasonsView(req, res),
       );
     }
     if (method === "DELETE" && profileMutateMatch) {

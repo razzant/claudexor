@@ -2,6 +2,7 @@ import type { ModelAdapter } from "@claudexor/core";
 import {
   ControlModelOperationDetail,
   ControlProblem,
+  CreditApproval,
   ImageCallRequest,
   ModelCallRequest,
   ModelOperationParams,
@@ -11,7 +12,9 @@ import {
   type CancelReasonCode,
   type CredentialProfile,
   type ModelOperationRequestKind,
+  type CreditAdmission,
   type ModelPayloadRef,
+  type ModelRoute,
   type ModelResponseCustody,
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
@@ -39,6 +42,10 @@ export interface ModelPayloadStore {
   listModelResources(): Array<ModelPayloadRef & { createdAt: string }>;
 }
 
+/** Re-judge the selected account before the dispatch marker and again after its
+ * flush, while the adapter is still waiting. Undefined is ordinary admission. */
+export type ModelCreditGate = (route: ModelRoute) => Promise<CreditAdmission | undefined>;
+
 interface ModelOperationServices {
   resources: () => ModelPayloadStore;
   enqueue(envelope: {
@@ -53,9 +60,11 @@ interface ModelOperationServices {
     request: ModelCallRequest,
     signal: AbortSignal,
     operationId: string,
+    creditApproval?: CreditApproval,
   ): Promise<{
     adapter: ModelAdapter;
     profile: CredentialProfile;
+    creditGate?: ModelCreditGate;
   }>;
   /** Image selection: pin/pool admission only, no text catalog read. Absent
    * means this engine composition has no image sources. */
@@ -77,6 +86,59 @@ export interface ModelOperationPersistence {
 }
 export type ModelOperationDependencies = ModelOperationServices & ModelOperationPersistence;
 
+/** Create and lookup address the same durable acceptance, independently of
+ * whether either the original upload or the result is still in custody. */
+function modelOperationEnvelope(
+  request: ModelPayloadRef,
+  idempotencyKey: string,
+  captureFailureEvidence?: boolean,
+  captureEffortEvidence?: boolean,
+  requestKind?: ModelOperationRequestKind,
+  captureRoutingEvidence?: boolean,
+  typedRefusals?: boolean,
+  creditApproval?: CreditApproval,
+): Parameters<ModelOperationServices["enqueue"]>[0] {
+  if (
+    requestKind !== undefined &&
+    (captureFailureEvidence || captureEffortEvidence || captureRoutingEvidence || typedRefusals)
+  ) {
+    throw operationError(
+      "unsupported_parameter",
+      "requestKind=image cannot be combined with captureFailureEvidence, captureEffortEvidence, captureRoutingEvidence or typedRefusals",
+      400,
+    );
+  }
+  if (requestKind !== undefined && creditApproval)
+    throw operationError(
+      "unsupported_parameter",
+      "requestKind=image cannot be combined with creditApproval",
+      400,
+    );
+  // Omission and false retain the historical command and idempotency bytes.
+  const capture = {
+    ...(captureFailureEvidence === true ? { captureFailureEvidence: true as const } : {}),
+    ...(captureEffortEvidence === true ? { captureEffortEvidence: true as const } : {}),
+    ...(captureRoutingEvidence === true ? { captureRoutingEvidence: true as const } : {}),
+    ...(typedRefusals === true ? { typedRefusals: true as const } : {}),
+    ...(requestKind !== undefined ? { requestKind } : {}),
+    // Approval lives beside the payload and is part of identity, not provider input.
+    ...(creditApproval ? { creditApproval: CreditApproval.parse(creditApproval) } : {}),
+  };
+  return {
+    request: ModelOperationParams.parse({ kind: "model", request, ...capture }),
+    operation: MODEL_OPERATION_ID,
+    idempotencyKey,
+    clientId: "control-api",
+    // Uploaded copies of identical bytes are the same idempotent request.
+    idempotencyRequest: {
+      kind: "model",
+      sha256: request.sha256,
+      sizeBytes: request.sizeBytes,
+      ...capture,
+    },
+  };
+}
+
 /** A model command reuses daemon queue/cancel/command authority. This owns only
  * the generation's payload custody; it has no scheduler or conversation cache. */
 export class ModelOperations {
@@ -89,46 +151,11 @@ export class ModelOperations {
   }
 
   async create(
-    request: ModelPayloadRef,
-    idempotencyKey: string,
-    captureFailureEvidence?: boolean,
-    captureEffortEvidence?: boolean,
-    requestKind?: ModelOperationRequestKind,
-    captureRoutingEvidence?: boolean,
-    typedRefusals?: boolean,
+    ...args: Parameters<typeof modelOperationEnvelope>
   ): Promise<ControlModelOperationDetail> {
     if (this.closed) throw operationError("daemon_stopping", "Model operations are stopping", 503);
-    if (
-      requestKind !== undefined &&
-      (captureFailureEvidence || captureEffortEvidence || captureRoutingEvidence || typedRefusals)
-    ) {
-      throw operationError(
-        "unsupported_parameter",
-        "requestKind=image cannot be combined with captureFailureEvidence, captureEffortEvidence, captureRoutingEvidence or typedRefusals",
-        400,
-      );
-    }
-    // Omission and false retain the historical command and idempotency bytes.
-    const capture = {
-      ...(captureFailureEvidence === true ? { captureFailureEvidence: true as const } : {}),
-      ...(captureEffortEvidence === true ? { captureEffortEvidence: true as const } : {}),
-      ...(captureRoutingEvidence === true ? { captureRoutingEvidence: true as const } : {}),
-      ...(typedRefusals === true ? { typedRefusals: true as const } : {}),
-      ...(requestKind !== undefined ? { requestKind } : {}),
-    };
-    const envelope = {
-      request: ModelOperationParams.parse({ kind: "model", request, ...capture }),
-      operation: MODEL_OPERATION_ID,
-      idempotencyKey,
-      clientId: "control-api",
-      // Uploaded copies of identical bytes are the same idempotent request.
-      idempotencyRequest: {
-        kind: "model",
-        sha256: request.sha256,
-        sizeBytes: request.sizeBytes,
-        ...capture,
-      },
-    };
+    const envelope = modelOperationEnvelope(...args);
+    const { request, requestKind } = envelope.request;
     const replay = findAcceptedCommand(this.deps.commands, envelope);
     let id = replay?.id;
     if (!id) {
@@ -160,6 +187,14 @@ export class ModelOperations {
     const canonical = ModelOperationParams.parse(this.record(id).params).request;
     if (canonical.resourceId !== request.resourceId) this.releaseIfUnused(request);
     return this.inspect(id);
+  }
+
+  /** A miss is only the absence of a retained receipt at this read. */
+  lookup(...args: Parameters<typeof modelOperationEnvelope>): ControlModelOperationDetail {
+    const accepted = findAcceptedCommand(this.deps.commands, modelOperationEnvelope(...args));
+    if (!accepted)
+      throw operationError("model_operation_not_found", "No such accepted model operation", 404);
+    return this.inspect(accepted.id);
   }
 
   async execute(raw: unknown, ctx: RunContext): Promise<ModelOperationReceipt> {

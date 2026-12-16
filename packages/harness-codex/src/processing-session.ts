@@ -1,6 +1,6 @@
 import type { HarnessAdapter, HarnessModelSpec, HarnessProcessingSpec } from "@claudexor/core";
 import type { HarnessCapabilities, HarnessRunSpec } from "@claudexor/schema";
-import { canonicalCodexProfileHome } from "./profile.js";
+import { canonicalCodexProfileHome, codexAccountFingerprint } from "./profile.js";
 import { defaultNativeCodexHome } from "./auth.js";
 import {
   codexEffortsForEnv,
@@ -19,7 +19,36 @@ import {
   sameCodexTierIntent,
 } from "./processing.js";
 import { tomlBasicString } from "./toml.js";
+import type { CodexAppServerRunInput } from "./app-server-protocol.js";
 type Env = Record<string, string | null | undefined>;
+
+/** The engine's refusal must travel back as such, not as a failed vendor turn. */
+export class CodexDispatchRefusal extends Error {}
+
+export function admitCodexPhysicalSend(
+  {
+    spec,
+    env,
+    managedSubscription,
+  }: Pick<CodexAppServerRunInput, "spec" | "env" | "managedSubscription">,
+  confirmedModel: string | null,
+  wrap = true,
+): void {
+  const admitPaid = spec.extra["beforeAccountCreditSend"];
+  const assertQuota = spec.extra["assertNativeSendQuota"];
+  try {
+    if (typeof admitPaid === "function")
+      (admitPaid as (fingerprint: string | null, model: string | null) => void)(
+        codexAccountFingerprint(env["CODEX_HOME"]),
+        confirmedModel,
+      );
+    else if (managedSubscription && typeof assertQuota === "function")
+      (assertQuota as (spec: HarnessRunSpec, model: string | null) => void)(spec, confirmedModel);
+  } catch (cause) {
+    if (!wrap) throw cause;
+    throw new CodexDispatchRefusal("Codex admission refused before send", { cause });
+  }
+}
 
 /**
  * The manifest declaration of what `models()` below covers and proves — kept
@@ -206,7 +235,10 @@ export function applyCodexRunProcessing(
     spec = {
       ...spec,
       processing: actual,
-      processing_cost_basis: codexProcessingCost(actual, subscription),
+      processing_cost_basis:
+        typeof spec.extra["beforeAccountCreditSend"] === "function"
+          ? spec.processing_cost_basis
+          : codexProcessingCost(actual, subscription),
     };
   }
   return spec;

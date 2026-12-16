@@ -35,7 +35,7 @@ import {
   type ContinuityTurn,
   type ResolvedSummary,
 } from "./continuity.js";
-import { summarizeThreadPrefix } from "./continuity-summary.js";
+import { summarizeThreadPrefix, type SummaryRunParams } from "./continuity-summary.js";
 import type { ThreadContinuityContext } from "./orchestrator.js";
 
 /**
@@ -197,6 +197,7 @@ export interface ContinuitySummaryInputs {
   /** A withheld $0 Ask's mode and pin, carried to the summary's own send gate. */
   diagnosticGeneration?: import("./modelGovernance.js").ModelGovernedRoute["diagnosticGeneration"];
   quotaAdmission?: import("./modelGovernance.js").ModelGovernedRoute["quotaAdmission"];
+  familyMemberBlock?: SummaryRunParams["familyMemberBlock"];
   quotaSnapshots?: () => readonly import("@claudexor/schema").QuotaSnapshot[];
   authRouteEstimate?: import("./modelGovernance.js").ModelGovernedRoute["authRouteEstimate"];
   authModes?: import("./family-account-admission.js").DeclaredAuthModes;
@@ -243,6 +244,7 @@ export async function resolveContinuitySummary(
       paidFallback: inputs.paidFallback,
       diagnosticGeneration: inputs.diagnosticGeneration,
       quotaAdmission: inputs.quotaAdmission,
+      familyMemberBlock: inputs.familyMemberBlock,
       quotaSnapshots: inputs.quotaSnapshots,
       authRouteEstimate: inputs.authRouteEstimate,
       authModes: inputs.authModes,
@@ -265,13 +267,18 @@ export function summaryRouteFacts(
   return {
     diagnosticGeneration: route?.diagnosticGeneration,
     quotaAdmission: route?.quotaAdmission,
+    familyMemberBlock: route?.familyMemberBlock,
     authRouteEstimate: route?.authRouteEstimate,
     authModes: route?.authModes,
     quotaSnapshots,
   };
 }
 type SummaryRouteFact =
-  "diagnosticGeneration" | "quotaAdmission" | "authRouteEstimate" | "authModes";
+  | "diagnosticGeneration"
+  | "quotaAdmission"
+  | "authRouteEstimate"
+  | "authModes"
+  | "familyMemberBlock";
 type SummaryRoute = Pick<import("./orchestrator.js").RoutedAdapter, SummaryRouteFact>;
 
 /** The model (and, on a route whose id carries the level, its effort) a thread

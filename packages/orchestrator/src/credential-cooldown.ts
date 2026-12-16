@@ -1,5 +1,6 @@
 import type {
   CredentialUnusableObservation,
+  QuotaAdmissionSnapshot,
   QuotaConstraint,
   QuotaRequestKind,
   QuotaSnapshot,
@@ -67,7 +68,7 @@ export interface QuotaBlock {
  * technicality (no current caller passes null).
  */
 export function profileQuotaBlock(
-  snapshots: readonly QuotaSnapshot[],
+  snapshots: readonly QuotaAdmissionSnapshot[],
   harnessId: string,
   profileId: string | null,
   subjectRoute: "local_session" | "api_key" | null,
@@ -116,7 +117,9 @@ export function profileQuotaBlock(
     return groups.length > 0 ? groups : undefined;
   };
   let dated: QuotaBlock | null = null;
+  let includedUsageDenied = false;
   for (const snapshot of matching) {
+    includedUsageDenied ||= requestKind !== "image" && snapshot.includedUsageDenied === true;
     const unspecifiedModelGroups = unspecifiedGroupsFor(snapshot);
     const opts = {
       now,
@@ -173,7 +176,18 @@ export function profileQuotaBlock(
           : availability.state,
     };
   }
-  return dated;
+  return (
+    dated ??
+    (includedUsageDenied
+      ? {
+          blocked: true,
+          constraint_id: "codex:ordinary_usage_denied",
+          resets_at: null,
+          reopening: "unknown",
+          kind: "exhausted",
+        }
+      : null)
+  );
 }
 
 /**

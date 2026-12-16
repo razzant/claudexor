@@ -386,12 +386,15 @@ invariant or operator decision before proceeding.
   rows' native sessions (the INV-135 pool) are preferred, and a paid route is
   eligible only under the typed paid-fallback policy. A registered pool that
   is exhausted (or wholly disabled) is NOT a silent paid-fallback trigger:
-  the run terminalizes typed (`credential_pool_exhausted` + earliest reset,
-  INV-135) and the paid route serves it only under the EXPLICIT `api_key`
-  preference — taken explicitly and disclosed, never spawned back into an
-  exhausted or excluded login, never silently under `auto` (the same
+  absent the explicitly authorized native-credit admission in INV-135, the
+  run terminalizes typed (`credential_pool_exhausted` + earliest known reset).
+  The paid API-key route serves it only under the EXPLICIT `api_key`
+  preference, taken explicitly and disclosed, never silently under `auto` (the same
   principle as the kind-aware `limit_action: auto`, which resolves a metered
   subject to `fail`: `auto` never silently spends money).
+  Native credits use the same sign-in and model; they do not authorize an API
+  key or change the rules for one. Record this admission separately from the
+  credential route and any observed debit.
   Requested/effective credential route and
   source plus the selection reason are preserved as evidence. Codex subscription
   auth uses a Claudexor-owned `CODEX_HOME` with file-only credential storage,
@@ -1226,7 +1229,8 @@ invariant or operator decision before proceeding.
   account by the operator-locked order: (1) an explicit per-run/per-thread pin
   is STRICT — unknown/disabled/harness-mismatched ids refuse typed, a fresh
   exhausted window refuses typed (`subscription_window_exhausted` + reset
-  time), and a pin never silently rotates; (2) an unpinned THREAD turn stays
+  time) unless that same row qualifies for the native-credit exception below,
+  and a pin never silently rotates; (2) an unpinned THREAD turn stays
   on its durable bound account — derived from the thread's own lane
   evidence, never a second hand-maintained record — while that row is
   ready, and moves to a pool sibling ONLY with a disclosed lane switch;
@@ -1369,7 +1373,20 @@ invariant or operator decision before proceeding.
   meaning and stored files are never rewritten (only the interpretation of
   an ABSENT key changed) — so a pool row's typed vendor limit fails over to
   the next ready pool sibling out of the box, never across credential kinds
-  and never for a pin. An empty or exhausted pool is a TYPED TERMINAL: the
+  and never for a pin. For eligible Codex text work, a new send may use native
+  credits only after an explicit, default-off grant for the requesting client,
+  named profile and verified payer. The grant includes that client's background
+  work and may be revoked for future sends. The request must carry its exact
+  current revision; a new request never inherits consent from history or replayed
+  controls. A confirmed change of payer retires the old grant. In Auto, first exhaust
+  selectable ordinary accounts for the same model, then consider that model's
+  credits before a configured model fallback. A strict pin considers only its
+  named row. Credit admission can cover only an ordinary spent text window
+  backed by fresh positive balance evidence for that payer. Independent provider
+  and model refusals, the operator's reserve and paid policy, and applicable
+  budgets still bind at dispatch. Credit admission neither changes quota
+  observations nor proves a debit. Without this admission an empty or exhausted
+  pool is a TYPED TERMINAL: the
   run refuses `credential_pool_exhausted` (category `harness_unavailable`)
   carrying the pool's EARLIEST known reset, before the transient machinery
   can burn same-profile retries on an already-refused subject — waiting for
@@ -1377,8 +1394,8 @@ invariant or operator decision before proceeding.
   INV-061 may serve the exhausted pool ONLY over that terminal verdict and
   ONLY under the EXPLICIT `api_key` preference — an explicit, disclosed
   ROUTE, never a credential row, never an account count, never silently
-  under `auto`. Enabling/disabling a row
-  (the toggle) is the only routing control; there is NO user-settable
+  under `auto`. Enabled controls ordinary pool membership; the separate credit
+  grant never sets membership or a preferred account. There is NO user-settable
   "Active" account. Accounts are SYMMETRIC: every row carries the same
   Enabled toggle and the same Delete (removal is provable — success means
   the row and all material Claudexor owns under the effective cleanup policy
@@ -1408,7 +1425,9 @@ invariant or operator decision before proceeding.
   + `packages/cli/src/codex-usage-refusal-recheck.integration.test.ts` (#318
   refusal recheck); `packages/cli/src/model-services.test.ts`,
   `packages/harness-codex/src/model.test.ts`,
-  `packages/control-api/src/model-routes.test.ts` (raw-read ownership and dated login readiness).
+  `packages/control-api/src/model-routes.test.ts` (raw-read ownership and dated login readiness);
+  `packages/cli/src/credit-admission.test.ts` and the account-credit acceptance
+  cases in [CHECKLISTS](docs/CHECKLISTS.md) (payer, revocation, ordering and receipts).
 - **INV-136** High-volume UI evidence is PROGRESSIVE, BOUNDED, and honest:
   per-run milestone bursts are exactly one in-flight request plus at most one
   trailing refresh (events during the trailing load cannot chain more GETs);

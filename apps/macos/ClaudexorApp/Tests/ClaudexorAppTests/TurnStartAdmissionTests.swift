@@ -77,6 +77,8 @@ struct TurnStartAdmissionTests {
         TurnStartStubURLProtocol.handler = { request in
             requests.record(request)
             switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/v2/operations"):
+                return turnStartResponse(request, body: #"{"operations":[]}"#)
             case ("POST", "/v2/threads/thread-readonly/turns"):
                 return turnStartResponse(request, status: 202,
                     body: #"{"jobId":"job-readonly","state":"queued","error":null}"#)
@@ -146,6 +148,8 @@ struct TurnStartAdmissionTests {
         TurnStartStubURLProtocol.handler = { request in
             requests.record(request)
             switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/v2/operations"):
+                return turnStartResponse(request, body: #"{"operations":[]}"#)
             case ("POST", "/v2/threads/thread-plan/turns"):
                 return turnStartResponse(request, status: 202,
                     body: #"{"jobId":"job-plan","state":"queued","error":null}"#)
@@ -170,11 +174,14 @@ struct TurnStartAdmissionTests {
 
         #expect(await model.composerSend(
             prompt: "Answers", mode: .plan, target: inPlace))
-        let afterAllowed = requests.count
-        #expect(afterAllowed == 2)
+        let expected = ["GET /v2/operations", "POST /v2/threads/thread-plan/turns", "GET /v2/runs"]
+        #expect(requests.methodPaths == expected)
+        let post = try #require(requests.first(method: "POST", path: "/v2/threads/thread-plan/turns"))
+        let body = try #require(try turnStartRequestObject(post))
+        #expect(body["mode"] as? String == "plan" && body["creditApproval"] == nil)
         #expect(!(await model.composerSend(
             prompt: "Answers", mode: .plan, target: isolated)))
-        #expect(requests.count == afterAllowed)
+        #expect(requests.methodPaths == expected)
     }
 
     @MainActor
@@ -274,6 +281,8 @@ struct TurnStartAdmissionTests {
                     workspace: "isolated", eligible: ["claude", "cursor"]))
             case ("GET", "/v2/projects"):
                 return turnStartResponse(request, body: #"{"projects":[]}"#)
+            case ("GET", "/v2/operations"):
+                return turnStartResponse(request, body: #"{"operations":[]}"#)
             case ("POST", "/v2/threads/thread-frozen/turns"):
                 return turnStartResponse(request, status: 202,
                     body: #"{"jobId":"job-frozen","state":"queued","error":null}"#)
@@ -385,6 +394,8 @@ struct TurnStartAdmissionTests {
                     workspace: "isolated"))
             case ("GET", "/v2/projects"):
                 return turnStartResponse(request, body: #"{"projects":[]}"#)
+            case ("GET", "/v2/operations"):
+                return turnStartResponse(request, body: #"{"operations":[]}"#)
             case ("POST", "/v2/threads/thread-reconnected/turns"):
                 return turnStartResponse(request, status: 202,
                     body: #"{"jobId":"job-reconnected","state":"queued","error":null}"#)
@@ -511,6 +522,8 @@ struct TurnStartAdmissionTests {
                     workspace: "in_place"))
             case ("GET", "/v2/projects", _):
                 return turnStartResponse(request, body: #"{"projects":[]}"#)
+            case ("GET", "/v2/operations", _):
+                return turnStartResponse(request, body: #"{"operations":[]}"#)
             case ("POST", "/v2/threads/thread-root-a/turns", _):
                 return turnStartResponse(request, status: 202,
                     body: #"{"jobId":"job-root-a","state":"queued","error":null}"#)
@@ -913,6 +926,9 @@ struct TurnStartAdmissionTests {
         let requests = TurnStartRecorder()
         TurnStartStubURLProtocol.handler = { request in
             requests.record(request)
+            if request.url?.port == 12_351, request.httpMethod == "GET", request.url?.path == "/v2/operations" {
+                return turnStartResponse(request, body: #"{"operations":[]}"#)
+            }
             guard request.url?.port == 12_351,
                   request.httpMethod == "POST",
                   request.url?.path == "/v2/runs"
@@ -923,7 +939,9 @@ struct TurnStartAdmissionTests {
 
         #expect(await model.startRunAgain(
             draft, prompt: "new", locationID: remote) == nil)
-        #expect(requests.count == 1)
+        #expect(requests.methodPaths == ["GET /v2/operations", "POST /v2/runs"])
+        let posted = try #require(requests.first(method: "POST", path: "/v2/runs"))
+        #expect(try turnStartRequestObject(posted)?["creditApproval"] == nil)
     }
 
     @MainActor
@@ -936,12 +954,17 @@ struct TurnStartAdmissionTests {
         let requests = TurnStartRecorder()
         TurnStartStubURLProtocol.handler = { request in
             requests.record(request)
-            guard request.url?.port == 12_365,
-                  request.httpMethod == "POST",
-                  request.url?.path == "/v2/runs"
-            else { throw TurnStartTestError.unexpectedRequest }
-            return turnStartResponse(request, status: 202,
-                body: #"{"jobId":"job-again","state":"queued","error":null}"#)
+            guard request.url?.port == 12_365 else { throw TurnStartTestError.unexpectedRequest }
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/v2/operations"):
+                return turnStartResponse(request, body: #"{"operations":[]}"#)
+            case ("POST", "/v2/runs"):
+                return turnStartResponse(request, status: 202,
+                    body: #"{"jobId":"job-again","state":"queued","error":null}"#)
+            case ("GET", "/v2/runs"):
+                return turnStartResponse(request, body: #"{"runs":[]}"#)
+            default: throw TurnStartTestError.unexpectedRequest
+            }
         }
 
         #expect(await model.startRunAgain(
@@ -951,12 +974,14 @@ struct TurnStartAdmissionTests {
 
         #expect(await model.startRunAgain(
             draft, prompt: "new", access: .workspaceWrite, locationID: .local) == nil)
+        #expect(requests.methodPaths == ["GET /v2/operations", "POST /v2/runs", "GET /v2/runs"])
+        #expect(model.successfulRunsRefreshes == 1)
         let request = try #require(requests.first(method: "POST", path: "/v2/runs"))
-        let decoded = try turnStartRequestObject(request)
-        let object = try #require(decoded)
+        let object = try #require(try turnStartRequestObject(request))
         #expect(object["prompt"] as? String == "new")
         #expect(object["access"] as? String == "workspace_write")
         #expect(object["review"] as? Bool == true)
+        #expect(object["creditApproval"] == nil)
     }
 
     @MainActor
@@ -974,6 +999,9 @@ struct TurnStartAdmissionTests {
         let requests = TurnStartRecorder()
         TurnStartStubURLProtocol.handler = { request in
             requests.record(request)
+            if request.url?.port == 12_366, request.httpMethod == "GET", request.url?.path == "/v2/operations" {
+                return turnStartResponse(request, body: #"{"operations":[]}"#)
+            }
             guard request.url?.port == 12_366,
                   request.httpMethod == "POST",
                   request.url?.path == "/v2/runs"
@@ -997,7 +1025,7 @@ struct TurnStartAdmissionTests {
         release.signal()
 
         #expect(await runAgain.value == nil)
-        #expect(requests.count == 1)
+        #expect(requests.methodPaths == ["GET /v2/operations", "POST /v2/runs"])
     }
 }
 
@@ -1167,6 +1195,12 @@ private final class TurnStartRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return requests.count
+    }
+
+    var methodPaths: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests.map { "\($0.httpMethod ?? "?") \($0.url?.path ?? "?")" }
     }
 
     func first(method: String, path: String) -> URLRequest? {

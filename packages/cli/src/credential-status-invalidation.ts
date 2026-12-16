@@ -31,7 +31,9 @@ import { clearCursorStatusCache } from "@claudexor/harness-cursor";
 import type { AccountEvidence, QuotaRegistry } from "@claudexor/daemon";
 import type { AuthReadinessService } from "@claudexor/gateway";
 import { noProjectRepoRoot } from "@claudexor/util";
+import { locatorIsDefaultNativeStore } from "./accounts-unified-migration.js";
 import { forgetClaudeOauthRejections } from "./claude-oauth-usage.js";
+import { currentCodexCreditPayer } from "./credit-admission.js";
 import { invalidateStatusProjections } from "./status-projection-cache.js";
 import type { CredentialStateChangeCallback } from "./setup-credential-window.js";
 
@@ -108,6 +110,18 @@ export function bustGlobalCredentialStatusCaches(
   bustCredentialStatusCaches(quotaRegistry, accounts);
 }
 
+function defaultCodexProfileId(): string | undefined {
+  // An unnamed setup job still targets the ordinary registry row at the
+  // managed default home. Its id is not necessarily `codex-default`.
+  const rows = loadConfig(noProjectRepoRoot()).global.credential_profiles.filter(
+    (row) =>
+      row.harness_id === "codex" &&
+      row.credential_kind === "config_dir_login" &&
+      locatorIsDefaultNativeStore("codex", row.isolation_locator),
+  );
+  return rows.length === 1 ? rows[0]?.profile_id : undefined;
+}
+
 /** A setup job's credential-mutation window opened or closed (#363): the
  * native login may have changed the credential, whatever its exit — the
  * process-wide observations plus that harness's auth-readiness projection.
@@ -137,6 +151,13 @@ export function bustLoginCredentialState(
   bustCredentialStatusCaches(quotaRegistry, accounts);
   if (harness === "codex") {
     const quota = quotaRegistry();
+    if (loginCompleted) {
+      const completedProfileId = profileId ?? defaultCodexProfileId();
+      if (completedProfileId) {
+        const payerId = currentCodexCreditPayer(completedProfileId);
+        if (payerId) quota.codexCredits.confirm(completedProfileId, payerId);
+      }
+    }
     for (const { target, balances } of quota.readResources()) {
       if (
         target.harness === harness &&

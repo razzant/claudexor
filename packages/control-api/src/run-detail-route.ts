@@ -4,6 +4,7 @@ import {
   type DeferredMessageProjection,
 } from "@claudexor/schema";
 import type { DaemonRunRecord } from "./run-record.js";
+import { ACCOUNT_CREDITS_HEADER_PARAM, readsAccountCredits } from "./account-credits-read.js";
 import { jsonOperation } from "./operation-descriptor.js";
 import {
   FAILURE_CODES_HEADER,
@@ -44,15 +45,19 @@ export const RUN_DETAIL_OPERATION = jsonOperation(
       RUN_DEADLINE_FACTS_HEADER,
       ROUTE_RECEIPT_HEADER,
       FAILURE_CODES_HEADER,
+      ACCOUNT_CREDITS_HEADER_PARAM,
     ],
   },
 );
 
-export function parseRunDetailQuery(url: URL) {
+/** The read parameters of one run-detail request: its strict query filters and
+ * the account-credits opt-in header. */
+export function runDetailReadOptions(url: URL, req: IncomingMessage) {
   return {
     includeFinalMessages: optionalBooleanQuery(url, "includeFinalMessages"),
     includeEarlierAssistantOutput: optionalBooleanQuery(url, "includeEarlierAssistantOutput"),
     includeTimelineFacts: optionalBooleanQuery(url, "includeTimelineFacts"),
+    ...(readsAccountCredits(req) ? { accountCredits: true } : {}),
   };
 }
 

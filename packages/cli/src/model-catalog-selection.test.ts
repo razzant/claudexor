@@ -131,7 +131,7 @@ async function select(options: {
       quota,
       recheck: async (selected: CredentialProfile) => {
         rechecks.push(selected.profile_id);
-        return options.recheck?.(selected) ?? null;
+        return { refusal: options.recheck?.(selected) ?? null };
       },
       pick,
     });

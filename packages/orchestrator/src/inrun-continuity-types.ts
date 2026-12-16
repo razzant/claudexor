@@ -3,7 +3,6 @@ import type { AnswerAssembly, HarnessAdapter } from "@claudexor/core";
 import type {
   CredentialProfile,
   HarnessRunSpec,
-  ImplementationTransport,
   QuotaSnapshot,
   RunEventType,
   RunResumable,
@@ -11,6 +10,7 @@ import type {
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import type { AttemptTelemetry, TransientFailureObservation } from "./attemptTelemetry.js";
 import type { ModelGovernedRoute } from "./modelGovernance.js";
+import type { RoutedAdapter } from "./orchestrator.js";
 import type { ProfilePolicy, rotateSpecOnTypedLimit } from "./credential-profile-rotation.js";
 import type { PreProgressRefusalSubject, ServiceProducer } from "./pre-progress-refusal.js";
 import type { TransientRetryPolicy } from "./runSupport.js";
@@ -72,7 +72,7 @@ export interface InRunContinuityDeps {
   emit: ContinuityEmit;
   /** The model-governed route: an attested model is pinned only if it lists the id;
    * its manifest transport tells whether its process can read a file path. */
-  route?: ModelGovernedRoute & { implementationTransport?: ImplementationTransport };
+  route?: ModelGovernedRoute & Partial<Pick<RoutedAdapter, "implementationTransport">>;
   /** The attempt's per-try account rows, owned by a caller whose catch must keep
    * them when finishing the attempt throws; absent = the controller's own. */
   poolEvidence?: PoolAttemptEvidence;

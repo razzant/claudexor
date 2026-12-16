@@ -29,7 +29,12 @@ const { requirements, route } = vi.hoisted(() => ({
   route: vi.fn(async () => {}),
 }));
 import { loadConfig } from "@claudexor/config";
-import { CapturedRunStart, ControlRunStartRequest, ResolvedConfig } from "@claudexor/schema";
+import {
+  CapturedRunStart,
+  ControlRunStartRequest,
+  DeferredMessageMutation,
+  ResolvedConfig,
+} from "@claudexor/schema";
 import { executionRunConfig } from "../../orchestrator/src/run-defaults.js";
 import { resolveRunInputDefaults } from "../../orchestrator/src/run-input-resolution.js";
 import { oneShotRunInput } from "./one-shot-run-input.js";
@@ -94,6 +99,26 @@ describe("canonical production deferred-start preparation", () => {
     expect(requirements).toHaveBeenCalledTimes(1);
     expect(route).not.toHaveBeenCalled();
     expect(ControlRunStartRequest.safeParse(captured).success).toBe(false);
+  });
+  it("never inherits the predecessor's per-request credit approval (#842)", async () => {
+    const f = fixture();
+    const approval = { client: "ouroboros", revisions: ["rev-1"] };
+    const predecessor = {
+      ...f.predecessor,
+      params: ControlRunStartRequest.parse({
+        mode: "ask",
+        prompt: "first",
+        creditApproval: approval,
+      }),
+    };
+    const captured = await f.prep.capture(predecessor, f.request);
+    expect(captured).toMatchObject({ continueFrom: "job-p", prompt: "verify" });
+    expect(captured).not.toHaveProperty("creditApproval");
+    // The draft's own controls cannot state one either: the deferred control
+    // surface has no such key, so a caller sending it is refused, not ignored.
+    expect(() =>
+      DeferredMessageMutation.parse({ ...f.request, controls: { creditApproval: approval } }),
+    ).toThrow();
   });
   it("preserves explicit inherited routing and operator controls, without pinning a selected account", async () => {
     const f = fixture();

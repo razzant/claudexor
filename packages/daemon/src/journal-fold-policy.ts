@@ -57,6 +57,8 @@ import {
   TERMINAL_CONTROL_SETUP_JOB_STATES,
 } from "@claudexor/schema";
 import { legacyV320Snapshot, snapshotKey } from "./quota-registry-support.js";
+import { CODEX_INCLUDED_USAGE, parseCodexIncludedUsage } from "./codex-included-usage.js";
+import { CODEX_CREDIT_RETIREMENT, parseCodexCreditRetirement } from "./codex-credit-retirement.js";
 
 const KEEP: FoldVerdict = Object.freeze({});
 const TERMINAL_RUN_EVENTS = new Set(["run.completed", "run.failed", "run.blocked"]);
@@ -103,6 +105,16 @@ function journalFoldVerdict(record: FoldRecord): FoldVerdict {
         const target = parsed.data.observation.target;
         return { slot: `q:resources:${JSON.stringify([target.harness, target.profile_id])}` };
       }
+      case CODEX_INCLUDED_USAGE:
+        return slotOrKeep(
+          parseCodexIncludedUsage(record.payload)?.profileId ?? null,
+          includedUsageSlot,
+        );
+      case CODEX_CREDIT_RETIREMENT:
+        return slotOrKeep(
+          parseCodexCreditRetirement(record.payload)?.profileId ?? null,
+          (id) => `q:codex:credit-retirement:${id}`,
+        );
       case "quota.window.observed": {
         const observation = QuotaWindowObservation.safeParse(record.payload);
         if (!observation.success) return KEEP;
@@ -256,6 +268,9 @@ function removedSubjectVerdict(payload: unknown): FoldVerdict {
   const subject = subjectId ?? "";
   const retire: string[] = [
     quotaWindowGroup(harness, subjectId),
+    ...(harness === "codex" && subjectId !== null && value?.preserve_resources !== true
+      ? [includedUsageSlot(subjectId)]
+      : []),
     ...(subjectId === null || value?.preserve_resources === true
       ? []
       : [
@@ -275,6 +290,8 @@ function removedSubjectVerdict(payload: unknown): FoldVerdict {
 function quotaWindowGroup(harness: string, subjectId: string | null): string {
   return `q:windows:${JSON.stringify([harness, subjectId])}`;
 }
+
+const includedUsageSlot = (profileId: string) => `q:codex:included-usage:${profileId}`;
 
 function setupSavedVerdict(payload: unknown): FoldVerdict {
   const job = object(object(payload)?.job);

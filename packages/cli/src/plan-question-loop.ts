@@ -10,18 +10,19 @@
  * without a live daemon or TTY.
  */
 import { createInterface } from "node:readline/promises";
-import type { PlanQuestion, PromptCacheTtl } from "@claudexor/schema";
+import type { PaidBudget, PlanQuestion, PromptCacheTtl } from "@claudexor/schema";
+import { cliCreditApproval } from "./account-credits-client.js";
 import { parseChoiceIndexes } from "./choice-input.js";
 import { print } from "./cli-io.js";
 import {
   enqueueAndAwait,
-  fetchOutcomeBanner,
   fetchPlanQuestions,
   fetchPlanReadiness,
   mergeDaemonRunOutcome,
 } from "./daemon-run.js";
 import { followRun, type ControlApiAddress } from "./live.js";
-import { terminalRunRequiredActionLines } from "./terminal-run-output.js";
+import { fetchCliRunDetail } from "./run-detail-fetch.js";
+import { terminalRunDetailLines, terminalRunRequiredActionLines } from "./terminal-run-output.js";
 
 /** One question's resolved answer text, or null to SKIP it (blank input). */
 export function resolvePlanAnswer(question: PlanQuestion, raw: string): string | null {
@@ -128,6 +129,7 @@ export async function runPlanQuestionLoop(opts: {
   interactive: boolean;
   /** The command's prompt-cache lifetime; a thread turn does not inherit it. */
   promptCacheTtl?: PromptCacheTtl;
+  paidBudget?: PaidBudget;
 }): Promise<string> {
   const { client, addr, threadId, interactive } = opts;
   let currentRunId = opts.runId;
@@ -142,6 +144,7 @@ export async function runPlanQuestionLoop(opts: {
     if (!answerPrompt) break; // skipped every question — leave the plan as-is
     print("");
     print("  submitting answers as a follow-up plan turn...");
+    const creditApproval = await cliCreditApproval(addr, opts.paidBudget);
     const next = await enqueueAndAwait(
       client,
       addr,
@@ -153,6 +156,8 @@ export async function runPlanQuestionLoop(opts: {
         scope: { kind: "project", root: process.cwd() },
         execution: { isolation: "envelope" },
         ...(opts.promptCacheTtl ? { promptCacheTtl: opts.promptCacheTtl } : {}),
+        ...(opts.paidBudget ? { paidBudget: opts.paidBudget } : {}),
+        ...(creditApproval ? { creditApproval } : {}),
       },
       { waitForTerminal: false },
     );
@@ -169,8 +174,8 @@ export async function runPlanQuestionLoop(opts: {
     const nextStatus = nextOutcome.status;
     print("");
     print(`run ${next.runId} [${nextStatus}]`);
-    const nextBanner = await fetchOutcomeBanner(addr, next.runId);
-    if (nextBanner) print(`  ${nextBanner}`);
+    const detail = await fetchCliRunDetail(addr, next.runId, !!creditApproval);
+    for (const line of terminalRunDetailLines(detail)) print(line);
     print(`  artifacts: ${nextOutcome.runDir}`);
     if (nextOutcome.error) print(`  error: ${nextOutcome.error}`);
     for (const line of terminalRunRequiredActionLines(nextOutcome)) print(line);

@@ -4,10 +4,16 @@ import FoundationNetworking
 #endif
 
 extension GatewayClient {
-    public func runDetail(runId: String, includeEarlierAssistantOutput: Bool = false) async throws -> RunDetail {
-        let req = request("runs/\(runId)", method: "GET", queryItems: includeEarlierAssistantOutput ? [
+    public func runDetail(runId: String, includeEarlierAssistantOutput: Bool = false,
+                          includeCreditAdmissions: Bool = false) async throws -> RunDetail {
+        var req = request("runs/\(runId)", method: "GET", queryItems: includeEarlierAssistantOutput ? [
             URLQueryItem(name: "includeEarlierAssistantOutput", value: "true")
         ] : [])
+        // Negotiate on the addressed read itself. Older engines ignore this
+        // header and omit the receipts. No extra request or authority edge.
+        if includeCreditAdmissions {
+            req.setValue("1", forHTTPHeaderField: "X-Claudexor-Account-Credits")
+        }
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? -1

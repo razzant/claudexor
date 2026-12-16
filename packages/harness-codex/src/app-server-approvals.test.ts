@@ -1,5 +1,7 @@
 import {
   InteractionChannelError,
+  observeCredentialExecution,
+  type CredentialExecutionObserverFactory,
   type InteractionChannel,
   type spawnProcess,
 } from "@claudexor/core";
@@ -225,6 +227,7 @@ function startApprovalRun(
   signal?: AbortSignal,
   access: "readonly" | "workspace_write" | "full" = "full",
   channelFailure?: unknown,
+  admission?: { extra: Record<string, unknown>; observer: CredentialExecutionObserverFactory },
 ) {
   const asked = deferred<InteractionRequest>();
   const reply = deferred<InteractionAnswerSet | null>();
@@ -243,15 +246,20 @@ function startApprovalRun(
     access,
   });
   spec.extra["interactionChannel"] = channel;
+  if (admission) Object.assign(spec.extra, admission.extra);
   if (signal) spec.extra["abortSignal"] = signal;
   const done = (async () => {
-    for await (const event of runCodexAppServer({
+    const source = runCodexAppServer({
       bin: "codex",
       args: [],
       spec,
+      managedSubscription: admission !== undefined,
       env: {},
       spawn: peer.spawn,
-    }))
+    });
+    for await (const event of admission
+      ? observeCredentialExecution("codex", spec, source, admission.observer)
+      : source)
       events.push(event);
     return events;
   })();
@@ -486,6 +494,78 @@ describe("Codex app-server approval relay", () => {
         approvalsReviewer: "auto_review",
       });
   });
+
+  it.each([
+    { name: "included window spent", used: 100 },
+    { name: "credits depleted", balance: "0" },
+    { name: "credits explicitly unavailable without an amount", balance: null },
+    { name: "included headroom remains", used: 17, allowed: true },
+  ])(
+    "checks quota received during tool authorization before follow-up: $name",
+    async ({ used, balance, allowed }) => {
+      const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {});
+      const refusal = new Error("Fixture funding no longer admitted; follow-up not sent");
+      const observed: HarnessEvent[] = [];
+      const checked: boolean[] = [];
+      const check = () => {
+        const blocked = observed.some(
+          (event) =>
+            event.quota?.constraints.some((c) => c.used_ratio === 1) ||
+            event.payload?.["codex_credits_depleted"] === true,
+        );
+        checked.push(blocked);
+        if (blocked) throw refusal;
+      };
+      const run = startApprovalRun(peer, undefined, "workspace_write", undefined, {
+        extra:
+          used === undefined
+            ? { beforeAccountCreditSend: check }
+            : { assertNativeSendQuota: check },
+        observer: () => ({
+          observe: (event) => {
+            if (event.quota || event.payload?.["codex_credits_depleted"] === true)
+              observed.push(event);
+          },
+          finish() {},
+        }),
+      });
+      const request = await observedRequest(run);
+      expect(checked).toEqual([false]);
+      peer.push({
+        method: "account/rateLimits/updated",
+        params: {
+          rateLimits: {
+            limitId: "codex",
+            ...(used === undefined
+              ? { credits: { hasCredits: false, unlimited: false, balance } }
+              : {
+                  primary: {
+                    usedPercent: used,
+                    windowDurationMins: 300,
+                    resetsAt: Math.floor(Date.now() / 1000) + 3_600,
+                  },
+                }),
+          },
+        },
+      });
+      // The retry's lifecycle replies are queued behind the vendor update, so
+      // its write cannot race a frame still waiting to be read by the adapter.
+      run.reply(answer(request, ["Authorize one retry"]));
+      if (allowed) {
+        const events = await bounded(run.done);
+        expect(events.filter((event) => event.quota)).toHaveLength(1);
+        expect(events.filter((event) => event.final).at(-1)?.text).toBe("Verified after retry");
+      } else {
+        await expect(bounded(run.done)).rejects.toBe(refusal);
+        expect(run.events.filter((event) => event.final).at(-1)?.text).toBe("Blocked by policy");
+      }
+      expect(checked).toEqual([false, !allowed]);
+      expect(observed).toHaveLength(1);
+      expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(
+        allowed ? 2 : 1,
+      );
+    },
+  );
 
   it("does not retry or grant permission when the controller declines a native denial", async () => {
     const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {});

@@ -1,9 +1,67 @@
 import { describe, expect, it } from "vitest";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
-import { observeCredentialExecution } from "./credential-execution.js";
+import {
+  observeCredentialEventOnArrival,
+  observeCredentialExecution,
+} from "./credential-execution.js";
 import { admitPreparedProcessing, confirmedNativeModel } from "./processing.js";
 
 describe("credential evidence stream boundary", () => {
+  it("observes an arrival once across event decoration and preserves the source failure", async () => {
+    const spec = HarnessRunSpec.parse({
+      session_id: "session-arrival",
+      intent: "explain",
+      prompt: "fixture",
+      cwd: "/tmp",
+    });
+    const event: HarnessEvent = {
+      type: "status",
+      session_id: spec.session_id,
+      ts: new Date().toISOString(),
+    };
+    const failure = new Error("dispatch refused");
+    const observed: string[] = [];
+    const displayed: HarnessEvent[] = [];
+    let finished = false;
+    async function* source(): AsyncGenerator<HarnessEvent> {
+      // The adapter's Processing copy still carries the same execution extras.
+      observeCredentialEventOnArrival({ ...spec }, event);
+      expect(observed).toEqual(["status"]);
+      yield {
+        type: "message",
+        session_id: spec.session_id,
+        ts: event.ts,
+        text: "already queued",
+      };
+      yield { ...event, observed_model: "fixture-native-model" };
+      throw failure;
+    }
+    const consume = async () => {
+      for await (const current of observeCredentialExecution("fake", spec, source(), () => ({
+        observe: (item) => {
+          observed.push(item.type);
+          if (item.type === "status") throw new Error("observation failed");
+        },
+        finish: () => {
+          finished = true;
+        },
+      })))
+        displayed.push(current);
+    };
+    await expect(consume()).rejects.toBe(failure);
+    expect(finished).toBe(true);
+    expect(displayed.map((item) => item.type)).toEqual(["message", "status"]);
+    expect(observed).toEqual(["status", "message", "error"]);
+    expect(JSON.parse(JSON.stringify(displayed[1]))).toEqual({
+      type: "status",
+      session_id: spec.session_id,
+      ts: event.ts,
+      observed_model: "fixture-native-model",
+    });
+    observeCredentialEventOnArrival(spec, { ...event });
+    expect(observed).toEqual(["status", "message", "error"]);
+  });
+
   it("keeps native events and cleanup when observer maintenance throws", async () => {
     const spec = HarnessRunSpec.parse({
       session_id: "session-1",

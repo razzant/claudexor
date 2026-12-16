@@ -1,7 +1,7 @@
 import type { AuthPreference, AuthSourceReadiness } from "@claudexor/schema";
 import { ConformanceReport as ConformanceReportSchema } from "@claudexor/schema";
 import type { DoctorSpec, HarnessAccountDoctorReceipt } from "@claudexor/core";
-import { CURSOR_VERSION_UNAVAILABLE } from "./bin.js";
+import { cursorVersionUnavailable } from "./bin.js";
 import { unsmokedApiSmoke } from "./smoke.js";
 import {
   cursorObservationAuthenticated,
@@ -17,6 +17,8 @@ type CursorApiSmokeResult = { ok: boolean; detail: string };
 
 export interface CursorDoctorDeps {
   detectVersion(abortSignal?: AbortSignal): Promise<string | null>;
+  /** What the resolver skipped and why, told when no version answered. */
+  launchAdvisory?(): string | null;
   nativeAuthOk(env?: EnvMap, abortSignal?: AbortSignal): Promise<CursorStatusObservation>;
   cursorApiKey(env?: EnvMap): string | null;
   smokeApiKey(key: string, fresh: boolean): Promise<CursorApiSmokeResult>;
@@ -33,12 +35,13 @@ export async function probeCursorDoctorForAccounts(
 ): Promise<HarnessAccountDoctorReceipt> {
   const version = await runtime.detectVersion(spec.abortSignal);
   if (version === null) {
+    const detail = cursorVersionUnavailable(runtime.launchAdvisory);
     return {
       report: ConformanceReportSchema.parse({
         harness_id: "cursor",
         status: "unavailable",
-        checks: [{ id: "installed", status: "fail", detail: CURSOR_VERSION_UNAVAILABLE }],
-        reasons: [CURSOR_VERSION_UNAVAILABLE],
+        checks: [{ id: "installed", status: "fail", detail }],
+        reasons: [detail],
       }),
       identity: null,
     };

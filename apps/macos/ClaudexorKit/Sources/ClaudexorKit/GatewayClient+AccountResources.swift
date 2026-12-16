@@ -13,6 +13,8 @@ public struct AccountResourceCapabilities: Sendable, Equatable {
     public let routingEvidence: Bool
     /// Every resources read and refresh accepts `includeApiKeys` (API-key rows).
     public var apiKeys: Bool = false
+    /// Both client-specific credit consent operations are advertised.
+    public var accountCredits: Bool = false
 }
 
 /// Only the declaration slice needed by this consumer. No version guesses or
@@ -25,11 +27,15 @@ struct AccountResourceOperationCatalog: Decodable, Sendable {
             let `enum`: [String]?
         }
         let id: String
+        let method: String?
+        let path: String?
         let parameters: [Parameter]
-        private enum CodingKeys: String, CodingKey { case id, parameters }
+        private enum CodingKeys: String, CodingKey { case id, method, path, parameters }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             id = try c.decode(String.self, forKey: .id)
+            method = try c.decodeIfPresent(String.self, forKey: .method)
+            path = try c.decodeIfPresent(String.self, forKey: .path)
             parameters = try c.decodeIfPresent([Parameter].self, forKey: .parameters) ?? []
         }
     }
@@ -51,13 +57,16 @@ struct AccountResourceOperationCatalog: Decodable, Sendable {
                 op.id == id && op.parameters.contains { $0.name == "includeApiKeys" && $0.location == "query" }
             }
         }
+        let accountCredits = ["GET", "PATCH"].allSatisfy { method in
+            operations.contains { $0.method == method && $0.path == "/v2/account-credits" }
+        }
         return AccountResourceCapabilities(
             read: rich("get:quota"), refresh: rich("post:quota"),
             accountsSnapshot: rich("get:credential-profiles"),
             reset: operations.contains { $0.id == "post:account-resets" },
             resetStatus: operations.contains { $0.id == "get:account-resets.id" },
             routingEvidence: operations.contains { $0.id == "get:accounts.routing-evidence" },
-            apiKeys: apiKeys)
+            apiKeys: apiKeys, accountCredits: accountCredits)
     }
 }
 

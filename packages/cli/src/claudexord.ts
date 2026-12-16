@@ -44,6 +44,7 @@ import { SetupLifecycleBinding } from "./setup-lifecycle-binding.js";
 import { SqlSetupLifecycleSlot } from "./sql-setup-lifecycle.js";
 import { DaemonRuntimeShutdown, productionDaemonStop } from "./daemon-runtime-shutdown.js";
 import { quotaRefreshers } from "./quota-refreshers.js";
+import { codexCreditBindings } from "./credit-admission.js";
 import {
   dispatchClaudexordEntry,
   runIfDirectEntry,
@@ -209,9 +210,13 @@ export async function main(): Promise<void> {
       graph: {
         purgeFiles: startupPurgeEffect(noProjectRepoRoot(), laneCredentialStores, abort.signal),
         log,
-        refreshers: quotaRefreshers(diagnostics.logQuotaObservation),
+        refreshers: quotaRefreshers(
+          diagnostics.logQuotaObservation,
+          () => executors?.models.loginReadiness,
+        ),
         subjects: quotaSubjectUniverseFromConfig,
         pacerStore: quotaPacerFileStore(daemonDir()),
+        codexCreditBindings,
       },
       log,
       onOpen: attach,
@@ -253,20 +258,22 @@ export async function main(): Promise<void> {
         services,
         ...sqlReads.sqlControlReadSources(graph, () => storage.storeId()),
       });
-    async function ensureRecoveryControl(): Promise<void> {
-      if (shutdown?.requested()) return;
-      if (controlStarting) return controlStarting;
-      if (control) return;
-      control = makeControl();
-      log("recovery-required SQL state overrides CLAUDEXOR_NO_CONTROL_API=1 for recovery access");
-      controlStarting = bindRecoveryTransport({
+    const bindTransport = () =>
+      bindRecoveryTransport({
         server,
         control,
         requested: () => shutdown!.requested(),
         daemonDir: daemonDir(),
         logPath: logPath(),
         socketPath,
-      }).then((value) => {
+      });
+    async function ensureRecoveryControl(): Promise<void> {
+      if (shutdown?.requested()) return;
+      if (controlStarting) return controlStarting;
+      if (control) return;
+      control = makeControl();
+      log("recovery-required SQL state overrides CLAUDEXOR_NO_CONTROL_API=1 for recovery access");
+      controlStarting = bindTransport().then((value) => {
         address = value;
       });
       await controlStarting;
@@ -308,14 +315,7 @@ export async function main(): Promise<void> {
       beginShutdown: (reason) => shutdown!.beginShutdown(reason),
       scopeCapture: daemonRunScopeIndex(),
     });
-    address = await bindRecoveryTransport({
-      server,
-      control,
-      requested: () => shutdown!.requested(),
-      daemonDir: daemonDir(),
-      logPath: logPath(),
-      socketPath,
-    });
+    address = await bindTransport();
     listening = !shutdown.requested();
     async function completeAdmission(): Promise<void> {
       if (admissionFlight) return admissionFlight;

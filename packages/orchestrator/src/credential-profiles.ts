@@ -9,6 +9,7 @@ import type {
 } from "@claudexor/schema";
 import {
   CredentialProfileStatus as CredentialProfileStatusSchema,
+  isUnsupportedLocationStatus,
   quotaSourceTraits,
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
@@ -184,6 +185,20 @@ export function vendorCredentialObservation(
       : null;
 }
 
+/** #793: a vendor location refusal dated strictly after the quota read's
+ * rejection of the same profile is the newer answer for its diagnosis. An
+ * equal, older or undated one is not, nor is any other status. */
+export function refusalOutdatesRevocation(
+  status: CredentialProfileStatus,
+  observation: VendorCredentialObservation | null,
+): boolean {
+  return (
+    observation?.outcome === "revoked" &&
+    isUnsupportedLocationStatus(status) &&
+    Date.parse(status.last_verified_at ?? "") > Date.parse(observation.observed_at)
+  );
+}
+
 /**
  * Overlay the vendor's verdict onto a locally-probed profile status, so
  * `verification` means what a router assumes it means.
@@ -200,10 +215,12 @@ export function withVendorCredentialObservation(
   status: CredentialProfileStatus,
   observation: VendorCredentialObservation | null,
 ): CredentialProfileStatus {
-  if (!observation) return status;
+  if (!observation || refusalOutdatesRevocation(status, observation)) return status;
   if (observation.outcome === "revoked") {
+    // The revocation replaces the verdict, so no earlier typed reason (#793) survives it.
+    const { verification_reason: _reason, ...probed } = status;
     return {
-      ...status,
+      ...probed,
       verification: "failed",
       verification_source: "vendor",
       detail: redactSecrets(observation.detail),

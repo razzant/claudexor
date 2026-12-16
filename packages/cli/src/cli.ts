@@ -100,7 +100,6 @@ import {
   exitCodeForState,
   fetchApplyEligibility,
   fetchCouncil,
-  fetchRunDetail,
   fetchRunOutcomeFacts,
   projectRunOutcomeFacts,
   mergeDaemonRunOutcome,
@@ -126,6 +125,10 @@ import { pluginCommandErrorResult } from "./plugins.js";
 import { pluginCommand } from "./plugin-cli.js";
 import { settingsCommand } from "./settings-command.js";
 import { accountResetCommand } from "./account-reset-command.js";
+import { accountCreditsCommand } from "./account-credits-command.js";
+import { cliCreditApproval } from "./account-credits-client.js";
+import { inspectCreditLines } from "./account-credits-output.js";
+import { fetchCliRunDetail } from "./run-detail-fetch.js";
 import { quotaCommand } from "./quota-command.js";
 import { trustCommand } from "./trust-command.js";
 import { projectCommand } from "./project-command.js";
@@ -647,6 +650,8 @@ async function daemonRun(
   let acceptedRun: Record<string, unknown> = {};
   try {
     if (flagBool(args, "new-thread")) body["threadId"] = threadId = await startAskThread(addr, p);
+    const creditApproval = await cliCreditApproval(addr, p.paidBudget);
+    if (creditApproval) body["creditApproval"] = creditApproval;
     if (jsonStream) {
       // NDJSON machine surface (W13): an EARLY runId frame first, every run
       // event as its own line (the shared follow pipeline in json mode), and
@@ -677,7 +682,7 @@ async function daemonRun(
       const final = started.jobId ? await client.status(started.jobId) : null;
       const out = mergeDaemonRunOutcome(started, final);
       const status = out.status;
-      const detail = await fetchRunDetail(addr, out.runId);
+      const detail = await fetchCliRunDetail(addr, out.runId, !!creditApproval);
       const facts = projectRunOutcomeFacts(detail);
       const reason = daemonOutcomeSummary({ ...out, outcomeFacts: facts ?? undefined });
       printJsonLine(
@@ -697,7 +702,7 @@ async function daemonRun(
       // ADD-ONLY key (bench contract keeps {runId,runDir,status}): the derived apply-gate
       // verdict, so callers need not re-imply eligibility from status. ONE GET /runs/:id
       // feeds all three terminal projections (INV-120/122).
-      const detail = await fetchRunDetail(addr, out.runId);
+      const detail = await fetchCliRunDetail(addr, out.runId, !!creditApproval);
       // Preserve bench keys while deriving the human summary from the same
       // canonical receipt that feeds the machine terminal fields.
       const reason = daemonOutcomeSummary({
@@ -726,7 +731,7 @@ async function daemonRun(
     print(`run ${started.runId} [${publicStatus}]`);
     if (threadId) print(threadContinueLine(p.mode, threadId, p));
     // Server-owned outcome headline (D18), printed verbatim above any output.
-    const terminalDetail = await fetchRunDetail(addr, started.runId);
+    const terminalDetail = await fetchCliRunDetail(addr, started.runId, !!creditApproval);
     for (const line of terminalRunDetailLines(terminalDetail)) print(line);
     print(`  artifacts: ${out.runDir}`);
     if (out.error) print(`  error: ${out.error}`);
@@ -760,6 +765,7 @@ async function daemonRun(
           runId: started.runId,
           interactive: !json && !jsonStream, // TTY plan turns answer inline
           promptCacheTtl: p.promptCacheTtl,
+          paidBudget: p.paidBudget,
         });
         terminalRunId = effectiveRunId;
       }
@@ -990,6 +996,8 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
 
     case "account-reset":
       return accountResetCommand(args, json);
+    case "account-credits":
+      return accountCreditsCommand(args, json);
     case "quota":
       return quotaCommand(args, json);
 
@@ -1139,6 +1147,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
       }
       for (const line of inspectRouteLines(inspected)) print(line);
       for (const line of nativeRouteLines(telemetry)) print(line);
+      for (const line of inspectCreditLines(telemetry)) print(line);
       for (const line of inspectDelegationLines(telemetry?.delegation ?? null)) print(line);
       if (telemetry) {
         print(

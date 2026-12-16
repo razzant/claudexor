@@ -182,4 +182,25 @@ describe("convergenceOutcomeFacts precedence", () => {
         .lifecycle,
     ).toBe("succeeded");
   });
+
+  it("reports an unavailable next route as failed without outranking a budget stop or cancellation", () => {
+    const route = {
+      converged: false,
+      interrupted: null,
+      stuckNoProgress: false,
+      aborted: false,
+      exhausted: false,
+      routeUnavailable: true,
+    };
+    expect(convergenceOutcomeFacts(route, cancel)).toMatchObject({
+      lifecycle: "failed",
+      reason: "harness_failed",
+    });
+    expect(convergenceOutcomeFacts({ ...route, exhausted: true }, cancel).reason).toBe(
+      "budget_exhausted",
+    );
+    expect(
+      convergenceOutcomeFacts({ ...route, exhausted: true, aborted: true }, cancel).lifecycle,
+    ).toBe("cancelled");
+  });
 });

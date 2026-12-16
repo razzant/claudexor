@@ -1,0 +1,109 @@
+{
+  "$ref": "#/definitions/ControlAccountCreditsResponse",
+  "definitions": {
+    "ControlAccountCreditsResponse": {
+      "type": "object",
+      "properties": {
+        "client": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "harnessId": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Harness family of the account."
+              },
+              "profileId": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Login profile the consent binds to."
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "native_credits",
+                  "provider_managed"
+                ],
+                "description": "How an account may continue after included usage is exhausted."
+              },
+              "payerId": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "\\S",
+                    "description": "User-supplied string that must contain visible content, not just whitespace."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Opaque identity of the confirmed subscriber and account pair; null when unknown."
+              },
+              "payerLabel": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Human label of the payer; null when unknown. Never an email."
+              },
+              "enabled": {
+                "type": "boolean",
+                "description": "Stored consent for exactly this client, account and payer binding."
+              },
+              "revision": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/ControlAccountCreditsResponse/properties/accounts/items/properties/payerId/anyOf/0"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Current revision of the consent; changes when the consent or binding changes, null when unknown."
+              },
+              "eligible": {
+                "type": "boolean",
+                "description": "Available as a paid reserve for an exhausted text window, judged on a current balance and the stored consent; not a promise about a specific model."
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Diagnostic code why the account is not eligible; null when it is eligible."
+              }
+            },
+            "required": [
+              "harnessId",
+              "profileId",
+              "mode",
+              "payerId",
+              "payerLabel",
+              "enabled",
+              "revision",
+              "eligible",
+              "reason"
+            ],
+            "additionalProperties": false,
+            "description": "Credit capability and consent state of one login account for one client."
+          },
+          "description": "Every supported login account, whether or not it has a consent."
+        }
+      },
+      "required": [
+        "client",
+        "accounts"
+      ],
+      "additionalProperties": false,
+      "description": "Credit state of every supported login account for one client."
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}

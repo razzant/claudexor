@@ -1,10 +1,15 @@
 import {
+  quotaSnapshotAvailability,
   quotaWindowFreshness,
   type AccountResourceSnapshot,
-  type CredentialProfile,
   type QuotaConstraint,
   type QuotaSnapshot,
 } from "@claudexor/schema";
+import { hashJson } from "@claudexor/util";
+
+export function codexCreditPayerId(fingerprint: string): string {
+  return hashJson(["claudexor/codex-credit-payer/v1", fingerprint]);
+}
 
 function ordinaryTextWindow(window: QuotaConstraint) {
   return (
@@ -17,33 +22,41 @@ function ordinaryTextWindow(window: QuotaConstraint) {
   );
 }
 
-/** Only these explicit text windows can stop enforcing a spent ratio.
- * All other measurements retain the normal quota recovery contract. */
+const ordinaryCodexWindowIds = [
+  "codex:primary",
+  "codex:secondary",
+  "default:primary",
+  "default:secondary",
+];
+
+/** Only these explicit, ordinary text windows support native credits. */
 export function isCodexCreditWindow(window: QuotaConstraint) {
+  return ordinaryTextWindow(window) && ordinaryCodexWindowIds.includes(window.id);
+}
+
+function spendingBlocked(poll: QuotaSnapshot, account: AccountResourceSnapshot): boolean {
   return (
-    ordinaryTextWindow(window) &&
-    ["codex:primary", "codex:secondary", "default:primary", "default:secondary"].includes(window.id)
+    account.diagnostics.observed_at === poll.observed_at &&
+    account.diagnostics.value?.some(
+      // The legacy response sometimes used a bare code for a null or false field.
+      ({ code }) =>
+        ![
+          "spend_control_not_asserted",
+          "ordinaryUsageAllowed",
+          "rateLimitReachedType",
+          "rate_limit_reached",
+        ].includes(code),
+    ) === true
   );
 }
 
 function coveredWindows(poll: QuotaSnapshot, account: AccountResourceSnapshot, now: number) {
-  const { balances, diagnostics } = account;
+  const { balances } = account;
   if (
     balances.source !== "codex_app_server" ||
     balances.freshness !== "fresh" ||
     balances.observed_at !== poll.observed_at ||
-    balances.last_error !== null ||
-    (diagnostics.observed_at === poll.observed_at &&
-      diagnostics.value?.some(
-        // Older journals used one ambiguous code for both boolean values.
-        ({ code }) =>
-          ![
-            "spend_control_not_asserted",
-            "ordinaryUsageAllowed",
-            "rateLimitReachedType",
-            "rate_limit_reached",
-          ].includes(code),
-      ))
+    balances.last_error !== null
   )
     return [];
   return poll.constraints.filter((window) => {
@@ -63,67 +76,66 @@ function coveredWindows(poll: QuotaSnapshot, account: AccountResourceSnapshot, n
         row.id === key + ":credits" &&
         row.unit === "credits" &&
         row.has_balance === true &&
+        row.amount !== null &&
+        /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(row.amount) &&
         Number.isFinite(Number(row.amount)) &&
         Number(row.amount) > 0,
     );
   });
 }
 
-/** Only an authenticated poll can establish coverage. Execution telemetry
- * repeats the same windows; it never grants spending or cancels a refusal. */
-export function codexCreditAdmission(
+/** A payer-bound poll and its balance can cover matching ordinary spent
+ * windows, but never erase a snapshot or clear an independent blocker. */
+export function codexCreditCoverageProblem(
   snapshots: readonly QuotaSnapshot[],
-  resources: readonly AccountResourceSnapshot[],
-  profiles: readonly CredentialProfile[],
-  now = Date.now(),
-): QuotaSnapshot[] {
-  const covered = new Map<string, QuotaConstraint[]>();
-  for (const poll of snapshots) {
-    const { subject, source } = poll;
-    const id = subject.subject_id;
-    if (
-      source !== "codex_app_server" ||
-      subject.harness !== "codex" ||
-      subject.credential_route !== "vendor_native" ||
-      !id ||
-      !profiles.some(
-        (p) =>
-          p.harness_id === "codex" &&
-          p.profile_id === id &&
-          p.enabled &&
-          p.credential_kind === "config_dir_login" &&
-          p.allow_credit_spending === true,
-      )
-    )
-      continue;
-    const account = resources.find(
-      ({ target }) => target.harness === "codex" && target.profile_id === id,
+  resources: AccountResourceSnapshot | undefined,
+  payer: { observedAt: string; ordinaryUsageAllowed: boolean },
+  model: string | null,
+  now: number,
+): string | null {
+  const poll = snapshots.find(
+    (s) => s.source === "codex_app_server" && s.observed_at === payer.observedAt,
+  );
+  if (!poll || !resources) return "paired_poll_unavailable";
+  if (spendingBlocked(poll, resources)) return "provider_spending_blocked";
+  const windows = coveredWindows(poll, resources, now);
+  if (!windows.length) {
+    const reported = poll.constraints.filter(
+      (window) =>
+        ordinaryCodexWindowIds.includes(window.id) &&
+        quotaWindowFreshness(poll, window, now) === "fresh",
     );
-    if (account) covered.set(id, coveredWindows(poll, account, now));
-  }
-  return snapshots.map((snapshot) => {
-    const { subject, source } = snapshot;
-    const windows = covered.get(subject.subject_id ?? "");
     if (
-      !windows?.length ||
-      subject.harness !== "codex" ||
-      subject.credential_route !== "vendor_native" ||
-      !["codex_app_server", "codex_app_server_event", "codex_rollout"].includes(source)
+      payer.ordinaryUsageAllowed === true &&
+      reported.length &&
+      reported.every((window) => window.used_ratio !== null && window.used_ratio < 1)
     )
-      return snapshot;
-    const constraints = snapshot.constraints.map((c) => {
-      if (!ordinaryTextWindow(c)) return c;
-      const match = windows.some(
-        (w) =>
-          (source === "codex_rollout" ? w.id.split(":")[1] === c.id : w.id === c.id) &&
-          // The vendor recalculates reset timestamps on each read. Like
-          // quotaConstraintIdentity, match the window by scope and duration.
-          w.window_seconds === c.window_seconds,
-      );
-      // Unmeasured credit headroom, never a manufactured zero usage. Keep
-      // incremental snapshots' singleton identity and all cooldown evidence.
-      return match ? { ...c, used_ratio: null } : c;
-    });
-    return { ...snapshot, constraints };
+      return "included_usage_remaining";
+    return "credits_unavailable";
+  }
+  if (payer.ordinaryUsageAllowed !== false) return "credits_unavailable";
+  const blocked = snapshots.some((snapshot) => {
+    const { source } = snapshot;
+    const independent = snapshot.constraints.filter(
+      (c) =>
+        !ordinaryTextWindow(c) ||
+        !["codex_app_server", "codex_app_server_event", "codex_rollout"].includes(source) ||
+        !windows.some(
+          (w) =>
+            (source === "codex_rollout" ? w.id.split(":")[1] === c.id : w.id === c.id) &&
+            w.window_seconds === c.window_seconds,
+        ),
+    );
+    return (
+      quotaSnapshotAvailability(
+        { source, constraints: independent },
+        {
+          model,
+          now: new Date(now),
+          requestKind: "text",
+        },
+      ).state !== "available"
+    );
   });
+  return blocked ? "quota_blocked" : null;
 }

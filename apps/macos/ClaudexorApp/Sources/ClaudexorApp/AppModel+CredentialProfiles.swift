@@ -432,6 +432,7 @@ extension AppModel {
     }
 
     func retireAccountsRequests(at locationID: ExecutionLocationID) {
+        accountCreditControls.retire(at: locationID)
         accountsReadinessAuthorityFresh[locationID] = false
         accountsNextUpAuthorityFresh[locationID] = false
         accountsRegistryGenerations[locationID] =

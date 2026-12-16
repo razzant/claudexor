@@ -6,7 +6,8 @@ import Testing
 enum AccountResourcesFixtures {
     static let target = AccountTarget(harness: "claude", profileId: "claude-default")
     static let request = ControlAccountResetRequest(target: target, offerId: "granted", grantId: "grant-1")
-    static let catalog = #"{"operations":[{"id":"get:quota","parameters":[{"name":"view","location":"query","enum":["resources"]}]},{"id":"post:quota","parameters":[{"name":"view","location":"query","enum":["resources"]}]},{"id":"get:credential-profiles","parameters":[{"name":"view","location":"query","enum":["resources"]}]},{"id":"post:account-resets","parameters":[]},{"id":"get:account-resets.id","parameters":[]}]}"#
+    static let operations = #"{"id":"get:quota","parameters":[{"name":"view","location":"query","enum":["resources"]}]},{"id":"post:quota","parameters":[{"name":"view","location":"query","enum":["resources"]}]},{"id":"get:credential-profiles","parameters":[{"name":"view","location":"query","enum":["resources"]}]},{"id":"post:account-resets","parameters":[]},{"id":"get:account-resets.id","parameters":[]}"#
+    static let catalog = #"{"operations":[\#(operations)]}"#
     static let resources = #"""
     {"snapshots":[{"subject":{"harness":"claude","credential_route":"local_session","plan_label":"Max","subject_id":"claude-default"},"constraints":[{"id":"five_hour","label":"5-hour session","used_ratio":1,"resets_at":"2026-10-09T18:00:00+03:00"},{"id":"seven_day","label":"Weekly","used_ratio":0.42,"resets_at":"2026-10-13T00:00:00+03:00"}],"source":"provider","observed_at":"2026-10-09T14:32:00+03:00","freshness":"fresh"}],"absences":[],"refreshed_at":null,"resources":[
       {"target":{"harness":"claude","profile_id":"claude-default"},

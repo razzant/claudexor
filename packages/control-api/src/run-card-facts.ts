@@ -19,6 +19,7 @@ import {
 } from "@claudexor/schema";
 import type { DaemonRunRecord } from "./run-record.js";
 import { safeReadStructuredArtifact } from "./run-artifact-read.js";
+import { ACCOUNT_CREDITS_HEADER } from "./account-credits-read.js";
 export function readFailure(rec: DaemonRunRecord, maxBytes?: number): RunFailure | null {
   const fromArtifact = safeReadStructuredArtifact(rec, "final/failure.yaml", RunFailure, maxBytes);
   if (fromArtifact) return fromArtifact;
@@ -88,10 +89,17 @@ export { runFactsForReader } from "@claudexor/schema";
 export function varyRunFacts(res: ServerResponse, method: string, path: string): void {
   if (method !== "GET") return;
   // Thread detail has no route or failure for the receipt to change.
-  if (/^\/runs(?:\/[^/]+)?$/.test(path))
+  if (path === "/runs")
     res.setHeader(
       "Vary",
       `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}, ${CONTROL_FAILURE_CODES_HEADER}`,
+    );
+  // Only the run detail carries attempt evidence, so only it varies on the
+  // account-credits read header.
+  else if (/^\/runs\/[^/]+$/.test(path))
+    res.setHeader(
+      "Vary",
+      `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}, ${CONTROL_FAILURE_CODES_HEADER}, ${ACCOUNT_CREDITS_HEADER}`,
     );
   else if (/^\/threads\/[^/]+$/.test(path)) res.setHeader("Vary", CONTROL_CAPABILITIES_HEADER);
 }

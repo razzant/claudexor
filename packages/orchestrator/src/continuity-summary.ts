@@ -20,7 +20,7 @@ import {
   isModelFamilySelector,
   type CredentialProfile,
   type HarnessEvent as HarnessEventType,
-  type QuotaSnapshot,
+  type QuotaAdmissionSnapshot,
 } from "@claudexor/schema";
 import {
   AnswerAssembly,
@@ -38,7 +38,12 @@ import {
   type ContinuityTurn,
 } from "./continuity.js";
 import { admitCurrentProfileDispatch, type ModelGovernedRoute } from "./modelGovernance.js";
-import { familyMemberBlock, type DeclaredAuthModes } from "./family-account-admission.js";
+import {
+  armNativeQuotaAssertion,
+  familyMemberBlock,
+  type DeclaredAuthModes,
+  type FamilyMemberBlock,
+} from "./family-account-admission.js";
 
 /** Default wall-clock ceiling for one inline summary pass. */
 export const SUMMARY_TIMEOUT_MS = 60_000;
@@ -94,8 +99,10 @@ export interface SummaryRunParams {
    * own send gate by its own strict spec (`admitCurrentProfileDispatch`). */
   diagnosticGeneration?: ModelGovernedRoute["diagnosticGeneration"];
   quotaAdmission?: ModelGovernedRoute["quotaAdmission"];
-  /** The quota projection a `family/<key>` member is judged by on this send's account. */
-  quotaSnapshots?: () => readonly QuotaSnapshot[];
+  /** Live admission facts on the account used by this auxiliary send. */
+  quotaSnapshots?: () => readonly QuotaAdmissionSnapshot[];
+  /** Same live ordinary-quota policy as the lane, independent of credit admission. */
+  familyMemberBlock?: FamilyMemberBlock;
   /** The lane's credential-route estimate and declared `auth_modes` (RoutedAdapter). */
   authRouteEstimate?: ModelGovernedRoute["authRouteEstimate"];
   authModes?: DeclaredAuthModes;
@@ -170,6 +177,15 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
     const family = isModelFamilySelector(params.model);
     const carried = family || (!!params.model && supportsModelFamilySelectors(params.adapter));
     let processing = params.processing;
+    let quotaModel = params.model ?? null;
+    const quota =
+      params.familyMemberBlock ??
+      familyMemberBlock(
+        params.quotaSnapshots ?? (() => []),
+        params.adapter.id,
+        params.authRouteEstimate ?? null,
+        params.authModes,
+      );
     if (carried) {
       const prepared = await prepareHarnessProcessing(params.adapter, {
         preference: processing?.processing_preference,
@@ -198,14 +214,10 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
       };
       const member = prepared.receipt.submittedNative ?? prepared.model;
       if (family && member && !isModelFamilySelector(member)) {
-        // The lane's own estimate and declared modes key the default subject as
-        // its own send does; without them every route's limit applies.
-        const spent = familyMemberBlock(
-          params.quotaSnapshots ?? (() => []),
-          params.adapter.id,
-          params.authRouteEstimate ?? null,
-          params.authModes,
-        )(params.credentialProfile, member, { authPreference: params.authPreference });
+        quotaModel = member;
+        const spent = quota(params.credentialProfile, member, {
+          authPreference: params.authPreference,
+        });
         if (spent) throw spent;
       }
     }
@@ -284,6 +296,12 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
     }
     // Cancelled while preparing: nothing is admitted or sent.
     if (abort.signal.aborted) return null;
+    // This side pass never inherits the main run's paid authorization.
+    if (
+      (params.familyMemberBlock || params.quotaSnapshots) &&
+      (!family || !isModelFamilySelector(quotaModel))
+    )
+      armNativeQuotaAssertion(spec, quotaModel, quota, { fromFamilySelector: family });
     // Summary is a bounded side computation (`max_turns: 1`): enforce one native send.
     await admitCurrentProfileDispatch({ ...params, singleNativeDispatch: true }, spec);
     // Cancelled during that admission: unmarked (above) and never sent.

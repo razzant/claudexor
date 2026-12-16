@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
+import { OPERATION_CATALOG } from "@claudexor/control-api";
 import { ConformanceReport, ControlRunDetail, HarnessManifest } from "@claudexor/schema";
 import { Orchestrator } from "../../orchestrator/src/orchestrator.js";
 import { DaemonControlApiServer } from "../../control-api/src/daemon-server.js";
@@ -11,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   ensureDaemon: vi.fn(),
   enqueueAndAwait: vi.fn(),
   fetchCouncil: vi.fn(),
+  controlApiFetch: vi.fn(),
 }));
 vi.mock("./daemon-run.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./daemon-run.js")>()),
@@ -25,6 +27,7 @@ vi.mock("./daemon-run.js", async (importOriginal) => ({
 vi.mock("./live.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./live.js")>()),
   followRun: async () => {},
+  controlApiFetch: mocks.controlApiFetch,
 }));
 
 function planner(id: string, bad: boolean): HarnessAdapter {
@@ -87,20 +90,38 @@ describe("Council human CLI terminal display", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.resetModules();
+    vi.unstubAllEnvs();
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
   it.each([false, true])(
     "renders producer membership and original failed-member reason (all contradictory: %s)",
     async (allContradictory) => {
+      vi.stubEnv("CLAUDEXOR_DAEMON_OWNER", "standalone");
       const repo = mkdtempSync(join(tmpdir(), "claudexor-cli-council-"));
       roots.push(repo);
       writeFileSync(join(repo, "README.md"), "# Empty fixture repository\n");
       const addr = { baseUrl: "http://127.0.0.1:1", token: "fixture-only" };
       let fullDetail: ReturnType<typeof ControlRunDetail.parse> | undefined;
       mocks.ensureDaemon.mockResolvedValue({ client: {}, addr });
+      const requests: string[] = [];
+      mocks.controlApiFetch.mockImplementation(
+        async (_addr: unknown, path: string, init: RequestInit = {}) => {
+          const method = init.method ?? "GET";
+          requests.push(`${method} ${path}`);
+          if (method === "GET" && path === "/operations") return Response.json(OPERATION_CATALOG);
+          if (method === "GET" && path === "/v2/account-credits?client=claudexor") {
+            return Response.json({ client: "claudexor", accounts: [] });
+          }
+          if (method === "GET" && path === `/runs/${fullDetail?.summary.runId}`) {
+            return new Response(null, { status: 404 }); // Council is read separately below.
+          }
+          throw new Error(`unexpected control request: ${method} ${path}`);
+        },
+      );
       mocks.enqueueAndAwait.mockImplementation(async (_client, _addr, body) => {
         expect(body).toMatchObject({ mode: "plan", council: true });
+        expect(body).not.toHaveProperty("creditApproval");
         const result = await new Orchestrator({
           registry: new Map([
             ["planner-a", planner("planner-a", true)],
@@ -193,6 +214,12 @@ describe("Council human CLI terminal display", () => {
         stderr.mockRestore();
       }
       expect(errors).toBe("");
+      expect(mocks.enqueueAndAwait).toHaveBeenCalledTimes(1);
+      expect(requests).toEqual([
+        "GET /operations",
+        "GET /v2/account-credits?client=claudexor",
+        `GET /runs/${fullDetail?.summary.runId}`,
+      ]);
       expect(fullDetail?.candidates).toEqual([]);
       expect(output).toContain(
         `merged by ${allContradictory ? "planner-a" : "planner-b"}; ${allContradictory ? 0 : 1} of 2 contract-accepted draft(s) (degraded)`,

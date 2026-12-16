@@ -1,4 +1,4 @@
-import { admissionSnapshots } from "./credit-admission.js";
+import { accountCreditsControlServices } from "./credit-admission.js";
 /** Bind typed control operations to daemon stores and engine entrypoints. */
 import { mkdirSync } from "node:fs";
 import {
@@ -289,11 +289,7 @@ export function controlServices(
             ...input,
             cwd: NO_PROJECT_ROOT,
             config: loadConfig(NO_PROJECT_ROOT).global,
-            quota: {
-              ...quotaRegistry().read(),
-              snapshots: admissionSnapshots(quotaRegistry()),
-              honored: accounts.unusable.honored(),
-            },
+            quota: { ...quotaRegistry().read(), honored: accounts.unusable.honored() },
             unusable: accounts.unusable.live(),
             loginReadiness: accounts.loginReadiness,
           })
@@ -307,6 +303,7 @@ export function controlServices(
     ...recoveryControlServices({ partition: journalPartition, setup: () => setupBinding }),
     ...settingsControlServices(NO_PROJECT_ROOT, effectiveConcurrencyCaps, bustStatusCaches),
     ...quotaControlServices(quotaRegistry),
+    ...accountCreditsControlServices(quotaRegistry),
     // INV-135: durable registry + live doctor projection, one probe per
     // profile; adapters without profile support report honest unknown.
     // The pool-authority read (GET /v2/account-pools) shares the same cached
@@ -322,6 +319,7 @@ export function controlServices(
       bustStatusCaches,
       activeLoginJob: (harnessId, profileId) =>
         activeProfileLoginJob(setupJobs, harnessId, profileId),
+      loginReadiness: accounts.loginReadiness,
     }),
     // POST /accounts-migration/rollback — the supported downgrade path's
     // first step (unified account model): surgically reverses the startup
@@ -353,7 +351,7 @@ export function controlServices(
       return {
         profile,
         status: vendorVerifiedProfileStatus(
-          await profileDoctorStatus(profile),
+          await profileDoctorStatus(profile, undefined, accounts.loginReadiness),
           quotaRegistry().read(),
         ),
       };

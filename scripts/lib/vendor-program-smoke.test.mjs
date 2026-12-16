@@ -8,13 +8,16 @@ import {
   existsSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   runProofNpm,
   inspectProgramSelection,
   assertNativeRunSelection,
   verifyVendorUpdateRefusal,
+  gitBashTarControl,
+  withValues,
+  cursorInstallerRefusal,
 } from "./vendor-program-smoke.mjs";
 import { defineHarnessProgram } from "../../packages/core/dist/index.js";
 
@@ -139,6 +142,37 @@ test.each([0, 1, null])(
   },
 );
 
+test("the Git Bash control accepts only Git's GNU tar ahead of the Windows entries (#680)", () => {
+  const gitRoot = join("/runner", "Git");
+  const systemRoot = join("/runner", "Windows");
+  const gnu = join(gitRoot, "usr", "bin");
+  const env = { Path: join(systemRoot, "System32"), HOME: "/home" };
+  const answer = (stdout, status = 0, error) =>
+    vi.fn(() => ({ status, stdout, stderr: "", ...(error ? { error } : {}) }));
+  const spawn = answer(`${join(gnu, "tar.exe")}\r\ntar (GNU tar) 1.35\r\nCopyright\r\n`);
+  const ordered = {
+    HOME: "/home",
+    Path: [join(gitRoot, "mingw64", "bin"), gnu, join(systemRoot, "System32")].join(delimiter),
+  };
+  expect(gitBashTarControl(env, { gitRoot, systemRoot, cwd: "/work", spawn })).toEqual({
+    env: ordered,
+    control: { tar: join(gnu, "tar.exe"), version: "tar (GNU tar) 1.35" },
+  });
+  expect(spawn.mock.calls[0][0]).toBe(
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+  );
+  expect(spawn.mock.calls[0][2].env).toEqual(ordered);
+  for (const refused of [
+    answer(`${join(systemRoot, "System32", "tar.exe")}\r\nbsdtar 3.7.2 - libarchive 3.7.2\r\n`),
+    answer(`${join(gnu, "tar.exe")}\r\nbsdtar 3.7.2 - libarchive 3.7.2\r\n`),
+    answer(`${join(gnu, "tar.exe")}\r\ntar (GNU tar) 1.35\r\n`, 1),
+    answer("", null, new Error("spawnSync powershell.exe ENOENT")),
+  ])
+    expect(() =>
+      gitBashTarControl(env, { gitRoot, systemRoot, cwd: "/work", spawn: refused }),
+    ).toThrow("Under the Git Bash order a bare tar must be Git's GNU tar");
+});
+
 test("Windows runs the bundled JS entry, bypasses npm.cmd and preserves argument boundaries", () => {
   const cwd = fixture();
   const nodeDir = join(cwd, "Node with spaces");
@@ -184,4 +218,27 @@ test("POSIX keeps the npm command resolver and argument vector without a shell",
   expect(spawn.mock.calls[0][0]).toBe("npm");
   expect(spawn.mock.calls[0][1]).toEqual(args);
   expect(spawn.mock.calls[0][2].shell).toBeUndefined();
+});
+
+test("runs Cursor's Windows installer only on a GitHub-hosted Windows runner", () => {
+  const hosted = { GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted" };
+  expect(cursorInstallerRefusal(hosted, "win32")).toBeNull();
+  for (const [env, platform] of [
+    [hosted, "linux"],
+    [{}, "win32"],
+    [{ GITHUB_ACTIONS: "true" }, "win32"],
+    [{ ...hosted, RUNNER_ENVIRONMENT: "self-hosted" }, "win32"],
+    [{ ...hosted, GITHUB_ACTIONS: "false" }, "win32"],
+  ])
+    expect(cursorInstallerRefusal(env, platform)).toMatch(/runs only on/);
+});
+
+test("sets a variable over any capitalization of its name, leaving the source as it was", () => {
+  const source = { LocalAppData: "C:\\Users\\runner\\AppData\\Local", Path: "C:\\Windows" };
+  const values = { LOCALAPPDATA: "D:\\private", CURSOR_CONFIG_DIR: "D:\\private\\config" };
+  expect(withValues(source, values)).toEqual({ Path: "C:\\Windows", ...values });
+  expect(source).toEqual({
+    LocalAppData: "C:\\Users\\runner\\AppData\\Local",
+    Path: "C:\\Windows",
+  });
 });

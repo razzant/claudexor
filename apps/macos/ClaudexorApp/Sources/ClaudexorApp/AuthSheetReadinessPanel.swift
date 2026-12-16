@@ -9,8 +9,16 @@ struct AuthSheetReadinessPanel: View {
     let profileId: String?
     let targetVerified: Bool
     let profileStatus: CredentialProfileEntry.Status?
+    /// Accounts readiness is current; a refusal kept through a failed refresh reads as the last one.
+    var readinessFresh = true
     let isReady: Bool
     let info: HarnessInfo?
+
+    private var readiness: (line: String, detail: String?)? {
+        profileStatus.map { AuthSheetPresentation.profileReadiness($0, fresh: readinessFresh) }
+    }
+    /// A kept refusal is no current verdict: its marker reads unknown, like the row's.
+    private var lastRefusal: Bool { !readinessFresh && profileStatus?.isUnsupportedLocation == true }
 
     var body: some View {
         Panel {
@@ -23,15 +31,13 @@ struct AuthSheetReadinessPanel: View {
                     HStack(spacing: Theme.Spacing.sm) {
                         Circle()
                             .fill(Theme.statusFill(targetVerified ? .positive
-                                : profileStatus?.availability == "unknown" ? .caution : .negative))
+                                : profileStatus?.availability == "unknown" || lastRefusal ? .caution : .negative))
                             .frame(width: 8, height: 8)
-                        Text(profileStatus.map {
-                            "\($0.availability) · verification \($0.verification)"
-                        } ?? "No doctor probe yet for \(profileId)")
+                        Text(readiness?.line ?? "No doctor probe yet for \(profileId)")
                             .font(.caption)
                         Spacer()
                     }
-                    if let detail = profileStatus?.detail {
+                    if let detail = readiness?.detail {
                         Text(detail)
                             .font(.caption2)
                             .foregroundStyle(.secondary)

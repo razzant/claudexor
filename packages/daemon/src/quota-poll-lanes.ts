@@ -26,6 +26,13 @@ export interface QuotaRefreshResult {
   snapshots: QuotaSnapshot[];
   resources?: AccountResourceObservation[];
   absences?: QuotaAbsence[];
+  /** In-process binding of a named, authenticated Codex poll; never journaled or published. */
+  codexCreditPayers?: {
+    profileId: string;
+    payerId: string;
+    observedAt: string;
+    ordinaryUsageAllowed: boolean;
+  }[];
 }
 
 /** Which kind of cycle is asking: a paced background poll of one vendor lane,
