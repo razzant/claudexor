@@ -1,15 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { cooled, familyRepo, familyProfiles } from "../test-support/family-accounts.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { selectModelFamilyVariant, type HarnessAdapter } from "@claudexor/core";
 import {
   ConformanceReport,
-  CredentialProfile,
   HarnessManifest,
-  REOPENING_UNKNOWN_COOLDOWN_ID,
   isModelFamilySelector,
   type HarnessModel,
   type QuotaSnapshot,
@@ -25,11 +22,6 @@ import { movableStore } from "./continuation-chain.test-support.js";
  * `grok-4.7-high` on a, `grok-4.7-medium` on b (strongest below) and the floor
  * `grok-4.7-low` on c. The adapter records every native send.
  */
-const roots: string[] = [];
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-}, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
-
 const CATALOGS: Record<string, string[]> = {
   a: ["grok-4.7-low", "grok-4.7-high", "grok-4.7-high-fast"],
   b: [
@@ -50,62 +42,9 @@ function rows(profileId: string): HarnessModel[] {
   return (CATALOGS[profileId] ?? []).map((id) => ({ id, label: null, origin: "live" }) as never);
 }
 
-/** A cooldown on `profileId`: on `models` only, or on the whole account when
- * `models` is null; `until` is its end, `unknown` a refusal with no reopening. */
-function cooled(
-  profileId: string | null,
-  models: string[] | null,
-  until: string | "unknown" = "2099-01-01T00:00:00.000Z",
-): QuotaSnapshot {
-  return {
-    subject: {
-      harness: "carrier",
-      credential_route: "vendor_native",
-      subject_id: profileId,
-      plan_label: null,
-    },
-    constraints: [
-      {
-        id:
-          until === "unknown"
-            ? REOPENING_UNKNOWN_COOLDOWN_ID
-            : `cooldown-${profileId ?? "default"}`,
-        label: "model cooldown",
-        used_ratio: null,
-        window_seconds: null,
-        resets_at: null,
-        cooldown_until: until === "unknown" ? "2099-01-01T00:00:00.000Z" : until,
-        applies_to_models: models,
-      },
-    ],
-    source: "cursor_rate_limit",
-    observed_at: new Date().toISOString(),
-    freshness: "fresh",
-  } as QuotaSnapshot;
-}
-
-function setup(pin?: string, profiled = true) {
-  const root = mkdtempSync(join(tmpdir(), "family-account-quota-"));
-  roots.push(root);
-  execFileSync("git", ["init", "-b", "main"], { cwd: root, stdio: "pipe" });
-  writeFileSync(join(root, "README.md"), "fixture\n");
-  execFileSync("git", ["add", "README.md"], { cwd: root });
-  execFileSync(
-    "git",
-    ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "f"],
-    { cwd: root, stdio: "pipe" },
-  );
-  const homes = join(root, "homes");
-  const profiles = ["a", "b", "c"].map((id) => {
-    mkdirSync(join(homes, id), { recursive: true });
-    return CredentialProfile.parse({
-      profile_id: id,
-      harness_id: "carrier",
-      display_name: id,
-      credential_kind: "config_dir_login",
-      isolation_locator: join(homes, id),
-    });
-  });
+function setup(profiled: boolean) {
+  const root = familyRepo();
+  const profiles = familyProfiles(root, ["a", "b", "c"]);
   writeFileSync(
     join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
     JSON.stringify({
@@ -113,7 +52,7 @@ function setup(pin?: string, profiled = true) {
       harnesses: { carrier: { profile_policy: { limit_action: "rotate" } } },
     }),
   );
-  return { root, pin };
+  return root;
 }
 
 interface Sent {
@@ -228,7 +167,7 @@ async function ask(args: {
   /** Wraps the carrier (e.g. a first try that acts, then dies). */
   adapt?: (adapter: HarnessAdapter) => HarnessAdapter;
 }) {
-  const { root } = setup(args.pin, !args.profileless);
+  const root = setup(!args.profileless);
   const sent: Sent[] = [];
   const siblingSent: Sent[] = [];
   const reads: string[] = [];
@@ -298,20 +237,8 @@ describe("a family request is judged by the member each account resolves (W1 res
     });
     expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
     expect(run.sent).toEqual([{ profile: "c", native: "grok-4.7-low" }]);
-    // Each account's list was read for its own preparation; none twice at admission.
-    expect(run.reads.slice(0, 3)).toEqual(["a", "b", "c"]);
-  });
-
-  it("the member resolved on a pinned account cannot bypass its own cooldown", async () => {
-    const run = await ask({
-      model: "family/grok-4.7",
-      effort: "high",
-      pin: "a",
-      snapshots: () => [cooled("a", ["grok-4.7-high"])],
-    });
-    expect(run.sent).toEqual([]);
-    expect(run.result.lifecycle).toBe("failed");
-    expect(run.failure()).toMatchObject({ code: "subscription_window_exhausted" });
+    // Each account prepares once at admission. Only c prepares again for dispatch.
+    expect(run.reads).toEqual(["a", "b", "c", "c"]);
   });
 
   it("a Fast member's window never cools the Standard member at the same level", async () => {
@@ -573,20 +500,24 @@ describe("Stop during a family lane's account preparation (#805 release review)"
     expect(run.result.lifecycle, run.result.summary).toBe("cancelled");
   });
 
-  it("the same gate without a Stop reads once and serves (control)", async () => {
-    let reads = 0;
+  it("reads a's catalog once per gate and sends its selected member without a Stop", async () => {
+    const reads: string[] = [];
     const run = await ask({
       model: "family/grok-4.7",
       effort: "high",
       snapshots: () => [],
+      onRead: async (profile) => {
+        reads.push("prepare:" + profile);
+      },
       models: async (spec) => {
-        reads++;
-        return rows(spec?.credentialProfile?.profile_id ?? "");
+        const profile = spec?.credentialProfile?.profile_id ?? "";
+        reads.push("models:" + profile);
+        return rows(profile);
       },
     });
     expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
-    expect(reads).toBeGreaterThan(0);
-    expect(run.sent).toHaveLength(1);
+    expect(reads).toEqual(["prepare:a", "models:a", "prepare:a", "models:a"]);
+    expect(run.sent).toEqual([{ profile: "a", native: "grok-4.7-high" }]);
   });
 });
 
@@ -668,46 +599,46 @@ describe("an account-wide refusal of the rest of the pool joins the family verdi
     expect(run.result.summary).toContain("the available accounts have an active quota limit");
   });
 
-  it("a's High member opens tomorrow, b's and c's accounts sooner: the pool's earliest reopening", async () => {
+  it.each([
+    [LATER, SOON],
+    ["unknown", null],
+  ] as const)("reports only a proven earliest reopening when c has %s", async (until, expected) => {
     const run = await ask({
       model: "family/grok-4.7",
       effort: "high",
       snapshots: () => [
         cooled("a", ["grok-4.7-high"], TOMORROW),
         cooled("b", null, SOON),
-        cooled("c", null, LATER),
+        cooled("c", null, until),
       ],
     });
     expect(run.sent).toEqual([]);
     expect(run.reads).toEqual(["a"]);
-    expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: SOON });
+    expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: expected });
   });
 
-  it("an account refused with no reopening leaves the pool's reset unknown", async () => {
-    const run = await ask({
-      model: "family/grok-4.7",
-      effort: "high",
-      snapshots: () => [
-        cooled("a", ["grok-4.7-high"], TOMORROW),
-        cooled("b", null, SOON),
-        cooled("c", null, "unknown"),
-      ],
-    });
-    expect(run.sent).toEqual([]);
-    expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: null });
-  });
-
-  it("a pinned account never folds the pool it cannot use: its own member refusal stands", async () => {
-    const run = await ask({
-      model: "family/grok-4.7",
-      effort: "high",
-      pin: "a",
-      snapshots: () => [cooled("a", ["grok-4.7-high"], TOMORROW), cooled("b", null, SOON)],
-    });
-    expect(run.sent).toEqual([]);
-    expect(run.failure()).toMatchObject({
-      code: "subscription_window_exhausted",
-      resetsAt: TOMORROW,
-    });
-  });
+  it.each([
+    ["ready siblings", [cooled("a", ["grok-4.7-high"])], "2099-01-01T00:00:00.000Z"],
+    [
+      "earlier sibling reset",
+      [cooled("a", ["grok-4.7-high"], TOMORROW), cooled("b", null, SOON)],
+      TOMORROW,
+    ],
+  ] as const)(
+    "a pinned account keeps its own member refusal with %s",
+    async (_case, snapshots, reset) => {
+      const run = await ask({
+        model: "family/grok-4.7",
+        effort: "high",
+        pin: "a",
+        snapshots: () => [...snapshots],
+      });
+      expect(run.sent).toEqual([]);
+      expect(run.result.lifecycle).toBe("failed");
+      expect(run.failure()).toMatchObject({
+        code: "subscription_window_exhausted",
+        resetsAt: reset,
+      });
+    },
+  );
 });

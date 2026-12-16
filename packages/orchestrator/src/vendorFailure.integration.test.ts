@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import type { HarnessAdapter } from "@claudexor/core";
 import { runCapture } from "@claudexor/core";
@@ -29,6 +29,15 @@ function reapMk(prefix: string): string {
 afterAll(() => {
   for (const dir of reapDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
+
+// Keep the default retry budget and real backoff. Only shorten the wait in
+// this file's Vitest sandbox. The rotation cases supply their own config.
+beforeAll(() => {
+  writeFileSync(
+    join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+    JSON.stringify({ runtime: { transient_retry: { initial_delay_ms: 1 } } }),
+  );
+});
 
 async function initRepo(): Promise<string> {
   const repo = reapMk("claudexor-vendor-failure-");
@@ -234,20 +243,20 @@ for (const lane of ["ask", "agent"] as const) {
         code: null,
         harnessId: "stub",
         safeMessage: expect.stringContaining("at capacity"),
-        vendorFailure: VENDOR_FAILURE,
         nextActions: [VENDOR_STEP, "Open diagnostics", "Retry the run"],
       });
+      expect(o.failure?.vendorFailure).toEqual(VENDOR_FAILURE);
       // Words the error already carries are not repeated: the code is added once.
       const lead = firstLine(o.failure!.safeMessage);
-      expect(lead).toContain(`${VENDOR_FAILURE.message} (vendor codex_rollout: server_overloaded)`);
-      expect(lead.split(VENDOR_FAILURE.message)).toHaveLength(2);
+      const cause = `${VENDOR_FAILURE.message} (vendor codex_rollout: server_overloaded)`;
+      expect(lead).toBe(lane === "agent" ? `a01/stub: ${cause}` : cause);
       expect(firstLine(o.summary)).toBe(lead);
       const exhausted = o.events.filter((e) => e.type === "route.transient.exhausted");
       expect(exhausted).toHaveLength(1);
       expect(exhausted[0]?.payload).toMatchObject({
         category: "unknown_harness_error",
         retries: 0,
-        max_retries: expect.any(Number),
+        max_retries: 2,
       });
       expect(types(o)).not.toContain("route.transient.retry_scheduled");
       expect(types(o)).not.toContain("route.profile.rotated");
@@ -314,9 +323,13 @@ for (const lane of ["ask", "agent"] as const) {
       });
       expect(o.spawns).toEqual([null, null, null]);
       expect(o.failure?.vendorFailure).toEqual(record(3));
-      expect(o.failure?.poolAttempts.map((row) => row.vendorFailure)).toEqual(
-        [1, 2, 3].map(record),
-      );
+      expect(
+        o.failure?.poolAttempts.map(({ error, vendorFailure }) => [error, vendorFailure]),
+      ).toEqual([
+        ["try-1 broke", record(1)],
+        ["try-2 broke", record(2)],
+        ["try-3 first", record(3)],
+      ]);
       // The last try's errors only: the candidate lane names its first, the
       // read-only lane its last (unchanged); never an earlier try's error or record.
       const own = lane === "agent" ? "a01/stub: try-3 first" : "try-3 second";

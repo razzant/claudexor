@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   attemptTelemetryRecord,
-  browserUnused,
   createAttemptTelemetry,
   observeAttemptTelemetry,
   webUnsatisfied,
@@ -49,20 +48,7 @@ describe("QA-040 browser MCP evidence", () => {
     expect(t.web.satisfied).toBe(true);
     expect(t.web.verification).toBe("verified");
     expect(webUnsatisfied(t)).toBe(false); // no false "never attempted" RED
-  });
-
-  it("claude browser navigate (mcp__browser__*) satisfies web too", () => {
-    const t = armed();
-    observeAttemptTelemetry(
-      t,
-      ev("tool_call", { name: "mcp__browser__browser_navigate", kind: "mcp" }),
-    );
-    observeAttemptTelemetry(
-      t,
-      ev("tool_result", { name: "mcp__browser__browser_navigate", kind: "mcp", status: "ok" }),
-    );
-    expect(t.browser.satisfied).toBe(true);
-    expect(webUnsatisfied(t)).toBe(false);
+    expect(attemptTelemetryRecord("a", "codex", t).browser?.unused).toBe(false);
   });
 
   it("a failed browser navigate blocks required web with the real error, not 'never attempted'", () => {
@@ -113,33 +99,42 @@ describe("QA-040 browser MCP evidence", () => {
     );
     expect(t.web.satisfied).toBe(true);
     expect(t.browser.attempted).toBe(false);
-    expect(browserUnused(t)).toBe(true);
+    expect(attemptTelemetryRecord("a", "codex", t).browser).toMatchObject({
+      attempted: false,
+      unused: true,
+    });
     expect(webUnsatisfied(t)).toBe(false);
   });
 
-  it("a successful Browser call that read no web page satisfies the gate but retrieves nothing (#118)", () => {
-    for (const result of [
-      { name: "mcp__browser__browser_close", kind: "mcp", status: "ok" },
-      { name: "browser_click", kind: "mcp", target: "browser:browser_click", status: "ok" },
-      // An unstamped result proves the call completed, not what it retrieved.
-      { name: "browser_navigate", kind: "mcp", target: "browser:browser_navigate", status: "ok" },
-    ]) {
+  it.each([
+    { name: "mcp__browser__browser_close", call: false },
+    { name: "browser_click", target: "browser:browser_click", call: false },
+    { name: "browser_navigate", target: "browser:browser_navigate", call: false },
+    { name: "mcp__browser__browser_navigate", call: true },
+  ])(
+    "a completed $name without a retrieval stamp satisfies the gate but proves no page read (#118)",
+    ({ call, ...tool }) => {
       const t = armed();
-      observeAttemptTelemetry(t, ev("tool_result", result));
+      if (call) {
+        observeAttemptTelemetry(t, ev("tool_call", { ...tool, kind: "mcp" }));
+        expect(t.browser.attempted).toBe(true);
+        expect(webUnsatisfied(t)).toBe(true);
+      }
+      observeAttemptTelemetry(t, ev("tool_result", { ...tool, kind: "mcp", status: "ok" }));
       // The required-web gate is unchanged: any completed Browser call counts.
       expect(t.browser.satisfied).toBe(true);
       expect(t.web.satisfied).toBe(true);
       expect(webUnsatisfied(t)).toBe(false);
       // The strength says no page or search was retrieved, not "web reached".
-      expect(t.web.verification, result.name).toBe("none");
+      expect(t.web.verification).toBe("none");
       expect(t.web.verifiedContent).toBeNull();
       expect(attemptTelemetryRecord("a", "claude", t).web).toMatchObject({
         status: "satisfied",
         verification: "none",
         verified_content: null,
       });
-    }
-  });
+    },
+  );
 
   it("a Browser page read that reached an error page is dispatch strength", () => {
     const t = armed();
@@ -190,21 +185,6 @@ describe("QA-042 web verification strength", () => {
     expect(webUnsatisfied(t)).toBe(false);
   });
 
-  it("claude verified web result claims verified strength", () => {
-    const t = createAttemptTelemetry("live", true, "live");
-    observeAttemptTelemetry(
-      t,
-      ev("tool_result", {
-        name: "WebFetch",
-        kind: "web",
-        target: "u",
-        status: "ok",
-        web_retrieval: "verified",
-      }),
-    );
-    expect(t.web.verification).toBe("verified");
-  });
-
   it("a verified result is never downgraded by a later dispatched one", () => {
     const t = createAttemptTelemetry("live", true, "live");
     observeAttemptTelemetry(
@@ -217,6 +197,7 @@ describe("QA-042 web verification strength", () => {
         web_retrieval: "verified",
       }),
     );
+    expect(t.web.verification).toBe("verified");
     observeAttemptTelemetry(
       t,
       ev("tool_result", {

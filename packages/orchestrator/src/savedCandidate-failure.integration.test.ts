@@ -9,16 +9,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { basename, join, sep } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import type { HarnessAdapter } from "@claudexor/core";
-// The same module instance @claudexor/core's dist uses (its buffer owner is not re-exported).
-import { CaptureBuffers } from "../../core/dist/capture-buffer.js";
+import { overflowEveryRender, savedBlob } from "../test-support/patch-view.js";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import type { ReviewerSpec } from "@claudexor/review";
 import { ConformanceReport, HarnessManifest, type ProviderFamily } from "@claudexor/schema";
-import { objectStorePath, storeEnv } from "@claudexor/workspace";
+import { objectStorePath } from "@claudexor/workspace";
 import { Orchestrator } from "./orchestrator.js";
 
 // #535 R15: the copy of an unrendered result's saved files fails typed, and its
@@ -45,8 +44,21 @@ let faults: {
 } = {};
 const stuckHits: string[] = [];
 const locked: string[] = [];
-const errno = (code: string, path: string) =>
-  Object.assign(new Error(`${code}: injected, ${path}`), { code });
+const faultsSeen: Array<{ code: string; path: string }> = [];
+const copiesAtRead: Array<Array<[string, boolean]>> = [];
+function errno(code: string, path: string) {
+  faultsSeen.push({ code, path });
+  return Object.assign(new Error(`${code}: injected, ${path}`), { code });
+}
+const denied = (code: string) => faultsSeen.filter((f) => f.code === code).map((f) => f.path);
+function observeAfterListFailure() {
+  if (faults.list)
+    copiesAtRead.push(
+      denied("EIO")
+        .sort()
+        .map((path) => [path, existsSync(path)]),
+    );
+}
 /** Whether removing `path` meets the stuck file: it is that file, or a directory holding it. */
 function holdsStuck(path: string): boolean {
   const name = faults.stuck;
@@ -111,6 +123,8 @@ const roots: string[] = [];
 afterEach(() => {
   faults = {};
   stuckHits.splice(0);
+  faultsSeen.splice(0);
+  copiesAtRead.splice(0);
   vi.restoreAllMocks();
   for (const path of locked.splice(0)) if (existsSync(path)) chmodSync(path, 0o700);
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -127,19 +141,6 @@ function repo(): string {
   return root;
 }
 
-function overflowEveryRender() {
-  const append = CaptureBuffers.prototype.append;
-  vi.spyOn(CaptureBuffers.prototype, "append").mockImplementation(function (
-    this: CaptureBuffers,
-    stream,
-    chunk,
-  ) {
-    if (stream === "stdout" && chunk.includes("diff --git"))
-      (this as unknown as { budget: number }).budget = 4096;
-    return append.call(this, stream, chunk);
-  });
-}
-
 /** An executor that writes `files`; a synthesizer that records its input and merges. */
 function executor(files: (attempt: number) => Record<string, string>, synthesis?: string[]) {
   let attempt = 0;
@@ -150,6 +151,7 @@ function executor(files: (attempt: number) => Record<string, string>, synthesis?
       const common = { session_id: spec.session_id, ts: new Date().toISOString() };
       yield { ...common, type: "started", observed_model: "fixture" };
       if (spec.intent === "synthesize") {
+        observeAfterListFailure();
         synthesis?.push(readFileSync(join(spec.cwd, ".claudexor-synthesis-input.md"), "utf8"));
         writeFileSync(join(spec.cwd, "merged.txt"), "merged\n");
       } else {
@@ -172,8 +174,10 @@ function executor(files: (attempt: number) => Record<string, string>, synthesis?
 
 interface Reading {
   prompt: string;
+  evidencePresent: boolean;
   /** What the reviewer's candidate root holds besides its evidence and Git. */
   entries: string[];
+  bytes?: string;
 }
 
 /** A reviewer that records its prompt and what its candidate root holds, then finds nothing. */
@@ -202,7 +206,14 @@ function reviewer(id: string, providerFamily: ProviderFamily, readings: Reading[
         });
       },
       async *run(spec) {
+        observeAfterListFailure();
         readings.push({
+          evidencePresent: existsSync(
+            join(spec.cwd, ".claudexor-review-evidence", "USER_INTENT.md"),
+          ),
+          ...(existsSync(join(spec.cwd, "big.txt"))
+            ? { bytes: readFileSync(join(spec.cwd, "big.txt"), "utf8") }
+            : {}),
           prompt: spec.prompt,
           entries: readdirSync(spec.cwd)
             .filter((entry) => entry !== ".git" && entry !== ".claudexor-review-evidence")
@@ -244,13 +255,6 @@ async function reviewRun(
 
 type RunResult = Awaited<ReturnType<typeof reviewRun>>;
 
-const savedBlob = (root: string, tree: string, path: string) => {
-  const store = objectStorePath(root);
-  return execFileSync("git", ["-C", store, "cat-file", "-p", `${tree}:${path}`], {
-    env: { ...process.env, ...storeEnv(store) },
-  }).toString("utf8");
-};
-
 /** The review ran, named each file with the copy's own cause, read none of them and
  * could not pass clean; the run and its exact result stand. */
 function expectTypedIncompleteReview(
@@ -281,6 +285,13 @@ function expectTypedIncompleteReview(
     for (const file of named) expect(reading.prompt).toContain(`"${file.path}" (${file.reason})`);
     // Nothing of a failed copy is read: no partial file, no leftover.
     expect(reading.entries).toEqual([]);
+    expect(reading.evidencePresent).toBe(true);
+  }
+  for (const seat of ["01-rev-o", "02-rev-g"]) {
+    const metadata = JSON.parse(
+      readFileSync(join(result.runDir, "reviews", "a01-reviewers", seat, "metadata.json"), "utf8"),
+    );
+    expect(metadata.uninspectable_files).toEqual(named);
   }
   expect(result.facts.review).not.toBe("approved");
   const meta = store.readYaml<Record<string, any>>(
@@ -325,7 +336,9 @@ it("#535 R15: a copy that runs out of room, cannot list its directory and remove
     readings,
     { "big.txt": BIG },
   );
-  expect(existsSync(join(result.runDir, "reviews/a01-saved-files"))).toBe(false);
+  const copy = join(result.runDir, "reviews/a01-saved-files");
+  expect(copiesAtRead).toEqual([[[copy, false]], [[copy, false]]]);
+  expect(existsSync(copy)).toBe(false);
 });
 
 it("#535 R15: a copy that wrote part of the files and cannot remove them: reviewers read none, the leftover is recorded, the run stands", async () => {
@@ -406,6 +419,11 @@ it("#535 R15: a disk still full when the reviewers' own workspaces are made keep
   )!;
   expect(review.final_review_clean).toBe(false);
   expect(review.uninspectable_files).toEqual([{ path: "big.txt", reason: "space_insufficient" }]);
+  const full = denied("ENOSPC");
+  expect(full.some((path) => path.includes("claudexor-saved-files-"))).toBe(true);
+  const workspaces = full.filter((path) => path.includes(`-reviewers${sep}workspaces${sep}`));
+  for (const id of ["rev-o", "rev-g"])
+    expect(workspaces.some((path) => basename(path).endsWith(id))).toBe(true);
   expect(readings).toEqual([]);
   expect(result.facts.review).not.toBe("approved");
 });
@@ -423,6 +441,12 @@ it("#535 R15: a copy that fits is reviewed from the saved bytes and removed (the
   expect(review.final_review_clean).toBe(true);
   expect(review.uninspectable_files).toBeUndefined();
   expect(readings.map((reading) => reading.entries)).toEqual([["big.txt"], ["big.txt"]]);
+  expect(readings.map((r) => r.bytes)).toEqual([BIG, BIG]);
+  expect(
+    new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final/work_product.yaml")),
+  ).toMatchObject({
+    meta: { patch_view: { available: false, reason: "exceeds_view_limit" } },
+  });
   expect(readdirSync(join(result.runDir, "reviews")).join(" ")).not.toContain("saved-files");
 });
 
@@ -447,7 +471,7 @@ async function synthesisRun(root: string, synthesis: string[]) {
 
 /** Synthesis got each candidate's files named with the copy's cause, as unknown content,
  * and no directory to read for them. */
-function expectTypedSynthesisInput(synthesis: string[]) {
+function expectTypedSynthesisInput(synthesis: string[], runDir: string) {
   expect(synthesis).toHaveLength(1);
   const input = synthesis[0]!;
   expect(input).toContain("too large to render as one patch");
@@ -455,6 +479,14 @@ function expectTypedSynthesisInput(synthesis: string[]) {
     { path: "big.txt", reason: "space_insufficient" },
     { path: "unique.txt", reason: "space_insufficient" },
   ]);
+  const sections = input.split(/^### /m).slice(1);
+  for (const id of ["a01", "a02"]) {
+    const own = sections.filter((block) => block.split("\n")[0]!.endsWith(`(${id})`));
+    expect(own).toHaveLength(1);
+    expect(own[0]!.split(named)).toHaveLength(2);
+    expect(own[0]).toContain("their content is unknown");
+    expect(input).not.toContain(join(runDir, "synthesis-saved-files", id));
+  }
   expect(input.split(named)).toHaveLength(3);
   expect(input).toContain("their content is unknown");
   expect(input).not.toContain("(kept until synthesis ends)");
@@ -468,7 +500,10 @@ it("#535 R15: synthesis of candidates whose copies ran out of room and lost thei
   const result = await synthesisRun(root, synthesis);
 
   expect(result.lifecycle, result.summary).toBe("succeeded");
-  expectTypedSynthesisInput(synthesis);
+  expectTypedSynthesisInput(synthesis, result.runDir);
+  expect(copiesAtRead).toEqual([
+    ["a01", "a02"].map((id) => [join(result.runDir, "synthesis-saved-files", id), false]),
+  ]);
   expect(existsSync(join(result.runDir, "synthesis-saved-files"))).toBe(false);
 });
 
@@ -480,11 +515,20 @@ it("#535 R15: synthesis copies that cannot be removed afterwards stay recorded a
   const result = await synthesisRun(root, synthesis);
 
   expect(result.lifecycle, result.summary).toBe("succeeded");
-  expectTypedSynthesisInput(synthesis);
+  expectTypedSynthesisInput(synthesis, result.runDir);
   const parent = join(result.runDir, "synthesis-saved-files");
   for (const attempt of ["a01", "a02"]) {
     expect(existsSync(join(parent, attempt, "left.bin"))).toBe(true);
-    expect(cleanupRecord(join(parent, attempt))).toMatchObject({ saved_copy_cleanup: "failed" });
+    const dir = join(parent, attempt);
+    expect(cleanupRecord(dir)).toMatchObject({
+      saved_copy_cleanup: "failed",
+      dir,
+      error: expect.stringContaining("EBUSY"),
+    });
   }
-  expect(cleanupRecord(parent)).toMatchObject({ saved_copy_cleanup: "failed", dir: parent });
+  expect(cleanupRecord(parent)).toMatchObject({
+    saved_copy_cleanup: "failed",
+    dir: parent,
+    error: expect.stringContaining("EBUSY"),
+  });
 });

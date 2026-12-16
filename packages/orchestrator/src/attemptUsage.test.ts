@@ -13,8 +13,6 @@ import {
   AttemptPostStreamError,
   attemptFailureCost,
   attemptFailureRecord,
-  newAttemptUsageCost,
-  observeAttemptUsageEvent,
   settleGrantedAttemptLease,
   withAttemptFailureCost,
 } from "./attemptUsageCost.js";
@@ -90,10 +88,8 @@ describe("a clean attempt's routing cost sample (#171)", () => {
   const moved = (sample: number) => 0.4 * 0.7 + sample * 0.3;
 
   it.each([
-    ["an exact cash receipt of zero", paidUsage({ cost_usd: 0 }), moved(0)],
     ["an estimated cash receipt of zero", paidUsage({ cost_usd: 0, estimated: true }), moved(0)],
     ["ordinary positive cash", paidUsage({ cost_usd: 0.25 }), moved(0.25)],
-    ["an API route that reported no amount", paidUsage({ input_tokens: 1 }), null],
     [
       "a zero valuation",
       [
@@ -137,9 +133,13 @@ describe("a clean attempt's routing cost sample (#171)", () => {
 });
 
 describe("processAttemptUsage", () => {
-  it.each(["included", "paid_credits"] as const)(
-    "keeps %s processing unknown amount honest in stream guard, settlement and telemetry",
-    (kind) => {
+  it.each([
+    { kind: "included", limited: true, stop: false },
+    { kind: "paid_credits", limited: true, stop: true },
+    { kind: "paid_credits", limited: false, stop: false },
+  ] as const)(
+    "classifies unpriced $kind processing before checking the cap (limited: $limited)",
+    ({ kind, limited, stop }) => {
       const telemetry = createAttemptTelemetry("auto", false);
       const mode = kind === "included" ? "standard" : "fast";
       const common = {
@@ -167,7 +167,7 @@ describe("processAttemptUsage", () => {
         },
       });
       observeAttemptTelemetry(telemetry, usage);
-      const guard = vi.fn(() => true),
+      const guard = vi.fn(() => limited),
         cancel = vi.fn();
       const streamed = processAttemptUsage({
         event: usage,
@@ -179,8 +179,9 @@ describe("processAttemptUsage", () => {
         budgetGuard: guard,
         cancel,
       });
-      expect(streamed.hardCapReached).toBe(kind === "paid_credits");
-      expect(cancel).toHaveBeenCalledTimes(kind === "paid_credits" ? 1 : 0);
+      expect(guard.mock.calls).toEqual(kind === "included" ? [] : [[2]]);
+      expect(streamed.hardCapReached).toBe(stop);
+      expect(cancel).toHaveBeenCalledTimes(stop ? 1 : 0);
       observeAttemptTelemetry(telemetry, HarnessEvent.parse({ ...common, type: "completed" }));
       const stored = AttemptTelemetryRecord.parse(
         JSON.parse(JSON.stringify(attemptTelemetryRecord("a", "claude", telemetry))),
@@ -224,19 +225,27 @@ describe("processAttemptUsage", () => {
     );
 
     expect(error).toBeInstanceOf(AttemptPostStreamError);
-    expect((error as AttemptPostStreamError).attemptCost).toMatchObject({
+    const expected = {
       totalUsd: 1,
       estimated: true,
       settlement: {
+        knowledge: "estimated",
         cashUsd: 0.25,
         valuationUsd: 0.75,
         cashKnowledge: "exact",
         valuationKnowledge: "estimated",
+        source: "harness-usage-by-route",
+        provenance: ["attempt:a01", "harness:claude", "route:stream-evidence"],
       },
-    });
-
-    for (const source of ["attempt-error", "continuation-error", "synthesis-error"]) {
-      expect(attemptFailureCost(error, source).settlement).toBe(settlement);
+    };
+    expect((error as AttemptPostStreamError).attemptCost).toMatchObject(expected);
+    for (const source of [
+      "attempt-error",
+      "post-stream-error",
+      "continuation-error",
+      "synthesis-error",
+    ]) {
+      expect(attemptFailureCost(error, source), source).toMatchObject(expected);
     }
   });
 
@@ -316,6 +325,8 @@ describe("processAttemptUsage", () => {
       costEstimated: false,
       preStreamFailureSource: "planner-pre-stream",
     });
+    expect(ledger.terminal()).toBe("cost_unverifiable");
+    expect(ledger.cashCertainty()).toEqual({ reported: "unknown", controllable: "unknown" });
     const second = ledger.reserve({
       taskId: "task",
       attemptId: "p02",
@@ -348,185 +359,79 @@ describe("processAttemptUsage", () => {
     });
   });
 
-  it("does not turn a pre-start API fallback disclosure into an unpaid interval", () => {
-    const telemetry = createAttemptTelemetry("auto", false);
-    const ts = new Date().toISOString();
-    observeAttemptTelemetry(telemetry, {
+  describe("managed API receipts", () => {
+    const session = { session_id: "s", ts: "2026-11-02T00:00:00.000Z" };
+    const fallback = {
+      ...session,
       type: "message",
-      session_id: "s",
-      ts,
       text: "switching route",
       payload: { auth_switched: true, to_auth_mode: "api_key" },
-    });
-    observeAttemptTelemetry(telemetry, {
-      type: "started",
-      session_id: "s",
-      ts,
-      credential_route: "managed_api_key",
-    });
-    observeAttemptTelemetry(telemetry, {
-      ...usageEvent(false),
-      credential_route: "managed_api_key",
-    });
-    observeAttemptTelemetry(telemetry, { type: "completed", session_id: "s", ts });
-
-    expect(telemetry.usageCost.cashKnowledge).toBe("exact");
-    expect(telemetry.usageCost.cashUsd).toBe(0.37);
-    const ledger = new BudgetLedger({ kind: "finite", maxUsd: 1.5 });
-    const lease = ledger.reserve({
-      taskId: "pre-start-api-fallback",
-      intent: "explain",
+    } as const;
+    const api = { ...session, type: "started", credential_route: "managed_api_key" } as const;
+    const native = { ...session, type: "started", credential_route: "vendor_native" } as const;
+    const completed = { ...session, type: "completed" } as const;
+    const paid = {
       harnessId: "claude",
-    }).lease!;
-    ledger.settle(
-      lease.lease_id,
-      attemptUsageCostSettlement(
-        0.37,
-        false,
-        "a01",
-        "claude",
-        telemetry.authMode,
-        telemetry.usageCost,
-      ),
-    );
-    expect(ledger.spend()).toBe(0.37);
-    expect(ledger.terminal()).toBeNull();
-  });
+      maxUsd: 1.5,
+      usage: usageEvent(false).usage,
+      cashUsd: 0.37,
+      knowledge: "exact",
+      terminal: null,
+    };
 
-  it("settles an explicit zero-cost managed API receipt with exact cash knowledge", () => {
-    const usageCost = newAttemptUsageCost();
-    const ts = new Date().toISOString();
-    let authMode: "local_session" | "api_key" | null = null;
-
-    authMode = observeAttemptUsageEvent(
-      usageCost,
+    it.each([
+      { ...paid, taskId: "pre-start-api-fallback", before: [fallback] },
       {
-        type: "started",
-        session_id: "s",
-        ts,
-        credential_route: "managed_api_key",
+        ...paid,
+        taskId: "missing-first-api-receipt",
+        before: [fallback, api, completed],
+        knowledge: "unknown",
+        terminal: "cost_unverifiable",
       },
-      authMode,
-    );
-    authMode = observeAttemptUsageEvent(
-      usageCost,
+      { ...paid, taskId: "completed-native-before-api", before: [native, completed, fallback] },
       {
-        type: "usage",
-        session_id: "s",
-        ts,
-        credential_route: "managed_api_key",
+        taskId: "exact-zero-api-receipt",
+        before: [],
+        harnessId: "raw-api",
+        maxUsd: 1,
         usage: { cost_usd: 0 },
+        cashUsd: 0,
+        knowledge: "exact",
+        terminal: null,
       },
-      authMode,
+    ])(
+      "settles $taskId across the observed intervals",
+      ({ before, usage, harnessId, taskId, maxUsd, cashUsd, knowledge, terminal }) => {
+        const telemetry = createAttemptTelemetry("auto", false);
+        const receipt = {
+          ...session,
+          type: "usage",
+          credential_route: "managed_api_key",
+          usage,
+        } as const;
+        for (const event of [...before, api, receipt, completed])
+          observeAttemptTelemetry(telemetry, event);
+        const cost = telemetry.usageCost;
+        expect(cost.cashUsd).toBe(cashUsd);
+        expect(cost.cashEstimated).toBe(false);
+        expect(cost.cashKnowledge).toBe(knowledge);
+        const settlement = attemptUsageCostSettlement(
+          cashUsd,
+          false,
+          "a01",
+          harnessId,
+          telemetry.authMode,
+          cost,
+        );
+        expect(settlement).toMatchObject({ cashUsd, cashKnowledge: knowledge });
+
+        const ledger = new BudgetLedger({ kind: "finite", maxUsd });
+        const lease = ledger.reserve({ taskId, intent: "explain", harnessId }).lease!;
+        ledger.settle(lease.lease_id, settlement);
+        expect(ledger.spend()).toBe(cashUsd);
+        expect(ledger.terminal()).toBe(terminal);
+      },
     );
-    authMode = observeAttemptUsageEvent(
-      usageCost,
-      { type: "completed", session_id: "s", ts },
-      authMode,
-    );
-
-    expect(usageCost.cashUsd).toBe(0);
-    expect(usageCost.cashEstimated).toBe(false);
-    expect(usageCost.cashKnowledge).toBe("exact");
-
-    const settlement = attemptUsageCostSettlement(0, false, "a01", "raw-api", authMode, usageCost);
-    expect(settlement.cashUsd).toBe(0);
-    expect(settlement.cashKnowledge).toBe("exact");
-
-    const ledger = new BudgetLedger({ kind: "finite", maxUsd: 1 });
-    const lease = ledger.reserve({
-      taskId: "exact-zero-api-receipt",
-      intent: "explain",
-      harnessId: "raw-api",
-    }).lease!;
-    ledger.settle(lease.lease_id, settlement);
-
-    expect(ledger.spend()).toBe(0);
-    expect(ledger.terminal()).toBeNull();
-  });
-
-  it("keeps a real API interval without usage unresolved across a later retry", () => {
-    const telemetry = createAttemptTelemetry("auto", false);
-    const ts = new Date().toISOString();
-    observeAttemptTelemetry(telemetry, {
-      type: "message",
-      session_id: "s",
-      ts,
-      text: "switching route",
-      payload: { auth_switched: true, to_auth_mode: "api_key" },
-    });
-    observeAttemptTelemetry(telemetry, {
-      type: "started",
-      session_id: "s",
-      ts,
-      credential_route: "managed_api_key",
-    });
-    observeAttemptTelemetry(telemetry, { type: "completed", session_id: "s", ts });
-    observeAttemptTelemetry(telemetry, {
-      type: "started",
-      session_id: "s",
-      ts,
-      credential_route: "managed_api_key",
-    });
-    observeAttemptTelemetry(telemetry, {
-      ...usageEvent(false),
-      credential_route: "managed_api_key",
-    });
-    observeAttemptTelemetry(telemetry, { type: "completed", session_id: "s", ts });
-
-    expect(telemetry.usageCost.cashKnowledge).toBe("unknown");
-    const ledger = new BudgetLedger({ kind: "finite", maxUsd: 1.5 });
-    const lease = ledger.reserve({
-      taskId: "missing-first-api-receipt",
-      intent: "explain",
-      harnessId: "claude",
-    }).lease!;
-    ledger.settle(
-      lease.lease_id,
-      attemptUsageCostSettlement(
-        0.37,
-        false,
-        "a01",
-        "claude",
-        telemetry.authMode,
-        telemetry.usageCost,
-      ),
-    );
-    expect(ledger.spend()).toBe(0.37);
-    expect(ledger.terminal()).toBe("cost_unverifiable");
-  });
-
-  it("keeps native completion separate from a paid retry with a pre-start fallback", () => {
-    const telemetry = createAttemptTelemetry("auto", false);
-    const ts = new Date().toISOString();
-    observeAttemptTelemetry(telemetry, {
-      type: "started",
-      session_id: "s",
-      ts,
-      credential_route: "vendor_native",
-    });
-    observeAttemptTelemetry(telemetry, { type: "completed", session_id: "s", ts });
-    observeAttemptTelemetry(telemetry, {
-      type: "message",
-      session_id: "s",
-      ts,
-      text: "switching route",
-      payload: { auth_switched: true, to_auth_mode: "api_key" },
-    });
-    observeAttemptTelemetry(telemetry, {
-      type: "started",
-      session_id: "s",
-      ts,
-      credential_route: "managed_api_key",
-    });
-    observeAttemptTelemetry(telemetry, {
-      ...usageEvent(false),
-      credential_route: "managed_api_key",
-    });
-    observeAttemptTelemetry(telemetry, { type: "completed", session_id: "s", ts });
-
-    expect(telemetry.usageCost.cashKnowledge).toBe("exact");
-    expect(telemetry.usageCost.cashUsd).toBe(0.37);
   });
 
   it("fails cash certainty closed when a native attempt switches to API without usage", () => {
@@ -676,30 +581,33 @@ describe("processAttemptUsage", () => {
     expect(guard).not.toHaveBeenCalled();
   });
 
-  it("trips the guard and cancels metered API usage", () => {
-    const cancel = vi.fn();
-    const emitted: string[] = [];
-    const result = processAttemptUsage({
-      event: usageEvent(false),
-      telemetry: {
-        usageCost: {
-          cashUsd: 0.37,
-          valuationUsd: 0,
-          unknownUsd: 0,
-          cashEstimated: false,
-          valuationEstimated: false,
-        },
-      },
-      harnessId: "claude",
-      attemptId: "a01",
-      cost: 0,
-      costEstimated: false,
-      budgetGuard: () => true,
-      cancel,
-      emit: (type) => emitted.push(type),
-    });
-    expect(result.hardCapReached).toBe(true);
-    expect(cancel).toHaveBeenCalledOnce();
-    expect(emitted).toEqual(["budget.observation", "budget.observation"]);
-  });
+  it.each([true, false])(
+    "checks metered API spend before cancellation (limited: %s)",
+    (limited) => {
+      const cancel = vi.fn();
+      const emit = vi.fn();
+      const guard = vi.fn(() => limited);
+      const telemetry = createAttemptTelemetry("auto", false);
+      const event = { ...usageEvent(false), credential_route: "managed_api_key" as const };
+      observeAttemptTelemetry(telemetry, event);
+      const result = processAttemptUsage({
+        event,
+        telemetry,
+        harnessId: "claude",
+        attemptId: "a01",
+        cost: 0,
+        costEstimated: false,
+        budgetGuard: guard,
+        cancel,
+        emit,
+      });
+      expect(guard.mock.calls).toEqual([[0.37]]);
+      expect(result).toEqual({ cost: 0.37, costEstimated: false, hardCapReached: limited });
+      expect(cancel).toHaveBeenCalledTimes(limited ? 1 : 0);
+      const spend = ["budget.observation", { kind: "spend", usd: 0.37, amount_kind: "cash" }];
+      expect(emit.mock.calls).toMatchObject(
+        limited ? [spend, ["budget.observation", { kind: "cooldown" }]] : [spend],
+      );
+    },
+  );
 });

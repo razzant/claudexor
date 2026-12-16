@@ -2,7 +2,12 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { runCapture, type CliRunLoopOptions, type HarnessAdapter } from "@claudexor/core";
+import {
+  runCliHarness,
+  runCapture,
+  type CliRunLoopOptions,
+  type HarnessAdapter,
+} from "@claudexor/core";
 import type { HarnessEvent } from "@claudexor/schema";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { createCursorAdapter } from "../../harness-cursor/src/index.js";
@@ -178,6 +183,7 @@ describe("Cursor Plan validated transport composition", () => {
         "",
       ].join("\n"),
     );
+    const witness = join(configDir, "received-home.txt");
     let captured: CliRunLoopOptions | undefined;
     const adapter = createCursorAdapter({
       detectVersion: async () => "cursor-test",
@@ -185,7 +191,7 @@ describe("Cursor Plan validated transport composition", () => {
       cursorApiKey: () => null,
       listCursorModels: async () => [],
       smokeIsolatedApiKey: async () => ({ ok: false, detail: "not needed" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
+      runCliHarness: (opts: CliRunLoopOptions) => {
         captured = opts;
         const answer = [
           "Done.",
@@ -193,13 +199,23 @@ describe("Cursor Plan validated transport composition", () => {
           '{"work_report":{"state":"completed","required_inputs":[]}}',
           "```",
         ].join("\n");
-        for (const frame of [
+        const frames = [
           { type: "system", subtype: "init", model: "cursor-test" },
           { type: "assistant", message: { content: [{ text: answer }] } },
           { type: "result", subtype: "success", result: answer },
-        ])
-          for (const event of opts.parseEvent?.(frame, opts.spec.session_id) ?? []) yield event;
-        yield { type: "completed", session_id: opts.spec.session_id, ts: new Date().toISOString() };
+        ];
+        return runCliHarness({
+          ...opts,
+          bin: process.execPath,
+          args: [
+            "-e",
+            `const fs=require('node:fs');
+          fs.readFileSync(0);
+          fs.writeFileSync(process.argv[1],process.env.HOME);
+          for (const frame of ${JSON.stringify(frames)})console.log(JSON.stringify(frame));`,
+            witness,
+          ],
+        });
       },
     });
     const previousConfig = process.env.CLAUDEXOR_CONFIG_DIR;
@@ -224,7 +240,8 @@ describe("Cursor Plan validated transport composition", () => {
       else process.env.CLAUDEXOR_CONFIG_DIR = previousConfig;
     }
     expect(result.lifecycle, result.summary).toBe("succeeded");
-    const childHome = captured?.env?.["HOME"];
+    const childHome = readFileSync(witness, "utf8");
+    expect(childHome).toBe(captured?.env?.["HOME"]);
     expect(childHome).toBe(realpathSync(profileHome));
     const attempt = new ArtifactStore(repo).readYaml<Record<string, unknown>>(
       join(result.runDir, "attempts", "a01", "attempt.yaml"),

@@ -6,55 +6,8 @@ import { ArtifactStore } from "@claudexor/artifact-store";
 import { EventLog, lastSeqInFile } from "@claudexor/event-log";
 import { SCHEMA_VERSION, TaskContract, type RunEvent } from "@claudexor/schema";
 import type { RunInput } from "./orchestrator.js";
-import { beginAnnouncedRun, createRunEventLog, prepareRunAnnouncement } from "./runEventLog.js";
+import { beginAnnouncedRun } from "./runEventLog.js";
 import type { AnnouncedRunContext } from "./runTerminalContext.js";
-
-describe("run event-log startup ownership", () => {
-  it("releases the pre-announce writer when the durable run.created sink refuses", async () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-run-event-log-"));
-    const path = join(root, "events.jsonl");
-    try {
-      const log = createRunEventLog(path, "run-startup", "task-startup", {
-        onEventPersist: () => {
-          throw new Error("durable startup refused");
-        },
-      });
-
-      // The run's log is queued: the sink refuses when the line lands.
-      await expect(
-        prepareRunAnnouncement(log, () =>
-          log.emitLanded("run.created", { mode: "agent", prompt: "exercise startup refusal" }),
-        ),
-      ).rejects.toThrow(/durable startup refused/);
-      expect(lastSeqInFile(path)).toBe(1);
-
-      const retry = new EventLog(path, "run-startup", "task-startup");
-      retry.dispose();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("releases the writer when ledger preparation refuses before run.created", async () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-run-event-log-"));
-    const path = join(root, "events.jsonl");
-    try {
-      const log = createRunEventLog(path, "run-ledger-refusal", "task-ledger-refusal", {});
-
-      await expect(
-        prepareRunAnnouncement(log, () => {
-          throw new Error("ledger preparation refused");
-        }),
-      ).rejects.toThrow(/ledger preparation refused/);
-      expect(lastSeqInFile(path)).toBe(0);
-
-      const retry = new EventLog(path, "run-ledger-refusal", "task-ledger-refusal");
-      retry.dispose();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
 
 describe("run announcement and its journal landings", () => {
   const roots: string[] = [];
@@ -117,11 +70,12 @@ describe("run announcement and its journal landings", () => {
     return { started, eventsPath, announced: () => announced };
   }
 
-  it("announces a run once run.created has landed and its sink took it, and fails startup alone when the sink refuses it", async () => {
+  it("publishes only after the ledger and durable run.created have succeeded", async () => {
     const accepted: string[] = [];
-    await start("run-accepted", accepted, {
+    const ready = await start("run-accepted", accepted, {
       onEventPersist: (event) => accepted.push(`persist:${event.type}`),
     }).started;
+    ready.log.dispose();
     expect(accepted).toEqual([
       "persist:run.created",
       "publish:run.created",
@@ -141,6 +95,20 @@ describe("run announcement and its journal landings", () => {
     expect(order).toEqual(["persist:run.created"]);
     expect(lastSeqInFile(refused.eventsPath)).toBe(1);
     expect(() => new EventLog(refused.eventsPath, "run-refused", "task").dispose()).not.toThrow();
+
+    const early: string[] = [];
+    const child = start("run-unadmitted", early, {
+      runId: "run-unadmitted",
+      delegatedFromRunId: "run-parent",
+      delegationAdmissionId: "missing",
+      onEventPersist: (event) => early.push(`persist:${event.type}`),
+    });
+    await expect(child.started).rejects.toMatchObject({
+      code: "delegation_budget_parent_unavailable",
+    });
+    expect(lastSeqInFile(child.eventsPath)).toBe(0);
+    expect(early).toEqual([]);
+    expect(() => new EventLog(child.eventsPath, "run-unadmitted", "task").dispose()).not.toThrow();
     await new Promise((resolve) => setImmediate(resolve));
     expect(unhandled).toEqual([]);
   });

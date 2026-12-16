@@ -333,9 +333,8 @@ describe("candidate envelope custody (A9)", () => {
     expect(log.terminalCommitted()).toBe(false);
     const realDispose = wsm.dispose.bind(wsm);
     const atTheLine: Record<string, unknown> = {};
-    const dispose = vi
-      .spyOn(wsm, "dispose")
-      .mockImplementation(async (released: WorkspaceEnvelope, onReleaseStarted?: () => void) => {
+    const dispose = vi.spyOn(wsm, "dispose").mockImplementation((released, onReleaseStarted) =>
+      realDispose(released, () => {
         onReleaseStarted?.();
         Object.assign(atTheLine, {
           baseExists: existsSync(envelopeBaseOf(released)), // cleanup started, not finished
@@ -349,8 +348,8 @@ describe("candidate envelope custody (A9)", () => {
           ).length,
           terminalCommitted: log.terminalCommitted(),
         });
-        await realDispose(released);
-      });
+      }),
+    );
     const facts = makeOutcomeFacts("failed");
     try {
       log.emit("run.created", { prompt: "Test deferred release settlement" });
@@ -411,6 +410,7 @@ describe("candidate envelope custody (A9)", () => {
       const store = new ArtifactStore(repo);
       const runId = `run-settle-aside-${otherLost}`;
       const paths = store.createRun(runId);
+      const rejected: string[] = [];
       const log = new EventLog(
         paths.eventsPath,
         runId,
@@ -419,7 +419,10 @@ describe("candidate envelope custody (A9)", () => {
           const refused = otherLost
             ? event.payload["text"] === "lost"
             : event.type === "workspace.settlement_failed";
-          if (refused) throw new Error(`journal refused ${event.type}`);
+          if (refused) {
+            rejected.push(event.type);
+            throw new Error(`journal refused ${event.type}`);
+          }
         },
         undefined,
         undefined,
@@ -467,6 +470,7 @@ describe("candidate envelope custody (A9)", () => {
           );
           expect(log.terminalCommitted()).toBe(true);
         }
+        expect(rejected).toEqual([otherLost ? "harness.event" : "workspace.settlement_failed"]);
       } finally {
         settle.mockRestore();
         log.dispose();

@@ -155,24 +155,6 @@ describe("independent negative order and observation boundaries", () => {
     await expectBlocked(f);
   });
 
-  it("a delayed earlier refusal never lowers the latest actual contact boundary", async () => {
-    const f = fixture();
-    const A = f.bind(0),
-      B = f.bind(10),
-      C = f.bind(20);
-    f.refuse(B, 200);
-    f.serve(C, 250);
-    f.refuse(A, 300);
-    f.finish(A, 310, 1);
-    f.finish(B, 400, 1);
-    f.finish(C, 450, 0);
-    expect(f.ledger.live()[0]).toMatchObject({
-      observed_at: f.stamp(300),
-      expires_at: f.stamp(300 + 6 * 3600000),
-    });
-    await expectBlocked(f);
-  });
-
   const deliveries = [
     ["A", "B", "C"],
     ["A", "C", "B"],

@@ -1,21 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { attemptVendorFailure, harnessFailureNextActions } from "./harnessFailure.js";
-import { classifyCompletedCrash, type TransientFailureObservation } from "./transientClassify.js";
+import { classifyCompletedCrash } from "./transientClassify.js";
 import { createAttemptTelemetry, observeAttemptTelemetry } from "./attemptTelemetry.js";
 import { beginNativeRetry } from "./native-retry-telemetry.js";
 
 const overloaded = { code: "server_overloaded", message: "at capacity", source: "codex_rollout" };
 const limited = { code: "usage_limit_exceeded", message: "limit", source: "codex_rollout" };
-
-function voiced(vendor_failure?: unknown): TransientFailureObservation {
-  const obs = classifyCompletedCrash({
-    exit_code: 1,
-    harness_reported_error: true,
-    ...(vendor_failure === undefined ? {} : { vendor_failure }),
-  });
-  if (!obs) throw new Error("expected an exit observation");
-  return obs;
-}
 
 /** One try's completion: a voiced exit, or (#414) a voiced app-server turn with no exit evidence. */
 const exitTry = (vendor_failure?: unknown) => ({
@@ -44,14 +34,6 @@ const attempt = (attemptId: string, tries: Record<string, unknown>[]) => {
 };
 
 describe("harnessFailureNextActions", () => {
-  it("never says 'crash' for a harness that reported its own error", () => {
-    const category = voiced().category;
-    expect(category).toBe("unknown_harness_error");
-    const actions = harnessFailureNextActions(category);
-    expect(actions).toEqual(["Open diagnostics", "Retry the run"]);
-    expect(actions.join(" ")).not.toMatch(/crash/i);
-  });
-
   it("keeps the crash guidance byte-identical for a real crash", () => {
     const crash = classifyCompletedCrash({ exit_signal: "SIGKILL", harness_reported_error: true });
     expect(harnessFailureNextActions(crash?.category ?? null)).toEqual([
@@ -100,21 +82,13 @@ describe("attemptVendorFailure", () => {
     // The still-working direction: when the last try carries evidence, it is the one returned.
     const last = [attempt("a01", [exitTry(overloaded), exitTry(), appServerTry(limited)])];
     expect(attemptVendorFailure(last, "a01")).toEqual(limited);
-  });
 
-  it("speaks with the last try's own voiced terminal, a zero exit included", () => {
     const agy = { code: "ERROR", message: "third", source: "agy_result" };
-    const telemetry = (vendorFailure: typeof agy | null) => ({
-      transientFailures: [voiced(overloaded)],
-      vendorFailure,
-    });
-    expect(attemptVendorFailure([{ attemptId: "a01", telemetry: telemetry(agy) }], "a01")).toEqual(
-      agy,
-    );
-    // The last try voiced nothing: the earlier try's observation is never borrowed.
-    expect(
-      attemptVendorFailure([{ attemptId: "a01", telemetry: telemetry(null) }], "a01"),
-    ).toBeNull();
+    const afterExit = (vendor?: unknown) => [
+      attempt("a01", [exitTry(overloaded), { ...appServerTry(vendor), exit_code: 0 }]),
+    ];
+    expect(attemptVendorFailure(afterExit(agy), "a01")).toEqual(agy);
+    expect(attemptVendorFailure(afterExit(), "a01")).toBeNull();
   });
 
   it("is null when the named attempt carries none — never borrowed from another attempt", () => {

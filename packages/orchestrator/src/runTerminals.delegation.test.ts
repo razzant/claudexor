@@ -59,42 +59,53 @@ function seedPassingGateEvidence({
   });
 }
 
+function journal(path: string) {
+  return readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> });
+}
+
+function delayedChild(root: BudgetLedger, parentId: string, childId: string, estimatedUsd: number) {
+  const authority = new DelegationBudgetAuthority({
+    cancelAdmission: () => {
+      setTimeout(() => {
+        child.settle(lease.lease_id, {
+          knowledge: "exact",
+          source: "child-terminal",
+          provenance: ["test"],
+          cashUsd: 0.2,
+        });
+        authority.releaseRun(childId);
+      }, 5);
+    },
+  });
+  authority.registerParent(parentId, root);
+  authority.noteChildAccepted(parentId, "job-child");
+  const child = authority.attachChild(parentId, "job-child", childId, "task-child");
+  const lease = child.reserve({
+    taskId: "task-child",
+    intent: "implement",
+    harnessId: "child",
+    cost: routeCostEvidence({
+      billing: "metered",
+      knowledge: "estimated",
+      source: "test",
+      provenance: ["test"],
+      estimatedUsd,
+    }),
+  }).lease!;
+  return authority;
+}
+
 describe("Delegate terminal drain ordering", () => {
   it("settles delayed child cash before the deferred parent terminal and emits no cash afterward", async () => {
     const { store, paths, log } = fixture("run-parent");
-    let authority!: DelegationBudgetAuthority;
     const root = new BudgetLedger({ kind: "finite", maxUsd: 1 }, undefined, {
       onCashSettled: (cash, valuation) =>
         log.emit("budget.cash", { cash_spend_usd: cash, valuation_usd: valuation }),
     });
-    authority = new DelegationBudgetAuthority({
-      cancelAdmission: () => {
-        setTimeout(() => {
-          child.settle(lease.lease_id, {
-            knowledge: "exact",
-            source: "child-terminal",
-            provenance: ["test"],
-            cashUsd: 0.2,
-          });
-          authority.releaseRun("run-child");
-        }, 5);
-      },
-    });
-    authority.registerParent("run-parent", root);
-    authority.noteChildAccepted("run-parent", "job-child");
-    const child = authority.attachChild("run-parent", "job-child", "run-child", "task-child");
-    const lease = child.reserve({
-      taskId: "task-child",
-      intent: "implement",
-      harnessId: "child",
-      cost: routeCostEvidence({
-        billing: "metered",
-        knowledge: "estimated",
-        source: "test",
-        provenance: ["test"],
-        estimatedUsd: 0.3,
-      }),
-    }).lease!;
+    const authority = delayedChild(root, "run-parent", "run-child", 0.3);
 
     const result = await guardAnnouncedRun(
       undefined,
@@ -150,10 +161,7 @@ describe("Delegate terminal drain ordering", () => {
       () => authority.releaseRun("run-parent"),
     );
 
-    const events = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string });
+    const events = journal(paths.eventsPath);
     expect(events.map((event) => event.type)).toEqual([
       "run.created",
       "output.ready",
@@ -170,7 +178,6 @@ describe("Delegate terminal drain ordering", () => {
 
   it("replaces deferred success when delayed child settlement overshoots the family cap", async () => {
     const { store, paths, log } = fixture("run-overshoot");
-    let authority!: DelegationBudgetAuthority;
     const root = new BudgetLedger({ kind: "finite", maxUsd: 0.1 }, undefined, {
       onCashSettled: (cash, valuation, estimated) =>
         log.emit("budget.cash", {
@@ -179,39 +186,7 @@ describe("Delegate terminal drain ordering", () => {
           estimated,
         }),
     });
-    authority = new DelegationBudgetAuthority({
-      cancelAdmission: () => {
-        setTimeout(() => {
-          child.settle(lease.lease_id, {
-            knowledge: "exact",
-            source: "child-terminal",
-            provenance: ["test"],
-            cashUsd: 0.2,
-          });
-          authority.releaseRun("run-child-overshoot");
-        }, 5);
-      },
-    });
-    authority.registerParent("run-overshoot", root);
-    authority.noteChildAccepted("run-overshoot", "job-child");
-    const child = authority.attachChild(
-      "run-overshoot",
-      "job-child",
-      "run-child-overshoot",
-      "task-child",
-    );
-    const lease = child.reserve({
-      taskId: "task-child",
-      intent: "implement",
-      harnessId: "child",
-      cost: routeCostEvidence({
-        billing: "metered",
-        knowledge: "estimated",
-        source: "test",
-        provenance: ["test"],
-        estimatedUsd: 0.05,
-      }),
-    }).lease!;
+    const authority = delayedChild(root, "run-overshoot", "run-child-overshoot", 0.05);
     const preparedFacts = makeOutcomeFacts("succeeded", {
       checks: "passed",
       review: "approved",
@@ -333,10 +308,7 @@ describe("Delegate terminal drain ordering", () => {
         extension_receipt: "preserved",
       },
     });
-    const types = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { type: string }).type);
+    const types = journal(paths.eventsPath).map((event) => event.type);
     expect(types).toEqual([
       "run.created",
       "gate.completed",
@@ -446,22 +418,20 @@ describe("Delegate terminal drain ordering", () => {
       { attemptId: "a01", harnessId: "claude", status: "success" },
     ]);
     expect(result.reviewVerified).toBe(true);
-    const types = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { type: string }).type);
-    expect(types).toEqual(["run.created", "gate.completed", "output.ready", "run.failed"]);
+    const events = journal(paths.eventsPath);
+    expect(events.map((e) => e.type)).toEqual([
+      "run.created",
+      "gate.completed",
+      "output.ready",
+      "run.failed",
+    ]);
     expect(readFileSync(join(paths.finalDir, "failure.yaml"), "utf8")).toContain(
       "code: delegation_child_drain_timeout",
     );
     expect(readFileSync(join(paths.finalDir, "failure.yaml"), "utf8")).toContain(
       "phase: delegation_drain",
     );
-    const failedEvent = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string; payload?: Record<string, unknown> })
-      .find((event) => event.type === "run.failed");
+    const failedEvent = events.find((event) => event.type === "run.failed");
     expect(failedEvent?.payload?.["phase"]).toBe("delegation_drain");
     expect(
       store.readYaml<{
@@ -655,10 +625,7 @@ describe("Delegate terminal drain ordering", () => {
           extension_receipt: "preserved",
         },
       });
-      const events = readFileSync(paths.eventsPath, "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type: string; payload?: Record<string, unknown> });
+      const events = journal(paths.eventsPath);
       expect(events.map((event) => event.type)).toEqual([
         "run.created",
         "gate.completed",
@@ -702,18 +669,11 @@ describe("Delegate terminal drain ordering", () => {
         candidates: [],
       };
     });
-    const types = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { type: string }).type);
+    const types = journal(paths.eventsPath).map((event) => event.type);
     expect(types).toEqual(["run.created", "output.ready", "run.completed"]);
   });
 
-  it("fails closed on a malformed decision without rewriting it or draining delegates", async () => {
-    // decision.yaml is canonical terminal evidence: present-but-unreadable
-    // bytes fail the terminal loudly (three-state parseArtifact) instead of
-    // being silently ignored. The delegation pins stay intact: the malformed
-    // file is never rewritten and no delegate drain is attempted.
+  it("fails at terminal facts without replacing a malformed decision", async () => {
     const { store, paths, log } = fixture("run-ordinary-malformed-decision");
     const decisionPath = join(paths.arbitrationDir, "decision.yaml");
     const originalDecision = "winner: [malformed\n";
@@ -748,150 +708,78 @@ describe("Delegate terminal drain ordering", () => {
 
     expect(result.lifecycle).toBe("failed");
     expect(readFileSync(decisionPath, "utf8")).toBe(originalDecision);
-    const types = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { type: string }).type);
-    expect(types).toEqual(["run.created", "run.failed"]);
-    const terminal = JSON.parse(
-      readFileSync(paths.eventsPath, "utf8").trim().split("\n").at(-1)!,
-    ) as {
-      payload: Record<string, unknown>;
-    };
+    const events = journal(paths.eventsPath);
+    expect(events.map((event) => event.type)).toEqual(["run.created", "run.failed"]);
+    const terminal = events.at(-1)!;
     expect(terminal.payload["phase"]).toBe("terminal_facts");
     expect(String(terminal.payload["error"])).toMatch(/not readable YAML/);
   });
 
-  it("reconciles only terminal truth when an ordinary run fails after a valid decision", async () => {
-    const { store, paths, log } = fixture("run-ordinary-failed-decision");
-    const decisionPath = join(paths.arbitrationDir, "decision.yaml");
-    store.writeYaml(decisionPath, {
-      winner: "a01",
-      facts: makeOutcomeFacts("succeeded", { checks: "passed", review: "approved" }),
-      why_winner: "owned by the ordinary strategy",
-      why_not_others: { a02: "lower score" },
-      budget_summary: {
-        spend_usd: 0.1,
-        cash_usd: 0.1,
-        valuation_usd: 0,
-        estimated: false,
-      },
-    });
-    const result = await guardAnnouncedRun(undefined, async (announce) => {
-      log.emit("run.created", { mode: "agent", prompt: "x" });
-      announce({
-        log,
-        store,
-        paths,
-        runId: "run-ordinary-failed-decision",
-        taskId: "task-parent",
-        mode: "agent",
-        phase: "harness",
-        spend: () => 0.2,
-        recheckBudgetAfterBarrier: () => false,
+  it.each([
+    { lifecycle: "failed", reason: "harness_failed", why: "ordinary harness failed" },
+    { lifecycle: "cancelled", reason: "user_cancelled", why: "run cancelled" },
+  ] as const)(
+    "reconciles a $lifecycle run after a valid decision without changing the strategy budget",
+    async ({ lifecycle, reason, why }) => {
+      const runId = `run-ordinary-${lifecycle}-decision`;
+      const { store, paths, log } = fixture(runId);
+      const controller = lifecycle === "cancelled" ? new AbortController() : undefined;
+      const decisionPath = join(paths.arbitrationDir, "decision.yaml");
+      store.writeYaml(decisionPath, {
+        winner: "a01",
+        facts: makeOutcomeFacts("succeeded", { checks: "passed", review: "approved" }),
+        why_winner: "owned by the ordinary strategy",
+        ...(!controller ? { why_not_others: { a02: "lower score" } } : {}),
+        budget_summary: {
+          spend_usd: 0.1,
+          cash_usd: 0.1,
+          valuation_usd: 0,
+          estimated: false,
+        },
       });
-      seedPassingGateEvidence({ store, paths, log });
-      throw new Error("ordinary harness failed");
-    });
-
-    expect(result).toMatchObject({
-      lifecycle: "failed",
-      facts: {
-        lifecycle: "failed",
-        reason: "harness_failed",
-        checks: "passed",
-        review: "approved",
-      },
-    });
-    expect(store.readYaml<Record<string, unknown>>(decisionPath)).toMatchObject({
-      winner: "a01",
-      facts: {
-        lifecycle: "failed",
-        reason: "harness_failed",
-        checks: "passed",
-        review: "approved",
-      },
-      why_winner: "ordinary harness failed",
-      why_not_others: { a02: "lower score" },
-      budget_summary: {
-        spend_usd: 0.1,
-        cash_usd: 0.1,
-        valuation_usd: 0,
-        estimated: false,
-      },
-    });
-    const types = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { type: string }).type);
-    expect(types).toEqual(["run.created", "gate.completed", "output.ready", "run.failed"]);
-  });
-
-  it("reconciles only terminal truth when an ordinary run is cancelled after a valid decision", async () => {
-    const { store, paths, log } = fixture("run-ordinary-cancelled-decision");
-    const decisionPath = join(paths.arbitrationDir, "decision.yaml");
-    store.writeYaml(decisionPath, {
-      winner: "a01",
-      facts: makeOutcomeFacts("succeeded", { checks: "passed", review: "approved" }),
-      why_winner: "owned by the ordinary strategy",
-      budget_summary: {
-        spend_usd: 0.1,
-        cash_usd: 0.1,
-        valuation_usd: 0,
-        estimated: false,
-      },
-    });
-    const controller = new AbortController();
-
-    const result = await guardAnnouncedRun(controller.signal, async (announce) => {
-      log.emit("run.created", { mode: "agent", prompt: "x" });
-      announce({
-        log,
-        store,
-        paths,
-        runId: "run-ordinary-cancelled-decision",
-        taskId: "task-parent",
-        mode: "agent",
-        phase: "harness",
-        spend: () => 0.2,
-        recheckBudgetAfterBarrier: () => false,
+      const result = await guardAnnouncedRun(controller?.signal, async (announce) => {
+        log.emit("run.created", { mode: "agent", prompt: "x" });
+        announce({
+          log,
+          store,
+          paths,
+          runId,
+          taskId: "task-parent",
+          mode: "agent",
+          phase: "harness",
+          spend: () => 0.2,
+          recheckBudgetAfterBarrier: () => false,
+        });
+        seedPassingGateEvidence({ store, paths, log });
+        controller?.abort();
+        throw new Error(
+          controller ? "ordinary harness observed cancellation" : "ordinary harness failed",
+        );
       });
-      seedPassingGateEvidence({ store, paths, log });
-      controller.abort();
-      throw new Error("ordinary harness observed cancellation");
-    });
-
-    expect(result).toMatchObject({
-      lifecycle: "cancelled",
-      facts: {
-        lifecycle: "cancelled",
-        reason: "user_cancelled",
-        checks: "passed",
-        review: "approved",
-      },
-    });
-    expect(store.readYaml<Record<string, unknown>>(decisionPath)).toMatchObject({
-      winner: "a01",
-      facts: {
-        lifecycle: "cancelled",
-        reason: "user_cancelled",
-        checks: "passed",
-        review: "approved",
-      },
-      why_winner: "run cancelled",
-      budget_summary: {
-        spend_usd: 0.1,
-        cash_usd: 0.1,
-        valuation_usd: 0,
-        estimated: false,
-      },
-    });
-    const types = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { type: string }).type);
-    expect(types).toEqual(["run.created", "gate.completed", "output.ready", "run.failed"]);
-  });
+      const facts = { lifecycle, reason, checks: "passed", review: "approved" };
+      expect(result).toMatchObject({ lifecycle, facts, spendUsd: 0.2 });
+      expect(store.readYaml(decisionPath)).toMatchObject({
+        winner: "a01",
+        facts,
+        why_winner: why,
+        ...(!controller ? { why_not_others: { a02: "lower score" } } : {}),
+        budget_summary: {
+          spend_usd: 0.1,
+          cash_usd: 0.1,
+          valuation_usd: 0,
+          estimated: false,
+        },
+      });
+      const events = journal(paths.eventsPath);
+      expect(events.map((event) => event.type)).toEqual([
+        "run.created",
+        "gate.completed",
+        "output.ready",
+        "run.failed",
+      ]);
+      expect(events.at(-1)?.payload).toMatchObject({ lifecycle, reason });
+    },
+  );
 
   it("does not re-terminalize an ordinary non-deferred budget failure", async () => {
     const { store, paths, log } = fixture("run-ordinary-budget");
@@ -924,10 +812,7 @@ describe("Delegate terminal drain ordering", () => {
       };
     });
     expect(result.lifecycle).toBe("failed");
-    const types = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { type: string }).type);
+    const types = journal(paths.eventsPath).map((event) => event.type);
     expect(types).toEqual(["run.created", "run.failed"]);
   });
 
@@ -968,10 +853,7 @@ describe("Delegate terminal drain ordering", () => {
     );
     expect(result.facts.reason).toBe("harness_failed");
     expect(result.winner).toBe("a01");
-    const types = readFileSync(paths.eventsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { type: string }).type);
+    const types = journal(paths.eventsPath).map((event) => event.type);
     expect(types).toEqual(["run.created", "run.failed"]);
   });
 });

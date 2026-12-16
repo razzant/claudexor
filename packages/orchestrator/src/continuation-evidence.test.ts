@@ -56,7 +56,7 @@ describe("evidence index (pure)", () => {
     expect(md).toContain("## Original work order\n\nImplement the dashboard mockups.");
     expect(md).toContain("### Message 1 (delivered)\n\nUse the blue palette.");
     expect(md).toContain(
-      "### Message 2 (delivery uncertain — reconcile against the work, do not replay blindly)",
+      "### Message 2 (delivery uncertain — reconcile against the work, do not replay blindly)\n\nAlso add dark mode.",
     );
     expect(md).toContain("Saved two mockups so far.");
     expect(md).toContain("- Write — web/a.html (completed)");
@@ -232,9 +232,16 @@ describe("evidence collector (I/O)", () => {
       tool: { name: "apply_patch", kind: "file", use_id: "item-7", target: "src/a.ts" },
     });
     // The repeat may be a completion or a second start: its count proves neither.
-    expect(toolCallIndex([edit("s1"), edit("s1")])).toEqual([
-      { name: "apply_patch", target: "src/a.ts", resolved: false, unconfirmed: true },
-    ]);
+    for (const events of [[edit("s1")], [edit("s1"), edit("s1")]]) {
+      const calls = toolCallIndex(events);
+      expect(calls).toEqual([
+        { name: "apply_patch", target: "src/a.ts", resolved: false, unconfirmed: true },
+      ]);
+      const { markdown } = buildEvidenceIndex(input({ toolCalls: calls }));
+      expect(markdown).toContain("- apply_patch — src/a.ts (completion not confirmed)");
+      expect(markdown).not.toContain("no result recorded");
+      expect(markdown).toContain("Tool calls: 1; unresolved: 1 (completion not confirmed: 1).");
+    }
     // A single untyped frame proves no completion either way; another session's id is its own call.
     expect(toolCallIndex([edit("s1"), edit("s2")])).toEqual([
       { name: "apply_patch", target: "src/a.ts", resolved: false, unconfirmed: true },
@@ -280,7 +287,13 @@ describe("evidence collector (I/O)", () => {
       join(dir, "attempts", "a01", "events.jsonl"),
       JSON.stringify({ type: "tool_call", tool: { name: "Edit" } }) + "\n",
     );
-    writeFileSync(join(dir, "events.jsonl"), "");
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      JSON.stringify({
+        type: "harness.event",
+        payload: { attempt_id: "a01", type: "tool_call", tool: { name: "Read" } },
+      }) + "\n",
+    );
     const collected = collectEvidenceIndexInput(
       {
         runDir: dir,
@@ -311,6 +324,7 @@ describe("evidence review regressions", () => {
       }),
     );
     expect(index.summarized).toBe(true);
+    expect(index.bytes).toBe(Buffer.byteLength(index.markdown));
     expect(index.bytes).toBeLessThanOrEqual(EVIDENCE_TOTAL_BUDGET_BYTES);
     expect(index.markdown).toContain("Tool calls: 0; unresolved: 0.");
   });
@@ -363,6 +377,7 @@ describe("evidence review regressions", () => {
     expect(index.markdown).toContain("/fixture/events.jsonl");
     expect(index.markdown).toContain("/fixture/attempts/a01/patch.diff");
     expect(index.markdown).toContain("Tool calls: 1; unresolved: 1.");
+    expect(index.bytes).toBe(Buffer.byteLength(index.markdown));
     expect(index.bytes).toBeLessThanOrEqual(EVIDENCE_TOTAL_BUDGET_BYTES);
   });
 

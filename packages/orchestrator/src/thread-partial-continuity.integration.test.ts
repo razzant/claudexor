@@ -8,10 +8,11 @@
  * stand-in, the real Orchestrator builds the packet, and the assertions read
  * the file lane B's process is pointed at: the next turn's actual input.
  */
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { runCapture, turnLimitError, type HarnessAdapter } from "@claudexor/core";
 import {
@@ -385,19 +386,43 @@ describe("#405 a prior turn's output is read only for the turns a packet carries
     const store = new ArtifactStore(repo);
     const request = (harness: string, resume: boolean) =>
       threadContinuityRequest(ctx, { harness, profileId: null }, resume, store, repo);
-    const read = async (harness: string, resume: boolean) =>
-      (await request(harness, resume)).priorTurns.map((t) => t.outputText !== "");
-    // Lane A holds t1 natively and is told t2; lane B holds both; a lane that
-    // cannot resume natively is told, and reads, every turn.
-    expect(await read("lane-a", true)).toEqual([false, true]);
-    expect(await read("lane-b", true)).toEqual([false, false]);
-    expect(await read("lane-b", false)).toEqual([true, true]);
-    expect((await request("lane-b", false)).priorTurns[0]).toMatchObject({
+    const read = async (harness: string, resume: boolean) => {
+      const spy = vi.spyOn(fs, "readFileSync");
+      try {
+        syncBuiltinESMExports();
+        const result = await request(harness, resume);
+        const paths = new Set(spy.mock.calls.map(([path]) => String(path)));
+        const reads = ctx.priorTurns.map(({ runId }) => {
+          const { finalDir } = store.runPaths(runId!);
+          return ["answer.md", "run_facts.yaml", "retained-output.md"].filter((file) =>
+            paths.has(join(finalDir, file)),
+          );
+        });
+        return { result, reads, rendered: result.priorTurns.map((t) => t.outputText !== "") };
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+    };
+    // A holds the first turn, B holds both. Without a native session
+    // both turns are read, including the interrupted first turn's evidence.
+    const a = await read("lane-a", true);
+    const b = await read("lane-b", true);
+    const all = await read("lane-b", false);
+    expect(a.rendered).toEqual([false, true]);
+    expect(b.rendered).toEqual([false, false]);
+    expect(all.rendered).toEqual([true, true]);
+    expect(a.reads).toEqual([[], ["answer.md"]]);
+    expect(b.reads).toEqual([[], []]);
+    expect(all.reads).toEqual([
+      ["answer.md", "run_facts.yaml", "retained-output.md"],
+      ["answer.md"],
+    ]);
+    expect(all.result.priorTurns[0]).toMatchObject({
       noFinalAnswer: "ended",
       outputSource: expect.any(String),
     });
-    // What a packet renders does not depend on the turns it never carries.
-    const told = await request("lane-a", true);
+    const told = a.result;
     const everything = await request("lane-a", false);
     expect(buildContinuation(told)).toEqual(
       buildContinuation({ ...told, priorTurns: everything.priorTurns }),

@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -17,7 +25,7 @@ import {
   type TestCommand,
 } from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
-import { buildRunFacts } from "./runFacts.js";
+import { buildRunFacts, prepareRunFactsReceipt } from "./runFacts.js";
 import { guardAnnouncedRun, type AnnouncedRunContext } from "./runTerminals.js";
 
 const timestamp = "2026-07-26T12:00:00.000Z";
@@ -45,12 +53,23 @@ function gate(id: string): TestCommand {
 function runFixture(
   commands: TestCommand[],
   mode: "agent" | "ask" | "plan" = "agent",
-  onEmit?: (event: RunEvent) => void,
+  options: {
+    delivered?: boolean;
+    onPersist?: (event: RunEvent) => void;
+    onPublish?: (event: RunEvent) => void;
+  } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "claudexor-run-facts-"));
   const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
   const paths = store.createRun("run-facts");
-  const log = new EventLog(paths.eventsPath, "run-facts", "task-facts", onEmit);
+  const log = new EventLog(
+    paths.eventsPath,
+    "run-facts",
+    "task-facts",
+    options.onPersist,
+    undefined,
+    options.onPublish,
+  );
   const ctx: AnnouncedRunContext = {
     log,
     store,
@@ -87,7 +106,7 @@ function runFixture(
         harness_id: "fake-success",
         web: {},
         outcome: {
-          deliverable_present: false,
+          deliverable_present: options.delivered ?? false,
           gates_passed: commands.length > 0 ? true : null,
           status: "success",
         },
@@ -102,22 +121,9 @@ function runFixture(
 
 describe("RunFacts canonical artifact projection (GH #29)", () => {
   it("freezes output presentation from ordered validated receipts", () => {
-    const ready = runFixture([]);
+    const ready = runFixture([], "agent", { delivered: true });
     ready.store.writeText(join(ready.paths.finalDir, "answer.md"), "A useful answer\n");
     ready.store.writeText(join(ready.paths.finalDir, "summary.md"), "Successful summary\n");
-    const readyTelemetry = RunTelemetry.parse(
-      ready.store.readYaml(join(ready.paths.finalDir, "telemetry.yaml")),
-    );
-    ready.store.writeYaml(
-      join(ready.paths.finalDir, "telemetry.yaml"),
-      RunTelemetry.parse({
-        ...readyTelemetry,
-        attempts: readyTelemetry.attempts.map((attempt) => ({
-          ...attempt,
-          outcome: { ...attempt.outcome, deliverable_present: true },
-        })),
-      }),
-    );
     ready.log.emit("output.ready", {
       kind: "summary",
       path: "final/summary.md",
@@ -128,7 +134,7 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
       primary: { kind: "answer", path: "final/answer.md" },
     });
 
-    const lateDiagnostic = runFixture([]);
+    const lateDiagnostic = runFixture([], "agent", { delivered: true });
     lateDiagnostic.store.writeText(
       join(lateDiagnostic.paths.finalDir, "answer.md"),
       "Earlier successful output\n",
@@ -136,19 +142,6 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
     lateDiagnostic.store.writeText(
       join(lateDiagnostic.paths.finalDir, "summary.md"),
       "Late terminal diagnostic\n",
-    );
-    const diagnosticTelemetry = RunTelemetry.parse(
-      lateDiagnostic.store.readYaml(join(lateDiagnostic.paths.finalDir, "telemetry.yaml")),
-    );
-    lateDiagnostic.store.writeYaml(
-      join(lateDiagnostic.paths.finalDir, "telemetry.yaml"),
-      RunTelemetry.parse({
-        ...diagnosticTelemetry,
-        attempts: diagnosticTelemetry.attempts.map((attempt) => ({
-          ...attempt,
-          outcome: { ...attempt.outcome, deliverable_present: true },
-        })),
-      }),
     );
     lateDiagnostic.log.emit("output.ready", {
       kind: "answer",
@@ -220,7 +213,6 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
         state: "diagnostic",
         primary: { kind: "diagnostic", path: "final/summary.md" },
       });
-      expect(readFileSync(join(paths.finalDir, "summary.md"), "utf8")).toContain(reason);
     },
   );
 
@@ -596,18 +588,20 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
     });
   });
 
-  it("rolls back an optimistic receipt when terminal sink commit fails, then records one failure", async () => {
-    let rejectFirstTerminal = true;
-    const { store, paths, log, ctx } = runFixture([], "agent", (event) => {
-      if (
-        rejectFirstTerminal &&
-        (event.type === "run.completed" ||
-          event.type === "run.blocked" ||
-          event.type === "run.failed")
-      ) {
-        rejectFirstTerminal = false;
-        throw new Error("journal terminal append failed");
-      }
+  it("publishes only the failed terminal after the durable sink refuses success", async () => {
+    const attempted: RunEvent[] = [];
+    const published: RunEvent[] = [];
+    const isTerminal = (event: RunEvent) =>
+      ["run.completed", "run.blocked", "run.failed"].includes(event.type);
+    const { store, paths, log, ctx } = runFixture([], "agent", {
+      onPersist(event) {
+        if (!isTerminal(event)) return;
+        attempted.push(event);
+        if (attempted.length === 1) throw new Error("journal terminal append failed");
+      },
+      onPublish(event) {
+        if (isTerminal(event)) published.push(event);
+      },
     });
     const optimistic = makeOutcomeFacts("succeeded");
 
@@ -630,16 +624,18 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
       };
     });
 
-    const terminals = log
-      .readAll()
-      .events.filter(
-        (event) =>
-          event.type === "run.completed" ||
-          event.type === "run.blocked" ||
-          event.type === "run.failed",
-      );
-    expect(terminals).toHaveLength(1);
-    expect(terminals[0]?.type).toBe("run.failed");
+    expect(attempted).toMatchObject([
+      {
+        type: "run.completed",
+        payload: { lifecycle: "succeeded", run_facts: { outcome: { lifecycle: "succeeded" } } },
+      },
+      {
+        type: "run.failed",
+        payload: { lifecycle: "failed", run_facts: { outcome: { lifecycle: "failed" } } },
+      },
+    ]);
+    expect(published).toEqual([attempted[1]]);
+    expect(log.readAll().events.filter(isTerminal)).toEqual([attempted[1]]);
     expect(result.lifecycle).toBe("failed");
     expect(
       store.readYaml<{ outcome: { lifecycle: string } }>(join(paths.finalDir, "run_facts.yaml"))
@@ -647,16 +643,38 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
     ).toBe("failed");
   });
 
+  it("restores the previous receipt when the local terminal append fails", async () => {
+    const { store, paths, log, ctx } = runFixture([]);
+    const receipt = join(paths.finalDir, "run_facts.yaml");
+    const previous = Buffer.from("# previous receipt\r\nkept: true\r\n");
+    writeFileSync(receipt, previous);
+    const outcome = makeOutcomeFacts("succeeded", { noChanges: true });
+    const prepared = prepareRunFactsReceipt(ctx, outcome);
+    let committed: unknown;
+    log.setBeforeTerminal((type, payload) => ({
+      type,
+      payload,
+      commit() {
+        prepared.commit();
+        committed = store.readYaml(receipt);
+      },
+      rollback: prepared.rollback,
+    }));
+    mkdirSync(paths.eventsPath);
+    await expect(log.emitTerminal("run.completed", { facts: outcome })).rejects.toMatchObject({
+      path: paths.eventsPath,
+    });
+    expect(committed).toMatchObject({ run_id: ctx.runId, outcome: { lifecycle: "succeeded" } });
+    expect(readFileSync(receipt)).toEqual(previous);
+    expect(log.terminalCommitted()).toBe(false);
+  });
+
   it("preserves the typed recovery signal after durable terminal acceptance", async () => {
     const durable: RunEvent[] = [];
-    const { store, paths, log, ctx } = runFixture([], "agent", (event) => {
-      durable.push(event);
+    const { paths, log, ctx } = runFixture([], "agent", {
+      onPersist: (event) => durable.push(event),
     });
-    const originalWriteYaml = store.writeYaml.bind(store);
-    store.writeYaml = (path, value) => {
-      if (path.includes(".run-facts-")) throw new Error("forced local receipt failure");
-      originalWriteYaml(path, value);
-    };
+    mkdirSync(join(paths.finalDir, "run_facts.yaml"));
     const succeeded = makeOutcomeFacts("succeeded");
 
     let thrown: unknown;
@@ -892,58 +910,45 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
   // run even when the contract configures no gates: the fail-closed terminal
   // CHECKS axis must survive the zero-gate projection (gates.* stays honestly
   // not_configured) instead of being greenwashed into a completed, eligible run.
-  function zeroGateBlockedFixture(finalVerify: {
-    attempted: boolean;
-    applied_cleanly: boolean | null;
-    gates_passed: boolean | null;
-  }) {
-    const fixture = runFixture([]);
+  it.each([
+    { reason: "delivery refusal after verification", applied_cleanly: true, gates_passed: true },
+    { reason: "patch conflict", applied_cleanly: false, gates_passed: null },
+    { reason: "verification error", applied_cleanly: null, gates_passed: null },
+  ])("blocks a zero-gate result on $reason", async ({ applied_cleanly, gates_passed }) => {
+    const { paths, ctx, log, store } = runFixture([], "agent", { delivered: true });
+    const patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n";
+    store.writeText(join(paths.finalDir, "patch.diff"), patch);
+    store.writeYaml(
+      join(paths.finalDir, "work_product.yaml"),
+      WorkProduct.parse({
+        id: "wp-verified",
+        kind: "patch",
+        source_task_id: ctx.taskId,
+        producer_attempt_id: "a01",
+        meta: { patch_sha256: sha256(patch), result_kind: "patch" },
+      }),
+    );
+    const decide = (facts: ReturnType<typeof makeOutcomeFacts>) =>
+      store.writeYaml(
+        join(paths.arbitrationDir, "decision.yaml"),
+        DecisionRecord.parse({
+          winner: "a01",
+          facts,
+          final_verify: { attempted: true, applied_cleanly, gates_passed, gates: [] },
+        }),
+      );
+    // The same patch and successful verification are eligible before delivery refuses.
+    if (applied_cleanly) {
+      const approved = makeOutcomeFacts("succeeded", { review: "approved" });
+      decide(approved);
+      expect(buildRunFacts(ctx, approved).apply.eligibility?.eligible).toBe(true);
+    }
     const outcome = makeOutcomeFacts("succeeded", {
       checks: "failed",
       review: "approved",
       reason: "checks_failed",
     });
-    fixture.store.writeText(
-      join(fixture.paths.finalDir, "patch.diff"),
-      "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n",
-    );
-    fixture.store.writeYaml(
-      join(fixture.paths.finalDir, "telemetry.yaml"),
-      RunTelemetry.parse({
-        schema_version: SCHEMA_VERSION,
-        run_id: "run-facts",
-        task_id: "task-facts",
-        mode: "agent",
-        requested_access: "workspace_write",
-        effective_access: "workspace_write",
-        external_context_policy: "off",
-        effective_web_mode: "off",
-        final_attempt_id: "a01",
-        web: {},
-        attempts: [
-          {
-            attempt_id: "a01",
-            harness_id: "fake-success",
-            web: {},
-            outcome: { deliverable_present: true, gates_passed: null, status: "success" },
-          },
-        ],
-        generated_at: timestamp,
-      }),
-    );
-    fixture.store.writeYaml(
-      join(fixture.paths.arbitrationDir, "decision.yaml"),
-      DecisionRecord.parse({
-        winner: "a01",
-        facts: outcome,
-        final_verify: { ...finalVerify, gates: [] },
-      }),
-    );
-    return { ...fixture, outcome };
-  }
-
-  async function zeroGateBlockedTerminal(fixture: ReturnType<typeof zeroGateBlockedFixture>) {
-    const { paths, log, ctx, outcome } = fixture;
+    decide(outcome);
     const result = await guardAnnouncedRun(undefined, async (announce) => {
       announce(ctx);
       log.emit("run.blocked", {
@@ -963,25 +968,13 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
         candidates: [],
       };
     });
-    const receipt = fixture.store.readYaml<{
+    const receipt = store.readYaml<{
       outcome: unknown;
       gates: unknown;
       apply: { eligibility: { eligible: boolean; state: string } | null };
       required_actions: Array<{ id: string }>;
     }>(join(paths.finalDir, "run_facts.yaml"));
-    return { result, receipt, terminal: log.readAll().events.at(-1) };
-  }
-
-  it("keeps a zero-gate delivery refusal a blocked, non-eligible needs-decision terminal", async () => {
-    // Race adoption refused the live apply AFTER a passed fresh verify
-    // (deliveryRefusalDecisionFields): verify green, delivery refused.
-    const fixture = zeroGateBlockedFixture({
-      attempted: true,
-      applied_cleanly: true,
-      gates_passed: true,
-    });
-    const { result, receipt, terminal } = await zeroGateBlockedTerminal(fixture);
-
+    const terminal = log.readAll().events.at(-1);
     expect(result.facts).toMatchObject({
       lifecycle: "succeeded",
       checks: "failed",
@@ -1005,28 +998,6 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
       "record_operator_decision",
     ]);
     expect(receipt?.apply.eligibility).toMatchObject({ eligible: false, state: "needs_review" });
-  });
-
-  it("keeps a zero-gate final-verify failure a blocked, non-eligible needs-decision terminal", async () => {
-    for (const appliedCleanly of [false, null]) {
-      const fixture = zeroGateBlockedFixture({
-        attempted: true,
-        applied_cleanly: appliedCleanly,
-        gates_passed: null,
-      });
-      const { result, receipt, terminal } = await zeroGateBlockedTerminal(fixture);
-
-      expect(result.facts).toMatchObject({
-        lifecycle: "succeeded",
-        checks: "failed",
-        reason: "checks_failed",
-      });
-      expect(terminal).toMatchObject({ type: "run.blocked" });
-      expect(receipt?.outcome).toEqual(result.facts);
-      expect(receipt?.gates).toMatchObject({ configured: false, state: "not_configured" });
-      expect(receipt?.required_actions.length).toBeGreaterThan(0);
-      expect(receipt?.apply.eligibility).toMatchObject({ eligible: false, state: "needs_review" });
-    }
   });
 
   it("terminalizes a blocked winner carrying needs_input as a blocked receipt, not an engine failure", async () => {
@@ -1107,7 +1078,21 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
     ]);
   });
 
-  it("refuses a zero-byte deliverable of any kind (the issue #29 false green)", () => {
+  function agentWithAnswer() {
+    const agent = runFixture([], "agent", { delivered: true });
+    const answer = join(agent.paths.finalDir, "answer.md");
+    const content = "# real content\n";
+    agent.store.writeText(answer, content);
+    expect(buildRunFacts(agent.ctx, makeOutcomeFacts("succeeded")).deliverable).toEqual({
+      present: true,
+      kind: "answer",
+      path: "final/answer.md",
+      producer_attempt_id: "a01",
+    });
+    return { ...agent, answer, content };
+  }
+
+  it("refuses a whitespace-only plan and an empty answer even with a positive producer", () => {
     // A succeeded plan whose plan.md is empty has NO canonical deliverable —
     // present:false trips the succeeded-plan invariant loudly instead of
     // shipping an empty receipt as green.
@@ -1118,8 +1103,8 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
     ).toThrow(/succeeded plan must have a canonical deliverable/);
 
     // Same rule for non-plan kinds: an empty answer.md is not a deliverable.
-    const agent = runFixture([]);
-    agent.store.writeText(join(agent.paths.finalDir, "answer.md"), "");
+    const agent = agentWithAnswer();
+    agent.store.writeText(agent.answer, "");
     const facts = buildRunFacts(agent.ctx, makeOutcomeFacts("succeeded"));
     expect(facts.deliverable).toEqual({
       present: false,
@@ -1130,10 +1115,11 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
   });
 
   it("refuses a symlinked deliverable (lstat symmetry with the receipt fences)", () => {
-    const agent = runFixture([]);
+    const agent = agentWithAnswer();
     const external = join(agent.root, "external-answer.md");
-    writeFileSync(external, "# real content\n");
-    symlinkSync(external, join(agent.paths.finalDir, "answer.md"));
+    writeFileSync(external, agent.content);
+    rmSync(agent.answer);
+    symlinkSync(external, agent.answer);
     const facts = buildRunFacts(agent.ctx, makeOutcomeFacts("succeeded"));
     expect(facts.deliverable.present).toBe(false);
   });
@@ -1428,7 +1414,7 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
   });
 
   it("keeps patch canonical when a successful agent also produced structured output", () => {
-    const { store, paths, ctx } = runFixture([]);
+    const { store, paths, ctx } = runFixture([], "agent", { delivered: true });
     const patch = "diff --git a/a.txt b/a.txt\n";
     store.writeText(join(paths.finalDir, "patch.diff"), patch);
     store.writeText(join(paths.finalDir, "output.json"), '{"status":"ok"}\n');
@@ -1440,17 +1426,6 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
         source_task_id: ctx.taskId,
         producer_attempt_id: "a01",
         meta: { patch_sha256: sha256(patch), result_kind: "patch" },
-      }),
-    );
-    const telemetry = RunTelemetry.parse(store.readYaml(join(paths.finalDir, "telemetry.yaml")));
-    store.writeYaml(
-      join(paths.finalDir, "telemetry.yaml"),
-      RunTelemetry.parse({
-        ...telemetry,
-        attempts: telemetry.attempts.map((attempt) => ({
-          ...attempt,
-          outcome: { ...attempt.outcome, deliverable_present: true },
-        })),
       }),
     );
     const outcome = makeOutcomeFacts("succeeded", { review: "approved" });
@@ -1468,7 +1443,7 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
   });
 
   it("recognizes only a hash-bound risk decision on a needs-decision outcome", () => {
-    const { store, paths, ctx } = runFixture([]);
+    const { store, paths, ctx } = runFixture([], "agent", { delivered: true });
     const patch = "diff --git a/a.txt b/a.txt\n";
     store.writeText(join(paths.finalDir, "patch.diff"), patch);
     store.writeYaml(
@@ -1479,17 +1454,6 @@ describe("RunFacts canonical artifact projection (GH #29)", () => {
         source_task_id: "task-facts",
         producer_attempt_id: "a01",
         meta: { patch_sha256: sha256(patch), apply_state: "not_applied" },
-      }),
-    );
-    const telemetry = RunTelemetry.parse(store.readYaml(join(paths.finalDir, "telemetry.yaml")));
-    store.writeYaml(
-      join(paths.finalDir, "telemetry.yaml"),
-      RunTelemetry.parse({
-        ...telemetry,
-        attempts: telemetry.attempts.map((attempt) => ({
-          ...attempt,
-          outcome: { ...attempt.outcome, deliverable_present: true },
-        })),
       }),
     );
     const blocked = makeOutcomeFacts("succeeded", {

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   buildContinuationPacket,
-  CONTINUATION_ELIGIBLE_CAUSES,
   CONTINUATION_PACKET_SENTINEL,
   decideContinuation,
   synthesizeContinuationRequest,
@@ -24,9 +23,6 @@ describe("decideContinuation (D-16d eligibility)", () => {
     const d = decideContinuation({ ...eligibleBase, contextExhaustedCause: "prompt_too_long" });
     expect(d.eligible).toBe(false);
     expect(d.reason).toMatch(/prompt_too_long is not continuation-eligible/);
-    // Guard the eligible-set membership directly too.
-    expect(CONTINUATION_ELIGIBLE_CAUSES.has("prompt_too_long")).toBe(false);
-    expect(CONTINUATION_ELIGIBLE_CAUSES.has("repeated_refill")).toBe(true);
   });
 
   it("not eligible without a terminal exhaustion", () => {

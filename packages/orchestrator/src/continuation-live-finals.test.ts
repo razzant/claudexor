@@ -133,9 +133,8 @@ describe("a represented try with several native-turn finals (Claude live message
     });
     expect(count(index.markdown, firstFinal)).toBe(1);
     expect(count(index.markdown, "MANGO")).toBe(1);
-    expect(index.markdown.indexOf("Final answer (final/answer.md, attempt a01):")).toBeLessThan(
-      index.markdown.indexOf(firstFinal),
-    );
+    expect(index.markdown).toContain("Final answer (final/answer.md, attempt a01):\n\nMANGO");
+    expect(index.markdown.indexOf("MANGO")).toBeLessThan(index.markdown.indexOf(firstFinal));
     // Both finals fit the existing section budget: nothing was cut, and the flag says so.
     expect(index.summarized).toBe(false);
   });

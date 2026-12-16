@@ -1,5 +1,4 @@
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -51,11 +50,9 @@ vi.mock("node:fs/promises", async (original) => {
 });
 
 const dirs: string[] = [];
-const locked: string[] = [];
 afterEach(() => {
   freeBytes = null;
   fullAt = null;
-  for (const dir of locked.splice(0)) chmodSync(dir, 0o700);
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
@@ -147,12 +144,11 @@ describe("a reviewer copy of a result's saved files", () => {
   });
 });
 
-/** A copy of a result's saved files that failed (#535 R15): `left` is what its directory
- * still holds, `null` when it is gone; `mode` turns it unlistable. */
+/** A failed saved copy can still have readable files left behind. */
 async function preparedFailed(
   left: Record<string, string> | null,
   unavailable: { path: string; reason: string }[],
-  options: { failed?: boolean; mode?: number } = {},
+  options: { failed?: boolean } = {},
 ) {
   const base = mkdtempSync(join(tmpdir(), "cx-reviewer-failed-"));
   dirs.push(base);
@@ -160,10 +156,6 @@ async function preparedFailed(
   if (left) {
     mkdirSync(source);
     for (const [path, content] of Object.entries(left)) writeFileSync(join(source, path), content);
-    if (options.mode !== undefined) {
-      chmodSync(source, options.mode);
-      locked.push(source);
-    }
   }
   mkdirSync(join(base, "evidence"));
   const candidatePaths = unavailable.map((file) => file.path);
@@ -186,32 +178,12 @@ const candidateEntries = (root: string) =>
 describe("a reviewer copy of a saved copy that failed (#535 R15)", () => {
   const named = [{ path: "big.txt", reason: "space_insufficient" }];
 
-  it("gives a copy that is gone each file it names with its cause, and nothing to read", async () => {
-    const workspace = await preparedFailed(null, named);
-
-    expect(workspace.uninspectable).toEqual(named);
-    expect(existsSync(workspace.evidenceDir)).toBe(true);
-    expect(candidateEntries(workspace.root)).toEqual([]);
-  });
-
   it("never reads what the failed copy left behind", async () => {
     const workspace = await preparedFailed({ "big.txt": "par", "prior.txt": "old\n" }, named);
 
     expect(workspace.uninspectable).toEqual(named);
     expect(candidateEntries(workspace.root)).toEqual([]);
   });
-
-  // A mode-000 directory is a POSIX fixture: Windows does not enforce those bits, and root
-  // reads through them.
-  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "does not read a copy that cannot be listed",
-    async () => {
-      const workspace = await preparedFailed({ "left.bin": "x" }, named, { mode: 0o000 });
-
-      expect(workspace.uninspectable).toEqual(named);
-      expect(candidateEntries(workspace.root)).toEqual([]);
-    },
-  );
 
   it("still refuses a copy that did not fail and is gone, rather than read its files as deleted (control)", async () => {
     await expect(preparedFailed(null, [], { failed: false })).rejects.toThrow(

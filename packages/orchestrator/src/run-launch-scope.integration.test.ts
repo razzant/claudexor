@@ -162,6 +162,10 @@ describe("every process a run launches is inside its scope", () => {
     expect(result.facts.lifecycle).toBe("succeeded");
     expect(marker).toBeDefined();
     expect(launches.length).toBeGreaterThan(0);
+    // Seeing only the Git launches would say nothing about the configured gate.
+    expect(launches).toContainEqual(
+      expect.objectContaining({ binary: gate.program, args: gate.args, marker }),
+    );
     const strays = launches
       .filter((launch) => launch.marker !== marker && !(launch.shared && SHARED.has(launch.shared)))
       .map(

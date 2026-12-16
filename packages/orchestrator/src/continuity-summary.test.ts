@@ -62,34 +62,15 @@ function manifestFor(id: string): HarnessAdapter {
   };
 }
 
-/** A harness that returns a typed final answer echoing the transcript it saw. */
-function summarizingLane(id: string, answer: string): HarnessAdapter {
-  return {
-    ...manifestFor(id),
-    async *run(spec) {
-      const ts = new Date().toISOString();
-      yield { type: "started", session_id: spec.session_id, ts } as never;
-      // Prove the collapsed turns actually reach the pass: echo a marker if seen.
-      const sawMarker = spec.prompt.includes("MARKER-IN-PROMPT");
-      yield {
-        type: "message",
-        session_id: spec.session_id,
-        ts,
-        text: sawMarker ? `${answer} (saw marker)` : answer,
-        final: true,
-      } as never;
-      yield { type: "completed", session_id: spec.session_id, ts } as never;
-    },
-  };
-}
-
 /** A harness that errors mid-run. */
-function erroringLane(id: string): HarnessAdapter {
+function erroringLane(id: string, prompts: string[]): HarnessAdapter {
   return {
     ...manifestFor(id),
     async *run(spec) {
       const ts = new Date().toISOString();
+      prompts.push(spec.prompt);
       yield { type: "started", session_id: spec.session_id, ts } as never;
+      yield { type: "message", session_id: spec.session_id, ts, text: "partial summary" } as const;
       yield { type: "error", session_id: spec.session_id, ts, text: "boom" } as never;
     },
   };
@@ -135,30 +116,29 @@ function params(
 }
 
 describe("summarizeThreadPrefix (INV-137, V9c)", () => {
-  it("returns the harness's typed final answer on success", async () => {
-    const text = await summarizeThreadPrefix(params(summarizingLane("lane-a", "SUMMARY OK")));
-    expect(text).toBe("SUMMARY OK (saw marker)");
-  });
-
-  it("feeds the collapsed turns into the summariser prompt", async () => {
-    // The success test already asserts the marker was seen; assert absence too.
-    const noMarker: ContinuityTurn[] = [{ id: "t1", prompt: "plain", outputText: "plain out" }];
-    const text = await summarizeThreadPrefix(
-      params(summarizingLane("lane-a", "SUMMARY OK"), { turns: noMarker }),
+  it("sends each transcript and returns only the typed final after narration", async () => {
+    const prompts: string[] = [];
+    expect(
+      await summarizeThreadPrefix(params(answeringLane("lane-a", "WIDGET SUMMARY", prompts))),
+    ).toBe("WIDGET SUMMARY");
+    expect(
+      await summarizeThreadPrefix(
+        params(answeringLane("lane-a", "PLAIN SUMMARY", prompts), {
+          turns: [{ id: "t1", prompt: "plain", outputText: "plain out" }],
+        }),
+      ),
+    ).toBe("PLAIN SUMMARY");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain(
+      "Turn 1\nUser: MARKER-IN-PROMPT teach me widgets\nAssistant: widgets are gadgets\n\nTurn 2\nUser: compare them\nAssistant: gadget A beats gadget B",
     );
-    expect(text).toBe("SUMMARY OK");
+    expect(prompts[1]).toContain("Turn 1\nUser: plain\nAssistant: plain out");
+    expect(prompts[1]).not.toContain("MARKER-IN-PROMPT");
   });
 
   it("still runs the summary pass for an Ultrafast lane whose route has no control for it", async () => {
-    let runs = 0;
-    const lane = summarizingLane("lane-a", "SUMMARY OK");
-    const counted: HarnessAdapter = {
-      ...lane,
-      async *run(spec) {
-        runs += 1;
-        yield* lane.run(spec);
-      },
-    };
+    const prompts: string[] = [];
+    const lane = answeringLane("lane-a", "SUMMARY OK", prompts);
     const unavailable: ProcessingReceipt = {
       requested: "ultrafast",
       submitted: null,
@@ -170,20 +150,23 @@ describe("summarizeThreadPrefix (INV-137, V9c)", () => {
     };
     for (const preference of ["ultrafast", "fast"] as const) {
       const text = await summarizeThreadPrefix(
-        params(counted, {
+        params(lane, {
           processing: {
             processing_preference: preference,
             processing: { ...unavailable, requested: preference },
           },
         }),
       );
-      expect(text).toBe("SUMMARY OK (saw marker)");
+      expect(text).toBe("SUMMARY OK");
     }
-    expect(runs).toBe(2);
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) expect(prompt).toContain("MARKER-IN-PROMPT");
   });
 
   it("returns null (mechanical fallback) when the harness errors", async () => {
-    const text = await summarizeThreadPrefix(params(erroringLane("lane-a")));
+    const prompts: string[] = [];
+    const text = await summarizeThreadPrefix(params(erroringLane("lane-a", prompts)));
+    expect(prompts).toHaveLength(1);
     expect(text).toBeNull();
   });
 
@@ -195,9 +178,11 @@ describe("summarizeThreadPrefix (INV-137, V9c)", () => {
   it("returns null when the caller's run signal is already aborted", async () => {
     const controller = new AbortController();
     controller.abort();
+    const prompts: string[] = [];
     const text = await summarizeThreadPrefix(
-      params(summarizingLane("lane-a", "SHOULD NOT RUN"), { signal: controller.signal }),
+      params(answeringLane("lane-a", "SHOULD NOT RUN", prompts), { signal: controller.signal }),
     );
+    expect(prompts).toEqual([]);
     expect(text).toBeNull();
   });
 
@@ -225,7 +210,11 @@ describe("summarizeThreadPrefix (INV-137, V9c)", () => {
   });
 
   it("returns null for an empty prefix (nothing to summarise)", async () => {
-    const text = await summarizeThreadPrefix(params(summarizingLane("lane-a", "x"), { turns: [] }));
+    const prompts: string[] = [];
+    const text = await summarizeThreadPrefix(
+      params(answeringLane("lane-a", "x", prompts), { turns: [] }),
+    );
+    expect(prompts).toEqual([]);
     expect(text).toBeNull();
   });
 });
@@ -238,6 +227,12 @@ function answeringLane(id: string, answer: string, prompts: string[]): HarnessAd
       prompts.push(spec.prompt);
       const ts = new Date().toISOString();
       yield { type: "started", session_id: spec.session_id, ts } as never;
+      yield {
+        type: "message",
+        session_id: spec.session_id,
+        ts,
+        text: "Working on the summary",
+      } as const;
       yield {
         type: "message",
         session_id: spec.session_id,
@@ -520,16 +515,6 @@ describe("a family/<key> lane's continuity summary send", () => {
     expect(lane.sent).toEqual([]);
   });
 
-  it("cache miss, resolved family: the summary sends the member its own account chose", async () => {
-    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
-    const lane = carrier(true);
-    const resolved = await resolveContinuitySummary(inputs(lane.adapter, projectRoot, "th-ok"));
-    expect(resolved?.text).toBe("S");
-    // The run's paid policy (never) and preference ride the summary's own preparation.
-    expect(lane.prepared).toEqual([{ model: "family/grok-4.7", effort: "high", allowPaid: false }]);
-    expect(lane.sent).toEqual([{ model: "family/grok-4.7", native: "grok-4.7-high" }]);
-  });
-
   it("a run that forbids diagnostic generation keeps it on the member's catalog read", async () => {
     const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
     const lane = carrier(true);
@@ -554,6 +539,10 @@ describe("a family/<key> lane's continuity summary send", () => {
     const first = carrier(true);
     const resolved = await resolveContinuitySummary(inputs(first.adapter, projectRoot, "th-hit"));
     expect(resolved?.text).toBe("S");
+    expect(first.prepared).toEqual([
+      { model: "family/grok-4.7", effort: "high", allowPaid: false },
+    ]);
+    expect(first.sent).toEqual([{ model: "family/grok-4.7", native: "grok-4.7-high" }]);
     const lane = carrier(true);
     const again = await resolveContinuitySummary(inputs(lane.adapter, projectRoot, "th-hit"));
     expect(again?.text).toBe("S");
@@ -603,49 +592,35 @@ describe("a family/<key> lane's continuity summary send", () => {
       freshness: "fresh",
     }) as QuotaSnapshot;
 
-  it("a receipt from another account never bypasses this account's own list (cache miss)", async () => {
-    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
-    const lane = carrier(true);
-    const resolved = await resolveContinuitySummary({
-      ...inputs(lane.adapter, projectRoot, "th-foreign"),
-      credentialProfile: accountB,
-      processing: { processing: receiptFromA, processing_allow_paid: false },
-    });
-    expect(resolved?.text).toBe("S");
-    // b's own list places "high": never a's High, never a vendor default.
-    expect(lane.prepared).toEqual([
-      { model: "family/grok-4.7", effort: "high", allowPaid: false, profile: "b" },
-    ]);
-    expect(lane.sent).toEqual([
-      { model: "family/grok-4.7", native: "grok-4.7-medium", profile: "b" },
-    ]);
-  });
-
-  it("b's own member is judged by b's quota: spent → no send, the mechanical collapse stays", async () => {
-    const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
-    const lane = carrier(true);
-    const resolved = await resolveContinuitySummary({
-      ...inputs(lane.adapter, projectRoot, "th-spent"),
-      credentialProfile: accountB,
-      processing: { processing: receiptFromA, processing_allow_paid: false },
-      quotaSnapshots: () => [spentOnB(["grok-4.7-medium"])],
-    });
-    expect(resolved).toBeNull();
-    expect(lane.prepared).toHaveLength(1);
-    expect(lane.sent).toEqual([]);
-    // A window on a's member (High) does not judge b's Medium.
-    const other = carrier(true);
-    const ok = await resolveContinuitySummary({
-      ...inputs(other.adapter, projectRoot, "th-sibling"),
-      credentialProfile: accountB,
-      processing: { processing: receiptFromA, processing_allow_paid: false },
-      quotaSnapshots: () => [spentOnB(["grok-4.7-high"])],
-    });
-    expect(ok?.text).toBe("S");
-    expect(other.sent).toEqual([
-      { model: "family/grok-4.7", native: "grok-4.7-medium", profile: "b" },
-    ]);
-  });
+  it.each([
+    { name: "no quota source", spent: null, allowed: true },
+    { name: "spent own member", spent: "grok-4.7-medium", allowed: false },
+    { name: "spent previous member", spent: "grok-4.7-high", allowed: true },
+  ])(
+    "prepares the family on account b and checks its own member ($name)",
+    async ({ spent, allowed }) => {
+      const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
+      const lane = carrier(true);
+      const resolved = await resolveContinuitySummary({
+        ...inputs(lane.adapter, projectRoot, "th-foreign"),
+        credentialProfile: accountB,
+        processing: { processing: receiptFromA, processing_allow_paid: false },
+        ...(spent ? { quotaSnapshots: () => [spentOnB([spent])] } : {}),
+      });
+      expect(lane.prepared).toEqual([
+        { model: "family/grok-4.7", effort: "high", allowPaid: false, profile: "b" },
+      ]);
+      if (!allowed) {
+        expect(resolved).toBeNull();
+        expect(lane.sent).toEqual([]);
+        return;
+      }
+      expect(resolved?.text).toBe("S");
+      expect(lane.sent).toEqual([
+        { model: "family/grok-4.7", native: "grok-4.7-medium", profile: "b" },
+      ]);
+    },
+  );
 
   it("keys the default subject's member by the lane's declared route, never hiding its own limit (#121)", async () => {
     const projectRoot = reapMk(join(tmpdir(), "claudexor-family-summary-"));
@@ -713,14 +688,22 @@ describe("a family/<key> lane's continuity summary send", () => {
       controller.abort();
       return prepare(spec);
     };
+    const steps: string[] = [];
     const resolved = await resolveContinuitySummary({
       ...inputs(lane.adapter, projectRoot, "th-cancel"),
       signal: controller.signal,
+      processingAdmission: () => {
+        steps.push("admission");
+      },
+      physicalDispatchStarted: () => {
+        steps.push("dispatch");
+      },
     });
     expect(resolved).toBeNull();
     expect(signals).toHaveLength(1);
     expect(signals[0]?.aborted).toBe(true);
     expect(lane.sent).toEqual([]);
+    expect(steps).toEqual([]);
   });
 });
 

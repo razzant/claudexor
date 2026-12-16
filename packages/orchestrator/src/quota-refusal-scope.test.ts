@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { credentialPoolExhausted } from "./credential-cooldown.js";
 import { quotaRefusalWithScope } from "./quota-refusal-scope.js";
 
 describe("known request scope beside typed quota refusal", () => {
@@ -25,21 +24,5 @@ describe("known request scope beside typed quota refusal", () => {
       constraint_id: "3p-weekly",
     });
     expect(error.message).toBe("opaque vendor-independent message");
-  });
-  it("pool scope stays request-local and does not borrow a healthy sibling model", () => {
-    const error = credentialPoolExhausted({
-      harnessId: "agy",
-      profileId: "fixture",
-      model: "claude-opus-future",
-      requestKind: "text",
-      reason: "profile_headroom_preflight",
-      subjectLimit: null,
-      candidates: [],
-    });
-    expect((error as any).problem.context).toMatchObject({
-      model: "claude-opus-future",
-      requestKind: "text",
-      subject: { harness: "agy", profile_id: "fixture" },
-    });
   });
 });

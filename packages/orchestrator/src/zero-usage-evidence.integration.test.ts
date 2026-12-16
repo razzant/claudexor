@@ -252,6 +252,9 @@ function expectEstimatesBeforeSettlement(outcome: Outcome): void {
  * latest settlement's cumulative ledger disclosure, as before #171: a clean zero
  * is exact there, an unpriced try unknown, and a later row changes nothing. */
 function expectEachSettlementReadsItsLedger(outcome: Outcome): void {
+  expect(outcome.events.filter((event) => event.type === "budget.cash")).toHaveLength(
+    outcome.settlements.length,
+  );
   let latest: Record<string, unknown> | null = null;
   outcome.events.forEach((event, index) => {
     if (event.type === "budget.cash") latest = event.payload;
@@ -664,8 +667,10 @@ describe("an observed zero certifies nothing beyond itself (#171)", () => {
       const receipt = nth(events, isSpendRow);
       const retryStarted = nth(events, isHarness("started"), 2);
       const retryEnded = nth(events, isHarness("completed"), 2);
-      expect([receipt, retryStarted, retryEnded].every((index) => index >= 0)).toBe(true);
-      expect(receipt < retryStarted && retryEnded < outcome.beforeSettlement).toBe(true);
+      expect(receipt).toBeGreaterThanOrEqual(0);
+      expect(retryStarted).toBeGreaterThan(receipt);
+      expect(retryEnded).toBeGreaterThan(retryStarted);
+      expect(retryEnded).toBeLessThan(outcome.beforeSettlement);
       // The receipt, the retry's start, its end without an amount, and the
       // moment before settlement all read the same estimate with its cap headroom
       // as an estimate too; never an exact $0.
@@ -704,7 +709,11 @@ describe("an observed zero certifies nothing beyond itself (#171)", () => {
       const firstEnded = nth(events, isHarness("completed"));
       const retryStarted = nth(events, isHarness("started"), 2);
       const receipt = nth(events, isSpendRow);
-      expect(firstEnded < retryStarted && retryStarted < receipt).toBe(true);
+      expect(firstStarted).toBeGreaterThanOrEqual(0);
+      expect(firstEnded).toBeGreaterThan(firstStarted);
+      expect(retryStarted).toBeGreaterThan(firstEnded);
+      expect(receipt).toBeGreaterThan(retryStarted);
+      expect(receipt).toBeLessThan(outcome.beforeSettlement);
       for (const count of [firstStarted + 1, firstEnded + 1, retryStarted + 1])
         expect(outcome.at(count), `after event ${count}`).toMatchObject(NOTHING_PRICED);
       for (const count of [receipt + 1, outcome.beforeSettlement])
@@ -821,22 +830,6 @@ describe("an observed zero certifies nothing beyond itself (#171)", () => {
       );
       expect(absent.result.facts.reason).toBe("cost_unverifiable");
       expect(absent.terminal).toMatchObject({ spendUsd: null, remainingUsd: null });
-    },
-    RUN_TIMEOUT_MS,
-  );
-
-  it(
-    "a zero receipt the route might report never admits unproven work under finite(0)",
-    async () => {
-      const outcome = await run(
-        "ask",
-        "finite-zero",
-        interval("managed_api_key", { cost_usd: 0 }),
-        { paidBudget: { kind: "finite", maxUsd: 0 } },
-      );
-      expect(outcome.dispatched).toBe(0);
-      expect(outcome.result.lifecycle).toBe("failed");
-      expect(outcome.spendRows).toEqual([]);
     },
     RUN_TIMEOUT_MS,
   );

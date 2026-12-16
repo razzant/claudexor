@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { getDefaultHighWaterMark } from "node:stream";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { reviewUsageCostSettlement } from "@claudexor/budget";
 import {
   credentialProfileUnpinned,
@@ -28,6 +28,7 @@ import {
   ConvergencePredicate,
   type HarnessEvent,
   HarnessManifest,
+  HarnessModel,
   ReviewFinding,
   RunEventType,
   strictifyForStructuredOutput,
@@ -50,6 +51,7 @@ import {
   reviewCandidate,
 } from "./reviewEngine.js";
 import { SEALED_REVIEW_OUTPUT_SCHEMA } from "./reviewPrompt.js";
+import { createCursorAdapter } from "../../harness-cursor/src/index.js";
 import {
   acceptedModelArgument,
   buildRouteProof,
@@ -91,7 +93,11 @@ function readerManifest(id: string) {
   });
 }
 
-function makeReviewer(id: string, family: ProviderFamily, findings: unknown[]): ReviewerSpec {
+function makeReviewer(
+  id: string,
+  family: ProviderFamily,
+  output: unknown[] | HarnessAdapter["run"],
+): ReviewerSpec {
   const adapter: HarnessAdapter = {
     id,
     async discover() {
@@ -106,47 +112,42 @@ function makeReviewer(id: string, family: ProviderFamily, findings: unknown[]): 
     async doctor() {
       return ConformanceReport.parse({ harness_id: id, status: "ok", enabled_intents: ["review"] });
     },
-    async *run(spec) {
-      const ts = new Date().toISOString();
-      yield { type: "started", session_id: spec.session_id, ts, observed_model: `${id}-model` };
-      yield {
-        type: "message",
-        session_id: spec.session_id,
-        ts,
-        text: "```json\n" + JSON.stringify(findings) + "\n```",
-      };
-      yield { type: "completed", session_id: spec.session_id, ts };
-    },
+    run:
+      typeof output === "function"
+        ? output
+        : async function* (spec) {
+            const ts = new Date().toISOString();
+            yield {
+              type: "started",
+              session_id: spec.session_id,
+              ts,
+              observed_model: `${id}-model`,
+            };
+            yield {
+              type: "message",
+              session_id: spec.session_id,
+              ts,
+              text: "```json\n" + JSON.stringify(output) + "\n```",
+            };
+            yield { type: "completed", session_id: spec.session_id, ts };
+          },
   };
   return { adapter, providerFamily: family };
 }
 
-function makeWorkspaceProbeReviewer(id: string, probe: (cwd: string) => void): ReviewerSpec {
-  const adapter: HarnessAdapter = {
-    id,
-    async discover() {
-      return HarnessManifest.parse({
-        id,
-        display_name: id,
-        kind: "local_cli",
-        provider_family: "openai",
-        capabilities: { review: true, read_files: true, structured_output: true },
-      });
-    },
-    async doctor() {
-      return ConformanceReport.parse({
-        harness_id: id,
-        status: "ok",
-        enabled_intents: ["review"],
-      });
-    },
-    async *run(spec) {
-      probe(spec.cwd);
-      const ts = new Date().toISOString();
-      yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-    },
-  };
-  return { adapter, providerFamily: "openai" };
+function makeWorkspaceProbeReviewer(
+  id: string,
+  probe: (cwd: string, prompt: string) => void,
+): ReviewerSpec {
+  return makeReviewer(id, "openai", async function* (spec) {
+    probe(spec.cwd, spec.prompt);
+    yield {
+      type: "message",
+      session_id: spec.session_id,
+      ts: new Date().toISOString(),
+      text: "[]\n",
+    };
+  });
 }
 
 function makeReviewWorkspace(prefix = "claudexor-review-candidate-"): {
@@ -185,14 +186,17 @@ function gitAddFixture(cwd: string, paths: string[]): void {
 
 describe("reviewer progress event schema contract", () => {
   it("keeps every reviewer progress event type accepted by RunEventType", () => {
-    const reviewerEventTypes: ReviewerProgressEvent["type"][] = [
+    const reviewerEventTypes = [
       "reviewer.started",
       "reviewer.first_event",
       "reviewer.auth_switched",
       "reviewer.completed",
       "reviewer.timed_out",
       "reviewer.failed",
-    ];
+    ] as const;
+    expectTypeOf<ReviewerProgressEvent["type"]>().toEqualTypeOf<
+      (typeof reviewerEventTypes)[number]
+    >();
 
     for (const type of reviewerEventTypes) {
       expect(RunEventType.options).toContain(type);
@@ -201,7 +205,7 @@ describe("reviewer progress event schema contract", () => {
 });
 
 describe("reviewer env: explicit Playwright value in the caller patch wins over the automatic cache (#449 item 10)", () => {
-  it("keeps an explicit 0 from the caller env, and otherwise never injects 0 (both directions)", async () => {
+  it("uses the caller's explicit 0 or inherits the configured cache path", async () => {
     const seen: Array<Record<string, string>> = [];
     const probe = () => {
       const reviewer = makeReviewer("env-probe", "anthropic", []);
@@ -213,24 +217,30 @@ describe("reviewer env: explicit Playwright value in the caller patch wins over 
       return reviewer;
     };
     const workspace = makeReviewWorkspace();
-    await reviewCandidate({
-      candidateLabel: "explicit",
-      diff: "diff --git a/a b/a\n",
-      ...workspace,
-      reviewers: [probe()],
-      env: { PLAYWRIGHT_BROWSERS_PATH: "0" },
-    });
-    await reviewCandidate({
-      candidateLabel: "automatic",
-      diff: "diff --git a/a b/a\n",
-      ...workspace,
-      reviewers: [probe()],
-    });
+    const cache = reapMk(join(tmpdir(), "review-browser-cache-"));
+    vi.stubEnv("PLAYWRIGHT_BROWSERS_PATH", cache);
+    try {
+      await reviewCandidate({
+        candidateLabel: "explicit",
+        diff: "diff --git a/a b/a\n",
+        ...workspace,
+        reviewers: [probe()],
+        env: { PLAYWRIGHT_BROWSERS_PATH: "0" },
+      });
+      await reviewCandidate({
+        candidateLabel: "automatic",
+        diff: "diff --git a/a b/a\n",
+        ...workspace,
+        reviewers: [probe()],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
     expect(seen).toHaveLength(2);
     const [explicit, automatic] = seen as [Record<string, string>, Record<string, string>];
     expect(explicit["PLAYWRIGHT_BROWSERS_PATH"]).toBe("0");
     expect(explicit["CLAUDEXOR_HOME_SCOPED"]).toBe("1");
-    expect(automatic["PLAYWRIGHT_BROWSERS_PATH"]).not.toBe("0");
+    expect(automatic["PLAYWRIGHT_BROWSERS_PATH"]).toBe(cache);
     expect(automatic["CLAUDEXOR_HOME_SCOPED"]).toBe("1");
   });
 });
@@ -954,29 +964,39 @@ describe("gates", () => {
     expect(failed.stdout_tail).toBe("out");
     expect(failed.stderr_tail).toBe("err");
     expect(failed.output_truncated).toBe(false);
-    expect(
-      gatesPassed([
-        await runGate(
-          { id: "a", program: process.execPath, args: ["-e", "process.exit(0)"] },
-          { cwd },
-        ),
-      ]),
-    ).toBe(true);
+    expect(passed.exit_code).toBe(0);
+    expect(failed.exit_code).toBe(3);
+    expect(gatesPassed([passed])).toBe(true);
+    expect(gatesPassed([passed, failed])).toBe(false);
   });
 
-  it("marks gate output truncated only when the stored redacted tail is sliced", async () => {
+  it("trims trailing whitespace before retaining the last 12,000 characters of failed output", async () => {
     const cwd = reapMk(join(tmpdir(), "claudexor-gate-trim-"));
     const failed = await runGate(
       {
         id: "trimmed",
         program: process.execPath,
-        args: ["-e", "process.stdout.write('kept' + ' '.repeat(13000)); process.exit(3)"],
+        args: ["-e", "process.stdout.write('kept' + ' '.repeat(13000)); process.exitCode = 3"],
       },
       { cwd },
     );
     expect(failed.status).toBe("failed");
     expect(failed.stdout_tail).toBe("kept");
     expect(failed.output_truncated).toBe(false);
+
+    const long = await runGate(
+      {
+        id: "long",
+        program: process.execPath,
+        args: [
+          "-e",
+          "process.stdout.write('prefix' + 'x'.repeat(11996) + 'tail'); process.exitCode = 3",
+        ],
+      },
+      { cwd },
+    );
+    expect(long).toMatchObject({ status: "failed", exit_code: 3, output_truncated: true });
+    expect(long.stdout_tail).toBe("x".repeat(11996) + "tail");
   });
 
   it("runs a gate with its fixed env entries on top of the caller's env", async () => {
@@ -985,7 +1005,7 @@ describe("gates", () => {
       "process.exit(process.env.CX_GATE_FIXED === '1' && process.env.CX_GATE_CALLER === 'kept' ? 0 : 4)";
     const gate = await runGate(
       { id: "env", program: process.execPath, args: ["-e", check], env: { CX_GATE_FIXED: "1" } },
-      { cwd, env: { CX_GATE_CALLER: "kept" } },
+      { cwd, env: { CX_GATE_CALLER: "kept", CX_GATE_FIXED: "caller" } },
     );
     expect(gate).toMatchObject({ status: "passed", exit_code: 0 });
   });
@@ -1015,93 +1035,69 @@ describe("gates", () => {
 
   it("requires an exact external grant for versioned project commands", async () => {
     const cwd = reapMk(join(tmpdir(), "claudexor-gate-trust-"));
-    writeFileSync(join(cwd, "gate.js"), "require('node:fs').writeFileSync('ran.txt', 'yes')\n");
+    const script = "require('node:fs').writeFileSync('ran.txt', 'yes')\n";
+    const marker = join(cwd, "ran.txt");
+    writeFileSync(join(cwd, "gate.js"), script);
     const invocation = { program: process.execPath, args: ["gate.js"], envAllowlist: [] };
     const context = { projectRoot: cwd, accessProfile: "workspace_write" as const };
-    const ungranted = await runGate(
-      { id: "ungranted", ...invocation, trustRequired: true, ...context },
-      { cwd },
-    );
-    expect(ungranted.status).toBe("failed");
-    expect(existsSync(join(cwd, "ran.txt"))).toBe(false);
+    const gate = { ...invocation, trustRequired: true, ...context };
+    const ungranted = await runGate({ id: "ungranted", ...gate }, { cwd });
+    expect(ungranted).toMatchObject({
+      status: "failed",
+      exit_code: null,
+      stderr_tail: expect.stringContaining("no external trust grant"),
+    });
+    expect(existsSync(marker)).toBe(false);
 
-    const grant = buildTestCommandGrant(invocation, cwd, context.accessProfile);
-    const trusted = await runGate(
-      {
-        id: "trusted",
-        ...invocation,
-        trustRequired: true,
-        trustGrant: grant,
-        ...context,
-      },
-      { cwd },
-    );
-    expect(trusted.status).toBe("passed");
-    expect(readFileSync(join(cwd, "ran.txt"), "utf8")).toBe("yes");
+    const trusted = {
+      ...gate,
+      trustGrant: buildTestCommandGrant(invocation, cwd, context.accessProfile),
+    };
+    expect(await runGate({ id: "trusted", ...trusted }, { cwd })).toMatchObject({
+      status: "passed",
+      exit_code: 0,
+    });
+    expect(readFileSync(marker, "utf8")).toBe("yes");
+    rmSync(marker);
 
     const verifyCwd = reapMk(join(tmpdir(), "claudexor-gate-verify-tree-"));
-    writeFileSync(
-      join(verifyCwd, "gate.js"),
-      "require('node:fs').writeFileSync('ran.txt', 'yes')\n",
-    );
-    const relocated = await runGate(
-      {
-        id: "relocated-fresh-tree",
-        ...invocation,
-        trustRequired: true,
-        trustGrant: grant,
-        ...context,
-      },
-      { cwd: verifyCwd },
-    );
-    expect(relocated.status).toBe("passed");
+    writeFileSync(join(verifyCwd, "gate.js"), script);
+    expect(
+      await runGate({ id: "relocated-fresh-tree", ...trusted }, { cwd: verifyCwd }),
+    ).toMatchObject({ status: "passed", exit_code: 0 });
     expect(readFileSync(join(verifyCwd, "ran.txt"), "utf8")).toBe("yes");
 
-    rmSync(join(cwd, "ran.txt"));
+    // The same executable and script would still succeed with an extra argument.
     const changedArg = await runGate(
-      {
-        id: "changed",
-        ...invocation,
-        args: ["other.js"],
-        trustRequired: true,
-        trustGrant: grant,
-        ...context,
-      },
+      { id: "changed", ...trusted, args: ["gate.js", "extra"] },
       { cwd },
     );
-    expect(changedArg.status).toBe("failed");
-    expect(existsSync(join(cwd, "ran.txt"))).toBe(false);
+    const wrongContext = {
+      status: "failed",
+      exit_code: null,
+      stderr_tail: expect.stringContaining("does not match its current context"),
+    };
+    expect(changedArg).toMatchObject(wrongContext);
+    expect(existsSync(marker)).toBe(false);
 
     mkdirSync(join(cwd, ".claudexor"), { recursive: true });
     writeFileSync(
       join(cwd, ".claudexor", "config.yaml"),
       "version: 1\ncontext:\n  include: [src/**]\n",
     );
-    const changedConfig = await runGate(
-      {
-        id: "changed-config",
-        ...invocation,
-        trustRequired: true,
-        trustGrant: grant,
-        ...context,
-      },
-      { cwd },
+    expect(await runGate({ id: "changed-config", ...trusted }, { cwd })).toMatchObject(
+      wrongContext,
     );
-    expect(changedConfig.status).toBe("failed");
+    expect(existsSync(marker)).toBe(false);
     rmSync(join(cwd, ".claudexor"), { recursive: true });
 
-    writeFileSync(join(cwd, "gate.js"), "process.exit(0)\n");
-    const changedScript = await runGate(
-      {
-        id: "changed-script",
-        ...invocation,
-        trustRequired: true,
-        trustGrant: grant,
-        ...context,
-      },
-      { cwd },
-    );
-    expect(changedScript.status).toBe("failed");
+    writeFileSync(join(cwd, "gate.js"), script + "// revised\n");
+    expect(await runGate({ id: "changed-script", ...trusted }, { cwd })).toMatchObject({
+      status: "failed",
+      exit_code: null,
+      stderr_tail: expect.stringContaining("script changed since it was granted"),
+    });
+    expect(existsSync(marker)).toBe(false);
   });
 
   it("revokes a package-manager command when package.json changes", async () => {
@@ -1122,12 +1118,19 @@ describe("gates", () => {
       projectRoot: cwd,
       accessProfile: "workspace_write" as const,
     };
-    expect((await runGate(spec, { cwd })).status).toBe("passed");
+    expect(await runGate(spec, { cwd })).toMatchObject({ status: "passed", exit_code: 0 });
     writeFileSync(
       join(cwd, "package.json"),
-      JSON.stringify({ scripts: { test: 'node -e "process.exit(1)"' } }),
+      JSON.stringify({
+        scripts: { test: `node -e "require('node:fs').writeFileSync('changed.txt','ran')"` },
+      }),
     );
-    expect((await runGate(spec, { cwd })).status).toBe("failed");
+    expect(await runGate(spec, { cwd })).toMatchObject({
+      status: "failed",
+      exit_code: null,
+      stderr_tail: expect.stringContaining("script changed since it was granted"),
+    });
+    expect(existsSync(join(cwd, "changed.txt"))).toBe(false);
   });
 });
 
@@ -1193,7 +1196,10 @@ describe("route proof", () => {
         { model_id: "m", evidence_source: "stream_event" },
       ),
     ];
-    expect(classifyDiversity(proofs).every((p) => p.status === "same_model_fallback")).toBe(true);
+    expect(classifyDiversity(proofs).map((p) => p.status)).toEqual([
+      "same_model_fallback",
+      "same_model_fallback",
+    ]);
   });
   it("classifyDiversity keeps repeated same-family model samples verified", () => {
     const proofs = [
@@ -1318,13 +1324,6 @@ describe("findings", () => {
     const deduped = dedupeFindings(parsed);
     expect(deduped.length).toBe(1);
     expect(deduped[0]?.severity).toBe("BLOCK");
-  });
-
-  it("parses a standalone bare json line before later reviewer prose", () => {
-    const parsed = parseFindingsDetailed("[]\nreview notes after the JSON block []", {
-      harness_id: "r",
-    });
-    expect(parsed).toEqual({ findings: [], malformed: 0 });
   });
 
   it("extracts a final pretty bare JSON array without suffix rejoining every log line", () => {
@@ -1638,98 +1637,53 @@ describe("reviewEngine", () => {
     expect(res.healthyProviders.sort()).toEqual(["anthropic", "openai"]);
     expect(res.crossFamilyVerified).toBe(true);
     expect(res.distinctProviders.sort()).toEqual(["anthropic", "openai"]);
-    expect(res.findings.length).toBe(2);
-    expect(res.routeProofs.every((p) => p.status === "verified")).toBe(true);
+    expect(res.findings.map((f) => [f.reviewer.harness_id, f.severity, f.claim])).toEqual([
+      ["rev-openai", "FIX_FIRST", "bug A"],
+      ["rev-anthropic", "WARN", "nit B"],
+    ]);
+    expect(res.routeProofs.map((p) => p.status)).toEqual(["verified", "verified"]);
   });
 
-  it("separates native reviewer valuation from API-key cash", async () => {
-    const costReviewer = (
-      id: string,
-      family: ProviderFamily,
-      route: "vendor_native" | "managed_api_key",
-      cost: number,
-    ): ReviewerSpec => ({
-      providerFamily: family,
-      adapter: {
-        id,
-        async discover() {
-          return readerManifest(id);
-        },
-        async doctor() {
-          throw new Error("not used");
-        },
-        async *run(spec) {
-          const ts = new Date().toISOString();
-          yield {
-            type: "started" as const,
-            session_id: spec.session_id,
-            ts,
-            observed_model: `${id}-model`,
-            credential_route: route,
-          };
-          yield {
-            type: "usage" as const,
-            session_id: spec.session_id,
-            ts,
-            credential_route: route,
-            usage: { cost_usd: cost, estimated: false },
-          };
-          yield {
-            type: "message" as const,
-            session_id: spec.session_id,
-            ts,
-            credential_route: route,
-            text: "```json\n[]\n```",
-          };
-          yield { type: "completed" as const, session_id: spec.session_id, ts };
-        },
-      },
-    });
-    const result = await reviewCandidate({
-      candidateLabel: "Candidate",
-      diff: "diff --git a/a b/a\n",
-      ...makeReviewWorkspace(),
-      reviewers: [
-        {
-          ...costReviewer("native", "anthropic", "vendor_native", 0.75),
-          adapter: {
-            ...costReviewer("native", "anthropic", "vendor_native", 0.75).adapter,
-            async *run(spec) {
-              const ts = new Date().toISOString();
-              yield {
-                type: "started" as const,
-                session_id: spec.session_id,
-                ts,
-                observed_model: "native-model",
-                credential_route: "vendor_native" as const,
-              };
-              yield {
-                type: "usage" as const,
-                session_id: spec.session_id,
-                ts,
-                credential_route: "vendor_native" as const,
-                usage: { cost_usd: 0.75, estimated: true },
-              };
-              yield {
-                type: "message" as const,
-                session_id: spec.session_id,
-                ts,
-                credential_route: "vendor_native" as const,
-                text: "```json\n[]\n```",
-              };
-            },
-          },
-        },
-        costReviewer("api", "openai", "managed_api_key", 0.25),
-      ],
-    });
-    expect(result.reviewSpendUsd).toBe(1);
-    expect(result.reviewCashUsd).toBe(0.25);
-    expect(result.reviewCashKnowledge).toBe("exact");
-    expect(result.reviewValuationUsd).toBe(0.75);
-    expect(result.reviewValuationKnowledge).toBe("estimated");
-    expect(result.reviewUnknownUsd).toBe(0);
-  });
+  it.each([
+    { valuation: 0.75, cash: 0.25, total: 1 },
+    { valuation: 0, cash: 0, total: 0 },
+  ])(
+    "separates estimated native valuation from exact API cash at a total of $total",
+    async ({ valuation, cash, total }) => {
+      const costReviewer = (
+        id: string,
+        family: ProviderFamily,
+        route: "vendor_native" | "managed_api_key",
+        cost: number,
+        estimated: boolean,
+      ) => {
+        return makeReviewer(id, family, async function* (spec) {
+          const common = { session_id: spec.session_id, ts: new Date().toISOString() };
+          const send = { ...common, credential_route: route };
+          yield { ...send, type: "started", observed_model: `${id}-model` };
+          yield { ...send, type: "usage", usage: { cost_usd: cost, estimated } };
+          yield { ...send, type: "message", text: "```json\n[]\n```" };
+          if (route === "managed_api_key") yield { ...common, type: "completed" };
+        });
+      };
+      const result = await reviewCandidate({
+        candidateLabel: "Candidate",
+        diff: "diff --git a/a b/a\n",
+        ...makeReviewWorkspace(),
+        reviewers: [
+          costReviewer("native", "anthropic", "vendor_native", valuation, true),
+          costReviewer("api", "openai", "managed_api_key", cash, false),
+        ],
+      });
+      expect(result.reviewSpendUsd).toBe(total);
+      expect(result.reviewCashUsd).toBe(cash);
+      expect(result.reviewCashKnowledge).toBe("exact");
+      expect(result.reviewValuationUsd).toBe(valuation);
+      expect(result.reviewValuationKnowledge).toBe("estimated");
+      expect(result.reviewUnknownUsd).toBe(0);
+      expect(result.reviewObservedAmounts).toEqual({ cash: true, valuation: true, unknown: false });
+    },
+  );
 
   it("keeps proven native zero cash exact without usage and paid or undisclosed routes unknown", async () => {
     const noUsageReviewer = (
@@ -1777,6 +1731,7 @@ describe("reviewEngine", () => {
       reviewCashUsd: 0,
       reviewCashKnowledge: "exact",
       reviewValuationKnowledge: "unknown",
+      reviewObservedAmounts: { cash: false, valuation: false, unknown: false },
     });
     await expect(run(noUsageReviewer("api-missing", "managed_api_key"))).resolves.toMatchObject({
       reviewCashUsd: 0,
@@ -1810,30 +1765,40 @@ describe("reviewEngine", () => {
     });
 
     // #171: a reported zero survives the reviewer's later failure as evidence.
-    const zeroThenThrow = noUsageReviewer("native-zero-then-throw", "vendor_native");
-    zeroThenThrow.adapter.run = async function* (spec) {
-      const common = {
-        session_id: spec.session_id,
-        ts: new Date().toISOString(),
-        credential_route: "vendor_native" as const,
+    for (const estimated of [true, false]) {
+      const zeroThenThrow = noUsageReviewer("native-zero-then-throw", "vendor_native");
+      zeroThenThrow.adapter.run = async function* (spec) {
+        const common = {
+          session_id: spec.session_id,
+          ts: new Date().toISOString(),
+          credential_route: "vendor_native" as const,
+        };
+        yield { ...common, type: "started" as const };
+        yield { ...common, type: "usage" as const, usage: { cost_usd: 0, estimated } };
+        throw new Error("native reviewer crashed after its usage");
       };
-      yield { ...common, type: "started" as const };
-      yield { ...common, type: "usage" as const, usage: { cost_usd: 0, estimated: true } };
-      throw new Error("native reviewer crashed after its usage");
-    };
-    await expect(run(zeroThenThrow)).resolves.toMatchObject({
-      reviewCashKnowledge: "exact",
-      reviewValuationUsd: 0,
-      reviewValuationKnowledge: "estimated",
-      reviewSpendEstimated: true,
-      reviewObservedAmounts: { cash: false, valuation: true, unknown: false },
-    });
+      await expect(run(zeroThenThrow)).resolves.toMatchObject({
+        healthyProviders: [],
+        findings: [
+          {
+            severity: "INSUFFICIENT_EVIDENCE",
+            claim: expect.stringContaining("native reviewer crashed after its usage"),
+          },
+        ],
+        reviewCashKnowledge: "exact",
+        reviewValuationUsd: 0,
+        reviewValuationKnowledge: estimated ? "estimated" : "exact",
+        reviewSpendEstimated: estimated,
+        reviewObservedAmounts: { cash: false, valuation: true, unknown: false },
+      });
+    }
   });
 
   it.each([
     [
       "an exact panel zero",
       { cost_usd: 0 },
+      true,
       {
         knowledge: "exact",
         cashKnowledge: "exact",
@@ -1846,6 +1811,7 @@ describe("reviewEngine", () => {
     [
       "an estimated panel zero",
       { cost_usd: 0, estimated: true },
+      true,
       {
         knowledge: "estimated",
         cashKnowledge: "estimated",
@@ -1858,6 +1824,7 @@ describe("reviewEngine", () => {
     [
       "a panel with no reported amount",
       { input_tokens: 1 },
+      false,
       {
         knowledge: "unknown",
         cashKnowledge: "unknown",
@@ -1865,49 +1832,54 @@ describe("reviewEngine", () => {
         cashUsd: 0,
       },
     ],
-  ])("settles %s through the engine's own summary (#171)", async (_label, usage, expected) => {
-    const reviewerWith = (
-      id: string,
-      family: ProviderFamily,
-      route: "vendor_native" | "managed_api_key",
-    ): ReviewerSpec => {
-      const reviewer = makeReviewer(id, family, []);
-      reviewer.adapter.run = async function* (spec) {
-        const common = {
-          session_id: spec.session_id,
-          ts: new Date().toISOString(),
-          credential_route: route,
-        };
-        yield { ...common, type: "started" as const };
-        yield { ...common, type: "usage" as const, usage };
-        yield { ...common, type: "message" as const, text: "```json\n[]\n```" };
-        yield { ...common, type: "completed" as const };
-      };
-      return reviewer;
-    };
-    const result = await reviewCandidate({
-      candidateLabel: "Candidate",
-      diff: "diff --git a/a b/a\n",
-      ...makeReviewWorkspace(),
-      reviewers: [
-        reviewerWith("api", "openai", "managed_api_key"),
-        reviewerWith("native", "anthropic", "vendor_native"),
-      ],
-    });
-    const { provenance: _provenance, ...settlement } = reviewUsageCostSettlement(
-      result.reviewCashUsd,
-      result.reviewValuationUsd,
-      {
-        cash: result.reviewCashKnowledge,
-        allowanceDebitUnobserved: result.reviewAllowanceDebitUnobserved,
-        valuation: result.reviewValuationKnowledge,
-        observedAmounts: result.reviewObservedAmounts,
-      },
-      ["review:panel"],
-      result.reviewUnknownUsd,
-    );
-    expect(settlement).toEqual(expected);
-  });
+  ])(
+    "settles %s through the engine's own summary (#171)",
+    async (_label, usage, reported, expected) => {
+      const reviewerWith = (
+        id: string,
+        family: ProviderFamily,
+        route: "vendor_native" | "managed_api_key",
+      ) =>
+        makeReviewer(id, family, async function* (spec) {
+          const common = {
+            session_id: spec.session_id,
+            ts: new Date().toISOString(),
+            credential_route: route,
+          };
+          yield { ...common, type: "started" as const };
+          yield { ...common, type: "usage" as const, usage };
+          yield { ...common, type: "message" as const, text: "```json\n[]\n```" };
+          yield { ...common, type: "completed" as const };
+        });
+      const result = await reviewCandidate({
+        candidateLabel: "Candidate",
+        diff: "diff --git a/a b/a\n",
+        ...makeReviewWorkspace(),
+        reviewers: [
+          reviewerWith("api", "openai", "managed_api_key"),
+          reviewerWith("native", "anthropic", "vendor_native"),
+        ],
+      });
+      expect(result.reviewObservedAmounts).toEqual({
+        cash: reported,
+        valuation: reported,
+        unknown: false,
+      });
+      const { provenance: _provenance, ...settlement } = reviewUsageCostSettlement(
+        result.reviewCashUsd,
+        result.reviewValuationUsd,
+        {
+          cash: result.reviewCashKnowledge,
+          allowanceDebitUnobserved: result.reviewAllowanceDebitUnobserved,
+          valuation: result.reviewValuationKnowledge,
+          observedAmounts: result.reviewObservedAmounts,
+        },
+        ["review:panel"],
+        result.reviewUnknownUsd,
+      );
+      expect(settlement).toEqual(expected);
+    },
+  );
 
   it("classifies each reviewer retry usage by that try's credential route", async () => {
     let invocation = 0;
@@ -2059,43 +2031,31 @@ describe("reviewEngine", () => {
   });
 
   it("records malformed reviewer output as insufficient evidence", async () => {
-    const adapter: HarnessAdapter = {
-      id: "bad-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "bad-reviewer",
-          display_name: "bad",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "bad-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield {
-          type: "message",
-          session_id: spec.session_id,
-          ts,
-          text: "not json",
-          observed_model: "bad-model",
-        };
-      },
-    };
+    const reviewer = makeReviewer("bad-reviewer", "openai", async function* (spec) {
+      const ts = new Date().toISOString();
+      yield {
+        type: "message",
+        session_id: spec.session_id,
+        ts,
+        text: "not json",
+        observed_model: "bad-model",
+      };
+    });
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
       diff: "diff --git a a",
       ...makeReviewWorkspace(),
-      reviewers: [{ adapter, providerFamily: "openai" }],
+      reviewers: [reviewer],
     });
-    expect(res.findings[0]?.severity).toBe("INSUFFICIENT_EVIDENCE");
-    expect(res.findings[0]?.status).toBe("insufficient_evidence");
+    expect(res.healthyProviders).toEqual([]);
+    expect(res.findings).toMatchObject([
+      {
+        severity: "INSUFFICIENT_EVIDENCE",
+        status: "insufficient_evidence",
+        claim: expect.stringContaining("no parseable JSON findings"),
+        reviewer: { harness_id: "bad-reviewer", observed_model: "bad-model" },
+      },
+    ]);
   });
 
   it("keeps valid findings from mixed malformed reviewer output but marks the reviewer unhealthy", async () => {
@@ -2117,53 +2077,46 @@ describe("reviewEngine", () => {
       ],
     });
 
-    expect(res.findings.some((f) => f.claim === "valid finding survives")).toBe(true);
-    expect(res.findings.some((f) => f.severity === "INSUFFICIENT_EVIDENCE")).toBe(true);
+    expect(res.findings).toMatchObject([
+      {
+        severity: "BLOCK",
+        claim: "valid finding survives",
+        evidence: { files: [{ path: "x.ts", lines: "1" }] },
+        reviewer: { harness_id: "mixed-reviewer" },
+      },
+      {
+        severity: "INSUFFICIENT_EVIDENCE",
+        claim: expect.stringContaining("1 malformed finding item"),
+        reviewer: { harness_id: "mixed-reviewer" },
+      },
+    ]);
     expect(res.healthyProviders).toEqual(["anthropic"]);
     expect(res.crossFamilyHealthy).toBe(false);
     expect(res.crossFamilyVerified).toBe(false);
   });
 
   it("treats a bare empty findings array as parseable clean output", async () => {
-    const adapter: HarnessAdapter = {
-      id: "empty-json-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "empty-json-reviewer",
-          display_name: "empty",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "empty-json-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: spec.session_id, ts, observed_model: "empty-model" };
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]" };
-        yield {
-          type: "message",
-          session_id: spec.session_id,
-          ts,
-          text: "post-review summary with another [] token",
-        };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
+    const reviewer = makeReviewer("empty-json-reviewer", "openai", async function* (spec) {
+      const ts = new Date().toISOString();
+      yield { type: "started", session_id: spec.session_id, ts, observed_model: "empty-model" };
+      yield { type: "message", session_id: spec.session_id, ts, text: "[]" };
+      yield {
+        type: "message",
+        session_id: spec.session_id,
+        ts,
+        text: "post-review summary with another [] token",
+      };
+      yield { type: "completed", session_id: spec.session_id, ts };
+    });
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
       diff: "diff --git a a",
       ...makeReviewWorkspace(),
-      reviewers: [{ adapter, providerFamily: "openai" }],
+      reviewers: [reviewer],
     });
     expect(res.findings).toEqual([]);
     expect(res.routeProofs[0]?.status).toBe("verified");
+    expect(res.healthyProviders).toEqual(["openai"]);
   });
 
   it("redacts reviewer failures before writing findings or parse-error artifacts", async () => {
@@ -2764,58 +2717,41 @@ describe("reviewEngine", () => {
 
   it("does not carry route proof from a failed transient reviewer try into the successful retry", async () => {
     let calls = 0;
-    const adapter: HarnessAdapter = {
-      id: "transient-unobserved-retry",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "transient-unobserved-retry",
-          display_name: "transient",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "transient-unobserved-retry",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        calls += 1;
-        const ts = new Date().toISOString();
-        if (calls === 1) {
-          yield {
-            type: "started",
-            session_id: spec.session_id,
-            ts,
-            observed_model: "failed-try-model",
-          };
-          yield {
-            type: "error",
-            session_id: spec.session_id,
-            ts,
-            error: "stream disconnected",
-            transient: { kind: "stream_disconnect", retry_delay_ms: 0 },
-          };
-          yield { type: "completed", session_id: spec.session_id, ts };
-          return;
-        }
-        yield { type: "message", session_id: spec.session_id, ts, text: "```json\n[]\n```" };
+    const reviewer = makeReviewer("transient-unobserved-retry", "openai", async function* (spec) {
+      calls += 1;
+      const ts = new Date().toISOString();
+      if (calls === 1) {
+        yield {
+          type: "started",
+          session_id: spec.session_id,
+          ts,
+          observed_model: "failed-try-model",
+        };
+        yield {
+          type: "error",
+          session_id: spec.session_id,
+          ts,
+          error: "stream disconnected",
+          transient: { kind: "stream_disconnect", retry_delay_ms: 0 },
+        };
         yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
+        return;
+      }
+      yield { type: "message", session_id: spec.session_id, ts, text: "```json\n[]\n```" };
+      yield { type: "completed", session_id: spec.session_id, ts };
+    });
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
       diff: "diff --git a a",
       ...makeReviewWorkspace(),
-      reviewers: [{ adapter, providerFamily: "openai" }],
+      reviewers: [reviewer],
       transientRetryPolicy: { maxRetries: 2, initialDelayMs: 0, maxDelayMs: 0 },
     });
     expect(calls).toBe(2);
     expect(res.routeProofs[0]?.status).toBe("unverified");
     expect(res.routeProofs[0]?.observed.model_id).toBeNull();
+    expect(res.findings).toEqual([]);
+    expect(res.healthyProviders).toEqual(["openai"]);
   });
 
   it("uses file-backed patch evidence instead of embedding the full diff prompt", async () => {
@@ -2831,6 +2767,10 @@ describe("reviewEngine", () => {
     writeFileSync(join(evidenceDir, "DIFF.patch"), "placeholder\n");
     writeFileSync(join(evidenceDir, "TESTS.txt"), "pnpm test\n");
     writeFileSync(join(evidenceDir, "DECIDED_TRADEOFFS.md"), "do not rerun full gates\n");
+    const diff = Array.from({ length: 85 }, (_, i) => {
+      const file = `file-${String(i).padStart(2, "0")}.txt`;
+      return `diff --git a/${file} b/${file}\n@@ -1 +1 @@\n-old\n${i === 0 ? secretDiffLine : "+new"}`;
+    }).join("\n");
     const adapter: HarnessAdapter = {
       id: "file-backed-reviewer",
       async discover() {
@@ -2864,7 +2804,7 @@ describe("reviewEngine", () => {
     };
     await reviewCandidate({
       candidateLabel: "Candidate A",
-      diff: ["diff --git a/a.ts b/a.ts", "@@ -1 +1 @@", secretDiffLine].join("\n"),
+      diff,
       evidenceDir,
       artifactsDir,
       cwd: candidateRoot,
@@ -2892,6 +2832,9 @@ describe("reviewEngine", () => {
     expect(readFileSync(join(artifactsDir, "evidence", "metadata.json"), "utf8")).toContain(
       candidateRoot,
     );
+    const summary = readFileSync(join(artifactsDir, "evidence", "DIFF_SUMMARY.md"), "utf8");
+    expect(summary).toContain("- Files: 85");
+    expect(summary).toContain("- ... 5 more file(s) omitted");
     const metadata = readFileSync(
       join(artifactsDir, "01-file-backed-reviewer", "metadata.json"),
       "utf8",
@@ -2909,11 +2852,13 @@ describe("reviewEngine", () => {
       ),
     ).toContain("file-backed-model");
     expect(
-      readFileSync(
-        join(artifactsDir, "01-file-backed-reviewer", "parsed-json-blocks.json"),
-        "utf8",
+      JSON.parse(
+        readFileSync(
+          join(artifactsDir, "01-file-backed-reviewer", "parsed-json-blocks.json"),
+          "utf8",
+        ),
       ),
-    ).toContain("[]");
+    ).toEqual([[]]);
   });
 
   it("gives the reviewer the exact credential-shaped diff and prose it reviews (INV-146)", async () => {
@@ -3041,161 +2986,81 @@ describe("reviewEngine", () => {
     );
   });
 
-  it("removes temporary reviewer workspace base directories after fallback isolation", async () => {
+  async function reviewWithNestedArtifacts(name: string, id: string, probe: (cwd: string) => void) {
     const candidateRoot = reapMk(join(tmpdir(), "claudexor-candidate-root-"));
     const evidenceDir = reapMk(join(tmpdir(), "claudexor-review-evidence-"));
-    const artifactsDir = join(candidateRoot, "review-artifacts");
-    writeMandatoryReviewEvidence(evidenceDir);
-    writeFileSync(join(evidenceDir, "USER_INTENT.md"), "review fallback cleanup\n");
-    writeFileSync(join(evidenceDir, "FORBIDDEN_FINDINGS.md"), "(none)\n");
-    let reviewerCwd = "";
-    const adapter: HarnessAdapter = {
-      id: "fallback-cleanup-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "fallback-cleanup-reviewer",
-          display_name: "fallback cleanup",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "fallback-cleanup-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        reviewerCwd = spec.cwd;
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
-
-    await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
-      evidenceDir,
-      artifactsDir,
-      cwd: candidateRoot,
-      reviewers: [{ adapter, providerFamily: "openai" }],
-    });
-
-    const tempBase = dirname(reviewerCwd);
-    expect(tempBase).toContain("claudexor-review-workspaces-");
-    expect(existsSync(tempBase)).toBe(false);
-  });
-
-  it("treats child directory names that start with two dots as inside reviewer roots", async () => {
-    const candidateRoot = reapMk(join(tmpdir(), "claudexor-candidate-root-"));
-    const evidenceDir = reapMk(join(tmpdir(), "claudexor-review-evidence-"));
-    const artifactsDir = join(candidateRoot, "..review-artifacts");
+    const artifactsDir = join(candidateRoot, name);
     writeMandatoryReviewEvidence(evidenceDir);
     writeFileSync(join(candidateRoot, "candidate.txt"), "source\n");
-    writeFileSync(join(evidenceDir, "USER_INTENT.md"), "review dotted child isolation\n");
-    writeFileSync(join(evidenceDir, "FORBIDDEN_FINDINGS.md"), "(none)\n");
-
-    let reviewerCwd = "";
-    const adapter: HarnessAdapter = {
-      id: "dotted-child-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "dotted-child-reviewer",
-          display_name: "dotted child",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "dotted-child-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        reviewerCwd = spec.cwd;
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
-
-    await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
-      evidenceDir,
-      artifactsDir,
-      cwd: candidateRoot,
-      reviewers: [{ adapter, providerFamily: "openai" }],
-    });
-
-    const tempBase = dirname(reviewerCwd);
-    expect(reviewerCwd).not.toContain(artifactsDir);
-    expect(tempBase).toContain("claudexor-review-workspaces-");
-    expect(existsSync(tempBase)).toBe(false);
-  });
-
-  it("does not mask review results when temporary reviewer workspace base cleanup fails", async () => {
-    const candidateRoot = reapMk(join(tmpdir(), "claudexor-candidate-root-"));
-    const evidenceDir = reapMk(join(tmpdir(), "claudexor-review-evidence-"));
-    const artifactsDir = join(candidateRoot, "review-artifacts");
-    writeMandatoryReviewEvidence(evidenceDir);
-    writeFileSync(join(candidateRoot, "candidate.txt"), "source\n");
-    writeFileSync(join(evidenceDir, "USER_INTENT.md"), "review cleanup failure\n");
-    writeFileSync(join(evidenceDir, "FORBIDDEN_FINDINGS.md"), "(none)\n");
-
-    let reviewerCwd = "";
-    const adapter: HarnessAdapter = {
-      id: "cleanup-failure-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "cleanup-failure-reviewer",
-          display_name: "cleanup failure",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "cleanup-failure-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        reviewerCwd = spec.cwd;
-        chmodSync(reviewerCwd, 0o000);
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
-
+    const scratch = reapMk(join(tmpdir(), "review-cleanup-"));
+    vi.stubEnv(process.platform === "win32" ? "TEMP" : "TMPDIR", scratch);
     try {
-      const res = await reviewCandidate({
+      const result = await reviewCandidate({
         candidateLabel: "Candidate A",
         diff: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
         evidenceDir,
         artifactsDir,
         cwd: candidateRoot,
-        reviewers: [{ adapter, providerFamily: "openai" }],
+        reviewers: [
+          makeWorkspaceProbeReviewer(id, (cwd) => {
+            // Only the disposable workspace may be made unreadable by the cleanup test.
+            const base = dirname(cwd);
+            if (
+              dirname(base) !== scratch ||
+              !basename(base).startsWith("claudexor-review-workspaces-") ||
+              basename(cwd) !== `01-${id}`
+            )
+              throw new Error("expected a temporary reviewer workspace");
+            probe(cwd);
+          }),
+        ],
       });
-
-      expect(res.findings).toEqual([]);
-      expect(existsSync(join(artifactsDir, "reviewer-workspace-base-cleanup-error.json"))).toBe(
-        true,
-      );
+      return { result, artifactsDir, scratch };
     } finally {
-      try {
-        if (reviewerCwd && existsSync(reviewerCwd)) chmodSync(reviewerCwd, 0o700);
-      } catch {
-        // Best-effort permission restore before removing the sabotaged temp tree.
-      }
-      const tempBase = reviewerCwd ? dirname(reviewerCwd) : "";
-      if (tempBase) rmSync(tempBase, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it.each(["review-artifacts", "..review-artifacts"])(
+    "isolates and removes the temporary workspace for a child named %s",
+    async (name) => {
+      let reviewerCwd = "";
+      const { result, artifactsDir, scratch } = await reviewWithNestedArtifacts(
+        name,
+        "fallback-cleanup-reviewer",
+        (cwd) => {
+          reviewerCwd = cwd;
+        },
+      );
+      expect(result.findings).toEqual([]);
+      const base = dirname(reviewerCwd);
+      expect(reviewerCwd).not.toContain(artifactsDir);
+      expect(dirname(base)).toBe(scratch);
+      expect(basename(base)).toMatch(/^claudexor-review-workspaces-/);
+      expect(existsSync(base)).toBe(false);
+    },
+  );
+
+  it("does not mask review results when temporary reviewer workspace base cleanup fails", async () => {
+    let reviewerCwd = "";
+    try {
+      const { result, artifactsDir } = await reviewWithNestedArtifacts(
+        "review-artifacts",
+        "cleanup-failure-reviewer",
+        (cwd) => {
+          reviewerCwd = cwd;
+          chmodSync(cwd, 0o000);
+        },
+      );
+      expect(result.findings).toEqual([]);
+      const diagnostic = join(artifactsDir, "reviewer-workspace-base-cleanup-error.json");
+      expect(existsSync(diagnostic)).toBe(true);
+      expect(JSON.parse(readFileSync(diagnostic, "utf8"))).toMatchObject({
+        reviewer_workspace_base_cleanup: "failed",
+        workspace_base_dir: dirname(reviewerCwd),
+      });
+    } finally {
+      if (reviewerCwd && existsSync(reviewerCwd)) chmodSync(reviewerCwd, 0o700);
     }
   });
 
@@ -3234,33 +3099,12 @@ describe("reviewEngine", () => {
     let relocatesOutsideLinkVisible = false;
     let artifactLinkVisible = false;
     let outsideLinkVisible = false;
-    const adapter: HarnessAdapter = {
-      id: "symlink-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "symlink-reviewer",
-          display_name: "symlink reviewer",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "symlink-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        safeLinkVisible = pathEntryExists(join(spec.cwd, "safe-link"));
-        relocatesOutsideLinkVisible = pathEntryExists(join(spec.cwd, "relocates-outside-link"));
-        artifactLinkVisible = pathEntryExists(join(spec.cwd, "artifact-link"));
-        outsideLinkVisible = pathEntryExists(join(spec.cwd, "outside-link"));
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
+    const reviewer = makeWorkspaceProbeReviewer("symlink-reviewer", (cwd) => {
+      safeLinkVisible = pathEntryExists(join(cwd, "safe-link"));
+      relocatesOutsideLinkVisible = pathEntryExists(join(cwd, "relocates-outside-link"));
+      artifactLinkVisible = pathEntryExists(join(cwd, "artifact-link"));
+      outsideLinkVisible = pathEntryExists(join(cwd, "outside-link"));
+    });
 
     try {
       await reviewCandidate({
@@ -3269,7 +3113,7 @@ describe("reviewEngine", () => {
         evidenceDir,
         artifactsDir,
         cwd: candidateRoot,
-        reviewers: [{ adapter, providerFamily: "openai" }],
+        reviewers: [reviewer],
       });
       expect(safeLinkVisible).toBe(true);
       expect(relocatesOutsideLinkVisible).toBe(false);
@@ -3287,59 +3131,39 @@ describe("reviewEngine", () => {
     const templateDir = reapMk(join(tmpdir(), "claudexor-git-template-"));
     const hooksDir = join(templateDir, "hooks");
     mkdirSync(hooksDir, { recursive: true });
-    for (const hookName of ["pre-commit", "post-commit"]) {
-      const hookPath = join(hooksDir, hookName);
-      writeFileSync(hookPath, "#!/bin/sh\nexit 42\n");
-      chmodSync(hookPath, 0o755);
+    const log = join(templateDir, "ran.log");
+    for (const hook of ["pre-commit", "post-commit"]) {
+      writeFileSync(
+        join(hooksDir, hook),
+        `#!/bin/sh\necho ${hook} >> '${log.replaceAll("'", "'\\''")}'\nexit 42\n`,
+        { mode: 0o755 },
+      );
     }
     writeFileSync(join(candidateRoot, "candidate.txt"), "source\n");
     writeFileSync(join(evidenceDir, "USER_INTENT.md"), "review hook bypass\n");
     writeFileSync(join(evidenceDir, "FORBIDDEN_FINDINGS.md"), "(none)\n");
 
     let reviewerCwd = "";
-    const adapter: HarnessAdapter = {
-      id: "hook-bypass-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "hook-bypass-reviewer",
-          display_name: "hook bypass",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "hook-bypass-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        reviewerCwd = spec.cwd;
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
-
-    const previousTemplate = process.env.GIT_TEMPLATE_DIR;
-    process.env.GIT_TEMPLATE_DIR = templateDir;
+    let head = "";
+    const reviewer = makeWorkspaceProbeReviewer("hook-bypass-reviewer", (cwd) => {
+      reviewerCwd = cwd;
+      head = execFileSync("git", ["cat-file", "-t", "HEAD"], { cwd, encoding: "utf8" }).trim();
+    });
+    vi.stubEnv("GIT_TEMPLATE_DIR", templateDir);
     try {
       const res = await reviewCandidate({
         candidateLabel: "Candidate A",
         diff: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
         evidenceDir,
         cwd: candidateRoot,
-        reviewers: [{ adapter, providerFamily: "openai" }],
+        reviewers: [reviewer],
       });
+      expect(existsSync(log)).toBe(false);
+      expect(head).toBe("commit");
       expect(reviewerCwd).toContain("01-hook-bypass-reviewer");
       expect(res.findings).toEqual([]);
     } finally {
-      if (previousTemplate === undefined) {
-        delete process.env.GIT_TEMPLATE_DIR;
-      } else {
-        process.env.GIT_TEMPLATE_DIR = previousTemplate;
-      }
+      vi.unstubAllEnvs();
     }
   });
 
@@ -3440,46 +3264,26 @@ describe("reviewEngine", () => {
     writeFileSync(join(candidateRoot, ".claudexor", ".gitignore"), "*\n");
     writeFileSync(join(candidateRoot, "README.md"), "candidate docs\n");
     initGitFixture(candidateRoot);
-    gitAddFixture(candidateRoot, [".claudexor/config.yaml", "README.md"]);
+    const runtime = ".claudexor/runs/run-x/events.jsonl";
+    gitAddFixture(candidateRoot, [".claudexor/config.yaml", "README.md", runtime]);
     writeMandatoryReviewEvidence(evidenceDir);
 
     let sawProjectConfig = false;
     let sawRunArtifact = true;
     let sawRuntimeGitignore = true;
-    const adapter: HarnessAdapter = {
-      id: "project-config-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "project-config-reviewer",
-          display_name: "project config reviewer",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "project-config-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        sawProjectConfig = existsSync(join(spec.cwd, ".claudexor", "config.yaml"));
-        sawRunArtifact = existsSync(join(spec.cwd, ".claudexor", "runs", "run-x", "events.jsonl"));
-        sawRuntimeGitignore = existsSync(join(spec.cwd, ".claudexor", ".gitignore"));
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
+    const reviewer = makeWorkspaceProbeReviewer("project-config-reviewer", (cwd) => {
+      sawProjectConfig = existsSync(join(cwd, ".claudexor", "config.yaml"));
+      sawRunArtifact = existsSync(join(cwd, ".claudexor", "runs", "run-x", "events.jsonl"));
+      sawRuntimeGitignore = existsSync(join(cwd, ".claudexor", ".gitignore"));
+    });
 
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
-      diff: "diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-old\n+new\n",
+      diff: `diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/${runtime} b/${runtime}\n@@ -1 +1 @@\n-old\n+{}\n`,
       evidenceDir,
       artifactsDir,
       cwd: candidateRoot,
-      reviewers: [{ adapter, providerFamily: "openai" }],
+      reviewers: [reviewer],
     });
 
     expect(res.findings).toEqual([]);
@@ -3519,36 +3323,15 @@ describe("reviewEngine", () => {
     let sawCache = false;
     let sawSpec = false;
     let sawRunArtifact = true;
-    const adapter: HarnessAdapter = {
-      id: "preserved-output-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "preserved-output-reviewer",
-          display_name: "preserved output reviewer",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "preserved-output-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        sawDistBundle = existsSync(join(spec.cwd, "dist", "bundle.js"));
-        sawDistSibling = existsSync(join(spec.cwd, "dist", "local-only.js"));
-        sawCoverage = existsSync(join(spec.cwd, "coverage", "lcov.info"));
-        sawNext = existsSync(join(spec.cwd, ".next", "trace.json"));
-        sawCache = existsSync(join(spec.cwd, ".cache", "artifact.json"));
-        sawSpec = existsSync(join(spec.cwd, ".claudexor", "specs", "story.md"));
-        sawRunArtifact = existsSync(join(spec.cwd, ".claudexor", "runs", "run-x", "events.jsonl"));
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
+    const reviewer = makeWorkspaceProbeReviewer("preserved-output-reviewer", (cwd) => {
+      sawDistBundle = existsSync(join(cwd, "dist", "bundle.js"));
+      sawDistSibling = existsSync(join(cwd, "dist", "local-only.js"));
+      sawCoverage = existsSync(join(cwd, "coverage", "lcov.info"));
+      sawNext = existsSync(join(cwd, ".next", "trace.json"));
+      sawCache = existsSync(join(cwd, ".cache", "artifact.json"));
+      sawSpec = existsSync(join(cwd, ".claudexor", "specs", "story.md"));
+      sawRunArtifact = existsSync(join(cwd, ".claudexor", "runs", "run-x", "events.jsonl"));
+    });
 
     const diff = [
       "diff --git a/dist/bundle.js b/dist/bundle.js",
@@ -3579,7 +3362,7 @@ describe("reviewEngine", () => {
       evidenceDir,
       artifactsDir,
       cwd: candidateRoot,
-      reviewers: [{ adapter, providerFamily: "openai" }],
+      reviewers: [reviewer],
     });
 
     expect(res.findings).toEqual([]);
@@ -3599,7 +3382,7 @@ describe("reviewEngine", () => {
     mkdirSync(join(candidateRoot, "ignored"), { recursive: true });
     writeFileSync(
       join(candidateRoot, ".gitignore"),
-      "AGENTS.md\nignored/\nold.txt\ndeleted.txt\nblob.bin\n",
+      "AGENTS.md\nignored/\nignored-but-versioned.txt\nnew.txt\nold.txt\ndeleted.txt\nblob.bin\n",
     );
     writeFileSync(join(candidateRoot, "README.md"), "candidate docs\n");
     writeFileSync(join(candidateRoot, "new.txt"), "renamed candidate postimage\n");
@@ -3610,13 +3393,22 @@ describe("reviewEngine", () => {
     writeFileSync(join(candidateRoot, "blob.bin"), "private ignored binary replacement\n");
     writeFileSync(join(candidateRoot, "ignored", "changed.ts"), "export const changed = true;\n");
     writeFileSync(join(candidateRoot, "ignored", "private-notes.md"), "private sibling\n");
+    const versioned = "ignored-but-versioned.txt";
+    writeFileSync(join(candidateRoot, versioned), "tracked despite ignore\n");
     initGitFixture(candidateRoot);
-    gitAddFixture(candidateRoot, [".gitignore", "README.md", "new.txt"]);
+    // The new name must arrive through the rename, not the index.
+    gitAddFixture(candidateRoot, [".gitignore", "README.md", versioned]);
     writeMandatoryReviewEvidence(evidenceDir);
 
+    let trackedIgnoredFile = "";
     let visibility: Record<string, boolean> = {};
     const reviewer = makeWorkspaceProbeReviewer("candidate-inventory-reviewer", (cwd) => {
+      trackedIgnoredFile = execFileSync("git", ["ls-files", "--", versioned], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
       visibility = {
+        ignoredButVersioned: existsSync(join(cwd, versioned)),
         tracked: existsSync(join(cwd, "README.md")),
         untrackedVisible: existsSync(join(cwd, "visible-untracked.txt")),
         diffTouchedIgnored: existsSync(join(cwd, "ignored", "changed.ts")),
@@ -3629,17 +3421,8 @@ describe("reviewEngine", () => {
       };
     });
 
-    const diff = [
-      "diff --git a/README.md b/README.md",
-      "@@ -1 +1 @@",
-      "-old",
-      "+new",
-      "diff --git a/ignored/changed.ts b/ignored/changed.ts",
-      "new file mode 100644",
-      "--- /dev/null",
-      "+++ b/ignored/changed.ts",
-      "@@ -0,0 +1 @@",
-      "+export const changed = true;",
+    const { __testExtractDiffPostimagePaths } = await import("./reviewEngine.js");
+    const movedAndDeleted = [
       "diff --git a/old.txt b/new.txt",
       "similarity index 100%",
       "rename from old.txt",
@@ -3656,6 +3439,21 @@ describe("reviewEngine", () => {
       "GIT binary patch",
       "literal 0",
       "HcmV?d00001",
+      "",
+    ].join("\n");
+    expect([...__testExtractDiffPostimagePaths(movedAndDeleted)]).toEqual(["new.txt"]);
+    const diff = [
+      "diff --git a/README.md b/README.md",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+      "diff --git a/ignored/changed.ts b/ignored/changed.ts",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/ignored/changed.ts",
+      "@@ -0,0 +1 @@",
+      "+export const changed = true;",
+      movedAndDeleted,
     ].join("\n");
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
@@ -3667,7 +3465,9 @@ describe("reviewEngine", () => {
     });
 
     expect(res.findings).toEqual([]);
+    expect(trackedIgnoredFile).toBe("ignored-but-versioned.txt");
     expect(visibility).toEqual({
+      ignoredButVersioned: true,
       tracked: true,
       untrackedVisible: true,
       diffTouchedIgnored: true,
@@ -3799,7 +3599,9 @@ describe("reviewEngine", () => {
 
     let sawChanged = false;
     let sawSibling = true;
-    const reviewer = makeWorkspaceProbeReviewer("non-git-inventory-reviewer", (cwd) => {
+    let prompt = "";
+    const reviewer = makeWorkspaceProbeReviewer("non-git-inventory-reviewer", (cwd, text) => {
+      prompt = text;
       sawChanged = existsSync(join(cwd, "changed.ts"));
       sawSibling = existsSync(join(cwd, "private-notes.md"));
     });
@@ -3816,66 +3618,13 @@ describe("reviewEngine", () => {
     expect(res.findings).toEqual([]);
     expect(sawChanged).toBe(true);
     expect(sawSibling).toBe(false);
+    expect(prompt).toContain("disclosed diff-only projection");
+    expect(prompt).toContain("not unchanged sibling context");
+    expect(prompt).toContain("return INSUFFICIENT_EVIDENCE instead of guessing");
     expect(
       JSON.parse(readFileSync(join(artifactsDir, "evidence", "metadata.json"), "utf8"))
         .candidate_inventory_mode,
     ).toBe("diff_only");
-  });
-
-  it("tracks copied candidate files even when candidate gitignore ignores them", async () => {
-    const candidateRoot = reapMk(join(tmpdir(), "claudexor-candidate-root-"));
-    const evidenceDir = reapMk(join(tmpdir(), "claudexor-review-evidence-"));
-    const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-artifacts-"));
-    writeFileSync(join(candidateRoot, ".gitignore"), "ignored-but-versioned.txt\n");
-    writeFileSync(join(candidateRoot, "ignored-but-versioned.txt"), "tracked despite ignore\n");
-    writeFileSync(join(candidateRoot, "README.md"), "candidate docs\n");
-    initGitFixture(candidateRoot);
-    gitAddFixture(candidateRoot, [".gitignore", "ignored-but-versioned.txt", "README.md"]);
-    writeMandatoryReviewEvidence(evidenceDir);
-
-    let sawIgnoredFile = false;
-    let trackedIgnoredFile = "";
-    const adapter: HarnessAdapter = {
-      id: "ignored-file-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "ignored-file-reviewer",
-          display_name: "ignored file reviewer",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "ignored-file-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        sawIgnoredFile = existsSync(join(spec.cwd, "ignored-but-versioned.txt"));
-        trackedIgnoredFile = execFileSync("git", ["ls-files", "--", "ignored-but-versioned.txt"], {
-          cwd: spec.cwd,
-          encoding: "utf8",
-        }).trim();
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
-
-    const res = await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff: "diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-old\n+new\n",
-      evidenceDir,
-      artifactsDir,
-      cwd: candidateRoot,
-      reviewers: [{ adapter, providerFamily: "openai" }],
-    });
-
-    expect(res.findings).toEqual([]);
-    expect(sawIgnoredFile).toBe(true);
-    expect(trackedIgnoredFile).toBe("ignored-but-versioned.txt");
   });
 
   it("copies credential-named and credential-shaped candidate files into reviewer workspaces exactly (INV-146)", async () => {
@@ -3947,34 +3696,10 @@ describe("reviewEngine", () => {
       "secrets/service.json",
     ];
     const seen = new Map<string, string | null>();
-    const adapter: HarnessAdapter = {
-      id: "env-secret-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "env-secret-reviewer",
-          display_name: "env secret reviewer",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "env-secret-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        for (const path of expected)
-          seen.set(
-            path,
-            existsSync(join(spec.cwd, path)) ? readFileSync(join(spec.cwd, path), "utf8") : null,
-          );
-        const ts = new Date().toISOString();
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-      },
-    };
+    const reviewer = makeWorkspaceProbeReviewer("env-secret-reviewer", (cwd) => {
+      for (const path of expected)
+        seen.set(path, existsSync(join(cwd, path)) ? readFileSync(join(cwd, path), "utf8") : null);
+    });
 
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
@@ -3982,7 +3707,7 @@ describe("reviewEngine", () => {
       evidenceDir,
       artifactsDir,
       cwd: candidateRoot,
-      reviewers: [{ adapter, providerFamily: "openai" }],
+      reviewers: [reviewer],
     });
 
     expect(res.findings).toEqual([]);
@@ -3991,62 +3716,54 @@ describe("reviewEngine", () => {
     expect(seen.get("notes.txt")).toContain(jwt);
   });
 
-  it("isolates reviewer workspace setup failures to the failing reviewer", async () => {
-    const missingCandidateRoot = join(tmpdir(), `claudexor-missing-candidate-${Date.now()}`);
-    const evidenceDir = reapMk(join(tmpdir(), "claudexor-review-evidence-"));
-    const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-artifacts-"));
-    writeFileSync(join(evidenceDir, "USER_INTENT.md"), "setup failure review\n");
-    writeFileSync(join(evidenceDir, "FORBIDDEN_FINDINGS.md"), "(none)\n");
-    writeFileSync(join(evidenceDir, "PLAN_ACCEPTED.md"), "plan accepted\n");
-    writeFileSync(join(evidenceDir, "DECIDED_TRADEOFFS.md"), "tradeoffs\n");
-    writeFileSync(join(evidenceDir, "TESTS.txt"), "pnpm test\n");
-
-    const res = await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff: "diff --git a/missing.txt b/missing.txt\n@@ -1 +1 @@\n-old\n+new\n",
-      evidenceDir,
-      artifactsDir,
-      cwd: missingCandidateRoot,
-      reviewers: [makeReviewer("setup-failing-reviewer", "openai", [])],
-    });
-
-    expect(res.findings).toHaveLength(1);
-    expect(res.findings[0]?.severity).toBe("INSUFFICIENT_EVIDENCE");
-    expect(res.findings[0]?.claim).toContain("Reviewer setup failed");
-    expect(res.routeProofs).toHaveLength(1);
-    expect(
-      readFileSync(join(artifactsDir, "01-setup-failing-reviewer", "metadata.json"), "utf8"),
-    ).toContain("reviewer setup failed");
-    expect(readFileSync(join(artifactsDir, "reviewer-progress.jsonl"), "utf8")).toContain(
-      "reviewer.failed",
-    );
-  });
-
-  it("reports the total changed file count even when diff summary truncates the list", async () => {
-    const { cwd: candidateRoot, evidenceDir } = makeReviewWorkspace(
-      "claudexor-review-summary-candidate-",
-    );
-    const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-artifacts-"));
-    mkdirSync(evidenceDir, { recursive: true });
-    writeFileSync(join(evidenceDir, "USER_INTENT.md"), "review summary\n");
-    const diff = Array.from({ length: 85 }, (_, i) => {
-      const file = `file-${String(i).padStart(2, "0")}.txt`;
-      return `diff --git a/${file} b/${file}\n@@ -1 +1 @@\n-old\n+new`;
-    }).join("\n");
-
-    await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff,
-      evidenceDir,
-      artifactsDir,
-      cwd: candidateRoot,
-      reviewers: [makeReviewer("summary-reviewer", "openai", [])],
-    });
-
-    const summary = readFileSync(join(artifactsDir, "evidence", "DIFF_SUMMARY.md"), "utf8");
-    expect(summary).toContain("- Files: 85");
-    expect(summary).toContain("- ... 5 more file(s) omitted");
-  });
+  it.each(["missing candidate", "blocked prompt"])(
+    "isolates reviewer setup failure: %s",
+    async (problem) => {
+      const { cwd, evidenceDir } = makeReviewWorkspace();
+      const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-artifacts-"));
+      const first = "01-setup-failing-reviewer";
+      const failed = makeReviewer("setup-failing-reviewer", "openai", []);
+      const sibling = makeReviewer("other-reviewer", "anthropic", []);
+      const missing = problem === "missing candidate";
+      if (!missing) mkdirSync(join(artifactsDir, first, "prompt.md"), { recursive: true });
+      const rejected = vi.spyOn(failed.adapter, "run");
+      const allowed = vi.spyOn(sibling.adapter, "run");
+      const res = await reviewCandidate({
+        candidateLabel: "Candidate A",
+        diff: "diff --git a/missing.txt b/missing.txt\n@@ -1 +1 @@\n-old\n+new\n",
+        evidenceDir,
+        artifactsDir,
+        cwd: missing ? join(cwd, "missing") : cwd,
+        reviewers: missing ? [failed] : [failed, sibling],
+      });
+      expect(rejected).not.toHaveBeenCalled();
+      expect(res.findings).toMatchObject([
+        {
+          severity: "INSUFFICIENT_EVIDENCE",
+          claim: expect.stringContaining("Reviewer setup failed"),
+          reviewer: { harness_id: "setup-failing-reviewer" },
+        },
+      ]);
+      expect(res.findings[0]!.claim).toContain(
+        missing ? "candidate root does not exist" : "prompt.md",
+      );
+      const metadata = JSON.parse(readFileSync(join(artifactsDir, first, "metadata.json"), "utf8"));
+      expect(metadata).toMatchObject({
+        status: "failed",
+        error: expect.stringContaining("reviewer setup failed"),
+      });
+      expect(readFileSync(join(artifactsDir, "reviewer-progress.jsonl"), "utf8")).toContain(
+        "reviewer.failed",
+      );
+      expect(res.routeProofs.map((p) => p.status)).toEqual(
+        missing ? ["unverified"] : ["unverified", "verified"],
+      );
+      if (!missing) {
+        expect(allowed).toHaveBeenCalledOnce();
+        expect(res.healthyProviders).toEqual(["anthropic"]);
+      }
+    },
+  );
 
   it("emits typed reviewer progress and metadata for auth route switches", async () => {
     const { cwd: candidateRoot, evidenceDir } = makeReviewWorkspace(
@@ -4237,6 +3954,7 @@ describe("reviewEngine", () => {
       string,
       { home: string; claudeConfig: string; cwd: string; profile: string }
     >();
+    const present = new Map<string, boolean[]>();
     let failReady!: () => void;
     const failedReviewerReady = new Promise<void>((resolve) => {
       failReady = resolve;
@@ -4268,6 +3986,10 @@ describe("reviewEngine", () => {
         const profileId = spec.credential_profile?.profile_id ?? "missing";
         const home = spec.env?.HOME ?? "";
         const claudeConfig = spec.env?.CLAUDE_CONFIG_DIR ?? "";
+        present.set(
+          profileId,
+          [home, claudeConfig, spec.cwd].map((path) => existsSync(path)),
+        );
         seen.set(profileId, {
           home,
           claudeConfig,
@@ -4329,6 +4051,8 @@ describe("reviewEngine", () => {
 
     const failed = seen.get("failed");
     const successful = seen.get("successful");
+    expect(present.get("failed")).toEqual([true, true, true]);
+    expect(present.get("successful")).toEqual([true, true, true]);
     expect(failed).toBeDefined();
     expect(successful).toBeDefined();
     expect(failed?.home).not.toBe(successful?.home);
@@ -4366,6 +4090,7 @@ describe("reviewEngine", () => {
     writeFileSync(join(externalRoot, "secret.txt"), "secret\n");
     symlinkSync(join(externalRoot, "secret.txt"), join(evidenceDir, "leak.txt"));
     symlinkSync(join(externalRoot, "secret.txt"), join(evidenceDir, "nested", "leak.txt"));
+    writeFileSync(join(evidenceDir, "nested", "included.txt"), "packet\n");
 
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
@@ -4377,8 +4102,12 @@ describe("reviewEngine", () => {
     });
 
     expect(res.findings).toEqual([]);
-    expect(existsSync(join(artifactsDir, "evidence", "leak.txt"))).toBe(false);
-    expect(existsSync(join(artifactsDir, "evidence", "nested", "leak.txt"))).toBe(false);
+    const packet = join(artifactsDir, "evidence");
+    expect(pathEntryExists(join(packet, "leak.txt"))).toBe(false);
+    expect(pathEntryExists(join(packet, "nested", "leak.txt"))).toBe(false);
+    const included = join(packet, "nested", "included.txt");
+    expect(pathEntryExists(included)).toBe(true);
+    expect(readFileSync(included, "utf8")).toBe("packet\n");
   });
 
   it("runs reviewers in disposable workspaces so mutations cannot alter the source candidate", async () => {
@@ -4388,38 +4117,23 @@ describe("reviewEngine", () => {
     const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-artifacts-"));
     writeFileSync(join(candidateRoot, "kept.txt"), "original\n");
     let reviewerCwd = "";
-    const adapter: HarnessAdapter = {
-      id: "mutating-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "mutating-reviewer",
-          display_name: "mutating",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "mutating-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        reviewerCwd = spec.cwd;
-        writeFileSync(join(spec.cwd, "kept.txt"), "mutated\n");
-        const ts = new Date().toISOString();
-        yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: "mutating-model",
-        };
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
+    const contents: (string | null)[] = [];
+    const reviewer = makeReviewer("mutating-reviewer", "openai", async function* (spec) {
+      reviewerCwd = spec.cwd;
+      const path = join(spec.cwd, "kept.txt");
+      contents.push(existsSync(path) ? readFileSync(path, "utf8") : null);
+      writeFileSync(path, "mutated\n");
+      contents.push(readFileSync(path, "utf8"));
+      const ts = new Date().toISOString();
+      yield {
+        type: "started",
+        session_id: spec.session_id,
+        ts,
+        observed_model: "mutating-model",
+      };
+      yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
+      yield { type: "completed", session_id: spec.session_id, ts };
+    });
 
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
@@ -4427,10 +4141,11 @@ describe("reviewEngine", () => {
       evidenceDir,
       artifactsDir,
       cwd: candidateRoot,
-      reviewers: [{ adapter, providerFamily: "openai" }],
+      reviewers: [reviewer],
     });
 
     expect(res.findings).toEqual([]);
+    expect(contents).toEqual(["original\n", "mutated\n"]);
     expect(reviewerCwd).not.toBe(candidateRoot);
     expect(readFileSync(join(candidateRoot, "kept.txt"), "utf8")).toBe("original\n");
     expect(existsSync(reviewerCwd)).toBe(false);
@@ -4453,105 +4168,81 @@ describe("reviewEngine", () => {
     });
     expect(res.crossFamilyHealthy).toBe(false);
     expect(res.crossFamilyVerified).toBe(false);
-    expect(res.findings.length).toBeGreaterThan(0);
-    expect(res.findings.every((f) => f.severity === "INSUFFICIENT_EVIDENCE")).toBe(true);
+    expect(res.healthyProviders).toEqual([]);
+    expect(res.findings).toMatchObject(
+      ["rev-openai", "rev-anthropic"].map((harness_id) => ({
+        severity: "INSUFFICIENT_EVIDENCE",
+        claim: expect.stringContaining("1 malformed finding item"),
+        reviewer: { harness_id },
+      })),
+    );
   });
 
-  it("keeps parseable findings but fails closed when a reviewer emits an error after valid output", async () => {
-    const adapter: HarnessAdapter = {
+  it.each([
+    {
+      kind: "error event",
       id: "late-error-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "late-error-reviewer",
-          display_name: "late error",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "late-error-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
+      model: "late-error-model",
+      severity: "WARN",
+      claim: "keep this finding",
+      detail: "late stderr after final answer",
+    },
+    {
+      kind: "throw",
+      id: "throw-after-output-reviewer",
+      model: "throw-after-output-model",
+      severity: "BLOCK",
+      claim: "keep thrown finding",
+      detail: "transport closed after output",
+    },
+  ])(
+    "keeps a valid $severity finding before a late $kind without counting the reviewer as healthy",
+    async ({ kind, id, model, severity, claim, detail }) => {
+      const reviewer = makeReviewer(id, "openai", async function* (spec) {
+        const base = { session_id: spec.session_id, ts: new Date().toISOString() };
+        yield { ...base, type: "started", observed_model: model };
         yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: "late-error-model",
-        };
-        yield {
+          ...base,
           type: "message",
-          session_id: spec.session_id,
-          ts,
           text: JSON.stringify([
             {
-              severity: "WARN",
+              severity,
+              claim,
               category: "correctness",
-              claim: "keep this finding",
               evidence: { files: [{ path: "x.ts", lines: "1" }] },
-              proposed_fix: "fix x",
+              ...(kind === "error event" ? { proposed_fix: "fix x" } : {}),
             },
           ]),
         };
-        yield {
-          type: "error",
-          session_id: spec.session_id,
-          ts,
-          error: "late stderr after final answer",
-        };
-      },
-    };
-
-    const res = await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff: "diff --git a/x.ts b/x.ts\n@@ -1 +1 @@\n-old\n+new\n",
-      ...makeReviewWorkspace(),
-      reviewers: [
-        { adapter, providerFamily: "openai" },
-        makeReviewer("clean-anthropic", "anthropic", []),
-      ],
-    });
-
-    expect(res.findings.some((f) => f.claim === "keep this finding" && f.severity === "WARN")).toBe(
-      true,
-    );
-    expect(
-      res.findings.some(
-        (f) =>
-          f.severity === "INSUFFICIENT_EVIDENCE" &&
-          f.claim.includes("Reviewer failed after parseable JSON output"),
-      ),
-    ).toBe(true);
-    expect(res.healthyProviders).toEqual(["anthropic"]);
-    expect(res.crossFamilyHealthy).toBe(false);
-    expect(res.crossFamilyVerified).toBe(false);
-  });
+        if (kind === "throw") throw new Error(detail);
+        yield { ...base, type: "error", error: detail };
+      });
+      const res = await reviewCandidate({
+        candidateLabel: "Candidate A",
+        diff: "diff --git a/x.ts b/x.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        ...makeReviewWorkspace(),
+        reviewers: [reviewer, makeReviewer("clean-anthropic", "anthropic", [])],
+      });
+      expect(res.findings).toMatchObject([
+        { severity, claim, reviewer: { harness_id: id } },
+        {
+          severity: "INSUFFICIENT_EVIDENCE",
+          claim: expect.stringContaining("Reviewer failed after parseable JSON output"),
+          reviewer: { harness_id: id },
+        },
+      ]);
+      expect(res.findings[1]!.claim).toContain(detail);
+      expect(res.healthyProviders).toEqual(["anthropic"]);
+      expect(res.crossFamilyHealthy).toBe(false);
+      expect(res.crossFamilyVerified).toBe(false);
+    },
+  );
 
   it("records parsed findings once when malformed output is followed by reviewer failure", async () => {
-    const adapter: HarnessAdapter = {
-      id: "malformed-late-error-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "malformed-late-error-reviewer",
-          display_name: "malformed late error",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "malformed-late-error-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
+    const reviewer = makeReviewer(
+      "malformed-late-error-reviewer",
+      "openai",
+      async function* (spec) {
         const ts = new Date().toISOString();
         yield {
           type: "started",
@@ -4580,13 +4271,12 @@ describe("reviewEngine", () => {
           error: "late stderr after malformed output",
         };
       },
-    };
-
+    );
     const res = await reviewCandidate({
       candidateLabel: "Candidate A",
       diff: "diff --git a/x.ts b/x.ts\n@@ -1 +1 @@\n-old\n+new\n",
       ...makeReviewWorkspace(),
-      reviewers: [{ adapter, providerFamily: "openai" }],
+      reviewers: [reviewer],
     });
 
     expect(
@@ -4609,128 +4299,32 @@ describe("reviewEngine", () => {
     expect(res.crossFamilyHealthy).toBe(false);
   });
 
-  it("keeps parseable findings but fails closed when a reviewer throws after valid output", async () => {
-    const adapter: HarnessAdapter = {
-      id: "throw-after-output-reviewer",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "throw-after-output-reviewer",
-          display_name: "throw after output",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { review: true, read_files: true, structured_output: true },
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "throw-after-output-reviewer",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: "throw-after-output-model",
-        };
-        yield {
-          type: "message",
-          session_id: spec.session_id,
-          ts,
-          text: JSON.stringify([
-            {
-              severity: "BLOCK",
-              category: "correctness",
-              claim: "keep thrown finding",
-              evidence: { files: [{ path: "x.ts", lines: "1" }] },
-            },
-          ]),
-        };
-        throw new Error("transport closed after output");
-      },
-    };
-
-    const res = await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff: "diff --git a/x.ts b/x.ts\n@@ -1 +1 @@\n-old\n+new\n",
-      ...makeReviewWorkspace(),
-      reviewers: [
-        { adapter, providerFamily: "openai" },
-        makeReviewer("clean-anthropic", "anthropic", []),
-      ],
-    });
-
-    expect(
-      res.findings.some((f) => f.claim === "keep thrown finding" && f.severity === "BLOCK"),
-    ).toBe(true);
-    expect(
-      res.findings.some(
-        (f) =>
-          f.severity === "INSUFFICIENT_EVIDENCE" &&
-          f.claim.includes("Reviewer failed after parseable JSON output"),
-      ),
-    ).toBe(true);
-    expect(res.healthyProviders).toEqual(["anthropic"]);
-    expect(res.crossFamilyHealthy).toBe(false);
-    expect(res.crossFamilyVerified).toBe(false);
-  });
-
-  it("keeps route proof verification false when models are not observed", async () => {
-    const r1 = makeReviewer("rev-openai", "openai", []);
-    const r2 = makeReviewer("rev-anthropic", "anthropic", []);
-    const stripObserved = (r: ReviewerSpec): ReviewerSpec => ({
-      ...r,
-      adapter: {
-        ...r.adapter,
-        async *run(spec) {
+  it.each([
+    [false, "unverified"],
+    [true, "accepted_model_arg"],
+  ] as const)(
+    "keeps two healthy reviewers without model observations unverified as a panel (explicit=%s)",
+    async (explicit, status) => {
+      const silent = (id: string, family: ProviderFamily): ReviewerSpec => ({
+        ...makeReviewer(id, family, async function* (spec) {
           const ts = new Date().toISOString();
           yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-        },
-      },
-    });
-    const res = await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff: "diff --git a a",
-      ...makeReviewWorkspace(),
-      reviewers: [stripObserved(r1), stripObserved(r2)],
-    });
-    expect(res.crossFamilyHealthy).toBe(true);
-    expect(res.healthyProviders.sort()).toEqual(["anthropic", "openai"]);
-    expect(res.crossFamilyVerified).toBe(false);
-    expect(res.distinctProviders).toEqual([]);
-    expect(res.routeProofs.every((p) => p.status === "unverified")).toBe(true);
-  });
-
-  it("argv-echo (accepted_model_arg) does NOT satisfy crossFamilyVerified", async () => {
-    // Reviewers that accepted an explicit model arg but never echoed an observed
-    // model in the stream → metadata-tier proof. It must not unblock apply.
-    const argvEcho = (id: string, family: ProviderFamily): ReviewerSpec => {
-      const spec = makeReviewer(id, family, []);
-      return {
-        ...spec,
-        requestedModel: `${id}-model`,
-        adapter: {
-          ...spec.adapter,
-          async *run(runSpec) {
-            const ts = new Date().toISOString();
-            yield { type: "message", session_id: runSpec.session_id, ts, text: "[]\n" };
-          },
-        },
-      };
-    };
-    const res = await reviewCandidate({
-      candidateLabel: "Candidate A",
-      diff: "diff --git a a",
-      ...makeReviewWorkspace(),
-      reviewers: [argvEcho("rev-openai", "openai"), argvEcho("rev-anthropic", "anthropic")],
-    });
-    expect(res.routeProofs.every((p) => p.status === "accepted_model_arg")).toBe(true);
-    expect(res.crossFamilyVerified).toBe(false);
-    expect(res.distinctProviders).toEqual([]);
-  });
+        }),
+        ...(explicit ? { requestedModel: `${id}-model` } : {}),
+      });
+      const res = await reviewCandidate({
+        candidateLabel: "Candidate A",
+        diff: "diff --git a a",
+        ...makeReviewWorkspace(),
+        reviewers: [silent("rev-openai", "openai"), silent("rev-anthropic", "anthropic")],
+      });
+      expect(res.crossFamilyHealthy).toBe(true);
+      expect(res.healthyProviders.sort()).toEqual(["anthropic", "openai"]);
+      expect(res.crossFamilyVerified).toBe(false);
+      expect(res.distinctProviders).toEqual([]);
+      expect(res.routeProofs.map((p) => p.status)).toEqual([status, status]);
+    },
+  );
 
   it("keeps per-finding route proof status aligned with same-model fallback classification", async () => {
     const findings = [
@@ -4752,10 +4346,17 @@ describe("reviewEngine", () => {
     });
     expect(res.crossFamilyHealthy).toBe(true);
     expect(res.crossFamilyVerified).toBe(false);
-    expect(res.routeProofs.every((p) => p.status === "same_model_fallback")).toBe(true);
-    expect(res.findings.every((f) => f.reviewer.route_proof_status === "same_model_fallback")).toBe(
-      true,
-    );
+    expect(res.routeProofs.map((p) => p.status)).toEqual([
+      "same_model_fallback",
+      "same_model_fallback",
+    ]);
+    expect(res.findings).toMatchObject([
+      {
+        severity: "WARN",
+        claim: "same model route",
+        reviewer: { route_proof_status: "same_model_fallback" },
+      },
+    ]);
   });
 
   it("keeps per-finding route proof status aligned by reviewer position for duplicate specs", async () => {
@@ -4854,81 +4455,33 @@ describe("reviewer preserve set uses the shared quote-aware diff parser (INV-050
     const paths = __testExtractDiffPostimagePaths(diff);
     expect([...paths]).toContain("café.txt");
   });
-
-  it("includes only candidate postimages for renames and deletions", async () => {
-    const { __testExtractDiffPostimagePaths } = await import("./reviewEngine.js");
-    const diff = [
-      "diff --git a/old.txt b/new.txt",
-      "similarity index 100%",
-      "rename from old.txt",
-      "rename to new.txt",
-      "diff --git a/deleted.txt b/deleted.txt",
-      "deleted file mode 100644",
-      "--- a/deleted.txt",
-      "+++ /dev/null",
-      "@@ -1 +0,0 @@",
-      "-deleted candidate preimage",
-      "diff --git a/blob.bin b/blob.bin",
-      "deleted file mode 100644",
-      "index 1234567..0000000",
-      "GIT binary patch",
-      "literal 0",
-      "HcmV?d00001",
-      "",
-    ].join("\n");
-
-    expect([...__testExtractDiffPostimagePaths(diff)]).toEqual(["new.txt"]);
-  });
 });
 
 describe("reviewer dispatch consumes ONE prepared result (model-id effort carrier)", () => {
-  it("--model == processing.submittedNative == prepared model; the effort receipt lands in the reviewer artifact once", async () => {
+  it("uses the prepared Cursor model once in argv and persists its effort receipt", async () => {
     const { cwd, evidenceDir } = makeReviewWorkspace("claudexor-review-effort-variant-");
     const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-effort-variant-artifacts-"));
     initGitFixture(cwd);
-    const seen: Array<{ model: string | null; effort: string | null; sent: string | null }> = [];
-    const adapter: HarnessAdapter = {
-      id: "variant-reviewer",
-      effortParameter: "--model",
-      async discover() {
-        return readerManifest("variant-reviewer");
-      },
-      async doctor() {
-        throw new Error("not used");
-      },
-      async prepareProcessing(spec) {
-        // The adapter's preparation: level first (max → the listed xhigh), one result.
-        expect(spec).toMatchObject({ model: "grok-4.7-high", effort: "max" });
-        return {
-          model: "grok-4.7-xhigh",
-          receipt: {
-            requested: null,
-            submitted: null,
-            submittedNative: "grok-4.7-xhigh",
-            observed: "unknown",
-            observedNative: [],
-            reason: null,
-            source: "fixture_account_inventory",
-          },
-          costBasis: { nativeMode: "grok-4.7-xhigh", kind: "unknown", source: "fixture" },
-          effort: {
-            requested: "max",
-            submitted: "xhigh",
-            resolution: "downward",
-            source: "account_catalog",
-            parameter: "--model",
-            observed: null,
-            observedSource: null,
-            reason: "fixture: max placed on grok-4.7 → xhigh",
-          },
-        };
-      },
-      async *run(spec) {
-        // What a real adapter sends: the receipt's final id, never the hint.
-        seen.push({
+    const listCursorModels = vi.fn(async () =>
+      ["grok-4.7-high", "grok-4.7-xhigh"].map((id) => HarnessModel.parse({ id })),
+    );
+    const sent: {
+      model: string | null;
+      effort: string | null;
+      submitted: string | null;
+      argv: string[];
+    }[] = [];
+    const adapter = createCursorAdapter({
+      detectVersion: async () => "2026.09.12-fixture",
+      cursorApiKey: () => "fixture-key",
+      smokeIsolatedApiKey: async () => ({ ok: true, detail: "fixture" }),
+      listCursorModels,
+      runCliHarness: async function* ({ spec, args }): AsyncGenerator<HarnessEvent> {
+        sent.push({
           model: spec.model_hint ?? null,
           effort: spec.effort_hint ?? null,
-          sent: spec.processing?.submittedNative ?? spec.model_hint ?? null,
+          submitted: spec.processing?.submittedNative ?? null,
+          argv: args.filter((_, index) => args[index - 1] === "--model"),
         });
         const ts = new Date().toISOString();
         yield {
@@ -4940,7 +4493,8 @@ describe("reviewer dispatch consumes ONE prepared result (model-id effort carrie
         yield { type: "message", session_id: spec.session_id, ts, text: "[]" };
         yield { type: "completed", session_id: spec.session_id, ts };
       },
-    };
+    });
+    const prepare = vi.spyOn(adapter, "prepareProcessing");
     try {
       const result = await reviewCandidate({
         candidateLabel: "Variant candidate",
@@ -4952,13 +4506,25 @@ describe("reviewer dispatch consumes ONE prepared result (model-id effort carrie
           {
             adapter,
             providerFamily: "cursor",
+            authPreference: "api_key",
             requestedModel: "grok-4.7-high",
             requestedEffort: "max",
           },
         ],
       });
-      expect(seen).toEqual([{ model: "grok-4.7-high", effort: "max", sent: "grok-4.7-xhigh" }]);
-      const dir = join(artifactsDir, "01-variant-reviewer");
+      expect(prepare).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ model: "grok-4.7-high", effort: "max" }),
+      );
+      expect(listCursorModels).toHaveBeenCalledOnce();
+      expect(sent).toEqual([
+        {
+          model: "grok-4.7-high",
+          effort: "max",
+          submitted: "grok-4.7-xhigh",
+          argv: ["grok-4.7-xhigh"],
+        },
+      ]);
+      const dir = join(artifactsDir, "01-cursor");
       const metadata = JSON.parse(readFileSync(join(dir, "metadata.json"), "utf8")) as Record<
         string,
         unknown
@@ -4985,6 +4551,7 @@ describe("reviewer dispatch consumes ONE prepared result (model-id effort carrie
         observed: { model_id: "grok-4.7-xhigh" },
       });
     } finally {
+      prepare.mockRestore();
       rmSync(cwd, { recursive: true, force: true });
       rmSync(artifactsDir, { recursive: true, force: true });
     }
@@ -5094,20 +4661,23 @@ describe("reviewer files on the ordered appender (#688)", () => {
         return result;
       });
       const dir = join(artifactsDir, "01-landing-reviewer");
-      if (held) {
-        // The review has its result: the route proofs are recorded last, just
-        // before it returns. Only its reviewers' appends are still in flight.
-        await until("the reviewer completes", () => progress.finished);
-        await until("the review records its route proofs", () =>
-          readFileSync(join(dir, "metadata.json"), "utf8").includes('"route_proof":'),
-        );
-        await until("a reviewer's write is held", () => held.held.length > 0);
-        await quiet();
-        expect(held.held.length).toBeGreaterThan(0);
-        expect(resolved).toBe(false);
-        held.release();
+      try {
+        if (held) {
+          // The review has its result: the route proofs are recorded last, just
+          // before it returns. Only its reviewers' appends are still in flight.
+          await until("the reviewer completes", () => progress.finished);
+          await until("the review records its route proofs", () =>
+            readFileSync(join(dir, "metadata.json"), "utf8").includes('"route_proof":'),
+          );
+          await until("a reviewer's write is held", () => held.held.length > 0);
+          await quiet();
+          expect(held.held.length).toBeGreaterThan(0);
+          expect(resolved).toBe(false);
+        }
+      } finally {
+        held?.release();
+        await reviewing;
       }
-      await reviewing;
       // Read without a barrier: everything the review appended is on disk.
       expect(lines(join(dir, "raw-normalized-stream.jsonl"))).toHaveLength(2);
       expect(readFileSync(join(dir, "transcript.md"), "utf8")).toBe("a finding\n[]\n");
@@ -5233,42 +4803,48 @@ describe("reviewer files on the ordered appender (#688)", () => {
     expect(result.findings).toEqual([]);
   });
 
-  it("stops reading a reviewer's stream while its files are full, and reads on once they drain", async () => {
-    const { cwd, evidenceDir } = makeReviewWorkspace("claudexor-review-paced-");
-    const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-paced-artifacts-"));
-    const dir = join(artifactsDir, "01-paced-reviewer");
-    const transcriptPath = join(dir, "transcript.md");
-    // Each message's transcript line is half the runtime's high-water mark: the
-    // second one fills the transcript while its writes are held.
-    const half = getDefaultHighWaterMark(false) / 2;
-    const messages = Array.from({ length: 10 }, (_, index) => String(index).repeat(half));
-    const progress = { pulled: 0, finished: false };
-    const held = holdAppendWrites((path) => path.startsWith(dir));
-    const reviewing = reviewCandidate({
-      candidateLabel: "Paced candidate",
-      diff: DIFF,
-      evidenceDir,
-      artifactsDir,
-      cwd,
-      reviewers: [messageReviewer("paced-reviewer", messages, progress)],
-    });
-    try {
-      await until("the reviewer's writes are held", () => held.held.length > 0);
-      await until("the transcript is full", () => orderedAppender.full(transcriptPath));
-      await quiet();
-      expect(progress.pulled).toBe(2);
-    } finally {
-      held.release();
-    }
-    await reviewing;
-    expect(progress.pulled).toBe(10);
-    expect(progress.finished).toBe(true);
-    const stream = readFileSync(join(dir, "raw-normalized-stream.jsonl"), "utf8")
-      .split("\n")
-      .filter(Boolean);
-    expect(stream).toHaveLength(11);
-    expect(readFileSync(transcriptPath, "utf8")).toBe(`${messages.join("\n")}\n[]\n`);
-  });
+  it.each(["transcript.md", "raw-normalized-stream.jsonl"])(
+    "pauses the reviewer while %s is full and resumes after it drains",
+    async (file) => {
+      const { cwd, evidenceDir } = makeReviewWorkspace("claudexor-review-paced-");
+      const artifactsDir = reapMk(join(tmpdir(), "claudexor-review-paced-artifacts-"));
+      const dir = join(artifactsDir, "01-paced-reviewer");
+      const transcriptPath = join(dir, "transcript.md");
+      const heldPath = join(dir, file);
+      const other =
+        file === "transcript.md" ? join(dir, "raw-normalized-stream.jsonl") : transcriptPath;
+      // Two messages cross the high-water mark on either file independently.
+      const half = getDefaultHighWaterMark(false) / 2;
+      const messages = Array.from({ length: 10 }, (_, index) => String(index).repeat(half));
+      const progress = { pulled: 0, finished: false };
+      const held = holdAppendWrites((path) => path === heldPath);
+      const reviewing = reviewCandidate({
+        candidateLabel: "Paced candidate",
+        diff: DIFF,
+        evidenceDir,
+        artifactsDir,
+        cwd,
+        reviewers: [messageReviewer("paced-reviewer", messages, progress)],
+      });
+      try {
+        await until("the selected write is held", () => held.held.includes(heldPath));
+        await until("the selected file is full", () => orderedAppender.full(heldPath));
+        await orderedAppender.drained(other);
+        await quiet();
+        expect(progress.pulled).toBe(2);
+      } finally {
+        held.release();
+        await reviewing;
+      }
+      expect(progress.pulled).toBe(10);
+      expect(progress.finished).toBe(true);
+      const stream = readFileSync(join(dir, "raw-normalized-stream.jsonl"), "utf8")
+        .split("\n")
+        .filter(Boolean);
+      expect(stream).toHaveLength(11);
+      expect(readFileSync(transcriptPath, "utf8")).toBe(`${messages.join("\n")}\n[]\n`);
+    },
+  );
 });
 
 describe("reviewer dispatch resolves a family/<key> selector through the same engine resolver", () => {
@@ -5535,41 +5111,37 @@ describe("reviewerRouteObservation", () => {
 });
 
 describe("the review outcome path", () => {
-  it("names the requested model, not the codex service tier", async () => {
-    const { spec, sent } = processingReviewer({
+  it.each([
+    {
       id: "codex-tier-reviewer",
       family: "openai",
       effortParameter: "model_reasoning_effort",
       submittedNative: "priority",
-    });
-    spec.requestedModel = "gpt-5.6-sol";
-    const outcome = await reviewWithProcessing(spec);
-    expect(sent).toEqual(["priority"]);
-    expect(outcome.routeProofs).toHaveLength(1);
-    expect(outcome.routeProofs[0]).toMatchObject({
-      requested: { model_hint: "gpt-5.6-sol" },
-      observed: { model_id: "gpt-5.6-sol", evidence_source: "metadata" },
-      status: "accepted_model_arg",
-    });
-  });
-
-  it("names the requested model, not the claude fast-mode control", async () => {
-    const { spec, sent } = processingReviewer({
+      model: "gpt-5.6-sol",
+    },
+    {
       id: "claude-control-reviewer",
       family: "anthropic",
       effortParameter: "--effort",
       submittedNative: "fastMode=true",
-    });
-    spec.requestedModel = "claude-sonnet-5-5";
-    const outcome = await reviewWithProcessing(spec);
-    expect(sent).toEqual(["fastMode=true"]);
-    expect(outcome.routeProofs).toHaveLength(1);
-    expect(outcome.routeProofs[0]).toMatchObject({
-      requested: { model_hint: "claude-sonnet-5-5" },
-      observed: { model_id: "claude-sonnet-5-5", evidence_source: "metadata" },
-      status: "accepted_model_arg",
-    });
-  });
+      model: "claude-sonnet-5-5",
+    },
+  ] as const)(
+    "names $model when the adapter receives $submittedNative",
+    async ({ id, family, effortParameter, submittedNative, model }) => {
+      const { spec, sent } = processingReviewer({ id, family, effortParameter, submittedNative });
+      spec.requestedModel = model;
+      const outcome = await reviewWithProcessing(spec);
+      expect(sent).toEqual([submittedNative]);
+      expect(outcome.routeProofs).toMatchObject([
+        {
+          requested: { model_hint: model },
+          observed: { model_id: model, evidence_source: "metadata" },
+          status: "accepted_model_arg",
+        },
+      ]);
+    },
+  );
 });
 
 describe("classifyDiversity with submitted members", () => {

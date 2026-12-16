@@ -86,9 +86,6 @@ describe("normalized input telemetry", () => {
       expect(
         aggregateRunTokenUsage(events.map((event) => attempt([event]))).input_token_usage,
       ).toEqual(expected);
-      expect(aggregateRunTokenUsage([attempt([current]), attempt([])]).input_token_usage).toEqual(
-        expected,
-      );
     },
   );
 
@@ -105,6 +102,12 @@ describe("normalized input telemetry", () => {
 
   it("distinguishes no contribution, explicit zero and a cost-only generation receipt", () => {
     expect(aggregateRunTokenUsage([])).not.toHaveProperty("input_token_usage");
+    const current = usage({ input_tokens: 100, input_token_usage: measured });
+    expect(aggregateRunTokenUsage([attempt([current]), attempt([])]).input_token_usage).toEqual({
+      total_tokens: null,
+      cache_read_tokens: null,
+      cache_write_tokens: null,
+    });
     const zero = { total_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
     expect(attempt([usage({ input_token_usage: zero })]).usage.input_token_usage).toEqual(zero);
     expect(
@@ -115,8 +118,17 @@ describe("normalized input telemetry", () => {
 
   it("requires all nullable keys without extending raw model usage", () => {
     expect(InputTokenUsage.safeParse({ total_tokens: 100 }).success).toBe(false);
+    expect(InputTokenUsage.parse(measured)).toEqual(measured);
+    for (const key of ["total_tokens", "cache_read_tokens", "cache_write_tokens"] as const) {
+      const partial: Partial<InputTokenUsage> = { ...measured };
+      delete partial[key];
+      expect(InputTokenUsage.safeParse(partial).success, key).toBe(false);
+    }
     for (const bad of [-1, 0.5, Infinity, NaN])
       expect(InputTokenUsage.safeParse({ ...measured, total_tokens: bad }).success).toBe(false);
     expect(ModelUsage.parse({})).not.toHaveProperty("input_token_usage");
+    expect(ModelUsage.parse({ input_token_usage: measured })).not.toHaveProperty(
+      "input_token_usage",
+    );
   });
 });

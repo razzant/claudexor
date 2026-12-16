@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { RouteDropStage } from "@claudexor/schema";
 import { projectCandidateBrowserPool } from "./candidate-browser.js";
 import { RequestRequirementsError, RequestRequirementsResolver } from "./requestRequirements.js";
-import { assertCandidatePoolAvailable } from "./route-admission.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import { CODEX_CAPABILITY_PROFILE } from "../../harness-codex/src/capability-profile.js";
 import { CLAUDE_CAPABILITY_PROFILE } from "../../harness-claude/src/capability-profile.js";
@@ -83,27 +82,16 @@ describe("resolved Browser projection scope", () => {
   });
 
   it("keeps zero-effective Browser receipts and their typed refusal", () => {
-    expect(() =>
-      requirements.resolveBrowserPool(true, true, [pool[0]!.browserRequirement]),
-    ).toThrow(RequestRequirementsError);
+    let refusal: unknown;
     try {
       requirements.resolveBrowserPool(true, true, [pool[0]!.browserRequirement]);
     } catch (error) {
-      expect(error).toMatchObject({
-        code: "browser_unavailable",
-        resolutions: [pool[0]!.browserRequirement],
-      });
+      refusal = error;
     }
-  });
-
-  it("preserves an earlier empty ordinary-pool access refusal", () => {
-    expect(() =>
-      assertCandidatePoolAvailable(
-        [],
-        "implement",
-        [{ harnessId: "codex", stage: "access", detail: "codex cannot enforce access" }],
-        new Set(),
-      ),
-    ).toThrow("no harness can enforce the requested access profile");
+    expect(refusal).toBeInstanceOf(RequestRequirementsError);
+    expect(refusal).toMatchObject({
+      code: "browser_unavailable",
+      resolutions: [pool[0]!.browserRequirement],
+    });
   });
 });

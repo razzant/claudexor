@@ -86,7 +86,16 @@ describe("a Stop during a summary's Cursor catalog read", () => {
     const lane = summaryLane(true);
     const stop = new AbortController();
     const pending = summarizeThreadPrefix(lane.params(stop.signal));
-    while (!existsSync(lane.started)) await new Promise((resolve) => setTimeout(resolve, 20));
+    try {
+      await vi.waitFor(() => expect(existsSync(lane.started)).toBe(true), {
+        timeout: 30_000,
+        interval: 20,
+      });
+    } catch (error) {
+      stop.abort();
+      await pending;
+      throw error;
+    }
     const t0 = Date.now();
     stop.abort();
     expect(await pending).toBeNull();
@@ -99,8 +108,12 @@ describe("a Stop during a summary's Cursor catalog read", () => {
   it("control: without a Stop the same pass reads, marks and sends the prepared member", async () => {
     const lane = summaryLane(false);
     expect(await summarizeThreadPrefix(lane.params(new AbortController().signal))).toBe("S");
-    expect(lane.sends()).toHaveLength(1);
-    expect(lane.sends()[0]).toContain("--model grok-4.7-high");
+    const sends = lane.sends();
+    expect(sends).toHaveLength(1);
+    expect(
+      lane.calls().filter((call) => call.includes("--list-models") || sends.includes(call)),
+    ).toEqual(["--disable-auto-update --list-models", sends[0]]);
+    expect(sends[0]).toContain("--model grok-4.7-high");
     expect(lane.marks).toEqual(["marked"]);
   });
 });

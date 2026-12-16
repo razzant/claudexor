@@ -103,6 +103,7 @@ describe("extractPlanQuestions (QA-016 block boundary)", () => {
       "",
       "## Native todos",
       "",
+      "- [text] Which file starts the cache client?",
       "- wire up the cache client",
       "- add cache tests",
     ].join("\n");

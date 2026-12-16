@@ -357,23 +357,26 @@ describe("a model refusal of a run that named no model (#609)", () => {
     ).resolves.toMatchObject({ code: "auth_revoked", source: "vendor_poller" });
   });
 
-  it("does not hide an authentication rejection seen later in the same try", async () => {
-    const f = fixture();
-    const attempt = f.dispatch({ model: null });
-    attempt.refuse(authFailed);
-    attempt.refuse(modelNotFound);
-    attempt.fail();
-    expect(f.ledger.live()).toMatchObject([{ code: "auth_revoked", model: null }]);
-    await expect(
-      differentialSubjectVerdict({
-        harnessId: "claude",
-        profile: work,
-        model: null,
-        quota: { snapshots: [], absences: [] },
-        transients: transientsOf(modelNotFound, authFailed),
-      }),
-    ).resolves.toMatchObject({ code: "auth_revoked", model: null });
-  });
+  it.each([
+    ["before", authFailed, modelNotFound],
+    ["after", modelNotFound, authFailed],
+  ] as const)(
+    "keeps an auth rejection %s an unscoped model refusal in the same try",
+    async (_order, first, second) => {
+      const f = fixture();
+      f.refused({ model: null }, (session) => [...first(session), ...second(session)]);
+      expect(f.ledger.live()).toMatchObject([{ code: "auth_revoked", model: null }]);
+      await expect(
+        differentialSubjectVerdict({
+          harnessId: "claude",
+          profile: work,
+          model: null,
+          quota: { snapshots: [], absences: [] },
+          transients: transientsOf(first, second),
+        }),
+      ).resolves.toMatchObject({ code: "auth_revoked", model: null });
+    },
+  );
 });
 
 describe("a refusal of a known model (#609 control)", () => {
@@ -429,14 +432,16 @@ describe("a refusal of a known model (#609 control)", () => {
 
 describe("a subscription-wide refusal (#609)", () => {
   it.each([
-    ["the entitlement result on a run naming a model", OPUS, orgDisabledResult],
-    ["the typed retry frame on a run naming a model", OPUS, orgRetryFrame],
-    ["the entitlement result on a run naming none", null, orgDisabledResult],
-    ["the exact stdout result code on a run naming a model (#318)", OPUS, orgExactCode],
-    ["the exact stdout result code on a run naming none (#318)", null, orgExactCode],
+    ["recorded entitlement result", OPUS, orgDisabledResult, "oauth_org_not_allowed"],
+    ["typed retry", OPUS, orgRetryFrame, "oauth_org_not_allowed"],
+    ["recorded entitlement result", null, orgDisabledResult, "oauth_org_not_allowed"],
+    ["stdout entitlement code", OPUS, orgExactCode, "oauth_org_not_allowed"],
+    ["stdout entitlement code", null, orgExactCode, "oauth_org_not_allowed"],
+    ["stdout verification hold", OPUS, heldExactCode, HELD_CODE],
+    ["stdout verification hold", null, heldExactCode, HELD_CODE],
   ] as const)(
-    "%s covers every model of that exact subject for an hour",
-    async (_name, model, frames) => {
+    "%s with model %s covers every model of that subject for an hour",
+    async (_name, model, frames, detail) => {
       const f = fixture();
       f.refused({ model }, frames);
       const [mark, ...others] = f.ledger.live();
@@ -448,13 +453,14 @@ describe("a subscription-wide refusal (#609)", () => {
         model: null,
         code: "capability_refused",
         source: "attempt_stream",
-        detail: "oauth_org_not_allowed",
+        detail,
       });
       expect(Date.parse(mark!.expires_at) - Date.parse(mark!.observed_at)).toBe(60 * 60_000);
       expect(await f.listed(work)).toMatchObject({
         verification: "failed",
-        detail: "oauth_org_not_allowed",
+        detail,
       });
+      expect((await f.listed(spare)).verification).toBe("passed");
       for (const other of [OPUS, SONNET, null]) {
         expect(await f.pin(work, other)).toContain("credential is unusable (capability_refused)");
         expect(await f.pool(other)).toEqual(["spare"]);
@@ -462,40 +468,52 @@ describe("a subscription-wide refusal (#609)", () => {
     },
   );
 
-  it("is the differential's verdict too, on the subject's own route", async () => {
-    await expect(
-      differentialSubjectVerdict({
-        harnessId: "claude",
-        profile: work,
-        model: OPUS,
-        quota: { snapshots: [], absences: [] },
-        transients: transientsOf(orgRetryFrame),
-      }),
-    ).resolves.toMatchObject({
-      code: "capability_refused",
-      model: null,
-      profile_id: "work",
-      credential_route: "vendor_native",
-      detail: "oauth_org_not_allowed",
-    });
-  });
+  it.each([
+    ["organization retry", orgRetryFrame, "oauth_org_not_allowed"],
+    ["verification hold", heldExactCode, HELD_CODE],
+  ] as const)(
+    "the differential keeps the %s on the subject's own route",
+    async (_name, frames, detail) => {
+      await expect(
+        differentialSubjectVerdict({
+          harnessId: "claude",
+          profile: work,
+          model: OPUS,
+          quota: { snapshots: [], absences: [] },
+          transients: transientsOf(frames),
+        }),
+      ).resolves.toMatchObject({
+        code: "capability_refused",
+        model: null,
+        profile_id: "work",
+        credential_route: "vendor_native",
+        detail,
+      });
+    },
+  );
 
-  it("never reaches another profile, harness or API-key route", async () => {
-    const f = fixture();
-    f.refused({ model: OPUS }, orgDisabledResult);
-    const live = f.ledger.live();
-    expect((await f.listed(spare)).verification).toBe("passed");
-    expect(await f.pin(spare, OPUS)).toBe("available");
-    const applies = (harness_id: string, profile_id: string, route: CredentialRoute) =>
-      applicableCredentialUnusable(
-        { harness_id, profile_id },
-        { unusable: live, model: SONNET, route },
-      );
-    expect(applies("claude", "work", "vendor_native")).not.toBeNull();
-    expect(applies("claude", "work", "managed_api_key")).toBeNull();
-    expect(applies("claude", "spare", "vendor_native")).toBeNull();
-    expect(applies("codex", "work", "vendor_native")).toBeNull();
-  });
+  it.each([
+    ["recorded organization refusal", orgDisabledResult],
+    ["verification hold", heldExactCode],
+  ] as const)(
+    "%s never reaches another profile, harness or API-key route",
+    async (_name, frames) => {
+      const f = fixture();
+      f.refused({ model: OPUS }, frames);
+      const live = f.ledger.live();
+      expect((await f.listed(spare)).verification).toBe("passed");
+      expect(await f.pin(spare, OPUS)).toBe("available");
+      const applies = (harness_id: string, profile_id: string, route: CredentialRoute) =>
+        applicableCredentialUnusable(
+          { harness_id, profile_id },
+          { unusable: live, model: SONNET, route },
+        );
+      expect(applies("claude", "work", "vendor_native")).not.toBeNull();
+      expect(applies("claude", "work", "managed_api_key")).toBeNull();
+      expect(applies("claude", "spare", "vendor_native")).toBeNull();
+      expect(applies("codex", "work", "vendor_native")).toBeNull();
+    },
+  );
 
   it("on the default subscription subject stays on that route and off the registered rows", async () => {
     const f = fixture();
@@ -590,27 +608,26 @@ describe("a subscription-wide refusal (#609)", () => {
     expect(f.ledger.live()).toHaveLength(1);
   });
 
-  it("expires with its bounded TTL", () => {
+  it.each([
+    ["recorded organization refusal", orgDisabledResult],
+    ["stdout organization refusal", orgExactCode],
+    ["verification hold", heldExactCode],
+  ] as const)("%s clears on service, credential changes and expiry", (_name, frames) => {
     const f = fixture();
-    f.refused({ model: OPUS }, orgDisabledResult);
-    f.advance(59 * 60_000);
-    expect(f.ledger.live()).toHaveLength(1);
-    f.advance(61_000);
-    expect(f.ledger.live()).toEqual([]);
-  });
-
-  it("from the exact stdout result code keeps the class's own recovery: service, credential change, expiry (#318)", () => {
-    const f = fixture();
-    f.refused({ model: OPUS }, orgExactCode);
+    const refuse = () => {
+      f.refused({ model: OPUS }, frames);
+      expect(f.ledger.live()).toHaveLength(1);
+    };
+    refuse();
     f.served({ model: SONNET }, SONNET);
     expect(f.ledger.live()).toEqual([]);
-    f.refused({ model: OPUS }, orgExactCode);
+    refuse();
     f.ledger.clearSubject("claude", "work");
     expect(f.ledger.live()).toEqual([]);
-    f.refused({ model: OPUS }, orgExactCode);
+    refuse();
     f.ledger.noteCredentialChange();
     expect(f.ledger.live()).toEqual([]);
-    f.refused({ model: OPUS }, orgExactCode);
+    refuse();
     f.advance(59 * 60_000);
     expect(f.ledger.live()).toHaveLength(1);
     f.advance(61_000);
@@ -634,51 +651,34 @@ describe("a subscription-wide refusal (#609)", () => {
     expect(await f.pin(work, OPUS)).toBe("available");
   });
 
-  it("a credential change voids it, and a try bound before the change cannot recreate it", async () => {
+  it.each([
+    ["recorded organization refusal", orgDisabledResult, true],
+    ["verification hold", heldExactCode, false],
+  ] as const)("%s in flight cannot restore a cleared credential", async (_name, frames, prior) => {
     const f = fixture();
-    f.refused({ model: OPUS }, orgDisabledResult);
+    if (prior) f.refused({ model: OPUS }, frames);
     const inFlight = f.dispatch({ model: OPUS });
-    inFlight.refuse(orgDisabledResult);
+    inFlight.refuse(frames);
     f.ledger.clearSubject("claude", "work");
     expect(f.ledger.live()).toEqual([]);
     inFlight.fail();
     expect(f.ledger.live()).toEqual([]);
     expect((await f.listed(work)).verification).toBe("passed");
-    f.refused({ profile: spare, model: OPUS }, orgDisabledResult);
-    f.refused({ model: OPUS }, orgDisabledResult);
+    if (prior) f.refused({ profile: spare, model: OPUS }, frames);
+    f.refused({ model: OPUS }, frames);
+    expect(
+      f.ledger
+        .live()
+        .map((mark) => mark.profile_id)
+        .sort(),
+    ).toEqual(prior ? ["spare", "work"] : ["work"]);
     f.ledger.noteCredentialChange();
     expect(f.ledger.live()).toEqual([]);
   });
 });
 
 describe("a verification hold: the exact stdout code, account-wide under its own name", () => {
-  it.each([OPUS, null])(
-    "on a run naming %s covers every model of that exact subject for an hour",
-    async (model) => {
-      const f = fixture();
-      f.refused({ model }, heldExactCode);
-      const [mark, ...others] = f.ledger.live();
-      expect(others).toEqual([]);
-      expect(mark).toMatchObject({
-        harness_id: "claude",
-        profile_id: "work",
-        credential_route: "vendor_native",
-        model: null,
-        code: "capability_refused",
-        source: "attempt_stream",
-        detail: HELD_CODE,
-      });
-      expect(Date.parse(mark!.expires_at) - Date.parse(mark!.observed_at)).toBe(60 * 60_000);
-      expect(await f.listed(work)).toMatchObject({ verification: "failed", detail: HELD_CODE });
-      expect((await f.listed(spare)).verification).toBe("passed");
-      for (const other of [OPUS, SONNET, null]) {
-        expect(await f.pin(work, other)).toContain("credential is unusable (capability_refused)");
-        expect(await f.pool(other)).toEqual(["spare"]);
-      }
-    },
-  );
-
-  it("is classified by the code alone, never transport, and is the differential's verdict", async () => {
+  it("requires the exact verification code for classification and recording", () => {
     expect(transientsOf(heldExactCode)).toMatchObject([
       {
         category: "capability_refused",
@@ -688,29 +688,8 @@ describe("a verification hold: the exact stdout code, account-wide under its own
       },
     ]);
     expect(transientsOf(heldWordsOnly)).toEqual([]);
-    await expect(
-      differentialSubjectVerdict({
-        harnessId: "claude",
-        profile: work,
-        model: OPUS,
-        quota: { snapshots: [], absences: [] },
-        transients: transientsOf(heldExactCode),
-      }),
-    ).resolves.toMatchObject({ code: "capability_refused", model: null, detail: HELD_CODE });
-  });
-
-  it("keeps the class's own recovery: service, credential change, expiry", () => {
     const f = fixture();
-    f.refused({ model: OPUS }, heldExactCode);
-    f.served({ model: SONNET }, SONNET);
-    expect(f.ledger.live()).toEqual([]);
-    f.refused({ model: OPUS }, heldExactCode);
-    f.ledger.clearSubject("claude", "work");
-    expect(f.ledger.live()).toEqual([]);
-    f.refused({ model: OPUS }, heldExactCode);
-    f.advance(59 * 60_000);
-    expect(f.ledger.live()).toHaveLength(1);
-    f.advance(61_000);
+    f.refused({ model: OPUS }, heldWordsOnly);
     expect(f.ledger.live()).toEqual([]);
   });
 
@@ -724,12 +703,6 @@ describe("a verification hold: the exact stdout code, account-wide under its own
     failed.refused({ model: OPUS }, apiRetry(HELD_CODE));
     expect(failed.ledger.live()).toEqual([]);
     expect(transientsOf(apiRetry(HELD_CODE))).toEqual([]);
-  });
-
-  it("the same words with no code record nothing", () => {
-    const f = fixture();
-    f.refused({ model: OPUS }, heldWordsOnly);
-    expect(f.ledger.live()).toEqual([]);
   });
 
   it("a later authenticated quota read does not lift it, though it lifts an auth rejection", async () => {
@@ -747,33 +720,6 @@ describe("a verification hold: the exact stdout code, account-wide under its own
     auth.quotaRead();
     expect((await auth.listed(work)).verification).toBe("passed");
     expect(await auth.pool(OPUS)).toEqual(["spare", "work"]);
-  });
-
-  it("a credential change voids it, and a try bound before the change cannot recreate it", () => {
-    const f = fixture();
-    const inFlight = f.dispatch({ model: OPUS });
-    inFlight.refuse(heldExactCode);
-    f.ledger.clearSubject("claude", "work");
-    inFlight.fail();
-    expect(f.ledger.live()).toEqual([]);
-    f.refused({ model: OPUS }, heldExactCode);
-    f.ledger.noteCredentialChange();
-    expect(f.ledger.live()).toEqual([]);
-  });
-
-  it("never reaches another profile, harness or route", async () => {
-    const f = fixture();
-    f.refused({ model: OPUS }, heldExactCode);
-    expect(await f.pin(spare, OPUS)).toBe("available");
-    const applies = (harness_id: string, profile_id: string, route: CredentialRoute) =>
-      applicableCredentialUnusable(
-        { harness_id, profile_id },
-        { unusable: f.ledger.live(), model: SONNET, route },
-      );
-    expect(applies("claude", "work", "vendor_native")).not.toBeNull();
-    expect(applies("claude", "work", "managed_api_key")).toBeNull();
-    expect(applies("claude", "spare", "vendor_native")).toBeNull();
-    expect(applies("codex", "work", "vendor_native")).toBeNull();
   });
 });
 
@@ -888,6 +834,19 @@ describe("the real Orchestrator's account path (#609)", () => {
       yield emit({ type: "completed" });
     };
 
+  function runPinnedM2(e: ReturnType<typeof evidence>, pinned: "a" | "b") {
+    return run({
+      mode: "agent",
+      profiles: ["a", "b"],
+      pinned,
+      maxRetries: 0,
+      model: "m2",
+      deps: e.deps,
+      models: inventory,
+      script: refusingA(() => []),
+    });
+  }
+
   it("unpinned, no model: rotates as before, leaves only the soft mark, emits no hard verdict", async () => {
     const e = evidence();
     const o = await run({
@@ -925,18 +884,8 @@ describe("the real Orchestrator's account path (#609)", () => {
     expect(e.unusable.live()).toEqual([]);
     // A pin never records the soft mark: no hard or soft memory of this refusal.
     expect(e.refusals.live()).toEqual([]);
-    const second = await run({
-      mode: "agent",
-      profiles: ["a", "b"],
-      pinned: "a",
-      maxRetries: 0,
-      model: "m2",
-      deps: e.deps,
-      models: inventory,
-      script: refusingA(() => []),
-    });
-    expect(second.spawns.map((spawn) => spawn.profile)).toEqual(["a"]);
-    expect(second.spawns[0]?.model).toBe("m2");
+    const second = await runPinnedM2(e, "a");
+    expect(second.spawns).toMatchObject([{ profile: "a", model: "m2" }]);
   }, 120_000);
 
   it("a known model's refusal stays exact: the other model of that row still runs", async () => {
@@ -955,17 +904,8 @@ describe("the real Orchestrator's account path (#609)", () => {
     expect(e.unusable.live()).toMatchObject([
       { profile_id: "a", model: "m1", credential_route: "vendor_native" },
     ]);
-    const other = await run({
-      mode: "agent",
-      profiles: ["a", "b"],
-      pinned: "a",
-      maxRetries: 0,
-      model: "m2",
-      deps: e.deps,
-      models: inventory,
-      script: refusingA(() => []),
-    });
-    expect(other.spawns.map((spawn) => spawn.model)).toEqual(["m2"]);
+    const other = await runPinnedM2(e, "a");
+    expect(other.spawns).toMatchObject([{ profile: "a", model: "m2" }]);
   }, 120_000);
 
   it("a prose-only org refusal on a named model rotates as before and leaves the other model usable", async () => {
@@ -987,17 +927,8 @@ describe("the real Orchestrator's account path (#609)", () => {
     expect(
       first.events.find((event) => event.type === "route.profile.credential_unusable")?.payload,
     ).toMatchObject({ profile_id: "a", model: "m1" });
-    const other = await run({
-      mode: "agent",
-      profiles: ["a", "b"],
-      pinned: "a",
-      maxRetries: 0,
-      model: "m2",
-      deps: e.deps,
-      models: inventory,
-      script: refusingA(() => []),
-    });
-    expect(other.spawns.map((spawn) => spawn.model)).toEqual(["m2"]);
+    const other = await runPinnedM2(e, "a");
+    expect(other.spawns).toMatchObject([{ profile: "a", model: "m2" }]);
   }, 120_000);
 
   it("a subscription-wide refusal on a named model refuses that row for another model, not its sibling", async () => {
@@ -1018,29 +949,11 @@ describe("the real Orchestrator's account path (#609)", () => {
     expect(
       first.events.find((event) => event.type === "route.profile.credential_unusable")?.payload,
     ).toMatchObject({ profile_id: "a", model: null, detail: "oauth_org_not_allowed" });
-    const pinnedThere = await run({
-      mode: "agent",
-      profiles: ["a", "b"],
-      pinned: "a",
-      maxRetries: 0,
-      model: "m2",
-      deps: e.deps,
-      models: inventory,
-      script: refusingA(() => []),
-    });
+    const pinnedThere = await runPinnedM2(e, "a");
     expect(pinnedThere.spawns).toEqual([]);
     expect(pinnedThere.result.lifecycle).toBe("failed");
-    const sibling = await run({
-      mode: "agent",
-      profiles: ["a", "b"],
-      pinned: "b",
-      maxRetries: 0,
-      model: "m2",
-      deps: e.deps,
-      models: inventory,
-      script: refusingA(() => []),
-    });
-    expect(sibling.spawns.map((spawn) => spawn.profile)).toEqual(["b"]);
+    const sibling = await runPinnedM2(e, "b");
+    expect(sibling.spawns).toMatchObject([{ profile: "b", model: "m2" }]);
   }, 120_000);
 
   /** #318's observed shape: an account that acted hops on a typed limit, and the

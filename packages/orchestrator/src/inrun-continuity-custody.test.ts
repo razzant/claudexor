@@ -7,6 +7,7 @@ import {
   limit,
   crash,
   fileStoreContinuity,
+  tempStoreRoot,
 } from "./inrun-continuity.test-support.js";
 
 describe("native carrier custody", () => {
@@ -96,9 +97,11 @@ describe("native carrier custody", () => {
   });
 
   it("a source that cannot be retired leaves a stale copy, not a failed attempt", async () => {
+    const stores = tempStoreRoot();
     const store = fileStoreContinuity();
     const o = await run({
       mode: "agent",
+      storeRoot: stores,
       profiles: ["a", "b"],
       continuity: {
         ...store,
@@ -115,7 +118,7 @@ describe("native carrier custody", () => {
         },
       },
       script: function* ({ profile, spec, emit }) {
-        if (profile === "a") seedSession(spec.cwd, "a", "sid-busy");
+        if (profile === "a") seedSession(stores, "a", "sid-busy");
         yield emit({ type: "started", payload: { native_session_id: "sid-busy" } });
         if (profile === "a") {
           yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
@@ -134,27 +137,11 @@ describe("native carrier custody", () => {
     expect(o.receipts.map((r) => r["carrier"])).toEqual(["native_moved"]);
     // Removal that failed (possibly part-way) is not a confirmed retirement.
     expect(o.receipts[0]).toMatchObject({ sourceRetirement: "not_confirmed" });
-  });
-
-  it("a same-account native resume retires nothing and records no retirement fact", async () => {
-    const o = await run({
-      mode: "agent",
-      profiles: ["a"],
-      script: function* ({ spec, emit, tryOfProfile }) {
-        seedSession(spec.cwd, "a", "sid-same");
-        yield emit({ type: "started", payload: { native_session_id: "sid-same" } });
-        if (tryOfProfile === 1) {
-          yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
-          return yield* crash(emit);
-        }
-        yield emit({ type: "message", text: "finished", final: true });
-        yield emit({ type: "completed" });
-      },
-    });
-    expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
-    expect(o.receipts).toHaveLength(1);
-    expect(o.receipts[0]).toMatchObject({ carrier: "native" });
-    expect(o.receipts[0]).not.toHaveProperty("sourceRetirement");
+    const file = (profile: string) => join(o.stores[profile]!, "sessions", "sid-busy.jsonl");
+    expect(o.capsule).toMatchObject({ holderProfileId: "b", file: file("b") });
+    for (const profile of ["a", "b"]) {
+      expect(readFileSync(file(profile), "utf8")).toBe('{"sid":"sid-busy"}\n');
+    }
   });
 
   it.each([false, true])("pins listed attested models on native carriers (hop=%s)", async (hop) => {

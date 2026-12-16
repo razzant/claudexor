@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
-import type { CredentialUnusableObservation, HarnessRunSpec } from "@claudexor/schema";
+import { HarnessRunSpec, type CredentialUnusableObservation } from "@claudexor/schema";
 import type { RunInput } from "./orchestrator.js";
 import {
   OrchestratorCredentials,
@@ -64,7 +64,6 @@ function fixture() {
   const adapter = { id: "cursor" } as HarnessAdapter;
   return {
     recorded,
-    change: (next: number) => (generation = next),
     verdict: async (bindAt: number) => {
       generation = bindAt;
       const refusal = preProgressRefusalSubject(memory, "cursor", spec);
@@ -139,55 +138,64 @@ describe("OrchestratorCredentials differential verdict fence (#363)", () => {
     expect(result).toHaveProperty("poolExhausted");
     expect(ledger.live()).toEqual([]);
   });
-  it("does not record an asynchronous local probe after native or API credential change", async () => {
-    for (const api of [false, true]) {
-      const ledger = new CredentialUnusableLedger();
-      const spec = {
-        model_hint: "m",
-        auth_preference: api ? "api_key" : "subscription",
-        credential_profile: {
-          profile_id: "a",
+  it.each([false, true])(
+    "records a local probe only for the current credential (changed=%s)",
+    async (changed) => {
+      for (const api of [false, true]) {
+        const ledger = new CredentialUnusableLedger();
+        const spec = {
+          model_hint: "m",
+          auth_preference: api ? "api_key" : "subscription",
+          credential_profile: {
+            profile_id: "a",
+            harness_id: "claude",
+            credential_kind: api ? "api_key" : "config_dir_login",
+          },
+          extra: {},
+        } as unknown as HarnessRunSpec;
+        let complete!: (value: unknown) => void;
+        const result = new Promise((resolve) => {
+          complete = resolve;
+        });
+        const unbound = vi.fn();
+        const host = {
+          quotaSnapshots: () => [],
+          quotaAbsences: () => [],
+          credentialUnusable: () => ledger.live(),
+          credentialEvidence: () => ledger,
+          credentialObserverFactory: () => (subject: CredentialExecutionSubject) =>
+            createCredentialExecutionObserver(ledger, ledger.bind(subject)),
+          recordCredentialUnusable: unbound,
+        } as unknown as CredentialResolutionHost;
+        const adapter = {
+          id: "claude",
+          probeCredentialProfile: vi.fn(() => result),
+        } as unknown as HarnessAdapter;
+        const probe = new OrchestratorCredentials(host)
+          .rotationObservations(adapter, spec, [], null)
+          .probeCurrentSubject();
+        expect(adapter.probeCredentialProfile).toHaveBeenCalledTimes(1);
+        if (changed) ledger.clearSubject("claude", "a");
+        complete({
           harness_id: "claude",
-          credential_kind: api ? "api_key" : "config_dir_login",
-        },
-        extra: {},
-      } as unknown as HarnessRunSpec;
-      let complete!: (value: unknown) => void;
-      const result = new Promise((resolve) => {
-        complete = resolve;
-      });
-      const host = {
-        quotaSnapshots: () => [],
-        quotaAbsences: () => [],
-        credentialUnusable: () => ledger.live(),
-        credentialEvidence: () => ledger,
-        credentialObserverFactory: () => (subject: CredentialExecutionSubject) =>
-          createCredentialExecutionObserver(ledger, ledger.bind(subject)),
-        recordCredentialUnusable: () => {
-          throw new Error("unbound recording");
-        },
-      } as unknown as CredentialResolutionHost;
-      const adapter = {
-        id: "claude",
-        probeCredentialProfile: () => result,
-      } as unknown as HarnessAdapter;
-      const probe = new OrchestratorCredentials(host)
-        .rotationObservations(adapter, spec, [], null)
-        .probeCurrentSubject();
-      ledger.clearSubject("claude", "a");
-      complete({
-        harness_id: "claude",
-        profile_id: "a",
-        availability: "available",
-        verification: "failed",
-        verification_source: "local_store",
-        last_verified_at: null,
-      });
-      expect(await probe).toMatchObject({ code: "verification_failed" });
-      expect(ledger.live()).toEqual([]);
-    }
-  });
-  it("fences the legacy default subject and preserves its actual quota route", async () => {
+          profile_id: "a",
+          availability: "available",
+          verification: "failed",
+          verification_source: "local_store",
+          last_verified_at: null,
+        });
+        const expected = { code: "verification_failed", profile_id: "a", source: "local_probe" };
+        expect(await probe).toMatchObject(expected);
+        expect(unbound).not.toHaveBeenCalled();
+        expect(ledger.live()).toMatchObject(
+          changed
+            ? []
+            : [{ ...expected, credential_route: api ? "managed_api_key" : "vendor_native" }],
+        );
+      }
+    },
+  );
+  it("keeps a default poller refusal on its native route without storing a second copy", async () => {
     const ledger = new CredentialUnusableLedger();
     const host = {
       quotaSnapshots: () => [],
@@ -219,7 +227,12 @@ describe("OrchestratorCredentials differential verdict fence (#363)", () => {
     const adapter = { id: "claude" } as HarnessAdapter;
     const late = credentials.rotationObservations(adapter, spec, [], null).probeCurrentSubject();
     ledger.clearDefaultSubjects();
-    expect(await late).toMatchObject({ profile_id: null, code: "auth_revoked" });
+    expect(await late).toMatchObject({
+      profile_id: null,
+      code: "auth_revoked",
+      credential_route: "vendor_native",
+      source: "vendor_poller",
+    });
     expect(ledger.live()).toEqual([]);
     const api = { ...spec, auth_preference: "api_key" } as HarnessRunSpec;
     expect(
@@ -245,22 +258,24 @@ describe("OrchestratorCredentials differential verdict fence (#363)", () => {
   });
 });
 
+const row = (profileId: string) => ({
+  profile_id: profileId,
+  harness_id: "stub",
+  display_name: profileId,
+  credential_kind: "config_dir_login" as const,
+  isolation_locator: `/tmp/stub-${profileId}`,
+  secret_ref: null,
+  enabled: true,
+  created_at: null,
+});
+
 describe("reviewer seat account preflight (#532)", () => {
-  const row = (profileId: string) => ({
-    profile_id: profileId,
-    harness_id: "stub",
-    display_name: profileId,
-    credential_kind: "config_dir_login" as const,
-    isolation_locator: `/tmp/stub-${profileId}`,
-    secret_ref: null,
-    enabled: true,
-    created_at: null,
-  });
   function seats(ready: boolean, runStartProbe?: CredentialResolutionHost["runStartProbe"]) {
     const probes: Array<{ profileId: string; signal: AbortSignal | undefined; options: unknown }> =
       [];
     const adapter = {
       id: "stub",
+      run: vi.fn(),
       async probeCredentialProfile(
         profile: { profile_id: string },
         signal?: AbortSignal,
@@ -289,7 +304,7 @@ describe("reviewer seat account preflight (#532)", () => {
       authPreferenceForHarness: () => "auto",
       ...(runStartProbe ? { runStartProbe } : {}),
     } as unknown as CredentialResolutionHost;
-    return { probes, credentials: new OrchestratorCredentials(host) };
+    return { probes, credentials: new OrchestratorCredentials(host), adapter };
   }
   const seat = (credentialProfileId: string | null) => ({
     harnessId: "stub",
@@ -333,9 +348,31 @@ describe("reviewer seat account preflight (#532)", () => {
     expect(owner.map((call) => call.profileId)).toEqual(expect.arrayContaining(["a", "b"]));
     expect(probes).toHaveLength(owner.length);
     expect(rotations).toEqual([]);
+    const initial = structuredClone(owner);
     await credentials.readyProfileIdsForRotation(input, "stub", null);
     expect(rotations).toEqual(["stub"]);
-    expect(probes.length).toBeGreaterThan(owner.length);
+    expect(owner).toEqual(initial);
+    expect(
+      probes
+        .slice(initial.length)
+        .map((call) => call.profileId)
+        .sort(),
+    ).toEqual(["a", "b"]);
+  });
+
+  it("checks the current subject with one physical probe and no generation", async () => {
+    const { adapter, probes, credentials } = seats(true);
+    const spec = HarnessRunSpec.parse({
+      session_id: "current",
+      intent: "explain",
+      prompt: "fixture",
+      cwd: "/repo",
+      credential_profile: row("work"),
+    });
+    const observed = credentials.rotationObservations(adapter, spec, [], null);
+    await expect(observed.probeCurrentSubject()).resolves.toBeNull();
+    expect(probes.map((call) => call.profileId)).toEqual(["work"]);
+    expect(adapter.run).not.toHaveBeenCalled();
   });
 
   it("an automatic seat keeps the ordinary probe, without the pin fact", async () => {
@@ -350,16 +387,6 @@ describe("reviewer seat account preflight (#532)", () => {
 
 describe("withheld $0 Ask account choice (production preflight)", () => {
   it("prefers the vendor-verified row; pins, bindings and other modes keep theirs", async () => {
-    const row = (profileId: string) => ({
-      profile_id: profileId,
-      harness_id: "stub",
-      display_name: profileId,
-      credential_kind: "config_dir_login" as const,
-      isolation_locator: `/tmp/stub-${profileId}`,
-      secret_ref: null,
-      enabled: true,
-      created_at: null,
-    });
     // The quota poller's authenticated read of one account with that account's own token.
     const vendorRead = (profileId: string) => ({
       subject: {

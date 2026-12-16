@@ -1,7 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { EventLog, readRunEvents } from "@claudexor/event-log";
 import { RunFailure } from "@claudexor/schema";
@@ -19,40 +19,32 @@ afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-function written(failure: Parameters<typeof writeFailure>[2]): RunFailure {
+function written(failure: Parameters<typeof writeFailure>[2]) {
   const root = mkdtempSync(join(tmpdir(), "claudexor-write-failure-"));
   dirs.push(root);
   const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
   const paths = store.createRun("run-1");
   writeFailure(store, paths, failure);
-  return RunFailure.parse(store.readYaml(join(paths.finalDir, "failure.yaml")));
+  const raw = store.readYaml(join(paths.finalDir, "failure.yaml"));
+  return { raw, parsed: RunFailure.parse(raw) };
 }
 
 const base = { phase: "harness", category: "harness_error", safeMessage: "at capacity" };
 
 describe("writeFailure vendorFailure", () => {
-  it("writes the vendor's typed failure verbatim beside the engine's own record", () => {
-    const vendorFailure = {
-      code: "server_overloaded",
-      message: "Selected model is at capacity. Please try a different model.",
-      source: "codex_rollout",
-    };
-    const failure = written({ ...base, vendorFailure });
-    expect(failure.vendorFailure).toEqual(vendorFailure);
-    // The engine's own classification is untouched by the vendor's code.
-    expect(failure.category).toBe("harness_error");
-    expect(failure.code).toBeNull();
-  });
-
-  it("writes null when there is no vendor-typed evidence (omitted or null)", () => {
-    expect(written(base).vendorFailure).toBeNull();
-    expect(written({ ...base, vendorFailure: null }).vendorFailure).toBeNull();
-  });
+  it.each([{}, { vendorFailure: null }])(
+    "writes an explicit null without vendor evidence (%j)",
+    (options) => {
+      const { raw, parsed } = written({ ...base, ...options });
+      expect(raw).toHaveProperty("vendorFailure", null);
+      expect(parsed.vendorFailure).toBeNull();
+    },
+  );
 
   it("redacts a secret-like token inside the vendor's words and keeps null parts null (INV-146)", () => {
     // Assembled at runtime so the source never holds a contiguous secret-like token.
     const token = ["sk-or-v1", "c".repeat(40)].join("-");
-    const failure = written({
+    const { parsed: failure } = written({
       ...base,
       vendorFailure: { code: null, message: `rejected key ${token}`, source: "codex_rollout" },
     });
@@ -137,6 +129,52 @@ describe("writeCancelledMediaFailure relabels the record its caller already read
     });
   });
 });
+
+it.each([false, true])(
+  "announces an immediate Ask cancellation summary only after writing it (blocked=%s)",
+  (blocked) => {
+    const root = mkdtempSync(join(tmpdir(), "claudexor-cancel-summary-"));
+    dirs.push(root);
+    const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
+    const paths = store.createRun("run-1");
+    const summary = join(paths.finalDir, "summary.md");
+    if (blocked) mkdirSync(summary);
+    const write = vi.spyOn(store, "writeText");
+    let atReady = "";
+    const log = new EventLog(paths.eventsPath, "run-1", "task-1", (event) => {
+      if (event.type === "output.ready" && !blocked && existsSync(summary))
+        atReady = readFileSync(summary, "utf8");
+    });
+    try {
+      const result = cancelledResult(
+        log,
+        "run-1",
+        "task-1",
+        "ask",
+        paths.root,
+        [],
+        undefined,
+        null,
+        undefined,
+        store,
+      );
+      expect(write).toHaveBeenCalledWith(summary, expect.stringContaining("run cancelled"));
+      expect(write.mock.results[0]?.type).toBe(blocked ? "throw" : "return");
+      const { events } = readRunEvents(paths.eventsPath);
+      expect(events.map((e) => e.type)).toEqual(
+        blocked ? ["run.failed"] : ["output.ready", "run.failed"],
+      );
+      expect(events.at(-1)?.payload).toMatchObject({ lifecycle: "cancelled" });
+      expect(result.lifecycle).toBe("cancelled");
+      if (!blocked) {
+        expect(events[0]?.payload).toMatchObject({ kind: "summary", path: "final/summary.md" });
+        expect(atReady).toContain("run cancelled");
+      }
+    } finally {
+      log.dispose();
+    }
+  },
+);
 
 describe("a terminal helper meets a line its run lost (#704)", () => {
   /** A queued run log whose durable sink refuses the line with text "lost";

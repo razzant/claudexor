@@ -22,7 +22,6 @@ import {
   TaskContract,
 } from "@claudexor/schema";
 import { createCursorAdapter } from "../../harness-cursor/src/index.js";
-import { newAttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { createAttemptTelemetry, observeAttemptTelemetry } from "./attemptTelemetry.js";
 import { runModelGovernedRoute, type ModelGovernedRoute } from "./modelGovernance.js";
 import { beginNativeRetry } from "./native-retry-telemetry.js";
@@ -109,13 +108,13 @@ async function cursorSpawn(
   catalog: HarnessModel[],
   options: { modelHint?: string; profile?: CredentialProfile } = {},
 ) {
-  let listed = 0;
+  const catalogKeys: Array<string | null | undefined> = [];
   const adapter = createCursorAdapter({
     cursorApiKey: () => "fixture-key",
-    resolveProfileSecret: () => "profile-key",
+    resolveProfileSecret: (ref) => `fixture-${ref}`,
     smokeIsolatedApiKey: async () => ({ ok: true, detail: "fixture" }),
-    listCursorModels: async () => {
-      listed += 1;
+    listCursorModels: async (env) => {
+      catalogKeys.push(env?.CURSOR_API_KEY);
       return catalog;
     },
     runCliHarness: async function* (opts) {
@@ -140,16 +139,16 @@ async function cursorSpawn(
   const events: HarnessEvent[] = [];
   for await (const event of runModelGovernedRoute(route(adapter, options.profile ?? null), spec))
     events.push(event);
-  return { events, listed, started: events.find((event) => event.type === "started") };
+  return { events, catalogKeys, started: events.find((event) => event.type === "started") };
 }
 
 describe("Cursor observed-model catalog proof reaches the final attempt", () => {
   it("keeps the raw label and adds the spawn's exact listed id, without another catalog read", async () => {
-    const { events, listed, started } = await cursorSpawn("GPT-5.5 High", CATALOG);
+    const { events, catalogKeys, started } = await cursorSpawn("GPT-5.5 High", CATALOG);
     expect(started?.observed_model).toBe("GPT-5.5 High");
     expect(started?.observed_model_catalog_match).toEqual(PROOF);
     // Both reads predate this proof: the processing preparation and the per-spawn model truth.
-    expect(listed).toBe(2);
+    expect(catalogKeys).toEqual(["fixture-key", "fixture-key"]);
     const telemetry = persist(events, "gpt-5.5-high");
     expect(telemetry.final_attempt_id).toBe("attempt");
     const attempt = telemetry.attempts[0];
@@ -164,9 +163,10 @@ describe("Cursor observed-model catalog proof reaches the final attempt", () => 
   });
 
   it("binds the proof to the pinned profile whose own catalog answered", async () => {
-    const { events } = await cursorSpawn("GPT-5.5 High", CATALOG, {
+    const { events, catalogKeys } = await cursorSpawn("GPT-5.5 High", CATALOG, {
       profile: cursorProfile("cursor-work"),
     });
+    expect(catalogKeys).toEqual(["fixture-cursor:cursor-work", "fixture-cursor:cursor-work"]);
     const attempt = persist(events, "gpt-5.5-high").attempts[0];
     expect(attempt?.profile_id).toBe("cursor-work");
     expect(attempt?.observed_model_catalog_match).toEqual({ ...PROOF, profile_id: "cursor-work" });
@@ -224,6 +224,9 @@ describe("Cursor observed-model catalog proof reaches the final attempt", () => 
     // The attempt loop observes every native try into ONE attempt record.
     const unproven = await cursorSpawn("GPT-5.5 High", [row("gpt-5.5", "GPT-5.5")]);
     const proven = await cursorSpawn("GPT-5.5 High", CATALOG);
+    expect(unproven.started?.observed_model).toBe("GPT-5.5 High");
+    expect(unproven.started).not.toHaveProperty("observed_model_catalog_match");
+    expect(proven.started?.observed_model_catalog_match).toEqual(PROOF);
     const attempt = persistTries([unproven.events, proven.events], "gpt-5.5-high").attempts[0];
     expect(attempt?.observed_model).toBe("GPT-5.5 High");
     expect(attempt?.observed_model_catalog_match).toBeNull();
@@ -235,6 +238,12 @@ describe("Cursor observed-model catalog proof reaches the final attempt", () => 
     });
     const second = await cursorSpawn("GPT-5.5 High", CATALOG, {
       profile: cursorProfile("cursor-b"),
+    });
+    expect(first.catalogKeys).toEqual(["fixture-cursor:cursor-a", "fixture-cursor:cursor-a"]);
+    expect(second.catalogKeys).toEqual(["fixture-cursor:cursor-b", "fixture-cursor:cursor-b"]);
+    expect(first.started?.observed_model_catalog_match).toEqual({
+      ...PROOF,
+      profile_id: "cursor-a",
     });
     expect(second.started?.observed_model_catalog_match).toEqual({
       ...PROOF,
@@ -319,7 +328,9 @@ describe("the per-spawn gate is the only author of the proof", () => {
         CATALOG,
       ),
     );
-    expect(out.map((ev) => ev.observed_model_catalog_match ?? null)).toEqual([PROOF, null, null]);
+    expect(out).toHaveLength(3);
+    expect(out[0]?.observed_model_catalog_match).toEqual(PROOF);
+    for (const ev of out.slice(1)) expect(ev).not.toHaveProperty("observed_model_catalog_match");
   });
 
   it("strips every forged value when the preparation supplied no catalog", async () => {
@@ -348,11 +359,9 @@ describe("the per-spawn gate is the only author of the proof", () => {
       ),
       profile,
     );
-    expect(out.map((ev) => ev.observed_model_catalog_match ?? null)).toEqual([
-      { ...PROOF, profile_id: "cursor-work" },
-      null,
-      null,
-    ]);
+    expect(out).toHaveLength(3);
+    expect(out[0]?.observed_model_catalog_match).toEqual({ ...PROOF, profile_id: "cursor-work" });
+    for (const ev of out.slice(1)) expect(ev).not.toHaveProperty("observed_model_catalog_match");
   });
 });
 
@@ -428,8 +437,18 @@ describe("attempt pairing, proof lifetime and historical telemetry", () => {
       event({ type: "thinking", text: "Reading the repository." }),
     );
     expect(telemetry.outputMarkers.sawAgentProgress).toBe(true);
+    observeAttemptTelemetry(telemetry, event({ type: "file_change" }));
+    expect(telemetry.outputMarkers).toEqual({
+      sawAgentProgress: true,
+      sawSessionStart: true,
+      fileChanges: 1,
+    });
     beginNativeRetry(telemetry);
-    expect(telemetry.outputMarkers).toEqual(newAttemptOutputMarkers());
+    expect(telemetry.outputMarkers).toEqual({
+      sawAgentProgress: false,
+      sawSessionStart: false,
+      fileChanges: 0,
+    });
     expect(telemetry.observedModel).toBe("GPT-5.5 High");
     expect(telemetry.observedModelCatalogMatch).toBeNull();
   });

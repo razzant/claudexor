@@ -70,14 +70,19 @@ describe("arbitrate", () => {
     expect(res.decision.verification_basis).toBe("both");
   });
 
-  it("discloses an exact tie (winner by route order, not silently decisive)", () => {
-    const a = candidate("A");
-    const b = candidate("B"); // identical evidence on every axis
-    const res = arbitrate([a, b]);
-    expect(res.ranking[0]?.label).toBe("A"); // route order
-    expect(
-      res.decision.final_checks.some((c) => c.includes("tie: winner chosen by route order")),
-    ).toBe(true);
+  it("uses route order for an exact tie and discloses no decisive axis", () => {
+    for (const [first, second] of [
+      ["A", "B"],
+      ["B", "A"],
+    ] as const) {
+      const res = arbitrate([candidate(first), candidate(second)]);
+      expect(res.ranking[0]?.label).toBe(first);
+      expect(res.decision.winner).toBe(first);
+      expect(res.decision.decisive_axis).toBeNull();
+      expect(res.decision.final_checks).toContainEqual(
+        expect.stringContaining("tie: winner chosen by route order"),
+      );
+    }
     // A genuinely better candidate is NOT flagged as a tie.
     const c = candidate("C", { diffSize: 10 });
     const res2 = arbitrate([c, candidate("D", { diffSize: 999 })]);
@@ -137,72 +142,32 @@ describe("arbitrate", () => {
     expect(res.decision.apply_recommendation).not.toBe("apply");
   });
 
-  it("does not mask harness failures as no_op when the diff is empty", () => {
-    // A zero-configured-gate errored run: the producer appends the synthetic
-    // harness pseudo-gate for lifecycle, but computes the test counts from the
-    // configured gates only (0/0, not the polluted 0/1).
-    const res = arbitrate([
-      candidate("A", {
-        diffBytes: 0,
-        diffSize: 0,
-        gates: [
-          {
-            id: "harness",
-            status: "failed",
-            required: true,
-            command: "codex",
-            exit_code: 1,
-            duration_ms: 1,
-            stdout_tail: null,
-            stderr_tail: null,
-            output_truncated: false,
-          },
-        ],
-        testsPassed: 0,
-        testsTotal: 0,
-        finalReviewClean: false,
-      }),
-    ]);
-    expect(res.decision.facts.lifecycle).toBe("failed");
-    expect(res.decision.facts.reason).toBe("harness_failed");
-    expect(res.decision.apply_recommendation).not.toBe("apply");
-    // The pseudo-gate is lifecycle evidence, never a configured check: no
-    // resurrected "tests=0% / required gates FAILED / gates 0/1".
-    expect(res.decision.facts.checks).toBe("not_configured");
-    expect(res.decision.why_winner).toContain("tests=n/a");
-    expect(res.decision.final_checks).toContain("required gates n/a (none configured)");
-  });
+  const failedHarness = (): GateResult => ({ ...gate(false), id: "harness", command: "codex" });
 
-  it("keeps checks not_configured even when a producer repollutes the counts with the pseudo-gate", () => {
-    // Guard for the configuredGates() seam: a legacy/foreign producer that
-    // counted the synthetic harness row into testsTotal must still not flip
-    // the checks axis to failed — the gate rows are the ground truth.
-    const res = arbitrate([
-      candidate("A", {
-        diffBytes: 0,
-        diffSize: 0,
-        gates: [
-          {
-            id: "harness",
-            status: "failed",
-            required: true,
-            command: "codex",
-            exit_code: 1,
-            duration_ms: 1,
-            stdout_tail: null,
-            stderr_tail: null,
-            output_truncated: false,
-          },
-        ],
-        testsPassed: 0,
-        testsTotal: 1,
-        finalReviewClean: false,
-      }),
-    ]);
-    expect(res.decision.facts.lifecycle).toBe("failed");
-    expect(res.decision.facts.checks).toBe("not_configured");
-    expect(res.decision.final_checks).toContain("required gates n/a (none configured)");
-  });
+  it.each([0, 1])(
+    "keeps an errored empty diff separate from configured tests (testsTotal=%s)",
+    (testsTotal) => {
+      // A legacy producer may count the synthetic harness failure as a configured check.
+      const res = arbitrate([
+        candidate("A", {
+          diffBytes: 0,
+          diffSize: 0,
+          gates: [failedHarness()],
+          testsPassed: 0,
+          testsTotal,
+          finalReviewClean: false,
+        }),
+      ]);
+      expect(res.decision.facts.lifecycle).toBe("failed");
+      expect(res.decision.facts.reason).toBe("harness_failed");
+      expect(res.decision.apply_recommendation).not.toBe("apply");
+      // The pseudo-gate is lifecycle evidence, never a configured check: no
+      // resurrected "tests=0% / required gates FAILED / gates 0/1".
+      expect(res.decision.facts.checks).toBe("not_configured");
+      expect(res.decision.why_winner).toContain("tests=n/a");
+      expect(res.decision.final_checks).toContain("required gates n/a (none configured)");
+    },
+  );
 
   it("fails checks for a gate-less candidate with failing raw tests (base behavior kept)", () => {
     // sol counterexample 1: dropping the raw testsTotal>0 disjunct turned
@@ -217,17 +182,7 @@ describe("arbitrate", () => {
     // not leak into checks — configured gate passed, harness errored: the
     // record stays self-consistent (labels and checks both configured-only),
     // lifecycle still carries the harness failure.
-    const harnessRow = {
-      id: "harness",
-      status: "failed" as const,
-      required: true,
-      command: "codex",
-      exit_code: 1,
-      duration_ms: 1,
-      stdout_tail: null,
-      stderr_tail: null,
-      output_truncated: false,
-    };
+    const harnessRow = failedHarness();
     const res = arbitrate([
       candidate("A", { gates: [gate(true), harnessRow], testsPassed: 1, testsTotal: 1 }),
     ]);
@@ -241,17 +196,7 @@ describe("arbitrate", () => {
   it("keeps existing test-axis ordering between errored candidates (raw counts rank)", () => {
     // sol counterexample 3: routing the RANKING fraction through configured
     // counts made 1/10 and 9/10 both rank 100% and the 1/10 candidate win.
-    const harnessRow = {
-      id: "harness",
-      status: "failed" as const,
-      required: true,
-      command: "codex",
-      exit_code: 1,
-      duration_ms: 1,
-      stdout_tail: null,
-      stderr_tail: null,
-      output_truncated: false,
-    };
+    const harnessRow = failedHarness();
     const weak = candidate("weak", {
       gates: [gate(true), harnessRow],
       testsPassed: 1,
@@ -289,6 +234,8 @@ describe("arbitrate", () => {
     expect(res.decision.facts.review).toBe("approved");
     expect(res.decision.apply_recommendation).toBe("apply");
     expect(res.decision.verification_basis).toBe("cross_family_review");
+    expect(res.decision.why_winner).toContain("tests=n/a");
+    expect(res.decision.why_winner).not.toContain("tests=100%");
   });
 
   it("reports cross_family_review (not both) when only a NON-required gate is present", () => {
@@ -298,19 +245,7 @@ describe("arbitrate", () => {
       candidate("A", {
         testsPassed: 0,
         testsTotal: 0,
-        gates: [
-          {
-            id: "lint",
-            command: "lint",
-            exit_code: 0,
-            status: "passed",
-            duration_ms: 1,
-            required: false,
-            stdout_tail: null,
-            stderr_tail: null,
-            output_truncated: false,
-          },
-        ],
+        gates: [{ ...gate(true), id: "lint", command: "lint", required: false }],
       }),
     ]);
     expect(res.decision.facts.lifecycle).toBe("succeeded");
@@ -383,12 +318,6 @@ describe("arbitrate", () => {
     expect(estimated.decision.budget_summary.estimated).toBe(true);
   });
 
-  it("labels zero configured tests as n/a, never a vacuous 100%", () => {
-    const res = arbitrate([candidate("A", { gates: [], testsPassed: 0, testsTotal: 0 })]);
-    expect(res.decision.why_winner).toContain("tests=n/a");
-    expect(res.decision.why_winner).not.toContain("tests=100%");
-  });
-
   it("treats zero tests as zero test evidence in ranking (not a perfect score)", () => {
     const withTests = candidate("A", { testsPassed: 10, testsTotal: 10 });
     const noTests = candidate("B", { testsPassed: 0, testsTotal: 0 });
@@ -444,35 +373,23 @@ describe("arbitrate", () => {
       expect(a?.axes["tool_warnings"]).toBe("1");
     });
 
-    it("why_not_others names the decisive tie-breaker axis, never bare prose", () => {
+    it("explains the decisive tie-breaker for the winner and runner-up", () => {
       const res = fixture();
+      expect(res.decision.why_winner).toContain("tool_warnings");
       const reason = res.decision.why_not_others["A"] ?? "";
       expect(reason).toContain("tool_warnings");
       expect(reason).toContain("1");
       expect(reason).not.toContain("narrowly behind on tie-breakers");
     });
 
-    it("why_winner names the decisive axis", () => {
-      const res = fixture();
-      expect(res.decision.why_winner).toContain("tool_warnings");
-    });
-
     it("pairwise serializes every ranking axis, including the decisive one", () => {
       const res = fixture();
-      const pair = res.decision.winner ? res.pairwise[0] : undefined;
-      expect(pair).toBeDefined();
-      for (const key of res.decision.score_axes) {
-        expect(pair?.criteria[key]).toBeDefined();
-      }
-      expect(pair?.criteria["tool_warnings"]?.winner).not.toBe("tie");
-    });
-
-    it("an exact tie has no decisive axis (route-order disclosure stays)", () => {
-      const res = arbitrate([candidate("A"), candidate("B")]);
-      expect(res.decision.decisive_axis).toBeNull();
-      expect(
-        res.decision.final_checks.some((c) => c.includes("tie: winner chosen by route order")),
-      ).toBe(true);
+      expect(res.pairwise).toHaveLength(1);
+      const pair = res.pairwise[0]!;
+      for (const key of res.decision.score_axes) expect(pair.criteria[key]).toBeDefined();
+      expect([pair.candidate_a, pair.candidate_b].sort()).toEqual(["A", "B"]);
+      const side = pair.criteria["tool_warnings"]!.winner;
+      expect(side === "a" ? pair.candidate_a : side === "b" ? pair.candidate_b : null).toBe("B");
     });
   });
 });
@@ -517,7 +434,8 @@ describe("required_gates axis format matches its ranking predicate", () => {
     // QA-028: the axis value and label on ONE surface may never disagree —
     // and the decisive-axis disclosure must be able to EXPLAIN the pick, so
     // the two candidates' formats must differ when their values do.
-    expect(winner?.gates).not.toBe(loser?.gates);
+    expect(record.winner).toBe("B");
+    expect(winner?.gates).toBe("required gates n/a (none configured)");
     expect(loser?.gates).toContain("FAILED");
     expect(loser?.gates).toContain("harness errored");
   });

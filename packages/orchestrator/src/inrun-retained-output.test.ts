@@ -11,7 +11,7 @@ import { RetainedAttemptOutput } from "./inrun-retained-output.js";
 import { crash, run, seedSession } from "./inrun-continuity.test-support.js";
 
 const dirs: string[] = [];
-afterEach(() => dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+afterEach(() => dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })), 0);
 
 const row = (seq: number, attempt: string, session: string, text: string, delta = true) =>
   JSON.stringify({
@@ -61,35 +61,15 @@ describe("RetainedAttemptOutput (journal projection)", () => {
     expect(text).not.toContain("another attempt");
     expect(text).toContain("Source log has 1 unreadable record(s); this is incomplete evidence.");
   });
-
-  it("adds a constrained final's machine truth that its display copy does not show", () => {
-    const dir = mkdtempSync(join(tmpdir(), "cx-retained-attempt-"));
-    dirs.push(dir);
-    writeFileSync(join(dir, "events.jsonl"), "");
-    const envelope = JSON.stringify({
-      work_report: { state: "completed", required_inputs: [] },
-      output: "",
-    });
-    const answer = new AnswerAssembly();
-    answer.observe({
-      type: "message",
-      text: "",
-      final: true,
-      payload: { work_report_envelope: envelope },
-    });
-    const output = new RetainedAttemptOutput(dir, "a01");
-    output.add("ses-1", answer, "not_applicable");
-    expect(output.text()).toBe(`Machine-readable final of session \`ses-1\`:\n\n${envelope}`);
-  });
 });
 
 describe("in-run packet carries the journal projection (scripted fake harness)", () => {
   it("identity mismatch after good text: the packet keeps the good try and drops the rejected session", async () => {
     const o = await run({
       mode: "agent",
-      profiles: ["a"],
+      profiles: ["a", "b"],
       maxRetries: 3,
-      script: function* ({ spec, emit, resume, tryOfProfile }) {
+      script: function* ({ spec, emit, tryOfProfile }) {
         if (tryOfProfile === 1) {
           seedSession(spec.cwd, "a", "sid-A");
           yield emit({ type: "started", payload: { native_session_id: "sid-A" } });
@@ -100,7 +80,6 @@ describe("in-run packet carries the journal projection (scripted fake harness)",
           return;
         }
         if (tryOfProfile === 2) {
-          expect(resume).toBe("sid-A");
           yield emit({ type: "message", text: "words of the wrong thread" });
           yield emit({
             type: "error",
@@ -110,14 +89,21 @@ describe("in-run packet carries the journal projection (scripted fake harness)",
           yield emit({ type: "completed" });
           return;
         }
-        expect(resume).toBeNull();
         yield emit({ type: "started", payload: { native_session_id: "sid-P" } });
         yield emit({ type: "message", text: "finished", final: true });
         yield emit({ type: "completed" });
       },
     });
     expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
-    expect(o.receipts.map((r) => r["carrier"])).toEqual(["native", "packet"]);
+    expect(o.spawns.map((s) => [s.profile, s.resume])).toEqual([
+      ["a", null],
+      ["a", "sid-A"],
+      ["a", null],
+    ]);
+    expect(o.receipts.map((r) => [r["carrier"], r["identityCheck"]])).toEqual([
+      ["native", "mismatch_before_effects"],
+      ["packet", "not_applicable"],
+    ]);
     const packet = o.spawns[2]!.prompt;
     expect(packet).toContain("good  text\n");
     expect(packet).not.toContain("wrong thread");
@@ -131,12 +117,14 @@ describe("in-run packet carries the journal projection (scripted fake harness)",
       work_report: { state: "completed", required_inputs: [] },
       output: "",
     });
+    let session = "";
     const o = await run({
       mode: "agent",
       profiles: ["a"],
       continuity: null,
-      script: function* ({ emit, tryOfProfile }) {
+      script: function* ({ spec, emit, tryOfProfile }) {
         if (tryOfProfile === 1) {
+          session = spec.session_id;
           yield emit({ type: "started" });
           yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
           yield emit({
@@ -155,6 +143,10 @@ describe("in-run packet carries the journal projection (scripted fake harness)",
     });
     expect(o.receipts.map((r) => r["carrier"])).toEqual(["packet"]);
     expect(o.spawns[1]!.prompt).toContain(envelope);
+    const file = join(o.attemptDir!, "continuation", "retained-output-try1.md");
+    expect(readFileSync(file, "utf8")).toBe(
+      `Machine-readable final of session \`${session}\`:\n\n${envelope}`,
+    );
   });
 
   it("a delta-only try of another adapter now reaches the packet as its exact text (cross-adapter evidence change)", async () => {
@@ -179,6 +171,9 @@ describe("in-run packet carries the journal projection (scripted fake harness)",
     expect(o.receipts.map((r) => r["carrier"])).toEqual(["packet"]);
     expect(o.spawns[1]!.prompt).toContain("cross adapter\n");
     expect(o.spawns[1]!.prompt).not.toContain("(no output retained)");
+    const file = join(o.attemptDir!, "continuation", "retained-output-try1.md");
+    // One newline belongs to the final fragment, the other to the document.
+    expect(readFileSync(file, "utf8")).toContain("\n\ncross adapter\n\n");
   });
 
   it("a whitespace-only fragment between tools stays an exact block in the packet and its complete file", async () => {

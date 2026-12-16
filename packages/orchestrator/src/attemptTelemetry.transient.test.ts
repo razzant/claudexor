@@ -53,17 +53,18 @@ describe("transient failure taxonomy (GH #31)", () => {
     expect(t.transientFailures[0]?.retryable).toBe(true);
   });
 
-  it("classifies a rate_limit signal as rate_limited AND records it as a transient (not only in rateLimits)", () => {
-    const t = fresh();
-    observeAttemptTelemetry(t, ev({ type: "status", rate_limit: { retry_delay_ms: 4000 } }));
-    // Rate limits still feed the W5.4 rotation predicate…
-    expect(t.rateLimits).toHaveLength(1);
-    // …AND now also land as a first-class transient failure (GH #31).
-    expect(t.transientFailures).toHaveLength(1);
-    expect(t.transientFailures[0]?.category).toBe("rate_limited");
-    expect(t.transientFailures[0]?.retryable).toBe(true);
-    expect(t.transientFailures[0]?.retryDelayMs).toBe(4000);
-  });
+  it.each([4000, 2500, null])(
+    "records a rate limit for rotation and retry (delay: %s)",
+    (delay) => {
+      const t = fresh();
+      const rate_limit = delay === null ? {} : { retry_delay_ms: delay };
+      observeAttemptTelemetry(t, ev({ type: "status", rate_limit }));
+      expect(t.rateLimits).toMatchObject([{ retryDelayMs: delay }]);
+      expect(t.transientFailures).toMatchObject([
+        { category: "rate_limited", retryable: true, retryDelayMs: delay },
+      ]);
+    },
+  );
 
   it("a cursor-shaped A1 vendor-limit ERROR event arms the rotation predicate (rateLimits grows)", () => {
     // Exact shape harness-cursor emits since A1 for the live incident stderr
@@ -114,34 +115,6 @@ describe("transient failure taxonomy (GH #31)", () => {
     expect(t.rateLimits).toHaveLength(0);
   });
 
-  it("rate_limited classification is stable with OR without a Retry-After (delay preserved when present)", () => {
-    const withDelay = fresh();
-    observeAttemptTelemetry(
-      withDelay,
-      ev({ type: "status", rate_limit: { retry_delay_ms: 2500 } }),
-    );
-    const noDelay = fresh();
-    observeAttemptTelemetry(noDelay, ev({ type: "status", rate_limit: {} }));
-    expect(withDelay.transientFailures[0]?.category).toBe("rate_limited");
-    expect(noDelay.transientFailures[0]?.category).toBe("rate_limited");
-    expect(withDelay.transientFailures[0]?.retryDelayMs).toBe(2500);
-    expect(noDelay.transientFailures[0]?.retryDelayMs).toBe(null);
-  });
-
-  it("classifies a vendor authentication_failed status as auth_failed (NOT retryable) and preserves the adapter code", () => {
-    const t = fresh();
-    observeAttemptTelemetry(
-      t,
-      ev({
-        type: "status",
-        status: { kind: "api_retry", error_category: "authentication_failed" },
-      }),
-    );
-    expect(t.transientFailures[0]?.category).toBe("auth_failed");
-    expect(t.transientFailures[0]?.retryable).toBe(false);
-    expect(t.transientFailures[0]?.adapterCode).toBe("authentication_failed");
-  });
-
   it("persists a normalized fractional-vendor delay through final telemetry", () => {
     const t = fresh();
     observeAttemptTelemetry(
@@ -157,23 +130,22 @@ describe("transient failure taxonomy (GH #31)", () => {
     );
     const attempt = attemptTelemetryRecord("a01", "claude", t);
     expect(attempt.transient_failures[0]?.retry_delay_ms).toBe(573);
-    expect(() =>
-      RunTelemetry.parse({
-        schema_version: 2,
-        run_id: "run-fractional-final",
-        task_id: "task-fractional-final",
-        mode: "ask",
-        requested_access: "readonly",
-        effective_access: "readonly",
-        external_context_policy: "auto",
-        effective_web_mode: "auto",
-        web_required: false,
-        web: {},
-        attempts: [attempt],
-        final_attempt_id: "a01",
-        generated_at: "2026-07-28T00:00:00Z",
-      }),
-    ).not.toThrow();
+    const run = RunTelemetry.parse({
+      schema_version: 2,
+      run_id: "run-fractional-final",
+      task_id: "task-fractional-final",
+      mode: "ask",
+      requested_access: "readonly",
+      effective_access: "readonly",
+      external_context_policy: "auto",
+      effective_web_mode: "auto",
+      web_required: false,
+      web: {},
+      attempts: [attempt],
+      final_attempt_id: "a01",
+      generated_at: "2026-07-28T00:00:00Z",
+    });
+    expect(run.attempts[0]?.transient_failures[0]?.retry_delay_ms).toBe(573);
   });
 
   it("classifies invalid_request as config_error and model_not_found as capability_refused (both non-retryable)", () => {
@@ -194,28 +166,22 @@ describe("transient failure taxonomy (GH #31)", () => {
     expect(cap.transientFailures[0]?.retryable).toBe(false);
   });
 
-  it("does NOT surface vendor-driven overloaded/server_error retries as our failures", () => {
-    const t = fresh();
-    observeAttemptTelemetry(
-      t,
-      ev({ type: "status", status: { kind: "api_retry", error_category: "overloaded" } }),
-    );
-    expect(t.transientFailures).toHaveLength(0);
-  });
-
-  it("classifies a non-aborted signal kill as process_crash and preserves the signal", () => {
-    const t = fresh();
-    observeAttemptTelemetry(t, ev({ type: "completed", payload: { exit_signal: "SIGKILL" } }));
-    expect(t.transientFailures[0]?.category).toBe("process_crash");
-    expect(t.transientFailures[0]?.signal).toBe("SIGKILL");
-    // A crashed child is settled, not auto-replayed here.
-    expect(t.transientFailures[0]?.retryable).toBe(false);
-  });
+  it.each(["overloaded", "server_error"])(
+    "does not classify a vendor-driven %s retry as a failure",
+    (error_category) => {
+      const t = fresh();
+      observeAttemptTelemetry(
+        t,
+        ev({ type: "status", status: { kind: "api_retry", error_category } }),
+      );
+      expect(t.transientFailures).toHaveLength(0);
+    },
+  );
 
   it("classifies a spawn failure as config_error, and an aborted completion as neither", () => {
     const spawn = fresh();
     observeAttemptTelemetry(spawn, ev({ type: "completed", payload: { spawn_failed: true } }));
-    expect(spawn.transientFailures[0]?.category).toBe("config_error");
+    expect(spawn.transientFailures).toMatchObject([{ category: "config_error", retryable: false }]);
 
     // An aborted completion (our watchdog/cancel) is never a crash.
     const aborted = fresh();
@@ -245,6 +211,9 @@ describe("transient failure taxonomy (GH #31)", () => {
         status: { kind: "api_retry", error_category: "authentication_failed" },
       }),
     );
+    expect(t.transientFailures).toMatchObject([
+      { category: "auth_failed", retryable: false, adapterCode: "authentication_failed" },
+    ]);
     const record = attemptTelemetryRecord("a01", "codex", t);
     expect(record.transient_failures[0]?.category).toBe("auth_failed");
     expect(record.transient_failures[0]?.retryable).toBe(false);
@@ -278,14 +247,20 @@ describe("harness-reported terminal error (exit evidence)", () => {
     expect(t.vendorFailure).toBeNull();
   });
 
-  it("carries the adapter-attached vendor failure as the try's evidence, verbatim", () => {
+  it("keeps the voiced exit's vendor details in memory but out of attempt telemetry", () => {
     const t = completed({
       exit_code: 1,
       harness_reported_error: true,
       vendor_failure: vendorFailure,
     });
     expect(t.vendorFailure).toEqual(vendorFailure);
-    expect(t.transientFailures[0]?.category).toBe("unknown_harness_error");
+    expect(t.transientFailures).toMatchObject([
+      { category: "unknown_harness_error", retryable: false },
+    ]);
+    const record = attemptTelemetryRecord("a01", "codex", t);
+    expect(record.transient_failures[0]?.category).toBe("unknown_harness_error");
+    expect(JSON.stringify(record)).not.toContain("server_overloaded");
+    expect(record.transient_failures[0]).not.toHaveProperty("vendorFailure");
   });
 
   it("#414: keeps the vendor failure of a voiced completion with NO exit evidence, deciding nothing", () => {
@@ -306,26 +281,30 @@ describe("harness-reported terminal error (exit evidence)", () => {
 
   it("keeps a SILENT non-zero exit a process_crash (unchanged)", () => {
     const t = completed({ exit_code: 1 });
-    expect(t.transientFailures[0]?.category).toBe("process_crash");
-    expect(t.transientFailures[0]?.retryable).toBe(false);
-    expect(t.transientFailures[0]?.adapterCode).toBe("exit_1");
+    expect(t.transientFailures).toMatchObject([
+      { category: "process_crash", retryable: false, adapterCode: "exit_1" },
+    ]);
   });
 
-  it("keeps a signal kill a process_crash whatever the harness said before it", () => {
-    const t = completed({ exit_signal: "SIGKILL", harness_reported_error: true });
-    expect(t.transientFailures[0]?.category).toBe("process_crash");
-    expect(t.transientFailures[0]?.signal).toBe("SIGKILL");
-    expect(t.transientFailures[0]?.retryable).toBe(false);
-  });
+  it.each([{}, { harness_reported_error: true }])(
+    "keeps a signal kill a process crash (%j)",
+    (flags) => {
+      const t = completed({ exit_signal: "SIGKILL", ...flags });
+      expect(t.transientFailures).toMatchObject([
+        { category: "process_crash", signal: "SIGKILL", retryable: false },
+      ]);
+    },
+  );
 
-  it("classifies nothing for an aborted or a clean completion, voiced or not", () => {
-    expect(
-      completed({ aborted: true, exit_code: 1, harness_reported_error: true }).transientFailures,
-    ).toHaveLength(0);
-    expect(
-      completed({ exit_code: 0, harness_reported_error: true }).transientFailures,
-    ).toHaveLength(0);
-  });
+  it.each([{}, { harness_reported_error: true }])(
+    "classifies neither an aborted nor a clean exit (%j)",
+    (flags) => {
+      expect(completed({ aborted: true, exit_code: 1, ...flags }).transientFailures).toHaveLength(
+        0,
+      );
+      expect(completed({ exit_code: 0, ...flags }).transientFailures).toHaveLength(0);
+    },
+  );
 
   it("drops a malformed vendor_failure to null without changing the classification", () => {
     for (const bad of [
@@ -341,22 +320,6 @@ describe("harness-reported terminal error (exit evidence)", () => {
     }
   });
 
-  it("never retries on exit evidence: every exit payload shape is retryable:false", () => {
-    const shapes: Record<string, unknown>[] = [
-      { exit_code: 1 },
-      { exit_code: 1, harness_reported_error: true },
-      { exit_code: 1, harness_reported_error: true, vendor_failure: vendorFailure },
-      { exit_signal: "SIGKILL" },
-      { exit_signal: "SIGKILL", harness_reported_error: true },
-      { spawn_failed: true },
-    ];
-    for (const payload of shapes) {
-      const t = completed(payload);
-      expect(t.transientFailures, JSON.stringify(payload)).toHaveLength(1);
-      expect(t.transientFailures[0]?.retryable, JSON.stringify(payload)).toBe(false);
-    }
-  });
-
   it("a vendor code that NAMES a limit feeds no rate-limit input and adds no second observation", () => {
     const t = completed({
       exit_code: 1,
@@ -367,24 +330,12 @@ describe("harness-reported terminal error (exit evidence)", () => {
     expect(t.transientFailures).toHaveLength(1);
     expect(t.transientFailures[0]?.category).toBe("unknown_harness_error");
   });
-
-  it("keeps the vendor failure OUT of the persisted attempt telemetry record", () => {
-    const t = completed({
-      exit_code: 1,
-      harness_reported_error: true,
-      vendor_failure: vendorFailure,
-    });
-    const record = attemptTelemetryRecord("a01", "codex", t);
-    expect(record.transient_failures[0]?.category).toBe("unknown_harness_error");
-    expect(JSON.stringify(record)).not.toContain("server_overloaded");
-    expect(record.transient_failures[0]).not.toHaveProperty("vendorFailure");
-  });
 });
 
 describe("the try's voiced vendor failure (evidence, never a transient)", () => {
   const vendorFailure = { code: "ERROR", message: "stream ended", source: "agy_result" };
 
-  it("records a zero-exit voiced failure for the try without a transient observation", () => {
+  it("keeps a voiced zero-exit failure only until the next try begins", () => {
     const t = fresh();
     observeAttemptTelemetry(
       t,
@@ -396,17 +347,7 @@ describe("the try's voiced vendor failure (evidence, never a transient)", () => 
     expect(t.transientFailures).toHaveLength(0);
     expect(t.vendorFailure).toEqual(vendorFailure);
     expect(JSON.stringify(attemptTelemetryRecord("a01", "agy", t))).not.toContain("stream ended");
-  });
 
-  it("a later try starts clean and its own terminal replaces the fact", () => {
-    const t = fresh();
-    observeAttemptTelemetry(
-      t,
-      ev({
-        type: "completed",
-        payload: { exit_code: 0, harness_reported_error: true, vendor_failure: vendorFailure },
-      }),
-    );
     beginNativeRetry(t);
     expect(t.vendorFailure).toBeNull();
     for (const payload of [
@@ -440,6 +381,10 @@ describe("a voiced exit after a quota refusal of the same try (#819)", () => {
     const t = fresh();
     observeAttemptTelemetry(t, refusal(rateLimit));
     observeAttemptTelemetry(t, voicedExit3());
+    expect(t.transientFailures).toMatchObject([
+      { category: "rate_limited", retryDelayMs: rateLimit.retry_delay_ms },
+      { category: "rate_limited", adapterCode: "exit_3", retryable: false },
+    ]);
     expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("rate_limited");
   });
 
@@ -458,16 +403,6 @@ describe("a voiced exit after a quota refusal of the same try (#819)", () => {
     observeAttemptTelemetry(t, refusal({ resets_at: null, retry_delay_ms: 1000 }));
     observeAttemptTelemetry(t, voicedExit3());
     expect(t.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
-  });
-
-  it("does not lend an earlier try's refusal to a later try's generic voiced exit", () => {
-    const t = fresh();
-    observeAttemptTelemetry(t, refusal(DATED));
-    observeAttemptTelemetry(t, voicedExit3());
-    beginNativeRetry(t);
-    observeAttemptTelemetry(t, voicedExit3());
-    expect(t.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
-    expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("unknown_harness_error");
   });
 
   it("a silent exit and a signal kill stay crashes after a refusal", () => {
@@ -524,16 +459,34 @@ describe("a voiced exit after a quota refusal of the same try (#819)", () => {
     );
     observeAttemptTelemetry(t, refusal(UNDATED));
     observeAttemptTelemetry(t, voicedExit3());
-    expect(t.transientFailures.at(-1)!.category).toBe("rate_limited");
+    expect(t.transientFailures).toMatchObject([
+      { category: "rate_limited", retryDelayMs: 10_800_000 },
+      { category: "rate_limited", retryDelayMs: null },
+      { category: "rate_limited", adapterCode: "exit_3", retryable: false },
+    ]);
     expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("rate_limited");
   });
 
-  it("does not inherit a completed try's refusal even before beginNativeRetry runs", () => {
-    const t = fresh();
-    observeAttemptTelemetry(t, refusal(DATED));
-    observeAttemptTelemetry(t, voicedExit3());
-    observeAttemptTelemetry(t, voicedExit3());
-    expect(t.transientFailures.at(-1)!.category).toBe("unknown_harness_error");
-    expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("unknown_harness_error");
-  });
+  it.each([
+    { completed: true, retry: true },
+    { completed: true, retry: false },
+    { completed: false, retry: true },
+  ])(
+    "does not inherit a previous quota refusal (completed: $completed, retry: $retry)",
+    ({ completed, retry }) => {
+      const t = fresh();
+      observeAttemptTelemetry(t, refusal(DATED));
+      if (completed) observeAttemptTelemetry(t, voicedExit3());
+      expect(t.transientFailures.at(-1)?.category).toBe("rate_limited");
+      if (retry) beginNativeRetry(t);
+      observeAttemptTelemetry(t, voicedExit3());
+      expect(t.transientFailures).toHaveLength(completed ? 3 : 2);
+      expect(t.transientFailures.at(-1)).toMatchObject({
+        category: "unknown_harness_error",
+        adapterCode: "exit_3",
+        retryable: false,
+      });
+      expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("unknown_harness_error");
+    },
+  );
 });
