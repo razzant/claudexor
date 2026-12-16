@@ -236,6 +236,7 @@ import type {
 } from "@claudexor/core";
 import {
   assertExplicitFamilyLanesPlaceable,
+  laneModelRefusal,
   prepareRoutedProcessing,
   reviewerSeatAdmission,
   type ReviewerRun,
@@ -251,7 +252,6 @@ import {
   countsAsAgentProgress,
   HarnessUnavailableError,
   ModelSelectionRequiredError,
-  missingRouteModel,
   withInactivityWatchdog,
   withinRunScope,
 } from "@claudexor/core";
@@ -532,9 +532,9 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
   contextMode?: "off" | "auto";
   harnesses?: string[];
   primaryHarness?: string;
-  /** Internal provenance: only an explicit primary blocks Delegate's Any-capable
-   * single-lane preference. */
+  /** Only an explicit primary blocks Delegate's Any-capable single-lane preference. */
   primaryHarnessExplicit?: boolean;
+  contextScalarPrimary?: string;
   routingGoal?: RoutingGoal;
   n?: number;
   baseRef?: string;
@@ -1459,7 +1459,7 @@ export class Orchestrator {
         continue;
       }
       const modelRefusal = status.enabledIntents.includes(intent)
-        ? missingRouteModel(adapter, input.models?.[id] ?? cfgEntry?.default_model)
+        ? laneModelRefusal(id, adapter, input, cfgEntry)
         : null;
       if (modelRefusal) {
         dropLane(id, "model", modelRefusal);

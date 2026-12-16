@@ -44,6 +44,7 @@ chmodSync(agyBin, 0o755);
 process.env["CLAUDEXOR_AGY_BIN"] = agyBin;
 const {
   applyHarnessSettingsPatches,
+  assertModelContextPairsValid,
   assertSettingsPatchValid,
   assertRoutingGoalTiersConsistent,
   commitSettingsUpdate,
@@ -221,6 +222,112 @@ describe("assertSettingsPatchValid", () => {
         ).resolves.toBeDefined();
       }
     }
+  });
+
+  describe("context selectors judge their own level from the strings alone", () => {
+    // Every refusal here comes before the tier or per-harness truth read, and the
+    // accepted Cursor writes touch only effort, which reads no Cursor list: no
+    // vendor CLI is spawned.
+    const SELECTOR = "context/1m/gemini-4-neon-xhigh";
+    const patchCursor = (settings: Record<string, unknown>) =>
+      ControlSettingsUpdateRequest.parse({ harnesses: { cursor: settings } });
+    const storedCursor = (settings: Record<string, unknown>) => ({
+      ...AUTO_NO_TIERS,
+      harnesses: applyHarnessSettingsPatches({}, patchCursor(settings).harnesses!),
+    });
+    const refused = (message: string) => ({
+      status: 400,
+      code: "invalid_request",
+      message: expect.stringContaining(message),
+    });
+
+    it("refuses a default pair whose effort names another level, and a malformed selector", async () => {
+      await expect(
+        assertSettingsPatchValid(
+          patchCursor({ defaultModel: SELECTOR, effort: "low" }),
+          AUTO_NO_TIERS,
+        ),
+      ).rejects.toMatchObject(
+        refused(
+          `harness 'cursor' defaultModel '${SELECTOR}' was refused: effort "low" contradicts the level "xhigh"`,
+        ),
+      );
+      await expect(
+        assertSettingsPatchValid(
+          patchCursor({ defaultModel: "context/1m/gemini 4 neon-xhigh" }),
+          AUTO_NO_TIERS,
+        ),
+      ).rejects.toMatchObject(refused("the grammar is `context/<context>/<level id>`"));
+    });
+
+    it("judges the merged pair: an effort-only write over a stored selector, and a fallback", async () => {
+      const stored = storedCursor({ defaultModel: SELECTOR });
+      await expect(
+        assertSettingsPatchValid(patchCursor({ effort: "low" }), stored),
+      ).rejects.toMatchObject(refused(`contradicts the level "xhigh"`));
+      // The selector's own level, or no effort at all, is the valid pair.
+      for (const effort of ["xhigh", null])
+        await expect(
+          assertSettingsPatchValid(patchCursor({ effort }), stored),
+        ).resolves.toBeDefined();
+      await expect(
+        assertSettingsPatchValid(
+          patchCursor({ fallbackModel: SELECTOR }),
+          storedCursor({ effort: "high" }),
+        ),
+      ).rejects.toMatchObject(
+        refused(`harness 'cursor' fallbackModel '${SELECTOR}' was refused: effort "high"`),
+      );
+      // A write touching neither half leaves stored drift alone, as for every pair.
+      await expect(
+        assertSettingsPatchValid(
+          patchCursor({ enabled: false }),
+          storedCursor({ defaultModel: SELECTOR, effort: "low" }),
+        ),
+      ).resolves.toBeDefined();
+    });
+
+    it("refuses a quality tier route whose effort contradicts its selector before reading a list", async () => {
+      await expect(
+        assertSettingsPatchValid(
+          ControlSettingsUpdateRequest.parse({
+            qualityTiers: {
+              implement: [[{ harness: "cursor", model: SELECTOR, effort: "high" }]],
+            },
+          }),
+          AUTO_NO_TIERS,
+        ),
+      ).rejects.toMatchObject(
+        refused(
+          `quality tier route 'cursor' for 'implement' model '${SELECTOR}' was refused: effort "high"`,
+        ),
+      );
+    });
+
+    it("re-judges the merged pair under the lock exactly as before it", () => {
+      // A racing write may have stored the other half since the pre-lock pass.
+      const raced = applyHarnessSettingsPatches(
+        {},
+        patchCursor({ defaultModel: SELECTOR, effort: "low" }).harnesses!,
+      );
+      expect(() => assertModelContextPairsValid(raced, patchCursor({ effort: "low" }))).toThrow(
+        /contradicts the level "xhigh"/,
+      );
+      const untouched = patchCursor({ enabled: false });
+      expect(() => assertModelContextPairsValid(raced, untouched)).not.toThrow();
+    });
+
+    it("keeps the same string an ordinary manual id on a harness that does not expand it", async () => {
+      const notes: string[] = [];
+      await expect(
+        assertSettingsPatchValid(
+          patchCodex({ defaultModel: "context/1m/gpt-5.5-xhigh", effort: "low" }),
+          AUTO_NO_TIERS,
+          notes,
+        ),
+      ).resolves.toBeDefined();
+      expect(notes).toEqual([expect.stringContaining("forwarded to the vendor")]);
+    }, 30_000); // codex discover() spawns the (stubbed) vendor CLI
   });
 
   // Every patch shape preserves the preference for the final account/model.

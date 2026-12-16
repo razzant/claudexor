@@ -35,7 +35,7 @@ import {
   HarnessUnavailableError,
   ModelCatalogUnavailableError,
   hasModelInventoryForRoute,
-  supportsModelFamilySelectors,
+  modelSelectorDetail,
   validateModel,
   validateModelOnUnreadCatalog,
 } from "@claudexor/core";
@@ -48,6 +48,7 @@ import {
   catalogExhaustion,
   reviewerFamilyEffort,
   reviewerFamilyRefusal,
+  reviewerSelectorRefusal,
 } from "./reviewer-family-effort.js";
 import { isFamilyUnservedRefusal } from "./family-account-admission.js";
 
@@ -133,9 +134,9 @@ export async function resolveExplicitReviewerPanel(
       }
       const authPreference = deps.authPreferenceFor(entry.harness);
       const requestedModel = entry.model ?? harnessSettings[entry.harness]?.default_model ?? null;
-      // A family reviewer whose selector or effort no account could place is
-      // refused here, before any account, doctor or catalog read and before
-      // candidate work.
+      // A family or context reviewer whose selector or effort no account could
+      // place is refused here, before any account, doctor or catalog read and
+      // before candidate work.
       const familyEffort = reviewerFamilyEffort(
         deps,
         adapter,
@@ -144,10 +145,10 @@ export async function resolveExplicitReviewerPanel(
         entry.effort ?? null,
       );
       if (familyEffort.refusal)
-        throw reviewerFamilyRefusal(
+        throw reviewerSelectorRefusal(
           entry.harness,
           requestedModel,
-          null,
+          familyEffort.family,
           `before any candidate work: ${familyEffort.refusal}`,
         );
       if (entry.credentialProfileId && !deps.resolveReviewerProfile) {
@@ -268,7 +269,7 @@ export async function resolveExplicitReviewerPanel(
               manifest.capabilities.model_inventory_absence ?? "authoritative",
               {
                 refusedVariants: manifest.capabilities.model_refused_variants ?? [],
-                familySelectors: supportsModelFamilySelectors(adapter),
+                ...modelSelectorDetail(adapter),
               },
             );
             if (check.status !== "ok") {
@@ -314,13 +315,13 @@ export async function resolveExplicitReviewerPanel(
               "failure" in inventory
                 ? validateModelOnUnreadCatalog(requestedModel, inventory.failure, absence, {
                     refusedVariants,
-                    familySelectors: supportsModelFamilySelectors(adapter),
+                    ...modelSelectorDetail(adapter),
                   })
                 : validateModel(requestedModel, [...inventory.ids], "api", absence, {
                     catalogRead: inventory.catalogRead,
                     routingVariants: manifest.capabilities.model_routing_variants ?? [],
                     refusedVariants,
-                    familySelectors: supportsModelFamilySelectors(adapter),
+                    ...modelSelectorDetail(adapter),
                     // This reviewer's own account read judges a family selector.
                     listedRows: inventory.rows,
                   });
@@ -534,7 +535,7 @@ export async function resolveAutoReviewerPanel(
               catalogRead: inventory.catalogRead,
               routingVariants: m.capabilities.model_routing_variants ?? [],
               refusedVariants: m.capabilities.model_refused_variants ?? [],
-              familySelectors: supportsModelFamilySelectors(adapter),
+              ...modelSelectorDetail(adapter),
               // Only this account's own live read can show a family; manifest
               // hints carry no rows, so a selector there stays skipped.
               ...(inventory.rows ? { listedRows: inventory.rows } : {}),

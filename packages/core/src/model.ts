@@ -10,10 +10,13 @@ import type {
 } from "@claudexor/schema";
 import {
   ObservedModelCatalogMatch,
+  isModelContextSelector,
   isModelFamilySelector,
   modelFamilySelectorKey,
+  parseModelContextSelector,
 } from "@claudexor/schema";
 import { modelFamilyListed } from "./model-families.js";
+import { modelContextRefusal } from "./model-contexts.js";
 import type {
   HarnessAdapter,
   HarnessModelSpec,
@@ -119,6 +122,8 @@ export interface ModelListDetail {
   refusedVariants?: readonly RefusedModelVariant[];
   /** The harness resolves `family/<key>` selectors (its effort rides the model id). */
   familySelectors?: boolean;
+  /** The harness expands `context/<context>/<level id>` selectors before sending. */
+  contextSelectors?: boolean;
   /** The rows of `known` with their origin, when the caller holds them: a family
    * selector is judged on live rows only, as the spawn resolves it. */
   listedRows?: readonly HarnessModel[];
@@ -207,12 +212,19 @@ export function validateModelOnUnreadCatalog(
   requested: string | null | undefined,
   failure: ModelCatalogFailure,
   absence: ModelInventoryAbsence,
-  detail: Pick<ModelListDetail, "refusedVariants" | "familySelectors"> = {},
+  detail: Pick<ModelListDetail, "refusedVariants" | "familySelectors" | "contextSelectors"> = {},
 ): ModelCheck {
   const model = typeof requested === "string" ? requested.trim() : "";
   if (!model) return { status: "ok", message: null };
   const refused = refusedVariantCheck(model, detail.refusedVariants ?? []);
   if (refused) return refused;
+  if (detail.contextSelectors && isModelContextSelector(model))
+    return contextSelectorCheck(model, (native) =>
+      validateModelOnUnreadCatalog(native, failure, absence, {
+        ...detail,
+        contextSelectors: false,
+      }),
+    );
   if (detail.familySelectors && isModelFamilySelector(model))
     return (
       malformedFamilyCheck(model) ??
@@ -331,6 +343,24 @@ function unresolvedFamilyCheck(
     : { status: "rejected", message };
 }
 
+/** A context selector is judged as the vendor id it expands to, with that
+ * expansion named; a malformed one is refused at input, never forwarded. */
+function contextSelectorCheck(model: string, judge: (nativeId: string) => ModelCheck): ModelCheck {
+  const parsed = parseModelContextSelector(model);
+  if (!parsed)
+    return {
+      status: "rejected",
+      message: `context selector "${model}" is malformed: ${modelContextRefusal(model, null)}; it is refused, never forwarded`,
+    };
+  const check = judge(parsed.nativeId);
+  return check.message === null
+    ? check
+    : {
+        ...check,
+        message: `context selector "${model}" expands to "${parsed.nativeId}": ${check.message}`,
+      };
+}
+
 /** Where the truth list came from; used to phrase actionable refusals. */
 export type ModelTruthSource = "api" | "manifest";
 
@@ -350,6 +380,10 @@ export function validateModel(
   if (!model) return { status: "ok", message: null };
   const refused = refusedVariantCheck(model, detail.refusedVariants ?? []);
   if (refused) return refused;
+  if (detail.contextSelectors && isModelContextSelector(model))
+    return contextSelectorCheck(model, (native) =>
+      validateModel(native, known, source, absence, { ...detail, contextSelectors: false }),
+    );
   const advisory = absence === "advisory";
   if (detail.familySelectors && isModelFamilySelector(model)) {
     const malformed = malformedFamilyCheck(model);

@@ -302,9 +302,10 @@ describe("account rows over a typed catalog read (#393)", () => {
         context: { cause: "network", httpStatus: null },
       },
     });
-    expect(f.modelCatalog).toHaveBeenCalledWith({
+    expect(f.modelCatalog).toHaveBeenCalledExactlyOnceWith({
       cwd: "/catalog-fixture",
       credentialProfile: expect.objectContaining({ profile_id: "key-a" }),
+      abortSignal: expect.any(AbortSignal),
     });
   });
 

@@ -8,6 +8,7 @@ import type {
 } from "@claudexor/schema";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
+  parseModelContextSelectorForHarness,
   RouteCredentialUnusablePayload,
   quotaWindowFreshness,
 } from "@claudexor/schema";
@@ -84,12 +85,10 @@ export interface HeadroomBreach {
   resets_at: string | null;
 }
 
-/**
- * Static rotation candidates, before any credential-backed readiness probe.
+/** Static rotation candidates, before any credential-backed readiness probe.
  * One owner applies policy order, enabled/harness scope, current identity,
  * already-tried exclusions, and the payment-kind fence. Callers then probe
- * only identities that could actually be selected.
- */
+ * only identities that could actually be selected. */
 export function staticRotationCandidates(args: {
   registry: readonly CredentialProfile[];
   harnessId: string;
@@ -125,6 +124,7 @@ export function staticRotationCandidates(args: {
  * profile's freshest snapshot windows against the policy threshold. Unknown
  * usage is NOT a breach — rotation never triggers on missing data. The first
  * breaching window is reported unless a provider-spent (100%) window breaches.
+ * A harness's `context/` selector is judged by the expansion it sends.
  */
 export function profileHeadroomBreach(
   snapshots: readonly QuotaSnapshot[],
@@ -136,6 +136,7 @@ export function profileHeadroomBreach(
   now: number = Date.now(),
 ): HeadroomBreach | null {
   let breach: HeadroomBreach | null = null;
+  const sent = parseModelContextSelectorForHarness(harnessId, model)?.nativeId ?? model;
   for (const snapshot of snapshots) {
     if (snapshot.subject.harness !== harnessId) continue;
     if ((snapshot.subject.subject_id ?? null) !== profileId) continue;
@@ -143,7 +144,7 @@ export function profileHeadroomBreach(
       // FRESH evidence only, judged per window at this decision (tier1 #3, #457).
       if (quotaWindowFreshness(snapshot, constraint, now) !== "fresh") continue;
       if (!quotaConstraintAppliesToRequestKind(constraint, requestKind)) continue;
-      if (!quotaConstraintAppliesToModel(constraint, model)) continue;
+      if (!quotaConstraintAppliesToModel(constraint, sent)) continue;
       if (constraint.used_ratio === null || constraint.used_ratio < threshold) continue;
       // A provider-spent window outranks a softer reserve breach in any order (#318).
       if (breach && constraint.used_ratio < 1) continue;

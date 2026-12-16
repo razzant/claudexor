@@ -2,6 +2,7 @@ import {
   EFFORT_PREFERENCE_ORDER,
   MODEL_FAMILY_SELECTOR_PREFIX,
   effortVariantFamily,
+  isModelContextSelector,
   isModelFamilySelector,
   modelFamilySelectorKey,
   type EffortHint,
@@ -10,7 +11,7 @@ import {
 } from "@claudexor/schema";
 import { effortReceipt, resolveEffort } from "./effort.js";
 import type { EffortVariantSelection } from "./effort-variants.js";
-import { ModelFamilyUnresolvedError } from "./errors.js";
+import { ModelFamilyUnresolvedError, ModelSelectionRequiredError } from "./errors.js";
 
 /**
  * `family/<key>` selectors on a model-id effort carrier (Cursor, Antigravity),
@@ -218,10 +219,18 @@ export function selectModelFamilyVariant(
   };
 }
 
-/** Last guard before a carrier builds its `--model` argument. */
-export function assertSendableNativeModel(model: string | null | undefined): void {
+/** Last guard before a carrier builds its `--model` argument; `contextSelectors`:
+ * the carrier expands `context/` selectors, so one left unexpanded is refused too. */
+export function assertSendableNativeModel(
+  model: string | null | undefined,
+  contextSelectors = false,
+): void {
   if (isModelFamilySelector(model))
     throw new ModelFamilyUnresolvedError(
       `model family selector "${model}" reached the vendor command without a resolved listed member; nothing was spawned`,
+    );
+  if (contextSelectors && isModelContextSelector(model))
+    throw new ModelSelectionRequiredError(
+      `model context selector "${model}" reached the vendor command without its expansion; nothing was spawned`,
     );
 }

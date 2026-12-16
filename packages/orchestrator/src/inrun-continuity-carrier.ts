@@ -12,6 +12,7 @@ import {
   HarnessRunSpec as HarnessRunSpecSchema,
   RunContinuityReceipt as RunContinuityReceiptSchema,
   isModelFamilySelector,
+  parseModelContextSelector,
   type ContinuityIdentityCheck,
   type HarnessEvent,
   type HarnessRunSpec,
@@ -32,6 +33,7 @@ import { continuationNotice, packetContinuationPrompt } from "./continuity-notic
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
 import { rotateSpecOnTypedLimit, type EmitFn } from "./credential-profile-rotation.js";
+import { composedSendMismatch } from "./selector-sent-model.js";
 import {
   inRunRotationArgs,
   reactiveRotationEvidence,
@@ -282,12 +284,15 @@ export function uncertainInputFor(
  * selector is engine vocabulary the vendor never received: it is compared
  * through the listed member this try's own preparation submitted, and without
  * that receipt the comparison stays unknown (null), never a false mismatch. A
- * native id is compared as requested, exactly as before.
+ * `context/` selector is compared through its exact expansion once this try
+ * submitted it. Anything else is compared as requested, exactly as before.
  */
 export function continuityComparedModel(
   requested: string | null,
   submittedNative: string | null,
 ): string | null {
+  const expansion = parseModelContextSelector(requested)?.nativeId;
+  if (expansion && submittedNative === expansion) return expansion;
   return isModelFamilySelector(requested) ? submittedNative : requested;
 }
 
@@ -318,6 +323,16 @@ export class TryModels {
   get compared(): string | null {
     return continuityComparedModel(this.requested, this.submitted);
   }
+  /** A `context/` pair's own verdict, which no label decides
+   * (`composedSendMismatch`); undefined for any other request. */
+  get composed(): boolean | null | undefined {
+    return composedSendMismatch(
+      this.requested,
+      this.submitted,
+      this.observed,
+      this.observedCatalogId,
+    );
+  }
 }
 
 /** The receipt of a continued try (per-try model attestation, never borrowed). */
@@ -329,6 +344,8 @@ export function continuityReceipt(input: {
   observedModel: string | null;
   /** The catalog-proven id of `observedModel` (same event), compared instead of the label. */
   observedCatalogId?: string | null;
+  /** A composed `context/` send's own verdict (`TryModels.composed`), used as is. */
+  composed?: boolean | null;
   nativeRejected: boolean;
   identity: ContinuityIdentityCheck;
   reingestedTokens: number | null;
@@ -351,9 +368,11 @@ export function continuityReceipt(input: {
     reingestedTokens: input.reingestedTokens,
     observedModel: observed,
     modelMismatch:
-      requested !== null && observed !== null
-        ? requested !== (input.observedCatalogId ?? observed)
-        : null,
+      input.composed !== undefined
+        ? input.composed
+        : requested !== null && observed !== null
+          ? requested !== (input.observedCatalogId ?? observed)
+          : null,
     identityCheck: continued.carrier === "packet" ? "not_applicable" : input.identity,
     inputDelivery: continued.inputDelivery,
     ...(continued.sourceRetirement ? { sourceRetirement: continued.sourceRetirement } : {}),

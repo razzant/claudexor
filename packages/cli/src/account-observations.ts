@@ -24,10 +24,15 @@ interface Observation<T> {
   value: T;
   at: number;
 }
+export interface AccountObservation<T> extends Observation<T> {
+  sequence: number;
+  programKey: string;
+  isCurrent(): boolean;
+}
 /** #793: a read's observation and the newest vendor refusal that the card it
  * started or joined, or a same-program card that replaced it, has taken since
  * (each asked after that card's own question), read when asked. */
-type Read<T> = Observation<T> & {
+type Read<T> = AccountObservation<T> & {
   later: () => Observation<CredentialAccountProbeReceipt> | undefined;
 };
 /** A display read's receipt and its later refusal (`Read.later`), displayed alike. */
@@ -58,10 +63,13 @@ interface Entry {
 
 /** Display acquisition is cold-once, including failure. TTL ages evidence; it
  * never schedules another vendor call. Credential invalidation and explicit
- * Refresh discard it. Run admission does not read this display cache. */
+ * Refresh discard it. A caller's `retain` may decline a settled value: every
+ * reader already sharing that acquisition gets it, and the next read acquires
+ * again. Run admission does not read this display cache. */
 class AccountObservations {
   private entries = new Map<string, Entry>();
   private generation = 0;
+  private catalogGeneration = 0;
   private harnessGenerations = new Map<string, number>();
   private sequence = 0;
 
@@ -104,6 +112,7 @@ class AccountObservations {
   }
 
   invalidateCatalogs(): void {
+    this.catalogGeneration += 1;
     for (const key of this.entries.keys())
       if (key.split("\0")[1] !== "profile") {
         this.entries.get(key)?.controller?.abort();
@@ -136,7 +145,7 @@ class AccountObservations {
       status.data.harness_id !== profile.harness_id
     )
       return;
-    this.replace(key, {
+    this.replaceProfile(key, {
       sequence,
       fingerprint: JSON.stringify([profile, program?.key ?? "no-program"]),
       binding: JSON.stringify(profile),
@@ -188,18 +197,40 @@ class AccountObservations {
     fresh = false,
     program?: HarnessProgram,
     signal: AbortSignal = new AbortController().signal,
+    options: {
+      retain?: (value: T) => boolean;
+      transient?: boolean;
+      basedOn?: AccountObservation<unknown>;
+    } = {},
   ): Promise<Read<T>> {
     signal.throwIfAborted();
     const key = [globalConfigPath(), kind, profile.harness_id, profile.profile_id].join("\0");
     const generation = this.generationFor(profile.harness_id);
+    const catalogGeneration = this.catalogGeneration;
+    const { basedOn } = options;
+    const assertBasis = () => {
+      if (basedOn && !basedOn.isCurrent())
+        throw Object.assign(new Error("The underlying catalog changed during acquisition"), {
+          code: "account_observation_superseded",
+        });
+    };
+    assertBasis();
     const sequence = this.startObservation();
     const observed = await waitForRead(
       observeHarnessProgram(program, undefined, undefined, { fresh }),
       signal,
     );
-    if (generation !== this.generationFor(profile.harness_id))
+    if (
+      generation !== this.generationFor(profile.harness_id) ||
+      (kind !== "profile" && catalogGeneration !== this.catalogGeneration)
+    )
       throw new Error("Account changed during program observation; read it again");
-    const fingerprint = JSON.stringify([profile, observed.key]);
+    assertBasis();
+    if (basedOn && basedOn.programKey !== observed.key)
+      throw new Error("The catalog came from a different program; refresh again");
+    const fingerprint = JSON.stringify(
+      basedOn ? [profile, observed.key, basedOn.sequence] : [profile, observed.key],
+    );
     const current = this.entries.get(key);
     // A delayed --version answer must not displace a later acquisition. A
     // later read of the same identity already satisfies this caller's refresh.
@@ -208,10 +239,10 @@ class AccountObservations {
         throw Object.assign(new Error("A newer program observation superseded this account read"), {
           code: "account_observation_superseded",
         });
-      return this.wait<T>(key, current, signal);
+      return this.wait<T>(key, current, observed.key, signal);
     }
     if (current?.fingerprint === fingerprint && (!fresh || current.pending))
-      return this.wait<T>(key, current, signal);
+      return this.wait<T>(key, current, observed.key, signal);
     current?.controller?.abort();
     const controller = new AbortController();
     const entry: Entry = {
@@ -224,7 +255,11 @@ class AccountObservations {
       promise: Promise.resolve(null as never),
     };
     entry.promise = waitForRead(
-      Promise.resolve().then(() => acquire(controller.signal)),
+      Promise.resolve().then(() => {
+        controller.signal.throwIfAborted();
+        assertBasis();
+        return acquire(controller.signal);
+      }),
       controller.signal,
     )
       .then(async (value) => {
@@ -238,6 +273,8 @@ class AccountObservations {
             new Error("Account observation changed during acquisition; refresh again"),
             { code: "account_observation_superseded" },
           );
+        assertBasis();
+        if (options.transient || options.retain?.(value) === false) this.entries.delete(key);
         // #793: a refusal asked after this read's own question is its newer
         // answer. Settled from here, a later one replaces it in place.
         entry.pending = false;
@@ -247,7 +284,8 @@ class AccountObservations {
       .catch((error: unknown) => {
         const code = (error as { code?: string } | null)?.code;
         if (
-          (controller.signal.aborted ||
+          (options.transient ||
+            controller.signal.aborted ||
             code === "program_changed_during_observation" ||
             code === "account_observation_superseded") &&
           this.entries.get(key) === entry
@@ -259,26 +297,38 @@ class AccountObservations {
         entry.pending = false;
         settle(entry);
       });
-    this.replace(key, entry);
-    return this.wait<T>(key, entry, signal);
+    if (kind === "profile") this.replaceProfile(key, entry);
+    else this.entries.set(key, entry);
+    return this.wait<T>(key, entry, observed.key, signal);
   }
 
   /** #793: a same-program successor passes on the refusals it takes to the
    * reads of the card it replaced; another program or binding, or a cleared
    * slot (credential or harness change), passes on none. */
-  private replace(key: string, entry: Entry): void {
+  private replaceProfile(key: string, entry: Entry): void {
     const current = this.entries.get(key);
     if (current?.fingerprint === entry.fingerprint) current.next = entry;
     this.entries.set(key, entry);
   }
 
-  private async wait<T>(key: string, entry: Entry, signal: AbortSignal): Promise<Read<T>> {
+  private async wait<T>(
+    key: string,
+    entry: Entry,
+    programKey: string,
+    signal: AbortSignal,
+  ): Promise<Read<T>> {
     entry.readers = (entry.readers ?? 0) + 1;
     try {
       const observed = (await waitForRead(entry.promise, signal)) as Observation<T>;
-      // Settled: `observeVendorRefusal` sets a refusal only on the card holding
-      // the slot, this one or a successor.
-      return { ...observed, later: () => latest(entry) };
+      return {
+        ...observed,
+        sequence: entry.sequence,
+        programKey,
+        isCurrent: () => this.entries.get(key) === entry,
+        // `observeVendorRefusal` sets a refusal only on the card holding the
+        // slot, this one or a same-binding, same-program successor.
+        later: () => latest(entry),
+      };
     } finally {
       entry.readers -= 1;
       if (entry.pending && entry.readers === 0) {

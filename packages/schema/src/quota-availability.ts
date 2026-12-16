@@ -16,6 +16,7 @@ import {
   isModelFamilySelector,
   modelFamilySelectorKey,
 } from "./model-family.js";
+import { parseModelContextSelectorForHarness } from "./model-context.js";
 
 /** Millisecond instant of a still-future ISO timestamp, else null. */
 function futureMs(iso: string | null, now: number): number | null {
@@ -98,7 +99,8 @@ function distinctLevelVariants(a: string, b: string): boolean {
  * scoped window whose reset is UNKNOWN (disclosed with resets_at null, never
  * blocking); one whose reset ELAPSED is provably released and not disclosed.
  * With `model`, scoped windows matching it block too (exactly, for a source
- * whose traits say its scope is one run's exact id).
+ * whose traits say its scope is one run's exact id; given the snapshot's
+ * subject, a context selector is judged there by the expansion it sends).
  * Full-coverage inference ("every model is
  * covered by some spent scoped window") is deliberately not attempted: the
  * model universe is unknowable here, so that case stays available + disclosed. */
@@ -180,7 +182,7 @@ export function withInheritedUnspecifiedModelScope(
 }
 
 export function quotaSnapshotAvailability(
-  snapshot: Pick<QuotaSnapshot, "constraints"> & Partial<Pick<QuotaSnapshot, "source">>,
+  snapshot: Pick<QuotaSnapshot, "constraints"> & Partial<Pick<QuotaSnapshot, "source" | "subject">>,
   opts: {
     now?: Date;
     model?: string | null;
@@ -190,10 +192,16 @@ export function quotaSnapshotAvailability(
   } = {},
 ): QuotaAvailability {
   const now = (opts.now ?? new Date()).getTime();
-  const model = opts.model ?? null;
   // A source scoped to one run's exact id has no aliases to widen (its traits).
   const exactIds =
     snapshot.source !== undefined && quotaSourceTraits(snapshot.source).exactModelScope;
+  // That id is the one the vendor received: on the snapshot's harness a
+  // `context/` selector sent its expansion (harness-cursor `cursorLimitScopeModel`).
+  const sent =
+    exactIds && snapshot.subject
+      ? parseModelContextSelectorForHarness(snapshot.subject.harness, opts.model)?.nativeId
+      : undefined;
+  const model = sent ?? opts.model ?? null;
   const blocking: string[] = [];
   const scopedExhaustions: QuotaModelScopedExhaustion[] = [];
   let sawExhausted = false;

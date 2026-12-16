@@ -17,6 +17,7 @@ import {
   type PaidBudget,
 } from "@claudexor/schema";
 import type { ReviewerSpec } from "@claudexor/review";
+import { prepareCursorProcessing } from "../../harness-cursor/src/processing.js";
 import { Orchestrator } from "./orchestrator.js";
 import { prepareReviewerProcessing } from "./processing-routing.js";
 
@@ -25,7 +26,7 @@ afterAll(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0);
 
-function repo(paidFallback: "never" | "when_unavailable"): string {
+function repo(paidFallback: "never" | "when_unavailable", budget?: PaidBudget): string {
   const root = mkdtempSync(join(tmpdir(), "claudexor-diff-seat-"));
   roots.push(root);
   const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args]);
@@ -35,7 +36,10 @@ function repo(paidFallback: "never" | "when_unavailable"): string {
   git("-c", "user.email=qa@example.invalid", "-c", "user.name=QA", "commit", "-q", "-m", "base");
   writeFileSync(
     join(process.env["CLAUDEXOR_CONFIG_DIR"]!, "config.yaml"),
-    JSON.stringify({ routing: { paid_fallback: paidFallback } }),
+    JSON.stringify({
+      routing: { paid_fallback: paidFallback },
+      ...(budget ? { budget: { paid_budget_per_run: budget } } : {}),
+    }),
   );
   return root;
 }
@@ -46,11 +50,11 @@ interface Seat {
   sent: Array<boolean | undefined>;
 }
 
-/** A review seat whose preparation either answers or throws a plain Error; a
- * `family/<key>` model takes the family-account admission branch. */
+/** A review seat whose preparation either answers or throws. Cursor uses the
+ * real processing resolver; the only fake is the adapter's model I/O. */
 function seat(
   id: string,
-  family: "anthropic" | "openai",
+  family: "anthropic" | "openai" | "cursor",
   fail?: string | Error,
   model = `${id}-model`,
 ): Seat {
@@ -58,6 +62,7 @@ function seat(
   const sent: Array<boolean | undefined> = [];
   const adapter: HarnessAdapter = {
     id,
+    ...(family === "cursor" ? { modelContexts: async () => [], effortParameter: "--model" } : {}),
     async discover() {
       return HarnessManifest.parse({
         id,
@@ -73,6 +78,14 @@ function seat(
     prepareProcessing: async (spec) => {
       prepared.push(spec.allowPaid);
       if (fail) throw typeof fail === "string" ? new Error(fail) : fail;
+      if (family === "cursor")
+        return prepareCursorProcessing(
+          spec.preference,
+          spec.model,
+          [],
+          spec.allowPaid,
+          spec.effort,
+        );
       return {
         model: spec.model,
         receipt: {
@@ -84,13 +97,22 @@ function seat(
           reason: null,
           source: "fixture",
         },
-        costBasis: { nativeMode: null, kind: "unknown", source: "fixture" },
+        costBasis: {
+          nativeMode: null,
+          kind: "unknown",
+          source: "fixture",
+        },
       };
     },
     async *run(spec) {
       sent.push(spec.processing_allow_paid);
       const ts = new Date().toISOString();
-      yield { type: "started", session_id: spec.session_id, ts, observed_model: `${id}-model` };
+      yield {
+        type: "started",
+        session_id: spec.session_id,
+        ts,
+        observed_model: spec.processing?.submittedNative ?? `${id}-model`,
+      };
       yield { type: "message", session_id: spec.session_id, ts, text: "```json\n[]\n```" };
       yield { type: "completed", session_id: spec.session_id, ts };
     },
@@ -102,8 +124,12 @@ function seat(
   };
 }
 
-async function reviewWith(seats: Seat[], paidFallback: "never" | "when_unavailable") {
-  const root = repo(paidFallback);
+async function reviewWith(
+  seats: Seat[],
+  paidFallback: "never" | "when_unavailable",
+  budget?: PaidBudget,
+) {
+  const root = repo(paidFallback, budget);
   const events: Array<{ type: string; [k: string]: unknown }> = [];
   const result = await new Orchestrator({
     registry: new Map(seats.map((s) => [s.spec.adapter.id, s.spec.adapter] as const)),
@@ -237,4 +263,59 @@ describe("a family seat moved to another account, then failing there (direct adm
       prepareReviewerProcessing([movedSeat()], run, config, budget, families),
     ).rejects.toThrow("second account exploded");
   });
+});
+
+describe("diff review: dispatch of an exact context with unknown price", () => {
+  const selection = "context/1m/gemini-4-neon-xhigh";
+  const native = "gemini-4-neon[context=1m,reasoning_effort=xhigh]";
+
+  it.each([
+    [selection, "when_unavailable", 0],
+    [native, "when_unavailable", 0],
+    [selection, "never", 1],
+    [native, "never", 1],
+  ] as const)(
+    "%s: refuses just that seat under paid_fallback %s and a $%s cap",
+    async (model, policy, cap) => {
+      const context = seat("cursor", "cursor", undefined, model);
+      const legacy = seat("legacy", "cursor", undefined, "gemini-4-neon-xhigh");
+      const { result, events } = await reviewWith([context, legacy], policy, {
+        kind: "finite",
+        maxUsd: cap,
+      });
+      expect(context.prepared).toEqual([false, false]);
+      expect(context.sent).toEqual([]);
+      expect(legacy.sent).toEqual([false]);
+      expect(result.findings).toEqual(
+        expect.arrayContaining([expect.objectContaining({ severity: "INSUFFICIENT_EVIDENCE" })]),
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "reviewer.failed",
+          harness_id: "cursor",
+          message: expect.stringContaining("requested window is not proven to be included"),
+        }),
+      );
+    },
+  );
+
+  it.each([selection, native])(
+    "%s: sends the exact context once with a positive cap and a policy that permits it",
+    async (model) => {
+      const context = seat("cursor", "cursor", undefined, model);
+      const { result } = await reviewWith([context], "when_unavailable", {
+        kind: "finite",
+        maxUsd: 1,
+      });
+      expect(context.prepared).toEqual([true, true]);
+      expect(context.sent).toEqual([true]);
+      expect(result.routeProofs).toMatchObject([
+        {
+          requested: { model_hint: model },
+          observed: { model_id: native },
+          status: "verified",
+        },
+      ]);
+    },
+  );
 });

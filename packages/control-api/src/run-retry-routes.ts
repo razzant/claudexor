@@ -8,6 +8,7 @@ import {
   RETIRED_EXTERNAL_SANDBOX_FULL,
   restoreRecordedRunReviewRequest,
   decodeAcceptedRunStart,
+  parseModelContextSelectorForHarness,
 } from "@claudexor/schema";
 import type {
   DaemonControlApiOptions,
@@ -18,7 +19,11 @@ import { recordTurnEnqueueFailure, turnEnqueueProblemResponse } from "./thread-t
 import { resolveThreadRecoveryTurn } from "./thread-recovery.js";
 import { TERMINAL_STATES } from "./sse-shared.js";
 import * as runStart from "./run-start.js";
-import { readFrozenRouting } from "./run-record.js";
+import {
+  frozenContextScalarModel,
+  readFrozenRouting,
+  recordedPrimaryHarness,
+} from "./run-record.js";
 
 type RetryServices = Pick<
   NonNullable<DaemonControlApiOptions["services"]>,
@@ -109,13 +114,28 @@ async function exactRetry(
     // (routing_models / routing_efforts) — a value the caller stated explicitly
     // still wins.
     const frozen = readFrozenRouting(source);
+    const models = frozen.models ? { ...frozen.models, ...original.models } : original.models;
+    const efforts = { ...frozen.efforts, ...original.efforts };
+    const { model: _placedScalar, ...withoutScalar } = original;
+    const placed = frozenContextScalarModel(original, frozen.models);
+    // Like continueFrom, recover a selector's own level only when none was
+    // recorded. Otherwise current Settings could inject a contradicting level.
+    if (original.effort === undefined) {
+      const primary = recordedPrimaryHarness(original);
+      const recordedModels = {
+        ...(primary && original.model ? { [primary]: original.model } : {}),
+        ...models,
+      };
+      for (const [harness, model] of Object.entries(recordedModels)) {
+        if (efforts[harness] !== undefined) continue;
+        const selection = parseModelContextSelectorForHarness(harness, model);
+        if (selection) efforts[harness] = selection.effort;
+      }
+    }
     recordedParams = RecordedControlRunStartRequest.parse({
-      ...original,
-      ...(frozen.models ? { models: { ...frozen.models, ...(original.models ?? {}) } } : {}),
-      // QA-035 completeness: replay the FROZEN per-lane efforts map so a
-      // non-primary lane keeps its own effort (the old scalar collapse dropped
-      // it). Frozen entries merge UNDER anything the caller stated explicitly.
-      ...(frozen.efforts ? { efforts: { ...frozen.efforts, ...(original.efforts ?? {}) } } : {}),
+      ...(placed !== undefined ? withoutScalar : original),
+      ...(models ? { models } : {}),
+      ...(Object.keys(efforts).length > 0 ? { efforts } : {}),
       ...(original.processingPreference === undefined && frozen.processingPreference !== undefined
         ? { processingPreference: frozen.processingPreference }
         : {}),

@@ -2,15 +2,21 @@ import {
   HarnessUnavailableError,
   ModelCatalogUnavailableError,
   ModelFamilyUnresolvedError,
+  ModelSelectionRequiredError,
   type ModelCheck,
 } from "@claudexor/core";
-import { isModelFamilySelector, type CredentialProfile } from "@claudexor/schema";
+import {
+  isModelContextSelector,
+  isModelFamilySelector,
+  type CredentialProfile,
+} from "@claudexor/schema";
 
 /**
  * The typed refusal of a model a route's truth source did not admit: a failed
  * catalog read, a declared refused variant, a `family/<key>` selector the list
  * cannot resolve (malformed, or no listed family: the typed selection refusal,
- * never `claudexor models` troubleshooting), or an id the list lacks.
+ * never `claudexor models` troubleshooting), a malformed `context/` selector,
+ * or an id the list lacks.
  */
 export function modelTruthRefusal(args: {
   harnessId: string;
@@ -20,6 +26,7 @@ export function modelTruthRefusal(args: {
   truth: { source: "api" | "manifest"; route: string | null; list: readonly string[] };
   profile: CredentialProfile | null;
   familySelectors: boolean;
+  contextSelectors?: boolean;
 }): Error {
   const { harnessId, role, model, check, truth, profile } = args;
   if (check.catalogFailure)
@@ -37,6 +44,11 @@ export function modelTruthRefusal(args: {
       `harness '${harnessId}' refused ${role} '${model}'${on}: ${check.message}`,
     );
   }
+  // A `context/` selector refused by its grammar is a selection refusal too.
+  if (args.contextSelectors && isModelContextSelector(model))
+    return new ModelSelectionRequiredError(
+      `harness '${harnessId}' refused ${role} '${model}': ${check.message}`,
+    );
   // A pinned profile OWNS this inventory: sending the operator to the
   // profile-less `claudexor models` would print a different account's list.
   // Observations only — which account supplied which list — never a cause

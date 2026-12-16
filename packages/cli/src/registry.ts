@@ -1,6 +1,7 @@
 import {
   hasModelInventoryForRoute,
   listModelFamilies,
+  supportsModelContextSelectors,
   supportsModelFamilySelectors,
   modelCatalogFailureRetryable,
   modelCatalogFailureText,
@@ -16,7 +17,9 @@ import {
   ControlHarnessAccountModelsResponse,
   ControlProblem,
   harnessHasDefaultCredentialStore,
+  type ControlHarnessAccountCatalog,
   type ControlHarnessModelsResponse,
+  type CredentialProfile,
   type ModelInventoryAbsence,
   type ModelRoutingVariant,
   type RefusedModelVariant,
@@ -37,7 +40,11 @@ import {
   type AccountCatalogContext,
 } from "./account-catalog.js";
 
-import { retainAccountProbeObservations } from "./account-observations.js";
+import {
+  accountObservations,
+  retainAccountProbeObservations,
+  type AccountObservation,
+} from "./account-observations.js";
 
 /**
  * The request-time routing variants the OpenRouter instance admits on a listed
@@ -133,6 +140,8 @@ export type HarnessModelTruth = {
   refusedVariants?: readonly RefusedModelVariant[];
   /** The harness resolves `family/<key>` selectors instead of forwarding them. */
   familySelectors?: boolean;
+  /** The harness expands `context/` selectors instead of forwarding them. */
+  contextSelectors?: boolean;
 };
 
 /** The control-API face of a failed read; the typed cause stays in context. */
@@ -171,7 +180,10 @@ export async function harnessModelTruth(
   const adapter = buildRegistry({ includeFakes }).get(harnessId);
   if (!adapter) return { response: none, absence: "authoritative" };
   const manifest = await adapter.discover();
-  const families = supportsModelFamilySelectors(adapter) ? { familySelectors: true } : {};
+  const families = {
+    ...(supportsModelFamilySelectors(adapter) ? { familySelectors: true } : {}),
+    ...(supportsModelContextSelectors(adapter) ? { contextSelectors: true } : {}),
+  };
   const absence = manifest.capabilities.model_inventory_absence ?? "authoritative";
   const routingVariants = manifest.capabilities.model_routing_variants ?? [];
   const refusedVariants = manifest.capabilities.model_refused_variants ?? [];
@@ -289,6 +301,7 @@ export function checkHarnessModelTruth(truth: HarnessModelTruth, model: string):
     return validateModelOnUnreadCatalog(model, truth.failure, truth.absence, {
       refusedVariants,
       familySelectors: truth.familySelectors === true,
+      contextSelectors: truth.contextSelectors === true,
     });
   return validateModel(
     model,
@@ -300,6 +313,7 @@ export function checkHarnessModelTruth(truth: HarnessModelTruth, model: string):
       routingVariants: truth.routingVariants ?? [],
       refusedVariants,
       familySelectors: truth.familySelectors === true,
+      contextSelectors: truth.contextSelectors === true,
     },
   );
 }
@@ -323,6 +337,9 @@ export async function harnessAccountModels(
     credentialProfileId?: string;
     route?: "local_session" | "api_key";
     registry?: AdapterRegistry;
+    /** Opt-in `context/` offers; never read for an ordinary request. */
+    includeModelContexts?: boolean;
+    signal?: AbortSignal;
   },
 ): Promise<ControlHarnessAccountModelsResponse> {
   const adapter = (input.registry ?? buildRegistry({ includeFakes: false })).get(input.harnessId);
@@ -349,14 +366,38 @@ export async function harnessAccountModels(
   }
   // Discovery is host-level capability data, shared by this request's rows.
   let manifestPromise: ReturnType<HarnessAdapter["discover"]> | undefined;
-  const accounts = await enumerateAccountCatalogs({
-    observationKey: `agent-models:${input.cwd}:${input.route ?? "all"}`,
+  const observationKey = `agent-models:${input.cwd}:${input.route ?? "all"}`;
+  const readContexts = input.includeModelContexts && adapter?.modelContexts?.bind(adapter);
+  const accounts = await enumerateAccountCatalogs<ControlHarnessAccountCatalog>({
+    observationKey,
     context: input,
     adapter,
     profiles: routeProfiles,
-    read: async (profile, canReadCatalog) => {
+    ...(input.signal ? { signal: input.signal } : {}),
+    ...(readContexts
+      ? {
+          // Cursor's named native path never resolves a key. For the key rows
+          // in a mixed list it is the *flat* read that could generate a smoke.
+          withoutGeneration: (profile: CredentialProfile) => profile.credential_kind === "api_key",
+          project: (
+            flat: AccountObservation<ControlHarnessAccountCatalog | null>,
+            profile: CredentialProfile,
+          ) =>
+            withModelContexts(
+              flat,
+              profile,
+              input.cwd,
+              observationKey,
+              readContexts,
+              adapter?.program,
+              input.signal,
+            ),
+        }
+      : {}),
+    read: async (profile, canReadCatalog, abortSignal, diagnosticGeneration) => {
       if (!adapter) return null;
       const manifest = await (manifestPromise ??= adapter.discover());
+      abortSignal.throwIfAborted();
       const route = profile.credential_kind === "api_key" ? "api_key" : "local_session";
       if (
         canReadCatalog &&
@@ -365,6 +406,8 @@ export async function harnessAccountModels(
         const read = await readModelCatalog(adapter, {
           cwd: input.cwd,
           credentialProfile: profile,
+          abortSignal,
+          ...(diagnosticGeneration ? { diagnosticGeneration } : {}),
         });
         // A typed failed read keeps its cause on the account row (#393).
         if (read.status === "unavailable")
@@ -414,9 +457,40 @@ export async function harnessAccountModels(
       };
     },
   });
+  input.signal?.throwIfAborted();
   return ControlHarnessAccountModelsResponse.parse({
     harnessId: input.harnessId,
     accounts,
     partial: accounts.some((entry) => entry.catalog === null),
   });
+}
+
+/** Read for the exact flat observation. An unanswered read is shared only by
+ * its existing waiters; a later opt-in can retry without refreshing the flat list. */
+async function withModelContexts(
+  flat: AccountObservation<ControlHarnessAccountCatalog | null>,
+  profile: CredentialProfile,
+  cwd: string,
+  observationKey: string,
+  read: NonNullable<HarnessAdapter["modelContexts"]>,
+  program: HarnessAdapter["program"],
+  signal?: AbortSignal,
+): Promise<ControlHarnessAccountCatalog | null> {
+  const catalog = flat.value;
+  if (!catalog || catalog.source !== "api" || !flat.isCurrent()) return catalog;
+  const contexts = await accountObservations
+    .read(
+      `${observationKey}:contexts`,
+      profile,
+      (abortSignal) =>
+        read({ cwd, credentialProfile: profile, abortSignal }, catalog.models).catch(() => null),
+      false,
+      program,
+      signal,
+      { basedOn: flat, retain: (value) => value !== null },
+    )
+    .then((observed) => observed.value)
+    .catch(() => null);
+  signal?.throwIfAborted();
+  return contexts && flat.isCurrent() ? { ...catalog, modelContexts: contexts } : catalog;
 }

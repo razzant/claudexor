@@ -349,6 +349,9 @@ export const TaskContract = z
       .describe(
         "Resolved harness-scoped model map for this run (harness id to model id); empty means every route uses its per-harness settings default.",
       ),
+    routing_primary: Id.optional().describe(
+      "Primary harness resolved for a context-shaped scalar model when its source request did not already name that lane; not the harness that eventually ran.",
+    ),
     processing_preference: ProcessingPreference.optional(),
     prompt_cache_ttl: PromptCacheTtl.optional(),
     reasoning_mode: ReasoningMode.optional(),

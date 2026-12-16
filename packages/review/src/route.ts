@@ -1,6 +1,16 @@
-import { supportsModelFamilySelectors } from "@claudexor/core";
+import {
+  supportsModelContextSelectors,
+  supportsModelFamilySelectors,
+  type HarnessAdapter,
+} from "@claudexor/core";
 import type { ProviderFamily, RouteProof } from "@claudexor/schema";
-import { RouteProof as RouteProofSchema, isModelFamilySelector } from "@claudexor/schema";
+import {
+  RouteProof as RouteProofSchema,
+  isModelContextSelector,
+  isModelContextSelectorForHarness,
+  isModelFamilySelector,
+  parseModelContextSelectorForHarness,
+} from "@claudexor/schema";
 
 export interface RouteRequested {
   harness_id: string;
@@ -16,7 +26,13 @@ export interface RouteObserved {
   evidence_source?: RouteProof["observed"]["evidence_source"];
 }
 
-/** Build a RouteProof from observed model evidence or an accepted native CLI model argument. */
+/**
+ * Build a RouteProof from observed model evidence or an accepted native CLI
+ * model argument. `verified` says the stream reported a model for the
+ * requested account, not that it equals the request: a display label (Cursor
+ * answers a 1M selector with "Gemini 4 Neon 1M Extra High") proves no context
+ * window, token limit or price, so the request and the observation stay apart.
+ */
 export function buildRouteProof(
   requested: RouteRequested,
   observed: RouteObserved,
@@ -74,11 +90,22 @@ export function classifyDiversity(
   /** Per proof index, the model the seat actually submitted (`acceptedModelArgument`):
    * a `family/<key>` request is compared by the member it resolved to, so a
    * family seat and a native seat that asked for that same member are one model,
-   * not a collapse. The proofs keep their original requests. */
+   * not a collapse (`comparableModel`). The proofs keep their original requests. */
   submitted: readonly (string | undefined)[] = [],
 ): RouteProof[] {
   const familiesByObservedModel = new Map<string, Set<ProviderFamily>>();
   const requestedHintsByObservedModel = new Map<string, Set<string>>();
+  // One exact native argument has one comparison key on its own harness,
+  // whether the reviewer named it directly or used the selector that sends it.
+  const contextLevels = new Map<string, Map<string, string>>();
+  for (const { requested } of proofs) {
+    const harness = requested.harness_id;
+    const selection = parseModelContextSelectorForHarness(harness, requested.model_hint);
+    if (!selection) continue;
+    const levels = contextLevels.get(harness) ?? new Map<string, string>();
+    levels.set(selection.nativeId, selection.modelId);
+    contextLevels.set(harness, levels);
+  }
   for (const [index, p] of proofs.entries()) {
     if (p.status === "verified" && p.observed.model_id) {
       const families =
@@ -87,9 +114,12 @@ export function classifyDiversity(
       familiesByObservedModel.set(p.observed.model_id, families);
       const requestedHints =
         requestedHintsByObservedModel.get(p.observed.model_id) ?? new Set<string>();
-      // A selector whose member is unknown names no comparable model.
-      const hint = submitted[index] ?? p.requested.model_hint ?? "";
-      if (!isModelFamilySelector(hint)) requestedHints.add(hint);
+      const hint = comparableModel(
+        p.requested.harness_id,
+        submitted[index] ?? p.requested.model_hint ?? "",
+        contextLevels.get(p.requested.harness_id),
+      );
+      if (hint !== null) requestedHints.add(hint);
       requestedHintsByObservedModel.set(p.observed.model_id, requestedHints);
     }
   }
@@ -105,10 +135,27 @@ export function classifyDiversity(
 }
 
 /**
+ * The model one seat's hint names for the diversity check: none for a family
+ * whose member is unknown; for a `context/` request on the harness that expands
+ * it, its own level id, raw or as sent, because the selector fixes the model
+ * and level and a window is no other model (nor does a label prove one).
+ */
+function comparableModel(
+  harness: string,
+  hint: string,
+  contextLevels: ReadonlyMap<string, string> | undefined,
+): string | null {
+  if (isModelFamilySelector(hint)) return null;
+  if (isModelContextSelectorForHarness(harness, hint))
+    return parseModelContextSelectorForHarness(harness, hint)?.modelId ?? null;
+  return contextLevels?.get(hint) ?? hint;
+}
+
+/**
  * The `--model` argument a completed reviewer attempt proves was accepted: the
  * native id its own preparation submitted, else the requested id. A
- * `family/<key>` selector is engine vocabulary the vendor never received, so it
- * proves nothing (undefined).
+ * `family/<key>` selector, or a `context/` selector its adapter expands, is
+ * engine vocabulary the vendor never received, so it proves nothing (undefined).
  *
  * The native argument is the MODEL only on a model-id effort carrier: the
  * adapter declares `effortParameter: "--model"` (Cursor, Antigravity), so its
@@ -121,14 +168,19 @@ export function classifyDiversity(
 export function acceptedModelArgument(
   reviewer: {
     requestedModel?: string | null;
-    adapter?: { readonly effortParameter?: string } | null;
+    adapter?:
+      | ({ readonly effortParameter?: string } & Partial<Pick<HarnessAdapter, "modelContexts">>)
+      | null;
   },
   spec: { processing?: { submittedNative?: string | null } | null },
 ): string | undefined {
   const native = spec.processing?.submittedNative ?? null;
   const nativeIsModelId = supportsModelFamilySelectors(reviewer.adapter);
   const accepted = nativeIsModelId ? (native ?? reviewer.requestedModel) : reviewer.requestedModel;
-  return accepted && !isModelFamilySelector(accepted) ? accepted : undefined;
+  const selector =
+    isModelFamilySelector(accepted) ||
+    (supportsModelContextSelectors(reviewer.adapter) && isModelContextSelector(accepted));
+  return accepted && !selector ? accepted : undefined;
 }
 
 /** A reviewer attempt's route model and evidence: the stream's observation,

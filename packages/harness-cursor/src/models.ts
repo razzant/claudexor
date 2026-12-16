@@ -1,8 +1,14 @@
 import { CURSOR_PROGRAM } from "./program.js";
 import type { DiagnosticGeneration, HarnessModelSpec } from "@claudexor/core";
 import { providerScrubEnv, runCapture } from "@claudexor/core";
-import type { CredentialProfile, HarnessModel } from "@claudexor/schema";
+import type { CredentialProfile, HarnessModel, HarnessModelContext } from "@claudexor/schema";
 import { parseCursorModelList } from "./parse.js";
+import {
+  cursorModelContextOffers,
+  queryCursorAcpModels,
+  type CursorAcpModelLister,
+} from "./acp-models.js";
+import { resolveCursorBin } from "./bin.js";
 import type { CursorApiSmokeResult } from "./smoke.js";
 import {
   resolveCursorRunRoute,
@@ -23,6 +29,8 @@ export type CursorModelLister = (
 type CursorModelRuntimeDeps = CursorProfileRuntimeDeps & {
   cursorApiKey: (env?: CursorEnvMap) => string | null;
   listCursorModels: CursorModelLister;
+  /** The ACP parameter read; default `cursor-agent acp` (acp-models.ts). */
+  listCursorAcpModels?: CursorAcpModelLister;
 };
 
 type CursorModelAuthInput = Omit<CursorDefaultRouteInput, "env"> & {
@@ -64,13 +72,15 @@ export async function queryCursorModels(
 /**
  * A PINNED profile owns its own inventory. The engine-default auth ladder can
  * only find an API-key route under D-U3, so named native accounts must resolve
- * through the same strict profile seam as the eventual run.
+ * through the same strict profile seam as the eventual run. The env of that
+ * ready route, or null when the profile has none.
  */
-async function listCursorModelsForProfile(
+async function cursorProfileReadEnv(
   deps: CursorModelRuntimeDeps,
   spec: HarnessModelSpec & { credentialProfile: CredentialProfile },
   resolveAuthRoute: ResolveCursorAuthRoute,
-): Promise<HarnessModel[]> {
+  admitLastPositive = true,
+): Promise<CursorEnvMap | null> {
   const resolved = await resolveCursorRunRoute(
     {
       credential_profile: spec.credentialProfile,
@@ -81,29 +91,77 @@ async function listCursorModelsForProfile(
     deps,
     resolveAuthRoute,
     spec.abortSignal,
-    // An inventory read is not a launch and carries no pin fact: it may read
-    // on a bounded last positive, while the spawn-time check alone decides
-    // whether the route starts on it (#363).
-    { admitLastPositive: true },
+    // Standalone flat inventory may use the bounded last positive (#363).
+    // An Accounts context probe requires a positive status of its own.
+    { admitLastPositive },
   );
-  if ("refusal" in resolved) return [];
-  if (resolved.route === "local_session")
-    return deps.listCursorModels(
-      { ...resolved.env, CURSOR_API_KEY: null },
-      spec.cwd,
-      spec.abortSignal,
-    );
+  if ("refusal" in resolved) return null;
+  if (resolved.route === "local_session") return { ...resolved.env, CURSOR_API_KEY: null };
   if (resolved.route === "api_key" && resolved.key)
-    return deps.listCursorModels(
-      { ...resolved.env, CURSOR_API_KEY: resolved.key },
-      spec.cwd,
-      spec.abortSignal,
+    return { ...resolved.env, CURSOR_API_KEY: resolved.key };
+  return null;
+}
+
+async function listCursorModelsForProfile(
+  deps: CursorModelRuntimeDeps,
+  spec: HarnessModelSpec & { credentialProfile: CredentialProfile },
+  resolveAuthRoute: ResolveCursorAuthRoute,
+): Promise<HarnessModel[]> {
+  const env = await cursorProfileReadEnv(deps, spec, resolveAuthRoute);
+  return env ? deps.listCursorModels(env, spec.cwd, spec.abortSignal) : [];
+}
+
+/**
+ * The context-window requests one pinned account may be offered, read only
+ * when the account view opts in: its ACP parameter definitions, read in the
+ * same ready route and working directory as its flat list, composed with that
+ * list's rows (acp-models.ts). Only a ready native row can read this inventory;
+ * no API key, key smoke or stale-positive status supplies one. null = not read
+ * (no account, no ready route, no answer, a cancel). Never re-reads the flat list.
+ */
+async function cursorModelContextsForProfile(
+  deps: CursorModelRuntimeDeps,
+  spec: HarnessModelSpec,
+  rows: readonly HarnessModel[],
+  resolveAuthRoute: ResolveCursorAuthRoute,
+): Promise<HarnessModelContext[] | null> {
+  const { credentialProfile, abortSignal } = spec;
+  if (credentialProfile?.credential_kind !== "config_dir_login" || abortSignal?.aborted)
+    return null;
+  const readAcp: CursorAcpModelLister =
+    deps.listCursorAcpModels ??
+    ((env, cwd, signal) => queryCursorAcpModels(resolveCursorBin(), env, cwd, signal));
+  try {
+    const env = await cursorProfileReadEnv(
+      deps,
+      { ...spec, credentialProfile, diagnosticGeneration: "forbidden" },
+      resolveAuthRoute,
+      false,
     );
-  return [];
+    const models = env && !abortSignal?.aborted ? await readAcp(env, spec.cwd, abortSignal) : null;
+    return models && !abortSignal?.aborted ? cursorModelContextOffers(models, rows) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The adapter's two reads over one ready route: its flat list and, on an
+ * explicit account-view opt-in, its context-window offers. */
+export function cursorReadyRouteReads(
+  deps: CursorModelRuntimeDeps,
+  resolveAuthRoute: ResolveCursorAuthRoute,
+  smokeApiKey: SmokeCursorApiKey,
+) {
+  return {
+    models: (spec?: HarnessModelSpec) =>
+      listCursorModelsFromReadyRoute(deps, spec, resolveAuthRoute, smokeApiKey),
+    contexts: (spec: HarnessModelSpec, rows: readonly HarnessModel[]) =>
+      cursorModelContextsForProfile(deps, spec, rows, resolveAuthRoute),
+  };
 }
 
 /** Resolve model inventory through the same ready credential route as a run. */
-export async function listCursorModelsFromReadyRoute(
+async function listCursorModelsFromReadyRoute(
   deps: CursorModelRuntimeDeps,
   spec: HarnessModelSpec | undefined,
   resolveAuthRoute: ResolveCursorAuthRoute,

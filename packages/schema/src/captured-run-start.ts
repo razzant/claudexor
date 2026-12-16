@@ -35,7 +35,7 @@ export const CapturedRunStart = ControlRunStartRequest.extend({
     .array(NonBlankString)
     .optional()
     .describe(
-      "Server-owned capture provenance: the harnesses whose `efforts` entry is the predecessor's inherited family-lane effort, not a draft control or a Settings default. Absent from drafts captured before it was recorded; never part of the successor's request. `GET /v2/runs/next-message/:id` returns it, and the captured `strictModel`, only to a reader that sends `x-claudexor-capture-provenance: 1`.",
+      "Server-owned capture provenance: the harnesses whose `efforts` entry is inherited with the predecessor's family or Cursor context selector, not a draft control or a Settings default. Absent from drafts captured before it was recorded; never part of the successor's request. `GET /v2/runs/next-message/:id` returns it, and the captured `strictModel`, only to a reader that sends `x-claudexor-capture-provenance: 1`.",
     ),
 }).strict();
 

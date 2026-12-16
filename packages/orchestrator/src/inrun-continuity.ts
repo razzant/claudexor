@@ -573,7 +573,6 @@ export class InRunContinuity {
     if (this.capsule) this.capsule = await relocateCapsule(this.deps, this.capsule, runSpec);
   }
 
-  /** The receipt of a continued try, emitted when the try settles (per-try model attestation). */
   private emitReceipt(runSpec: HarnessRunSpec): void {
     const continued = this.continued;
     if (!continued) return;
@@ -590,6 +589,7 @@ export class InRunContinuity {
         requestedModel: this.tryModels.compared,
         observedModel: this.tryModels.observed,
         observedCatalogId: this.tryModels.observedCatalogId,
+        composed: this.tryModels.composed,
         nativeRejected: this.nativeRejected,
         identity: this.tryIdentity,
         reingestedTokens: this.tryFirstInputTokens,

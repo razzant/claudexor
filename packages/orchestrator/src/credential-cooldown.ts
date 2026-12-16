@@ -161,7 +161,7 @@ export function profileQuotaBlock(
       .map((constraint) => ({
         id: constraint.id,
         own: quotaSnapshotAvailability(
-          { constraints: [constraint], source: snapshot.source },
+          { constraints: [constraint], source: snapshot.source, subject: snapshot.subject },
           opts,
         ),
       }))

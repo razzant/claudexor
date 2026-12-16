@@ -6267,103 +6267,130 @@ describe("DaemonControlApiServer", () => {
     );
   });
 
-  it("publishes model families on the account view only with includeModelFamilies=true", async () => {
+  it("negotiates model families and contexts independently on the account view", async () => {
     const { daemon } = fakeDaemon();
     const modelInputs: unknown[] = [];
-    // The released (pre-selector) strict reader of the account view: the same
-    // response, whose catalog object rejects any key it does not know.
+    const legacyCatalog = ControlHarnessAccountCatalog.omit({
+      modelFamilies: true,
+      modelContexts: true,
+    }).strict();
     const legacyStrict = ControlHarnessAccountModelsResponse.extend({
       accounts: ControlHarnessAccountModelsResponse.shape.accounts.element
-        .extend({
-          catalog: ControlHarnessAccountCatalog.omit({ modelFamilies: true }).strict().nullable(),
-        })
+        .extend({ catalog: legacyCatalog.nullable() })
         .array(),
     }).strict();
-    const family = {
-      selector: "family/grok-4.7",
-      label: "Grok 4.7",
-      effortLevels: ["low", "high"],
-      members: [
-        { effort: "low", id: "grok-4.7-low" },
-        { effort: "high", id: "grok-4.7-high" },
-      ],
+    const members = [
+      { effort: "high", id: "gemini-4-neon-high" },
+      { effort: "xhigh", id: "gemini-4-neon-xhigh" },
+    ];
+    const modelFamilies = [
+      { selector: "family/gemini-4-neon", label: "Neon", effortLevels: ["high", "xhigh"], members },
+    ];
+    const modelContexts = [
+      {
+        selector: "context/1m/gemini-4-neon-xhigh",
+        modelId: "gemini-4-neon-xhigh",
+        nativeId: "gemini-4-neon[context=1m,reasoning_effort=xhigh]",
+        context: "1m",
+        label: "1M",
+        effort: "xhigh",
+      },
+    ];
+    const catalog = {
+      harnessId: "cursor",
+      sourceProgram: null,
+      models: members.map(({ id }) => ({ id, label: null, context_window: null, routes: null })),
+      source: "api",
+      verifiedAgainst: null,
+      credentialProfileId: "first",
+      observedAt: "2026-12-03T00:00:00.000Z",
+      provenance: "cursor_models",
     };
+    const available = { credentialProfileId: "first", availability: "available", problem: null };
     const observation = {
       harnessId: "cursor",
       partial: false,
       accounts: [
+        { ...available, catalog: { ...catalog, modelFamilies, modelContexts } },
         {
-          credentialProfileId: "first",
-          availability: "available",
-          problem: null,
-          catalog: {
-            harnessId: "cursor",
-            sourceProgram: null,
-            models: [
-              { id: "grok-4.7-low", label: "Grok 4.7 Low", context_window: null, routes: null },
-              { id: "grok-4.7-high", label: "Grok 4.7 High", context_window: null, routes: null },
-            ],
-            source: "api",
-            verifiedAgainst: null,
-            credentialProfileId: "first",
-            observedAt: "2026-12-03T00:00:00.000Z",
-            provenance: "cursor_models",
-            modelFamilies: [family],
-          },
+          ...available,
+          credentialProfileId: "empty",
+          catalog: { ...catalog, credentialProfileId: "empty", modelContexts: [] },
         },
-        { credentialProfileId: "second", availability: "unknown", problem: null, catalog: null },
+        {
+          ...available,
+          credentialProfileId: "unread",
+          catalog: { ...catalog, credentialProfileId: "unread" },
+        },
+        { credentialProfileId: "failed", availability: "unknown", problem: null, catalog: null },
       ],
     };
-    // Negative control: the strict released reader refuses the family field itself.
-    expect(legacyStrict.safeParse(observation).success).toBe(false);
+    expect(legacyCatalog.safeParse({ ...catalog, modelFamilies }).success).toBe(false);
+    expect(legacyCatalog.safeParse({ ...catalog, modelContexts }).success).toBe(false);
     await withDaemonServer(
       daemon,
       async (base) => {
         const auth = { headers: { authorization: `Bearer ${token}` } };
-        const old = await apiFetch(`${base}/harnesses/cursor/models?view=accounts`, auth);
-        expect(old.status).toBe(200);
-        const oldBody = await old.json();
-        expect(legacyStrict.safeParse(oldBody).success, JSON.stringify(oldBody)).toBe(true);
-        expect(JSON.stringify(oldBody)).not.toContain("modelFamilies");
-        expect((oldBody as typeof observation).accounts[0]!.catalog!.models).toHaveLength(2);
-
-        const opted = await apiFetch(
-          `${base}/harnesses/cursor/models?view=accounts&includeModelFamilies=true`,
-          auth,
+        const path = `${base}/harnesses/cursor/models`;
+        for (const family of [undefined, "false", "true"]) {
+          for (const context of [undefined, "false", "true"]) {
+            const query = new URLSearchParams({ view: "accounts" });
+            if (family) query.set("includeModelFamilies", family);
+            if (context) query.set("includeModelContexts", context);
+            const response = await apiFetch(`${path}?${query}`, auth);
+            expect(response.status).toBe(200);
+            const body = (await response.json()) as typeof observation;
+            if (family !== "true" && context !== "true") legacyStrict.parse(body);
+            expect(body.accounts.map((row) => row.catalog)).toStrictEqual([
+              {
+                ...catalog,
+                ...(family === "true" ? { modelFamilies } : {}),
+                ...(context === "true" ? { modelContexts } : {}),
+              },
+              {
+                ...catalog,
+                credentialProfileId: "empty",
+                ...(context === "true" ? { modelContexts: [] } : {}),
+              },
+              { ...catalog, credentialProfileId: "unread" },
+              null,
+            ]);
+            expect(modelInputs.splice(0)).toEqual([
+              {
+                harnessId: "cursor",
+                view: "accounts",
+                ...(context === "true"
+                  ? { includeModelContexts: true, signal: expect.any(AbortSignal) }
+                  : {}),
+              },
+            ]);
+          }
+        }
+        for (const flag of ["includeModelFamilies", "includeModelContexts"]) {
+          for (const value of ["true", "false"]) {
+            const response = await apiFetch(`${path}?${flag}=${value}`, auth);
+            expect(response.status).toBe(400);
+            expect(await response.text()).toContain(`${flag} requires view=accounts`);
+          }
+        }
+        for (const query of [
+          "includeModelContexts=1",
+          "includeModelContexts=true&includeModelContexts=false",
+        ]) {
+          expect((await apiFetch(`${path}?view=accounts&${query}`, auth)).status).toBe(400);
+        }
+        expect(modelInputs).toEqual([]);
+        const response = await apiFetch(`${base}/operations`, auth);
+        expect(response.status).toBe(200);
+        const { operations } = (await response.json()) as typeof OPERATION_CATALOG;
+        const op = operations.find((op) => op.path === "/v2/harnesses/:id/models");
+        expect(op?.parameters).toContainEqual(
+          expect.objectContaining({
+            name: "includeModelContexts",
+            location: "query",
+            enum: ["true", "false"],
+          }),
         );
-        expect(opted.status).toBe(200);
-        const optedBody = (await opted.json()) as typeof observation;
-        expect(optedBody.accounts[0]!.catalog!.modelFamilies).toEqual([family]);
-        expect(optedBody.accounts[1]!.catalog).toBeNull();
-
-        const off = await apiFetch(
-          `${base}/harnesses/cursor/models?view=accounts&includeModelFamilies=false`,
-          auth,
-        );
-        expect(legacyStrict.safeParse(await off.json()).success).toBe(true);
-
-        // The opt-in belongs to the account view.
-        const flat = await apiFetch(
-          `${base}/harnesses/cursor/models?includeModelFamilies=true`,
-          auth,
-        );
-        expect(flat.status).toBe(400);
-        expect(await flat.text()).toContain("includeModelFamilies requires view=accounts");
-        // Explicitly present as false it is still an account-view parameter.
-        const flatOff = await apiFetch(
-          `${base}/harnesses/cursor/models?includeModelFamilies=false`,
-          auth,
-        );
-        expect(flatOff.status).toBe(400);
-        expect(await flatOff.text()).toContain("includeModelFamilies requires view=accounts");
-
-        // One service observation per request, the same input with or without the
-        // opt-in: families are a projection of rows already read, never a new read.
-        expect(modelInputs).toEqual([
-          { harnessId: "cursor", view: "accounts" },
-          { harnessId: "cursor", view: "accounts" },
-          { harnessId: "cursor", view: "accounts" },
-        ]);
       },
       undefined,
       {

@@ -1,4 +1,5 @@
 import {
+  parseModelContextSelectorForHarness,
   quotaConstraintAppliesToRequestKind,
   quotaWindowFreshness,
   type QuotaRefusalBasis,
@@ -93,7 +94,8 @@ export function accountPoolRows(
 
 /** Worst-window FRESH model-applicable headroom for one subject, or null when
  * no fresh applicable evidence exists (unknown/stale — D3: display-only). Each
- * window's freshness is judged at the decision instant (#457). */
+ * window's freshness is judged at the decision instant (#457); a `context/`
+ * selector's windows are those of the expansion it sends. */
 function freshModelHeadroom(
   snapshots: readonly QuotaSnapshot[],
   harnessId: string,
@@ -103,13 +105,14 @@ function freshModelHeadroom(
   now: number,
 ): number | null {
   let worst: number | null = null;
+  const sent = parseModelContextSelectorForHarness(harnessId, model)?.nativeId ?? model;
   for (const snapshot of snapshots) {
     if (snapshot.subject.harness !== harnessId) continue;
     if ((snapshot.subject.subject_id ?? null) !== profileId) continue;
     for (const constraint of snapshot.constraints) {
       if (quotaWindowFreshness(snapshot, constraint, now) !== "fresh") continue;
       if (!quotaConstraintAppliesToRequestKind(constraint, requestKind)) continue;
-      if (!quotaConstraintAppliesToModel(constraint, model)) continue;
+      if (!quotaConstraintAppliesToModel(constraint, sent)) continue;
       if (constraint.used_ratio === null) continue;
       const headroom = 1 - constraint.used_ratio;
       if (worst === null || headroom < worst) worst = headroom;

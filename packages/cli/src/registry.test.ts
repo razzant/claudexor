@@ -5,10 +5,24 @@ vi.mock("@claudexor/secrets", async (importOriginal) => ({
   resolveSecret: () => null,
 }));
 
-import { HarnessEvent, HarnessRunSpec, type Attachment } from "@claudexor/schema";
+import { supportsModelContextSelectors } from "@claudexor/core";
+import {
+  HarnessEvent,
+  HarnessRunSpec,
+  isModelContextSelectorForHarness,
+  type Attachment,
+} from "@claudexor/schema";
 import { RequestRequirementsResolver } from "@claudexor/orchestrator";
 import { buildRegistry } from "./registry.js";
 import { attachmentTypeFor } from "./local-attachment.js";
+
+it("keeps schema context-selector recognition aligned with every built-in adapter", () => {
+  for (const [harness, adapter] of buildRegistry({ includeFakes: false })) {
+    expect(isModelContextSelectorForHarness(harness, "context/1m/example-high"), harness).toBe(
+      supportsModelContextSelectors(adapter),
+    );
+  }
+});
 
 async function collect<T>(iter: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];

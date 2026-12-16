@@ -534,6 +534,18 @@
           "description": "With view=accounts, add each account catalog's `modelFamilies` (the `family/<key>` selectors its live list offers) from the same catalog read; omitted or false preserves the earlier account-view shape. Rejected without view=accounts."
         },
         {
+          "name": "includeModelContexts",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "With view=accounts, add each live account catalog's `modelContexts` (the `context/<context>/<level id>` selectors its vendor offers, read separately and only on this request; not vendor-confirmed pairs); absent = not read, [] = read with no offers. Compatible with includeModelFamilies; omitted or false preserves the earlier account-view shape and never waits for that read. Rejected without view=accounts."
+        },
+        {
           "name": "route",
           "in": "query",
           "required": false,
@@ -2015,7 +2027,7 @@
             "1"
           ],
           "schema_ref": null,
-          "description": "Send `1` to receive `capturedStart.strictModel` and `capturedStart.inheritedEfforts` (the harnesses whose captured effort is an inherited family-lane level). Omission keeps the released response shape. The draft retains both fields; the successor receives strictModel and the effort values, without inheritedEfforts."
+          "description": "Send `1` to receive `capturedStart.strictModel` and `capturedStart.inheritedEfforts` (the harnesses whose captured effort came from an inherited family or Cursor context selector lane). Omission keeps the released response shape. The draft retains both fields; the successor receives strictModel and the effort values, without inheritedEfforts."
         }
       ],
       "response_schema": "DeferredMessageDetail",

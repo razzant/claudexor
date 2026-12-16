@@ -25,8 +25,10 @@
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
+import { supportsModelContextSelectors } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
+  isModelContextSelector,
   isModelFamilySelector,
   type RunResumable,
   type HarnessRunSpec,
@@ -248,6 +250,7 @@ export async function openContinuity(
     explicitModel: Boolean(deps.explicitModel),
     inheritModel: Boolean(from.inheritModel),
     requested: spec.model_hint,
+    contextSelectors: supportsModelContextSelectors(deps.adapter),
     observed: pred.observedModel,
     listed: route ? (observed) => routeListsModel(route, spec, observed) : null,
   });
@@ -427,17 +430,21 @@ export async function openContinuity(
  * attested model when the route still lists it. An inherited `family/<key>`
  * selector keeps its meaning: the successor's own account preparation picks the
  * member for the successor's effective effort (or refuses before the task is sent); it is
- * never pinned to the predecessor's member, and no listing is read for it.
+ * never pinned to the predecessor's member, and no listing is read for it. An
+ * inherited `context/` selector (where the adapter expands it) is kept the same
+ * way: pinning it to an observed id would drop the chosen context.
  */
 export async function continuationModel(input: {
   explicitModel: boolean;
   inheritModel: boolean;
   requested: string | null | undefined;
+  contextSelectors?: boolean;
   observed: string | null;
   listed: ((observed: string) => Promise<boolean>) | null;
 }): Promise<string | null | undefined> {
   if (input.explicitModel || !input.inheritModel) return input.requested;
   if (isModelFamilySelector(input.requested)) return input.requested;
+  if (input.contextSelectors && isModelContextSelector(input.requested)) return input.requested;
   if (!input.observed || !input.listed) return input.requested;
   return (await input.listed(input.observed)) ? input.observed : input.requested;
 }

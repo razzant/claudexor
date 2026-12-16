@@ -5,6 +5,7 @@ import {
   ControlRunStartRequest,
   restoreRecordedRunReviewRequest,
   decodeAcceptedRunStart,
+  isModelContextSelector,
   type ControlRunDecisionRequest,
 } from "@claudexor/schema";
 import type {
@@ -16,6 +17,7 @@ import { recordTurnEnqueueFailure, turnEnqueueProblemResponse } from "./thread-t
 import { resolveThreadRecoveryTurn } from "./thread-recovery.js";
 import { TERMINAL_STATES } from "./sse-shared.js";
 import * as runStart from "./run-start.js";
+import { frozenContextScalarModel, paramsRecord, readFrozenRouting } from "./run-record.js";
 
 type RerunServices = Pick<
   NonNullable<DaemonControlApiOptions["services"]>,
@@ -68,15 +70,21 @@ export async function rerunWithFeedback(
   let params: ControlRunStartRequest;
   try {
     decodeAcceptedRunStart(source);
-    params = runStart.normalizeRunStart(
-      restoreRecordedRunReviewRequest(
-        ControlRunStartRequest.parse({
-          ...original,
-          prompt: `${originalPrompt}\n\n## Reviewer feedback to address (operator decision)\n${body.feedback}`,
-          parentRunId: rec.runId ?? rec.id,
-        }),
-      ),
-    );
+    const request = ControlRunStartRequest.parse({
+      ...original,
+      prompt: `${originalPrompt}\n\n## Reviewer feedback to address (operator decision)\n${body.feedback}`,
+      parentRunId: rec.runId ?? rec.id,
+    });
+    // Keep fresh defaults without retargeting a previously explicit window.
+    if (isModelContextSelector(request.model)) {
+      const frozen = readFrozenRouting(rec);
+      const placed = frozenContextScalarModel(request, frozen.models, frozen.primary);
+      if (placed !== undefined) {
+        delete request.model;
+        request.models = { ...placed, ...request.models };
+      }
+    }
+    params = runStart.normalizeRunStart(restoreRecordedRunReviewRequest(request));
   } catch (error) {
     return ctx.json(res, 400, {
       error: `cannot rebuild run params for rerun: ${error instanceof Error ? error.message : String(error)}`,
@@ -195,10 +203,4 @@ export async function rerunWithFeedback(
     );
   };
   return threadId ? ctx.serializeThreadMutation(threadId, rerun) : rerun();
-}
-
-function paramsRecord(rec: DaemonRunRecord): Record<string, unknown> {
-  return rec.params && typeof rec.params === "object" && !Array.isArray(rec.params)
-    ? (rec.params as Record<string, unknown>)
-    : {};
 }

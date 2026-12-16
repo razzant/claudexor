@@ -1,4 +1,10 @@
-import { resolveEffort, effortLadders, type ModelCheck } from "@claudexor/core";
+import {
+  resolveEffort,
+  effortLadders,
+  modelContextRefusal,
+  supportsModelContextSelectors,
+  type ModelCheck,
+} from "@claudexor/core";
 /**
  * Settings-write validation + patch merge — the daemon's POST /settings core.
  *
@@ -23,7 +29,7 @@ import {
   runtimeConcurrencyCaps,
   concurrencyState,
 } from "@claudexor/schema";
-import { effortLevelsForModel } from "@claudexor/schema";
+import { effortLevelsForModel, isModelContextSelector } from "@claudexor/schema";
 import { loadConfig, updateGlobalConfig } from "@claudexor/config";
 import {
   buildRegistry,
@@ -192,6 +198,45 @@ export function assertHarnessEffortPairsValid(
 }
 
 /**
+ * A context selector names its own level (schema `model-context.ts`): a
+ * malformed one, or one beside an effort naming another level, could never be
+ * sent, so its strings alone refuse it, before any CLI read. A tier route is a
+ * complete triple; a harness pair is the merged one, judged for each model
+ * whose half the patch touches (stored drift is not audited) and judged again
+ * under the lock, where a racing write may have changed the other half.
+ */
+export function assertModelContextPairsValid(
+  harnesses: GlobalConfigT["harnesses"],
+  p: Pick<ControlSettingsUpdateRequest, "harnesses" | "qualityTiers">,
+): void {
+  const registry = buildRegistry({ includeFakes: false });
+  const judge = (
+    harness: string,
+    model: string | null | undefined,
+    effort: string | null | undefined,
+    what: string,
+  ) => {
+    if (!supportsModelContextSelectors(registry.get(harness)) || !isModelContextSelector(model))
+      return;
+    const why = modelContextRefusal(model, effort);
+    if (why) badRequest(`${what} '${model.trim()}' was refused: ${why}`);
+  };
+  for (const [intent, tiers] of Object.entries(p.qualityTiers ?? {}))
+    for (const tier of tiers)
+      for (const route of tier) {
+        const what = `quality tier route '${route.harness}' for '${intent}' model`;
+        judge(route.harness, route.model, route.effort, what);
+      }
+  for (const [id, patch] of Object.entries(p.harnesses ?? {})) {
+    const settings = harnesses[id];
+    if (patch.effort !== undefined || patch.defaultModel !== undefined)
+      judge(id, settings?.default_model, settings?.effort, `harness '${id}' defaultModel`);
+    if (patch.effort !== undefined || patch.fallbackModel !== undefined)
+      judge(id, settings?.fallback_model, settings?.effort, `harness '${id}' fallbackModel`);
+  }
+}
+
+/**
  * `current` is the currently-stored state this write merges over, and is
  * REQUIRED: the merged-effective invariants (goal/tiers per D-9/#22, and the
  * per-harness model/effort pair per INV-104) can only be enforced against the
@@ -236,6 +281,14 @@ export async function assertSettingsPatchValid(
       );
     }
   }
+  // Before any CLI read; an unknown id keeps its own refusal in the loop below.
+  const realPatches = Object.fromEntries(
+    Object.entries(p.harnesses ?? {}).filter(([id]) => realIds.has(id)),
+  );
+  assertModelContextPairsValid(applyHarnessSettingsPatches(current.harnesses, realPatches), {
+    qualityTiers: p.qualityTiers,
+    harnesses: realPatches,
+  });
   for (const [intent, tiers] of Object.entries(p.qualityTiers ?? {})) {
     for (const tier of tiers) {
       for (const route of tier) {
@@ -434,6 +487,7 @@ export async function commitSettingsUpdate(
   updateGlobalConfig((cfg) => {
     const next = mergeSettingsPatch(cfg, p);
     assertRoutingGoalTiersConsistent(next.routing.goal, next.routing.quality_tiers);
+    assertModelContextPairsValid(next.harnesses, p);
     assertHarnessEffortPairsValid(next.harnesses, effortCapabilities);
     return next;
   });

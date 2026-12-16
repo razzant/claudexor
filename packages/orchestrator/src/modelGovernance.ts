@@ -78,7 +78,8 @@ import {
   validateModel,
   validateModelOnUnreadCatalog,
   hasModelInventoryForRoute,
-  supportsModelFamilySelectors,
+  modelSelectorDetail,
+  selectorGrammarRefused,
   prepareHarnessProcessing,
   observeCredentialExecution,
   withDispatchModelCatalog,
@@ -86,7 +87,7 @@ import {
 import {
   isModelFamilySelector,
   knownModelIdsForRoute,
-  modelFamilySelectorKey,
+  parseModelContextSelector,
   type CredentialProfile,
   type HarnessCapabilities,
   type HarnessEvent,
@@ -293,18 +294,18 @@ function assertModelsAllowed(
 ): string[] {
   const unverified: string[] = [];
   const refusedVariants = routed.modelInventory?.model_refused_variants ?? [];
-  const familySelectors = supportsModelFamilySelectors(routed.adapter);
+  const selectors = modelSelectorDetail(routed.adapter);
   for (const { role, model } of candidates) {
     const check = truth.failure
       ? validateModelOnUnreadCatalog(model, truth.failure, truth.absence, {
           refusedVariants,
-          familySelectors,
+          ...selectors,
         })
       : validateModel(model, truth.list, truth.source, truth.absence, {
           catalogRead: truth.catalogRead,
           routingVariants: routed.modelInventory?.model_routing_variants ?? [],
           refusedVariants,
-          familySelectors,
+          ...selectors,
           ...(truth.observation?.status === "listed"
             ? { listedRows: truth.observation.models }
             : {}),
@@ -315,7 +316,7 @@ function assertModelsAllowed(
     }
     throw modelTruthRefusal({
       harnessId: routed.adapter.id,
-      ...{ role, model, check, truth, profile, familySelectors },
+      ...{ role, model, check, truth, profile, ...selectors },
     });
   }
   return unverified;
@@ -363,25 +364,22 @@ export async function assertRouteModelsAllowed(
     if (!resolved) continue;
     const profile = routed.quotaAdmission.profile;
     const routeStateEnv = routeStateEnvFor?.(id);
-    // A selector its own grammar refuses (`family/`, `family/a b`) is refused
+    // A selector its own grammar refuses (`family/`, `context/1m/a b`) is refused
     // on no list at all: no catalog read, no vendor preparation (core checkModel).
-    const selector =
-      supportsModelFamilySelectors(routed.adapter) && isModelFamilySelector(resolved);
-    const truth: ModelTruth =
-      selector && modelFamilySelectorKey(resolved) === null
-        ? {
-            list: [],
-            source: "manifest",
-            route: null,
-            absence: "authoritative",
-            catalogRead: false,
-          }
-        : await modelTruthForRoute(routed, {
-            cwd,
-            ...(routeStateEnv ? { env: routeStateEnv } : {}),
-            profile,
-            abortSignal,
-          });
+    const truth: ModelTruth = selectorGrammarRefused(routed.adapter, resolved)
+      ? {
+          list: [],
+          source: "manifest",
+          route: null,
+          absence: "authoritative",
+          catalogRead: false,
+        }
+      : await modelTruthForRoute(routed, {
+          cwd,
+          ...(routeStateEnv ? { env: routeStateEnv } : {}),
+          profile,
+          abortSignal,
+        });
     if (abortSignal?.aborted) return;
     assertModelsAllowed(routed, [{ role: "model", model: resolved }], truth, profile);
   }
@@ -479,7 +477,9 @@ export async function* runModelGovernedRoute(
       isModelFamilySelector(model) && nativeModel !== null && !isModelFamilySelector(nativeModel);
     if (!resolvedFamily)
       unverified.push(...assertModelsAllowed(routed, [{ role: "model", model }], truth, profile));
-    if (nativeModel && nativeModel !== model) {
+    // A context selector's expansion was judged with the selector itself above.
+    const expansion = parseModelContextSelector(model)?.nativeId;
+    if (nativeModel && nativeModel !== model && nativeModel !== expansion) {
       unverified.push(
         ...assertModelsAllowed(
           routed,

@@ -54,7 +54,7 @@ export function createDeferredStartPreparation(deps: {
         prompt: input.prompt,
         attachments: input.attachments,
       });
-      // The family-lane efforts the predecessor supplied: the draft named none of these.
+      // The selector-lane efforts the predecessor supplied: the draft named none of these.
       const sent = input.controls?.efforts ?? {};
       const inheritedEfforts = Object.keys(
         body["efforts"] && typeof body["efforts"] === "object" ? body["efforts"] : {},

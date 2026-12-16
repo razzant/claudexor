@@ -1,4 +1,8 @@
-import { credentialProfilePolicyState, type HarnessAdapter } from "@claudexor/core";
+import {
+  credentialProfilePolicyState,
+  type DiagnosticGeneration,
+  type HarnessAdapter,
+} from "@claudexor/core";
 import {
   composeCredentialProfileEvidence,
   applicableCredentialUnusable,
@@ -18,7 +22,11 @@ import {
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
-import { accountObservations, displayAccountObservation } from "./account-observations.js";
+import {
+  accountObservations,
+  displayAccountObservation,
+  type AccountObservation,
+} from "./account-observations.js";
 
 export interface AccountCatalogContext {
   config: GlobalConfig;
@@ -159,11 +167,22 @@ export async function enumerateAccountCatalogs<T>(input: {
   context: AccountCatalogContext;
   adapter: HarnessAdapter | undefined;
   profiles: readonly CredentialProfile[];
-  read(profile: CredentialProfile, canReadCatalog: boolean, signal: AbortSignal): Promise<T | null>;
+  read(
+    profile: CredentialProfile,
+    canReadCatalog: boolean,
+    signal: AbortSignal,
+    diagnosticGeneration?: DiagnosticGeneration,
+  ): Promise<T | null>;
   signal?: AbortSignal;
   observationKey: string;
+  /** A diagnostic-free read cannot populate or join the ordinary acquisition. */
+  withoutGeneration?(profile: CredentialProfile): boolean;
+  project?(
+    observation: AccountObservation<T | null>,
+    profile: CredentialProfile,
+  ): Promise<T | null>;
 }): Promise<Array<AccountCatalogAvailability & { catalog: T | null }>> {
-  return Promise.all(
+  const rows = await Promise.all(
     input.profiles.map(async (profile) => {
       const { canReadCatalog, ...facts } = await accountAvailability(
         input.context,
@@ -172,25 +191,37 @@ export async function enumerateAccountCatalogs<T>(input: {
         input.signal,
       );
       try {
-        const { value: catalog } = await accountObservations.read(
-          input.observationKey,
+        const withoutGeneration = input.withoutGeneration?.(profile) === true;
+        const observed = await accountObservations.read(
+          withoutGeneration ? `${input.observationKey}:no-generation` : input.observationKey,
           profile,
-          (signal) => input.read(profile, canReadCatalog, signal),
+          (signal) =>
+            withoutGeneration
+              ? input.read(profile, canReadCatalog, signal, "forbidden")
+              : input.read(profile, canReadCatalog, signal),
           false,
           input.adapter?.program,
           input.signal,
+          withoutGeneration ? { transient: true } : undefined,
         );
-        return catalog === null && facts.problem === null
-          ? {
-              ...facts,
-              availability: "unknown" as const,
-              problem: catalogProblem(
-                "model_catalog_unavailable",
-                "This account has no catalog observation",
-              ),
-              catalog,
-            }
-          : { ...facts, catalog };
+        const { value: catalog } = observed;
+        const row =
+          catalog === null && facts.problem === null
+            ? {
+                ...facts,
+                availability: "unknown" as const,
+                problem: catalogProblem(
+                  "model_catalog_unavailable",
+                  "This account has no catalog observation",
+                ),
+                catalog,
+              }
+            : { ...facts, catalog };
+        const project = input.project;
+        return {
+          row,
+          project: canReadCatalog && project ? () => project(observed, profile) : null,
+        };
       } catch (error) {
         input.signal?.throwIfAborted();
         const provided = ControlProblem.safeParse(
@@ -203,16 +234,22 @@ export async function enumerateAccountCatalogs<T>(input: {
         const refused =
           problem.code === "auth_required" || problem.code === "subscription_window_exhausted";
         return {
-          ...facts,
-          availability: refused
-            ? ("unavailable" as const)
-            : facts.availability === "unavailable"
+          row: {
+            ...facts,
+            availability: refused
               ? ("unavailable" as const)
-              : ("unknown" as const),
-          problem: ControlProblem.parse(JSON.parse(redactSecrets(JSON.stringify(problem)))),
-          catalog: null,
+              : facts.availability === "unavailable"
+                ? ("unavailable" as const)
+                : ("unknown" as const),
+            problem: ControlProblem.parse(JSON.parse(redactSecrets(JSON.stringify(problem)))),
+            catalog: null,
+          },
+          project: null,
         };
       }
     }),
+  );
+  return Promise.all(
+    rows.map(async ({ row, project }) => (project ? { ...row, catalog: await project() } : row)),
   );
 }

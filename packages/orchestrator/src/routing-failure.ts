@@ -1,7 +1,9 @@
 import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
+import { supportsModelContextSelectors, type HarnessAdapter } from "@claudexor/core";
 import type { EventLog } from "@claudexor/event-log";
 import {
+  isModelContextSelector,
   isModelFamilySelector,
   makeOutcomeFacts,
   type RunFailure,
@@ -155,14 +157,19 @@ export async function writeReviewerPreflightFailure(
   });
 }
 
-/** A `family/<key>` model this lane chose (its routing model, else the harness
- * default) was refused before the task was sent: no configured fallback model or later
- * harness stands in for the chosen family (a runtime failure keeps its fallback). */
+/** A `family/<key>` model (or, where the adapter expands it, a `context/`
+ * selector) this lane chose (its routing model, else the harness default) was
+ * refused before the task was sent: no configured fallback model or later
+ * harness stands in for the chosen selection (a runtime failure keeps its fallback). */
 export function familySelectionRefused(
   failure: { code: string | null } | undefined,
   routingModels: Record<string, string | null | undefined>,
-  routed: { adapter: { id: string }; settings?: { defaultModel: string | null } | null },
+  routed: {
+    adapter: { id: string } & Partial<Pick<HarnessAdapter, "modelContexts">>;
+    settings?: { defaultModel: string | null } | null;
+  },
 ): boolean {
   const model = routingModels[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
-  return failure?.code === "model_selection_required" && isModelFamilySelector(model);
+  const context = supportsModelContextSelectors(routed.adapter) && isModelContextSelector(model);
+  return failure?.code === "model_selection_required" && (isModelFamilySelector(model) || context);
 }

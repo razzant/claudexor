@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { BudgetLedger, rankHarnesses } from "@claudexor/budget";
 import { ResolvedConfig, type EffortHint } from "@claudexor/schema";
 import type { RunInput } from "./orchestrator.js";
 import { resolveRunInputDefaults } from "./run-input-resolution.js";
@@ -170,5 +171,108 @@ describe("resolveRunInputDefaults model choice (#395)", () => {
     });
     expect(withInstance({ models: { raw: "" } }, {}).models).toEqual({});
     expect(withInstance({ model: "  ", harnesses: ["raw"] }, {}).models).toEqual({});
+  });
+});
+
+describe("resolveRunInputDefaults with a run's own context selector", () => {
+  const SELECTOR = "context/1m/gemini-4-neon-xhigh";
+  const saved = { cursor: { effort: "high" }, codex: { effort: "high" } };
+  const registry = ["cursor", "codex"];
+
+  it("keeps the level the selector names over a saved effort", () => {
+    const mapped = resolve({ models: { cursor: SELECTOR } }, { registry, harnesses: saved });
+    expect(mapped.efforts).toEqual({ cursor: "xhigh", codex: "high" });
+    // The scalar model routed to the primary is the run's own choice as well.
+    const scalar = resolve(
+      { harnesses: ["cursor"], model: SELECTOR },
+      { registry, harnesses: saved },
+    );
+    expect(scalar.efforts).toEqual({ cursor: "xhigh" });
+  });
+
+  it("records the implicit scalar target without changing the effective primary", () => {
+    expect(resolve({ model: SELECTOR }, { registry, eligible: ["cursor"] })).toMatchObject({
+      primaryHarness: undefined,
+      contextScalarPrimary: "cursor",
+    });
+    for (const input of [
+      { model: SELECTOR, primaryHarness: "cursor" },
+      { model: SELECTOR, harnesses: ["cursor"], strictModel: true },
+      { models: { cursor: SELECTOR } },
+      { model: "gemini-4-neon-xhigh" },
+    ]) {
+      expect(resolve(input, { registry, primary: "cursor" }).contextScalarPrimary).toBeUndefined();
+    }
+  });
+
+  it("still carries a run's explicit effort, which the lane then refuses", () => {
+    const scalar = resolve(
+      { models: { cursor: SELECTOR }, effort: "low" },
+      { registry, harnesses: saved },
+    );
+    expect(scalar.efforts).toEqual({ cursor: "low", codex: "low" });
+    const mapped = resolve(
+      { models: { cursor: SELECTOR }, efforts: { cursor: "medium" } },
+      { registry, harnesses: saved },
+    );
+    expect(mapped.efforts).toEqual({ cursor: "medium", codex: "high" });
+  });
+
+  it("leaves a saved selector, a malformed one and any other harness's string as before", () => {
+    // A saved selector is judged with its saved effort, a pair Settings already refuses.
+    const savedSelector = resolve(
+      {},
+      { registry, harnesses: { ...saved, cursor: { default_model: SELECTOR, effort: "high" } } },
+    );
+    expect(savedSelector.efforts).toEqual({ cursor: "high", codex: "high" });
+    const malformed = resolve(
+      { models: { cursor: "context/1m/gemini 4 neon-xhigh" } },
+      { registry, harnesses: saved },
+    );
+    expect(malformed.efforts).toEqual({ cursor: "high", codex: "high" });
+    const manual = resolve({ models: { codex: SELECTOR } }, { registry, harnesses: saved });
+    expect(manual.efforts).toEqual({ cursor: "high", codex: "high" });
+  });
+
+  it("freezes a Settings-only selector's own level for the router's exact quality tier", () => {
+    const unpaired = resolve(
+      { harnesses: ["cursor"] },
+      { registry, harnesses: { cursor: { default_model: SELECTOR }, codex: { effort: "high" } } },
+    );
+    expect(unpaired.models).toEqual({ cursor: SELECTOR });
+    expect(unpaired.efforts).toEqual({ cursor: "xhigh" });
+    const candidate = {
+      harnessId: "cursor",
+      available: true,
+      model: unpaired.models?.["cursor"],
+      effort: unpaired.efforts?.["cursor"],
+    };
+    expect(
+      rankHarnesses([candidate], {
+        goal: "quality",
+        paidFallback: "when_unavailable",
+        intent: "implement",
+        qualityTiers: { implement: [[{ harness: "cursor", model: SELECTOR, effort: "xhigh" }]] },
+        ledger: new BudgetLedger(),
+      }),
+    ).toEqual([candidate]);
+    // A run's explicit effort still leads: the lane then refuses the pair.
+    const explicit = resolve(
+      { effort: "low" },
+      { registry, harnesses: { cursor: { default_model: SELECTOR } } },
+    );
+    expect(explicit.efforts).toEqual({ cursor: "low", codex: "low" });
+  });
+
+  it("an empty pool is Auto: the run's scalar effort is not lost while its lanes are unknown", () => {
+    const auto = resolve(
+      { harnesses: [], models: { cursor: SELECTOR }, effort: "low" },
+      { registry, eligible: ["cursor"], harnesses: { codex: { default_model: "codex-settings" } } },
+    );
+    expect(auto.harnesses).toEqual([]);
+    expect(auto.effort).toBeUndefined();
+    // Without the frozen level the lane would run the selector's xhigh.
+    expect(auto.efforts).toEqual({ cursor: "low", codex: "low" });
+    expect(auto.models).toEqual({ cursor: SELECTOR, codex: "codex-settings" });
   });
 });

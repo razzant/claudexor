@@ -43,6 +43,7 @@ export * from "./reasoning-mode.js";
 export * from "./harness.js";
 export * from "./harness-model.js";
 export * from "./model-family.js";
+export * from "./model-context.js";
 export * from "./harness-speech.js";
 export * from "./interaction.js";
 export * from "./review.js";

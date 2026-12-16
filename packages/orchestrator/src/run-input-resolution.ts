@@ -1,5 +1,10 @@
 import type { EffortHint, ResolvedConfig, RoutingGoal } from "@claudexor/schema";
-import { reasoningModeViolation, strictModelViolation } from "@claudexor/schema";
+import {
+  isModelContextSelector,
+  parseModelContextSelectorForHarness,
+  reasoningModeViolation,
+  strictModelViolation,
+} from "@claudexor/schema";
 import { HarnessUnavailableError, chosenModel, type AdapterRegistry } from "@claudexor/core";
 import { noProjectRepoRoot } from "@claudexor/util";
 import type { RunInput } from "./orchestrator.js";
@@ -73,12 +78,15 @@ export function resolveRunInputDefaults(input: RunInput, deps: RunInputResolutio
   const knownHarnessIdSet = new Set(knownHarnessIds);
   validateHarnessMap("models", input.models, knownHarnessIds, knownHarnessIdSet);
   validateHarnessMap("efforts", input.efforts, knownHarnessIds, knownHarnessIdSet);
-  const snapshotLaneIds = harnesses ?? knownHarnessIds;
+  // [] explicitly overrides the saved pool with Auto, so snapshot the same
+  // registered universe as for omitted Auto without changing the returned pool.
+  const snapshotLaneIds = harnesses?.length ? harnesses : knownHarnessIds;
   // A blank model was never a choice: it falls through to the next one (#395).
   const models: Record<string, string> = Object.fromEntries(
     Object.entries(input.models ?? {}).filter(([, model]) => chosenModel(model)),
   );
   const scalarModel = chosenModel(input.model);
+  let contextScalarPrimary: string | undefined;
   if (scalarModel) {
     const scalarTarget = primaryHarness ?? (harnesses?.length === 1 ? harnesses[0] : undefined);
     if (!scalarTarget) {
@@ -89,17 +97,34 @@ export function resolveRunInputDefaults(input: RunInput, deps: RunInputResolutio
       );
     }
     models[scalarTarget] ??= scalarModel;
+    // The resolved map cannot distinguish a matching default on a different
+    // lane from this scalar, even when the primary's named model overrode it.
+    if (
+      !input.strictModel &&
+      explicitPrimary === undefined &&
+      input.harnesses?.length !== 1 &&
+      isModelContextSelector(scalarModel)
+    ) {
+      contextScalarPrimary = scalarTarget;
+    }
   }
   const harnessCfg = cfg.global.harnesses;
-  for (const harnessId of snapshotLaneIds) {
-    const defaultModel =
-      chosenModel(harnessCfg[harnessId]?.default_model) ?? deps.instanceModel?.(harnessId);
-    if (defaultModel) models[harnessId] ??= defaultModel;
-  }
   const efforts: Record<string, EffortHint> = { ...input.efforts };
-  // An exact reasoning mode is its strict lane's whole effort choice: no default competes.
-  for (const harnessId of input.reasoningMode ? [] : snapshotLaneIds) {
-    const effort = input.effort ?? harnessCfg[harnessId]?.effort;
+  for (const harnessId of snapshotLaneIds) {
+    const settings = harnessCfg[harnessId];
+    const requested = models[harnessId];
+    const model =
+      requested ?? chosenModel(settings?.default_model) ?? deps.instanceModel?.(harnessId);
+    if (model) models[harnessId] = model;
+    // An exact reasoning mode is its strict lane's whole effort choice: no default competes.
+    if (input.reasoningMode) continue;
+
+    // Explicit effort stays visible to admission even if it contradicts the
+    // selector. A request's selector level wins over a saved effort; a saved model
+    // keeps its Settings pair or supplies its level for exact tier matching.
+    const level = parseModelContextSelectorForHarness(harnessId, model)?.effort;
+    const saved = settings?.effort;
+    const effort = input.effort ?? (requested !== undefined ? (level ?? saved) : (saved ?? level));
     if (effort) efforts[harnessId] ??= effort;
   }
   return {
@@ -118,6 +143,7 @@ export function resolveRunInputDefaults(input: RunInput, deps: RunInputResolutio
     harnesses,
     primaryHarness,
     primaryHarnessExplicit: explicitPrimary !== undefined,
+    contextScalarPrimary,
     model: undefined,
     models,
     effort: undefined,

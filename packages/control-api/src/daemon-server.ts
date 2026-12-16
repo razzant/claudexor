@@ -116,7 +116,7 @@ import {
 import { runExecutionWorkspaceRoot } from "./run-execution-root.js";
 import { bearerCredential } from "./authorization.js";
 import { assertOnlyQueryParams, singleQuery } from "./query.js";
-import { parseHarnessModelsQuery } from "./harness-models-route.js";
+import { serveHarnessModels, type HarnessModelsInput } from "./harness-models-route.js";
 import {
   parseCredentialProfilesSnapshotQuery,
   parseHarnessListQuery,
@@ -257,12 +257,7 @@ export interface DaemonControlApiOptions {
         request: ControlRunStartRequest,
         heldBy?: { owner: "turn"; id: string },
       ) => Promise<void>;
-      harnessModels?: (input: {
-        harnessId: string;
-        route?: "local_session" | "api_key";
-        view?: "accounts";
-        credentialProfileId?: string;
-      }) => Promise<unknown>;
+      harnessModels?: (input: HarnessModelsInput) => Promise<unknown>;
       authReadiness?: (input: {
         harnessId: string;
         request: ControlAuthReadinessRefreshRequest;
@@ -1422,15 +1417,8 @@ export class DaemonControlApiServer {
       }
     }
     const harnessModelsMatch = /^\/harnesses\/([^/]+)\/models$/.exec(path);
-    if (method === "GET" && harnessModelsMatch) {
-      try {
-        const id = decodeURIComponent(harnessModelsMatch[1] as string);
-        const query = parseHarnessModelsQuery(url, id);
-        return this.service(res, "harnessModels", query.input, query.response);
-      } catch (error) {
-        return this.requestError(res, error);
-      }
-    }
+    if (method === "GET" && harnessModelsMatch)
+      return serveHarnessModels(dataRoutes, req, res, url, harnessModelsMatch[1]!);
     const authReadinessMatch = /^\/harnesses\/([^/]+)\/auth-readiness$/.exec(path);
     if (method === "POST" && authReadinessMatch) {
       try {

@@ -1,9 +1,16 @@
 import {
   effortResolutionEvent,
   prepareHarnessProcessing,
+  supportsModelContextSelectors,
   type HarnessAdapter,
 } from "@claudexor/core";
-import type { EffortResolution, HarnessRunSpec } from "@claudexor/schema";
+import { RoutingPreflightError } from "@claudexor/budget";
+import {
+  isModelContextNativeId,
+  isModelContextSelector,
+  type EffortResolution,
+  type HarnessRunSpec,
+} from "@claudexor/schema";
 import { orderedAppender } from "@claudexor/util";
 import { redactValue, updateReviewerMetadata } from "./reviewerArtifacts.js";
 import type { ReviewerArtifactContext } from "./reviewRuntimeTypes.js";
@@ -31,6 +38,18 @@ export async function prepareReviewerRunSpec(
     authPreference: spec.auth_preference,
     allowPaid: spec.processing_allow_paid,
   });
+  // Judge the same native argument under either spelling, even when diff
+  // review has no lease. No-paid cannot presume that window is included.
+  if (
+    spec.processing_allow_paid === false &&
+    supportsModelContextSelectors(adapter) &&
+    (isModelContextSelector(spec.model_hint) ||
+      isModelContextNativeId(prepared.receipt.submittedNative ?? spec.model_hint)) &&
+    prepared.costBasis.kind !== "included"
+  )
+    throw new RoutingPreflightError(
+      `Reviewer ${adapter.id} cannot send context choice "${spec.model_hint}" under the no-paid policy: the requested window is not proven to be included`,
+    );
   return {
     spec: { ...spec, processing: prepared.receipt, processing_cost_basis: prepared.costBasis },
     effort: prepared.effort,
