@@ -2032,7 +2032,7 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
           });
       }
     };
-    return { spawn, writes };
+    return { spawn, writes, push };
   }
   const agentMessage = (threadId: string, turnId: string, id: string, text: string): unknown => ({
     method: "item/completed",
@@ -2486,15 +2486,15 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
             params: { threadId: CHILD, status: { type: "systemError" } },
           });
           push(turnCompleted(CHILD, "turn-child", "failed"));
-          push(agentMessage(ROOT, "turn-root", "msg-root", "ok"));
-          push(turnCompleted(ROOT, "turn-root"));
+        } else if (request.method === "turn/steer") {
+          push({ id: request.id, result: { turnId: request.params?.expectedTurnId } });
         }
       },
       () => ({ status: "idle" }),
     );
     const controller = new CodexAppServerController();
     const events: HarnessEvent[] = [];
-    let steered: Promise<unknown> | undefined;
+    let steered: ReturnType<typeof controller.steer> | undefined;
     for await (const event of runCodexAppServer({
       bin: "/fixture/codex",
       args: [],
@@ -2510,9 +2510,13 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
       pollIntervalMs: 0,
     })) {
       events.push(event);
-      // Steer while the child turn is the latest started: the root turn is the target.
-      if (event.type === "tool_call" && !steered)
+      // Keep the root open until the consumer can steer; the wire reader can
+      // receive completion ahead of a queued tool event.
+      if (event.type === "tool_call" && !steered) {
         steered = controller.steer({ messageId: "msg-steer", text: "focus" });
+        server.push(agentMessage(ROOT, "turn-root", "msg-root", "ok"));
+        server.push(turnCompleted(ROOT, "turn-root"));
+      }
     }
 
     expect(events.filter((event) => event.type === "error")).toEqual([]);
@@ -2536,6 +2540,7 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
         params: expect.objectContaining({ threadId: ROOT, expectedTurnId: "turn-root" }),
       }),
     ]);
+    await expect(steered).resolves.toEqual({ outcome: "accepted", nativeTurnId: "turn-root" });
   });
 
   it("resumes a plan-review thread and waits for the ROOT turn even when an inherited sub-agent turn starts first", async () => {

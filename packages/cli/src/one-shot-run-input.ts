@@ -36,6 +36,7 @@ export function oneShotRunInput(p: ControlRunStartRequest): RunInput {
     efforts: p.efforts,
     processingPreference: p.processingPreference,
     promptCacheTtl: p.promptCacheTtl,
+    reasoningMode: p.reasoningMode,
     review: p.review,
     browser: p.browser === true,
     n: p.n,

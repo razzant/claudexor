@@ -20,6 +20,7 @@ import {
 } from "./rollout-file.js";
 import {
   codexRolloutCursor,
+  codexRolloutFacts,
   codexTranscriptModel,
   codexTranscriptRateLimits,
   codexTranscriptVendorFailure,
@@ -795,4 +796,135 @@ describe("bounded rollout reads (#336)", () => {
       });
     },
   );
+});
+
+// An exact (persistent-mode) run rebinds to each newly proven own root turn:
+// without per-turn retention every switch would re-read the whole growing
+// rollout, and a continuation recorded before its proof would never be found
+// again by an incremental reader. The switch must read no bytes and still
+// answer exactly like a whole-file read.
+describe("turn changes keep the rollout cursor incremental", () => {
+  const thread = "0199cccc-dddd-7000-8111-222233335555";
+  const homes: string[] = [];
+  afterAll(() => homes.forEach((home) => rmSync(home, { recursive: true, force: true })), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
+  function install(content: string): { home: string; file: string } {
+    const home = mkdtempSync(join(tmpdir(), "codex-turn-change-"));
+    homes.push(home);
+    const day = join(home, "sessions", "2026", "12", "15");
+    mkdirSync(day, { recursive: true });
+    const file = join(day, `rollout-2026-12-15T00-00-00-${thread}.jsonl`);
+    writeFileSync(file, content);
+    return { home, file };
+  }
+  const json = (record: unknown) => JSON.stringify(record);
+  const turnContext = (turn: string, model: string, effort?: string) =>
+    json({
+      type: "turn_context",
+      payload: { turn_id: turn, model, ...(effort ? { effort } : {}) },
+    });
+  const tokens = (used: number) =>
+    json({
+      type: "event_msg",
+      payload: { type: "token_count", rate_limits: { primary: { used_percent: used } } },
+    });
+
+  it("a turn switch answers from a record read ahead of its notification, reading no bytes", () => {
+    const { home, file } = install(`${turnContext("t1", "gpt-a", "low")}\n`);
+    const cursor = codexRolloutCursor();
+    expect(codexRolloutFacts(home, thread, cursor, "t1")).toMatchObject({
+      model: "gpt-a",
+      effort: "low",
+    });
+    // The continuation starts and codex records it while the reader is still
+    // bound to t1: that read consumes t2's record ahead of its notification.
+    const appended = `${turnContext("t2", "gpt-b", "high")}\n${tokens(20)}\n`;
+    appendFileSync(file, appended);
+    resetRolloutReadStatsForTests();
+    expect(codexRolloutFacts(home, thread, cursor, "t1")).toMatchObject({
+      model: "gpt-a",
+      effort: "low",
+    });
+    expect(rolloutReadStatsForTests().bytes).toBe(Buffer.byteLength(appended));
+    // Only now is the new turn proven: the switch rebinds without re-reading,
+    // and the turn-independent quota read under t1 survives it.
+    resetRolloutReadStatsForTests();
+    const switched = codexRolloutFacts(home, thread, cursor, "t2");
+    expect(switched).toMatchObject({ model: "gpt-b", effort: "high" });
+    expect(switched?.quota?.constraints[0]?.used_ratio).toBe(0.2);
+    expect(rolloutReadStatsForTests().bytes).toBe(0);
+    // The rebinding answers exactly like a whole-file read.
+    expect(codexRolloutFacts(home, thread, codexRolloutCursor(), "t2")).toMatchObject({
+      model: "gpt-b",
+      effort: "high",
+    });
+  });
+
+  it("a turn whose record is not yet written waits for its own record, then reads only the appended bytes", () => {
+    const { home, file } = install(`${turnContext("t1", "gpt-a")}\n`);
+    const cursor = codexRolloutCursor();
+    expect(codexRolloutFacts(home, thread, cursor, "t1")?.model).toBe("gpt-a");
+    resetRolloutReadStatsForTests();
+    expect(codexRolloutFacts(home, thread, cursor, "t2")).toMatchObject({
+      model: null,
+      effort: null,
+    });
+    expect(rolloutReadStatsForTests().bytes).toBe(0);
+    const appended = `${turnContext("t2", "gpt-b", "high")}\n`;
+    appendFileSync(file, appended);
+    expect(codexRolloutFacts(home, thread, cursor, "t2")).toMatchObject({
+      model: "gpt-b",
+      effort: "high",
+    });
+    expect(rolloutReadStatsForTests().bytes).toBe(Buffer.byteLength(appended));
+  });
+
+  it("an unreadable turn_context invalidates the retained per-turn facts, like a whole-file read", () => {
+    const { home, file } = install(`${turnContext("t1", "gpt-a")}\n`);
+    const cursor = codexRolloutCursor();
+    expect(codexRolloutFacts(home, thread, cursor, "t1")?.model).toBe("gpt-a");
+    // t2's record, then a torn one (it could be any turn's): both consumed
+    // while the reader is still bound to t1.
+    const torn = turnContext("t3", "x").slice(0, 40);
+    appendFileSync(file, `${turnContext("t2", "gpt-b")}\n${torn}\n`);
+    expect(codexRolloutFacts(home, thread, cursor, "t1")?.model).toBeNull();
+    // The torn record could be t2's (or t1's): neither turn's facts survive it.
+    expect(codexRolloutFacts(home, thread, cursor, "t2")).toMatchObject({
+      model: null,
+      effort: null,
+    });
+    expect(codexRolloutFacts(home, thread, codexRolloutCursor(), "t2")?.model).toBeNull();
+    // A readable record after it restores its own turn.
+    appendFileSync(file, `${turnContext("t3", "gpt-c")}\n`);
+    expect(codexRolloutFacts(home, thread, cursor, "t3")?.model).toBe("gpt-c");
+  });
+
+  it("a replaced rollout restarts the retained per-turn facts with the whole cursor", () => {
+    const { home, file } = install(`${turnContext("t1", "gpt-a")}\n`);
+    const cursor = codexRolloutCursor();
+    expect(codexRolloutFacts(home, thread, cursor, "t1")?.model).toBe("gpt-a");
+    appendFileSync(file, `${turnContext("t2", "gpt-stale")}\n`);
+    expect(codexRolloutFacts(home, thread, cursor, "t1")?.model).toBe("gpt-a"); // retains t2 ahead
+    writeFileSync(`${file}.next`, `${turnContext("t2", "gpt-rotated")}\n`);
+    renameSync(`${file}.next`, file);
+    expect(codexRolloutFacts(home, thread, cursor, "t2")?.model).toBe("gpt-rotated");
+  });
+
+  // More than sixteen turns of read-ahead can evict an intermediate record.
+  it("waits for new evidence after eviction and retains the most recently updated turns", () => {
+    const lines = Array.from(
+      { length: 20 },
+      (_, i) => `${turnContext(`t${i + 1}`, `gpt-${i + 1}`)}\n`,
+    ).join("");
+    const { home, file } = install(lines);
+    const cursor = codexRolloutCursor();
+    expect(codexRolloutFacts(home, thread, cursor, "t0")?.model).toBeNull(); // consumes all twenty
+    expect(codexRolloutFacts(home, thread, cursor, "t20")?.model).toBe("gpt-20");
+    expect(codexRolloutFacts(home, thread, cursor, "t6")?.model).toBe("gpt-6");
+    expect(codexRolloutFacts(home, thread, cursor, "t4")?.model).toBeNull(); // evicted
+    expect(codexRolloutFacts(home, thread, codexRolloutCursor(), "t4")?.model).toBe("gpt-4");
+    appendFileSync(file, `${turnContext("t5", "gpt-5-new")}\n${turnContext("t4", "gpt-4-new")}\n`);
+    expect(codexRolloutFacts(home, thread, cursor, "t4")?.model).toBe("gpt-4-new");
+    expect(codexRolloutFacts(home, thread, cursor, "t5")?.model).toBe("gpt-5-new");
+    expect(codexRolloutFacts(home, thread, cursor, "t6")?.model).toBeNull();
+  });
 });

@@ -64,13 +64,16 @@ describe("a confirmed Codex app-server capability miss", () => {
     });
   });
 
-  it("does not call an optional method's absence an incompatible run", () => {
-    const reply = codexAppServerReply(
-      errorFrame(-32601, "Optional method missing"),
-      "turn/steer",
-      program,
-    );
-    expect(reply.kind).toBe("rpc_error");
-    expect(messageOf(reply)).toBe("Optional method missing");
-  });
+  it.each(["turn/steer", "model/list"])(
+    "does not call an optional %s absence an incompatible run",
+    (method) => {
+      const reply = codexAppServerReply(
+        errorFrame(-32601, "Optional method missing"),
+        method,
+        program,
+      );
+      expect(reply.kind).toBe("rpc_error");
+      expect(messageOf(reply)).toBe("Optional method missing");
+    },
+  );
 });

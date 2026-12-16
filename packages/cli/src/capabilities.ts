@@ -114,6 +114,7 @@ export async function buildAgentCapabilityCatalog(): Promise<AgentCapabilityCata
         effortLevels: [...(s.manifest?.capabilities.effort_levels ?? [])],
         processingPreferences: [...(s.manifest?.capabilities.processing_preferences ?? [])],
         promptCacheTtls: [...(profile?.prompt_cache_ttls ?? [])],
+        reasoningModes: [...(profile?.reasoning_modes ?? [])],
         accountCatalog: true,
         accessProfilesSupported: [...(s.manifest?.access_profiles_supported ?? [])],
         readonlyMechanism: profile?.access_control.readonly_mechanism ?? "none",

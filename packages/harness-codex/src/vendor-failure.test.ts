@@ -101,6 +101,20 @@ describe("withCodexVendorFailure", () => {
     }
   });
 
+  it("does not attach the older turn's failure to an exact completion in the same process", async () => {
+    const exact = spec({ reasoning_mode: "persistent", model_hint: "model-a" });
+    const completion = (turnId: string | null) =>
+      completed({ harness_reported_error: true, native_turn_id: turnId });
+    for (const turnId of ["next-owned-turn", null]) {
+      const events = [started, error, completion(turnId)];
+      expect(await wrap(events, { spec: exact })).toEqual(events);
+    }
+    const owned = [started, error, completion("00000000-0000-7000-0000-000000000001")];
+    expect((await wrap(owned, { spec: exact })).at(-1)?.payload?.["vendor_failure"]).toEqual(
+      VENDOR_FAILURE,
+    );
+  });
+
   it("stays quiet on an ABORTED completion", async () => {
     const input = [started, error, completed({ exit_code: 1, harness_reported_error: true }, true)];
     expect(await wrap(input)).toEqual(input);

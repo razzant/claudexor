@@ -570,6 +570,9 @@ reported a model. Unknown facts stay null or absent.
 If `runControlKeys` from `GET /v2/agent-capabilities` includes `strictModel`,
 use `strictModel: true` on a run or thread turn with one explicit harness and
 model to prohibit engine substitutions. Do not retry without it when required.
+If it also lists `reasoningMode` and the harness's `reasoningModes` lists
+`persistent`, such a strict Codex run may send `reasoningMode: "persistent"`
+(without `effort`/`efforts`); it runs exactly or fails before any task is sent.
 
 ## Daemon And Control API
 
@@ -3316,9 +3319,9 @@ stops. After an explicit Stop the Ask, Agent and Plan attempts keep reading the
 cancelled stream, and then close it, within the inactivity watchdog's one
 existing cleanup deadline, counted from their next read after Stop; what arrives
 then, warnings included, is evidence: it is not published to live observers and
-cannot change the final answer or tool-error verdict. The only attempt telemetry
-updated from this drain is `attempts[].native_context_window`. Recorded assistant
-text can still appear in the diagnostic
+cannot change the final answer, tool-error verdict or recorded spend. The drain
+retains native context-window receipts, effort receipts with their stamped
+profile, and unknown-delivery refusals. Recorded assistant text can appear in
 `final/retained-output.md` used by continuation; it does not make the run successful
 or label individual blocks as received after Stop. A directory-mode attempt still
 collects the typed file paths those late events name, so a file already written
@@ -3399,17 +3402,24 @@ Transcript scans go in fixed 1 MiB chunks up to the size captured
 at open and carry at most one 8 MiB line. A longer line is never parsed; when it
 carries a reader's marker it counts as an unreadable record (the scanned model is
 unknown, a vendor failure is absent, the quota keeps its previous reading), the
-same as a torn line. The event decoration keeps one
-cursor per run, so the model and the quota read only bytes appended since the
-previous event, and the model comes only from the `turn_context` of the turn
-the app-server `started` event named (`native_turn_id`): codex writes that
-record seconds after a resumed turn starts, and a goal continuation's later turn
-recorded before the next read does not displace it. A later unreadable `turn_context`
-prevents that read from supplying a model. Once decoration has retained model
-evidence, it keeps that observation rather than selecting it again. The retained exec `--json` mapper
-names no turn, so on it the last recorded `turn_context` is taken as before.
-Bounded memory does not make a cold read fast: the first read of a run still
-scans the whole rollout once, synchronously.
+same as a torn line. Event decoration shares one incremental cursor for the
+model, effort and quota. The first read scans the whole rollout synchronously;
+later reads resume after the last complete line. Replacement or truncation
+resets the cursor. A turn change alone does not.
+
+On an ordinary run the app-server `started` event names the turn
+(`native_turn_id`). Codex can write its `turn_context` seconds later. A goal
+continuation recorded before the next read does not displace the named turn.
+The exec `--json` mapper names no turn and uses the last record instead.
+For exact `reasoningMode`, each new proven root turn of this run clears the
+event decorator's previous model and effort. The first observation of each
+comes from the new turn's own record. To handle records read ahead of their
+notifications, the cursor keeps the latest facts for up to sixteen named turns.
+An unreadable `turn_context` clears those facts. A missing or evicted record
+leaves the corresponding observation unknown until a new record supplies it.
+The attempt's `observed_model` still names the first model observed; a later
+different model removes its catalog proof. The effort receipt follows the
+latest proven root turn, including during Stop drain.
 
 **Cursor** — binary: `CLAUDEXOR_CURSOR_BIN`, else `cursor-agent` on the harness
 PATH, else Cursor's primary `agent` only when its realpath is the installer's

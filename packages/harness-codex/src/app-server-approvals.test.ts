@@ -37,7 +37,10 @@ function approvalPeer(
   approvalId: number | string,
   itemDetails: Frame,
   requestDetails: Frame = {},
-  peerOptions: { approvalRpcError?: boolean } = {},
+  peerOptions: {
+    approvalRpcError?: boolean;
+    order?: "before-dispatch" | "reply-after-approval";
+  } = {},
 ) {
   const writes: Frame[] = [];
   const frames: string[] = [];
@@ -54,6 +57,36 @@ function approvalPeer(
     wake?.();
     wake = undefined;
   };
+  let pendingTurnReply: Frame | undefined;
+  const requestApproval = () => {
+    push({
+      method: "turn/started",
+      params: { threadId: "thread-approval", turn: { id: "turn-approval" } },
+    });
+    push({
+      method: "item/started",
+      params: {
+        threadId: "thread-approval",
+        turnId: "turn-approval",
+        item: {
+          id: "item-approval",
+          type: method === "item/fileChange/requestApproval" ? "fileChange" : "commandExecution",
+          ...itemDetails,
+        },
+      },
+    });
+    // A numeric server id may collide with an outstanding client RPC id.
+    push({
+      id: approvalId,
+      method,
+      params: {
+        threadId: "thread-approval",
+        turnId: "turn-approval",
+        itemId: "item-approval",
+        ...requestDetails,
+      },
+    });
+  };
   const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
     const safety = setTimeout(() => {
       stopped = true;
@@ -65,8 +98,32 @@ function approvalPeer(
         const frame = JSON.parse(line) as Frame;
         writes.push(frame);
         if (frame["method"] === "initialize") push({ id: frame["id"], result: {} });
-        if (frame["method"] === "thread/start")
-          push({ id: frame["id"], result: { thread: { id: "thread-approval" } } });
+        if (frame["method"] === "model/list")
+          push({
+            id: frame["id"],
+            result: {
+              data: [
+                {
+                  id: "model-a",
+                  model: "model-a",
+                  supportedReasoningEfforts: [{ reasoningEffort: "persistent" }],
+                },
+              ],
+              nextCursor: null,
+            },
+          });
+        if (frame["method"] === "thread/start" || frame["method"] === "thread/resume") {
+          if (peerOptions.order === "before-dispatch") requestApproval();
+          else
+            push({
+              id: frame["id"],
+              result: {
+                thread: { id: "thread-approval" },
+                model: "model-a",
+                reasoningEffort: "persistent",
+              },
+            });
+        }
         if (frame["method"] === "turn/start") {
           turnCount += 1;
           if (method === "item/autoApprovalReview/completed") {
@@ -127,36 +184,10 @@ function approvalPeer(
             });
             return;
           }
-          push({
-            method: "turn/started",
-            params: { threadId: "thread-approval", turn: { id: "turn-approval" } },
-          });
-          push({
-            method: "item/started",
-            params: {
-              threadId: "thread-approval",
-              turnId: "turn-approval",
-              item: {
-                id: "item-approval",
-                type:
-                  method === "item/fileChange/requestApproval" ? "fileChange" : "commandExecution",
-                ...itemDetails,
-              },
-            },
-          });
-          // The server request intentionally precedes the turn/start reply. A numeric
-          // server id may collide with this outstanding client RPC id.
-          push({
-            id: approvalId,
-            method,
-            params: {
-              threadId: "thread-approval",
-              turnId: "turn-approval",
-              itemId: "item-approval",
-              ...requestDetails,
-            },
-          });
-          push({ id: frame["id"], result: { turn: { id: "turn-approval" } } });
+          requestApproval();
+          const started = { id: frame["id"], result: { turn: { id: "turn-approval" } } };
+          if (peerOptions.order === "reply-after-approval") pendingTurnReply = started;
+          else push(started);
         }
         if (frame["method"] === "thread/approveGuardianDeniedAction") {
           wroteApproval.resolve(frame);
@@ -171,6 +202,10 @@ function approvalPeer(
         }
         if (frame["id"] === approvalId && frame["method"] === undefined) {
           wroteApproval.resolve(frame);
+          if (pendingTurnReply) {
+            push(pendingTurnReply);
+            pendingTurnReply = undefined;
+          }
           push({
             method: "item/completed",
             params: {
@@ -225,6 +260,7 @@ function startApprovalRun(
   signal?: AbortSignal,
   access: "readonly" | "workspace_write" | "full" = "full",
   channelFailure?: unknown,
+  exact?: "fresh" | "resume",
 ) {
   const asked = deferred<InteractionRequest>();
   const reply = deferred<InteractionAnswerSet | null>();
@@ -241,6 +277,8 @@ function startApprovalRun(
     prompt: "Make a safe change",
     cwd: process.cwd(),
     access,
+    ...(exact ? { model_hint: "model-a", reasoning_mode: "persistent" } : {}),
+    ...(exact === "resume" ? { resume_session_id: "thread-approval" } : {}),
   });
   spec.extra["interactionChannel"] = channel;
   if (signal) spec.extra["abortSignal"] = signal;
@@ -251,6 +289,7 @@ function startApprovalRun(
       spec,
       env: {},
       spawn: peer.spawn,
+      ...(exact ? { managedSubscription: true, effort: "persistent" } : {}),
     }))
       events.push(event);
     return events;
@@ -581,6 +620,65 @@ describe("Codex app-server approval relay", () => {
       expect(
         (await bounded(run.done)).some((event) => event.type === "interaction_requested"),
       ).toBe(true);
+    },
+  );
+
+  const fixtureChange = {
+    changes: [{ path: "smoke.txt", kind: { type: "add" }, diff: "+safe\n" }],
+  };
+  it("relays the fresh exact turn's file request before the start RPC can answer", async () => {
+    const peer = approvalPeer(
+      "item/fileChange/requestApproval",
+      4,
+      fixtureChange,
+      {},
+      {
+        order: "reply-after-approval",
+      },
+    );
+    const run = startApprovalRun(peer, undefined, "workspace_write", undefined, "fresh");
+    const request = await observedRequest(run);
+    expect(request.questions[0]?.question).toContain("smoke.txt");
+    expect(run.events).toEqual([]); // No receipt before the scripted peer replies to turn/start.
+    expect(peer.writes.some((frame) => frame["id"] === 4 && frame["method"] === undefined)).toBe(
+      false,
+    );
+    run.reply(answer(request, ["Approve once"]));
+    expect(await bounded(peer.wroteApproval)).toEqual({ id: 4, result: { decision: "accept" } });
+    const events = await bounded(run.done);
+    expect(events.filter((event) => event.effort_resolution)).toEqual([
+      expect.objectContaining({
+        type: "started",
+        effort_resolution: expect.objectContaining({ resolution: "exact" }),
+      }),
+    ]);
+    expect(events.some((event) => event.type === "interaction_requested")).toBe(true);
+    expect(events.some((event) => event.final && event.text === "Done")).toBe(true);
+  });
+
+  it.each([
+    ["fresh", "before-dispatch", {}],
+    ["resume", "reply-after-approval", {}],
+    ["fresh", "reply-after-approval", { threadId: "thread-child" }],
+  ] as const)(
+    "keeps an unowned file request declined (%s, %s, %j)",
+    async (exact, order, details) => {
+      const id = "early-approval";
+      const peer = approvalPeer("item/fileChange/requestApproval", id, fixtureChange, details, {
+        order,
+      });
+      const run = startApprovalRun(peer, undefined, "workspace_write", undefined, exact);
+      const first = await bounded(
+        Promise.race([peer.wroteApproval.then(() => "native"), run.asked.then(() => "question")]),
+      );
+      if (first === "question") run.reply(null);
+      expect(await bounded(peer.wroteApproval)).toEqual({ id, result: { decision: "decline" } });
+      const events = await bounded(run.done);
+      expect(first).toBe("native");
+      expect(events.some((event) => event.type === "interaction_requested")).toBe(false);
+      expect(peer.writes.some((frame) => frame["method"] === "turn/start")).toBe(
+        order !== "before-dispatch",
+      );
     },
   );
 

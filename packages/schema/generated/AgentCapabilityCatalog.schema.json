@@ -149,6 +149,17 @@
                 },
                 "description": "Exact promptCacheTtl values this harness's adapter translates into native controls; empty when a requested value would be disclosed as ignored, omitted by engines without the run control."
               },
+              "reasoningModes": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "persistent"
+                  ],
+                  "description": "Exact native reasoning mode for one run on a harness that declares it. It is never ranked, clamped or dropped: a route that cannot prove the mode on the serving account and CLI refuses before any task is sent. Requires strictModel with one explicit harness and model and no effort or efforts; Exact Retry replays it, and a continuation runs without it unless restated."
+                },
+                "description": "Exact reasoningMode values this harness's adapter requests and verifies natively; empty when such a run would be refused, omitted by engines without the run control."
+              },
               "accountCatalog": {
                 "type": "boolean"
               },

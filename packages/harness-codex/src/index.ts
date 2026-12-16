@@ -734,7 +734,7 @@ async function* runCodex(
     // the receipt recorded here is the level both arg builders send and the
     // DROP/CLAMP disclosure describes (preflight only saw the DEFAULT account).
     const effort = await codexRunEffortResolution(spec, runtime, env, abortSignalFromSpec(spec));
-    yield effort.event;
+    if (effort.event) yield effort.event;
     // A consumer that keeps reading after Stop must not resume this preamble
     // into a native process the run was stopped before starting.
     if (abortSignalFromSpec(spec)?.aborted) return;
@@ -793,6 +793,7 @@ async function* runCodex(
         managedSubscription: authRoute === "subscription",
         controller,
         effort: effort.resolution.submitted,
+        ownTurn: (turnId) => void (decoration.ownTurnId = turnId),
       });
       const decorated = (async function* (): AsyncGenerator<HarnessEvent> {
         for await (const event of native) yield decorate(event);

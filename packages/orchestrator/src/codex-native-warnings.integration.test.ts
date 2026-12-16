@@ -16,6 +16,7 @@ import type { HarnessAdapter, spawnProcess } from "@claudexor/core";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import {
   ConformanceReport,
+  HarnessCapabilityProfile,
   HarnessManifest,
   RunTelemetry,
   type QuotaSnapshot,
@@ -117,7 +118,7 @@ function commandFailure(token: string): Frame[] {
  * The vendor process is the only fake: each reply waits for the adapter's own
  * request id, and `closing` frames follow the adapter's stdin close.
  */
-function replay(frames: Frame[], closing: Frame[] = []): typeof spawnProcess {
+function replay(frames: Frame[], closing: Frame[] = [], requests?: Frame[]): typeof spawnProcess {
   return async function* (_bin, _args, options = {}) {
     const written = new Set<number>();
     let wake: (() => void) | undefined;
@@ -128,8 +129,12 @@ function replay(frames: Frame[], closing: Frame[] = []): typeof spawnProcess {
     };
     options.onSpawn?.({
       write(line) {
-        const id = (JSON.parse(line) as { id?: unknown }).id;
-        if (typeof id === "number") written.add(id);
+        const request = JSON.parse(line) as Frame;
+        const id = request["id"];
+        if (typeof id === "number") {
+          written.add(id);
+          requests?.push(request);
+        }
         signal();
       },
       end() {
@@ -235,7 +240,12 @@ afterAll(() => {
 async function run(
   frames: Frame[],
   closing: Frame[] = [],
-  opts: { mode?: "ask" | "agent" | "plan"; stop?: boolean } = {},
+  opts: {
+    mode?: "ask" | "agent" | "plan";
+    stop?: boolean;
+    exact?: boolean;
+    requests?: Frame[];
+  } = {},
 ) {
   const stop = new AbortController();
   // Live deliveries made after Stop: run events published to observers and
@@ -269,6 +279,7 @@ async function run(
   );
   const adapter: HarnessAdapter = {
     id: "codex",
+    capabilityProfile: HarnessCapabilityProfile.parse({ reasoning_modes: ["persistent"] }),
     // The real app-server translation, fed the orchestrator's own spec.
     async *run(spec) {
       for await (const event of runCodexAppServer({
@@ -276,7 +287,8 @@ async function run(
         args: [],
         spec,
         env: {},
-        spawn: opts.stop ? stopping(closing) : replay(frames, closing),
+        ...(spec.reasoning_mode ? { managedSubscription: true, effort: spec.reasoning_mode } : {}),
+        spawn: opts.stop ? stopping(closing) : replay(frames, closing, opts.requests),
         pollIntervalMs: 0,
       }))
         yield {
@@ -358,6 +370,7 @@ async function run(
     prompt: "Explain the fixture.",
     harnesses: ["codex"],
     models: { codex: "fixture-model" },
+    ...(opts.exact ? { strictModel: true, reasoningMode: "persistent" } : {}),
     authPreference: "subscription",
     review: false,
     web: "off",
@@ -570,6 +583,92 @@ describe("Codex native warnings through the durable event log (#337)", () => {
     ]);
   });
 });
+
+it("Ask rejects text followed by an unsolicited exact-mode interruption during app-server drain", async () => {
+  const exactFrames = fixture.flatMap((frame): Frame[] => {
+    if (frame["id"] === 2) {
+      return [
+        {
+          id: 2,
+          result: {
+            data: [
+              {
+                id: "fixture-model",
+                model: "fixture-model",
+                supportedReasoningEfforts: [{ reasoningEffort: "persistent" }],
+              },
+            ],
+            nextCursor: null,
+          },
+        },
+        { id: 3, result: { ...frame["result"], reasoningEffort: "persistent" } },
+      ];
+    }
+    return [
+      typeof frame["id"] === "number" && frame["id"] > 2
+        ? { ...frame, id: frame["id"] + 1 }
+        : frame,
+    ];
+  });
+  const interrupted = {
+    method: "turn/completed",
+    params: { threadId: "thread-warnings", turn: { id: "turn-warnings", status: "interrupted" } },
+  };
+  const runExact = async (closing: Frame[]) => {
+    const requests: Frame[] = [];
+    const out = await run(exactFrames, closing, { exact: true, requests });
+    expect(
+      requests.filter((row) =>
+        ["model/list", "thread/start", "turn/start", "turn/interrupt"].includes(row["method"]),
+      ),
+      out.result.summary,
+    ).toMatchObject([
+      { method: "model/list" },
+      {
+        method: "thread/start",
+        params: { model: "fixture-model", config: { model_reasoning_effort: "persistent" } },
+      },
+      {
+        method: "turn/start",
+        params: {
+          threadId: "thread-warnings",
+          input: [{ type: "text", text: expect.stringContaining("Explain the fixture.") }],
+        },
+      },
+    ]);
+    expect(out.stored.find((row) => row["type"] === "started")).toMatchObject({
+      payload: { native_turn_id: "turn-warnings" },
+    });
+    // The run timeline is a subset of the harness event; the receipt is folded into telemetry.
+    expect(out.attempt?.effort_resolution).toMatchObject({
+      requested: "persistent",
+      submitted: "persistent",
+      resolution: "exact",
+      source: "live_probe",
+    });
+    return out;
+  };
+  const baseline = await runExact([]);
+  expect(baseline.result.lifecycle, baseline.result.summary).toBe("succeeded");
+  expect(baseline.attempt.outcome.harness_errored).toBe(false);
+  expect(baseline.answer).toBe("# Answer\n\nText-only answer: no tool was needed.");
+
+  const out = await runExact([interrupted]);
+  const text = out.stored.findIndex(
+    (row) => row["type"] === "message" && row["text"]?.includes("Text-only answer"),
+  );
+  const failure = out.stored.findIndex((row) => row["type"] === "error");
+  expect(text).toBeGreaterThanOrEqual(0);
+  expect(failure).toBeGreaterThan(text);
+  expect(out.stored[failure]).toMatchObject({
+    error: "Codex app-server interrupted the root turn",
+    payload: { code: "codex_app_server_failure" },
+  });
+  expect(out.stored.some((row) => row["type"] === "message" && row["final"] === true)).toBe(false);
+  expect(out.result.lifecycle, out.result.summary).toBe("failed");
+  expect(out.attempt.outcome.harness_errored).toBe(true);
+  expect(out.answer).toBeNull();
+}, 30_000);
 
 describe("Codex native warnings received during an explicit Stop (#337)", () => {
   const closing: Frame[] = [

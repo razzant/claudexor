@@ -1,11 +1,7 @@
-import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+import type { EffortResolution, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { estimateCodexCostUsd } from "./pricing.js";
-import {
-  type CodexRolloutCursor,
-  codexRolloutCursor,
-  codexTranscriptModel,
-  codexTranscriptRateLimits,
-} from "./transcript.js";
+import { codexReasoningModeReceipt } from "./reasoning-mode.js";
+import { type CodexRolloutCursor, codexRolloutCursor, codexRolloutFacts } from "./transcript.js";
 
 export type CodexEventDecoration = {
   spec: HarnessRunSpec;
@@ -20,6 +16,11 @@ export type CodexEventDecoration = {
   transcriptModel?: string;
   /** Where this run's rollout reading left off; the model and the quota share one pass. */
   rollout?: CodexRolloutCursor;
+  /** An exact run's newest proven own root turn (null: one without an id), as the
+   * app-server run tells it; absent until one is proven. */
+  ownTurnId?: string | null;
+  /** The turn the last exact receipt describes and the effort its own record reported. */
+  observed?: { turnId: string | null; effort: string | null };
 };
 
 export function decorateCodexEvent(
@@ -48,21 +49,45 @@ export function decorateCodexEvent(
   event.credential_route = context.credentialRoute;
   event.credential_source = context.credentialSource;
   if (profile) event.credential_profile_id = profile.profile_id;
-  if (!event.observed_model && spec.evidence_policy !== "stream_only") {
+  const mode = spec.reasoning_mode;
+  // An exact run's receipt and model describe its newest proven own root turn: a
+  // newer one first forgets what the previous one reported, and only its own
+  // record (the same turn id) observes it; until then, or on a CLI that records
+  // none, both stay unknown. Any other run reads the turn the stream started.
+  let receipt: EffortResolution | undefined;
+  if (mode && context.ownTurnId !== undefined && context.observed?.turnId !== context.ownTurnId) {
+    if (context.observed?.effort) receipt = codexReasoningModeReceipt(mode);
+    context.observed = { turnId: context.ownTurnId, effort: null };
+    context.transcriptModel = undefined;
+  }
+  const turnId = mode ? context.ownTurnId || undefined : context.nativeTurnId;
+  // At most one incremental rollout pass per event, shared by the model, the
+  // exact mode and the quota.
+  let facts: ReturnType<typeof codexRolloutFacts> | undefined;
+  const read = () =>
+    facts !== undefined || spec.evidence_policy === "stream_only"
+      ? (facts ?? null)
+      : (facts = codexRolloutFacts(
+          context.env["CODEX_HOME"],
+          context.nativeThreadId,
+          (context.rollout ??= codexRolloutCursor()),
+          turnId,
+        ));
+  if (!event.observed_model && spec.evidence_policy !== "stream_only" && (!mode || turnId)) {
     // Only a found model is kept; until then each event reads just the
-    // appended bytes, and only the started turn's record can supply it.
-    context.transcriptModel ??=
-      codexTranscriptModel(
-        context.env["CODEX_HOME"],
-        context.nativeThreadId,
-        (context.rollout ??= codexRolloutCursor()),
-        context.nativeTurnId,
-      ) ?? undefined;
+    // appended bytes, and only that turn's record can supply it.
+    context.transcriptModel ??= read()?.model ?? undefined;
     if (context.transcriptModel) {
       event.observed_model = context.transcriptModel;
       event.payload = { ...(event.payload ?? {}), observed_model_source: "transcript" };
     }
   }
+  const effort = mode && turnId && !context.observed?.effort ? read()?.effort : null;
+  if (mode && effort && context.observed) {
+    context.observed.effort = effort;
+    receipt = codexReasoningModeReceipt(mode, effort);
+  }
+  if (receipt) event.effort_resolution = receipt;
   if (
     event.type === "started" &&
     context.tempCodexHome &&
@@ -85,11 +110,7 @@ export function decorateCodexEvent(
     }
   }
   if (event.type === "usage" && !event.quota && spec.evidence_policy !== "stream_only") {
-    const quota = codexTranscriptRateLimits(
-      context.env["CODEX_HOME"],
-      context.nativeThreadId,
-      (context.rollout ??= codexRolloutCursor()),
-    );
+    const quota = read()?.quota;
     if (quota) event.quota = quota;
   }
   if (event.quota && profile && event.quota.subject_id == null) {

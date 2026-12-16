@@ -1,9 +1,18 @@
-import type { HarnessEvent } from "@claudexor/schema";
+import type { EffortResolution, HarnessEvent } from "@claudexor/schema";
 import { WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE, type ProcEvent } from "@claudexor/core";
 import { nowIso, redactSecrets } from "@claudexor/util";
-import { asObject, codexAppServerEvents, type JsonObject } from "./app-server-protocol.js";
+import {
+  asObject,
+  CodexRpcError,
+  CodexServerRequestRefusal,
+  codexAppServerEvents,
+  codexRequestRefusal,
+  errorText,
+  type JsonObject,
+} from "./app-server-protocol.js";
 import { codexNativeWarningEvents, isCodexNativeWarningMethod } from "./app-server-warnings.js";
-import { parseCodexEvent, type CodexParseState } from "./parse.js";
+import { CODEX_INVALID_REQUEST } from "./missing-capability.js";
+import { parseCodexEvent, parseCodexStderrFailure, type CodexParseState } from "./parse.js";
 import { codexErrorCode, codexUsageRefusal } from "./retry-signals.js";
 
 /** The shared completed-event shape for normal, cancelled and failed teardown. */
@@ -18,6 +27,17 @@ export function codexCompletedEvent(
     ts: nowIso(),
     ...(aborted ? { aborted: true } : {}),
     payload,
+  };
+}
+
+/** Report the platform launch advisory without assigning turn or outcome facts. */
+export function codexLaunchAdvisory(sessionId: string, text: string): HarnessEvent {
+  return {
+    type: "status",
+    session_id: sessionId,
+    ts: nowIso(),
+    text: redactSecrets(text),
+    payload: { launch_advisory: true },
   };
 }
 
@@ -105,12 +125,13 @@ export function codexTeardownFailed(
   notifications: JsonObject[],
   rootThreadId: string | null,
   failed: boolean,
+  acceptsBoundary: (notification: JsonObject) => boolean = () => true,
 ): boolean {
   return (
     failed ||
     notifications.some((notification) => {
       const params = asObject(notification["params"]);
-      if (!ownsNotification(params, rootThreadId)) return false;
+      if (!ownsNotification(params, rootThreadId) || !acceptsBoundary(notification)) return false;
       return (
         notification["method"] === "turn/started" ||
         (notification["method"] === "turn/completed" &&
@@ -243,6 +264,7 @@ export function codexTerminalEvents(input: {
   systemError: boolean;
   sessionId: string;
   parseState: CodexParseState;
+  exact?: boolean;
 }): { events: HarnessEvent[]; reportedError: boolean | null } {
   const status = input.pendingTerminal?.["status"];
   if (status === "failed") {
@@ -255,14 +277,16 @@ export function codexTerminalEvents(input: {
     if (!failed) return { events: [], reportedError: null };
     return { events: failed, reportedError: failed.some((event) => event.type === "error") };
   }
-  if (input.systemError) {
+  if (input.systemError || (input.exact && status === "interrupted")) {
     return {
       events: [
         {
           type: "error",
           session_id: input.sessionId,
           ts: nowIso(),
-          error: "Codex app-server thread settled in systemError",
+          error: input.systemError
+            ? "Codex app-server thread settled in systemError"
+            : "Codex app-server interrupted the root turn",
           payload: { code: "codex_app_server_failure" },
         },
       ],
@@ -298,6 +322,7 @@ export function observeCodexRootError(
   state: CodexParseState,
   method: unknown,
   params: JsonObject | null,
+  exact = false,
 ): void {
   if (method === "turn/started") state.usageRefusal = state.rootFailure = undefined;
   const error =
@@ -306,8 +331,9 @@ export function observeCodexRootError(
       : method === "turn/completed"
         ? asObject(asObject(params?.["turn"])?.["error"])
         : null;
-  state.usageRefusal = codexUsageRefusal(error?.["codexErrorInfo"]) ?? state.usageRefusal;
   const code = codexErrorCode(error?.["codexErrorInfo"])?.slice(0, 128) ?? null;
+  const refusal = codexUsageRefusal(error?.["codexErrorInfo"]);
+  if (refusal || (exact && code)) state.usageRefusal = refusal ?? undefined;
   const words = error?.["message"];
   // A vendor diagnostic, masked where it is created (INV-146).
   const message =
@@ -331,4 +357,53 @@ export function codexSettledTerminal(
   return events.map((event) =>
     event.type === "error" ? { ...event, rate_limit: { ...refusal } } : event,
   );
+}
+
+/** A failed teardown keeps native refusal and process custody as separate facts. */
+export function codexFailedTerminal(input: {
+  failure: unknown;
+  sessionId: string;
+  parseState: CodexParseState;
+  controlLost: boolean;
+  mayReadNativeError: boolean;
+  cleanup: JsonObject;
+  effort?: EffortResolution;
+  exact?: boolean;
+}): { event: HarnessEvent; code: string; reportedError: boolean } {
+  const { failure, sessionId } = input;
+  const serverRefusal = failure instanceof CodexServerRequestRefusal ? failure : null;
+  const requestRefusal = codexRequestRefusal(failure);
+  const code = input.controlLost
+    ? "codex_control_loss"
+    : (serverRefusal?.code ?? "codex_app_server_failure");
+  // A protocol error can list method names (including account/rateLimits/read), not quotas.
+  const invalidRequest = failure instanceof CodexRpcError && failure.code === CODEX_INVALID_REQUEST;
+  const nativeError =
+    input.mayReadNativeError && !invalidRequest && !serverRefusal && !requestRefusal
+      ? parseCodexStderrFailure(errorText(failure), sessionId, input.parseState)
+      : null;
+  // Do not turn a request refusal or a lost process into a retryable quota outcome.
+  const owned =
+    input.exact && !input.controlLost && !invalidRequest && !serverRefusal && !requestRefusal;
+  const refusal =
+    owned && nativeError?.payload?.["code"] !== "required_mcp_startup_failed"
+      ? input.parseState.usageRefusal
+      : undefined;
+  const event: HarnessEvent = nativeError ?? {
+    type: "error",
+    session_id: sessionId,
+    ts: nowIso(),
+    error: redactSecrets(errorText(failure)),
+    ...(requestRefusal ? { request_refusal: requestRefusal } : {}),
+    ...(input.effort ? { effort_resolution: input.effort } : {}),
+    payload: {
+      code: requestRefusal?.kind ?? (input.effort ? serverRefusal?.code : undefined) ?? code,
+      ...input.cleanup,
+    },
+  };
+  return {
+    code,
+    reportedError: !!(serverRefusal || nativeError || (owned && input.parseState.rootFailure)),
+    event: refusal ? { ...event, rate_limit: refusal } : event,
+  };
 }

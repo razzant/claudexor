@@ -17,7 +17,12 @@ import {
 import { publishRunDirectoryCandidate } from "./directoryCandidate.js";
 import * as secretDiff from "./secretDiff.js";
 import { classifyBudgetFailure, budgetFailureRecord, type BudgetDenial } from "./budgetFailure.js";
-import { cancelledNextActions, failTerminally, writeFailure } from "./runTerminalResults.js";
+import {
+  cancelledNextActions,
+  failTerminally,
+  writeFailure,
+  type DeclaredFailure,
+} from "./runTerminalResults.js";
 import { decisionBudgetSummary } from "./decisionBudget.js";
 import {
   attemptVendorFailure,
@@ -276,6 +281,18 @@ export function convergenceAuthor(
     : { harnessId: null, attemptId: null };
 }
 
+/** An exact-mode rejection's declared remedy outranks earlier try observations. */
+function modeRefusalActions(
+  run: CandidateRun | null | undefined,
+  declared: DeclaredFailure | null | undefined,
+): string[] | undefined {
+  if (
+    run?.telemetry.effortResolution?.resolution === "rejected" &&
+    declared?.category === "config_error"
+  )
+    return declared.nextActions;
+}
+
 /** Remediation for the last convergence round; the caller still owns budget
  * and publication overrides. An old refusal never replaces a newer terminal. */
 export function convergenceFailureGuidance(
@@ -316,15 +333,19 @@ export function convergenceFailureGuidance(
         "Fix the gate or provide a different repair instruction",
       ],
     };
+  const modeActions =
+    facts.lifecycle === "failed" && !isBudgetTerminal(facts.reason) && !budgetSpeaks
+      ? modeRefusalActions(lastRun, lastRun?.declaredFailure)
+      : undefined;
   return {
     billing,
     nextActions: capture
       ? captureRefusalNextActions(capture)
-      : [
+      : (modeActions ?? [
           "Open diagnostics",
           "Inspect latest patch and review findings",
           "Retry with more attempts or a narrower prompt",
-        ],
+        ]),
   };
 }
 
@@ -499,6 +520,13 @@ export async function failedCandidatesResult(
   // single one: the first stays the diagnostic link (rawDetailRef), never the
   // attributed attempt, and only a lane they all shared is named.
   const sole = runs.length === 1 ? first : undefined;
+  const modeActions =
+    !budget &&
+    facts.lifecycle === "failed" &&
+    !isBudgetTerminal(facts.reason) &&
+    refusals.length === 0
+      ? modeRefusalActions(first, unanimous)
+      : undefined;
   writeFailure(store, paths, {
     phase,
     category: unanimous?.category ?? (phase === "workspace" ? "project" : "harness_error"),
@@ -520,8 +548,7 @@ export async function failedCandidatesResult(
         ? secretDiff.captureRefusalNextActions(own)
         : phase === "workspace"
           ? ["Check the project folder", "Open diagnostics", "Retry the run"]
-          : // #31: each candidate's own classified cause picks its remedy (auth, billing, ...).
-            failedAttemptsNextActions(runs, runs)),
+          : (modeActions ?? failedAttemptsNextActions(runs, runs))),
       ...refusals.flatMap(secretDiff.captureRefusalNextActions),
     ],
     ...(budget

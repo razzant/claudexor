@@ -11,7 +11,8 @@
  * the caller decides what the timeout means (typed harness_timeout failure),
  * and a user cancel still routes through the run signal.
  */
-import type { HarnessEvent } from "@claudexor/schema";
+import type { HarnessEvent, NativeWait } from "@claudexor/schema";
+import { NativeWaitWindow } from "./native-wait-window.js";
 
 /** QA-027: how long to await the source's cleanup after an inactivity timeout
  * (or an early caller break) before the watchdog gives up and lets the terminal
@@ -116,6 +117,16 @@ export async function* withInactivityWatchdog<T>(
      * where a wait begins and ends entirely between inactivity timer ticks. */
     suspensionVersion?: () => number;
     /**
+     * A typed native wait the value reports. Unlike a suspension it never
+     * starts a fresh window: the current window falls due later by exactly the
+     * pause the waits proved (`NativeWaitWindow`), from each start until its
+     * completion or declared expiry, whichever comes first. A start cannot
+     * revive an already expired window, even before its timer callback runs.
+     */
+    nativeWaitOf?: (value: T) => NativeWait | undefined;
+    /** Monotonic clock for native-wait pauses; overridable for deterministic tests. */
+    now?: () => number;
+    /**
      * How long to drain the aborted source's cleanup after a timeout (or await
      * iterator.return on an early caller break) before giving up. MUST exceed
      * the source's process-reap deadline so its typed termination_unconfirmed
@@ -136,34 +147,13 @@ export async function* withInactivityWatchdog<T>(
   let suspensionObserved = false;
   let observedSuspensionVersion = timeoutMs === null ? 0 : (opts.suspensionVersion?.() ?? 0);
   const cleanupDeadlineMs = opts.cleanupDeadlineMs ?? REAP_PROOF_DEADLINE_MS;
-  const arm = (resetSuspension = true): void => {
-    if (timeoutMs === null) return;
-    if (resetSuspension) {
-      suspensionObserved = false;
-      observedSuspensionVersion = opts.suspensionVersion?.() ?? observedSuspensionVersion;
-    }
+  const now = opts.now ?? (() => performance.now());
+  const waits = opts.nativeWaitOf ? new NativeWaitWindow() : null;
+  let windowStart = 0;
+  // Delay until the current window falls due, extended only by proven native waits.
+  const owed = (at: number): number => windowStart + (timeoutMs ?? 0) + (waits?.credit ?? 0) - at;
+  const schedule = (delayMs: number): void => {
     if (timer) clearTimeout(timer);
-    const elapsed = (): void => {
-      const currentSuspensionVersion = opts.suspensionVersion?.() ?? observedSuspensionVersion;
-      if (opts.isSuspended?.()) {
-        suspensionObserved = true;
-        observedSuspensionVersion = currentSuspensionVersion;
-        arm(false);
-        return;
-      }
-      if (suspensionObserved || currentSuspensionVersion !== observedSuspensionVersion) {
-        // Resume has no guaranteed harness event of its own. The first timer
-        // boundary that proves the interaction is over starts a full new
-        // window; the next boundary may time out if no agent progress follows.
-        suspensionObserved = false;
-        observedSuspensionVersion = currentSuspensionVersion;
-        arm(false);
-        return;
-      }
-      timedOut = true;
-      opts.onTimeout();
-      wake?.();
-    };
     const wait = (remainingMs: number): void => {
       const chunk = Math.min(remainingMs, MAX_TIMER_DELAY_MS);
       timer = setTimeout(
@@ -171,10 +161,66 @@ export async function* withInactivityWatchdog<T>(
         chunk,
       );
     };
-    wait(Math.max(1, timeoutMs));
+    wait(Math.max(1, delayMs));
     // Deliberately NOT unref'd: a wedged in-process stream can leave nothing
     // else on the event loop, and an unref'd watchdog would let node exit 0
     // mid-run instead of firing the timeout.
+  };
+  const arm = (resetSuspension = true, at?: number): void => {
+    if (timeoutMs === null) return;
+    if (resetSuspension) {
+      suspensionObserved = false;
+      observedSuspensionVersion = opts.suspensionVersion?.() ?? observedSuspensionVersion;
+    }
+    windowStart = at ?? now();
+    waits?.reset(windowStart);
+    schedule(timeoutMs);
+  };
+  const elapsed = (at?: number): void => {
+    const currentSuspensionVersion = opts.suspensionVersion?.() ?? observedSuspensionVersion;
+    if (opts.isSuspended?.()) {
+      suspensionObserved = true;
+      observedSuspensionVersion = currentSuspensionVersion;
+      arm(false, at);
+      return;
+    }
+    if (suspensionObserved || currentSuspensionVersion !== observedSuspensionVersion) {
+      // Resume has no guaranteed harness event of its own. The first timer
+      // boundary that proves the interaction is over starts a full new
+      // window; the next boundary may time out if no agent progress follows.
+      suspensionObserved = false;
+      observedSuspensionVersion = currentSuspensionVersion;
+      arm(false, at);
+      return;
+    }
+    // Without a proven native wait the window is due now, exactly as before.
+    if ((waits?.credit ?? 0) > 0) {
+      const delay = owed(at ?? now());
+      if (delay > 0) {
+        schedule(delay);
+        return;
+      }
+    }
+    // The pump can prove expiry before the queued timer callback runs. Both
+    // paths enter the same drain and leave no second timer behind.
+    if (timer) clearTimeout(timer);
+    timedOut = true;
+    opts.onTimeout();
+    wake?.();
+  };
+  const observe = (value: T): void => {
+    if (timeoutMs === null) return;
+    if (opts.countsAsProgress(value)) {
+      arm();
+      return;
+    }
+    const wait = opts.nativeWaitOf?.(value);
+    if (wait && waits && !opts.stopSignal?.aborted) {
+      const at = now();
+      if (wait.phase === "started" && owed(at) <= 0) elapsed(at);
+      if (!timedOut && waits.observe(wait, at)) schedule(owed(now()));
+    }
+    if (!timedOut && opts.isSuspended?.()) suspensionObserved = true;
   };
   // Hold the in-flight next() across the race so a timeout NEVER orphans it: the
   // very next value the source produces (the source reacting to the abort with
@@ -215,6 +261,7 @@ export async function* withInactivityWatchdog<T>(
                 if (timedOut) resolve({ kind: "timeout" });
               }),
             ]);
+      if (!timedOut && raced.kind === "next" && !raced.result.done) observe(raced.result.value);
       if (raced.kind === "timeout" || timedOut) {
         // Inactivity fired. onTimeout() already aborted the child. Do NOT throw
         // and terminalize yet: DRAIN the aborted source to its process-reap
@@ -232,10 +279,6 @@ export async function* withInactivityWatchdog<T>(
       if (raced.kind === "source_error") throw raced.error;
       pending = null;
       if (raced.result.done) return;
-      if (timeoutMs !== null) {
-        if (opts.countsAsProgress(raced.result.value)) arm();
-        else if (opts.isSuspended?.()) suspensionObserved = true;
-      }
       yield raced.result.value;
     }
   } finally {
