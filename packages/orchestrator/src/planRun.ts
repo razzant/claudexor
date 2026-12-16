@@ -406,6 +406,9 @@ export function writePlanHarnessFailure(
             declaredFailure: refusal,
           })),
         );
+    // Only failed planners explain the failure; a billing refusal leads to its
+    // invoice. An exact reasoning mode keeps the planner's own refusal advice.
+    const declaredCategory = declared?.category === "config_error" ? "config_error" : null;
     writeFailure(store, paths, {
       // The typed provenance the attempt declared (code, reset, refusals) speaks.
       ...declared,
@@ -419,12 +422,9 @@ export function writePlanHarnessFailure(
       safeMessage: message,
       eventRefs: planAttempts.map((p) => `attempts/${p.attemptId}/events.jsonl`),
       runDir: paths.root,
-      // Only failed planners explain the failure; a billing refusal leads to its invoice.
-      nextActions: failedAttemptsNextActions(
-        failed,
-        ctx.attemptTelemetries,
-        declared?.category === "config_error" ? "config_error" : null,
-      ),
+      nextActions:
+        (contract.reasoning_mode && declaredCategory && declared?.nextActions) ||
+        failedAttemptsNextActions(failed, ctx.attemptTelemetries, declaredCategory),
     });
   }
   // D-16/#299: a typed limit stays interrupted after policy/budget precedence.

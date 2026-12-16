@@ -1,14 +1,25 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import {
+  countsAsAgentProgress,
+  HarnessInactivityTimeoutError,
+  withInactivityWatchdog,
+} from "@claudexor/core";
 import { EventLog } from "@claudexor/event-log";
 import { runGates } from "@claudexor/review";
-import { ReviewFinding, type BudgetObservation, type HarnessEvent } from "@claudexor/schema";
+import {
+  ReviewFinding,
+  type BudgetObservation,
+  type HarnessEvent,
+  type NativeWait,
+} from "@claudexor/schema";
 import { orderedAppender } from "@claudexor/util";
 import { codexRateLimitEvents } from "../../harness-codex/src/quota.js";
 import {
   harnessEventPayload,
+  laneSuspension,
   observeAuthSwitch,
   observeBudgetSignals,
   promptWithEngineConstraints,
@@ -16,6 +27,60 @@ import {
   safeErrorMessage,
   winnerNeedsHuman,
 } from "./runSupport.js";
+
+describe("native waits at the task lane watchdog seam", () => {
+  it("carries a typed sleep past the old deadline and credits only the time before completion", async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      const wait = (phase: NativeWait["phase"]): HarnessEvent => ({
+        type: "status",
+        session_id: "s",
+        ts: new Date().toISOString(),
+        native_wait: { kind: "sleep", item_id: "turn/sleep", phase, duration_ms: 1_000 },
+      });
+      const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+      let firedAt: number | undefined;
+      let finishSource: (() => void) | undefined;
+      const ended = new Promise<void>((resolve) => {
+        finishSource = resolve;
+      });
+      async function* source() {
+        await pause(50);
+        yield wait("started");
+        await pause(70);
+        yield wait("completed");
+        await ended;
+      }
+      const seen: string[] = [];
+      const consume = async () => {
+        for await (const event of withInactivityWatchdog(source(), {
+          ...laneSuspension({ waiting: false, version: 0 }),
+          timeoutMs: 100,
+          countsAsProgress: countsAsAgentProgress,
+          now: () => Date.now(),
+          cleanupDeadlineMs: 25,
+          onTimeout() {
+            firedAt = Date.now() - start;
+            finishSource?.();
+          },
+        })) {
+          if (event.native_wait) seen.push(event.native_wait.phase);
+        }
+      };
+      const rejected = expect(consume()).rejects.toBeInstanceOf(HarnessInactivityTimeoutError);
+      await vi.advanceTimersByTimeAsync(120);
+      expect(firedAt).toBeUndefined();
+      expect(seen).toEqual(["started", "completed"]);
+      await vi.runAllTimersAsync();
+      await rejected;
+      // 50 ms elapsed before the wait, 50 ms remaining after it closed at 120 ms.
+      expect(firedAt).toBe(170);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("safeErrorMessage (a thrown value never reports as no error)", () => {
   it("keeps a real message verbatim", () => {

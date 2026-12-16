@@ -68,4 +68,8 @@ export const CODEX_CAPABILITY_PROFILE: HarnessCapabilityProfile =
         transport: "file_path",
       },
     ],
+    // Requested exactly on the app-server transport, and admitted only after the
+    // serving app-server lists the model with it and the thread echoes it
+    // (reasoning-mode.ts); never ranked onto another level.
+    reasoning_modes: ["persistent"],
   });

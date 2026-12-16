@@ -3,10 +3,43 @@ import type {
   EffortHint,
   ExternalContextPolicy,
   PromptCacheTtl,
+  ReasoningMode,
 } from "@claudexor/schema";
-import type { PreparedHarnessProcessing } from "@claudexor/core";
+import {
+  ReasoningModeUnsupportedError,
+  type HarnessAdapter,
+  type PreparedHarnessProcessing,
+} from "@claudexor/core";
 import type { RoutedAdapter } from "./orchestrator.js";
 import { routePromptCacheTtl } from "./prompt-cache-routing.js";
+
+/** The per-lane knobs every task-producing spec is built from. */
+export interface RouteSpecKnobs {
+  model: string | null;
+  fallbackFrom?: string | null;
+  effort: EffortHint | null;
+  processing?: PreparedHarnessProcessing;
+  processingAllowPaid?: boolean;
+  promptCacheTtl?: PromptCacheTtl;
+  reasoningMode?: ReasoningMode;
+  webPolicy: ExternalContextPolicy;
+  maxTurns: number | null;
+  toolsAllow: string[];
+  toolsDeny: string[];
+  ignored: string[];
+}
+
+/** An exact reasoning mode runs only on an adapter that declares it: checked when
+ * the strict lane is routed (before any lease) and again at every spec build. */
+export function assertReasoningModeDeclared(
+  adapter: Pick<HarnessAdapter, "id" | "capabilityProfile"> | undefined,
+  mode: ReasoningMode | undefined,
+): void {
+  if (mode && adapter && !adapter.capabilityProfile?.reasoning_modes?.includes(mode))
+    throw new ReasoningModeUnsupportedError(
+      `reasoningMode=${mode} is not declared by harness ${adapter.id}; the run is refused rather than run at another level`,
+    );
+}
 
 /** Freeze the same per-lane model and knobs used by every execution path. */
 export function routeSpecKnobs(
@@ -22,19 +55,7 @@ export function routeSpecKnobs(
   contract: ActiveTaskContract,
   overrideModel?: string,
   effortHint?: EffortHint,
-): {
-  model: string | null;
-  fallbackFrom?: string | null;
-  effort: EffortHint | null;
-  processing?: PreparedHarnessProcessing;
-  processingAllowPaid?: boolean;
-  promptCacheTtl?: PromptCacheTtl;
-  webPolicy: ExternalContextPolicy;
-  maxTurns: number | null;
-  toolsAllow: string[];
-  toolsDeny: string[];
-  ignored: string[];
-} {
+): RouteSpecKnobs {
   const s = routed.settings;
   const contractPolicy = contract.external_context.policy;
   const ignored: string[] = [];
@@ -78,11 +99,19 @@ export function routeSpecKnobs(
   // what the receipt and the disclosure record. The contract's FROZEN per-lane
   // effort (QA-035) wins so Exact Retry replays it without re-reading settings;
   // `effortHint`/settings apply only to an unfrozen lane.
-  const effort = contract.routing_efforts[routed.adapter.id] ?? effortHint ?? s?.effort ?? null;
+  //
+  // An exact reasoning mode (strict singleton route) is that lane's whole effort
+  // choice: never ranked, clamped or dropped, and no frozen, hinted or Settings effort competes.
+  const reasoningMode = contract.reasoning_mode;
+  assertReasoningModeDeclared(routed.adapter, reasoningMode);
+  const effort = reasoningMode
+    ? null
+    : (contract.routing_efforts[routed.adapter.id] ?? effortHint ?? s?.effort ?? null);
   return {
     model,
     ...(model !== defaultModel ? { fallbackFrom: defaultModel } : {}),
     effort,
+    ...(reasoningMode ? { reasoningMode } : {}),
     processing: routed.processing,
     processingAllowPaid: routed.processingAllowPaid,
     promptCacheTtl: promptCache.ttl,

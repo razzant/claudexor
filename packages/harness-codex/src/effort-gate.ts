@@ -16,6 +16,7 @@ import {
   type CodexEffortProbe,
   type CodexEffortResolution,
 } from "./effort-probe.js";
+import { codexReasoningModeGate, codexReasoningModeRefusalEvent } from "./reasoning-mode.js";
 
 /**
  * Whether the recorded snapshot may be TRUSTED for arg emission against the
@@ -70,12 +71,17 @@ export function codexCatalogForRun(
  * disclosure on the SAME catalog the arg builder will resolve against — so the
  * flag sent and the disclosure emitted can never disagree. The `--version`
  * spawn happens only when it can matter (snapshot fallback AND an effort
- * actually requested); a live probe or a hint-less run never pays for it.
+ * actually requested); a live probe or a hint-less run never pays for it. An
+ * exact reasoning mode is never ranked and never claimed here: the gate checks
+ * its parameters and transport, and only the serving app-server proves it, so
+ * no receipt is published until then (`event` is null); a refusal is final.
  */
 export async function codexRunEffortResolution(
-  spec: Pick<HarnessRunSpec, "session_id" | "model_hint" | "effort_hint">,
+  spec: Pick<HarnessRunSpec, "session_id" | "model_hint" | "effort_hint" | "reasoning_mode">,
   deps: {
     probeEfforts: CodexEffortProbe;
+    /** Present when the run uses the app-server transport, the only one that can prove a mode. */
+    runAppServer?: unknown;
     nowMs: () => number;
     detectVersion: (
       abortSignal?: AbortSignal,
@@ -88,9 +94,18 @@ export async function codexRunEffortResolution(
   catalog: CodexEffortCatalog;
   disclosure: HarnessEvent | null;
   resolution: EffortResolution;
-  event: HarnessEvent;
+  event: HarnessEvent | null;
 }> {
+  const exact = codexReasoningModeGate(spec, deps.runAppServer !== undefined);
+  if (exact?.resolution === "rejected")
+    return {
+      catalog: { models: {}, defaultModel: null },
+      resolution: exact,
+      event: codexReasoningModeRefusalEvent(spec.session_id, exact),
+      disclosure: null,
+    };
   const efforts = await codexEffortsForEnv(deps, envPatch);
+  if (exact) return { catalog: efforts.catalog, resolution: exact, event: null, disclosure: null };
   const catalog =
     efforts.live || !spec.effort_hint
       ? efforts.catalog

@@ -7,49 +7,62 @@ import { codexDefaultContextWindow } from "./app-server-context-window.js";
 import { notificationArrival } from "./app-server-mcp-startup.js";
 import { ownsNotification } from "./app-server-threads.js";
 import { codexAppServerVersion } from "./missing-capability.js";
+import {
+  CodexReasoningModeRefusal,
+  admitCodexReasoningMode,
+  codexPreTurnFailure,
+  codexReasoningModeReceipt,
+  confirmCodexReasoningMode,
+} from "./reasoning-mode.js";
 
 /** Start under the run's policy and bind the receipt to the root turn, not a child.
- * `replyNamedTurn`: the successful reply itself named the started turn; otherwise
- * the first root `turn/started` stands in (a fresh thread has no other). */
+ * Without a reply naming the turn (a non-empty id), the first root `turn/started`
+ * stands in. `proven`: the turn is this run's own, since the reply named it or the
+ * thread is fresh (a resumed thread may already run another). The started turn
+ * of an exact run carries its receipt: its thread echoed the mode. */
 export async function startCodexTurn(input: {
   spec: HarnessRunSpec;
   threadId: string;
   /** The run's auxiliary-root turn policy; undefined keeps the thread's own sandbox. */
   sandboxPolicy?: JsonObject;
   requiredMcpServers: string[];
+  preTurnReadError?: Error;
   request(method: string, params: JsonObject): Promise<JsonObject>;
   nextNotification(
     method: string,
     accept: (params: JsonObject | null) => boolean,
     consume: boolean,
   ): Promise<JsonObject>;
-}): Promise<{ event: HarnessEvent; replyNamedTurn: boolean }> {
+}): Promise<{ event: HarnessEvent; proven: boolean }> {
   const { spec, threadId, request, nextNotification } = input;
+  // A known missing required method before this first write still refuses the mode.
+  // A timeout is not a refusal, and a reply after dispatch cannot prove no task was sent.
+  const refusal = codexPreTurnFailure(spec, input.preTurnReadError);
+  if (refusal instanceof CodexReasoningModeRefusal) throw refusal;
   const turnResult = await request("turn/start", {
     threadId,
     ...codexTurnParams(spec, input.sandboxPolicy),
     input: codexAppServerInput(spec),
     ...(spec.output_schema != null ? { outputSchema: spec.output_schema } : {}),
   });
-  const requestedTurnId = asObject(turnResult["turn"])?.["id"];
+  const named = asObject(turnResult["turn"])?.["id"];
+  const requestedTurnId = typeof named === "string" && named ? named : null;
   const started = await nextNotification(
     "turn/started",
     (params) =>
       ownsNotification(params, threadId) &&
-      (typeof requestedTurnId !== "string" ||
-        asObject(params?.["turn"])?.["id"] === requestedTurnId),
+      (requestedTurnId === null || asObject(params?.["turn"])?.["id"] === requestedTurnId),
     // Preserve arrival order so an earlier completion sees the new start queued.
     false,
   );
-  const turnId =
-    typeof requestedTurnId === "string"
-      ? requestedTurnId
-      : asObject(asObject(started["params"])?.["turn"])?.["id"];
+  const turnId = requestedTurnId ?? asObject(asObject(started["params"])?.["turn"])?.["id"];
   if (typeof turnId !== "string") throw new Error("Codex app-server omitted active turn id");
+  const mode = spec.reasoning_mode;
   const event: HarnessEvent = {
     type: "started",
     session_id: spec.session_id,
     ts: nowIso(),
+    ...(mode ? { effort_resolution: codexReasoningModeReceipt(mode) } : {}),
     payload: {
       native_session_id: threadId,
       native_turn_id: turnId,
@@ -60,19 +73,25 @@ export async function startCodexTurn(input: {
         : {}),
     },
   };
-  return { event, replyNamedTurn: typeof requestedTurnId === "string" };
+  return { event, proven: !!turnId && (requestedTurnId !== null || !spec.resume_session_id) };
 }
 
-/** Initialize the server and record its own version before starting or resuming a thread. */
+/** Initialize the server and record its own version before starting or resuming a thread;
+ * an exact reasoning mode is proven on this very server before and after the thread request,
+ * and a method that server lacks meanwhile refuses the mode too (codexPreTurnFailure). */
 export async function startCodexThread(
   input: CodexAppServerRunInput,
-  request: (method: string, params: JsonObject, taint?: boolean) => Promise<JsonObject>,
+  send: (method: string, params: JsonObject, taint?: boolean) => Promise<JsonObject>,
   notify: (method: string, params: JsonObject | null) => Promise<void>,
   observeVersion: (version: unknown) => void,
   signal: AbortSignal,
   live: () => boolean,
   unconfirmed: Parameters<typeof codexDefaultContextWindow>[4],
 ): Promise<{ threadResult: JsonObject; threadId: string }> {
+  const request: typeof send = (method, params, taint) =>
+    send(method, params, taint).catch((error: unknown) => {
+      throw codexPreTurnFailure(input.spec, error);
+    });
   const initialized = await request("initialize", {
     clientInfo: { name: "claudexor", version: CLAUDEXOR_VERSION },
     capabilities: { experimentalApi: true },
@@ -83,10 +102,12 @@ export async function startCodexThread(
   await notify("initialized", null);
   const [method, params] = codexAppServerThreadRequest(input.spec, input.effort);
   const config = asObject(params["config"]);
+  await admitCodexReasoningMode(input, request);
   const window = await codexDefaultContextWindow(input, request, signal, live, unconfirmed);
   if (!live()) throw new Error("Codex did not dispatch the thread");
   if (window !== null && config) config["model_context_window"] = window;
-  const threadResult = await request(method, params);
+  // An exact run's thread answer is proven before anything else reads it.
+  const threadResult = await confirmCodexReasoningMode(input.spec, method, request(method, params));
   const threadId = asObject(threadResult["thread"])?.["id"];
   if (typeof threadId !== "string") throw new Error("Codex app-server omitted thread id");
   return { threadResult, threadId };

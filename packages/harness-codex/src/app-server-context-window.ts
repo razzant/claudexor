@@ -3,6 +3,7 @@ import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { asObject, type CodexAppServerRunInput, type JsonObject } from "./app-server-protocol.js";
 import type { CodexCleanupEvidence } from "./app-server-threads.js";
+import { CodexReasoningModeRefusal } from "./reasoning-mode.js";
 
 const CONFIG_READ_MS = 1_500;
 const CATALOG_READ_MS = 5_000;
@@ -27,7 +28,8 @@ async function probe(
         timer = setTimeout(() => resolve(null), CONFIG_READ_MS);
       }),
     ]);
-  } catch {
+  } catch (error) {
+    if (error instanceof CodexReasoningModeRefusal) throw error;
     return null; // Optional discovery must not taint or disclose the normal run.
   } finally {
     clearTimeout(timer);
@@ -145,7 +147,7 @@ export async function codexDefaultContextWindow(
   }
 }
 
-type RootFrame = { notification: JsonObject; turn: string; value?: number };
+type RootFrame = { notification: JsonObject; turn: string | null; value?: number };
 
 /**
  * Window evidence for this run's own root turns: the turn `turn/start`
@@ -190,7 +192,7 @@ export class CodexContextWindow {
     this.owned = new Set(typeof anchor === "string" && anchor ? [anchor] : []);
     this.ownsLater = anchorAt >= 0;
     for (const [index, frame] of frames.entries())
-      if (anchorAt >= 0 && index > anchorAt && frame.value === undefined)
+      if (anchorAt >= 0 && index > anchorAt && frame.value === undefined && frame.turn !== null)
         this.owned.add(frame.turn);
     this.pending = [];
     for (const frame of frames) this.apply(frame);
@@ -201,8 +203,8 @@ export class CodexContextWindow {
   }
 
   /** A root `turn/started`, on arrival. */
-  turnStarted(notification: JsonObject, turn: string): void {
-    if (this.owned && this.ownsLater) this.owned.add(turn);
+  turnStarted(notification: JsonObject, turn: string | null): void {
+    if (this.owned && this.ownsLater && turn !== null) this.owned.add(turn);
     this.accept({ notification, turn });
   }
 
@@ -229,7 +231,7 @@ export class CodexContextWindow {
       if (this.observed === null) return;
       this.observed = null;
     } else {
-      if (!this.owned?.has(frame.turn)) return;
+      if (frame.turn === null || !this.owned?.has(frame.turn)) return;
       if (frame.value === this.observed) return;
       this.observed = frame.value;
     }

@@ -22,9 +22,9 @@ import {
 } from "./missing-capability.js";
 import { parseCodexEvent, type CodexParseState } from "./parse.js";
 import { codexRateLimitEvents } from "./quota.js";
-import { CodexRpcError, parseCodexRpcError } from "./rpc-error.js";
+import { CodexMalformedReply, CodexRpcError, parseCodexRpcError } from "./rpc-error.js";
 import { codexAppServerAccessParams } from "./sandbox.js";
-export { CodexRpcError } from "./rpc-error.js";
+export { CodexMalformedReply, CodexRpcError } from "./rpc-error.js";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -39,6 +39,9 @@ export interface CodexAppServerRunInput {
   controller?: CodexAppServerController;
   /** The run's ONE effort receipt (`submitted`); resolved from the snapshot when absent. */
   effort?: EffortHint | null;
+  /** An exact run's newest proven own root turn (null: one without an id), told
+   * before the first event that follows it (CodexExactTurns). */
+  ownTurn?: (turnId: string | null) => void;
   pollIntervalMs?: number;
   cancelDeadlineMs?: number;
   /** Bound on the vendor's `turn/steer` answer (default 30 s); see createCodexSteer. */
@@ -121,11 +124,14 @@ export function codexAppServerReply(
   frame: JsonObject,
   method: string,
   program: Pick<NativeProgramRun, "bin" | "evidence">,
+  requiredCatalog = false,
 ): { kind: "result"; result: JsonObject } | { kind: "rpc_error" | "malformed"; error: Error } {
   const rpcError = asObject(frame["error"]);
   if (rpcError) {
     const error = parseCodexRpcError(rpcError);
-    const required = CODEX_REQUIRED_APP_SERVER_METHODS.includes(method);
+    const required =
+      CODEX_REQUIRED_APP_SERVER_METHODS.includes(method) ||
+      (requiredCatalog && method === "model/list");
     if (required && error.code === CODEX_INVALID_REQUEST && !codexRequestRefusal(error)) {
       return {
         kind: "rpc_error",
@@ -161,10 +167,7 @@ export function codexAppServerReply(
   const result = asObject(frame["result"]);
   return result
     ? { kind: "result", result }
-    : {
-        kind: "malformed",
-        error: new Error("Codex app-server returned a malformed JSON-RPC result"),
-      };
+    : { kind: "malformed", error: new CodexMalformedReply() };
 }
 
 /** Native machine evidence, never a match against the vendor's error wording. */

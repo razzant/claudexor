@@ -19,7 +19,11 @@ import {
 } from "./runScope.js";
 import { delegationBeltFor } from "./delegationBelt.js";
 import { withReviewerPromptCacheTtl } from "./prompt-cache-routing.js";
-import { routeSpecKnobs } from "./route-spec-knobs.js";
+import {
+  assertReasoningModeDeclared,
+  routeSpecKnobs,
+  type RouteSpecKnobs,
+} from "./route-spec-knobs.js";
 import {
   bindProcessingAdmission,
   processingAttemptCostEvidence,
@@ -154,6 +158,7 @@ import type {
   ProcessingPreference,
   ProcessingReceipt,
   PromptCacheTtl,
+  ReasoningMode,
   WorkspaceKind,
   CredentialUnusableObservation,
   QuotaAbsence,
@@ -572,6 +577,8 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
   processingPreference?: ProcessingPreference;
   /** Native prompt-cache lifetime for routes that declare it; omitted = Default. */
   promptCacheTtl?: PromptCacheTtl;
+  /** Exact native reasoning mode of a strict singleton route; never inherited by reviewers. */
+  reasoningMode?: ReasoningMode;
   strictModel?: boolean;
   /** Exact Retry only: the source run's frozen routing-time intent per harness
    * (no preference). Routing keeps it instead of adopting a changed or different
@@ -1166,6 +1173,7 @@ export class Orchestrator {
     const explicitPool = Boolean(ids && ids.length > 0);
     const harnessSettings = this.config(input.repoRoot)?.global.harnesses ?? {};
     assertExplicitFamilyLanesPlaceable(input, this.deps.registry, harnessSettings);
+    assertReasoningModeDeclared(this.deps.registry.get(ids?.[0] ?? ""), input.reasoningMode);
     const { statuses, diagnosticGeneration } = await probeCandidateStatuses(
       this.gateway,
       this.deps.registry,
@@ -1772,6 +1780,7 @@ export class Orchestrator {
           model: r.quotaAdmission.model,
           quotaModel: quotaAdmissionModel(r),
           effort:
+            input.reasoningMode ??
             input.efforts?.[r.adapter.id] ??
             input.effort ??
             config.harnesses[r.adapter.id]?.effort ??
@@ -1997,17 +2006,7 @@ export class Orchestrator {
    */
   private harnessSpecKnobs(
     contract: ActiveTaskContract,
-    knobs: {
-      webPolicy: ExternalContextPolicy;
-      toolsAllow: string[];
-      toolsDeny: string[];
-      model: string | null;
-      effort: EffortHint | null;
-      maxTurns: number | null;
-      processing?: PreparedHarnessProcessing;
-      processingAllowPaid?: boolean;
-      promptCacheTtl?: PromptCacheTtl;
-    },
+    knobs: RouteSpecKnobs,
     intent: Intent,
   ): Pick<
     HarnessRunSpec,
@@ -2017,6 +2016,7 @@ export class Orchestrator {
     | "effort_hint"
     | "processing_preference"
     | "prompt_cache_ttl"
+    | "reasoning_mode"
     | "processing"
     | "processing_cost_basis"
     | "processing_allow_paid"
@@ -2038,6 +2038,7 @@ export class Orchestrator {
       processing_cost_basis: knobs.processing?.costBasis,
       processing_allow_paid: knobs.processingAllowPaid,
       prompt_cache_ttl: knobs.promptCacheTtl,
+      reasoning_mode: knobs.reasoningMode,
       max_turns: knobs.maxTurns,
       ...(intent === "synthesize" ? {} : { instructions: contract.instructions }),
       // The answer contract rides every answer-producing lane, including synthesis.
@@ -2434,7 +2435,7 @@ export class Orchestrator {
     let harnessErrored = false;
     let streamBudgetDenied = false;
     let processingRefusal: DispatchRefusal | null = null;
-    let poolExhausted: Error | null = null; // A5: typed pool-exhausted refusal
+    let tryTerminalError: Error | null = null; // A5: typed in-run terminal refusal
     const deltaFlood = { count: 0, disclosed: false }; // W-C4 per-attempt delta budget
     // QA-024: emit the belt-failure disclosure event at most once per attempt.
     let beltFailureDisclosed = false;
@@ -2673,8 +2674,8 @@ export class Orchestrator {
           telemetry,
         });
         if (verdict.kind === "terminal") {
-          poolExhausted = verdict.error;
-          errors.push(safeErrorMessage(poolExhausted));
+          tryTerminalError = verdict.error;
+          errors.push(safeErrorMessage(tryTerminalError));
           break;
         }
         if (verdict.kind === "break") break;
@@ -2690,12 +2691,10 @@ export class Orchestrator {
       live.release();
       signal?.removeEventListener("abort", onAbort);
     }
-    // A pool-exhausted terminal is rotation's verdict, not the transient
-    // machinery's, and a stopped run exhausted no retries: no
-    // `route.transient.exhausted` rides along with either.
+    // A typed terminal or Stop does not exhaust the transient retry budget.
     if (
       harnessErrored &&
-      !poolExhausted &&
+      !tryTerminalError &&
       !processingRefusal &&
       !rawLane.refusal &&
       !telemetry.requestRefusal &&
@@ -2897,10 +2896,10 @@ export class Orchestrator {
       // A5: the typed refusal survives NORMAL attempt finalization (no throw).
       ...(telemetry.requestRefusal
         ? { declaredFailure: requestRefusalFailure(telemetry.requestRefusal) }
-        : poolExhausted || processingRefusal || rawLane.refusal
+        : tryTerminalError || processingRefusal || rawLane.refusal
           ? {
               declaredFailure: declaredFailure(
-                processingRefusal ?? rawLane.refusal ?? poolExhausted,
+                processingRefusal ?? rawLane.refusal ?? tryTerminalError,
               ),
             }
           : {}),
@@ -6688,7 +6687,7 @@ export class Orchestrator {
       let harnessError: string | null = null;
       let streamBudgetDenied = false;
       let processingRefusal: DispatchRefusal | null = null;
-      let poolExhausted: Error | null = null; // A5: typed pool-exhausted refusal
+      let tryTerminalError: Error | null = null; // A5: typed in-run terminal refusal
       try {
         for (let nativeTry = 0; !input.signal?.aborted; nativeTry += 1) {
           // A3 per-try isolation (candidate-lane parity): a failed try's output,
@@ -6831,10 +6830,10 @@ export class Orchestrator {
             singleNativeTry: routed.quotaAdmission.recentTimeout,
           });
           if (verdict.kind === "terminal") {
-            poolExhausted = verdict.error;
+            tryTerminalError = verdict.error;
             harnessError = harnessError
-              ? `${harnessError}; ${safeErrorMessage(poolExhausted)}`
-              : safeErrorMessage(poolExhausted);
+              ? `${harnessError}; ${safeErrorMessage(tryTerminalError)}`
+              : safeErrorMessage(tryTerminalError);
             break;
           }
           if (verdict.kind === "break") break;
@@ -6859,7 +6858,7 @@ export class Orchestrator {
           preStreamFailureSource: "readonly-pre-stream",
         });
       }
-      if (harnessError && !poolExhausted && !processingRefusal && !telemetry.requestRefusal) {
+      if (harnessError && !tryTerminalError && !processingRefusal && !telemetry.requestRefusal) {
         emitTransientExhausted(
           (t, p) => log.emit(t, p),
           adapter.id,
@@ -6957,8 +6956,8 @@ export class Orchestrator {
             ? { finishFailed: true }
             : telemetry.requestRefusal
               ? { declaredFailure: requestRefusalFailure(telemetry.requestRefusal) }
-              : poolExhausted || processingRefusal
-                ? { declaredFailure: declaredFailure(processingRefusal ?? poolExhausted) }
+              : tryTerminalError || processingRefusal
+                ? { declaredFailure: declaredFailure(processingRefusal ?? tryTerminalError) }
                 : {}),
           ...continuity.terminalFacts(roFinish.resumable),
         });

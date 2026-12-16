@@ -8,6 +8,7 @@ import {
   RUN_START_CLIENT_REJECTED_KEYS,
 } from "@claudexor/schema";
 import { CLAUDE_CAPABILITY_PROFILE } from "../../harness-claude/src/capability-profile.js";
+import { CODEX_CAPABILITY_PROFILE } from "../../harness-codex/src/capability-profile.js";
 
 const mocks = vi.hoisted(() => ({
   ensureDaemon: vi.fn(),
@@ -300,5 +301,20 @@ describe("agent-capabilities advertises the exact translated values", () => {
     expect(rows["codex"]?.promptCacheTtls).toEqual([]);
     expect(catalog.runControlKeys).toContain("promptCacheTtl");
     expect(RUN_START_CLIENT_REJECTED_KEYS).not.toContain("promptCacheTtl");
+  });
+
+  it("projects Codex's exact mode and both controls required to request it", async () => {
+    mocks.statusAll.mockResolvedValue([
+      status("codex", CODEX_CAPABILITY_PROFILE),
+      status("claude", CLAUDE_CAPABILITY_PROFILE),
+    ]);
+    const { buildAgentCapabilityCatalog } = await import("./capabilities.js");
+    const catalog = await buildAgentCapabilityCatalog();
+    const rows = Object.fromEntries(catalog.harnesses.map((row) => [row.id, row]));
+    expect(rows["codex"]?.reasoningModes).toEqual(["persistent"]);
+    expect(rows["claude"]?.reasoningModes).toEqual([]);
+    expect(catalog.runControlKeys).toEqual(
+      expect.arrayContaining(["reasoningMode", "strictModel"]),
+    );
   });
 });

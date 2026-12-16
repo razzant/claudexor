@@ -403,15 +403,17 @@ export function harnessInactivityTimeoutMs(cfg: ResolvedConfigLike): number | nu
  * A lane watchdog's legitimate silence: a question awaiting its answer, or the
  * loop's own wait for a full journal (`pacedByAppends` marks it on `pacing`),
  * which is the engine's pace, not the harness's (#704). Either ends with a
- * fresh window; a harness that stays silent after it still times out.
+ * fresh window; a harness that stays silent after it still times out. A typed
+ * native wait only defers the current window by its proven pause.
  */
 export function laneSuspension(
   pacing: AppendPacing,
   interaction?: Pick<InteractionChannel, "pendingCount" | "suspensionVersion">,
-): { isSuspended: () => boolean; suspensionVersion: () => number } {
+) {
   return {
-    isSuspended: () => pacing.waiting || (interaction?.pendingCount?.() ?? 0) > 0,
-    suspensionVersion: () => pacing.version + (interaction?.suspensionVersion?.() ?? 0),
+    isSuspended: (): boolean => pacing.waiting || (interaction?.pendingCount?.() ?? 0) > 0,
+    suspensionVersion: (): number => pacing.version + (interaction?.suspensionVersion?.() ?? 0),
+    nativeWaitOf: (event: HarnessEvent) => event.native_wait,
   };
 }
 

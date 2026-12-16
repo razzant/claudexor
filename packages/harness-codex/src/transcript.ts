@@ -23,20 +23,26 @@ const TASK_STARTED = "task_started";
 const TASK_COMPLETE = "task_complete";
 
 type CodexQuota = NonNullable<HarnessEvent["quota"]>;
-/** A `turn_context`: its model (null when absent or unreadable) and its turn id. */
-type TurnModel = { model: string | null; turn: unknown };
+/** A `turn_context`: its model and effort (null when absent or unreadable) and its turn id. */
+type TurnModel = { model: string | null; effort: string | null; turn: unknown };
 /** A marker line that might be a `turn_context` but cannot be read: any turn's, model unknown. */
-const UNREADABLE: TurnModel = { model: null, turn: null };
+const UNREADABLE: TurnModel = { model: null, effort: null, turn: null };
+/** Bounded read-ahead for goal continuations. An evicted observation is unknown. */
+const RETAINED_TURNS = 16;
 type RolloutFacts = {
   model: TurnModel | null;
   turnModel: string | null;
+  turnEffort: string | null;
   latest: CodexQuota | null;
+  /** Latest readable `turn_context` per named turn, in file order. */
+  turnFacts: Map<unknown, TurnModel>;
 };
 
 /**
  * Where a run's rollout reading left off: the located file, its identity, the
  * byte offset just past the last complete line consumed, and the facts of
- * those lines. One cursor per run; the model and the quota share its pass.
+ * those lines. One cursor per run; the model and the quota share its pass, and
+ * a turn change keeps its offset: what was read stays read.
  */
 export interface CodexRolloutCursor {
   home: string | null;
@@ -51,7 +57,14 @@ export interface CodexRolloutCursor {
   model: TurnModel | null;
   /** `turnId`'s model from its own latest record; null until seen or after an unreadable one. */
   turnModel: string | null;
+  /** The same record's `effort`, read like `turnModel`; null when absent. */
+  turnEffort: string | null;
   latest: CodexQuota | null;
+  /** The latest readable `turn_context` per named turn, in file order, newest
+   * RETAINED_TURNS only: a turn switch answers from a record already consumed
+   * (read ahead of the turn's notification) instead of re-reading the rollout.
+   * An unreadable record could be any turn's and invalidates them all. */
+  turnFacts: Map<unknown, TurnModel>;
 }
 
 export function codexRolloutCursor(): CodexRolloutCursor {
@@ -65,7 +78,9 @@ export function codexRolloutCursor(): CodexRolloutCursor {
     turnId: null,
     model: null,
     turnModel: null,
+    turnEffort: null,
     latest: null,
+    turnFacts: new Map(),
   };
 }
 
@@ -95,9 +110,26 @@ export function codexTranscriptModel(
   cursor: CodexRolloutCursor = codexRolloutCursor(),
   turnId?: string,
 ): string | null {
+  return codexRolloutFacts(codexHome, threadId, cursor, turnId)?.model ?? null;
+}
+
+/**
+ * One incremental pass for a decorated event: the model read as above, the named
+ * turn's own `turn_context.effort` (null without `turnId`, until that record names
+ * one, or after an unreadable one) and the latest quota below. Null when the
+ * rollout is absent or unreadable.
+ */
+export function codexRolloutFacts(
+  codexHome: string | null | undefined,
+  threadId: string | undefined,
+  cursor: CodexRolloutCursor,
+  turnId?: string,
+): { model: string | null; effort: string | null; quota: CodexQuota | null } | null {
   const facts = readRolloutFacts(codexHome, threadId, cursor, turnId);
   if (!facts) return null;
-  return turnId === undefined ? (facts.model?.model ?? null) : facts.turnModel;
+  return turnId === undefined
+    ? { model: facts.model?.model ?? null, effort: null, quota: facts.latest }
+    : { model: facts.turnModel, effort: facts.turnEffort, quota: facts.latest };
 }
 
 /**
@@ -116,13 +148,20 @@ export function codexTranscriptRateLimits(
   threadId: string | undefined,
   cursor: CodexRolloutCursor = codexRolloutCursor(),
 ): CodexQuota | null {
-  return readRolloutFacts(codexHome, threadId, cursor)?.latest ?? null;
+  return codexRolloutFacts(codexHome, threadId, cursor)?.quota ?? null;
 }
 
 /**
  * Advance the cursor over the appended bytes; null when the rollout is absent
- * or unreadable. A newly named turn restarts the cursor, since what it kept
- * was another turn's; the decoration names its turn before its first read.
+ * or unreadable. Another home or thread restarts the cursor. A newly named
+ * turn rebinds its per-turn facts WITHOUT re-reading: the offset, the file
+ * identity, the last model of any turn and the quota belong to the rollout,
+ * not to one turn, and survive the change. The new turn's own `turn_context`
+ * may already have been consumed ahead of its notification (a goal
+ * continuation recorded before the reader learns of it); the per-turn
+ * retention answers from that, and without it the turn's facts wait for its
+ * own record in the bytes still to come. The decoration names its turn before
+ * its first read.
  */
 function readRolloutFacts(
   codexHome: string | null | undefined,
@@ -136,12 +175,13 @@ function readRolloutFacts(
   // Callers always resolve the run's CODEX_HOME; absent means unobserved.
   const home = codexHome && codexHome.trim() ? codexHome : null;
   if (!home) return null;
-  if (
-    cursor.home !== home ||
-    cursor.threadId !== threadId ||
-    (turnId !== undefined && cursor.turnId !== turnId)
-  ) {
+  if (cursor.home !== home || cursor.threadId !== threadId) {
     Object.assign(cursor, codexRolloutCursor(), { home, threadId, turnId: turnId ?? null });
+  } else if (turnId !== undefined && cursor.turnId !== turnId) {
+    const retained = cursor.turnFacts.get(turnId);
+    cursor.turnId = turnId;
+    cursor.turnModel = retained?.model ?? null;
+    cursor.turnEffort = retained?.effort ?? null;
   }
   cursor.rollout ??= findCodexRollout(home, threadId);
   if (!cursor.rollout) return null;
@@ -153,15 +193,17 @@ function readRolloutFacts(
         offset: 0,
         model: null,
         turnModel: null,
+        turnEffort: null,
         latest: null,
+        turnFacts: new Map(),
       });
     }
-    const { turnId: turn, model, turnModel, latest } = cursor;
+    const { turnId: turn, model, turnModel, turnEffort, latest, turnFacts } = cursor;
     const facts = fold(
       file,
       cursor.offset,
       [TURN_CONTEXT, RATE_LIMITS],
-      { model, turnModel, latest },
+      { model, turnModel, turnEffort, latest, turnFacts },
       (state, line) => reduceFacts(state, line, turn),
     );
     Object.assign(cursor, { offset: facts.consumed }, facts.committed);
@@ -170,28 +212,44 @@ function readRolloutFacts(
 }
 
 function reduceFacts(facts: RolloutFacts, line: MarkedLine, turn: string | null): RolloutFacts {
-  let { model, turnModel, latest } = facts;
+  let { model, turnModel, turnEffort, latest, turnFacts } = facts;
   const context = line.markers.has(TURN_CONTEXT) ? turnContextOf(line.record) : null;
   if (context) {
     model = context;
     // The started turn's own record keeps speaking through later turns of the
     // run; an unreadable record could be that turn's and leaves it unknown.
     if (turn !== null && (context === UNREADABLE || context.turn === turn))
-      turnModel = context.model;
+      ({ model: turnModel, effort: turnEffort } = context);
+    // Retention for a later turn switch, copy-on-write so a tail line's
+    // transient effect never enters the committed state.
+    if (context === UNREADABLE) {
+      // It could be ANY named turn's record: every earlier per-turn fact it
+      // might invalidate is dropped, exactly as a whole-file re-read would.
+      if (turnFacts.size > 0) turnFacts = new Map();
+    } else if (typeof context.turn === "string" && context.turn) {
+      turnFacts = new Map(turnFacts);
+      turnFacts.delete(context.turn); // a later record moves its turn to the newest end
+      if (turnFacts.size >= RETAINED_TURNS) turnFacts.delete(turnFacts.keys().next().value); // the oldest named turn
+      turnFacts.set(context.turn, context); // that turn's LATEST record wins
+    }
   }
   if (line.markers.has(RATE_LIMITS) && line.record !== undefined)
     latest = rateLimitsFromRecord(line.record) ?? latest;
-  return { model, turnModel, latest };
+  return { model, turnModel, turnEffort, latest, turnFacts };
 }
 
 /** The turn a `turn_context` names; null for another record type (the earlier turn still speaks). */
 function turnContextOf(record: unknown): TurnModel | null {
   if (record === undefined) return UNREADABLE;
-  const rec = record as { type?: unknown; payload?: { model?: unknown; turn_id?: unknown } } | null;
+  const rec = record as {
+    type?: unknown;
+    payload?: { model?: unknown; effort?: unknown; turn_id?: unknown };
+  } | null;
   if (rec?.type !== TURN_CONTEXT) return null;
-  const model = rec.payload?.model;
+  const { model, effort } = rec.payload ?? {};
   return {
     model: typeof model === "string" && model.trim() ? model : null,
+    effort: typeof effort === "string" && effort.trim() ? effort : null,
     turn: rec.payload?.turn_id,
   };
 }
@@ -254,6 +312,7 @@ function rateLimitsFromRecord(obj: unknown): CodexQuota | null {
  * last started turn; and its `started_at` (whole seconds) must not precede the
  * second this process was spawned (`notBeforeMs`). Best-effort exactly like the
  * quota reader: any miss, torn line, or ambiguity returns null, never throws.
+ * An exact-mode caller additionally requires that the completion name its proven turn id.
  * Disclosed residual: an earlier turn that failed within the SAME wall-clock
  * second as this spawn, when this run wrote no turn marker of its own, is
  * indistinguishable here.
@@ -262,6 +321,7 @@ export function codexTranscriptVendorFailure(
   codexHome: string | null | undefined,
   threadId: string | undefined,
   notBeforeMs: number,
+  turnId?: string,
 ): VendorFailureEvidence | null {
   if (!threadId) return null;
   // An explicit scoped home is REQUIRED (same rule as the readers above).
@@ -276,6 +336,7 @@ export function codexTranscriptVendorFailure(
   );
   const last = turns?.last;
   if (!turns || !last) return null;
+  if (turnId !== undefined && last["turn_id"] !== turnId) return null;
   if (
     turns.sawStarted &&
     (typeof turns.lastStartedTurn !== "string" || last["turn_id"] !== turns.lastStartedTurn)

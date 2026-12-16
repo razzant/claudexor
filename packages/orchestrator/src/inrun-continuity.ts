@@ -1,14 +1,8 @@
-/** Agent and Ask share one per-attempt continuation owner. Before progress,
- * existing fresh-retry/rotation rules apply. After progress, limits move the
- * session to another account (or a packet), as does a hop target's proven account
- * refusal before work of its own; transport resumes the same account bounded by
- * max_retries. Other typed refusals and the max-turns cap stop. Pins never rotate.
- *
- * Acted is sticky across every try (answer, activity, file change or diff): a
- * silent resumed try never reopens the fresh rung. The capsule, per-try receipts,
- * typed terminal cause and retained output preserve what happened. Hops are
- * bounded by triedProfiles; work never silently becomes a fresh prompt replay.
- * Full mechanism and carrier rationale: ARCHITECTURE "In-run continuation". */
+/** Agent and Ask share one per-attempt continuation owner. Once any try acts,
+ * a later try never replays the work order: quota hops to another account with
+ * the session or a packet; transport resumes on the same account under max_retries.
+ * A hop target's proven account-only refusal can hop again. Pins never rotate.
+ * See ARCHITECTURE "In-run continuation" for the carrier and evidence rules. */
 import { CONTINUITY_IDENTITY_MISMATCH_CODE, acceptedTryOutput } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
@@ -44,7 +38,11 @@ import { readSessionCapsule, writeSessionCapsule } from "./session-capsule.js";
 
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { discloseContinuedTry } from "./inrun-continuity-thread.js";
-import { finishResumableCause, type ContinuityTerminalFacts } from "./continuity-terminal.js";
+import {
+  finishResumableCause,
+  reasoningModeTerminal,
+  type ContinuityTerminalFacts,
+} from "./continuity-terminal.js";
 import { RetainedAttemptOutput } from "./inrun-retained-output.js";
 import { undeliveredInputs, type UncertainInput } from "./continuation-input.js";
 import {
@@ -273,6 +271,11 @@ export class InRunContinuity {
       return { kind: "break" };
     }
     if (facts.requestRefused || facts.telemetry.billingRefused) return this.breakWith("other");
+    const modeRefusal = reasoningModeTerminal(facts.runSpec, facts.telemetry.effortResolution);
+    if (modeRefusal) {
+      this.limit = null;
+      return { kind: "terminal", error: modeRefusal };
+    }
     // A known permission refusal is not repaired by replaying the same rights
     // or rotating accounts. Keep its answer and ordinary continuation evidence.
     if (this.permissionDenied) return this.breakWith("permission_denied");

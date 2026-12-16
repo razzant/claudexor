@@ -69,7 +69,7 @@
               "type": "null"
             }
           ],
-          "description": "Provider-reported effort only; null when unobserved, never copied from submission."
+          "description": "Effort a provider field or the native agent's own turn record reported; null when unobserved, never copied from submission."
         },
         "observedSource": {
           "anyOf": [
@@ -80,7 +80,7 @@
               "type": "null"
             }
           ],
-          "description": "Provider event/field that reported observed effort; null when unobserved."
+          "description": "Where observed effort was reported: a provider field (reasoning.effort) or a local agent turn record (codex.turn_context.effort); null when unobserved."
         },
         "reason": {
           "$ref": "#/definitions/EffortResolution/properties/requested/anyOf/0",

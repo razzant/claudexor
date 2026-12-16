@@ -40,6 +40,7 @@ import {
   UsageCostBasis,
 } from "./processing.js";
 import { PromptCacheTtl, PromptCacheTtlReceipt, PromptCacheTtlSupport } from "./prompt-cache.js";
+import { NativeWaitEventFields, ReasoningMode, ReasoningModeSupport } from "./reasoning-mode.js";
 import { AuthCapabilities } from "./platform-auth.js";
 import { InteractionRequest, LiveInputCapability } from "./harness-interaction.js";
 import {
@@ -361,6 +362,7 @@ export const HarnessCapabilityProfile = z
      */
     live_input: LiveInputCapability.default("none"),
     prompt_cache_ttls: PromptCacheTtlSupport,
+    reasoning_modes: ReasoningModeSupport,
   })
   .default({})
   .describe(
@@ -499,6 +501,7 @@ export const HarnessRunSpec = z
   .object({
     processing_preference: ProcessingPreference.optional(),
     prompt_cache_ttl: PromptCacheTtl.optional(),
+    reasoning_mode: ReasoningMode.optional(),
     processing: ProcessingReceipt.optional().describe(
       "Prepared native service choice for this exact attempt.",
     ),
@@ -733,7 +736,6 @@ export const HarnessEvent = z
     tool: ToolRef.optional().describe(
       "Typed tool info; set on tool_call and tool_result events, and on a status event with payload.code command_outcome_refined, where it names the earlier call (use_id) and carries its refined command_outcome.",
     ),
-    /** Set on `interaction_requested` events. */
     interaction: InteractionRequest.optional().describe("Set on interaction_requested events."),
     patch_envelope: RawGitPatchEnvelope.optional().describe(
       "Typed hash-bound patch produced by a git-patch-envelope harness.",
@@ -742,6 +744,7 @@ export const HarnessEvent = z
       "Typed refusal code for a rejected raw patch contract.",
     ),
     ...NativeContextWindowFields,
+    ...NativeWaitEventFields,
     raw_context: RawContextReceipt.optional().describe(
       "Set on the status event that discloses, just before the POST, how a raw-api request was sized (#147).",
     ),
@@ -764,7 +767,6 @@ export const HarnessEvent = z
         input_token_usage: InputTokenUsage.optional(),
         cost_usd: z.number().nonnegative().optional().describe("Cost in USD."),
         cost_basis: UsageCostBasis.optional(),
-        /** True when cost_usd is derived from token pricing (not natively reported). */
         estimated: z
           .boolean()
           .optional()
@@ -779,9 +781,7 @@ export const HarnessEvent = z
     credential_source: AuthSourceKind.optional().describe(
       "Concrete credential source selected before spawn; exact native subscription requires native_session, never an OAuth token or API key.",
     ),
-    /** Credential profile the attempt runs under (INV-135); stamped by the
-     * adapter alongside credential_route so quota/api_retry records stay
-     * independently attributable to the profile. Absent = engine default. */
+    /** INV-135: stamped beside credential_route, so quota/api_retry records stay attributable. */
     credential_profile_id: Id.optional().describe(
       "Credential profile the attempt runs under; absent = engine-default credentials (INV-135 attribution).",
     ),

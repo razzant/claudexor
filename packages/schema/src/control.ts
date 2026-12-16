@@ -61,6 +61,7 @@ import { RunContinuityReceipt, RunResumable } from "./run-continuity.js";
 import { ContinueCarrierPreference, ControlRetainedEnvelope } from "./run-continuation.js";
 import { ProcessingPreference } from "./processing.js";
 import { PromptCacheTtl } from "./prompt-cache.js";
+import { ReasoningMode } from "./reasoning-mode.js";
 import { TaskGroupId, TaskGroupReceipt } from "./task-group.js";
 export { RunExecution } from "./control-run-execution.js";
 export { ControlTimelineEvent } from "./control-timeline.js";
@@ -143,6 +144,7 @@ export const ControlRunStartRequest = z
     effort: EffortHint.optional().describe("Requested reasoning effort."),
     processingPreference: ProcessingPreference.optional(),
     promptCacheTtl: PromptCacheTtl.optional(),
+    reasoningMode: ReasoningMode.optional(),
     /** Harness-scoped effort map (harness id → effort). Specific beats general:
      * an entry here wins over the scalar `effort` and the per-harness settings
      * default, analogous to `models`. Exact Retry replays the frozen
@@ -264,7 +266,7 @@ export const ControlRunStartRequest = z
       "Server-owned Exact Retry lineage; direct POST /runs rejects it.",
     ),
     continueFrom: Id.optional().describe(
-      "Continue a terminal predecessor run owned by this daemon; one accepted successor per predecessor. Omitted mode, scope, execution, harness, model, strictModel and promptCacheTtl come from the predecessor; prompt is the continuation text and may be empty. An explicit strictModel:false opts out of the predecessor's strict routing.",
+      "Continue a terminal predecessor run owned by this daemon; one accepted successor per predecessor. Omitted mode, scope, execution, harness, model, strictModel and promptCacheTtl come from the predecessor; reasoningMode is never inherited and must be restated; prompt is the continuation text and may be empty. An explicit strictModel:false opts out of the predecessor's strict routing.",
     ),
     continueCarrier: ContinueCarrierPreference.optional().describe(
       "Carrier preference for continueFrom; omitted = auto.",

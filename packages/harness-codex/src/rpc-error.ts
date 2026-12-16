@@ -12,6 +12,14 @@ export class CodexRpcError extends Error {
   }
 }
 
+/** A reply whose JSON-RPC `result` is not an object: answered, yet unusable. */
+export class CodexMalformedReply extends Error {
+  constructor() {
+    super("Codex app-server returned a malformed JSON-RPC result");
+    this.name = "CodexMalformedReply";
+  }
+}
+
 export function parseCodexRpcError(value: unknown): CodexRpcError {
   const error = object(value);
   return new CodexRpcError(

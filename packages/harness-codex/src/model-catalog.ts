@@ -10,7 +10,7 @@ import { CLAUDEXOR_VERSION, measureModelPreparation, measureWork } from "@claude
 import type { CodexModelAuth } from "./model-auth.js";
 import { CodexModelError, providerProblem, record, text } from "./responses.js";
 import { codexProcessingCapability } from "./processing.js";
-import { codexModelEfforts } from "./model-effort.js";
+import { codexModelEfforts, codexNativeOnlyEffort } from "./model-effort.js";
 import type { CodexCatalogClientVersion } from "./http-client-version.js";
 import { codexProfileLoginIdentity } from "./profile-login-identity.js";
 
@@ -156,8 +156,9 @@ export function parseCodexModelCatalog(value: unknown): ModelCatalogEntry[] {
       inputModalities: declaredInputModalities(entry.input_modalities),
       ...projectedEfforts,
       reasoningEffortsVerified,
-      defaultReasoningEffort:
-        entry.default_reasoning_level === "ultra" ? null : text(entry.default_reasoning_level),
+      defaultReasoningEffort: codexNativeOnlyEffort(entry.default_reasoning_level)
+        ? null
+        : text(entry.default_reasoning_level),
       supportedOptions: [
         "toolChoice",
         "cacheKey",

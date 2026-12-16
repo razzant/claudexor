@@ -133,6 +133,8 @@ export const ControlThreadTurnRequest = ControlRunStartRequest.omit({
   planRef: true,
   continueFrom: true,
   continueCarrier: true,
+  // The exact reasoning mode is a POST /v2/runs control only; a turn refuses it.
+  reasoningMode: true,
 })
   .extend({
     mode: ModeKind.optional().describe(

@@ -8,15 +8,38 @@
  */
 import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
+import { EffortPreferenceRejectedError } from "@claudexor/core";
 import { readRunEvents } from "@claudexor/event-log";
 import {
   engineClockAbortReason,
+  type EffortResolution,
+  type HarnessRunSpec,
   type PoolAttemptFailure,
   type ResumableCause,
   type RunResumable,
   type WorkState,
 } from "@claudexor/schema";
 import { runExecutionFacts } from "@claudexor/workspace";
+
+/** A stream receipt can refuse a mode before the task was sent. This is a
+ * terminal request fact, not an unavailable account or a spent retry budget. */
+export function reasoningModeTerminal(
+  spec: Pick<HarnessRunSpec, "reasoning_mode">,
+  effort: EffortResolution | undefined,
+): Error | null {
+  if (!spec.reasoning_mode || effort?.resolution !== "rejected") return null;
+  return Object.assign(
+    new EffortPreferenceRejectedError(
+      `The requested reasoning mode ${spec.reasoning_mode} could not be confirmed; no further try was started`,
+    ),
+    {
+      category: "config_error",
+      nextActions: [
+        "Check that the exact model and serving account support the requested mode before trying again",
+      ],
+    },
+  );
+}
 
 export interface ContinuityTerminalFacts {
   /** Every failed try of the attempt with its own account (diagnostic). */

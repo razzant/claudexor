@@ -9,6 +9,7 @@ import type {
   ProcessingPreference,
   PromptCacheTtl,
   ProtectedPathApproval,
+  ReasoningMode,
   RoutingGoal,
   TestCommandInvocation,
 } from "@claudexor/schema";
@@ -54,6 +55,7 @@ interface TaskContractBuildInput {
   efforts?: Record<string, EffortHint>;
   processingPreference?: ProcessingPreference;
   promptCacheTtl?: PromptCacheTtl;
+  reasoningMode?: ReasoningMode;
   strictModel?: boolean;
 }
 
@@ -217,6 +219,7 @@ export function buildTaskContract(
     routing_efforts: input.efforts ?? {},
     processing_preference: input.processingPreference,
     prompt_cache_ttl: input.promptCacheTtl,
+    reasoning_mode: input.reasoningMode,
     ...(input.strictModel === true ? { strict_model: true } : {}),
   });
 }

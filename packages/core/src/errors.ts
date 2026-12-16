@@ -65,6 +65,11 @@ export class EffortPreferenceRejectedError extends ClaudexorError {
   readonly code = "effort_preference_rejected";
   readonly retryable = false;
 }
+/** An exact reasoning mode its strict route's adapter does not declare: the
+ * request's own configuration, refused before any lease or attempt. */
+export class ReasoningModeUnsupportedError extends EffortPreferenceRejectedError {
+  readonly category = "config_error";
+}
 export class ContextOverflowError extends ClaudexorError {}
 
 /** An explicitly configured mandatory file is missing, unreadable or out of
