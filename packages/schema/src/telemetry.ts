@@ -11,6 +11,7 @@ import {
   AuthPreference,
   SchemaVersion,
 } from "./primitives.js";
+import { CreditAdmissionRecord } from "./account-credits.js";
 import { OutputSchemaDialect } from "./output-schema-dialect.js";
 import { DeepScanSynthesis } from "./deep-scan.js";
 import { ReportedCommandOutcomes } from "./tool-ref.js";
@@ -280,6 +281,12 @@ export const AttemptTelemetryRecord = z
     ),
     attempt_id: Id.describe("Attempt id."),
     harness_id: Id.describe("Harness that ran the attempt."),
+    credit_admissions: z
+      .array(CreditAdmissionRecord)
+      .optional()
+      .describe(
+        "Credit admissions of this attempt in admission order, including on errors and rotations; absent when the attempt had none.",
+      ),
     fallback_from_harness: Id.nullable()
       .optional()
       .describe(

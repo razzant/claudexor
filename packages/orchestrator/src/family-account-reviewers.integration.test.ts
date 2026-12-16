@@ -11,6 +11,7 @@ import {
   HarnessManifest,
   isModelFamilySelector,
   type HarnessModel,
+  type HarnessRunSpec,
   type QuotaSnapshot,
 } from "@claudexor/schema";
 import { Orchestrator } from "./orchestrator.js";
@@ -160,6 +161,7 @@ function reviewer(
     id?: string;
     family?: string;
     live?: boolean;
+    beforeNativeSend?: (spec: HarnessRunSpec) => void;
     /** Accounts whose own readiness probe reports them signed out. */
     signedOut?: readonly string[];
   } = {},
@@ -243,6 +245,7 @@ function reviewer(
       };
     },
     async *run(spec) {
+      opts.beforeNativeSend?.(spec);
       sent.push({
         profile: spec.credential_profile?.profile_id ?? null,
         native: spec.processing?.submittedNative ?? spec.model_hint ?? null,
@@ -280,12 +283,27 @@ async function review(args: {
   auto?: { runEffort: string };
   /** The seat's accounts answer a live catalog read (`models()`). */
   live?: boolean;
+  headroomThreshold?: number;
+  beforeNativeSend?: (spec: HarnessRunSpec) => void;
 }) {
   const root = repo(
     args.paidFallback ?? "when_unavailable",
-    args.auto ? { carrier: { default_model: args.model } } : undefined,
+    args.auto || args.headroomThreshold !== undefined
+      ? {
+          carrier: {
+            ...(args.auto ? { default_model: args.model } : {}),
+            ...(args.headroomThreshold !== undefined
+              ? { profile_policy: { headroom_threshold: args.headroomThreshold } }
+              : {}),
+          },
+        }
+      : undefined,
   );
-  const seat = reviewer({ unreadOnce: args.unreadOnce, live: Boolean(args.auto || args.live) });
+  const seat = reviewer({
+    unreadOnce: args.unreadOnce,
+    live: Boolean(args.auto || args.live),
+    beforeNativeSend: args.beforeNativeSend,
+  });
   const other = reviewer({ id: "other", family: "openai" });
   const preflight: string[] = [];
   const authorRuns = { count: 0 };
@@ -361,6 +379,42 @@ async function review(args: {
 }
 
 describe("a family reviewer seat is judged by the member its account resolves", () => {
+  it.each([0.85, 0.17])(
+    "a late internal reviewer native write keeps the saved reserve at %s",
+    async (used) => {
+      const snapshot = cooled("a", ["grok-4.7-high"]);
+      const window = snapshot.constraints[0]!;
+      window.cooldown_until = null;
+      window.used_ratio = 0.7;
+      let nativeBoundaries = 0;
+      let hasCreditHook = false;
+      const run = await review({
+        model: "family/grok-4.7",
+        effort: "high",
+        pin: "a",
+        headroomThreshold: 0.8,
+        snapshots: () => [snapshot],
+        beforeNativeSend(spec) {
+          nativeBoundaries++;
+          hasCreditHook = Boolean(spec.extra["beforeAccountCreditSend"]);
+          const assertQuota = spec.extra["assertNativeSendQuota"] as (
+            actual: HarnessRunSpec,
+            model: string,
+          ) => void;
+          // Quota changes after the seat's own asynchronous admission and budget callback.
+          window.used_ratio = used;
+          assertQuota(spec, "grok-4.7-high");
+        },
+      });
+      expect(run.authorSends()).toBe(1);
+      expect(nativeBoundaries).toBe(1);
+      expect(hasCreditHook).toBe(false);
+      expect(run.sent).toHaveLength(used > 0.8 ? 0 : 1);
+      if (used > 0.8)
+        expect(run.reviewerErrors().join("\n")).toContain("the saved quota reserve was reached");
+    },
+  );
+
   it("heterogeneous lists: a's spent High moves the unpinned seat to b's Medium before any send", async () => {
     const run = await review({
       model: "family/grok-4.7",

@@ -601,8 +601,8 @@ claudexor secrets set claude_oauth:work --from-env TOKEN_VAR
 claudexor agent "fix the parser" --profile work   # explicit per-run pin always wins
 ```
 
-Accounts are **symmetric**: every row has the same **Enabled** toggle (the
-only routing control — there is NO user-settable "active" account) and the
+Accounts are **symmetric**: every row has the same **Enabled** toggle for pool
+membership (there is no user-settable "active" account) and the
 same **Remove** (removal deletes the binding and any Claudexor-owned state or
 managed secret, provably: a partial cleanup is a typed retryable error, never a
 silent half-delete; a vendor credential for the OS user may be left unchanged).
@@ -613,8 +613,8 @@ ties break deterministically. An unpinned chat thread is **sticky**: it stays on
 account it started with while that account is ready, and switches to a pool
 sibling only with a disclosed lane switch. An explicit pin (per-run
 `--profile`, or the composer's per-thread account chip) is STRICT — exactly
-that account or a typed refusal (`subscription_window_exhausted` with the
-reset time when its quota window is spent, or when it reached a saved
+that account or a typed refusal (`subscription_window_exhausted` when the
+quota window is spent and no credits are admitted, or when it reached a saved
 `headroom_threshold` below 100%; `quotaRefusal.basis` tells the two apart),
 never a silent rotation.
 `claudexor profiles` shows the informational **next-up** verdict — the first
@@ -626,9 +626,9 @@ budget or auth preference can still pick another account or route; a zero-paid
 Ask, for example, puts a vendor-verified account first
 ([routing order](docs/ARCHITECTURE.md#credential-profiles-inv-135-unified-account-model)).
 Among accounts with unknown quota, the one that last
-served the requested model is tried first, also after a daemon restart. When the pool is empty
-or exhausted, the typed API-key fallback may serve the run as an explicit,
-disclosed **route** — never a synthetic account row; key management stays in
+served the requested model is tried first, also after a daemon restart. An empty
+or exhausted pool never switches to an API key unless that route was explicitly
+requested. An API key is a disclosed **route**, never a synthetic account row; key management stays in
 Auth. The macOS Accounts surface renders these rows directly from ONE server
 projection — no client re-derives Enabled or next-up. When the harness exposes
 it, each row's secondary line shows the account's non-secret **email · plan**,
@@ -658,6 +658,39 @@ migration or lower its serving floor, and an engine below that floor is refused
 at startup; returning to one needs a complete pre-upgrade backup
 ([Upgrade backup and restore](docs/ARCHITECTURE.md#upgrade-backup-and-restore)).
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §5 for the complete contract.
+
+### Continue with purchased credits
+
+Codex text requests can continue after included usage runs out if you allow it
+for that sign-in and Claudexor has a fresh, positive balance for the same payer.
+A positive balance alone does not make credits available. Permission starts off.
+On macOS, open the account's **Resources** and choose
+**Allow credits…** under **After included usage**. For a standalone CLI, run:
+
+```bash
+claudexor account-credits list
+claudexor account-credits enable codex/work <payer-id>
+claudexor account-credits revoke codex/work <payer-id>
+```
+
+Use the exact `harness/profile` and payer ID shown by `list`. Enabling asks you
+to confirm the payer in a terminal. On the same engine, the CLI and macOS app
+share the permission, including for supported background requests; other clients
+need their own grant. When another suitable account still has included usage
+for the same model, Automatic uses that account before credits. Credits for
+the selected model come before a configured fallback. A pin can only use its
+chosen account and that account's grant. The quota display keeps measured usage.
+
+You can revoke permission in Resources or the CLI. This stops future admissions
+under that grant; an already started turn can still use credits. A confirmed
+change of payer turns the option off. Claudexor neither buys credits nor changes
+provider auto-reload. Several requests in a row can use credits. A spending
+limit above $0 for the run does not cap what the provider can charge. If the
+charge cannot be verified, a run with that limit fails budget verification even
+if its output is saved. Without a spending limit, an unreported charge still
+shows as unknown.
+For Claude Code, Resources links to [Claude usage settings](https://claude.ai/settings/usage)
+without enabling extra usage. See the [client contract](docs/INTEGRATIONS.md#account-credit-consent).
 
 ## Web, Budgets, And Gates
 

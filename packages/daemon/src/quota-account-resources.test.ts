@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
 import {
+  emptyResourceFacet,
   observedResourceFacet,
   type AccountResourceObservation,
   type QuotaSnapshot,
@@ -147,6 +148,44 @@ describe("API-key resource rows", () => {
 });
 
 describe("account resources inside quota owner", () => {
+  it.each(["payer_unconfirmed", "not_reported_for_confirmed_payer"])(
+    "does not carry named Codex financial values through a %s result",
+    (reason) => {
+      const source = "codex_app_server";
+      const start = mergeResources(undefined, {
+        target,
+        balances: observedResourceFacet([balance], source, at),
+        spending: observedResourceFacet([], source, at),
+        resets: observedResourceFacet([], source, at),
+      });
+      const nextTime = new Date(at.getTime() + 1000).toISOString();
+      const missing = {
+        ...emptyResourceFacet(),
+        source,
+        last_attempt_at: nextTime,
+        last_error: reason,
+      };
+      const incoming = { target, balances: missing, spending: missing, resets: missing };
+      const result = mergeResources(start, incoming);
+      expect(result).toMatchObject({ balances: missing, spending: missing, resets: missing });
+      const failed = mergeResources(start, {
+        target,
+        balances: { ...missing, last_error: "refresh_failed" },
+      });
+      expect(failed.balances).toMatchObject({
+        value: [balance],
+        freshness: "stale",
+        observed_at: at.toISOString(),
+      });
+      expect(
+        mergeResources(failed, {
+          ...incoming,
+          balances: { ...missing, last_attempt_at: at.toISOString() },
+        }).balances,
+      ).toEqual(failed.balances);
+    },
+  );
+
   it("ages facets independently and retains last-known balance after a 403 or sparse read", () => {
     const original = mergeResources(undefined, {
       target,

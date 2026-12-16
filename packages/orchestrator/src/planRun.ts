@@ -48,8 +48,6 @@ export interface PlanRunDeps {
     attempts: TelemetryAttempt[],
     finalAttemptId: string | null,
   ): void;
-  /** The tree the harness executes in (project vs. isolated thread worktree). */
-  execRootOf(input: RunInput): string;
   /** The solo planner prompt (native plan-mode template with the tagged Open
    * Questions block); council members draft with the same prompt. */
   planPrompt(goal: string): string;
@@ -74,6 +72,7 @@ export async function runCouncilPlan(
     ledger: BudgetLedger;
     adapters: RoutedAdapter[];
     roHome: { env: Record<string, string>; dispose: () => Promise<void> };
+    readmit: (primary: RoutedAdapter, alternatives: RoutedAdapter[]) => Promise<RoutedAdapter>;
     contextSection: string;
     laneRun: boolean;
     estimateUsdFloor: number;
@@ -164,16 +163,13 @@ export async function runCouncilPlan(
     const rejected = outcomes.find((outcome) => outcome.status === "rejected");
     if (rejected) throw rejected.reason;
   } catch (err) {
-    // QA-047 root cause 2: the success path keeps roHome alive so the merge
-    // REUSES the admitted context (draft authenticated there) instead of a
-    // fresh HOME whose cold native-status probe times out. Leak-safe here.
+    // QA-047: reuse the draft's admitted HOME for the merge; release it on error.
     await roHome.dispose();
     throw err;
   }
 
-  if (input.signal?.aborted) {
-    await roHome.dispose();
-    return cancelledResult(
+  const cancelled = () =>
+    cancelledResult(
       log,
       runId,
       taskId,
@@ -199,6 +195,9 @@ export async function runCouncilPlan(
       input.signal,
       store,
     );
+  if (input.signal?.aborted) {
+    await roHome.dispose();
+    return cancelled();
   }
 
   if (mergeInputs.length === 0) {
@@ -224,11 +223,10 @@ export async function runCouncilPlan(
   }
 
   // Prefer accepted drafts in admitted order, then the first eligible unverified lane.
-  const primary =
-    memberAdapters.find((a) => draftedIds.has(a.adapter.id)) ??
-    (memberAdapters.find((a) =>
-      mergeInputs.some((d) => d.harnessId === a.adapter.id),
-    ) as RoutedAdapter);
+  const mergeLanes = memberAdapters.filter((a) =>
+    mergeInputs.some((d) => d.harnessId === a.adapter.id),
+  );
+  const primary = mergeLanes.find((a) => draftedIds.has(a.adapter.id)) ?? mergeLanes[0]!;
   let mergeOutcome: PlannerAttemptOutcome;
   try {
     mergeOutcome = await deps.runPlannerAttempt({
@@ -241,13 +239,15 @@ export async function runCouncilPlan(
       paths,
       ledger,
       routed: primary,
+      readmit: () =>
+        args.readmit(
+          primary,
+          mergeLanes.filter((a) => a.supportsSynthesize),
+        ),
       attemptId: `p${String(memberCount + 1).padStart(2, "0")}`,
       laneRun: args.laneRun,
-      // QA-047 root cause 2: merge in the SAME admitted route context (not a
-      // fresh HOME whose cold native-status probe times out as an absent login).
       fallbackHome: roHome.env,
       promptBody: councilMergePrompt(input.prompt, mergeInputs),
-      // D31: the merge is a synthesis iteration on the primary.
       intent: "synthesize",
       reservationEstimateUsd: input.delegatedFromRunId ? args.estimateUsdFloor : undefined,
     });
@@ -262,6 +262,7 @@ export async function runCouncilPlan(
       harnessFallbackFrom: null,
     });
   planAttempts.push(plannerAttemptSummary(mergeOutcome));
+  if (input.signal?.aborted) return cancelled();
 
   const mergedBy = mergeOutcome.status === "success" ? primary.adapter.id : null;
   // QA-047 root cause 4: a member card carries its DRAFT error only — the

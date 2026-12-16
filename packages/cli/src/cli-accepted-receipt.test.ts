@@ -6,6 +6,7 @@
  * connection and the HTTP transport are faked.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { OPERATION_CATALOG } from "@claudexor/control-api";
 import { CONTROL_STORE_IDENTITY_HEADER } from "@claudexor/schema";
 
 const mocks = vi.hoisted(() => ({
@@ -36,6 +37,7 @@ const bound = { jobId: "job-r", runId: "run-r", runDir: "/fixture/run-r" };
 afterEach(() => {
   vi.restoreAllMocks();
   vi.resetModules();
+  vi.unstubAllEnvs();
   for (const mock of Object.values(mocks)) mock.mockReset();
 });
 
@@ -113,6 +115,7 @@ describe("CLI machine output after the daemon accepted a run", () => {
   it.each(CASES)(
     "$output keeps the accepted job and $name when the run detail body is cut off",
     async ({ output, flags, receipt }) => {
+      vi.stubEnv("CLAUDEXOR_DAEMON_OWNER", "standalone");
       const requests: string[] = [];
       let storeHeader: string | null = null;
       mocks.ensureDaemon.mockResolvedValue({
@@ -124,8 +127,17 @@ describe("CLI machine output after the daemon accepted a run", () => {
         async (_addr: unknown, path: string, init: RequestInit = {}) => {
           const method = init.method ?? "GET";
           requests.push(`${method} ${path}`);
+          if (method === "GET" && path === "/operations") {
+            return Response.json({
+              ...OPERATION_CATALOG,
+              operations: OPERATION_CATALOG.operations.filter(
+                (op) => op.path !== "/v2/account-credits",
+              ),
+            });
+          }
           if (method === "POST" && path === "/projects") return Response.json({});
           if (method === "POST" && path === "/runs") {
+            expect(JSON.parse(String(init.body))).not.toHaveProperty("creditApproval");
             storeHeader = new Headers(init.headers).get(CONTROL_STORE_IDENTITY_HEADER);
             return Response.json({ ...bound, ...receipt });
           }
@@ -167,8 +179,13 @@ describe("CLI machine output after the daemon accepted a run", () => {
       }
       expect(result).toMatchObject({ code: 1, stderr: "" });
       expect(storeHeader).toBe("1");
-      // One admission and one detail read: the envelope reuses facts already in hand.
-      expect(requests).toEqual(["POST /projects", "POST /runs", "GET /runs/run-r"]);
+      // After discovery, one admission and one detail read; no consent read on the older API.
+      expect(requests).toEqual([
+        "GET /operations",
+        "POST /projects",
+        "POST /runs",
+        "GET /runs/run-r",
+      ]);
     },
   );
 });

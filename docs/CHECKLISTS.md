@@ -428,6 +428,27 @@ pnpm test
   streaming cap cancellation and final settlement. A prospective paid-credit
   tariff is not an actual debit receipt; preserve proven ordinary inclusion
   without reclassifying premium or unknown amounts as free.
+- For native credit admission (INV-061/135), use a paired, isolated fixture
+  with synthetic accounts: prove ordinary alternatives win in Auto, a pin
+  never moves, and a supported text send can use credits only with current
+  consent and fresh evidence for that payer. Check two clients, revocation or
+  denial between selection and send, and payer A → B → A via unnamed login:
+  reject the old off revision even without a balance. Exercise interrupted
+  retirement, budget vetoes, and no grant inheritance on Exact Retry, drafts or
+  internal reviews. Check late reserve vetoes at native writes, including fresh
+  100% without a reset and late changes before review and continuity summary
+  sends. Preserve the ratio and strict quota shapes for denial below 100%,
+  including after restart, and prove unrelated accounts still work. Check that
+  newer bound depletion ages the last measured balance without creating a new
+  amount; replay preserves its stale status without authorizing credit. Cover
+  typed raw refusals, exact native model, dispatch counts and a permitted repair
+  round. For separate Council, Best-of and Deep Scan synthesis, exercise recovered
+  included usage and verify a refused synthesis leaves the prior inputs available.
+  Exercise CLI and macOS readback (including a CLI change reflected on Send), and
+  separate budget and admission from any debit. Check unchanged global YAML and
+  restart the previous strict engine on the same synthetic root after grant and
+  revoke; verify ordinary reads, the new receipt limit and lookup without resend.
+  Include provider-managed UI; synthetic sends do not prove provider billing.
 - Reviewers must inspect the complete Git-visible candidate and read file-backed
   evidence (`DIFF.patch`, user dialogue, decided tradeoffs, tests, gate receipt)
   from the sealed evidence directory. Do not divide the repository into tiny

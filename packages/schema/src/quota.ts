@@ -304,6 +304,10 @@ export const QuotaSnapshot = z
   .describe("All independently reported quota windows for one vendor-owned subject.");
 export type QuotaSnapshot = z.infer<typeof QuotaSnapshot>;
 
+/** In-process admission evidence only. It is not a measured quota window or
+ * part of the persisted/public QuotaSnapshot contract. */
+export type QuotaAdmissionSnapshot = QuotaSnapshot & { includedUsageDenied?: true };
+
 /** Stable vendor-window identity, independent of its measured value, reset,
  * label and observation time. Unknown applicability is not representable as
  * a global constraint: producers retain it as diagnostic evidence instead. */

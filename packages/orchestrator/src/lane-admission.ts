@@ -1,33 +1,323 @@
-import type { DiagnosticGeneration } from "@claudexor/core";
+import { HarnessUnavailableError, type DiagnosticGeneration } from "@claudexor/core";
+import {
+  allowsPaidRoute,
+  eligibleHarnesses,
+  type BudgetLedger,
+  type RouteAuthEvidence,
+  type RouterCandidate,
+} from "@claudexor/budget";
+import type { EventLog } from "@claudexor/event-log";
 import type {
   AuthSourceReadiness,
   CredentialProfile,
+  CredentialUnusableObservation,
+  CreditAdmission,
+  GlobalConfig,
   HarnessRunSpec,
+  PaidBudget,
   PaidFallback,
+  QuotaSnapshot,
 } from "@claudexor/schema";
-import type { AdmissionProfileProbes } from "./account-admission-probes.js";
+import { AdmissionProfileProbes } from "./account-admission-probes.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
+import { applicableCredentialUnusable } from "./account-evidence.js";
 import { pinnedNativeAdmission } from "./auth-route-classification.js";
+import { profileQuotaBlock } from "./credential-cooldown.js";
+import { pollerCredentialRejections } from "./credential-differential.js";
+import { profileHeadroomBreach } from "./credential-profile-rotation.js";
 import type { OrchestratorCredentials } from "./orchestrator-credentials.js";
+import { laneCostEvidence } from "./orchestrator-route-ranking.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
+import { prepareRoutedProcessing, quotaAdmissionModel } from "./processing-routing.js";
+import type { RunCreditReader } from "./run-credit-dispatch.js";
 
 /** Everything a lane's admission decides about the account it will spawn on. */
 export type LaneAccountSubject = Pick<
   RoutedAdapter,
-  "quotaAdmission" | "paidFallback" | "billingVerificationForProfile" | "assertCurrentAskReadiness"
+  | "quotaAdmission"
+  | "paidFallback"
+  | "billingVerificationForProfile"
+  | "assertCurrentAskReadiness"
+  | "readAccountCredits"
 >;
 
 export interface LaneAdmissionContext {
   input: RunInput;
   credentials: Pick<
     OrchestratorCredentials,
-    "selectedProfileBillingVerification" | "assertRecentAskDispatch" | "poolApiKeyRoute"
+    | "selectedProfileBillingVerification"
+    | "assertRecentAskDispatch"
+    | "poolApiKeyRoute"
+    | "preflightProfile"
   >;
   probes: AdmissionProfileProbes;
   diagnosticGeneration: DiagnosticGeneration;
   authSources: (harnessId: string) => readonly AuthSourceReadiness[];
   paidFallback: PaidFallback;
   migrationGate?: (harnessId: string) => { reason: string } | null;
+  readAccountCredits?: RunCreditReader;
+}
+
+/** A known native credit transport, even when this run may only use included quota. */
+export function canReadmitCreditLane(
+  routed: RoutedAdapter,
+  supported: readonly string[] | undefined,
+): boolean {
+  const { profile, route } = routed.quotaAdmission;
+  return Boolean(
+    route === "vendor_native" &&
+    profile?.credential_kind === "config_dir_login" &&
+    supported?.includes(routed.adapter.id),
+  );
+}
+
+/** Same account resolver at route planning and when taking a new lease for a
+ * named native lane. A second admission cannot switch credential kind, even
+ * if the formerly named pool disappeared or settings now request a key. */
+export async function selectLaneAccount(
+  ctx: LaneAdmissionContext,
+  routed: RoutedAdapter,
+  model: string | null,
+  ledger?: BudgetLedger,
+  log?: EventLog,
+  namedNativeOnly = false,
+): Promise<RoutedAdapter> {
+  const id = routed.adapter.id;
+  let credit: CreditAdmission | undefined;
+  const profile = await ctx.credentials.preflightProfile(
+    ctx.input,
+    id,
+    model,
+    log,
+    routed.authRouteEstimate,
+    ctx.diagnosticGeneration,
+    ctx.probes,
+    ledger,
+    undefined,
+    {
+      creditAdmission: ctx.readAccountCredits,
+      onCreditSelected: (selected) => {
+        credit = selected;
+      },
+    },
+  );
+  if (namedNativeOnly && profile?.credential_kind !== "config_dir_login")
+    throw new HarnessUnavailableError(`${id} no longer has an admissible named native account`);
+  return { ...routed, ...(await admitLaneAccount(ctx, routed, model, profile, credit)) };
+}
+
+type NativeCreditPolicy = {
+  input: RunInput;
+  credentials: OrchestratorCredentials;
+  ledger: BudgetLedger;
+  readConfig: () => GlobalConfig;
+  unusable: () => readonly CredentialUnusableObservation[];
+  migrationGate: LaneAdmissionContext["migrationGate"];
+  alternatives: readonly RoutedAdapter[];
+};
+
+type NativeLaneReadmission = {
+  creditPolicy: NativeCreditPolicy;
+  routed: RoutedAdapter;
+  log: EventLog;
+  paidBudget: PaidBudget;
+  snapshots: () => QuotaSnapshot[];
+  cwd: string;
+  envForProfile?: (profile: CredentialProfile | null) => Record<string, string>;
+};
+
+export class CreditLeasePolicyRefusal extends HarnessUnavailableError {
+  constructor(
+    id: string,
+    readonly ordinaryHarnesses: readonly string[],
+  ) {
+    super(
+      `${id} account credits are excluded by when_unavailable: ${ordinaryHarnesses.join(", ")} can use included service.`,
+    );
+  }
+}
+
+/** Use the already verified lanes and live local evidence; do not probe another provider. */
+function creditLeasePolicyRefusal(
+  args: NativeCreditPolicy,
+  accountCredit: CreditAdmission,
+): CreditLeasePolicyRefusal | undefined {
+  const { input, ledger, credentials } = args;
+  const config = args.readConfig();
+  const { harnessId } = accountCredit;
+  const paid = { harnessId, accountCredit };
+  const policy = {
+    paidFallback: config.routing.paid_fallback,
+    primaryHarness: input.primaryHarness,
+  };
+  // The credit reader and dispatch guard own the unconditional `never` refusal.
+  if (
+    policy.paidFallback !== "when_unavailable" ||
+    args.alternatives.length === 0 ||
+    allowsPaidRoute(paid, policy, true)
+  )
+    return undefined;
+  const quota = credentials.vendorQuotaObservations();
+  const unusable = args.unusable();
+  const pollerRefusals = pollerCredentialRejections(quota);
+  const now = Date.now();
+  const at = new Date(now);
+  const alternatives: RouterCandidate[] = args.alternatives.flatMap((lane) => {
+    const id = lane.adapter.id;
+    const settings = config.harnesses[id];
+    const { profile, route, profileVerification, credit } = lane.quotaAdmission;
+    if (
+      id === harnessId ||
+      credit ||
+      settings?.enabled === false ||
+      (!profile && settings?.native_credentials_enabled === false) ||
+      args.migrationGate?.(id)
+    )
+      return [];
+    const authRoute: RouteAuthEvidence | undefined = profile
+      ? { route, verification: profileVerification ?? "not_run" }
+      : lane.rankingAuthRoute;
+    const credentialRoute = route ?? authRoute?.route;
+    if (credentialRoute !== "vendor_native") return [];
+    const model = quotaAdmissionModel(lane);
+    const subjectId = profile?.profile_id ?? null;
+    if (
+      pollerRefusals.some(
+        (refusal) =>
+          refusal.harness_id === id &&
+          refusal.profile_id === subjectId &&
+          refusal.credential_route === credentialRoute,
+      )
+    )
+      return [];
+    if (
+      profile &&
+      (!config.credential_profiles.some(
+        (row) =>
+          row.enabled &&
+          row.harness_id === id &&
+          row.profile_id === subjectId &&
+          row.credential_kind === profile.credential_kind &&
+          row.isolation_locator === profile.isolation_locator &&
+          row.secret_ref === profile.secret_ref,
+      ) ||
+        applicableCredentialUnusable(profile, { quota, unusable, model, route: credentialRoute }))
+    )
+      return [];
+    const { headroom_threshold: threshold } = credentials.profilePolicy(input.repoRoot, id);
+    if (
+      profileQuotaBlock(quota.snapshots, id, subjectId, "local_session", model, at) ||
+      profileHeadroomBreach(
+        quota.snapshots.filter((snapshot) => snapshot.subject.credential_route === credentialRoute),
+        id,
+        subjectId,
+        threshold,
+        model,
+        "text",
+        now,
+      )
+    )
+      return [];
+    return [
+      {
+        harnessId: id,
+        available: true,
+        credentialRoute,
+        credentialSubjectId: subjectId,
+        quotaModel: model,
+        authRoute,
+        costEvidence: laneCostEvidence(lane, authRoute),
+      },
+    ];
+  });
+  const ordinary = eligibleHarnesses(alternatives, { ledger, now, paidFallback: "never" });
+  return ordinary.length
+    ? new CreditLeasePolicyRefusal(harnessId, [...new Set(ordinary.map((lane) => lane.harnessId))])
+    : undefined;
+}
+
+export type CreditPolicyCheck = (credit: CreditAdmission) => CreditLeasePolicyRefusal | undefined;
+
+/** Same live comparison before a new lease, a paid rotation and the actual send. */
+export function creditPolicyCheck(args: NativeCreditPolicy): CreditPolicyCheck {
+  return (credit) => creditLeasePolicyRefusal(args, credit);
+}
+
+/** Re-admit just the named account and its costs for a separately scheduled
+ * attempt. Harness capability was already admitted in the original route
+ * context; running another doctor here can itself send a billable generation.
+ */
+export async function readmitNamedNativeLane(args: NativeLaneReadmission): Promise<RoutedAdapter> {
+  const { routed, log, creditPolicy } = args;
+  const { input, ledger, credentials, migrationGate } = creditPolicy;
+  const config = creditPolicy.readConfig();
+  const id = routed.adapter.id;
+  const { model } = routed.quotaAdmission;
+  input.signal?.throwIfAborted();
+  const blocked = migrationGate?.(id);
+  if (blocked) throw new HarnessUnavailableError(blocked.reason);
+  if (config.harnesses[id]?.enabled === false)
+    throw new HarnessUnavailableError(`${id} is disabled in settings`);
+  ledger.replacePoolQuotaSnapshots(id, "vendor_native", args.snapshots());
+  const probes = new AdmissionProfileProbes();
+  const diagnosticGeneration = routed.diagnosticGeneration ?? "allowed";
+  // The shared account selector probes the pool itself. A strict pin returns
+  // its exact row there, so reuse its ordinary named readiness check first.
+  if (credentials.effectiveProfileId(input, id) !== null) {
+    const ready = await credentials.admitRouteRows({
+      input,
+      harnessId: id,
+      model,
+      defaultReady: false,
+      quota: credentials.vendorQuotaObservations(),
+      unusable: creditPolicy.unusable(),
+      probe: credentials.admissionProbe(input, routed.adapter, probes),
+    });
+    input.signal?.throwIfAborted();
+    if (!ready.admitted)
+      throw new HarnessUnavailableError(
+        `${id} credential profile is not ready: ${ready.pinVerdict}`,
+      );
+  }
+  const fresh = await selectLaneAccount(
+    {
+      input,
+      credentials,
+      probes,
+      diagnosticGeneration,
+      authSources: () => [], // the required named account cannot use default-store evidence
+      paidFallback: config.routing.paid_fallback,
+      readAccountCredits: routed.readAccountCredits,
+      migrationGate,
+    },
+    routed,
+    model,
+    ledger,
+    log,
+    true,
+  );
+  input.signal?.throwIfAborted();
+  ledger.replacePoolQuotaSnapshots(id, "vendor_native", args.snapshots());
+  const checkCreditPolicy = creditPolicyCheck(creditPolicy);
+  const credit = fresh.quotaAdmission.credit;
+  const refusal = credit && checkCreditPolicy(credit);
+  if (refusal) throw refusal;
+  const selection = routed.processingIntent
+    ? { ...input, processingIntent: { ...input.processingIntent, [id]: routed.processingIntent } }
+    : input;
+  const refused = await prepareRoutedProcessing(
+    [fresh],
+    selection,
+    args.cwd,
+    config,
+    args.paidBudget,
+    () => args.envForProfile?.(fresh.quotaAdmission.profile),
+    diagnosticGeneration,
+  );
+  input.signal?.throwIfAborted();
+  if (refused.length) throw refused[0]!.error;
+  if (fresh.readAccountCredits) fresh.checkCreditPolicy = checkCreditPolicy;
+  return fresh;
 }
 
 /**
@@ -45,6 +335,7 @@ export async function admitLaneAccount(
   routed: Pick<RoutedAdapter, "adapter" | "authRouteEstimate">,
   model: string | null,
   profile: CredentialProfile | null,
+  credit?: CreditAdmission,
 ): Promise<LaneAccountSubject> {
   const harnessId = routed.adapter.id;
   const route = profile
@@ -75,10 +366,12 @@ export async function admitLaneAccount(
       profile,
       route,
       profileVerification,
+      ...(credit ? { credit } : {}),
       ...pin,
       ...(recent ? { recentTimeout: true as const } : {}),
     },
     paidFallback: ctx.paidFallback,
+    readAccountCredits: ctx.readAccountCredits,
     billingVerificationForProfile: (actual: CredentialProfile) =>
       recent
         ? Promise.resolve("not_run" as const)

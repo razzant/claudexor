@@ -88,6 +88,9 @@ export interface AttemptTelemetry
     CommandTelemetry,
     routes.RouteControlsTelemetry {
   requestRefusal?: HarnessRequestRefusal;
+  creditAdmissions?: import("@claudexor/schema").CreditAdmissionRecord[];
+  creditContinuationStopped?: true;
+  lastCreditSessionId?: string;
   billingRefused?: true; // A vendor billing refusal ends this operation, not just this try.
   effortResolution?: EffortResolution;
   /** Last raw request-size receipt before dispatch (#147). */
@@ -614,6 +617,7 @@ export function attemptTelemetryRecord(
   const warnings = toolWarnings(t);
   return {
     programs: t.programs,
+    credit_admissions: t.creditAdmissions,
     usage_cost: attemptUsageCostSummary(t.usageCost),
     effort_resolution: t.effortResolution,
     request_refusal: t.requestRefusal,

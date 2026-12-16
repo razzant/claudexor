@@ -4,6 +4,7 @@ import { LiveInputRegistry } from "../live-input.js";
 import { QuotaRegistry } from "../quota-registry.js";
 import type { QuotaPacerStateStore } from "../quota-poll-pacer.js";
 import type { QuotaRefresher, QuotaVendorRefresher } from "../quota-poll-lanes.js";
+import type { CodexCreditBindingsOptions } from "../codex-credit-bindings.js";
 import type { QuotaSubjectUniverse } from "../quota-registry.js";
 import { BlobFiles } from "./blob-files.js";
 import { SqlCommandPruner } from "./command-prune.js";
@@ -27,6 +28,7 @@ export interface SqlDaemonServicesOptions {
   refreshers?: readonly (QuotaRefresher | QuotaVendorRefresher)[];
   subjects?: QuotaSubjectUniverse;
   pacerStore?: QuotaPacerStateStore;
+  codexCreditBindings?: Pick<CodexCreditBindingsOptions, "onBinding" | "currentPayer">;
   maintenance?: Omit<MaintenanceControllerOptions, "blobs">;
 }
 
@@ -67,8 +69,14 @@ export function createSqlDaemonServices(store: EngineStore, options: SqlDaemonSe
   obligations.registerHandler("purge_fs", purgeFiles.handler(options.purgeFiles));
   obligations.registerHandler("archive_fs", partitionFilesHandler(store));
   obligations.registerHandler("quarantine_fs", partitionFilesHandler(store));
+  // Store-scoped like the facts it owns: global recovery keeps both.
+  const accounts = createAccountEvidence(store, (line) => options.log?.(line));
   const quotaFor = (events: SqlEventLedger) =>
-    new QuotaRegistry(events, options.refreshers, store.now, options.subjects, options.pacerStore);
+    new QuotaRegistry(events, options.refreshers, store.now, options.subjects, options.pacerStore, {
+      ...options.codexCreditBindings,
+      log: options.log,
+      unusable: accounts.unusable,
+    });
   let quota: QuotaRegistry | null = null;
   const rebindGlobal = () => {
     const generation = projects.global();
@@ -85,8 +93,6 @@ export function createSqlDaemonServices(store: EngineStore, options: SqlDaemonSe
   const liveInputs = new LiveInputRegistry({
     pendingForRun: (runId) => interactions.pendingForRun(runId),
   });
-  // Store-scoped like the facts it owns: global recovery keeps both.
-  const accounts = createAccountEvidence(store, (line) => options.log?.(line));
   return {
     store,
     blobs,

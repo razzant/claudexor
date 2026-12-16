@@ -208,9 +208,7 @@ struct AccountsPopover: View {
             }
             .buttonStyle(.borderless)
             .help("All quota windows and provenance")
-            Button {
-                Task { _ = await model.refreshAccounts() }
-            } label: {
+            Button { model.refreshAccountsAndCredits() } label: {
                 if model.activeAccountsLoadState == .loading {
                     ProgressView().controlSize(.mini)
                 } else {
@@ -310,6 +308,7 @@ struct AccountsSurface: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            accountCreditReadNotice(model: model)
             accountsList
             ForEach(apiKeyRouteDisclosures, id: \.self) { harness in
                 Label(
@@ -336,6 +335,9 @@ struct AccountsSurface: View {
             if width > 0 { accountContentWidth = width }
         }
         .task { await model.ensureCredentialProfilesLoaded() }
+        .onChange(of: model.activeAccountCreditConnection, initial: true) { _, connection in
+            if let connection { Task { await model.refreshAccountCredits(connection) } }
+        }
         .onAppear {
             guard quotaSubscription == nil else { return }
             quotaSubscription = model.beginAccountsQuotaSubscription()

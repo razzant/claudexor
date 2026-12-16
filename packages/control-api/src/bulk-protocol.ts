@@ -26,6 +26,9 @@ export interface DetailRead {
   routeReceipt?: boolean | undefined;
   /** The reader sent `x-claudexor-failure-codes: 1`: post-6.6.4 codes as recorded. */
   failureCodes?: boolean | undefined;
+  /** The reader sent `x-claudexor-account-credits: 1`: each attempt also
+   * reports the credit admissions it actually selected. */
+  accountCredits?: boolean | undefined;
   pending: ControlPendingInteraction[];
   operator: ControlOperatorDecisionRecord | null;
   /** Each child's question attention, derived by pendingQuestionAttention. */

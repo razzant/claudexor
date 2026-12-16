@@ -2,6 +2,9 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
+  AccountCreditClient,
+  ControlAccountCreditsResponse,
+  ControlAccountCreditsUpdateRequest,
   ControlAccountResourcesResponse,
   ControlAccountRoutingEvidenceResponse,
   ControlQuotaFreshnessResponse,
@@ -114,6 +117,16 @@ export interface AccountRoutingEvidenceInclude {
   observations?: boolean;
 }
 
+export interface AccountCreditRouteServices {
+  accountCredits?: (input: {
+    client: string;
+    model?: string;
+  }) => Promise<ControlAccountCreditsResponse>;
+  updateAccountCredits?: (
+    input: ControlAccountCreditsUpdateRequest,
+  ) => Promise<ControlAccountCreditsResponse>;
+}
+
 /** Selectors a resources route hands its service beside the request body. */
 export interface ResourceRead {
   view?: "resources";
@@ -147,6 +160,34 @@ const readParameters = [
   QUOTA_SOURCES_HEADER,
 ];
 export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
+  {
+    method: "GET",
+    path: "/v2/account-credits",
+    mutability: "read_only",
+    requestSchema: null,
+    responseSchema: "ControlAccountCreditsResponse",
+    responseKind: "json",
+    parameters: [
+      queryParam({
+        name: "client",
+        required: true,
+        description:
+          "Consent namespace for this application: 1–64 lowercase letters, numbers, hyphens or underscores, beginning with a letter or number.",
+      }),
+      queryParam({
+        name: "model",
+        description: "Optional exact text model for credit eligibility.",
+      }),
+    ],
+  },
+  {
+    method: "PATCH",
+    path: "/v2/account-credits",
+    mutability: "mutating",
+    requestSchema: "ControlAccountCreditsUpdateRequest",
+    responseSchema: "ControlAccountCreditsResponse",
+    responseKind: "json",
+  },
   {
     method: "GET",
     path: "/v2/accounts/routing-evidence",
@@ -245,7 +286,8 @@ interface Context {
   services?: Pick<
     NonNullable<DaemonControlApiOptions["services"]>,
     "accountRoutingEvidence" | "quota" | "refreshQuota" | "createAccountReset" | "accountReset"
-  >;
+  > &
+    AccountCreditRouteServices;
   readBody: (req: IncomingMessage) => Promise<unknown>;
   json: (res: ServerResponse, status: number, body: unknown) => void;
   requestError: (res: ServerResponse, error: unknown) => void;
@@ -266,6 +308,23 @@ export async function handleAccountResourceRoute(
   res: ServerResponse,
 ): Promise<boolean> {
   try {
+    if (method === "GET" && path === "/account-credits") {
+      assertOnlyQueryParams(url, ["client", "model"]);
+      const client = AccountCreditClient.parse(singleQuery(url, "client"));
+      const model = singleQuery(url, "model");
+      if (model !== undefined && !model.trim())
+        throw new Error("Account-credit model must not be blank");
+      const payload = await required(ctx.services?.accountCredits)({ client, model });
+      ctx.json(res, 200, ControlAccountCreditsResponse.parse(payload));
+      return true;
+    }
+    if (method === "PATCH" && path === "/account-credits") {
+      assertOnlyQueryParams(url, []);
+      const input = ControlAccountCreditsUpdateRequest.parse(await ctx.readBody(req));
+      const payload = await required(ctx.services?.updateAccountCredits)(input);
+      ctx.json(res, 200, ControlAccountCreditsResponse.parse(payload));
+      return true;
+    }
     if (method === "GET" && path === "/accounts/routing-evidence") {
       assertOnlyQueryParams(url, [
         "includeCapabilities",

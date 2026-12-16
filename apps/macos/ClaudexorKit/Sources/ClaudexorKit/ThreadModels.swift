@@ -496,6 +496,7 @@ public struct ThreadTurnRequest: Codable, Sendable {
     public var authPreference: String?
     /// Per-turn reasoning-effort request (adapter-declared ladder); nil = harness default.
     public var effort: String?
+    public var creditApproval: CreditApproval?
 
     public init(prompt: String, mode: String? = nil, answersPlanRunId: String? = nil,
                 harnesses: [String]? = nil, n: Int? = nil,
@@ -508,7 +509,7 @@ public struct ThreadTurnRequest: Codable, Sendable {
                 access: String? = nil, web: String? = nil, browser: Bool? = nil, planRunId: String? = nil,
                 overridePlanReadiness: Bool? = nil, attachments: [ResourceAttachmentRef]? = nil,
                 tests: [TestCommandInvocation]? = nil, protectedPathApprovals: [ProtectedPathApproval]? = nil,
-                authPreference: String? = nil, effort: String? = nil) {
+                authPreference: String? = nil, effort: String? = nil, creditApproval: CreditApproval? = nil) {
         self.prompt = prompt
         self.mode = mode
         self.answersPlanRunId = answersPlanRunId
@@ -540,5 +541,6 @@ public struct ThreadTurnRequest: Codable, Sendable {
         self.protectedPathApprovals = protectedPathApprovals
         self.authPreference = authPreference
         self.effort = effort
+        self.creditApproval = creditApproval
     }
 }

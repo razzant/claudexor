@@ -13,6 +13,7 @@ import {
   ProviderFamily,
   RecordedAccessProfile,
 } from "./primitives.js";
+import { CreditApproval } from "./account-credits.js";
 import {
   ControllableSpendUsd,
   PaidBudget,
@@ -319,6 +320,11 @@ export const ControlRunStartRequest = z
       .describe(
         "Explicit per-run credential profile id; null FORCES the engine-default ladder past a thread-sticky profile; unknown/disabled ids refuse, never default.",
       ),
+    /** Consent revisions for this new request after eligible same-model subscriptions run out.
+     * Binds request identity; never inherited or defaulted. Omission forbids paid continuation. */
+    creditApproval: CreditApproval.optional().describe(
+      "Enabled account-credit consents (revisions) this request may continue on; omitted or absent means no paid continuation.",
+    ),
     /** Agent delegation belt toggle (D32). Agent-only: when true and the
      * routed harness declares `capability_profile.mcp_injection`, the engine
      * injects the scoped Claudexor delegation belt (ask/plan/isolated sub-run/

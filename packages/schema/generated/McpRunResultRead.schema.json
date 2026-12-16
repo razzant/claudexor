@@ -435,6 +435,44 @@
                 ],
                 "additionalProperties": false,
                 "description": "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit."
+              },
+              "creditAdmissions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "client": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+                    },
+                    "harnessId": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Harness family of the admitted account."
+                    },
+                    "profileId": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Credential profile that was admitted on credits."
+                    },
+                    "payerId": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "description": "Opaque identity of the confirmed subscriber and account pair; never an email."
+                    }
+                  },
+                  "required": [
+                    "client",
+                    "harnessId",
+                    "profileId",
+                    "payerId"
+                  ],
+                  "additionalProperties": false,
+                  "description": "One credit admission of an account; present only when the paid credit mode was actually selected."
+                },
+                "description": "Credit admissions of this attempt in admission order, including on errors and rotations; absent when the attempt had none."
               }
             },
             "required": [

@@ -10,6 +10,8 @@ import {
   type QuotaFreshness,
 } from "@claudexor/schema";
 import { QuotaRegistry } from "./quota-registry.js";
+import { codexCreditCoverageProblem } from "./codex-credit-admission.js";
+import type { QuotaRefreshResult } from "./quota-poll-lanes.js";
 import { quotaSnapshotRecords } from "./quota-registry-support.js";
 import { BlobFiles } from "./store/blob-files.js";
 import { SqlEventLedger } from "./store/event-store.js";
@@ -94,6 +96,272 @@ async function fixture() {
   const ledger = new SqlEventLedger(store, new BlobFiles(store), generation);
   return { store, generation, ledger };
 }
+
+const CODEX_PAYER = "a".repeat(64);
+const OTHER_PAYER = "b".repeat(64);
+const CODEX_TARGET = { harness: "codex", profile_id: "work" };
+
+function codexPoll(
+  usedRatio: number,
+  ordinaryUsageAllowed: boolean | null,
+  observedAt = new Date(time),
+): QuotaRefreshResult {
+  return {
+    snapshots: [
+      {
+        subject: {
+          harness: CODEX_TARGET.harness,
+          subject_id: CODEX_TARGET.profile_id,
+          credential_route: "vendor_native",
+          plan_label: null,
+        },
+        source: "codex_app_server",
+        observed_at: observedAt.toISOString(),
+        freshness: ordinaryUsageAllowed === null ? "unknown" : "fresh",
+        constraints: [
+          {
+            id: "codex:primary",
+            label: "Codex primary",
+            window_seconds: 18000,
+            used_ratio: usedRatio,
+            resets_at: at(120_000),
+            cooldown_until: null,
+            applies_to_request_kinds: ["text"],
+          },
+        ],
+      },
+    ],
+    resources: [
+      {
+        target: CODEX_TARGET,
+        balances: observedResourceFacet(
+          [
+            {
+              id: "codex:credits",
+              label: "Credits",
+              unit: "credits",
+              amount: "7.50",
+              currency: null,
+              decimal_places: null,
+              has_balance: true,
+              unlimited: false,
+            },
+          ],
+          "codex_app_server",
+          observedAt,
+        ),
+      },
+    ],
+    ...(ordinaryUsageAllowed !== null
+      ? {
+          codexCreditPayers: [
+            {
+              profileId: CODEX_TARGET.profile_id,
+              payerId: CODEX_PAYER,
+              observedAt: observedAt.toISOString(),
+              ordinaryUsageAllowed,
+            },
+          ],
+        }
+      : {}),
+  };
+}
+
+describe("native Codex quota evidence", () => {
+  it("keeps a confirmed 90% ordinary denial through SQL reopen, without reviving credit proof", async () => {
+    const first = await fixture();
+    let ordinaryUsageAllowed: boolean | null = false;
+    let currentPayer = CODEX_PAYER;
+    const refresh = vi.fn(async () => codexPoll(0.9, ordinaryUsageAllowed));
+    const bindings = { currentPayer: () => currentPayer };
+    const clock = () => new Date(time);
+    const before = new QuotaRegistry(
+      first.ledger,
+      [refresh],
+      clock,
+      undefined,
+      undefined,
+      bindings,
+    );
+    await before.refresh();
+    expect(before.readAdmission().snapshots[0]?.includedUsageDenied).toBe(true);
+    before.invalidateAccountResources(CODEX_TARGET);
+    expect(before.readAdmission().snapshots[0]?.includedUsageDenied).toBe(true);
+    await first.store.close();
+    // The measured reset elapses. It does not open independently denied usage.
+    time += 120_000;
+    const { ledger } = await fixture();
+    const replayed = new QuotaRegistry(ledger, [refresh], clock, undefined, undefined, bindings);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(replayed.readAdmission().snapshots[0]?.includedUsageDenied).toBe(true);
+    expect(replayed.codexCredits.facts(CODEX_TARGET.profile_id).payer).toBeUndefined();
+    expect(replayed.read().snapshots[0]?.constraints[0]?.used_ratio).toBe(0.9);
+    expect(replayed.read().snapshots[0]).not.toHaveProperty("includedUsageDenied");
+    expect(ControlQuotaResponse.safeParse(replayed.read()).success).toBe(true);
+
+    currentPayer = OTHER_PAYER;
+    expect(replayed.readAdmission().snapshots[0]?.includedUsageDenied).toBeUndefined();
+    currentPayer = CODEX_PAYER;
+    ordinaryUsageAllowed = null;
+    await replayed.refresh();
+    expect(replayed.readAdmission().snapshots[0]?.includedUsageDenied).toBe(true);
+    expect(
+      replayed.readAdmission(START + 300_001).snapshots[0]?.includedUsageDenied,
+    ).toBeUndefined();
+
+    ordinaryUsageAllowed = true;
+    time += 1;
+    await replayed.refresh();
+    // The original still-fresh denial must not revive after another restart.
+    const recovered = new QuotaRegistry(ledger, [], clock, undefined, undefined, bindings);
+    expect(recovered.readAdmission().snapshots[0]?.includedUsageDenied).toBeUndefined();
+    expect(recovered.codexCredits.facts(CODEX_TARGET.profile_id).payer).toBeUndefined();
+  });
+
+  it("keeps only the matching balance historical after depletion, a delayed poll and SQL reopen", async () => {
+    const { store, ledger, generation } = await fixture();
+    const sibling = { ...CODEX_TARGET, profile_id: "sibling" };
+    const poll = () => {
+      const batch = codexPoll(1, false);
+      const resource = batch.resources![0]!;
+      batch.resources = [
+        {
+          ...resource,
+          spending: observedResourceFacet([], "codex_app_server", new Date(time)),
+          resets: observedResourceFacet([], "codex_app_server", new Date(time)),
+          diagnostics: observedResourceFacet([], "codex_app_server", new Date(time)),
+        },
+        { ...resource, target: sibling },
+      ];
+      return batch;
+    };
+    let refresh = async () => poll();
+    const clock = () => new Date(time);
+    const bindingOptions = {
+      currentPayer: (id: string) => (id === sibling.profile_id ? OTHER_PAYER : CODEX_PAYER),
+    };
+    const registry = new QuotaRegistry(
+      ledger,
+      [() => refresh()],
+      clock,
+      undefined,
+      undefined,
+      bindingOptions,
+    );
+    const coverage = (owner = registry) => {
+      const { snapshots, resources, payer, now } = owner.codexCredits.facts(
+        CODEX_TARGET.profile_id,
+      );
+      return payer && codexCreditCoverageProblem(snapshots, resources, payer, null, now);
+    };
+    const depletion = (payer?: string, profileId = CODEX_TARGET.profile_id) =>
+      registry.ingest(
+        "codex",
+        {
+          type: "status",
+          session_id: "fixture-session",
+          ts: at(time - START),
+          credential_route: "vendor_native",
+          credential_profile_id: profileId,
+          payload: { codex_credits_depleted: true },
+        },
+        payer,
+      );
+
+    await registry.refresh();
+    expect(coverage()).toBeNull();
+    const readRow = (owner = registry) =>
+      owner.readResources().find((row) => row.target.profile_id === CODEX_TARGET.profile_id)!;
+    const readSibling = () =>
+      registry.readResources().find((row) => row.target.profile_id === sibling.profile_id);
+    const positive = readRow();
+    const untouchedSibling = readSibling();
+    const initialQuota = registry.read();
+    const initialSeq = currentGeneration(store, "global")!.nextSeq;
+    expect(positive.balances).toMatchObject({ freshness: "fresh", value: [{ amount: "7.50" }] });
+    depletion(CODEX_PAYER); // equally dated is not a newer observation
+    time += 10;
+    depletion(); // profile stamp is not proof of a payer
+    depletion(OTHER_PAYER);
+    depletion(CODEX_PAYER, "sibling");
+    expect(coverage()).toBeNull();
+    expect(readRow()).toEqual(positive);
+    expect(readSibling()).toEqual(untouchedSibling);
+    expect(currentGeneration(store, "global")!.nextSeq).toBe(initialSeq);
+
+    let finishPoll!: (result: QuotaRefreshResult) => void;
+    const olderPoll = poll();
+    refresh = () => new Promise((resolve) => (finishPoll = resolve));
+    const pending = registry.refreshWithCursor();
+    await vi.waitFor(() => expect(finishPoll).toBeTypeOf("function"));
+    time += 10;
+    depletion(CODEX_PAYER);
+    const immediate = coverage();
+    const publicImmediately = readRow();
+    const afterDepletionSeq = currentGeneration(store, "global")!.nextSeq;
+    depletion(CODEX_PAYER);
+    expect(currentGeneration(store, "global")!.nextSeq).toBe(afterDepletionSeq);
+    const replayedImmediately = readRow(new QuotaRegistry(ledger, [], clock));
+    const directWrites = ledger.records(initialSeq - 1, TYPES);
+    const quotaImmediately = registry.read();
+    const siblingImmediately = readSibling();
+    finishPoll(olderPoll);
+    const refreshed = await pending;
+    expect(immediate).toBe("credits_unavailable");
+    expect(coverage()).toBe("credits_unavailable");
+    expect(publicImmediately).toEqual({
+      ...positive,
+      balances: { ...positive.balances, freshness: "stale" },
+    });
+    expect(replayedImmediately).toEqual(publicImmediately);
+    expect(quotaImmediately).toEqual(initialQuota);
+    expect(siblingImmediately).toEqual(untouchedSibling);
+    expect(directWrites.map((row) => row.type)).toEqual([
+      "quota.resources.observed",
+      "quota.projection.updated",
+    ]);
+    expect(readRow()).toEqual({
+      ...olderPoll.resources![0],
+      balances: { ...olderPoll.resources![0]!.balances, freshness: "stale" },
+    });
+    expect(refreshed.resources).toEqual(registry.readResources());
+    expect(registry.read().snapshots[0]?.constraints[0]?.used_ratio).toBe(1);
+    const sequence = decodeJournalCursor(
+      refreshed.quotaEventCursor,
+      "global",
+      generation.epoch,
+      currentGeneration(store, "global")!.nextSeq,
+    );
+    expect(ledger.records(sequence - 1, ["quota.projection.updated"])[0]?.seq).toBe(sequence);
+    const rowsBeforeClose = registry.readResources();
+    const retainedBeforeClose = ledger.records(0, TYPES);
+    expect(retainedBeforeClose.filter((r) => r.type === "quota.resources.observed")).toHaveLength(
+      2,
+    );
+    await store.close();
+    const reopened = await fixture();
+    const recovered = new QuotaRegistry(
+      reopened.ledger,
+      [() => refresh()],
+      clock,
+      undefined,
+      undefined,
+      bindingOptions,
+    );
+    expect(recovered.readResources()).toEqual(rowsBeforeClose);
+    expect(coverage(recovered)).toBeUndefined();
+    expect(reopened.ledger.records(0, TYPES)).toEqual(retainedBeforeClose);
+
+    time += 10;
+    refresh = async () => poll();
+    await recovered.refresh();
+    expect(coverage(recovered)).toBeNull();
+    expect(readRow(recovered).balances).toMatchObject({
+      freshness: "fresh",
+      observed_at: at(time - START),
+    });
+  });
+});
 
 describe("QuotaRegistry over SQL EventLedger", () => {
   it.each(["fresh", "stale", "unknown"] as const)(

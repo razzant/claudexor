@@ -212,6 +212,40 @@
                 }
               ],
               "description": "Selected route at dispatch; a result records the actually observed model, or null."
+            },
+            "creditAdmission": {
+              "type": "object",
+              "properties": {
+                "client": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+                },
+                "harnessId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Harness family of the admitted account."
+                },
+                "profileId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Credential profile that was admitted on credits."
+                },
+                "payerId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "description": "Opaque identity of the confirmed subscriber and account pair; never an email."
+                }
+              },
+              "required": [
+                "client",
+                "harnessId",
+                "profileId",
+                "payerId"
+              ],
+              "additionalProperties": false,
+              "description": "Credit admission of this operation, present only when the paid credit mode was actually selected; an admission is not a send or a charge."
             }
           },
           "required": [

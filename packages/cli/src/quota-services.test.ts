@@ -70,10 +70,14 @@ describe("quotaControlServices", () => {
       };
       const registry = {
         read: () => mixed,
+        readAdmission: () => ({ snapshots: mixed.snapshots }),
         readResources: () => [],
         readConstraintFreshness: () => projected,
-        refresh: vi.fn(async () => mixed),
-        refreshResources: vi.fn(async () => ({ ...mixed, resources: [] })),
+        refreshWithCursor: vi.fn(async () => ({
+          response: mixed,
+          resources: [],
+          admission: { snapshots: mixed.snapshots },
+        })),
       };
       const services = quotaControlServices(() => registry as never);
       const text = await services.quota({ view });
@@ -105,8 +109,15 @@ describe("quotaControlServices", () => {
 
   it("decorates cheap and refreshed responses without changing registry-owned raw quota", async () => {
     const read = vi.fn(() => raw);
-    const refresh = vi.fn(async () => raw);
-    const services = quotaControlServices(() => ({ read, refresh }) as never);
+    const readAdmission = () => ({ snapshots: raw.snapshots });
+    const refreshWithCursor = vi.fn(async () => ({
+      response: raw,
+      resources: [],
+      admission: readAdmission(),
+    }));
+    const services = quotaControlServices(
+      () => ({ read, readAdmission, refreshWithCursor }) as never,
+    );
 
     const cheap = await services.quota();
     const full = await services.refreshQuota({ model: "fable" });
@@ -121,7 +132,7 @@ describe("quotaControlServices", () => {
     });
     expect(raw.snapshots[0]).not.toHaveProperty("availability");
     expect(read).toHaveBeenCalledOnce();
-    expect(refresh).toHaveBeenCalledOnce();
+    expect(refreshWithCursor).toHaveBeenCalledOnce();
   });
 
   it("uses the passive raw-evidence projection only for an explicit read selector", async () => {
@@ -137,21 +148,27 @@ describe("quotaControlServices", () => {
     };
     const read = vi.fn(() => raw);
     const readConstraintFreshness = vi.fn(() => projected);
-    const refresh = vi.fn(async () => raw);
+    const refreshWithCursor = vi.fn();
     const services = quotaControlServices(
-      () => ({ read, readConstraintFreshness, refresh }) as never,
+      () =>
+        ({
+          read,
+          readAdmission: () => ({ snapshots: raw.snapshots }),
+          readConstraintFreshness,
+          refreshWithCursor,
+        }) as never,
     );
     const response = await services.quota({ view: "constraint_freshness" });
     expect(response.snapshots[0]!.constraints[0]).toMatchObject({ freshness: "fresh" });
     expect(response.snapshots[0]!.availability).toBeDefined();
     expect(readConstraintFreshness).toHaveBeenCalledOnce();
     expect(read).not.toHaveBeenCalled();
-    expect(refresh).not.toHaveBeenCalled();
+    expect(refreshWithCursor).not.toHaveBeenCalled();
     const legacy = await services.quota();
     expect(legacy.snapshots[0]!.constraints[0]).not.toHaveProperty("freshness");
     expect(read).toHaveBeenCalledOnce();
     await expect(services.quota({ view: "future" } as never)).rejects.toThrow();
-    expect(refresh).not.toHaveBeenCalled();
+    expect(refreshWithCursor).not.toHaveBeenCalled();
     expect(raw.snapshots[0]!.constraints[0]).not.toHaveProperty("freshness");
   });
 
@@ -229,6 +246,7 @@ describe("quotaControlServices", () => {
       };
       const registry = {
         read: () => stripped,
+        readAdmission: () => ({ snapshots: stripped.snapshots }),
         readConstraintFreshness: () => structuredClone(projected),
         readResources: () => resources,
       };

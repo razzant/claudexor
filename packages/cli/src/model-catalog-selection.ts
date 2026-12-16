@@ -8,6 +8,7 @@ import type {
 import {
   ControlModelCatalogResponse,
   ControlProblem,
+  type CreditAdmission,
   type CredentialProfile,
   type ModelAccountChoice,
   type ModelRoutingEvidence,
@@ -22,6 +23,8 @@ import {
 } from "@claudexor/orchestrator";
 import { redactSecrets } from "@claudexor/util";
 import { bindModelAccountEvidence } from "./model-account-evidence.js";
+import type { ModelAccountJudgement } from "./model-account-admission.js";
+import { modelCreditMatchesRoute } from "./model-credit-admission.js";
 import {
   modelError,
   modelRefusal,
@@ -35,12 +38,16 @@ export interface ModelCatalogSelection {
   profile: CredentialProfile;
   catalog: ControlModelCatalogResponse;
   reason: ModelRoutingEvidence["selectionReason"];
+  /** The selected account needed credits during that account's live recheck. */
+  creditAdmission?: CreditAdmission;
   /** A shared-endpoint outage PROVEN while selecting. The operation carries
    * it, so no later catalog read may follow a proven shared outage. */
   catalogOutage?: Error;
   /** For generation only: bound at the original read, not rebuilt after an outage. */
   binding?: ReturnType<ModelCapabilityLedger["bind"]>;
 }
+
+type CatalogRead = Pick<ModelCatalogSelection, "catalog" | "binding">;
 
 /** Live per-operation discovery. Listed beats advisory misses; marks beat
  * neither. Preference orders within a tier. A pin keeps exact admission. */
@@ -73,8 +80,10 @@ export async function selectModelCatalog(args: {
   fingerprints?: () => ReadonlyMap<string, string>;
   /** Record an accepted catalog's verified fingerprint into the shared observation ledger. */
   onFingerprint?: (profileId: string, fingerprint: string | null, generation: number) => void;
-  /** The picked account's own live facts after a wait: a pin's refusal, or null. */
-  recheck: (profile: CredentialProfile) => Promise<Error | null>;
+  /** The picked account's own live facts after a wait. */
+  recheck: (profile: CredentialProfile, useCredits: boolean) => Promise<ModelAccountJudgement>;
+  /** A pin can use its consent directly; Auto first exhausts ordinary choices. */
+  allowCredits?: boolean;
   /** Set when the clean-alternative scan passes an account with no capability row:
    * a soft observation may belong to one request, so that account may still serve. */
   seen?: { capable: boolean };
@@ -82,32 +91,57 @@ export async function selectModelCatalog(args: {
   pick: (
     excluded: Set<string>,
     refusals: Map<string, ControlProblem>,
+    useCredits: boolean,
   ) => Promise<CredentialProfile>;
 }): Promise<ModelCatalogSelection> {
   const excluded = new Set(args.excluded);
   const refusals = new Map<string, ControlProblem>();
+  // Absent: no catalog was attempted (e.g. quota changed during a login probe).
+  // Null: the catalog failed. A successful read stays available across tiers.
+  const ordinaryCatalogs = new Map<string, CatalogRead | null>();
   const fallback: Array<{ selection: ModelCatalogSelection; priority: number; bound: number }> = [];
   const nextFallback = () =>
     fallback.sort((a, b) => a.priority - b.priority || a.bound - b.bound).shift();
   let lastBusy: ModelCatalogSelection | undefined;
+  let useCredits = args.allowCredits === true && args.account.mode === "pin";
   const reserve = (selection: ModelCatalogSelection): boolean => {
     if (!args.reserve || args.reserve(selection)) return true;
     lastBusy = selection;
     return false;
   };
-  // This selection's reads and exclusions stand. After a wait only the account
-  // it was for is judged again; unrelated facts never restart or re-read.
-  const refusedNow = async (profile: CredentialProfile) => {
-    const refusal = await args.recheck(profile);
+  // After a wait only the account it was for is judged again; unrelated
+  // facts never restart discovery or invalidate a read.
+  const judge = async (profile: CredentialProfile, read: CatalogRead) => {
+    const { catalog } = read;
+    const id = profile.profile_id;
+    let { refusal, creditAdmission } = await args.recheck(profile, useCredits);
+    args.signal.throwIfAborted();
+    if (
+      (creditAdmission && !modelCreditMatchesRoute(creditAdmission, catalog)) ||
+      (useCredits &&
+        ordinaryCatalogs.get(id) &&
+        read.binding &&
+        args.capabilities.changed(read.binding))
+    ) {
+      refusal = modelError(
+        "auth_changed",
+        "The selected account or its model catalog changed before credit admission.",
+      );
+      creditAdmission = undefined;
+    }
     if (refusal && args.account.mode === "pin") throw refusal;
-    if (refusal) refusals.set(profile.profile_id, refusalProblem(refusal));
-    return refusal !== null;
+    if (refusal) refusals.set(id, refusalProblem(refusal));
+    return { refusal, creditAdmission };
+  };
+  const rechecked = async (selection: ModelCatalogSelection) => {
+    const { refusal, creditAdmission } = await judge(selection.profile, selection);
+    return refusal ? null : { ...selection, creditAdmission };
   };
   for (;;) {
     args.signal.throwIfAborted();
     let profile: CredentialProfile;
     try {
-      profile = await args.pick(excluded, refusals);
+      profile = await args.pick(excluded, refusals, useCredits);
     } catch (error) {
       const pool = ControlProblem.safeParse(
         error && typeof error === "object" && "problem" in error ? error.problem : null,
@@ -121,20 +155,43 @@ export async function selectModelCatalog(args: {
       const candidate = nextFallback();
       if (!candidate) {
         // A busy probe alone did not bar generation when the catalog was healthy.
-        if (lastBusy && !(await refusedNow(lastBusy.profile))) {
-          args.signal.throwIfAborted();
-          return { ...lastBusy, reason: "marked_fallback" };
+        const busy = lastBusy && (await rechecked(lastBusy));
+        if (busy) return { ...busy, reason: "marked_fallback" };
+        // Reconsider only spent-window refusals, not failed catalogs or other
+        // exclusions. The shared pool still decides eligibility and order.
+        if (args.allowCredits && !useCredits) {
+          let reconsidered = false;
+          for (const [id, refusal] of refusals) {
+            const read = ordinaryCatalogs.get(id);
+            if (
+              refusal.context.refusal_basis === "provider_window" &&
+              (read === undefined || read?.catalog.accountFingerprint) &&
+              !args.excluded?.has(id)
+            ) {
+              reconsidered = excluded.delete(id) || reconsidered;
+            }
+          }
+          if (
+            reconsidered ||
+            pool.data.context.poolCause === "quota" ||
+            args.admissionCauses?.has("quota")
+          ) {
+            useCredits = true;
+            lastBusy = undefined;
+            continue;
+          }
         }
         throw error;
       }
-      const { selection } = candidate;
-      const refused = await refusedNow(selection.profile);
-      args.signal.throwIfAborted();
-      if (!refused && reserve(selection)) return selection;
+      const selection = await rechecked(candidate.selection);
+      if (selection && reserve(selection)) return selection;
       continue;
     }
-    excluded.add(profile.profile_id);
-    const read = await readCatalog(args, profile, refusals);
+    const id = profile.profile_id;
+    excluded.add(id);
+    const kept = useCredits ? ordinaryCatalogs.get(id) : undefined;
+    const read = kept ?? (await readCatalog(args, profile, refusals));
+    if (args.allowCredits && !useCredits) ordinaryCatalogs.set(id, read);
     if (!read) {
       const outage = refusals.get(profile.profile_id);
       if (
@@ -150,11 +207,9 @@ export async function selectModelCatalog(args: {
       // pick and read again after the shared endpoint is proven down.
       for (let candidate = nextFallback(); candidate; candidate = nextFallback()) {
         args.signal.throwIfAborted();
-        const { selection } = candidate;
-        if (args.requireBoundFallbackOnOutage && !selection.binding) continue;
-        const refused = await refusedNow(selection.profile);
-        args.signal.throwIfAborted();
-        if (refused || (selection.binding && !args.capabilities.current(selection.binding)))
+        if (args.requireBoundFallbackOnOutage && !candidate.selection.binding) continue;
+        const selection = await rechecked(candidate.selection);
+        if (!selection || (selection.binding && !args.capabilities.current(selection.binding)))
           continue;
         const kept = {
           ...selection,
@@ -166,8 +221,8 @@ export async function selectModelCatalog(args: {
       throw sharedCatalogOutage(outage, refusals, args.admissionCauses);
     }
     const { catalog, binding } = read;
-    if (await refusedNow(profile)) continue;
-    args.signal.throwIfAborted();
+    const { refusal, creditAdmission } = await judge(profile, read);
+    if (refusal) continue;
     if (args.excludedFingerprint && catalog.accountFingerprint === args.excludedFingerprint)
       continue;
     const listed = args.model === null || catalog.models.some((m) => m.id === args.model);
@@ -188,7 +243,7 @@ export async function selectModelCatalog(args: {
       refusals.set(profile.profile_id, refusal);
       continue;
     }
-    if (args.account.mode === "pin") return { profile, catalog, reason: "pinned" };
+    if (args.account.mode === "pin") return { profile, catalog, creditAdmission, reason: "pinned" };
     const state = args.capabilities.state(args.harnessId, profile.profile_id, args.model);
     const now = Date.now();
     const obsRows = args.observations?.();
@@ -226,7 +281,13 @@ export async function selectModelCatalog(args: {
       args.account.preferredProfileId === profile.profile_id &&
       args.boundHistory?.(profile.profile_id, catalog.accountFingerprint)
     ) {
-      const preferred = { profile, catalog, binding, reason: "preferred" } as const;
+      const preferred = {
+        profile,
+        catalog,
+        binding,
+        creditAdmission,
+        reason: "preferred",
+      } as const;
       if (reserve(preferred)) return preferred;
       continue;
     }
@@ -250,7 +311,7 @@ export async function selectModelCatalog(args: {
           : args.account.preferredProfileId === profile.profile_id
             ? "preferred"
             : "listed";
-    const selected: ModelCatalogSelection = { profile, catalog, binding, reason };
+    const selected: ModelCatalogSelection = { profile, catalog, binding, creditAdmission, reason };
     if (listed && !marked) {
       if (reserve(selected)) return selected;
       continue;
@@ -275,7 +336,7 @@ async function readCatalog(
   args: Parameters<typeof selectModelCatalog>[0],
   profile: CredentialProfile,
   refusals: Map<string, ControlProblem>,
-): Promise<Pick<ModelCatalogSelection, "catalog" | "binding"> | null> {
+): Promise<CatalogRead | null> {
   args.signal.throwIfAborted();
   const bind = () =>
     bindModelAccountEvidence({
@@ -317,7 +378,10 @@ async function readCatalog(
     const recorded = args.capabilities.observeCatalog(args.harnessId, catalog, generation);
     if (recorded) args.onFingerprint?.(profile.profile_id, catalog.accountFingerprint, generation);
     const binding =
-      recorded && args.requireBoundFallbackOnOutage && catalog.accountFingerprint && args.model
+      recorded &&
+      (args.requireBoundFallbackOnOutage || args.allowCredits) &&
+      catalog.accountFingerprint &&
+      args.model
         ? args.capabilities.bind(args.harnessId, catalog, args.model)
         : undefined;
     return binding ? { catalog, binding } : { catalog };

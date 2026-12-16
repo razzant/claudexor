@@ -93,7 +93,15 @@ async function exactRetry(
     sourceTurnProvenance = replay.turn;
     const recorded = restoreRecordedRunReviewRequest(decodeAcceptedRunStart(replay.params).request);
     // A source that held a deadline was refused above; none is replayed here.
-    const { turnId: _turnId, retryOf: _retryOf, ...original } = recorded;
+    // An Exact Retry is a NEW run with no caller body: the source's per-request
+    // credit approval is never inherited (#842). It is re-stated on a new
+    // request, never replayed.
+    const {
+      turnId: _turnId,
+      retryOf: _retryOf,
+      creditApproval: _creditApproval,
+      ...original
+    } = recorded;
     // QA-035: Exact Retry replays the IMMUTABLE original request. The stored
     // params omit any model/effort the caller left to settings, so re-reading
     // current settings would silently change the route after a settings edit.
@@ -341,6 +349,7 @@ async function runAgain(ctx: RunRetryRouteContext, id: string, res: ServerRespon
       delegatedFromRunId,
       continueModelInherited,
       deadline,
+      creditApproval,
       ...request
     } = parsed;
     // The deadline the source actually ran under, not only one its request set.
@@ -424,6 +433,16 @@ async function runAgain(ctx: RunRetryRouteContext, id: string, res: ServerRespon
               change: "omitted" as const,
               reason:
                 "external_sandbox_full is retired; choose workspace_write or explicitly trusted full",
+            },
+          ]
+        : []),
+      ...(creditApproval
+        ? [
+            {
+              field: "creditApproval",
+              change: "omitted" as const,
+              reason:
+                "a credit approval is per request and is never inherited by a new editable run",
             },
           ]
         : []),

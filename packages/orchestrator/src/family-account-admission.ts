@@ -1,25 +1,7 @@
 /**
- * Quota and catalog fit of a `family/<key>` request on ONE account (owner
- * decision 2026-12-03, W1 residuals 1 and 4). The selector names no native id,
- * so no account choice can judge it before the account's own preparation: the
- * one resolver (`selectModelFamilyVariant`, via `prepareHarnessProcessing`)
- * chooses the member from that account's list, and only then is the member
- * judged against that account's quota windows (the local projection, never a
- * provider call). Two existing seams act on the verdict, with no second
- * resolver or state machine:
- *
- * - admission (`prepareRoutedProcessing`): an unpinned lane whose prepared
- *   member is spent, or whose read list lacks the family, is moved to the next
- *   account by the ordinary account choice with that account excluded, and
- *   re-prepared there;
- * - the spawn gate (`runModelGovernedRoute`): the same verdict is an
- *   account-scoped dispatch refusal, which the attempt records as the try's
- *   pre-progress death, so the existing structural rotation tries the next
- *   account and its own preparation (`recordAccountRefusal`).
- *
- * A malformed selector, an effort no account can place, an unread list, a pin,
- * a `fail` limit policy or an empty pool stay terminal with their typed code.
- * The family, its key (Fast stays Fast) and the level placement never change.
+ * Quota and catalog fit of the member `prepareHarnessProcessing` resolved on
+ * this account (2026-12-03 decision). Reuse ordinary account choice at admission
+ * and the typed account-scoped refusal at dispatch. The family and level stay fixed.
  */
 import {
   ModelFamilyUnresolvedError,
@@ -35,7 +17,7 @@ import {
   type CredentialProfile,
   type HarnessManifest,
   type HarnessRunSpec,
-  type QuotaSnapshot,
+  type QuotaAdmissionSnapshot,
 } from "@claudexor/schema";
 import type { ReviewCandidateInput, ReviewerSpec } from "@claudexor/review";
 import { quotaConstraintAppliesToModel } from "@claudexor/budget";
@@ -46,10 +28,14 @@ import {
   profileQuotaBlock,
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
-import { limitSubjectRoute } from "./credential-profile-rotation.js";
+import { limitSubjectRoute, profileHeadroomBreach } from "./credential-profile-rotation.js";
 import { authModeForPreference } from "./auth-route-classification.js";
 import { AskReadinessRefusal } from "./account-admission-refusal.js";
-import { quotaRefusalBasis, quotaRefusalWithScope } from "./quota-refusal-scope.js";
+import {
+  quotaRefusalBasis,
+  quotaRefusalResetsAt,
+  quotaRefusalWithScope,
+} from "./quota-refusal-scope.js";
 import { classifyAdapterThrow } from "./transientClassify.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import type { LaneAccountSubject } from "./lane-admission.js";
@@ -66,17 +52,14 @@ export function isAccountScopedRefusal(err: unknown): err is AccountScopedRefusa
   return err instanceof Error && (err as { accountScoped?: unknown }).accountScoped === true;
 }
 
-/** This account's quota verdict on the member a family selector resolved to;
- * null = available. The member is a listed id, so a window applies to it by the
- * router's canonical exact predicate (`quotaConstraintAppliesToModel`, the rule
- * routing judged that member by), never by consumer-alias containment: a window
- * on a sibling level or on the other speed (`…-high-fast` vs `…-high`) does not. */
 export type FamilyMemberBlockOptions = {
   fromFamilySelector?: boolean;
   /** The send's resolved auth preference: an explicit one whose mode the lane's
    * manifest declares names the default subject's route when the readiness
    * estimate could not (#121). */
   authPreference?: AuthPreference | null;
+  /** The writer knows it is sending on the native route, not a preflight guess. */
+  nativeSend?: true;
 };
 
 /** The auth modes the lane's manifest declares it can accept (`auth_modes`:
@@ -90,10 +73,11 @@ export type FamilyMemberBlock = (
 ) => AccountScopedRefusal | null;
 
 export function familyMemberBlock(
-  snapshots: () => readonly QuotaSnapshot[],
+  snapshots: () => readonly QuotaAdmissionSnapshot[],
   harnessId: string,
   defaultRoute: "local_session" | "api_key" | null,
   declared?: DeclaredAuthModes,
+  readHeadroomThreshold?: () => number,
 ): FamilyMemberBlock {
   return (profile, member, options) => {
     const subject = profile?.profile_id ?? null;
@@ -102,14 +86,33 @@ export function familyMemberBlock(
     // every route, or a vendor_native cooldown refuses an explicit api_key send.
     const route = limitSubjectRoute(
       profile,
-      defaultRoute ?? preferenceRoute(options?.authPreference, declared),
+      options?.nativeSend
+        ? "local_session"
+        : (defaultRoute ?? preferenceRoute(options?.authPreference, declared)),
     );
+    // Use the router's exact model scope, never consumer-alias containment.
     const exact = snapshots().map((snapshot) => ({
       ...snapshot,
       constraints: snapshot.constraints.filter((c) => quotaConstraintAppliesToModel(c, member)),
     }));
-    const block = profileQuotaBlock(exact, harnessId, subject, route, member);
-    if (!block) return null;
+    const now = new Date();
+    const block = profileQuotaBlock(exact, harnessId, subject, route, member, now);
+    // A fresh spent window can lack a reset; the clock-based block alone misses it.
+    const breach =
+      options?.nativeSend && profile && route === "local_session"
+        ? profileHeadroomBreach(
+            exact.filter((s) => s.subject.credential_route === "vendor_native"),
+            harnessId,
+            subject,
+            readHeadroomThreshold?.() ?? 1,
+            member,
+            "text",
+            now.getTime(),
+          )
+        : null;
+    const quotaRefusal = quotaRefusalBasis(breach, block);
+    if (!quotaRefusal) return null;
+    const resetsAt = quotaRefusalResetsAt(breach, block);
     const who = subject ? `credential profile "${subject}"` : "the default credentials";
     const fromSelector = options?.fromFamilySelector ?? member !== null;
     const target =
@@ -120,25 +123,25 @@ export function familyMemberBlock(
           : `"${member}"`;
     const error = new Error(
       `${who} (${harnessId}) cannot send ${target}: ` +
-        `${block.kind === "exhausted" ? "an observed vendor window is spent" : "a vendor cooldown is active"} ` +
-        `(${block.constraint_id ?? "cooldown"}${block.resets_at ? `; resets ${block.resets_at}` : ""}); the task was not sent`,
+        `${block?.reopening === "unknown" ? "the vendor denied usage without a reopening time" : quotaRefusal.basis === "owner_reserve" ? "the saved quota reserve was reached" : quotaRefusal.basis === "provider_window" ? "an observed vendor window is spent" : "a vendor cooldown is active"} ` +
+        `(${quotaRefusal.constraintId ?? "cooldown"}${resetsAt ? `; resets ${resetsAt}` : ""}); the task was not sent`,
     );
     const typed = Object.assign(error, {
       accountScoped: true as const,
       // A refusal with no reopening time never wears a code a timer heals (#558).
       code:
-        block.reopening === "unknown"
+        block?.reopening === "unknown"
           ? REOPENING_UNKNOWN_REFUSAL_CODE
           : "subscription_window_exhausted",
       category: "harness_unavailable",
-      resetsAt: block.resets_at,
-      quotaRefusal: quotaRefusalBasis(null, block),
+      resetsAt,
+      quotaRefusal,
     });
     quotaRefusalWithScope(typed, {
       harness: harnessId,
       profileId: subject,
       model: member,
-      constraintId: block.constraint_id,
+      constraintId: quotaRefusal.constraintId,
     });
     return typed;
   };
@@ -404,7 +407,7 @@ export function preferenceRoute(
 
 /** What a reviewer panel's preparation and dispatch read for the same verdict. */
 export interface ReviewerFamilyAccounts {
-  snapshots: () => readonly QuotaSnapshot[];
+  snapshots: () => readonly QuotaAdmissionSnapshot[];
   /** The ordinary reviewer account choice (`reviewerProfileResolver`). */
   resolve: (
     input: Omit<ReviewerProfileResolutionInput, "repoRoot" | "signal">,
@@ -415,7 +418,7 @@ export interface ReviewerFamilyAccounts {
  * the ordinary reviewer account choice (`reviewerProfileResolver`'s call). */
 export function reviewerFamilies(
   credentials: Pick<OrchestratorCredentials, "preflightReviewerProfile">,
-  snapshots: (() => readonly QuotaSnapshot[]) | undefined,
+  snapshots: (() => readonly QuotaAdmissionSnapshot[]) | undefined,
   run: { repoRoot: string; signal?: AbortSignal },
 ): ReviewerFamilyAccounts {
   return {
@@ -463,7 +466,11 @@ export function reviewerFamilySeam(
  */
 export function withReviewerFamilyGate<
   I extends Pick<ReviewCandidateInput, "reviewers" | "onBeforeDispatch">,
->(input: I, snapshots: (() => readonly QuotaSnapshot[]) | undefined): I {
+>(
+  input: I,
+  snapshots: (() => readonly QuotaAdmissionSnapshot[]) | undefined,
+  headroomThreshold?: (harnessId: string) => number,
+): I {
   if (!snapshots || input.reviewers.length === 0) return input;
   const next = input.onBeforeDispatch;
   return {
@@ -480,14 +487,26 @@ export function withReviewerFamilyGate<
             : null
           : submitted || actual.model_hint?.trim() || implicitModelFact(actual);
         if (!fromFamilySelector || member !== null) {
-          // The seat's own declared modes let an explicit preference name its
-          // route; a seat without them (unknown) is held to every route's limit.
-          const block = familyMemberBlock(snapshots, reviewer.adapter.id, null, reviewer.authModes);
+          const { adapter, authModes } = reviewer;
+          const block = familyMemberBlock(
+            snapshots,
+            adapter.id,
+            null,
+            authModes,
+            () => headroomThreshold?.(adapter.id) ?? 1,
+          );
           const blocked = block(actual.credential_profile ?? null, member, {
             fromFamilySelector,
             authPreference: actual.auth_preference ?? null,
           });
           if (blocked) throw blocked;
+          // For a flag adapter, submittedNative is a service tier, not its model.
+          armNativeQuotaAssertion(
+            actual,
+            fromFamilySelector ? member : actual.model_hint?.trim() || null,
+            block,
+            { fromFamilySelector },
+          );
         }
       }
       await next?.(index, actual);
@@ -518,37 +537,55 @@ export function admitFamilyMember(
   return bindFamilyMemberAdmission(spec, member, check, { fromFamilySelector });
 }
 
-/** Re-check the resolved `(profile, model)` quota on every native send of `spec`
- * (including any in-call continuation process an adapter may start). */
+type QuotaCheck = (
+  profile: CredentialProfile | null,
+  member: string | null,
+  options?: FamilyMemberBlockOptions,
+) => Error | null;
+
+/** Bind the same quota decision for the native writer, which has no await
+ * between checking known evidence and sending. It neither grants credits nor
+ * repeats the separate async processing/budget owner. */
+export function armNativeQuotaAssertion(
+  spec: HarnessRunSpec,
+  member: string | null,
+  check: QuotaCheck,
+  options?: FamilyMemberBlockOptions,
+): (actual: HarnessRunSpec) => void {
+  const assertQuota = (actual: HarnessRunSpec, native?: { model: string | null }): void => {
+    const confirmed = native?.model?.trim() || implicitModelFact(actual);
+    const judged = member ?? (options?.fromFamilySelector ? null : confirmed);
+    const refused = check(actual.credential_profile ?? spec.credential_profile ?? null, judged, {
+      ...options,
+      authPreference: actual.auth_preference ?? spec.auth_preference ?? null,
+      ...(native ? { nativeSend: true as const } : {}),
+    });
+    if (refused) throw refused;
+  };
+  spec.extra["assertNativeSendQuota"] = (actual: HarnessRunSpec, model: string | null = null) => {
+    abortSignalFromSpec(actual)?.throwIfAborted();
+    assertQuota(actual, { model });
+  };
+  return assertQuota;
+}
+
+/** Keep rechecking before processing admission, including adapters that
+ * do not expose a synchronous physical-send boundary. */
 export function bindFamilyMemberAdmission(
   spec: HarnessRunSpec,
   member: string | null,
-  check: (
-    profile: CredentialProfile | null,
-    member: string | null,
-    options?: FamilyMemberBlockOptions,
-  ) => Error | null,
+  check: QuotaCheck,
   options?: FamilyMemberBlockOptions,
 ): HarnessRunSpec {
+  const bound = { ...spec, extra: { ...spec.extra } };
+  const assertQuota = armNativeQuotaAssertion(bound, member, check, options);
   const prior = spec.extra["processingAdmission"];
-  return {
-    ...spec,
-    extra: {
-      ...spec.extra,
-      processingAdmission: async (actual: HarnessRunSpec) => {
-        if (abortSignalFromSpec(actual)?.aborted) return;
-        // An implicit model is judged by the model its confirmed conversation reported.
-        const judged = member ?? (options?.fromFamilySelector ? null : implicitModelFact(actual));
-        const refused = check(
-          actual.credential_profile ?? spec.credential_profile ?? null,
-          judged,
-          { ...options, authPreference: actual.auth_preference ?? spec.auth_preference ?? null },
-        );
-        if (refused) throw refused;
-        if (typeof prior === "function") await (prior as ProcessingAdmission)(actual);
-      },
-    },
+  bound.extra["processingAdmission"] = async (actual: HarnessRunSpec) => {
+    if (abortSignalFromSpec(actual)?.aborted) return;
+    assertQuota(actual);
+    if (typeof prior === "function") await (prior as ProcessingAdmission)(actual);
   };
+  return bound;
 }
 
 /** The model an in-call continuation's confirmed conversation reported

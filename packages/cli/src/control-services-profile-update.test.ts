@@ -7,8 +7,10 @@ import { noProjectRepoRoot } from "@claudexor/util";
 import {
   ControlQuotaResponse,
   ControlCredentialProfilesResponse,
+  ControlCredentialProfilesResourcesResponse,
   ControlCredentialProfilesSnapshotResponse,
   ControlCredentialProfileUpdateResponse,
+  type QuotaAdmissionSnapshot,
   type QuotaSnapshot,
 } from "@claudexor/schema";
 import { QuotaRegistry, createAccountEvidence } from "@claudexor/daemon";
@@ -173,6 +175,7 @@ function quotaSnapshot(subjectId: string | null, usedRatio: number): QuotaSnapsh
 function services(
   options: {
     refreshedQuota?: ControlQuotaResponse;
+    fencedAdmission?: QuotaAdmissionSnapshot[];
     refreshError?: Error;
     quotaEventCursor?: string;
     readQuota?: ControlQuotaResponse;
@@ -209,7 +212,8 @@ function services(
       const response = await refreshQuota();
       return {
         response,
-        admission: { snapshots: response.snapshots },
+        resources: [],
+        admission: { snapshots: options.fencedAdmission ?? response.snapshots },
         quotaEventCursor: options.quotaEventCursor ?? "quota-fence-default",
       };
     },
@@ -748,6 +752,64 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
       profileId: "work",
     });
   });
+
+  it.each([undefined, "resources"] as const)(
+    "reports ordinary Codex denial beside the same atomic %s next-up decision",
+    async (view) => {
+      registerConfigDirProfile({ harnessId: "codex", profileId: "work" });
+      registerConfigDirProfile({ harnessId: "codex", profileId: "spare" });
+      gatewayMock.profileReadiness = { availability: "available", verification: "passed" };
+      const codex = (id: string, ratio: number): QuotaSnapshot => {
+        const row = quotaSnapshot(id, ratio);
+        return {
+          ...row,
+          subject: { ...row.subject, harness: "codex" },
+          source: "codex_app_server",
+        };
+      };
+      const [work, spare] = [codex("work", 0.9), codex("spare", 0.95)];
+      const raw = {
+        snapshots: [work, spare],
+        absences: [],
+        refreshed_at: new Date().toISOString(),
+      };
+      const result = await services({
+        refreshedQuota: raw,
+        readQuota: raw,
+        fencedAdmission: [{ ...work, includedUsageDenied: true }, spare],
+        quotaEventCursor: "codex-denial-fence",
+      }).credentialProfiles({ snapshot: true, view });
+      const wire = view
+        ? ControlCredentialProfilesResourcesResponse
+        : ControlCredentialProfilesSnapshotResponse;
+      if (!("harnesses" in result)) throw new Error("Expected an atomic Accounts snapshot.");
+      // The gateway's internal HarnessStatus.available is stripped by the HTTP codec.
+      const { available, ...harness } = result.harnesses[0]!;
+      expect(available).toBe(true);
+      const response = wire.parse(result);
+      expect(response).toEqual({ ...result, harnesses: [harness] });
+      expect(response.quota.snapshots[0]).not.toHaveProperty("includedUsageDenied");
+      expect(response).toMatchObject({
+        quotaEventCursor: "codex-denial-fence",
+        accountPools: expect.arrayContaining([
+          { harness_id: "codex", next_up: { kind: "profile", profileId: "spare" } },
+        ]),
+        quota: {
+          snapshots: [
+            {
+              constraints: [{ used_ratio: 0.9 }],
+              availability: {
+                state: "exhausted",
+                blocking_constraints: ["codex:ordinary_usage_denied"],
+                resets_at: null,
+              },
+            },
+            { availability: { state: "available" } },
+          ],
+        },
+      });
+    },
+  );
 
   it("pool selection skips an unready row and picks the next ready one", async () => {
     registerConfigDirProfile({ harnessId: "claude", profileId: "work" });

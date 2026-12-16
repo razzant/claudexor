@@ -1,3 +1,4 @@
+import { accountCreditsControlServices } from "./credit-admission.js";
 /** Bind typed control operations to daemon stores and engine entrypoints. */
 import { mkdirSync } from "node:fs";
 import {
@@ -302,6 +303,7 @@ export function controlServices(
     ...recoveryControlServices({ partition: journalPartition, setup: () => setupBinding }),
     ...settingsControlServices(NO_PROJECT_ROOT, effectiveConcurrencyCaps, bustStatusCaches),
     ...quotaControlServices(quotaRegistry),
+    ...accountCreditsControlServices(quotaRegistry),
     // INV-135: durable registry + live doctor projection, one probe per
     // profile; adapters without profile support report honest unknown.
     // The pool-authority read (GET /v2/account-pools) shares the same cached

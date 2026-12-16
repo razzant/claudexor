@@ -243,6 +243,7 @@ export async function run(scenario: Scenario) {
     registry: new Map([["fake", adapter]]),
     reviewers: scenario.reviewers ?? [],
     quotaSnapshots: () => scenario.snapshots ?? [],
+    ...(scenario.deps?.accountCredits ? { accountCreditHarnesses: [adapter.id] } : {}),
     ...scenario.deps,
   }).run({
     repoRoot: root,

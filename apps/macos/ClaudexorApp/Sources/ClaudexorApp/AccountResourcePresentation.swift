@@ -155,6 +155,13 @@ enum AccountResourcePresentation {
 
     static func freshness<Value>(_ facet: ResourceFacet<Value>, override: ResourceFreshness? = nil) -> String {
         let freshness = override ?? facet.freshness
+        if facet.value == nil, facet.source == "codex_app_server" {
+            switch facet.lastError {
+            case "payer_unconfirmed": return "Payer not confirmed"
+            case "not_reported_for_confirmed_payer": return "Not reported for this payer"
+            default: break
+            }
+        }
         if facet.lastError != nil {
             return freshness == .stale ? "Last known · Last check failed" : "Last check failed"
         }

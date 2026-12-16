@@ -53,7 +53,56 @@ describe("Codex native quota notifications", () => {
         window_seconds: null,
         resets_at: "1970-01-01T00:00:00.000Z",
       });
+      expect(event?.payload).toEqual({ codex_credits_depleted: true });
     }
+  });
+
+  it("translates only explicit depletion in the ordinary text notification", () => {
+    const credits = { hasCredits: false, unlimited: false, balance: "0.00" };
+    const notification = (bucket: unknown) => parse({ rateLimits: bucket })!;
+    expect(notification({ limitId: "codex", credits })).toEqual([
+      expect.objectContaining({ type: "status", payload: { codex_credits_depleted: true } }),
+    ]);
+    const withWindow = (credits: unknown) => ({ ...measured.rateLimits, credits });
+    const events = notification(withWindow(credits));
+    expect(events.map((e) => e.payload?.["codex_credits_depleted"])).toEqual([true, undefined]);
+    expect(events.map((e) => e.quota?.constraints[0]?.used_ratio)).toEqual([0.17, 0.43]);
+    for (const bucket of [
+      withWindow(null),
+      withWindow({ ...credits, balance: undefined }),
+      withWindow({ unlimited: false, balance: null }),
+      withWindow({ ...credits, hasCredits: true }),
+      withWindow({ ...credits, hasCredits: true, balance: null }),
+      withWindow({ ...credits, unlimited: true }),
+      withWindow({ ...credits, balance: "12.50" }),
+      withWindow({ ...credits, balance: "" }),
+      { ...withWindow(credits), limitId: "image_gen" },
+      { ...withWindow(credits), limitId: "future_bucket" },
+    ])
+      expect(notification(bucket).some((e) => e.payload?.["codex_credits_depleted"])).toBe(false);
+    expect(
+      parse({ rateLimitsByLimitId: { codex: withWindow(credits) } })!.some(
+        (e) => e.payload?.["codex_credits_depleted"],
+      ),
+    ).toBe(false);
+  });
+
+  it("invalidates an older credit proof from both explicit false flags without inventing an amount", () => {
+    expect(
+      parse({
+        rateLimits: {
+          limitId: "codex",
+          credits: { hasCredits: false, unlimited: false, balance: null },
+        },
+      }),
+    ).toEqual([
+      {
+        type: "status",
+        session_id: "session-quota",
+        ts: expect.any(String),
+        payload: { codex_credits_depleted: true },
+      },
+    ]);
   });
 
   it("keeps an additional bucket's unproven model applicability diagnostic", () => {

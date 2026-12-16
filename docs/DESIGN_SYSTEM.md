@@ -851,6 +851,21 @@ frequency and volume are. The contracts:
     A late command response cannot replace newer observations for its account:
     facet observation/attempt times and the existing display generation own
     ordering. Accepting resource data is independent of the command outcome.
+
+    On engines advertising account-credit controls, keep **After included
+    usage** in that same Resources panel. Show permission, payer and current
+    availability separately. **Allow credits…** confirms the account and payer
+    and names the CLI/background scope and who controls auto-reload. Explain how
+    [run limits interact with unreported credit charges](ARCHITECTURE.md#native-credit-admission).
+    **Revoke** can act on a saved grant for an unverified payer; it does not
+    stop started work.
+    Read back changes before showing success. The current send's permission
+    read also refreshes the panel, so a CLI change is visible without a second
+    refresh. Neither a replaced connection nor a reply overtaken by a local
+    change updates the panel. A read failure labels the setting last known and
+    disables changes until a current read succeeds. Claude links to usage
+    settings; unsupported rows or engines offer no credit control. Run detail
+    separates admission from spend.
   - **Conversation (a message feed; code solid):** each turn is a right-aligned
     accent USER BUBBLE over the assistant's frosted card (Chat-V2, F2.5). The
     user bubble and the assistant's answer bubble MUST differ by HUE, not just
@@ -1508,7 +1523,9 @@ views in the shared design-system files; screens compose them.
   a late answer the engine refuses says plainly that it was not sent.
 - **Budget cockpit (Settings tab).** Spend, circuit breaker, portfolio weights,
   pre-exhaustion warnings — a Settings tab, not a top-level screen; the live per-run meter
-  rides the receipt row.
+  rides the receipt row. A composer-only spending override applies to a composer
+  send. Separate Plan and review card actions use the engine's applicable default
+  for a new request, not an override in the composer.
 - **Harness Doctor — ONE readiness card, three surfaces (F4 V20a/V22a).**
   Settings, Onboarding step 0, and the AuthSheet all render the same
   `HarnessReadinessCard` from one `HarnessReadinessPresentation`: identity

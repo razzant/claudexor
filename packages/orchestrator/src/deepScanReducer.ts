@@ -77,8 +77,22 @@ export interface ReducerHome {
   dispose: () => Promise<void>;
 }
 
-/** Engine-owned dependencies; private route/session machinery stays with the caller. */
+type PreparedReducer = {
+  spec: HarnessRunSpec;
+  webPolicy: ExternalContextPolicy;
+  effectiveWeb: ExternalContextPolicy;
+  model: string | null;
+  workReportMode: WorkReportEnvelopeMode;
+  ignored?: string[];
+};
+
+type ReadmitReducer = (
+  route: RoutedAdapter,
+  ledger: BudgetLedger,
+  pool: RoutedAdapter[],
+) => Promise<RoutedAdapter>;
 export interface DeepScanReducerDeps {
+  readmit?: ReadmitReducer;
   newReadOnlyHome: () => ReducerHome;
   costEvidence: (harnessId: string, attemptId: string, routed?: RoutedAdapter) => CostEvidence;
   buildSpec: (
@@ -86,25 +100,7 @@ export interface DeepScanReducerDeps {
     homeEnv: Record<string, string>,
     prompt: string,
     attemptId: string,
-  ) =>
-    | Promise<{
-        spec: HarnessRunSpec;
-        webPolicy: ExternalContextPolicy;
-        effectiveWeb: ExternalContextPolicy;
-        model: string | null;
-        workReportMode: WorkReportEnvelopeMode;
-        /** Route knobs the reducer's harness cannot honor (INV-105). */
-        ignored?: string[];
-      }>
-    | {
-        spec: HarnessRunSpec;
-        webPolicy: ExternalContextPolicy;
-        effectiveWeb: ExternalContextPolicy;
-        model: string | null;
-        workReportMode: WorkReportEnvelopeMode;
-        /** Route knobs the reducer's harness cannot honor (INV-105). */
-        ignored?: string[];
-      };
+  ) => Promise<PreparedReducer> | PreparedReducer;
   hardTimeoutMs: number;
   /** Production defaults to the process-reap proof window. */
   cleanupGraceMs?: number;
@@ -380,7 +376,7 @@ export async function runDeepScanReducer(
     });
     const pacing = { waiting: false, version: 0 };
     const watched = withInactivityWatchdog(
-      runModelGovernedRoute(args.routed, spec, { onHandoff: modelHandoff(telemetry) }),
+      runModelGovernedRoute(args.routed, spec, { onHandoff: modelHandoff(telemetry), telemetry }),
       {
         timeoutMs: deps.inactivityTimeoutMs,
         countsAsProgress: countsAsAgentProgress,
@@ -545,26 +541,27 @@ export async function resolveDeepScanSynthesis(
     deepScanSynthesis: { status, reducer_attempt_id: reducerAttemptId, reason },
     reducedReport: null,
   });
-  if (args.succeeded.length < 2) {
-    return unreduced("skipped", "single scout report needs no merge");
-  }
+  if (args.succeeded.length < 2) return unreduced("skipped", "single scout report needs no merge");
   if (args.budgetStopped || args.aborted) {
     return unreduced(
       "failed",
       args.aborted ? "run cancelled before synthesis" : "budget exhausted before synthesis",
     );
   }
-  // A successful scout's synthesize-capable route owns the merge.
-  const eligible = args.succeeded
+  const [primary, ...alternatives] = args.succeeded
     .map((s) => args.adapters.find((a) => a.adapter.id === s.harnessId && a.supportsSynthesize))
-    .find((a): a is RoutedAdapter => Boolean(a));
-  if (!eligible) {
-    return unreduced("failed", "no synthesize-capable route among the scout harnesses");
+    .filter((a): a is RoutedAdapter => Boolean(a));
+  if (!primary) return unreduced("failed", "no synthesize-capable route among the scout harnesses");
+  let routed: RoutedAdapter;
+  try {
+    routed = (await deps.readmit?.(primary, args.ledger, alternatives)) ?? primary;
+  } catch (error) {
+    return unreduced("failed", `reducer not admitted: ${safeErrorMessage(error)}`);
   }
   const reduced = await runDeepScanReducer(deps, {
     taskId: args.taskId,
     goal: args.goal,
-    routed: eligible,
+    routed,
     scoutReports: args.succeeded.map((s) => ({
       attemptId: s.attemptId,
       harnessId: s.harnessId,
@@ -587,10 +584,8 @@ export async function resolveDeepScanSynthesis(
       reducedReport: reduced.report,
     };
   }
-  // DeepScanSynthesis has no cancelled member; the outer run still terminalizes cancelled.
-  if (reduced.status === "cancelled") {
+  if (reduced.status === "cancelled")
     return unreduced("failed", "run cancelled during synthesis", DEEP_SCAN_REDUCER_ATTEMPT_ID);
-  }
   const reason =
     reduced.status === "budget_denied"
       ? `reducer budget-denied: ${classifyBudgetFailure({ denial: reduced.denial, terminal: args.ledger.terminal() }).safeMessage}`

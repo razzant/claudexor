@@ -16,7 +16,12 @@ import {
   responseRequestId,
   vendorErrorCode,
 } from "./response-diagnostics.js";
-import { classifyCodexFailure, parseCodexRetryAfter, withFailureFact } from "./response-failure.js";
+import {
+  classifyCodexFailure,
+  parseCodexRetryAfter,
+  textAccountDenialProblem,
+  withFailureFact,
+} from "./response-failure.js";
 import { boundReached } from "./response-bounds.js";
 
 export const CODEX_CONTINUATION_FORMAT = "codex.responses.v1";
@@ -262,8 +267,7 @@ export function providerProblem(
   const vendorType = vendorErrorCode(typeText);
   const vendorCode = vendorErrorCode(codeText ?? typeText);
   // The backend's own usage refusal is `usage_limit_reached`; the CLI renames it
-  // `usage_limit_exceeded` only on its rollout/app-server path (retry-signals.ts),
-  // so that name is no code of this vocabulary and stays generic here.
+  // `usage_limit_exceeded` only on its rollout/app-server path (retry-signals.ts).
   // An HTTP 5xx is always a server failure/overload, never a spent quota window.
   const serverStatus = status !== null && status >= 500;
   const quota =
@@ -435,8 +439,10 @@ export async function readResponsesStream(
   let terminal = false;
   let sawOutput = false;
   const done = new Map<number, Record<string, unknown>>();
-  const failedProblem = (value: unknown, started = false) => {
-    const base = providerProblem(null, value, response.headers, now());
+  const failedProblem = (value: unknown, started = false, at = now()) => {
+    const base =
+      textAccountDenialProblem(null, value, response.headers, at) ??
+      providerProblem(null, value, response.headers, at);
     const problem = contentRefusalProblem(base, value, refusals) ?? base;
     if (!started || record(problem.context.failure)?.cause === "content_refusal") return problem;
     const prev = record(problem.context.failure);

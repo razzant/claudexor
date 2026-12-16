@@ -5,6 +5,7 @@ import {
   codexProcessingMethods,
   codexProcessingArgs,
   applyCodexRunProcessing,
+  admitCodexPhysicalSend,
 } from "./processing-session.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 export { parseCodexRateLimitsResponse, parseCodexAccountResources } from "./quota.js";
@@ -703,13 +704,8 @@ async function* runCodex(
       env["CODEX_HOME"] = tempCodexHome;
     }
 
-    // Disable Codex.app's headless-incompatible node_repl MCP, but ONLY when the
-    // config codex will actually load (the resolved CODEX_HOME, else ~/.codex)
-    // already defines it — never create a transport-less partial entry on a scoped
-    // home (that broke codex startup, the "invalid transport" regression).
-    // Structured output: codex takes a FILE path. API routes may use their
-    // isolated CODEX_HOME; native routes must never write helper files into the
-    // vendor-owned native home, so they use a private temp directory.
+    // Exec's output-schema file may live in the isolated API-key home only;
+    // subscription writes must not touch the vendor's home.
     if (!runtime.runAppServer && spec.output_schema !== undefined && spec.output_schema !== null) {
       try {
         let dir = authRoute === "subscription" ? undefined : env["CODEX_HOME"];
@@ -728,11 +724,9 @@ async function* runCodex(
         );
       }
     }
-    // Probed in THIS run's resolved env, so a credential profile or API-key route
-    // gets its OWN account's catalog, not whichever one landed in the cache first.
-    // INV-105 on the RUN: version-gate snapshot-fallback trust, then ONE result —
-    // the receipt recorded here is the level both arg builders send and the
-    // DROP/CLAMP disclosure describes (preflight only saw the DEFAULT account).
+    // Probe the resolved account's catalog; preflight may have seen the default account.
+    // INV-105: gate snapshot trust by version, then use one resolution for the
+    // native arguments, receipt and omitted/clamped disclosure.
     const effort = await codexRunEffortResolution(spec, runtime, env, abortSignalFromSpec(spec));
     if (effort.event) yield effort.event;
     // A consumer that keeps reading after Stop must not resume this preamble
@@ -745,6 +739,7 @@ async function* runCodex(
       env["CODEX_HOME"],
       authRoute === "subscription",
     );
+    // Override node_repl only when configured; a partial entry breaks startup.
     const suppressNodeRepl = codexConfigHasNodeRepl(env["CODEX_HOME"]);
     if (!runtime.runAppServer) assertCodexExecSpec(spec);
     const args = runtime.runAppServer
@@ -766,7 +761,6 @@ async function* runCodex(
       authRoute === "subscription" ? ("vendor_native" as const) : ("managed_api_key" as const);
     const credentialSource =
       authRoute === "subscription" ? ("native_session" as const) : ("api_key_env" as const);
-    // Codex reports tokens, not cash; only explicit rates may supply an estimate.
     const model = spec.model_hint ?? process.env.CLAUDEXOR_CODEX_MODEL ?? null;
     const parseState: CodexParseState = {
       envelopeActive: !!spec.output_schema,
@@ -801,6 +795,11 @@ async function* runCodex(
       yield* withCodexVendorFailure(decorated, spec, env, () => decoration.nativeThreadId);
       return;
     }
+    admitCodexPhysicalSend(
+      { spec, env, managedSubscription: authRoute === "subscription" },
+      model,
+      false,
+    );
     const stream = runtime.runCliHarness({
       program: CODEX_PROGRAM,
       bin: resolveCodexBin(),

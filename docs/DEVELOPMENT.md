@@ -809,11 +809,14 @@ cannot serve falls back to ordinary service with its reason; an exact native
 treated as an exact request.
 Allowance admission is not a debit receipt. A ChatGPT plan can spend purchased
 credits beyond its included limits for Standard as well as Fast, and no Codex
-transport reports that debit, so every verified Codex subscription cost basis
-declares `debit: "unobserved"`. That work completes under unlimited, positive and
+transport reports that debit, so the ordinary included cost basis declares
+`debit: "unobserved"`. Ordinary included work completes under unlimited, positive and
 `finite(0)` caps with its reported cash unknown, never inferred as exact zero, in
 the run budget and the decision record alike; the finite cap governs only
 controllable cash and promises no provider-credit limit.
+Treat [explicit native credit admission](ARCHITECTURE.md#native-credit-admission)
+as a paid route for budget purposes. A verified login must not downgrade that
+route to the ordinary included basis during adapter preparation.
 API, unknown and premium routes, an earlier paid interval without a receipt, and
 actual cash receipts keep their meaning, including `cost_unverifiable`.
 Resolve native controls and mode-qualified billing before ranking and reservation;

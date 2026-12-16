@@ -9,14 +9,21 @@ import {
   ControlModelOperationDetail,
   ControlModelOperationAckRequest,
   ControlModelOperationControlRequest,
+  AccountCreditClient,
   Id,
   ModelOperationRequestKind,
   type ModelPayloadRef,
   type CancelReasonCode,
   type ModelOperationRequestKind as RequestKind,
+  type CreditApproval,
 } from "@claudexor/schema";
 import type { OperationDraft } from "./operation-draft.js";
 import { queryParam } from "./operation-parameters.js";
+import {
+  ACCOUNT_CREDITS_HEADER,
+  ACCOUNT_CREDITS_HEADER_PARAM,
+  readsAccountCredits,
+} from "./account-credits-read.js";
 import { assertOnlyQueryParams, optionalBooleanQuery, singleQuery } from "./query.js";
 import { requiredIdempotencyKey } from "./run-start.js";
 import { routeValue, serviceResponse } from "./route-stages.js";
@@ -33,6 +40,8 @@ export interface ModelRouteServices {
     requestedModel?: string,
     includeAdmission?: boolean,
     signal?: AbortSignal,
+    /** Client whose enabled credit consents allow a read-only discovery past spent subscriptions. */
+    creditClient?: string,
   ): Promise<unknown>;
   modelAccountCatalog(
     source: string,
@@ -47,7 +56,9 @@ export interface ModelRouteServices {
     requestKind?: RequestKind,
     captureRoutingEvidence?: boolean,
     typedRefusals?: boolean,
+    creditApproval?: CreditApproval,
   ): Promise<unknown>;
+  lookupModelOperation: ModelRouteServices["createModelOperation"];
   getModelOperation(id: string, includePreparation?: boolean): Promise<unknown>;
   readModelResult(id: string): Promise<{ bytes: Buffer; sha256: string }>;
   acknowledgeModelResult(id: string, sha256: string): Promise<unknown>;
@@ -96,11 +107,15 @@ export async function handleModelRoute(
         "requestedModel",
         "view",
         "includeAdmission",
+        "creditClient",
       ]);
       const profile = singleQuery(query, "credentialProfileId");
       const model = singleQuery(query, "requestedModel");
       const view = catalogView(query);
       const admission = optionalBooleanQuery(query, "includeAdmission") === true;
+      const creditClient = singleQuery(query, "creditClient");
+      if (creditClient !== undefined && (model === undefined || view === "accounts"))
+        throw new Error("creditClient requires requestedModel and selected-account discovery");
       if (admission && (model === undefined || view === "accounts"))
         throw new Error("includeAdmission requires requestedModel and selected-account discovery");
       if (view === "accounts" && model !== undefined)
@@ -111,6 +126,8 @@ export async function handleModelRoute(
         model: model === undefined ? undefined : ModelCallRequest.shape.model.parse(model),
         view,
         admission,
+        creditClient:
+          creditClient === undefined ? undefined : AccountCreditClient.parse(creditClient),
       };
     });
     if (!input.ok) return true;
@@ -118,17 +135,20 @@ export async function handleModelRoute(
       return false;
     const lifetime = readLifetime(req, res);
     try {
-      const value = await routeValue(ctx, res, 500, () =>
-        input.value.view === "accounts"
-          ? services!.modelAccountCatalog!(input.value.source, input.value.profile, lifetime.signal)
-          : services!.modelCatalog!(
-              input.value.source,
-              input.value.profile,
-              input.value.model,
-              input.value.admission,
-              lifetime.signal,
-            ),
-      );
+      const value = await routeValue(ctx, res, 500, () => {
+        const { source, profile, model, admission, view, creditClient } = input.value;
+        if (view === "accounts")
+          return services!.modelAccountCatalog!(source, profile, lifetime.signal);
+        const args: Parameters<ModelRouteServices["modelCatalog"]> = [
+          source,
+          profile,
+          model,
+          admission,
+          lifetime.signal,
+        ];
+        if (creditClient !== undefined) args.push(creditClient);
+        return services!.modelCatalog!(...args);
+      });
       if (!value.ok) return true;
       return serviceResponse(ctx, res, "modelCatalog", () =>
         ctx.json(
@@ -147,44 +167,10 @@ export async function handleModelRoute(
     }
   }
 
-  if (method === "POST" && path === "/model-operations") {
-    if (!services?.createModelOperation) return false;
-    const input = await routeValue(ctx, res, 400, async () => {
-      const query = new URL(req.url ?? "/", "http://localhost");
-      const kind = singleQuery(query, "requestKind");
-      const requestKind = kind === undefined ? undefined : ModelOperationRequestKind.parse(kind);
-      const effort = optionalBooleanQuery(query, "captureEffortEvidence");
-      const capture = optionalBooleanQuery(query, "captureFailureEvidence");
-      const routing = optionalBooleanQuery(query, "captureRoutingEvidence");
-      const typedRefusals = optionalBooleanQuery(query, "typedRefusals");
-      if (requestKind !== undefined && (effort || capture || routing || typedRefusals))
-        throw new Error(
-          "requestKind=image cannot be combined with captureEffortEvidence, captureFailureEvidence, captureRoutingEvidence or typedRefusals",
-        );
-      const key = requiredIdempotencyKey(req);
-      const { request } = ControlModelOperationCreateRequest.parse(await ctx.readBody(req));
-      const args: Parameters<ModelRouteServices["createModelOperation"]> = [
-        request,
-        key,
-        capture || undefined,
-        effort || undefined,
-        requestKind,
-        routing || undefined,
-        typedRefusals || undefined,
-      ];
-      // Preserve the legacy service call when a caller omits or disables an option.
-      while (args.at(-1) === undefined) args.pop();
-      return args;
-    });
-    if (!input.ok) return true;
-    const value = await routeValue(ctx, res, 500, () =>
-      services.createModelOperation!(...input.value),
-    );
-    if (!value.ok) return true;
-    return serviceResponse(ctx, res, "createModelOperation", () =>
-      ctx.json(res, 202, publicModelOperation(value.value)),
-    );
-  }
+  if (method === "POST" && path === "/model-operations")
+    return handleModelOperationPost(ctx, req, res, "createModelOperation");
+  if (method === "POST" && path === "/model-operations/lookup")
+    return handleModelOperationPost(ctx, req, res, "lookupModelOperation");
   const detailMatch = /^\/model-operations\/([^/]+)$/.exec(path);
   const resultMatch = /^\/model-operations\/([^/]+)\/result$/.exec(path);
   const ackMatch = /^\/model-operations\/([^/]+)\/ack$/.exec(path);
@@ -255,16 +241,77 @@ export async function handleModelRoute(
       : services!.getModelOperation!(id.value);
   });
   if (!value.ok) return true;
-  return serviceResponse(ctx, res, "modelOperation", () =>
-    ctx.json(res, 200, publicModelOperation(value.value, timing.value)),
-  );
+  return serviceResponse(ctx, res, "modelOperation", () => {
+    res.appendHeader("Vary", ACCOUNT_CREDITS_HEADER);
+    return ctx.json(res, 200, publicModelOperation(value.value, timing.value, req));
+  });
+}
+
+async function handleModelOperationPost(
+  ctx: Context,
+  req: IncomingMessage,
+  res: ServerResponse,
+  operation: "createModelOperation" | "lookupModelOperation",
+): Promise<boolean> {
+  const services = ctx.services;
+  if (!services?.[operation]) return false;
+  const input = await routeValue(ctx, res, 400, async () => {
+    const query = new URL(req.url ?? "/", "http://localhost");
+    const kind = singleQuery(query, "requestKind");
+    const requestKind = kind === undefined ? undefined : ModelOperationRequestKind.parse(kind);
+    const effort = optionalBooleanQuery(query, "captureEffortEvidence");
+    const capture = optionalBooleanQuery(query, "captureFailureEvidence");
+    const routing = optionalBooleanQuery(query, "captureRoutingEvidence");
+    const typedRefusals = optionalBooleanQuery(query, "typedRefusals");
+    if (requestKind !== undefined && (effort || capture || routing || typedRefusals))
+      throw new Error(
+        "requestKind=image cannot be combined with captureEffortEvidence, captureFailureEvidence, captureRoutingEvidence or typedRefusals",
+      );
+    const key = requiredIdempotencyKey(req);
+    const { request, creditApproval } = ControlModelOperationCreateRequest.parse(
+      await ctx.readBody(req),
+    );
+    if (requestKind !== undefined && creditApproval)
+      throw Object.assign(new Error("Credit approval requires a text request"), {
+        code: "unsupported_parameter",
+        status: 400,
+      });
+    const args: Parameters<ModelRouteServices["createModelOperation"]> = [
+      request,
+      key,
+      capture || undefined,
+      effort || undefined,
+      requestKind,
+      routing || undefined,
+      typedRefusals || undefined,
+      creditApproval,
+    ];
+    // Preserve the legacy service call when a caller omits or disables an option.
+    while (args.at(-1) === undefined) args.pop();
+    return args;
+  });
+  if (!input.ok) return true;
+  const value = await routeValue(ctx, res, 500, () => services[operation]!(...input.value));
+  if (!value.ok) return true;
+  return serviceResponse(ctx, res, operation, () => {
+    res.appendHeader("Vary", ACCOUNT_CREDITS_HEADER);
+    const status = operation === "lookupModelOperation" ? 200 : 202;
+    return ctx.json(res, status, publicModelOperation(value.value, false, req));
+  });
 }
 
 /** Older strict clients keep their operation DTO; durable receipts always keep
  * timings, and a diagnostic GET can explicitly request the additive field. */
-function publicModelOperation(value: unknown, includePreparation = false) {
-  const { preparation, ...detail } = ControlModelOperationDetail.parse(value);
-  return includePreparation && preparation ? { ...detail, preparation } : detail;
+function publicModelOperation(value: unknown, includePreparation: boolean, req: IncomingMessage) {
+  const detail = ControlModelOperationDetail.parse(value);
+  if (!includePreparation) delete detail.preparation;
+  // An admission rides every stored dispatch state, failed and recovered ones
+  // included; only an opted-in reader sees it.
+  if (!readsAccountCredits(req)) {
+    const { creditAdmission: _creditAdmission, ...legacyDispatch } = detail.dispatch;
+    detail.dispatch = legacyDispatch;
+  }
+  return detail;
 }
 
 function catalogView(query: URL): "accounts" | undefined {
@@ -328,6 +375,47 @@ function withoutCapabilityFingerprint<T extends { capabilityFingerprint?: string
   return rest;
 }
 
+const MODEL_OPERATION_POST = {
+  method: "POST",
+  requestSchema: "ControlModelOperationCreateRequest",
+  responseSchema: "ControlModelOperationDetail",
+  responseKind: "json",
+  idempotency: "key_required",
+  parameters: [
+    queryParam({
+      name: "requestKind",
+      enum: ["image"],
+      description:
+        "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture and typed refusals. Absent from this descriptor means the engine has no image operations.",
+    }),
+    queryParam({
+      name: "captureEffortEvidence",
+      enum: ["true", "false"],
+      description:
+        "Retain typed effort preparation and observation evidence in the private result. Omitted or false preserves the legacy result shape; the choice is bound to idempotency.",
+    }),
+    queryParam({
+      name: "captureFailureEvidence",
+      enum: ["true", "false"],
+      description:
+        "Retain exact failed-response bytes and exception details in the private result. Omitted or false preserves the legacy result shape.",
+    }),
+    queryParam({
+      name: "captureRoutingEvidence",
+      enum: ["true", "false"],
+      description:
+        "Attach account-routing evidence (selection reason, differential outcome, pool events) to the result, receipt and detail. Omitted or false preserves the legacy shapes for strict clients; the choice is bound to idempotency. Capability refusal facts in problem.context are not gated.",
+    }),
+    queryParam({
+      name: "typedRefusals",
+      enum: ["true", "false"],
+      description:
+        "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence.",
+    }),
+    ACCOUNT_CREDITS_HEADER_PARAM,
+  ],
+} satisfies Omit<OperationDraft, "path" | "mutability">;
+
 /** Kept alongside the actual route contract; the common catalog projects IDs and auth. */
 export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
   {
@@ -378,50 +466,26 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
         description:
           "Select one account through this model's authentication, quota and source inventory policy; omitted discovers without a model constraint.",
       }),
+      queryParam({
+        name: "creditClient",
+        schemaRef: "CreditApproval#/properties/client",
+        description:
+          "With requestedModel, select using this client's credit consent after ordinary subscriptions. Admits a catalog read, never a generation; cannot combine with account view.",
+      }),
     ],
   },
   {
-    method: "POST",
+    ...MODEL_OPERATION_POST,
     path: "/v2/model-operations",
     mutability: "mutating",
-    requestSchema: "ControlModelOperationCreateRequest",
-    responseSchema: "ControlModelOperationDetail",
-    responseKind: "json",
     summary: "Accept one idempotent model generation without an agent run.",
-    parameters: [
-      queryParam({
-        name: "requestKind",
-        enum: ["image"],
-        description:
-          "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture and typed refusals. Absent from this descriptor means the engine has no image operations.",
-      }),
-      queryParam({
-        name: "captureEffortEvidence",
-        enum: ["true", "false"],
-        description:
-          "Retain typed effort preparation and observation evidence in the private result. Omitted or false preserves the legacy result shape; the choice is bound to idempotency.",
-      }),
-      queryParam({
-        name: "captureFailureEvidence",
-        enum: ["true", "false"],
-        description:
-          "Retain exact failed-response bytes and exception details in the private result. Omitted or false preserves the legacy result shape.",
-      }),
-      queryParam({
-        name: "captureRoutingEvidence",
-        enum: ["true", "false"],
-        description:
-          "Attach account-routing evidence (selection reason, differential outcome, pool events) to the result, receipt and detail. Omitted or false preserves the legacy shapes for strict clients; the choice is bound to idempotency. Capability refusal facts in problem.context are not gated.",
-      }),
-      queryParam({
-        name: "typedRefusals",
-        enum: ["true", "false"],
-        description:
-          "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence.",
-      }),
-    ],
-    idempotency: "key_required",
     completion: "durable_handle",
+  },
+  {
+    ...MODEL_OPERATION_POST,
+    path: "/v2/model-operations/lookup",
+    mutability: "read_only",
+    summary: "Read an accepted model operation using its original create identity; never enqueue.",
   },
   {
     method: "GET",
@@ -438,6 +502,7 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
         description:
           "Include recorded pre-dispatch step and process timings. Omitted or false preserves the earlier strict operation shape.",
       }),
+      ACCOUNT_CREDITS_HEADER_PARAM,
     ],
   },
   {
@@ -457,6 +522,7 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
     responseSchema: "ControlModelOperationDetail",
     responseKind: "json",
     summary: "Acknowledge the exact result digest and release temporary model bytes.",
+    parameters: [ACCOUNT_CREDITS_HEADER_PARAM],
     idempotency: "natural",
   },
   {
@@ -467,6 +533,7 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
     responseSchema: "ControlModelOperationDetail",
     responseKind: "json",
     summary: "Cancel an existing model operation; settled results remain settled.",
+    parameters: [ACCOUNT_CREDITS_HEADER_PARAM],
     idempotency: "natural",
   },
 ];

@@ -7,6 +7,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import {
+  CreditApproval,
+  CreditAdmission,
+  ControlAccountCreditsResponse,
+  ControlAccountCreditsUpdateRequest,
+  AccountCreditGrants,
   HarnessProgram,
   SelectedHarnessProgram,
   HarnessProgramIdentity,
@@ -279,6 +284,11 @@ for (const name of readdirSync(outDir)) {
 }
 
 const schemas = {
+  CreditApproval,
+  CreditAdmission,
+  ControlAccountCreditsResponse,
+  ControlAccountCreditsUpdateRequest,
+  AccountCreditGrants,
   RunTimeLimitRequest,
   RunTimeLimitSnapshot,
   RunDeadlineSetRequest,

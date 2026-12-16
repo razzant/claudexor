@@ -1,8 +1,7 @@
 /** Agent and Ask share one per-attempt continuation owner. Once any try acts,
- * a later try never replays the work order: quota hops to another account with
- * the session or a packet; transport resumes on the same account under max_retries.
- * A hop target's proven account-only refusal can hop again. Pins never rotate.
- * See ARCHITECTURE "In-run continuation" for the carrier and evidence rules. */
+ * later tries never replay the work order: quota and account-only hop refusals
+ * move the session or a packet; transport resumes under max_retries. Pins never
+ * rotate. See ARCHITECTURE "In-run continuation" for carrier and evidence rules. */
 import { CONTINUITY_IDENTITY_MISMATCH_CODE, acceptedTryOutput } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
@@ -51,6 +50,7 @@ import {
 } from "./pre-progress-refusal.js";
 import { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
+import { stopUncertainPaidContinuation } from "./run-credit-dispatch.js";
 
 export class InRunContinuity {
   private capsule: SessionCapsule | null;
@@ -270,6 +270,7 @@ export class InRunContinuity {
         });
       return { kind: "break" };
     }
+    if (stopUncertainPaidContinuation(facts)) return this.breakWith("other");
     if (facts.requestRefused || facts.telemetry.billingRefused) return this.breakWith("other");
     const modeRefusal = reasoningModeTerminal(facts.runSpec, facts.telemetry.effortResolution);
     if (modeRefusal) {

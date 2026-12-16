@@ -1,5 +1,6 @@
 /** /v2/quota control services over the daemon's QuotaRegistry. */
 import type { QuotaRegistry } from "@claudexor/daemon";
+import { profileHeadroomBreach, profileQuotaBlock } from "@claudexor/orchestrator";
 import {
   ControlQuotaFreshnessResponse,
   ControlAccountResourcesFreshnessResponse,
@@ -7,17 +8,89 @@ import {
   ControlQuotaRefreshRequest,
   accountResourceSourceHarnesses,
   emptyResourceFacet,
+  quotaSnapshotIdentity,
   withQuotaAvailability,
   type ControlQuotaResponse,
   type ControlAccountResourcesResponse,
   type AccountResourceSnapshot,
   type AccountResourceTarget,
+  type QuotaAdmissionSnapshot,
 } from "@claudexor/schema";
 import { accountManagementTarget } from "./account-management.js";
 import { openRouterKeyCredentials } from "./openrouter-key-source.js";
 
-type AvailabilityScope = Pick<ControlQuotaRefreshRequest, "requestKind" | "model">;
+type AvailabilityScope = Pick<ControlQuotaRefreshRequest, "requestKind" | "model"> & {
+  admission?: readonly QuotaAdmissionSnapshot[];
+};
 type KeyBinding = { target: AccountResourceTarget; fingerprint: string };
+
+/** Project undated Codex text blocks from admission evidence. Neither the
+ * measurements nor the generic clock-based availability rule change. */
+function projectedQuota(
+  response: ControlQuotaResponse,
+  { admission = [], ...scope }: AvailabilityScope,
+): ControlQuotaResponse {
+  const now = response.refreshed_at ? new Date(response.refreshed_at) : new Date();
+  const quota = withQuotaAvailability(response, { ...scope, now });
+  if (scope.requestKind === "image") return quota;
+  const bySnapshot = new Map(admission.map((row) => [quotaSnapshotIdentity(row), row]));
+  return {
+    ...quota,
+    snapshots: quota.snapshots.map((row) => {
+      const { harness, credential_route, subject_id } = row.subject;
+      if (
+        row.availability?.state !== "available" ||
+        harness !== "codex" ||
+        credential_route !== "vendor_native" ||
+        subject_id === null
+      )
+        return row;
+      const evidence = bySnapshot.get(row.snapshot_id ?? "");
+      if (!evidence) return row;
+      const model = scope.model ?? null;
+      const breach = profileHeadroomBreach(
+        [evidence],
+        harness,
+        subject_id,
+        1,
+        model,
+        "text",
+        now.getTime(),
+      );
+      const spentWindow = breach?.resets_at === null ? breach.constraint_id : null;
+      if (!evidence.includedUsageDenied && !spentWindow) return row;
+      // A dated block or independent usage refusal already has its own row.
+      // Keep the explicit included-use denial only on the snapshot that carries it.
+      const block = profileQuotaBlock(
+        admission,
+        harness,
+        subject_id,
+        "local_session",
+        model,
+        now,
+        "text",
+      );
+      const constraintId = !block
+        ? spentWindow
+        : evidence.includedUsageDenied &&
+            block.kind === "exhausted" &&
+            block.reopening === "unknown"
+          ? block.constraint_id
+          : null;
+      return constraintId
+        ? {
+            ...row,
+            availability: {
+              ...row.availability,
+              state: "exhausted",
+              blocking_constraints: [constraintId],
+              resets_at: null,
+            },
+          }
+        : row;
+    }),
+  };
+}
 
 const API_KEY_HARNESSES = accountResourceSourceHarnesses("api_key");
 const targetKey = (target: AccountResourceTarget) =>
@@ -67,7 +140,7 @@ export function accountResourcesResponse(
   includeApiKeys = false,
 ): ControlAccountResourcesResponse {
   return {
-    ...withQuotaAvailability(response, scope),
+    ...projectedQuota(response, scope),
     resources: publishedResources(resources, includeApiKeys),
   };
 }
@@ -139,7 +212,7 @@ export function legacyQuotaResponse(
   resources = registry.readResources?.() ?? [],
   scope: AvailabilityScope = {},
 ): ControlQuotaResponse {
-  const decorated = withQuotaAvailability(response, scope);
+  const decorated = projectedQuota(response, scope);
   return {
     ...decorated,
     snapshots: decorated.snapshots.map((snapshot) => {
@@ -157,7 +230,7 @@ export function constraintFreshnessQuotaResponse(
   scope: AvailabilityScope = {},
   resources = registry.readResources?.() ?? [],
 ): ControlQuotaFreshnessResponse {
-  const decorated = withQuotaAvailability(registry.readConstraintFreshness(), scope);
+  const decorated = projectedQuota(registry.readConstraintFreshness(), scope);
   return ControlQuotaFreshnessResponse.parse({
     ...decorated,
     snapshots: decorated.snapshots.map((snapshot) => {
@@ -180,13 +253,17 @@ export function constraintFreshnessQuotaResponse(
 export function quotaControlServices(quotaRegistry: () => QuotaRegistry) {
   return {
     quota: async (input?: ControlQuotaReadRequest) => {
-      const { view, includeApiKeys, ...scope } = ControlQuotaReadRequest.parse(input ?? {});
+      const { view, includeApiKeys, ...request } = ControlQuotaReadRequest.parse(input ?? {});
       if (includeApiKeys && view !== "resources" && view !== "resources_freshness")
         throw Object.assign(
           new Error("includeApiKeys requires view=resources or view=resources_freshness"),
           { status: 400, code: "invalid_request" },
         );
       const registry = quotaRegistry();
+      const scope: AvailabilityScope = {
+        ...request,
+        admission: registry.readAdmission().snapshots,
+      };
       if (view === "resources_freshness") {
         const resources = registry.readResources();
         const response = constraintFreshnessQuotaResponse(registry, scope, resources);
@@ -222,17 +299,12 @@ export function quotaControlServices(quotaRegistry: () => QuotaRegistry) {
         });
       const request = ControlQuotaRefreshRequest.parse(body);
       if (request.target) validateRefreshTarget(request.target, includeApiKeys);
-      if (view === "resources") {
-        const result = await quotaRegistry().refreshResources(request.target);
-        return {
-          ...withQuotaAvailability(result, request),
-          resources: publishedResources(result.resources, includeApiKeys),
-        };
-      }
-      return withQuotaAvailability(
-        legacyQuotaResponse(quotaRegistry(), await quotaRegistry().refresh(request.target)),
-        request,
-      );
+      const registry = quotaRegistry();
+      const { response, resources, admission } = await registry.refreshWithCursor(request.target);
+      const scope: AvailabilityScope = { ...request, admission: admission.snapshots };
+      return view === "resources"
+        ? accountResourcesResponse(registry, response, resources, scope, includeApiKeys)
+        : legacyQuotaResponse(registry, response, resources, scope);
     },
   };
 }

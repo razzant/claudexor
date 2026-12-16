@@ -356,7 +356,7 @@ export function toCandidateEvidence(
 
 /** Convergence-loop terminal facts, ONE precedence owner (D-16 r8):
  * converged > interrupted (context exhausted or the max-turns cap, never arbitrated) >
- * stuck_no_progress > operator cancel > budget_exhausted > not_converged. */
+ * stuck_no_progress > operator cancel > budget_exhausted > unavailable route > not_converged. */
 export function convergenceOutcomeFacts(
   state: {
     converged: boolean;
@@ -364,6 +364,7 @@ export function convergenceOutcomeFacts(
     stuckNoProgress: boolean;
     aborted: boolean;
     exhausted: boolean;
+    routeUnavailable?: boolean;
   },
   cancelFacts: () => RunOutcomeFacts,
 ): RunOutcomeFacts {
@@ -372,5 +373,6 @@ export function convergenceOutcomeFacts(
   if (state.stuckNoProgress) return makeOutcomeFacts("failed", { reason: "stuck_no_progress" });
   if (state.aborted) return cancelFacts();
   if (state.exhausted) return makeOutcomeFacts("failed", { reason: "budget_exhausted" });
+  if (state.routeUnavailable) return makeOutcomeFacts("failed", { reason: "harness_failed" });
   return makeOutcomeFacts("failed", { reason: "not_converged" });
 }

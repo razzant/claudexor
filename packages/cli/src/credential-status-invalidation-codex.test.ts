@@ -112,7 +112,8 @@ async function listed(profile: CredentialProfile): Promise<string[]> {
 
 const accounts = createAccountEvidence();
 const readiness = { invalidate() {} };
-const quota = () => ({ noteCredentialChange() {} }) as unknown as QuotaRegistry;
+const quota = () =>
+  ({ noteCredentialChange() {}, readResources: () => [] }) as unknown as QuotaRegistry;
 /** A later invalidation step can throw while a global quota generation
  * awaits recovery; it must not prevent the earlier catalog clear. */
 const failingQuota = () =>

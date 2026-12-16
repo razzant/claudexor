@@ -104,6 +104,14 @@ export function threadTurnCreateIdempotency(
   return { key, client: "control-api", request: { threadId, body } };
 }
 
+/** The recorded params of a refused turn without its per-request credit
+ * approval; every other recorded field is replayed verbatim. */
+function withoutCreditApproval(params: unknown): unknown {
+  if (!params || typeof params !== "object" || Array.isArray(params)) return params;
+  const { creditApproval: _creditApproval, ...rest } = params as Record<string, unknown>;
+  return rest;
+}
+
 /**
  * POST /threads/:id/turns — create the turn record FIRST (single-writer), then
  * enqueue its run. Per-thread serialization: concurrent turns on one thread
@@ -469,8 +477,13 @@ export function handleThreadTurnRetry(
         );
       }
       const replayParams = last?.params;
+      // A turn retry re-enqueues the refused turn as a NEW command and takes no
+      // caller body: the journal's per-request credit approval is never
+      // inherited (#842). The same stripped params bind the replay read and the
+      // new command, so one key still names one request.
+      const retryParams = withoutCreditApproval(replayParams);
       if (last && ctx.daemon.findAccepted) {
-        const prior = await ctx.daemon.findAccepted(replayParams, {
+        const prior = await ctx.daemon.findAccepted(retryParams, {
           idempotencyKey,
           clientId: "control-api",
           operation: "thread.turn.retry",
@@ -518,11 +531,11 @@ export function handleThreadTurnRetry(
       // the replay fails. Honest, ordering-independent, no lost refusals.
       let job: { id: string };
       try {
-        job = await ctx.daemon.enqueue(replayParams, {
+        job = await ctx.daemon.enqueue(retryParams, {
           idempotencyKey,
           clientId: "control-api",
           operation: "thread.turn.retry",
-          idempotencyRequest: replayParams,
+          idempotencyRequest: retryParams,
         });
       } catch (err) {
         // A failed replay ENQUEUE is a fresh refusal — but the ORIGINAL job

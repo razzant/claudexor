@@ -1,4 +1,10 @@
 import type { EventLedger } from "./store-contracts.js";
+import {
+  CODEX_INCLUDED_USAGE,
+  parseCodexIncludedUsage,
+  type CodexIncludedUsage,
+} from "./codex-included-usage.js";
+import { CODEX_CREDIT_RETIREMENT, parseCodexCreditRetirement } from "./codex-credit-retirement.js";
 import { hashJson } from "@claudexor/util";
 import {
   AccountResourcesInvalidated,
@@ -27,6 +33,8 @@ const REPLAY_TYPES = [
   UPSERTED,
   WINDOW_OBSERVED,
   WINDOW_SUPERSEDED,
+  CODEX_INCLUDED_USAGE,
+  CODEX_CREDIT_RETIREMENT,
   REMOVED,
   PROJECTION_UPDATED,
 ];
@@ -47,6 +55,10 @@ export function replayQuotaJournal(
     applyResources: (value: AccountResourceObservation) => void;
     invalidateResources: (target: AccountTarget, at: string) => void;
     remove: (harness: string, id: string | null, resources: boolean) => void;
+    restoreIncludedUsage: (value: CodexIncludedUsage) => void;
+    restoreCreditRetirement: (
+      value: NonNullable<ReturnType<typeof parseCodexCreditRetirement>>,
+    ) => void;
   },
 ) {
   let projectionSignature: string | null = null;
@@ -95,6 +107,17 @@ export function replayQuotaJournal(
     // matching legacy upsert. If the writer stopped or another record
     // intervened, ignore the incomplete prepare on replay.
     pendingScoped = null;
+    if (record.type === CODEX_INCLUDED_USAGE) {
+      const evidence = parseCodexIncludedUsage(record.payload);
+      if (evidence) owner.restoreIncludedUsage(evidence);
+      rawMutationAfterMarker = true;
+      continue;
+    }
+    if (record.type === CODEX_CREDIT_RETIREMENT) {
+      const retirement = parseCodexCreditRetirement(record.payload);
+      if (retirement) owner.restoreCreditRetirement(retirement);
+      continue;
+    }
     if (record.type === RESOURCES_INVALIDATED) {
       const value = AccountResourcesInvalidated.parse(record.payload);
       owner.invalidateResources(value.target, value.observed_at);

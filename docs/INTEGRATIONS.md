@@ -10,7 +10,7 @@ changing Claudexor.
 
 | Surface | Current role | Stability |
 |---|---|---|
-| CLI | Human and automation entrypoint: run verbs (init, ask — `--deep-scan` for the research sweep — agent — `--delegate` for the delegation belt — best-of, plan, create), run inspection/recovery (inspect, follow, thread, runs-wait, task-group-runs, next-message, next-message-read, retry, run-again, apply, decision, review, thread-retire), attachment ingress (store-identity, upload-import, upload-create, upload-import-local, upload-status, upload-finalize, upload-cancel), ops (project, models, harness, scanner, doctor, quota, account-reset, accounts, plugin, daemon, gc, auth, secrets, profiles, settings, trust, setup, remote, release), and agent introspection (capabilities, about, `help --json`). `runs-wait` observes existing handles read-only through `--targets-json` and optional `--wait-ms`, with `--json` or `--json-stream` output. `task-group-runs` reads one bounded retained group page. `next-message` creates, replaces or clears an authorized one-shot draft; `next-message-read` reads its bounded content and editing handles. | Stable contract: the verb/flag surface (`help --json`) and `--json` output keys on run paths (add-only). JSON support exists on primary machine-readable paths, not every subcommand. |
+| CLI | Human and automation entrypoint: run verbs (init, ask — `--deep-scan` for the research sweep — agent — `--delegate` for the delegation belt — best-of, plan, create), run inspection/recovery (inspect, follow, thread, runs-wait, task-group-runs, next-message, next-message-read, retry, run-again, apply, decision, review, thread-retire), attachment ingress (store-identity, upload-import, upload-create, upload-import-local, upload-status, upload-finalize, upload-cancel), ops (project, models, harness, scanner, doctor, quota, account-reset, [account-credits](#account-credit-consent), accounts, plugin, daemon, gc, auth, secrets, profiles, settings, trust, setup, remote, release), and agent introspection (capabilities, about, `help --json`). `runs-wait` observes existing handles read-only through `--targets-json` and optional `--wait-ms`, with `--json` or `--json-stream` output. `task-group-runs` reads one bounded retained group page. `next-message` creates, replaces or clears an authorized one-shot draft; `next-message-read` reads its bounded content and editing handles. | Stable contract: the verb/flag surface (`help --json`) and `--json` output keys on run paths (add-only). JSON support exists on primary machine-readable paths, not every subcommand. |
 | Daemon and control API | Local durable queue, Agent runs, caller-owned model and image operations, artifacts, SSE events, settings, harness status, secrets metadata, apply, and run control. | Stable contract: endpoints and DTOs per `docs/reference/endpoints.json` + generated schemas (add-only fields). Loopback + bearer token only. |
 | MCP server | Exposes Claudexor tools to MCP clients. `claudexor_runs_wait` projects the same read-only observation with `targets: [{runId, seen?}]` and optional `waitMs`. | Stable contract: the tool set with input/output schemas. Tool list follows the implementation, not old docs. |
 | ACP server | Lets compatible editors or agents talk to Claudexor as a local agent surface. | Experimental (may change in minors, disclosed in the CHANGELOG). |
@@ -41,6 +41,25 @@ local history before acknowledging custody. See [lifecycle and
 capacity](ARCHITECTURE.md#caller-owned-model-operations) and [transport
 limitations](FEATURES.md).
 
+If a create response is lost before you receive the operation id, discover
+`POST /v2/model-operations/lookup` in `GET /v2/operations`. Send the original
+`Idempotency-Key`, create body (including the original `creditApproval`, if
+present), and create query flags. The endpoint reads the accepted command only;
+it neither checks nor releases the uploaded bytes, even if the input was already
+released. A hit returns `200 ControlModelOperationDetail` with the same id and
+current result custody. `X-Claudexor-Account-Credits: 1` exposes any recorded
+`dispatch.creditAdmission`, even after consent is revoked; the header does not
+authorize spending. With the id, use the ordinary detail and result GETs.
+
+`409 idempotency_conflict` means the key names a different request.
+`404 model_operation_not_found` only means this read found no retained command;
+the first request may still be in flight, or its receipt may have expired. If a
+potentially paid create has an unknown outcome, neither a miss, an unavailable
+lookup nor a downgrade to an engine without it permits another create POST.
+An older strict engine may also return 404 for a retained operation created
+with `creditApproval`, even if the send used included usage. Use a supporting
+engine to recover it within retention; the 404 is not evidence of data loss.
+
 For images, discover `requestKind=image` on the create operation and the
 source's `imageGeneration` facet in the accounts view. The query value is the
 string `image`; the create descriptor's description names the separate generated
@@ -62,6 +81,10 @@ catalog. Keep unknown model metadata unknown, and keep acquisition failures
 distinct. The response adds declared client-version facts; without the opt-in,
 the legacy envelope remains unchanged. This is permission to attempt, not evidence
 that a generation completed or that an older uncertain request can be replayed.
+For credit-aware catalog selection, negotiate the optional `creditClient`
+parameter and use it only with an exact `requestedModel` on selected-account
+discovery (not `view=accounts`). It reads that client's saved grants for catalog
+selection; a later generation still needs its own [approval](#account-credit-consent).
 
 Processing uses the optional `processingPreference` contract and the
 [single advisory rule](DEVELOPMENT.md#processing-preference). Discover account
@@ -605,15 +628,27 @@ body to compute `state` against the model the caller intends to spend
 is `claudexor quota [--refresh] --json`. Request-kind availability selection is
 HTTP-only (`requestKind` on GET/POST quota); CLI and MCP retain text-default
 availability. JSON retains raw image constraints; CLI text has only vendor labels.
+For a named Codex account, a current payer-bound denial of included text usage
+can change otherwise available quota to `exhausted` in quota views and the
+Accounts snapshot: `blocking_constraints: ["codex:ordinary_usage_denied"]`,
+`resets_at: null`. The measured ratio and dated blocks are unchanged; temporarily
+losing payer proof does not remove the [current denial](ARCHITECTURE.md#native-credit-admission).
+For the same native Codex text scope, a fresh 100% window with no reset also
+projects `exhausted` with `resets_at: null`, but names the measured window's ID
+in `blocking_constraints`. This uses the exact admission model scope and leaves
+dated blocks and independent provider refusals in place. It does not authorize credits.
 Typed account resources are opt-in: request `view=resources` on either quota
 operation, or on `GET /v2/credential-profiles` with `snapshot=true`. Detect the query
 parameter in the operation catalog. The rich quota response adds `resources`, with
 independent balances, spending, reset offers and diagnostic facets per exact account.
 POST quota accepts `target: {harness, profile_id}` for selected-account refresh.
 The CLI equivalent is `claudexor quota --resources --refresh --profile claude/work --json`.
-Amounts preserve decimal strings, units and nullable provider scale/currency; failed
-reads retain stale values rather than inventing zero. Render reset descriptions and
-contextual diagnostic details instead of raw native scope/reason identifiers.
+Amounts preserve decimal strings, units and nullable provider scale/currency.
+Failed reads can retain last-known values. For named Codex accounts, a poll
+with unconfirmed payer evidence clears financial facets; a confirmed payer's
+unreported facets are also cleared. These clears are null/unknown and dated to
+the poll, so a later failure cannot restore the old amount. Render contextual
+diagnostics rather than native identifiers.
 Per-window freshness is a separate GET-only opt-in: `GET /v2/quota` with query
 `view=constraint_freshness` returns `ControlQuotaFreshnessResponse`, the legacy shape
 with a required `freshness` (`fresh`, `stale` or `unknown`) on every constraint, so an
@@ -633,10 +668,10 @@ this read.
 `resources` retains independently dated facets, and required
 `availability_scope: {basis: "quota_block", model: string|null, requestKind: "text"|"image"}` echoes the
 exact supplied model and effective request kind (omitted means null/text).
-The basis names the existing `profileQuotaBlock` quota-blocking projection,
-including its deliberately loose alias matching and declared prefixes; it is not
-a promise of all dispatch/admission checks. BudgetLedger threshold/model checks
-are distinct. Null is the unspecified vendor route, not a claim about all models.
+The basis names the existing `profileQuotaBlock` clock-based projection, with the
+named Codex cases above. Clock-based matching retains its loose aliases and declared
+prefixes. This is not a promise of all dispatch checks or configured reserves.
+Null is the unspecified vendor route, not a claim about all models.
 An old/partial response without this echo is not proof selectors were honored.
 The three earlier views are unchanged. The combined view keeps the freshness-view
 `reset_credits` compatibility label; its typed reset offer is the same count, not additive inventory.
@@ -672,6 +707,70 @@ request, while Claude `already_used` is not proof of this operation's success.
 The CLI uses `claudexor account-reset claude/work --offer claude_granted --grant <id>
 --idempotency-key <key> --json`; `--operation <id>` reads its receipt. This direct
 operation does not need an inference slot and never changes billing settings.
+
+### Account credit consent
+
+Discover both GET and PATCH `/v2/account-credits` by method and path in the
+operation catalog. `GET /v2/account-credits` reads one row per supported login
+profile for the required `client` query parameter. The optional `model` query
+parameter narrows the text eligibility check to an exact model. The client slug
+namespaces consent within a trusted engine bearer; it does not restrict what
+other holders of that bearer can do. The standalone CLI and macOS app both use
+`claudexor`.
+
+In the standalone CLI, use `claudexor account-credits list` to read the current
+bindings. Use `claudexor account-credits enable <harness/profile_id> <payer-id>`
+or `claudexor account-credits revoke <harness/profile_id> <payer-id>` with the
+exact payer ID from that list. Enabling requires an interactive terminal; type
+`enable` to confirm the displayed payer. All three actions accept `--json`,
+which does not bypass confirmation. If a host application owns the daemon,
+use its account-credit settings instead.
+
+Read `mode`, `enabled` and `eligible` separately. `native_credits` covers Codex
+text; `provider_managed` covers Claude Code information only. `enabled` describes
+the grant, and `eligible` describes current evidence for considering it. Neither
+guarantees dispatch. `credits_unavailable` means the conditions for using credits
+are not met now, even if the balance is positive. `payerId` is opaque; show
+`payerLabel` to the operator.
+To grant or revoke, PATCH `{client, harnessId, profileId, payerId, revision,
+enabled}` using the selected row's exact payer and revision. A missing current
+payer prevents enabling. When an unverified or changed binding still shows
+the previous grant, it is revocable only, using its original payer and revision.
+A confirmed replacement retires the previous grant; the replacement starts off.
+On HTTP 409 or a lost PATCH response, re-read the current state before deciding
+whether to submit another change. A grant changes neither the profile's Enabled
+status nor vendor settings. `account_credit_store_unavailable` (HTTP 503)
+means consent could not be read or written; do not treat it as an off grant.
+Older engines without the controls ignore the grant file and do not apply its
+permissions or revocations. Existing migration and rollback rules still apply;
+do not restore an older grant file to read history.
+
+A new run, thread turn or raw text operation can include the optional top-level
+`creditApproval: {client, revisions: ["<enabled-revision>"]}`. For raw text put it
+beside `request` in the create body, outside the uploaded input. Send only current
+revisions for that client within its budget authority. Raw calls are subject to
+engine account policy, but their monetary ceiling is the caller's responsibility.
+An explicit CLI Plan `--max-usd` also applies to answer turns within the same
+command, independently of approval support. See how
+[run limits interact with unreported credit charges](ARCHITECTURE.md#native-credit-admission).
+Leave approval out on older engines, Exact Retry, deferred drafts, and clients
+without budget and receipt support. Standalone MCP and ACP do not forward it.
+Reusing an idempotency key or start claim preserves the original request, not a
+new or expanded approval. To send new work from an editable draft or a previous
+run, obtain a new approval rather than copying the old one.
+
+On supporting operations add `X-Claudexor-Account-Credits: 1` to read credit
+admission evidence: `dispatch.creditAdmission` in raw operation receipts, or
+`attemptExecution[].creditAdmissions[]` in run detail. This header grants no
+permission. Check dispatch state separately; an admission may precede a refusal
+or never reach the provider. No observed debit means unknown, not zero or a
+price derived from the balance. Omitting the header keeps strict legacy receipt
+shapes. Account and quota views report included availability, not permission
+to spend credits. In run detail, read `reason` in the `outcome` object under
+`runFacts`, or in `outcomeFacts` under `summary`. It can be `cost_unverifiable`
+even when the `code` in `summary`'s `failure` object is null. Inspect retained
+output and provider usage before sending again. Plan and Council may return a
+[diagnostic report](ARCHITECTURE.md#plan) without a plan to implement or answer.
 
 Control quota snapshots also carry a server-derived `snapshot_id` for stable
 presentation identity. Native incremental sources (`claude_rate_limit_event`,

@@ -1,6 +1,7 @@
 import type {
   CostKnowledge,
   HarnessEvent,
+  ProcessingCostBasis,
   UsageCostBasis,
   UsageCostSummary,
 } from "@claudexor/schema";
@@ -41,6 +42,24 @@ export interface AttemptUsageCost {
 }
 
 const usageTrackers = new WeakMap<AttemptUsageCost, UsageCostTracker>();
+const dispatchedCredits = new WeakMap<
+  AttemptUsageCost,
+  { sessionId: string; basis: ProcessingCostBasis }
+>();
+
+/** The final engine admission is evidence even if the vendor never emits a
+ * start or usage frame. It contributes no fabricated amount. */
+export function noteCreditUsageInterval(
+  cost: AttemptUsageCost,
+  sessionId: string,
+  basis: ProcessingCostBasis,
+): void {
+  const tracker = trackerFor(cost);
+  const evidence = { processing_cost_basis: basis };
+  tracker.startAttempt(evidence);
+  tracker.observeEvent("local_session", evidence);
+  dispatchedCredits.set(cost, { sessionId, basis });
+}
 
 export interface AttemptFailureCost {
   totalUsd: number;
@@ -294,10 +313,14 @@ export function observeAttemptUsageEvent(
   previousMode: "local_session" | "api_key" | null,
 ): "local_session" | "api_key" | null {
   const tracker = trackerFor(cost);
+  const credit = dispatchedCredits.get(cost);
+  const currentCredit = credit?.sessionId === event.session_id ? credit : undefined;
+  if (currentCredit) event = { ...event, processing_cost_basis: currentCredit.basis };
   let mode = event.type === "started" ? null : previousMode;
-  if (event.type === "started") tracker.startAttempt();
+  if (event.type === "started" && !currentCredit) tracker.startAttempt();
   if (event.credential_route === "vendor_native") mode = "local_session";
   else if (event.credential_route === "managed_api_key") mode = "api_key";
+  else if (currentCredit) mode = "local_session";
   if (event.type === "message" && event.payload?.["auth_switched"] === true) {
     if (event.payload["to_auth_mode"] === "subscription") mode = "local_session";
     else if (event.payload["to_auth_mode"] === "api_key") mode = "api_key";

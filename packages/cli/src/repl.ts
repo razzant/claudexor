@@ -2,8 +2,11 @@ import { createInterface } from "node:readline";
 import process from "node:process";
 import type { ModeKind } from "@claudexor/schema";
 import { renderReplHelp } from "./command-registry.js";
+import { cliCreditApproval } from "./account-credits-client.js";
+import { creditAdmissionLines, creditAttempts } from "./account-credits-output.js";
 import { controlApiFetch, type ControlApiAddress, followRun } from "./live.js";
 import { ensureDaemon } from "./daemon-run.js";
+import { fetchCliRunDetail } from "./run-detail-fetch.js";
 
 // Rendered from the command registry (REPL_COMMANDS) — the same one owner
 // as the main CLI help.
@@ -197,10 +200,12 @@ async function runDaemonRepl(repoRoot: string, addr: ControlApiAddress): Promise
     }
     try {
       const active = await ensureThread();
+      const creditApproval = await cliCreditApproval(addr);
       const started = await api("POST", `/threads/${encodeURIComponent(active.id)}/turns`, {
         prompt: parsed.prompt,
         mode: parsed.mode,
         ...(parsed.race ? { n: 2 } : {}),
+        ...(creditApproval ? { creditApproval } : {}),
       });
       if (started.runId) {
         // Live-stream the turn through the shared follow pipeline (replay +
@@ -211,6 +216,11 @@ async function runDaemonRepl(repoRoot: string, addr: ControlApiAddress): Promise
           await followRun(String(started.runId), false);
         } finally {
           rl.resume();
+        }
+        if (creditApproval) {
+          const detail = await fetchCliRunDetail(addr, String(started.runId), true);
+          for (const line of creditAdmissionLines(creditAttempts(detail)))
+            process.stdout.write(`${line}\n`);
         }
       } else {
         process.stdout.write(`turn queued: ${JSON.stringify(started)}\n`);

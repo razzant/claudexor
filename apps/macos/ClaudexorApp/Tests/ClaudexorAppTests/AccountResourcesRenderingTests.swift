@@ -131,6 +131,85 @@ struct AccountResourcesRenderingTests {
         }
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CX_RESOURCE_RENDER_QA"] == "1"))
+    func nativeAccountCreditRows() async throws {
+        let application = NSApplication.shared
+        let previous = application.activationPolicy()
+        application.setActivationPolicy(.prohibited)
+        defer { application.setActivationPolicy(previous) }
+        let fixture = ResourceAppFixture()
+        fixture.handler = { request in
+            guard request.method == "GET", request.url.path == "/v2/operations" else { throw URLError(.unsupportedURL) }
+            let catalog = #"{"operations":[\#(AccountResourcesFixtures.operations),\#(AccountCreditFixture.operations)]}"#
+            return (200, Data(catalog.utf8))
+        }
+        let capabilities = try await fixture.gateway().accountResourceCapabilities()
+        try #require(capabilities.read && capabilities.refresh && capabilities.accountCredits)
+        let claudeQuota = try AccountResourcesFixtures.quota()
+        let codexQuota = try JSONDecoder().decode(ControlQuotaResponse.self, from: Data(#"""
+        {"snapshots":[{"subject":{"harness":"codex","credential_route":"local_session","subject_id":"work","plan_label":"Pro"},"constraints":[{"id":"five_hour","label":"5-hour session","used_ratio":1,"resets_at":"2026-12-15T04:00:00Z"}],"source":"codex_app_server","observed_at":"2026-12-15T00:00:00Z","freshness":"fresh"}],"resources":[{"target":{"harness":"codex","profile_id":"work"},"balances":{"value":[{"id":"credits","label":"Credits","amount":"24","unit":"credits","currency":null,"decimal_places":0,"has_balance":true,"unlimited":false}],"source":"codex_app_server","observed_at":"2026-12-15T00:00:00Z","freshness":"fresh","last_attempt_at":"2026-12-15T00:00:00Z","last_error":null},"spending":\#(creditAbsentFacet),"resets":\#(creditAbsentFacet),"diagnostics":\#(creditAbsentFacet)}]}
+        """#.utf8))
+        let modes = [
+            ("off", AccountCreditFixture.native()),
+            ("allowed", AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: nil, eligible: true)),
+            ("positive-balance-unavailable", AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: "credits_unavailable")),
+            ("previous-payer", AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: "payer_changed")),
+            ("unknown-payer", AccountCreditFixture.unknownPayer),
+            ("provider-managed", AccountCreditFixture.providerManaged),
+        ]
+        for (name, wire) in modes {
+            let credit = try AccountCreditFixture.row(wire)
+            let quota = credit.mode == .providerManaged ? claudeQuota : codexQuota
+            let snapshot = try #require(quota.resources?.first)
+            if name == "positive-balance-unavailable" {
+                #expect(snapshot.balances.freshness == .fresh)
+                #expect(snapshot.balances.value?.first?.amount == "24")
+                #expect(credit.enabled && !credit.eligible && credit.reason == "credits_unavailable")
+            }
+            let row: AccountRowModel
+            if credit.mode == .providerManaged {
+                row = try AccountResourcesFixtures.row()
+            } else {
+                row = AccountRowModel(id: "fixture-credit", displayName: "Example Work Codex Subscription",
+                    harnessId: "codex", family: .codex, readiness: .ready, verified: true,
+                    profileId: "work", detail: "Verified", quotaGroups: QuotaPresentation.groups(from: quota.snapshots),
+                    enabled: true, nextUp: false)
+            }
+            for (theme, appearance, scheme) in [("light", NSAppearance.Name.aqua, ColorScheme.light),
+                                                ("dark", .darkAqua, .dark)] {
+                let content = ResourceFixtureSurface(rows: [row], snapshot: snapshot,
+                    capabilities: capabilities, expanded: 0, attempts: [], scrollToBottom: false, credit: credit)
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.locale, Locale(identifier: "en_US_POSIX"))
+                let host = NSHostingView(rootView: content)
+                let bounds = NSRect(x: 0, y: 0, width: 400, height: 700)
+                let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                defer { window.close() }
+                window.contentView = host
+                host.frame = bounds
+                host.appearance = NSAppearance(named: appearance)
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(150))
+                host.displayIfNeeded()
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: bounds))
+                host.cacheDisplay(in: bounds, to: bitmap)
+                let png = try #require(bitmap.representation(using: .png, properties: [:]))
+                #expect(bitmap.pixelsWide >= 400 && !png.isEmpty)
+                #expect(!window.isVisible && !window.isKeyWindow)
+                if let root = ProcessInfo.processInfo.environment["CX_RESOURCE_RENDER_OUTPUT"] {
+                    let dir = URL(fileURLWithPath: root, isDirectory: true)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try png.write(to: dir.appendingPathComponent("credits-\(name)-\(theme).png"))
+                }
+            }
+        }
+    }
+
+    private var creditAbsentFacet: String {
+        #"{"value":null,"source":null,"observed_at":null,"freshness":"unknown","last_attempt_at":null,"last_error":null}"#
+    }
+
     private func accessibilityNodes(_ root: NSView) -> [any NSAccessibilityProtocol] {
         var pending: [Any] = [root]
         if let window = root.window { pending.append(window) }
@@ -165,6 +244,7 @@ private struct ResourceFixtureSurface: View {
     let expanded: Int?
     let attempts: [AccountResetAttempt]
     let scrollToBottom: Bool
+    var credit: ControlAccountCredit? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -192,7 +272,9 @@ private struct ResourceFixtureSurface: View {
                                 if index == expanded {
                                     GridRow {
                                         AccountResourceDetails(row: row, snapshot: snapshot, capabilities: capabilities,
-                                            attempts: attempts, refresh: {}, recover: { _ in }, reset: { _, _ in })
+                                            attempts: attempts,
+                                            creditSection: credit.map { AccountCreditSection(credit: $0, accountName: row.displayName, change: {}) },
+                                            refresh: {}, recover: { _ in }, reset: { _, _ in })
                                         .frame(width: 400 - 2 * Theme.Spacing.lg, alignment: .leading)
                                         .gridCellColumns(4).gridCellUnsizedAxes(.horizontal)
                                         .padding(.bottom, Theme.Spacing.sm)

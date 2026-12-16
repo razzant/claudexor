@@ -15,6 +15,7 @@ describe("Cursor producer-fed Swift presentation fixture", () => {
       mergeResources(undefined, parseCursorResources(raw, id, new Date("2026-10-15T13:04:58Z"))),
     );
     const registry = {
+      readAdmission: () => ({ snapshots: [] }),
       readConstraintFreshness: () => ({ snapshots: [], absences: [], refreshed_at: null }),
       readResources: () => resources,
     } as unknown as QuotaRegistry;

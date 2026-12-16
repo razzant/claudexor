@@ -83,18 +83,27 @@ private extension AccountResourceSnapshot {
     /// Facets merge only within one key, each by its own observation time: a
     /// row read with another API key never mixes with the previous key's figures.
     func preservingNewer(in previous: Self, preferPreviousOnTie: Bool) -> Self {
-        Self(target: target, credentialFingerprint: credentialFingerprint,
-            balances: balances.preservingNewer(in: previous.balances, onTie: preferPreviousOnTie),
-            spending: spending.preservingNewer(in: previous.spending, onTie: preferPreviousOnTie),
-            resets: resets.preservingNewer(in: previous.resets, onTie: preferPreviousOnTie),
+        let codexLogin = target.harness == "codex" && target.profileId != nil
+        return Self(target: target, credentialFingerprint: credentialFingerprint,
+            balances: balances.preservingNewer(in: previous.balances, onTie: preferPreviousOnTie, codexFinancial: codexLogin),
+            spending: spending.preservingNewer(in: previous.spending, onTie: preferPreviousOnTie, codexFinancial: codexLogin),
+            resets: resets.preservingNewer(in: previous.resets, onTie: preferPreviousOnTie, codexFinancial: codexLogin),
             diagnostics: diagnostics.preservingNewer(in: previous.diagnostics, onTie: preferPreviousOnTie))
     }
 }
 
 private extension ResourceFacet {
     var comparisonTime: Date? { [observedAt, lastAttemptAt].compactMap { $0.flatMap(parseOffsetTimestamp) }.max() }
-    func preservingNewer(in previous: Self, onTie: Bool) -> Self {
-        keepPreviousResourceObservation(incoming: comparisonTime, previous: previous.comparisonTime, onTie: onTie)
+    var observedCodexAbsence: Bool { source == "codex_app_server" && value == nil && observedAt != nil }
+
+    func preservingNewer(in previous: Self, onTie: Bool, codexFinancial: Bool = false) -> Self {
+        // A later failed check does not make a balance carried from before a
+        // payer clear newer, or make that clear outlive a new actual balance.
+        // The engine keeps the observed time even after replacing the error.
+        let useObservation = codexFinancial && (observedCodexAbsence || previous.observedCodexAbsence)
+        let incomingTime = useObservation ? observedAt.flatMap(parseOffsetTimestamp) : comparisonTime
+        let previousTime = useObservation ? previous.observedAt.flatMap(parseOffsetTimestamp) : previous.comparisonTime
+        return keepPreviousResourceObservation(incoming: incomingTime, previous: previousTime, onTie: onTie)
             ? previous : self
     }
 }

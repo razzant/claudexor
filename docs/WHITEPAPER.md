@@ -324,6 +324,11 @@ are different facts. A paid-credit tariff is not a receipt for credit consumptio
 authentication cannot make premium service free. A route fallback announced before
 the vendor process starts is selection evidence, not a fabricated paid attempt;
 receipt certainty is judged only across real started intervals.
+Permission to continue a sign-in on purchased credits belongs to the client and
+the payer that the user confirmed. A balance alone cannot grant that permission,
+and a later sign-in cannot spend under a previous payer's consent. The engine
+keeps the admission separate from the provider's debit so neither a quota
+display nor a missing charge record can authorize the next request.
 
 Token measurement follows the same rule. Normalized input totals and separate
 cache reads/writes retain unknown fields across missing contributions; older

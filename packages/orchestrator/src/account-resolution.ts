@@ -9,6 +9,7 @@ import {
 import type {
   AuthPreference,
   CredentialProfile,
+  CreditAdmission,
   CredentialProfileStatus,
   CredentialUnusableObservation,
   ModelSubstitutionObservation,
@@ -32,7 +33,16 @@ import {
   withPoolRefusalRows,
 } from "./credential-cooldown.js";
 import { readyProfilesForRotation } from "./credential-differential.js";
-import { applicableCredentialUnusable } from "./account-evidence.js";
+import {
+  applicableCredentialUnusable,
+  composeCredentialProfileEvidence,
+} from "./account-evidence.js";
+import {
+  creditForSpentAccount,
+  hasCreditModelSubstitution,
+  selectCreditAccount,
+  type CreditAccountReader,
+} from "./account-credit-selection.js";
 import { preflightDefaultSubject } from "./credential-preflight.js";
 import {
   effectiveLimitAction,
@@ -42,38 +52,10 @@ import {
 } from "./credential-profile-rotation.js";
 import {
   pinnedVerificationSuffix,
-  selectedProfileAvailability,
+  probeCredentialProfileStatus,
+  profileStatusAdmits,
   type VendorQuotaObservations,
 } from "./credential-profiles.js";
-
-/**
- * The ONE account-resolution owner for a run's harness (INV-135 unified
- * account model, owner decisions D-U1/D-U6/Q1/Q3), extracted from the
- * orchestrator god-file (INV-124):
- *
- * 1. An explicit pin is STRICT — a fresh exhausted window OR an observed live
- *    quota block (A4: reactive cooldown / spent window, stale-but-live
- *    included) is a typed `subscription_window_exhausted` refusal, never a
- *    silent rotation.
- * 2. Below the pin, an EXPLICIT `api_key` preference is the user's paid
- *    election: it takes the disclosed API-key ROUTE before binding/pool
- *    resolution — a healthy subscription pool must never spend subscription
- *    quota over that explicit choice (ARCHITECTURE: explicit `api_key`
- *    excludes native fallback).
- * 3. An unpinned thread turn stays on its durable bound account while that
- *    row is ready, else switches to the pool with a DISCLOSED lane switch. A
- *    live typed `credential_unusable` observation (A7) condemns the bound row
- *    at this composition point too.
- * 4. Unbound runs take the best row of the quota-aware pool; a withheld $0 Ask
- *    takes the best row its own vendor proof entitles, when one exists.
- * 5. An empty/exhausted pool is the typed `credential_pool_exhausted`
- *    TERMINAL carrying the pool's earliest known reset (owner Q3=A: PR-A's
- *    semantics supersede Q2 — waiting for the reset is the default). The paid
- *    API-key ROUTE serves it ONLY under the EXPLICIT `api_key` preference
- *    (disclosed; never a row) — never silently under `auto`. Harnesses with
- *    no registered rows keep the legacy default-subject ladder (unmigrated
- *    stores).
- */
 
 export type AccountResolutionEmit = (
   type:
@@ -116,6 +98,9 @@ export interface AccountResolutionContext {
   threadId: string | null;
   model: string | null;
   requestKind?: QuotaRequestKind;
+  /** Request-local eligibility and the winning (not merely considered) credit tier. */
+  creditAdmission?: CreditAccountReader;
+  onCreditSelected?: (admission: CreditAdmission) => void;
   /** Model incompatibility exclusions for this unpinned selection epoch. */
   excludedProfileIds?: ReadonlySet<string>;
   /** Causes already observed while evaluating this pool, not new probes. */
@@ -132,7 +117,7 @@ export interface AccountResolutionContext {
   diagnosticGeneration?: DiagnosticGeneration;
   /** Only the first selection of an ordinary unbound Auto Ask on an opted-in adapter. */
   noteRecentTimeoutSelection?: (status: CredentialProfileStatus) => void;
-  /** The recent-Ask decision reuses its probe answers, not pre-wait local observations. */
+  /** Read local evidence after readiness for a bound row, dated Ask or credit-tier pool. */
   readPoolEvidence?: () => Pick<AccountResolutionContext, "quota" | "unusable">;
   /** Record that this harness's unpinned route fell to the PAID api_key route. */
   notePoolApiKeyRoute: () => void;
@@ -185,10 +170,13 @@ function entitledRows(observed: ReadonlyMap<string, CredentialProfileStatus>): S
   return entitled;
 }
 
+/** INV-135: strict pin, explicit key route, then ordinary bound/pool accounts.
+ * Only a request with an eligible native credit tier can lift a spent window;
+ * it never adds a key route or changes the existing quota observations. */
 export async function resolveAccountForRun(
   ctx: AccountResolutionContext,
 ): Promise<CredentialProfile | null> {
-  const { harnessId, registry, policy, snapshots, quota, model, emit } = ctx;
+  const { harnessId, registry, policy, snapshots, quota, model, emit, probe } = ctx;
   // D13: persisted over-limit rows are not candidates to rank or probe. Fail
   // before the explicit pin, durable binding, paid preference, or pool can
   // choose one identity and make an OS-user-scoped credential look isolated.
@@ -200,13 +188,20 @@ export async function resolveAccountForRun(
   // `credential_unusable` refusal. Each row's composed status is kept for the
   // withheld $0 choice below, so no row is probed again for it.
   const observed = new Map<string, CredentialProfileStatus>();
-  const readyIds = (readEvidence?: AccountResolutionContext["readPoolEvidence"]) =>
+  const readyIds = (
+    readEvidence?: AccountResolutionContext["readPoolEvidence"],
+    boundStatus?: CredentialProfileStatus,
+  ) =>
     readyProfilesForRotation({
       registry,
       harnessId,
       policy,
       current: null,
-      probe: ctx.probe,
+      probe:
+        probe && boundStatus
+          ? (row) =>
+              row.profile_id === boundStatus.profile_id ? Promise.resolve(boundStatus) : probe(row)
+          : probe,
       quota,
       unusable: ctx.unusable,
       excluded: ctx.excludedProfileIds,
@@ -259,6 +254,24 @@ export async function resolveAccountForRun(
       : subscriptionWindowExhausted(pinned.profile_id, harnessId, breach!);
     // Window, usage, reset and basis all describe the refusal's controlling evidence.
     const basis = refusal.quotaRefusal;
+    if (
+      ctx.creditAdmission &&
+      ctx.diagnosticGeneration !== "forbidden" &&
+      !hasCreditModelSubstitution(ctx, pinned.profile_id)
+    ) {
+      const credit = creditForSpentAccount(
+        ctx.creditAdmission,
+        pinned,
+        model,
+        policy.headroom_threshold,
+        basis?.basis,
+        ctx.requestKind,
+      );
+      if (credit) {
+        ctx.onCreditSelected?.(credit);
+        return pinned;
+      }
+    }
     emit("route.profile.headroom_exceeded", {
       harness_id: harnessId,
       profile_id: pinned.profile_id,
@@ -380,27 +393,21 @@ export async function resolveAccountForRun(
     return null;
   }
   const boundId = ctx.boundProfileId;
+  const recentAsk =
+    !boundId && ctx.authPreference === "auto" && ctx.noteRecentTimeoutSelection !== undefined;
+  const creditTier = ctx.creditAdmission !== undefined && ctx.diagnosticGeneration !== "forbidden";
+  const readPoolEvidence = boundId || recentAsk || creditTier ? ctx.readPoolEvidence : undefined;
+  let poolEvidence = { quota, unusable: ctx.unusable };
+  const readEvidence = readPoolEvidence && (() => (poolEvidence = readPoolEvidence()));
+  let boundStatus: CredentialProfileStatus | undefined;
   let boundSwitchReason: string | null = null;
   if (boundId) {
     // D-U1 order 2: the thread's bound account resolves BEFORE the pool —
     // stickiness is not a pool ranking preference, so an explicit
     // rotation_eligible list cannot evict a healthy binding.
     const bound = pool.find((row) => row.profile_id === boundId);
-    // A7: a live typed `credential_unusable` observation condemns the BOUND
-    // row at this composition point too (this file's contract: condemned rows
-    // are refused at readiness composition, never re-discovered by spending
-    // an attempt) — the binding re-pools with the disclosed lane switch.
-    const dead = bound
-      ? applicableCredentialUnusable(
-          { harness_id: harnessId, profile_id: boundId },
-          {
-            unusable: ctx.unusable,
-            quota,
-            model,
-            route: "vendor_native",
-          },
-        )
-      : null;
+    const evidence = { ...poolEvidence, model, route: "vendor_native" as const };
+    const dead = bound ? applicableCredentialUnusable(bound, evidence) : null;
     if (ctx.excludedProfileIds?.has(boundId)) {
       // Excluded because its list lacks the model, or because the member a
       // family resolved to there is spent: neither cause is claimed here.
@@ -408,20 +415,16 @@ export async function resolveAccountForRun(
     } else if (bound && dead) {
       boundSwitchReason = `the bound account's credential is unusable (${dead.code})`;
     } else if (bound) {
-      const verdict = await selectedProfileAvailability({
-        registry,
-        profileId: boundId,
-        harnessId,
-        probe: ctx.probe,
-        quota,
-        // A durable binding is already selected, like an explicit pin, yet it
-        // is unpinned: it may also consume a last positive after a timeout.
-        // Pool rotation below admits only that stale basis (INV-135 #363).
-        allowStale: true,
-        unpinned: true,
+      boundStatus = await probeCredentialProfileStatus(bound, probe);
+      // Local observations may have changed while the login probe was pending.
+      const current = readEvidence?.();
+      const boundSnapshots = current?.quota.snapshots ?? snapshots;
+      const status = composeCredentialProfileEvidence(boundStatus, {
+        ...evidence,
+        ...current,
       });
       const breach = profileHeadroomBreach(
-        snapshots,
+        boundSnapshots,
         harnessId,
         boundId,
         policy.headroom_threshold,
@@ -431,7 +434,7 @@ export async function resolveAccountForRun(
       // A4: an observed live block on the bound row (reactive cooldown /
       // spent window) unbinds it exactly like a fresh breach would.
       const block = profileQuotaBlock(
-        snapshots,
+        boundSnapshots,
         harnessId,
         boundId,
         limitSubjectRoute(bound),
@@ -439,7 +442,12 @@ export async function resolveAccountForRun(
         undefined,
         ctx.requestKind,
       );
-      if (verdict === "available" && !breach && !block) return bound;
+      if (
+        !breach &&
+        !block &&
+        profileStatusAdmits(bound, status, { allowStale: true, unpinned: true })
+      )
+        return bound;
       const reserveOnly = quotaRefusalBasis(breach, block)?.basis === "owner_reserve";
       const resetsAt = quotaRefusalResetsAt(breach, block);
       boundSwitchReason = block?.reopening
@@ -448,18 +456,12 @@ export async function resolveAccountForRun(
           ? `${reserveOnly ? "saved quota reserve reached" : "quota window exhausted"}${
               resetsAt ? ` (resets ${resetsAt})` : ""
             }`
-          : (verdict ?? "not ready");
+          : (status.detail ?? `${status.availability}/${status.verification}`);
     } else {
       boundSwitchReason = "the bound account was disabled or removed";
     }
   }
-  const recentAsk =
-    !boundId && ctx.authPreference === "auto" && ctx.noteRecentTimeoutSelection !== undefined;
-  let poolEvidence = { quota, unusable: ctx.unusable };
-  const readPoolEvidence = recentAsk ? ctx.readPoolEvidence : undefined;
-  const readyProfileIds = await readyIds(
-    readPoolEvidence && (() => (poolEvidence = readPoolEvidence())),
-  );
+  const readyProfileIds = await readyIds(readEvidence, boundStatus);
   const poolSnapshots = readPoolEvidence ? poolEvidence.quota.snapshots : snapshots;
   const recent = new Set(
     recentAsk
@@ -468,39 +470,46 @@ export async function resolveAccountForRun(
         )
       : [],
   );
-  const select = (ids: ReadonlySet<string>) =>
-    selectFromAccountPool({
-      registry,
-      harnessId,
-      snapshots: poolSnapshots,
-      readyProfileIds: ids,
-      excludedProfileIds: ctx.excludedProfileIds,
-      headroomThreshold: policy.headroom_threshold,
-      requestKind: ctx.requestKind,
-      model,
-      observations: ctx.observations,
-      fingerprints: ctx.fingerprints,
-      substitutions: ctx.substitutions,
-      refusals: ctx.refusals,
-      lastService: ctx.lastService,
-      noteQuotaBlock: ctx.noteKnownPoolCause,
-      // A withheld $0 Ask is served only on a row's own proof (auth-route-classification.ts):
-      // a proven row goes first; with none, the ranked row stands and its lease refuses.
-      ...(ctx.diagnosticGeneration === "forbidden"
-        ? { entitledProfileIds: entitledRows(observed) }
-        : {}),
-    });
-  let selection = select(
-    recent.size ? new Set([...readyProfileIds].filter((id) => !recent.has(id))) : readyProfileIds,
-  );
+  const selectionArgs = (ids: ReadonlySet<string>) => ({
+    registry,
+    harnessId,
+    snapshots: poolSnapshots,
+    readyProfileIds: ids,
+    excludedProfileIds: ctx.excludedProfileIds,
+    headroomThreshold: policy.headroom_threshold,
+    requestKind: ctx.requestKind,
+    model,
+    observations: ctx.observations,
+    fingerprints: ctx.fingerprints,
+    substitutions: ctx.substitutions,
+    refusals: ctx.refusals,
+    lastService: ctx.lastService,
+    noteQuotaBlock: ctx.noteKnownPoolCause,
+    // A withheld $0 Ask is served only on a row's own proof (auth-route-classification.ts):
+    // a proven row goes first; with none, the ranked row stands and its lease refuses.
+    ...(ctx.diagnosticGeneration === "forbidden"
+      ? { entitledProfileIds: entitledRows(observed) }
+      : {}),
+  });
+  const select = (ids: ReadonlySet<string>) => selectFromAccountPool(selectionArgs(ids));
+  const freshIds = recent.size
+    ? new Set([...readyProfileIds].filter((id) => !recent.has(id)))
+    : readyProfileIds;
+  let selection = select(freshIds);
   // A previously confirmed login does not prove present subscription
   // entitlement. A withheld $0 Ask still requires its ordinary fresh proof.
   if (selection.outcome !== "selected" && recent.size && ctx.diagnosticGeneration !== "forbidden") {
     const fallback = select(recent);
     if (fallback.outcome === "selected") selection = fallback;
   }
-  if (selection.outcome === "selected") {
-    const chosen = selection.candidate.profile;
+  const credit =
+    selection.outcome === "selected"
+      ? undefined
+      : selectCreditAccount(ctx, selectionArgs(freshIds));
+  const candidate = selection.outcome === "selected" ? selection.candidate : credit?.candidate;
+  if (candidate) {
+    const chosen = candidate.profile;
+    if (credit) ctx.onCreditSelected?.(credit.admission);
     const dated = recent.has(chosen.profile_id) ? observed.get(chosen.profile_id) : undefined;
     if (dated) ctx.noteRecentTimeoutSelection?.(dated);
     if (boundId && boundId !== chosen.profile_id) {
@@ -517,7 +526,7 @@ export async function resolveAccountForRun(
     emit("route.account.pool_selected", {
       harness_id: harnessId,
       profile_id: chosen.profile_id,
-      quota: selection.candidate.verdict.kind,
+      quota: candidate.verdict.kind,
       ...(dated
         ? {
             readiness_basis: dated.stale_basis,
@@ -525,8 +534,8 @@ export async function resolveAccountForRun(
             stale_age_ms: dated.stale_age_ms,
           }
         : {}),
-      ...(selection.candidate.verdict.kind === "fresh_headroom"
-        ? { headroom: selection.candidate.verdict.headroom }
+      ...(candidate.verdict.kind === "fresh_headroom"
+        ? { headroom: candidate.verdict.headroom }
         : {}),
     });
     return chosen;
@@ -557,7 +566,7 @@ export async function resolveAccountForRun(
   emit("route.account.pool_exhausted", {
     harness_id: harnessId,
     reason: selection.outcome,
-    resets_at: selection.resets_at,
+    resets_at: selection.outcome === "selected" ? null : selection.resets_at,
     fallback: null,
     ...(boundId ? { from_profile_id: boundId } : {}),
   });

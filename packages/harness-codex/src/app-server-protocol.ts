@@ -1,5 +1,6 @@
 import {
   browserMcpCommand,
+  observeCredentialEventOnArrival,
   type ChildStdin,
   type NativeProgramRun,
   type spawnProcess,
@@ -48,6 +49,36 @@ export interface CodexAppServerRunInput {
   steerDeadlineMs?: number;
   /** Backstop on selected Browser's startup status; see waitForCodexBrowser. */
   browserStartupDeadlineMs?: number;
+}
+
+const ACCOUNT_RATE_LIMIT_UPDATE = "account/rateLimits/updated";
+
+/** This account-scoped fact can arrive while the turn is waiting to send.
+ * The normal event queue still owns its position in the stream. */
+export function codexAppServerQuota({
+  spec,
+  managedSubscription,
+}: Pick<CodexAppServerRunInput, "spec" | "managedSubscription">) {
+  const queued = new WeakMap<JsonObject, HarnessEvent[]>();
+  return {
+    observe(frame: JsonObject): void {
+      if (!managedSubscription || frame["method"] !== ACCOUNT_RATE_LIMIT_UPDATE) return;
+      const params = asObject(frame["params"]);
+      if (!params || typeof params["threadId"] === "string") return;
+      const events = codexRateLimitEvents(params, spec.session_id);
+      queued.set(frame, events);
+      for (const event of events) {
+        event.credential_route = "vendor_native";
+        const profileId = spec.credential_profile?.profile_id;
+        if (profileId) {
+          event.credential_profile_id = profileId;
+          if (event.quota) event.quota.subject_id = profileId;
+        }
+        observeCredentialEventOnArrival(spec, event);
+      }
+    },
+    events: (frame: JsonObject) => queued.get(frame),
+  };
 }
 
 export class CodexServerRequestRefusal extends Error {
@@ -360,7 +391,7 @@ export function codexAppServerEvents(
   const method = notification["method"];
   const params = asObject(notification["params"]);
   if (!params) return null;
-  if (method === "account/rateLimits/updated") return codexRateLimitEvents(params, sessionId);
+  if (method === ACCOUNT_RATE_LIMIT_UPDATE) return codexRateLimitEvents(params, sessionId);
   if (isCodexNativeWarningMethod(method))
     return codexNativeWarningEvents(method, params, sessionId);
   if (method === "error" && params["willRetry"] === true) {

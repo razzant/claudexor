@@ -2,15 +2,21 @@ import { resolveCodexBin } from "@claudexor/harness-codex";
 import { prepareHarnessCommand, killOwnedProcessTree } from "@claudexor/core";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { loadConfigCached } from "@claudexor/config";
-import { harnessBinaryIdentity, harnessRuntimeEnv, providerScrubEnv } from "@claudexor/core";
+import {
+  canonicalIsolationLocator,
+  harnessBinaryIdentity,
+  harnessRuntimeEnv,
+  providerScrubEnv,
+} from "@claudexor/core";
 import type { QuotaRefreshCycle, QuotaRefreshResult } from "@claudexor/daemon";
 import {
   CODEX_FILE_AUTH_ARGS,
   canonicalCodexProfileHome,
+  codexAccountFingerprint,
   defaultNativeCodexHome,
   redactCodexDoctorDetail,
   parseCodexRateLimitsResponse,
@@ -20,6 +26,7 @@ import {
   codexRpcErrorDetail,
 } from "@claudexor/harness-codex";
 import {
+  ACCOUNT_RESOURCE_FACETS,
   emptyResourceFacet,
   type AccountResourceObservation,
   type AccountResourceTarget,
@@ -28,6 +35,7 @@ import {
 } from "@claudexor/schema";
 import { noProjectRepoRoot } from "@claudexor/util";
 import { readAccountsMigrationFile } from "./accounts-unified-migration.js";
+import { codexCreditPayerId } from "@claudexor/daemon";
 import {
   emitQuotaDiagnostic,
   type QuotaDiagnosticSink,
@@ -54,6 +62,7 @@ export async function refreshCodexQuota(
   const snapshots: QuotaSnapshot[] = [];
   const absences: QuotaAbsence[] = [];
   const resources: AccountResourceObservation[] = [];
+  const codexCreditPayers: NonNullable<QuotaRefreshResult["codexCreditPayers"]> = [];
   for (const candidate of codexQuotaCandidates(options.cycle?.target)) {
     const subject = {
       harness: "codex",
@@ -109,6 +118,7 @@ export async function refreshCodexQuota(
     }
     try {
       const at = new Date();
+      const before = candidate.subjectId === null ? null : codexCreditPollIdentity(candidate.home);
       const result = await requestCodexAccount(
         candidate.home,
         options.baseEnv,
@@ -116,18 +126,52 @@ export async function refreshCodexQuota(
         options.spawn,
         (record) => diagnostic({ ...record, ...diagnosticBase }),
       );
+      const windows = parseCodexRateLimitsResponse(result, at, candidate.subjectId);
       if (candidate.subjectId !== null) {
-        const observation = parseCodexAccountResources(result, candidate.subjectId, at);
-        for (const key of ["balances", "spending", "resets", "diagnostics"] as const)
-          observation[key] ??= {
-            ...emptyResourceFacet(),
-            source: "codex_app_server",
-            last_attempt_at: at.toISOString(),
-            last_error: "not_reported",
-          };
-        resources.push(observation);
+        const root = result as Record<string, unknown>;
+        const evidence = codexPollAccountEvidence(root);
+        const after =
+          before && evidence ? codexCreditPollIdentity(candidate.home, evidence.accountId) : null;
+        const confirmed =
+          before &&
+          evidence &&
+          after?.payerId === before.payerId &&
+          after.version === before.version;
+        // Some older Codex versions report accountId without the user-bound
+        // permission flag. Preserve their display unless the workspace differs
+        // from a known, unchanged local credential. Never bless it for admission.
+        const modern = "ordinaryUsageAllowed" in root;
+        const legacyAccountId =
+          !modern && typeof root.accountId === "string" && root.accountId.trim()
+            ? root.accountId
+            : null;
+        const legacyMismatch =
+          before &&
+          legacyAccountId &&
+          !codexCreditPollIdentity(candidate.home, legacyAccountId) &&
+          codexCreditPollIdentity(candidate.home)?.version === before.version;
+        resources.push(
+          codexResources(
+            root,
+            candidate.subjectId,
+            at,
+            confirmed ? evidence : null,
+            Boolean((modern && !confirmed) || legacyMismatch),
+          ),
+        );
+        if (confirmed && evidence && before)
+          codexCreditPayers.push({
+            profileId: candidate.subjectId,
+            payerId: before.payerId,
+            observedAt: at.toISOString(),
+            ordinaryUsageAllowed: evidence.ordinaryUsageAllowed,
+          });
+        // A modern response can still give counters without confirming the
+        // account. Keep those figures but don't let them retire live refusals.
+        else if (evidence !== undefined)
+          for (const snapshot of windows) snapshot.freshness = "unknown";
       }
-      snapshots.push(...parseCodexRateLimitsResponse(result, at, candidate.subjectId));
+      snapshots.push(...windows);
     } catch (error) {
       absences.push(codexAbsenceClaim(candidate.subjectId, error));
     }
@@ -149,7 +193,84 @@ export async function refreshCodexQuota(
       ),
     });
   }
-  return { snapshots, absences, resources };
+  return {
+    snapshots,
+    absences,
+    resources,
+    ...(codexCreditPayers.length ? { codexCreditPayers } : {}),
+  };
+}
+
+/** A successful current-payee read replaces the financial facets it covers.
+ * A modern unbound response contributes only an identity diagnostic. */
+function codexResources(
+  root: Record<string, unknown>,
+  profileId: string,
+  at: Date,
+  evidence: ReturnType<typeof codexPollAccountEvidence>,
+  unbound: boolean,
+): AccountResourceObservation {
+  const observation = parseCodexAccountResources(
+    unbound ? { ordinaryUsageAllowed: null } : root,
+    profileId,
+    at,
+    evidence?.ordinaryUsageAllowed,
+  );
+  const observedAt = at.toISOString();
+  for (const key of ACCOUNT_RESOURCE_FACETS)
+    observation[key] ??= {
+      ...emptyResourceFacet(),
+      source: "codex_app_server",
+      // A successful read that could not attribute a financial value is a
+      // dated observation of absence. A later failed poll must not move it.
+      observed_at: key !== "diagnostics" && (unbound || evidence) ? observedAt : null,
+      last_attempt_at: observedAt,
+      last_error: unbound
+        ? "payer_unconfirmed"
+        : evidence && key !== "diagnostics"
+          ? "not_reported_for_confirmed_payer"
+          : "not_reported",
+    };
+  return observation;
+}
+
+/** Called after full quota envelope validation. The vendor checks both the
+ * active workspace and user before emitting a Boolean; accountId by itself is
+ * still returned on mismatch and cannot establish identity. */
+function codexPollAccountEvidence(root: Record<string, unknown>) {
+  if (!("accountId" in root || "ordinaryUsageAllowed" in root)) return undefined;
+  const { accountId, ordinaryUsageAllowed, rateLimits, rateLimitsByLimitId } = root;
+  if (
+    typeof accountId !== "string" ||
+    !accountId.trim() ||
+    typeof ordinaryUsageAllowed !== "boolean" ||
+    !rateLimits ||
+    typeof rateLimits !== "object" ||
+    Array.isArray(rateLimits)
+  )
+    return null;
+  // Do not attest to balances whose map key and native bucket id disagree.
+  const buckets = (rateLimitsByLimitId ?? {}) as Record<string, { limitId?: unknown }>;
+  return Object.entries(buckets).some(([id, { limitId }]) => limitId != null && limitId !== id)
+    ? null
+    : { accountId, ordinaryUsageAllowed };
+}
+
+/** Pair the observed payer with the same physical auth version across the RPC.
+ * A refresh during the poll can be healthy but needs a new unambiguous pair. */
+function codexCreditPollIdentity(home: string, expectedAccountId?: string) {
+  try {
+    const path = canonicalIsolationLocator(join(home, "auth.json"), "credential profile auth.json");
+    const file = statSync(path, { bigint: true });
+    const fingerprint = file.isFile() ? codexAccountFingerprint(home, expectedAccountId) : null;
+    if (!fingerprint) return null;
+    return {
+      payerId: codexCreditPayerId(fingerprint),
+      version: [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":"),
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** The default native home plus every enabled codex config_dir_login profile,

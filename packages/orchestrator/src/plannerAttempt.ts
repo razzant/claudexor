@@ -112,6 +112,8 @@ export interface PlannerAttemptArgs {
   paths: RunPaths;
   ledger: BudgetLedger;
   routed: RoutedAdapter;
+  /** Re-admit a subsequent planner attempt before pricing or preparing its spec. */
+  readmit?: () => Promise<RoutedAdapter>;
   attemptId: string;
   laneRun: boolean;
   fallbackHome: Record<string, string>;
@@ -157,7 +159,31 @@ export async function runPlannerAttempt(
   deps: PlannerAttemptDeps,
   args: PlannerAttemptArgs,
 ): Promise<PlannerAttemptOutcome> {
-  const { input, contract, taskId, log, paths, ledger, routed, attemptId } = args;
+  const { input, contract, taskId, log, paths, ledger, attemptId } = args;
+  const failedPreparation = (error: string): PlannerAttemptOutcome => ({
+    attemptId,
+    harnessId: args.routed.adapter.id,
+    status: "failed",
+    outcomeClass: "clean",
+    error,
+    harnessFailedBeforeReport: true,
+    text: null,
+    telemetry: null,
+    budgetDenied: false,
+  });
+  if (args.readmit) {
+    try {
+      const routed = await args.readmit();
+      input.signal?.throwIfAborted();
+      args = { ...args, routed };
+    } catch (error) {
+      return {
+        ...failedPreparation(`planner route not admitted: ${safeErrorMessage(error)}`),
+        declaredFailure: declaredFailure(error),
+      };
+    }
+  }
+  const { routed } = args;
   const adapter = routed.adapter;
   const lease = ledger.reserve({
     taskId,
@@ -170,6 +196,7 @@ export async function runPlannerAttempt(
       args.reservationEstimateUsd,
       deps.billingKnowledge(input, adapter.id, routed),
       routed.processing,
+      routed.quotaAdmission.credit,
     ),
   });
   if (!lease.granted) {
@@ -237,17 +264,9 @@ export async function runPlannerAttempt(
         costEstimated: false,
         preStreamFailureSource: "planner-pre-stream",
       });
-    return {
-      attemptId,
-      harnessId: adapter.id,
-      status: "failed",
-      outcomeClass: "clean",
-      error: `planner attempt setup failed: ${safeErrorMessage(preparation.error)}`,
-      harnessFailedBeforeReport: true,
-      text: null,
-      telemetry: null,
-      budgetDenied: false,
-    };
+    return failedPreparation(
+      `planner attempt setup failed: ${safeErrorMessage(preparation.error)}`,
+    );
   }
 
   const {
@@ -290,7 +309,7 @@ export async function runPlannerAttempt(
     if (!input.signal?.aborted) {
       const pacing = { waiting: false, version: 0 };
       const watchedPlan = withInactivityWatchdog(
-        runModelGovernedRoute(routed, spec, { onHandoff: modelHandoff(telemetry) }),
+        runModelGovernedRoute(routed, spec, { onHandoff: modelHandoff(telemetry), telemetry }),
         {
           timeoutMs: deps.inactivityTimeoutMs(input.repoRoot),
           countsAsProgress: countsAsAgentProgress,
@@ -434,6 +453,8 @@ export async function runPlannerAttempt(
     harnessError ??
     (finalized.deliverablePresent ? null : "planner produced no plan text") ??
     (input.signal?.aborted ? "planner cancelled" : null);
+  if (attemptError && telemetry.lastCreditSessionId && !telemetry.tryQuotaRefusal)
+    telemetry.creditContinuationStopped = true;
   // A typed vendor limit on a strict pin — or on AGY under `limit_action:
   // fail | ask` — ends the Plan try typed, like Agent and Ask, so code, reset
   // and basis reach failure.yaml while planner dispatch and fallback policy

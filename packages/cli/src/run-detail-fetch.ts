@@ -5,6 +5,7 @@
  * Callers keep importing from daemon-run.js via its re-exports.
  */
 import { controlProblemError } from "./cli-error.js";
+import { ACCOUNT_CREDITS_HEADER } from "@claudexor/control-api";
 import { controlApiFetch, processExitCodeForRunStatus, type ControlApiAddress } from "./live.js";
 import { type RunOutcomeFacts, outcomeExitCode } from "@claudexor/schema";
 import {
@@ -113,14 +114,21 @@ export async function fetchRunDetail(
   includeFinalMessages = false,
   engine?: EngineIdentity,
   includeEarlierAssistantOutput = false,
+  accountCredits = false,
 ): Promise<Record<string, unknown> | null> {
   if (!runId) return null;
   let res: Awaited<ReturnType<typeof controlApiFetch>>;
   try {
-    res = await controlApiFetch(
+    const path = await runDetailPath(
       addr,
-      await runDetailPath(addr, runId, includeFinalMessages, engine, includeEarlierAssistantOutput),
+      runId,
+      includeFinalMessages,
+      engine,
+      includeEarlierAssistantOutput,
     );
+    res = accountCredits
+      ? await controlApiFetch(addr, path, { headers: { [ACCOUNT_CREDITS_HEADER]: "1" } })
+      : await controlApiFetch(addr, path);
   } catch {
     return null;
   }
@@ -130,6 +138,15 @@ export async function fetchRunDetail(
     throw controlProblemError(res.status, body, `run detail failed (HTTP ${res.status})`);
   }
   return readRunDetailResponse(res);
+}
+
+/** CLI-only opt-in after a launch that negotiated and sent credit approval. */
+export function fetchCliRunDetail(
+  addr: ControlApiAddress,
+  runId: string,
+  withCreditApproval: boolean,
+): Promise<Record<string, unknown> | null> {
+  return fetchRunDetail(addr, runId, false, undefined, false, withCreditApproval);
 }
 
 export async function fetchApplyEligibility(

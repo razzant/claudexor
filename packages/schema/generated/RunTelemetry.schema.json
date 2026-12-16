@@ -1057,6 +1057,44 @@
                 "minLength": 1,
                 "description": "Harness that ran the attempt."
               },
+              "credit_admissions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "client": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+                    },
+                    "harness_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Harness family of the admitted account."
+                    },
+                    "profile_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Credential profile that was admitted on credits."
+                    },
+                    "payer_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "description": "Opaque identity of the confirmed subscriber and account pair; never an email."
+                    }
+                  },
+                  "required": [
+                    "client",
+                    "harness_id",
+                    "profile_id",
+                    "payer_id"
+                  ],
+                  "additionalProperties": false,
+                  "description": "One credit admission recorded on an attempt, in admission order."
+                },
+                "description": "Credit admissions of this attempt in admission order, including on errors and rotations; absent when the attempt had none."
+              },
               "fallback_from_harness": {
                 "anyOf": [
                   {

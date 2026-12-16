@@ -1,0 +1,421 @@
+import { randomUUID } from "node:crypto";
+import { credentialMutationWindowOpen } from "@claudexor/core";
+import {
+  AccountCreditStoreError,
+  creditProfileBinding,
+  loadConfigCached,
+  readAccountCreditGrants,
+  updateAccountCreditGrants,
+} from "@claudexor/config";
+import {
+  codexCreditCoverageProblem,
+  codexCreditPayerId,
+  type CreditRetirement,
+  type QuotaRegistry,
+} from "@claudexor/daemon";
+import { codexAccountFingerprint } from "@claudexor/harness-codex";
+import { applicableCredentialUnusable } from "@claudexor/orchestrator";
+import { hashJson, noProjectRepoRoot } from "@claudexor/util";
+import {
+  AccountCreditClient,
+  type AccountCreditGrant,
+  type ControlAccountCredit,
+  type ControlAccountCreditsResponse,
+  type ControlAccountCreditsUpdateRequest,
+  type CreditAdmission,
+  type CreditApproval,
+  type CredentialProfile,
+  type GlobalConfig,
+} from "@claudexor/schema";
+
+const globalConfig = () => loadConfigCached(noProjectRepoRoot()).global;
+const modes = new Map<string, ControlAccountCredit["mode"]>([
+  ["codex", "native_credits"],
+  ["claude", "provider_managed"],
+]);
+export const nativeCreditHarnesses: readonly string[] = [...modes]
+  .filter(([, mode]) => mode === "native_credits")
+  .map(([harnessId]) => harnessId);
+
+function eligibleReadGrants(): AccountCreditGrant[] | undefined {
+  try {
+    return readAccountCreditGrants();
+  } catch (error) {
+    if (!(error instanceof AccountCreditStoreError)) throw error;
+    // Storage failure affects only optional paid admission. The dedicated
+    // account-credit controls report it, without pretending consent is off.
+    return undefined;
+  }
+}
+
+function currentPayerId(profile: CredentialProfile): string | null {
+  if (credentialMutationWindowOpen(profile.harness_id, profile.profile_id)) return null;
+  const fingerprint = codexAccountFingerprint(profile.isolation_locator);
+  return fingerprint === null ? null : codexCreditPayerId(fingerprint);
+}
+
+function creditPolicyProblem(config?: GlobalConfig) {
+  if (config?.routing.paid_fallback === "never") return "paid_fallback_disabled";
+  if ((config?.harnesses.codex?.profile_policy.headroom_threshold ?? 1) < 1) return "owner_reserve";
+  return null;
+}
+
+function currentCoverage(
+  registry: QuotaRegistry,
+  profile: CredentialProfile,
+  payerId: string,
+  model: string | null,
+) {
+  const { payer, resources, snapshots, now } = registry.codexCredits.facts(profile.profile_id);
+  if (!payer || payer.payerId !== payerId) return "paired_poll_unavailable";
+  const problem = codexCreditCoverageProblem(snapshots, resources, payer, model, now);
+  if (problem) return problem;
+  const unusable = registry.codexCredits.options.unusable;
+  const refusal =
+    unusable &&
+    applicableCredentialUnusable(profile, {
+      route: "vendor_native",
+      model,
+      unusable: unusable.live(),
+      quota: { snapshots, absences: [], honored: unusable.honored() },
+    });
+  return refusal?.code ?? null;
+}
+
+/** Re-read current GLOBAL consent at admission. A captured routing config can
+ * narrow but never grant spending, and a replaced/disabled profile cannot qualify. */
+export function creditForProfile(
+  registry: QuotaRegistry,
+  approval: CreditApproval | undefined,
+  profile: CredentialProfile,
+  model: string | null,
+  config?: GlobalConfig,
+): CreditAdmission | undefined {
+  if (
+    !approval ||
+    profile.harness_id !== "codex" ||
+    profile.credential_kind !== "config_dir_login" ||
+    !profile.enabled ||
+    creditPolicyProblem(config)
+  )
+    return undefined;
+  const current = globalConfig();
+  if (creditPolicyProblem(current)) return undefined;
+  const registered = current.credential_profiles.find(
+    (p) =>
+      p.harness_id === profile.harness_id &&
+      p.profile_id === profile.profile_id &&
+      p.enabled &&
+      p.credential_kind === profile.credential_kind &&
+      p.created_at === profile.created_at &&
+      p.isolation_locator === profile.isolation_locator,
+  );
+  if (!registered) return undefined;
+  const binding = creditProfileBinding(registered);
+  const grant = eligibleReadGrants()?.find(
+    (grant) =>
+      grant.enabled &&
+      grant.client === approval.client &&
+      grant.harness_id === profile.harness_id &&
+      grant.profile_id === profile.profile_id &&
+      grant.profile_binding === binding &&
+      approval.revisions.includes(grant.revision),
+  );
+  if (!grant) return undefined;
+  const payerId = currentPayerId(registered);
+  if (
+    !payerId ||
+    grant.payer_id !== payerId ||
+    currentCoverage(registry, registered, payerId, model)
+  )
+    return undefined;
+  return {
+    client: approval.client,
+    harnessId: profile.harness_id,
+    profileId: profile.profile_id,
+    payerId,
+  };
+}
+
+/** Synthesizes admission input only for the read-only catalog. It is not
+ * attached to a subsequent run or dispatch; the caller must supply approval. */
+export function creditApprovalForClient(
+  _registry: QuotaRegistry,
+  client: string,
+  config?: GlobalConfig,
+): CreditApproval | undefined {
+  if (!AccountCreditClient.safeParse(client).success || creditPolicyProblem(config))
+    return undefined;
+  const current = globalConfig();
+  if (creditPolicyProblem(current)) return undefined;
+  const profiles = new Map(
+    current.credential_profiles
+      .filter(
+        (p) => p.harness_id === "codex" && p.credential_kind === "config_dir_login" && p.enabled,
+      )
+      .map((profile) => [profile.profile_id, creditProfileBinding(profile)]),
+  );
+  const revisions = eligibleReadGrants()
+    ?.filter(
+      (grant) =>
+        grant.client === client &&
+        grant.enabled &&
+        grant.harness_id === "codex" &&
+        profiles.get(grant.profile_id) === grant.profile_binding,
+    )
+    .map((grant) => grant.revision);
+  return revisions?.length ? { client, revisions } : undefined;
+}
+
+function offRevision(
+  client: string,
+  profile: CredentialProfile,
+  binding: { payerId: string; revisionScope: string },
+  storedRevision?: string,
+): string {
+  // Stamp even a saved OFF row with this verified binding's incarnation, so
+  // a delayed PATCH cannot enable it after A → B → A or after daemon restart.
+  return hashJson([
+    "claudexor/account-credits/off/v1",
+    client,
+    profile.harness_id,
+    profile.profile_id,
+    profile.created_at,
+    profile.isolation_locator,
+    binding.payerId,
+    binding.revisionScope,
+    storedRevision ?? null,
+  ]);
+}
+
+function livePayer(registry: QuotaRegistry, profile: CredentialProfile) {
+  const binding = registry.codexCredits.read(profile.profile_id);
+  return binding && currentPayerId(profile) === binding.payerId ? binding : null;
+}
+
+function accountCredits(
+  registry: QuotaRegistry,
+  query: { client: string; model?: string },
+  config: GlobalConfig,
+): ControlAccountCreditsResponse {
+  const { client, model } = query;
+  const rows: ControlAccountCredit[] = [];
+  const stored = config.credential_profiles.some(
+    (p) => p.harness_id === "codex" && p.credential_kind === "config_dir_login",
+  )
+    ? readAccountCreditGrants()
+    : [];
+  for (const profile of config.credential_profiles) {
+    const { harness_id: harnessId, profile_id: profileId } = profile;
+    const mode = modes.get(harnessId);
+    if (profile.credential_kind !== "config_dir_login" || !mode) continue;
+    const base = { harnessId, profileId, mode };
+    const unavailable = {
+      enabled: false,
+      eligible: false,
+      payerId: null,
+      payerLabel: null,
+      revision: null,
+    };
+    if (mode === "provider_managed") {
+      rows.push({ ...base, ...unavailable, reason: "provider_managed" });
+      continue;
+    }
+    const binding = livePayer(registry, profile);
+    const payerId = binding?.payerId;
+    const registration = creditProfileBinding(profile);
+    const grants = stored.filter(
+      (grant) =>
+        grant.client === client &&
+        grant.harness_id === harnessId &&
+        grant.profile_id === profileId &&
+        grant.profile_binding === registration,
+    );
+    const prior = grants.find((grant) => grant.enabled);
+    if (prior && prior.payer_id !== payerId) {
+      rows.push({
+        ...base,
+        payerId: prior.payer_id,
+        payerLabel: `Previous payer (…${prior.payer_id.slice(-6)})`,
+        enabled: true,
+        revision: prior.revision,
+        eligible: false,
+        reason: payerId ? "payer_changed" : "payer_unconfirmed",
+      });
+      continue;
+    }
+    if (binding && payerId) {
+      const grant = grants.find((entry) => entry.payer_id === payerId);
+      const enabled = grant?.enabled ?? false;
+      const reason = !profile.enabled
+        ? "profile_disabled"
+        : (creditPolicyProblem(config) ??
+          (enabled
+            ? currentCoverage(registry, profile, payerId, model ?? null)
+            : "consent_disabled"));
+      rows.push({
+        ...base,
+        payerId,
+        payerLabel: `Codex payer (…${payerId.slice(-6)})`,
+        enabled,
+        revision: grant?.enabled
+          ? grant.revision
+          : offRevision(client, profile, binding, grant?.revision),
+        eligible: reason === null,
+        reason,
+      });
+      continue;
+    }
+    rows.push({ ...base, ...unavailable, reason: "payer_unconfirmed" });
+  }
+  return { client, accounts: rows };
+}
+
+const creditError = (status: number, code: string, message: string) =>
+  Object.assign(new Error(message), { status, code });
+
+function codexCreditProfile(profileId: string, config: GlobalConfig) {
+  return config.credential_profiles.find(
+    (row) =>
+      row.harness_id === "codex" &&
+      row.profile_id === profileId &&
+      row.credential_kind === "config_dir_login",
+  );
+}
+
+export function currentCodexCreditPayer(profileId: string, config = globalConfig()): string | null {
+  const profile = codexCreditProfile(profileId, config);
+  return profile ? currentPayerId(profile) : null;
+}
+
+/** A verified login or accepted poll retires the old grant for every client,
+ * under the same lock as PATCH. Prepare the private witness before taking that
+ * lock, so no journal mutation runs inside it. A fresh poll for A cannot erase
+ * unfinished retirement due to an already verified B. */
+export function retireChangedCodexCreditGrants(
+  profileId: string,
+  payerId: string,
+  retirement?: CreditRetirement,
+): boolean {
+  const registered = codexCreditProfile(profileId, globalConfig());
+  if (!registered || currentPayerId(registered) !== payerId) return false;
+  const registration = creditProfileBinding(registered);
+  const prior = retirement?.pending;
+  const keptPayer =
+    prior?.registration === registration && prior.payerId !== payerId ? null : payerId;
+  const prepare = () => retirement?.prepare({ registration, payerId: keptPayer });
+  const oldGrant = (grant: AccountCreditGrant) =>
+    grant.harness_id === "codex" &&
+    grant.profile_id === profileId &&
+    grant.profile_binding === registration &&
+    grant.enabled &&
+    grant.payer_id !== keptPayer;
+  try {
+    if (!readAccountCreditGrants().some(oldGrant)) return true;
+  } catch (error) {
+    // Read failure cannot show that this observation agreed with the stored grants.
+    prepare();
+    throw error;
+  }
+  prepare();
+  let confirmed = false;
+  updateAccountCreditGrants((grants, locked) => {
+    const current = codexCreditProfile(profileId, locked);
+    if (
+      !current ||
+      creditProfileBinding(current) !== registration ||
+      currentPayerId(current) !== payerId
+    )
+      return grants;
+    confirmed = true;
+    return grants.some(oldGrant)
+      ? grants.map((g) => (oldGrant(g) ? { ...g, enabled: false, revision: randomUUID() } : g))
+      : grants;
+  });
+  return confirmed;
+}
+
+export const codexCreditBindings = {
+  currentPayer: currentCodexCreditPayer,
+  onBinding: retireChangedCodexCreditGrants,
+};
+
+export function accountCreditsControlServices(quotaRegistry: () => QuotaRegistry) {
+  return {
+    accountCredits: async (query: { client: string; model?: string }) =>
+      accountCredits(quotaRegistry(), query, globalConfig()),
+    updateAccountCredits: async (request: ControlAccountCreditsUpdateRequest) => {
+      const registry = quotaRegistry();
+      const { client, harnessId, profileId, payerId, enabled, revision } = request;
+      updateAccountCreditGrants((grants, config) => {
+        const profile = config.credential_profiles.find(
+          (row) =>
+            row.harness_id === harnessId &&
+            row.profile_id === profileId &&
+            row.credential_kind === "config_dir_login",
+        );
+        if (!profile || !modes.has(harnessId))
+          throw creditError(404, "credential_profile_not_found", "No such account-credit profile");
+        if (modes.get(harnessId) !== "native_credits")
+          throw creditError(
+            501,
+            "credits_provider_managed",
+            "Credit spending is managed by the provider",
+          );
+        const registration = creditProfileBinding(profile);
+        const sameSlot = (grant: AccountCreditGrant) =>
+          grant.client === client &&
+          grant.harness_id === harnessId &&
+          grant.profile_id === profileId;
+        const sameProfile = (grant: AccountCreditGrant) =>
+          sameSlot(grant) && grant.profile_binding === registration;
+        const matches = (grant: AccountCreditGrant) =>
+          sameProfile(grant) && grant.payer_id === payerId;
+        const prior = grants.find(matches);
+        const binding = livePayer(registry, profile);
+        const current = binding?.payerId === payerId ? binding : null;
+        const expectedRevision = prior?.enabled
+          ? prior.revision
+          : current
+            ? offRevision(client, profile, current, prior?.revision)
+            : null;
+        const canRevoke = !enabled && prior?.enabled === true;
+        if (revision !== expectedRevision || (!canRevoke && !current))
+          throw creditError(
+            409,
+            "credits_binding_changed",
+            "The payer or consent changed; read the account-credit catalog again",
+          );
+        if (
+          enabled &&
+          grants.some((grant) => sameProfile(grant) && grant.enabled && grant.payer_id !== payerId)
+        )
+          throw creditError(
+            409,
+            "credits_prior_payer_enabled",
+            "Revoke the previous payer's consent before enabling this payer",
+          );
+        if (enabled && (config.routing.paid_fallback === "never" || !profile.enabled))
+          throw creditError(
+            403,
+            "credits_not_allowed",
+            "Credit spending is disabled by account or routing policy",
+          );
+        if (prior?.enabled === enabled) return grants;
+        return [
+          ...grants.filter((g) => !sameSlot(g) || (sameProfile(g) && g.payer_id !== payerId)),
+          {
+            client,
+            harness_id: harnessId,
+            profile_id: profileId,
+            profile_binding: registration,
+            payer_id: payerId,
+            revision: randomUUID(),
+            enabled,
+          },
+        ];
+      });
+      return accountCredits(registry, { client }, globalConfig());
+    },
+  };
+}

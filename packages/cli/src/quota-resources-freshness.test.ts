@@ -62,9 +62,10 @@ function registry() {
     },
   ];
   return {
+    readAdmission: () => ({ snapshots: [] }),
     readConstraintFreshness: vi.fn(() => structuredClone(projected)),
     readResources: vi.fn(() => structuredClone(resources)),
-    refresh: vi.fn(),
+    refreshWithCursor: vi.fn(),
     read: vi.fn(),
   };
 }
@@ -92,7 +93,7 @@ describe("complete passive resources/freshness negotiation", () => {
     expect(response.snapshots[0]!.freshness).toBe("stale");
     expect(response.resources[0]!.resets.freshness).toBe("stale");
     expect(response.resources[0]!.balances.value).toBeNull();
-    expect(r.refresh).not.toHaveBeenCalled();
+    expect(r.refreshWithCursor).not.toHaveBeenCalled();
     expect(r.read).not.toHaveBeenCalled();
     expect(ControlQuotaQueryResponse.parse(response)).toEqual(response);
     expect(ControlQuotaResponse.safeParse(response).success).toBe(false);

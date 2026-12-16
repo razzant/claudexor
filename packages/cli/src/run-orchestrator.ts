@@ -1,3 +1,4 @@
+import { creditForProfile, nativeCreditHarnesses } from "./credit-admission.js";
 /**
  * ONE construction owner for the daemon's per-run Orchestrator, hoisted from
  * `claudexord` so the credential-evidence wiring (A7) lives beside the quota
@@ -13,14 +14,20 @@
  * projection) reads them.
  */
 import { loadConfig } from "@claudexor/config";
+import { codexAccountFingerprint } from "@claudexor/harness-codex";
 import type { CredentialExecutionSubject } from "@claudexor/core";
 import {
   logPath,
+  codexCreditPayerId,
   type AccountEvidence,
   type AccountObservationBinding,
   type QuotaRegistry,
 } from "@claudexor/daemon";
-import { Orchestrator, createCredentialExecutionObserver } from "@claudexor/orchestrator";
+import {
+  Orchestrator,
+  createCredentialExecutionObserver,
+  liveSoftObservationMarks,
+} from "@claudexor/orchestrator";
 import { buildRegistry } from "./registry.js";
 import type {
   CredentialProfile,
@@ -128,12 +135,54 @@ export function buildRunOrchestrator(args: {
     routingGoal: p.routingGoal,
     // Admission ages each window at the deciding reader (#457); display keeps read().
     quotaSnapshots: () => quotaStore().readAdmission().snapshots,
+    accountCreditHarnesses: nativeCreditHarnesses,
+    ...(p.creditApproval
+      ? {
+          accountCredits: (profile, model, config, fingerprint) => {
+            const admission = creditForProfile(
+              quotaStore(),
+              p.creditApproval,
+              profile,
+              model,
+              config,
+            );
+            if (!admission) return undefined;
+            const observations = args.accounts.observations;
+            if (
+              liveSoftObservationMarks({
+                harnessId: profile.harness_id,
+                model,
+                now: Date.now(),
+                observations: observations.live().filter((row) => row.kind === "substituted"),
+                fingerprints: observations.fingerprintsFor(profile.harness_id),
+              }).isMarked(profile.profile_id)
+            )
+              return undefined;
+            return fingerprint === undefined ||
+              (fingerprint && codexCreditPayerId(fingerprint) === admission?.payerId)
+              ? admission
+              : undefined;
+          },
+        }
+      : {}),
     // The absence half of the SAME projection: `auth_revoked` is how the
     // poller reports a vendor rejecting a profile's credential, and run
     // admission is the surface that has to act on it.
     quotaAbsences: () => quotaStore().read().absences,
     credentialObserverFactory: (subject) => {
       const binding = credentialUnusableLedger.bind(subject);
+      const credentialGeneration = credentialUnusableLedger.credentials;
+      const codexFingerprint =
+        subject.harnessId === "codex" &&
+        subject.profileId !== null &&
+        subject.route !== "managed_api_key" &&
+        subject.registration?.credential_kind === "config_dir_login"
+          ? codexAccountFingerprint(subject.registration.isolation_locator)
+          : null;
+      const codexPayer = codexFingerprint ? codexCreditPayerId(codexFingerprint) : undefined;
+      const codexBindingGeneration = codexPayer
+        ? credentialGeneration.bindingGeneration("codex", subject.profileId)
+        : Number.NaN;
       const agyBindingGeneration =
         subject.harnessId === "agy"
           ? credentialUnusableLedger.credentials.bindingGeneration(
@@ -187,13 +236,28 @@ export function buildRunOrchestrator(args: {
                 ) === agyBindingGeneration &&
                 sameRegistration(subject, registered));
             if (allowedRefusal) {
-              quotaStore().ingest(subject.harnessId, {
-                ...event,
-                ...(subject.profileId !== null ? { credential_profile_id: subject.profileId } : {}),
-                ...(event.credential_route === undefined && subject.route !== null
-                  ? { credential_route: subject.route }
-                  : {}),
-              });
+              // The Codex notification names a bucket, not a payer. Pass the
+              // attempt's managed identity only while its binding is current.
+              const payer =
+                codexPayer &&
+                event.payload?.["codex_credits_depleted"] === true &&
+                codexBindingGeneration ===
+                  credentialGeneration.bindingGeneration("codex", subject.profileId)
+                  ? codexPayer
+                  : undefined;
+              quotaStore().ingest(
+                subject.harnessId,
+                {
+                  ...event,
+                  ...(subject.profileId !== null
+                    ? { credential_profile_id: subject.profileId }
+                    : {}),
+                  ...(event.credential_route === undefined && subject.route !== null
+                    ? { credential_route: subject.route }
+                    : {}),
+                },
+                payer,
+              );
             }
           }),
         finish: () => maintain(() => observer.finish()),

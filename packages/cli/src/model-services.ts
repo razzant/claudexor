@@ -1,21 +1,18 @@
 import type { ModelAdapter } from "@claudexor/core";
-import { credentialProfilePolicyState } from "@claudexor/core";
 import { loadConfigCached } from "@claudexor/config";
 import { ModelOperations, ModelCapabilityLedger } from "@claudexor/daemon";
 import { createCodexModelAdapter } from "@claudexor/harness-codex";
-import { resolveAccountForRun, type AccountPoolCause } from "@claudexor/orchestrator";
+import type { AccountPoolCause } from "@claudexor/orchestrator";
 import {
   ControlModelCatalogResponse,
   ControlModelAccountCatalogResponse,
-  ControlProblem,
   type CredentialProfile,
+  type CreditApproval,
   type ImageCallRequest,
-  type QuotaRequestKind,
   type ModelAccountChoice,
   type ModelRoutingEvidence,
 } from "@claudexor/schema";
 import {
-  errorCode,
   noProjectRepoRoot,
   redactSecrets,
   measureModelPreparation,
@@ -25,7 +22,11 @@ import { accountsMigrationGate } from "./accounts-unified-migration.js";
 import { buildRegistry } from "./registry.js";
 import { afterRetention, type RetentionRunner } from "./retention-lifetime.js";
 import { catalogProfiles, enumerateAccountCatalogs } from "./account-catalog.js";
-import { bindModelAccountEvidence, withImageAccountEvidence } from "./model-account-evidence.js";
+import {
+  bindModelAccountEvidence,
+  bindModelCreditDepletion,
+  withImageAccountEvidence,
+} from "./model-account-evidence.js";
 import { modelOperationControlServices } from "./model-operation-control.js";
 import { selectModelCatalog, type ModelCatalogSelection } from "./model-catalog-selection.js";
 import {
@@ -34,15 +35,15 @@ import {
   modelCapabilityOutcome,
   withModelMismatch,
 } from "./model-capability-outcome.js";
-import { admitModelAccount, liveAccountRefusal } from "./model-account-admission.js";
+import { createModelAccountAdmission } from "./model-account-admission.js";
+import { modelCreditFor, modelCreditGate } from "./model-credit-admission.js";
 import { ModelLoginReadiness } from "./model-login-readiness.js";
+import { creditApprovalForClient } from "./credit-admission.js";
 import { modelCredentialRead } from "./model-credential-read.js";
-import { modelError, poolExhausted, refusalProblem } from "./model-service-refusals.js";
+import { modelError } from "./model-service-refusals.js";
 import {
-  boundPreferredProfileId,
   otherCleanAccountsAvailable,
   recordModelAttemptEvidence,
-  resolveWithBoundFallback,
   seedProfileFingerprints,
 } from "./model-clean-sibling.js";
 import type { Dependencies, ModelSource } from "./model-service-dependencies.js";
@@ -57,11 +58,10 @@ export function createModelServices(deps: Dependencies) {
   const config = deps.config ?? (() => loadConfigCached(noProjectRepoRoot()).global);
   const { unusable, observations } = deps;
   const capabilities = deps.capabilities ?? new ModelCapabilityLedger(unusable.credentials);
-  const quotaEvidence = () => ({ ...deps.quota().read(), honored: unusable.honored() });
-  // Selection judges each window at the decision, exactly like run admission (#457).
-  const admissionEvidence = () => ({ ...quotaEvidence(), ...deps.quota().readAdmission() });
   const lifetime = new AbortController();
   const readiness = new ModelLoginReadiness(capabilities.credentials);
+  const { admitAccount, recheck, pickAccount, quotaEvidence, admissionEvidence } =
+    createModelAccountAdmission({ deps, capabilities, config, registry, readiness });
   const readSignal = (signal?: AbortSignal) =>
     signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
   const getSource = (id: string): ModelSource => {
@@ -88,6 +88,8 @@ export function createModelServices(deps: Dependencies) {
       seen?: { capable: boolean };
       poolEvents?: ModelRoutingEvidence["poolEvents"];
       boundHistory?: (profileId: string, fingerprint: string | null) => boolean;
+      /** Per-request credit consent; absent keeps every ordinary refusal. */
+      creditApproval?: CreditApproval;
     } = {},
   ) => {
     signal = readSignal(signal);
@@ -95,6 +97,7 @@ export function createModelServices(deps: Dependencies) {
       const admitted = await measureModelPreparation("admission", () =>
         admitAccount(source, account, model, signal),
       );
+      const creditFor = modelCreditFor(options.creditApproval, deps.quota, config);
       if (account.mode === "auto")
         seedProfileFingerprints(observations, admitted.profiles, source.credentialHarness);
       const admissionCauses = new Set<AccountPoolCause>();
@@ -112,151 +115,26 @@ export function createModelServices(deps: Dependencies) {
         fingerprints: () => observations.fingerprintsFor(source.credentialHarness),
         onFingerprint: (profileId, fp, generation) =>
           observations.noteFingerprint(source.credentialHarness, profileId, fp, generation),
-        recheck: (profile) => recheck(admitted, model, "text", profile.profile_id),
+        allowCredits: creditFor !== undefined,
+        recheck: (profile, useCredits) =>
+          recheck(admitted, model, "text", profile.profile_id, useCredits ? creditFor : undefined),
         ...options,
         admissionCauses,
-        pick: (excluded, refusals) =>
-          pickAccount(
-            source,
+        pick: (excluded, catalogRefusals, useCredits) =>
+          pickAccount({
             account,
             model,
             admitted,
             excluded,
-            refusals,
-            "text",
-            options.poolEvents,
+            catalogRefusals,
+            requestKind: "text",
+            poolEvents: options.poolEvents,
             admissionCauses,
-          ),
+            creditAdmission: useCredits ? creditFor : undefined,
+          }),
       });
-      return { ...selection, admitted };
+      return { ...selection, admitted, creditFor };
     });
-  };
-
-  const admitAccount = (
-    source: ModelSource,
-    account: ModelAccountChoice,
-    model: string | null,
-    signal: AbortSignal,
-  ) =>
-    admitModelAccount({
-      source,
-      account,
-      model,
-      signal,
-      config,
-      registry,
-      readiness,
-      quotaEvidence,
-      unusable,
-    });
-
-  /** After a wait, only the picked account's own live facts decide again. */
-  const recheck = (
-    admitted: Awaited<ReturnType<typeof admitAccount>>,
-    model: string | null,
-    requestKind: QuotaRequestKind,
-    profileId: string,
-    quota = admissionEvidence(),
-  ) =>
-    liveAccountRefusal({
-      ...admitted,
-      profileId,
-      model,
-      requestKind,
-      config: config(),
-      quota,
-      unusable: unusable.live(),
-    });
-
-  /** One pool pick for the given model, or a typed pool refusal. The resolver
-   * never generates; an `excluded` set lets a selection epoch move on. */
-  const pickAccount = async (
-    source: ModelSource,
-    account: ModelAccountChoice,
-    model: string | null,
-    admitted: Awaited<ReturnType<typeof admitAccount>>,
-    excluded: Set<string>,
-    catalogRefusals: Map<string, ControlProblem>,
-    requestKind: QuotaRequestKind = "text",
-    poolEvents: ModelRoutingEvidence["poolEvents"] = [],
-    admissionCauses?: Set<AccountPoolCause>,
-  ): Promise<CredentialProfile> => {
-    const { harnessId, policy, profiles, probe, pinnedProfile } = admitted;
-    for (;;) {
-      const currentQuota = admissionEvidence();
-      const obsRows = observations.live();
-      const fingerprints = observations.fingerprintsFor(harnessId);
-      const boundId = boundPreferredProfileId({
-        account,
-        harnessId,
-        model,
-        capabilities,
-        observations: obsRows,
-        fingerprints,
-      });
-      let profile: CredentialProfile | null;
-      try {
-        profile = await resolveWithBoundFallback({
-          account,
-          boundId,
-          excluded,
-          signal: admitted.signal,
-          isPoolExhausted: (error) => errorCode(error) === "credential_pool_exhausted",
-          run: (boundProfileId) =>
-            resolveAccountForRun({
-              harnessId,
-              registry: profiles,
-              policy,
-              profileCardinality: credentialProfilePolicyState({
-                adapter: registry.get(harnessId),
-                registry: profiles,
-              }),
-              snapshots: currentQuota.snapshots,
-              requestKind,
-              quota: currentQuota,
-              unusable: unusable.live(),
-              observations: obsRows,
-              fingerprints,
-              lastService: deps.lastService,
-              probe,
-              pinnedProfile,
-              boundProfileId,
-              threadId: null,
-              model,
-              excludedProfileIds: excluded,
-              defaultRoute: null,
-              // Model calls cannot borrow an unregistered/default login or a paid route.
-              nativeCredentialsDisabled: true,
-              authPreference: "subscription",
-              notePoolApiKeyRoute: () => {},
-              noteKnownPoolCause: (cause) => {
-                admissionCauses?.add(cause);
-              },
-              emit: (type, payload) => {
-                poolEvents.push({ type, payload });
-              },
-            }),
-        });
-      } catch (error) {
-        admitted.signal.throwIfAborted();
-        if (errorCode(error) !== "credential_pool_exhausted") throw error;
-        // Causes of this decision: a live block outranks an earlier refusal.
-        const causes = new Map(catalogRefusals);
-        for (const [id, refusal] of causes) {
-          const live = await recheck(admitted, model, requestKind, id, currentQuota);
-          causes.set(id, live ? refusalProblem(live) : refusal);
-        }
-        throw poolExhausted(source.adapter.id, error, causes);
-      }
-      if (!profile)
-        throw modelError("model_account_unavailable", "Connect a managed account for model calls");
-      // A pin was judged after its probe; a pool pick on facts read before them.
-      if (pinnedProfile) return profile;
-      const refusal = await recheck(admitted, model, requestKind, profile.profile_id);
-      if (!refusal) return profile;
-      catalogRefusals.set(profile.profile_id, refusalProblem(refusal));
-      excluded.add(profile.profile_id);
-    }
   };
 
   /** Images share readiness, quota and credential generations, with explicit
@@ -275,15 +153,14 @@ export function createModelServices(deps: Dependencies) {
         404,
       );
     const admitted = await admitAccount(source, request.account, request.model, signal);
-    const profile = await pickAccount(
-      source,
-      request.account,
-      request.model,
+    const profile = await pickAccount({
+      account: request.account,
+      model: request.model,
       admitted,
-      new Set<string>(),
-      new Map<string, ControlProblem>(),
-      "image",
-    );
+      excluded: new Set(),
+      catalogRefusals: new Map(),
+      requestKind: "image",
+    });
     return {
       profile,
       adapter: {
@@ -308,7 +185,7 @@ export function createModelServices(deps: Dependencies) {
     enqueue: ({ request, ...options }) => deps.client.enqueue(request, options),
     cancel: (id, reason) => deps.client.cancel(id, reason),
     resolveImage,
-    resolve: async (request, signal, operationId) => {
+    resolve: async (request, signal, operationId, creditApproval) => {
       const source = getSource(request.source);
       const retry = capabilities.claimRetry(request, operationId);
       const poolEvents: ModelRoutingEvidence["poolEvents"] = [];
@@ -324,6 +201,7 @@ export function createModelServices(deps: Dependencies) {
         poolEvents,
         boundHistory: (profileId, fingerprint) =>
           historyBoundTo(request, { profileId, fingerprint }),
+        ...(creditApproval ? { creditApproval } : {}),
         ...(request.account.mode === "auto"
           ? {
               reserve: (row: ModelCatalogSelection) => {
@@ -352,7 +230,7 @@ export function createModelServices(deps: Dependencies) {
         if (reserved) capabilities.release(reserved, operationId, false);
         throw error;
       }
-      const { profile, catalog, catalogOutage, admitted } = selected;
+      const { profile, catalog, catalogOutage, admitted, creditAdmission, creditFor } = selected;
       let contentRefused = false;
       const release = () => capabilities.release(binding, operationId, !contentRefused);
       signal.addEventListener("abort", release, { once: true });
@@ -363,6 +241,19 @@ export function createModelServices(deps: Dependencies) {
       };
       return {
         profile,
+        creditGate: modelCreditGate({
+          catalog,
+          credentialChanged: () => capabilities.changed(binding),
+          judge: () =>
+            recheck(
+              admitted,
+              request.model,
+              "text",
+              profile.profile_id,
+              // This send cannot turn into a paid selection during preparation.
+              creditAdmission ? creditFor : undefined,
+            ),
+        }),
         adapter: {
           ...source.adapter,
           invoke: async (input, context) => {
@@ -375,6 +266,7 @@ export function createModelServices(deps: Dependencies) {
               quota: deps.quota,
             });
             let dispatched = false;
+            let creditDepletion: ReturnType<typeof bindModelCreditDepletion>;
             try {
               const served = await source.adapter.invoke(input, {
                 ...context,
@@ -384,8 +276,11 @@ export function createModelServices(deps: Dependencies) {
                   contentRefused = true;
                   context.onContentRefusal?.();
                 },
+                onCreditDepletion: (at) => creditDepletion?.(at),
                 onDispatch: async (route) => {
+                  const bound = bindModelCreditDepletion(profile, route, deps);
                   await context.onDispatch(route);
+                  creditDepletion = bound;
                   dispatched = true;
                 },
               });
@@ -500,15 +395,25 @@ export function createModelServices(deps: Dependencies) {
         requestedModel?: string,
         includeAdmission = false,
         signal?: AbortSignal,
+        creditClient?: string,
       ) => {
         if (includeAdmission && !requestedModel)
           throw modelError("invalid_request", "Admission observation requires requestedModel", 400);
+        if (creditClient !== undefined && !requestedModel)
+          throw modelError("invalid_request", "creditClient requires requestedModel", 400);
         const source = getSource(sourceId);
+        // Read-only discovery: the client's enabled consents let the same
+        // selection name an account whose subscriptions are spent. It admits a
+        // catalog read, never a generation.
+        const approval = creditClient
+          ? creditApprovalForClient(deps.quota(), creditClient, config())
+          : undefined;
         const { catalog } = await resolve(
           source,
           credentialProfileId ? { mode: "pin", profileId: credentialProfileId } : { mode: "auto" },
           requestedModel ?? null,
           readSignal(signal),
+          { creditApproval: approval },
         );
         return {
           ...catalog,

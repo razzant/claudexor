@@ -475,36 +475,53 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
   }
   const own = (n: number) => ({ code: `c${n}`, message: `words ${n}`, source: "x" });
 
-  it("convergence: a last attempt that failed after its work leads with its own cause, never an earlier attempt's", async () => {
-    const o = await run({
-      mode: "agent",
-      profiles: ["a"],
-      maxRetries: 0,
-      input: { attempts: 2 },
-      script: function* ({ emit, spec, tryOfProfile }) {
-        yield* failsAfterWork(emit, spec, tryOfProfile, own(tryOfProfile));
-      },
-    });
-    expect(o.spawns).toHaveLength(2);
-    expect(o.result.facts).toMatchObject({ lifecycle: "failed", reason: "not_converged" });
-    const t = terminal(o);
-    // The loop's own axes and remedy are unchanged; only the statement gains its cause.
-    expect(t.failure).toMatchObject({
-      phase: "convergence",
-      category: "internal",
-      attemptId: "a02",
-      vendorFailure: own(2),
-    });
-    const cause = 'a02/fake: attempt 2 broke (vendor x: c2, "words 2")';
-    expect(t.failure.safeMessage.split("\n").slice(0, 2)).toEqual([
-      cause,
-      "failed (not_converged) after 2 attempt(s)",
-    ]);
-    expect(o.result.summary.split("\n").slice(0, 2)).toEqual([cause, "failed after 2 attempt(s)"]);
-    expect(t.summaryMd).toContain(`\n- Failure: ${cause}\n`);
-    for (const text of [t.failure.safeMessage, o.result.summary, t.summaryMd])
-      expect(text).not.toContain('"words 1"');
-  });
+  it.each([false, true])(
+    "convergence: the errored last attempt owns its cause (failed check=%s)",
+    async (failedCheck) => {
+      const o = await run({
+        mode: "agent",
+        profiles: ["a"],
+        maxRetries: 0,
+        input: {
+          attempts: 2,
+          ...(failedCheck && {
+            tests: [
+              { program: process.execPath, args: ["-e", "process.exit(3)"], envAllowlist: [] },
+            ],
+          }),
+        },
+        script: function* ({ emit, spec, tryOfProfile }) {
+          yield* failsAfterWork(emit, spec, tryOfProfile, own(tryOfProfile));
+        },
+      });
+      expect(o.spawns).toHaveLength(2);
+      expect(o.result.facts).toMatchObject({
+        lifecycle: "failed",
+        reason: "not_converged",
+        checks: failedCheck ? "failed" : "not_configured",
+      });
+      const t = terminal(o);
+      // The loop's own axes and remedy are unchanged; only the statement gains its cause.
+      expect(t.failure).toMatchObject({
+        phase: "convergence",
+        category: "internal",
+        attemptId: "a02",
+        vendorFailure: own(2),
+      });
+      const cause = 'a02/fake: attempt 2 broke (vendor x: c2, "words 2")';
+      expect(t.failure.safeMessage.split("\n").slice(0, 2)).toEqual([
+        cause,
+        "failed (not_converged) after 2 attempt(s)",
+      ]);
+      expect(o.result.summary.split("\n").slice(0, 2)).toEqual([
+        cause,
+        "failed after 2 attempt(s)",
+      ]);
+      expect(t.summaryMd).toContain(`\n- Failure: ${cause}\n`);
+      for (const text of [t.failure.safeMessage, o.result.summary, t.summaryMd])
+        expect(text).not.toContain('"words 1"');
+    },
+  );
 
   it("convergence: an earlier attempt's record never speaks for a last attempt that has none", async () => {
     const o = await run({

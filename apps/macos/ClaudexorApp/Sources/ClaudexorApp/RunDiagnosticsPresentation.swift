@@ -30,6 +30,7 @@ enum RunDiagnosticsPresentation {
             sections.append("# Failure\n\n" + lines.joined(separator: "\n"))
         }
         if let error, !error.isEmpty { sections.append("# Engine Error\n\n\(error)") }
+        if let credits = creditEvidence(detail.attemptExecution ?? []) { sections.append(credits) }
         // #215: a route handed the Browser keeps its reported startup visible here.
         let browserRoutes = (detail.summary.routeControls ?? []).contains(where: \.browser)
         if let web = detail.summary.webEvidence,
@@ -91,5 +92,20 @@ enum RunDiagnosticsPresentation {
                     : "Artifacts:\n\(paths)")
         }
         return sections.joined(separator: "\n\n")
+    }
+
+    private static func creditEvidence(_ attempts: [RunAttemptCreditEvidence]) -> String? {
+        let groups = attempts.compactMap { attempt -> String? in
+            guard let admissions = attempt.creditAdmissions, !admissions.isEmpty else { return nil }
+            let accounts = admissions.map { entry in
+                let family = HarnessFamily(rawValue: entry.harnessId).label
+                let client = entry.client == AccountCreditControls.clientScope ? "Claudexor" : entry.client
+                return "- \(family) / \(entry.profileId) · payer …\(entry.payerId.suffix(6)) · \(client)"
+            }
+            return (["Attempt \(attempt.attemptId):"] + accounts).joined(separator: "\n")
+        }
+        guard !groups.isEmpty else { return nil }
+        return "# Credit continuation\n\nThe engine selected credit mode on these attempts. This does not confirm that a request was sent or credits were charged.\n\n"
+            + groups.joined(separator: "\n\n")
     }
 }

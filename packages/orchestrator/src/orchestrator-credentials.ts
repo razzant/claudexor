@@ -13,7 +13,7 @@ import type {
   CredentialUnusableObservation,
   HarnessRunSpec,
   QuotaAbsence,
-  QuotaSnapshot,
+  QuotaAdmissionSnapshot,
 } from "@claudexor/schema";
 import type { loadConfig } from "@claudexor/config";
 import type {
@@ -56,7 +56,7 @@ export function reviewerProfileResolver(
 export interface CredentialResolutionHost {
   config(repoRoot: string): ReturnType<typeof loadConfig>;
   registry(): AdapterRegistry;
-  quotaSnapshots(): readonly QuotaSnapshot[];
+  quotaSnapshots(): readonly QuotaAdmissionSnapshot[];
   quotaAbsences(): readonly QuotaAbsence[];
   credentialUnusable(): readonly CredentialUnusableObservation[];
   recordCredentialUnusable(obs: CredentialUnusableObservation): void;

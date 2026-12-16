@@ -13,6 +13,7 @@ struct AccountResourcesRow: View {
     let delete: (() -> Void)?
     @State private var expanded = false
     @State private var confirmation: Confirmation?
+    @State private var creditConfirmation: CreditConfirmation?
 
     private struct Confirmation {
         let title: String
@@ -20,6 +21,11 @@ struct AccountResourcesRow: View {
         let request: ControlAccountResetRequest
         let label: String
         let connection: AccountResourceConnection
+    }
+    private struct CreditConfirmation {
+        let account: ControlAccountCredit
+        let connection: AccountCreditConnection
+        let message: String
     }
     private var target: AccountTarget { AccountTarget(harness: row.harnessId, profileId: row.profileId) }
     private var location: ExecutionLocationID { model.activeExecutionLocation }
@@ -55,6 +61,7 @@ struct AccountResourcesRow: View {
                     Button("Cancel", role: .cancel) { confirmation = nil }
                 } message: { Text(confirmation?.message ?? "") }
             .onChange(of: location) { _, _ in confirmation = nil; expanded = false }
+            .onChange(of: model.activeAccountCreditConnection) { _, _ in creditConfirmation = nil }
         if expanded {
             GridRow {
                 AccountResourceDetails(
@@ -66,6 +73,7 @@ struct AccountResourcesRow: View {
                     } ?? [],
                     attempts: attempts,
                     refreshState: model.accountResourceActions.refreshes[location]?[target],
+                    creditSection: creditSection, creditNotice: creditNotice,
                     refresh: refresh,
                     recover: recover,
                     reset: requestReset)
@@ -73,6 +81,15 @@ struct AccountResourcesRow: View {
                 .gridCellColumns(AccountsPresentation.AccountRowColumn.allCases.count + 1)
                 .gridCellUnsizedAxes(.horizontal)
                 .padding(.bottom, Theme.Spacing.sm)
+                .alert("Allow credits after included usage?", isPresented: Binding(
+                    get: { creditConfirmation != nil }, set: { if !$0 { creditConfirmation = nil } }),
+                    presenting: creditConfirmation) { selection in
+                        Button("Cancel", role: .cancel) { creditConfirmation = nil }
+                        Button("Allow credits") {
+                            creditConfirmation = nil
+                            Task { await model.changeAccountCredits(selection.account, at: selection.connection) }
+                        }
+                    } message: { selection in Text(selection.message) }
             }
         }
     }
@@ -90,7 +107,34 @@ struct AccountResourcesRow: View {
 
     private func refresh() {
         guard let connection = model.accountResourceConnection(at: location) else { return }
-        Task { await model.accountResourceActions.refresh(target, using: connection) }
+        let creditConnection = model.activeAccountCreditConnection
+        Task {
+            await model.accountResourceActions.refresh(target, using: connection)
+            if let creditConnection { await model.refreshAccountCredits(creditConnection) }
+        }
+    }
+
+    private var creditNotice: String? {
+        let snapshot = model.accountCreditControls.snapshot(at: model.activeAccountCreditConnection)
+        return snapshot.changeTarget == target ? snapshot.changeNotice : nil
+    }
+
+    private var creditSection: AccountCreditSection? {
+        guard let connection = model.activeAccountCreditConnection else { return nil }
+        let snapshot = model.accountCreditControls.snapshot(at: connection)
+        guard let credit = snapshot.accounts.first(where: {
+            $0.harnessId == target.harness && $0.profileId == target.profileId
+        }) else { return nil }
+        return AccountCreditSection(credit: credit, accountName: row.displayName,
+            busy: snapshot.busy, readProblem: snapshot.readProblem,
+            changeNotice: creditNotice) {
+                if credit.enabled {
+                    Task { await model.changeAccountCredits(credit, at: connection) }
+                } else if let payer = credit.payerLabel {
+                    creditConfirmation = CreditConfirmation(account: credit, connection: connection,
+                        message: AccountCreditPresentation.confirmation(account: row.displayName, payer: payer))
+                }
+            }
     }
     private func recover(_ key: String) {
         guard let connection = model.accountResourceConnection(at: location) else { return }

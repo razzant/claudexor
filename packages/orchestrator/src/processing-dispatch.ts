@@ -1,11 +1,13 @@
 import {
   attemptCostEvidence,
+  billingKnowledgeForAuthRoute,
   routeCostEvidence,
   RoutingPreflightError,
   type BudgetLedger,
 } from "@claudexor/budget";
 import {
   abortSignalFromSpec,
+  admitPreparedProcessing,
   type PreparedHarnessProcessing,
   type ProcessingAdmission,
 } from "@claudexor/core";
@@ -13,12 +15,16 @@ import type {
   BillingKnowledge,
   BudgetLease,
   CostEvidence,
+  CreditAdmission,
   HarnessRunSpec,
 } from "@claudexor/schema";
 import type { ReviewerSpec } from "@claudexor/review";
 import type { AttemptUsageCost } from "./attemptUsageCost.js";
 import type { BudgetDenial } from "./budgetFailure.js";
 import { processingCostEvidence } from "./processing-routing.js";
+import { pinnedNativeSpawn, withheldCostBasis } from "./auth-route-classification.js";
+import type { ModelGovernedRoute } from "./modelGovernance.js";
+import { AccountCreditDispatchRefusal, creditCostEvidence } from "./run-credit-dispatch.js";
 
 /** Compose initial lease evidence once from the admitted account and processing. */
 export function processingAttemptCostEvidence(
@@ -27,7 +33,9 @@ export function processingAttemptCostEvidence(
   estimatedUsd: number | undefined,
   billing: BillingKnowledge,
   processing: PreparedHarnessProcessing | undefined,
+  credit?: CreditAdmission,
 ): CostEvidence {
+  if (credit) return creditCostEvidence(credit);
   return attemptCostEvidence(
     harnessId,
     attemptId,
@@ -176,6 +184,30 @@ export function bindProcessingAdmission(
   spec.extra["processingAdmission"] = bound;
   spec.extra["markPhysicalDispatchStarted"] = () =>
     ledger.markPhysicalDispatchStarted(lease.lease_id);
+  // Purchased credits have no cash estimate: even on a parallel reservation
+  // path, a generic estimate floor must not exempt this send from the existing
+  // single unknown-paid lease rule.
+  spec.extra["reserveAccountCredit"] = (
+    credit: CreditAdmission,
+    models: readonly (string | null)[],
+  ) => {
+    if (
+      models.some((model) =>
+        ledger.cooldownActive(
+          harnessId,
+          "vendor_native",
+          credit.profileId,
+          Date.now(),
+          model,
+          credit,
+        ),
+      )
+    )
+      throw new AccountCreditDispatchRefusal(
+        "A vendor quota or cooldown still blocks the account. No request was sent.",
+      );
+    reprice(ledger, lease.lease_id, creditCostEvidence(credit), harnessId, attemptId, onDenied);
+  };
   return bound;
 }
 
@@ -245,4 +277,53 @@ export function updateProcessingStreamHold(
         attemptId,
       }
     : null;
+}
+
+/** Refresh account evidence and admit one send without replacing captured Processing. */
+export async function admitCurrentProfileDispatch(
+  routed: Pick<ModelGovernedRoute, "billingVerificationForProfile" | "paidFallback"> &
+    Partial<Pick<ModelGovernedRoute, "diagnosticGeneration" | "quotaAdmission">> & {
+      singleNativeDispatch?: boolean;
+    },
+  spec: HarnessRunSpec,
+  deferDispatchMarker = false,
+): Promise<void> {
+  if (spec.credential_profile && routed.billingVerificationForProfile) {
+    // The dispatched row can differ from admission after rotation/model fallback.
+    // Default-store readiness and the original row's entitlement never follow it.
+    spec.extra["routeBillingKnowledge"] = billingKnowledgeForAuthRoute({
+      route:
+        spec.credential_profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
+      verification: await routed.billingVerificationForProfile(spec.credential_profile),
+    });
+  }
+  // A withheld $0 Ask (readiness-probe.ts) prices THIS send by its own proof only: a named row by
+  // its fresh verification above, a profileless one by the verified native pin while it still
+  // spawns strictly on that login. Neither preference, history nor a receipt's "included" class
+  // stands for anything else, and preparedCost reprices even a send that carries no receipt.
+  if (routed.diagnosticGeneration === "forbidden") {
+    if (!spec.credential_profile)
+      spec.extra["routeBillingKnowledge"] = pinnedNativeSpawn(routed.quotaAdmission, spec)
+        ? "subscription_entitlement"
+        : "unknown";
+    if (spec.processing_cost_basis)
+      spec.processing_cost_basis = withheldCostBasis(
+        "forbidden",
+        spec.extra["routeBillingKnowledge"] === "subscription_entitlement",
+        spec.processing_cost_basis,
+      );
+  }
+  spec.extra["paidFallback"] = routed.paidFallback;
+  // A readiness-timeout or single-send admission spends its one native send here (agy continuation, #818).
+  if (routed.quotaAdmission?.recentTimeout || routed.singleNativeDispatch)
+    spec.extra["singleNativeDispatch"] = true;
+  else delete spec.extra["singleNativeDispatch"];
+  await admitPreparedProcessing(spec);
+  // A run cancelled during the awaits above is not sent: no physical-send mark.
+  if (!deferDispatchMarker && !abortSignalFromSpec(spec)?.aborted) markProfileDispatchStarted(spec);
+}
+
+export function markProfileDispatchStarted(spec: HarnessRunSpec): void {
+  const markStarted = spec.extra["markPhysicalDispatchStarted"];
+  if (typeof markStarted === "function") (markStarted as () => void)();
 }

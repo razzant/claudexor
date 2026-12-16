@@ -8,7 +8,7 @@
  */
 import { existsSync, rmSync } from "node:fs";
 import { join, sep } from "node:path";
-import { loadConfig, updateGlobalConfig } from "@claudexor/config";
+import { loadConfig, readAccountCreditGrants, updateGlobalConfig } from "@claudexor/config";
 import {
   canonicalIsolationLocator,
   credentialProfilePolicyProblem,
@@ -164,11 +164,18 @@ export function credentialProfileMutations(deps: CredentialProfileMutationDeps) 
           { status: 409 },
         );
       }
-      assertCredentialProfileRegistered(
-        loadConfig(NO_PROJECT_ROOT).global.credential_profiles,
-        harnessId,
-        profileId,
-      );
+      const profiles = loadConfig(NO_PROJECT_ROOT).global.credential_profiles;
+      assertCredentialProfileRegistered(profiles, harnessId, profileId);
+      if (
+        harnessId === "codex" &&
+        profiles.some(
+          (p) =>
+            p.harness_id === harnessId &&
+            p.profile_id === profileId &&
+            p.credential_kind === "config_dir_login",
+        )
+      )
+        readAccountCreditGrants(); // refuse known storage faults before deleting owned material
       deps.threads.invalidateCredentialProfile(harnessId, profileId);
       // INV-034 lifecycle owner (b): the deleted account's durable per-lane
       // read-only homes must not survive to be resumed. Sweep them across every

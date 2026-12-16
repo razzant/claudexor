@@ -7,6 +7,7 @@ import {
   ModelCallResult,
   ModelOperationReceipt,
   ModelUsage,
+  CreditAdmission,
   type ModelOperationParams,
   type ModelDispatch,
   type ModelPayloadRef,
@@ -19,7 +20,11 @@ import {
   measureModelPreparationSync,
 } from "@claudexor/util";
 import { commandStoreForId } from "./command-authority.js";
-import type { ModelOperationDependencies, ModelPayloadStore } from "./model-operations.js";
+import type {
+  ModelOperationDependencies,
+  ModelPayloadStore,
+  ModelCreditGate,
+} from "./model-operations.js";
 import type { RunContext } from "./server.js";
 
 const RESPONSE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -77,6 +82,18 @@ function withRequestedModel(problem: ControlProblem | null, model: string | null
     : problem;
 }
 
+function sameAdmission(a: CreditAdmission | undefined, b: CreditAdmission | undefined): boolean {
+  return (
+    a === b ||
+    (a !== undefined &&
+      b !== undefined &&
+      a.client === b.client &&
+      a.harnessId === b.harnessId &&
+      a.profileId === b.profileId &&
+      a.payerId === b.payerId)
+  );
+}
+
 export async function executeModelOperation(
   params: ModelOperationParams,
   ctx: RunContext,
@@ -87,11 +104,26 @@ export async function executeModelOperation(
   let evidence = emptyEvidence();
   const preparation = new ModelPreparationTiming();
   let dispatchAttempted = false;
-  let barrierProblem: ControlProblem | null = null;
+  let gate: ModelCreditGate | undefined;
+  let dispatchProblem: ControlProblem | null = null;
   // The params declaration (create's parsed bytes, or a raw enqueue's unverified
   // claim), until this execution reads the digest-bound bytes: from then only
   // they name it, and bytes that do not parse name none.
   let requestedModel: string | null = params.requestedModel ?? null;
+  const readAdmission = async (
+    gate: ModelCreditGate,
+    route: NonNullable<ModelDispatch["route"]>,
+  ) => {
+    try {
+      const candidate = await gate(route);
+      return candidate === undefined ? undefined : CreditAdmission.parse(candidate);
+    } catch (error) {
+      // Codex can translate a callback exception into a generic adapter failure.
+      // This local refusal is authoritative: the callback has not permitted a POST.
+      dispatchProblem = withRequestedModel(problemFrom(error), requestedModel);
+      throw error;
+    }
+  };
   try {
     const onDispatch: ModelAdapterContext["onDispatch"] = async (route) => {
       ctx.signal.throwIfAborted();
@@ -102,11 +134,14 @@ export async function executeModelOperation(
         );
       }
       dispatchAttempted = true;
+      const creditAdmission = gate ? await readAdmission(gate, route) : undefined;
+      ctx.signal.throwIfAborted();
       evidence.preparation = preparation.finish();
       const dispatch: ModelDispatch = {
         state: "started",
         startedAt: now().toISOString(),
         route,
+        ...(creditAdmission ? { creditAdmission } : {}),
       };
       update({ ...evidence, dispatch });
       // The adapter cannot POST until this callback returns. A rejected
@@ -115,7 +150,7 @@ export async function executeModelOperation(
       try {
         await commandStoreForId(deps.commands, ctx.jobId)!.flushed();
       } catch (error) {
-        barrierProblem = withRequestedModel(
+        dispatchProblem = withRequestedModel(
           ControlProblem.parse({
             code: "store_flush_unavailable",
             retryable: true,
@@ -126,16 +161,30 @@ export async function executeModelOperation(
         evidence = {
           ...evidence,
           dispatch: { ...dispatch, state: "not_started" },
-          problem: barrierProblem,
+          problem: dispatchProblem,
         };
         update(evidence);
-        throw Object.assign(new Error(barrierProblem.message), { problem: barrierProblem });
+        throw Object.assign(new Error(dispatchProblem.message), { problem: dispatchProblem });
       }
-      if (ctx.signal.aborted) {
+      try {
+        ctx.signal.throwIfAborted();
+        // Settings or credential changes can land while the journal is flushing.
+        // Do not send using a different billing admission than the durable marker.
+        if (gate && !sameAdmission(creditAdmission, await readAdmission(gate, route))) {
+          const error = operationError(
+            "model_credit_admission_changed",
+            "Account funding changed before dispatch; create a new model operation.",
+          );
+          dispatchProblem = withRequestedModel(problemFrom(error), requestedModel);
+          throw error;
+        }
+        ctx.signal.throwIfAborted();
+      } catch (error) {
         // The adapter is still waiting inside this callback: no POST occurred.
         evidence.dispatch = { ...dispatch, state: "not_started" };
+        evidence.problem = dispatchProblem;
         update(evidence);
-        ctx.signal.throwIfAborted();
+        throw error;
       }
     };
     const result = await preparation.run(() =>
@@ -144,6 +193,7 @@ export async function executeModelOperation(
         deps,
         ctx.signal,
         onDispatch,
+        (dispatchGate) => (gate = dispatchGate),
         ctx.jobId,
         (model) => (requestedModel = model),
       ),
@@ -151,11 +201,11 @@ export async function executeModelOperation(
     evidence.preparation ??= preparation.finish();
     // An adapter may translate the callback rejection into its normal failed
     // response. The durable no-dispatch proof still owns this failure.
-    if (barrierProblem)
+    if (dispatchProblem)
       return ModelOperationReceipt.parse({
-        lifecycle: "failed",
+        lifecycle: ctx.signal.aborted ? "cancelled" : "failed",
         ...evidence,
-        problem: barrierProblem,
+        problem: dispatchProblem,
       });
     // Strict same-major clients keep the legacy receipt, detail and result shape.
     if ("routing" in result && result.routing && params.captureRoutingEvidence === true)
@@ -221,7 +271,7 @@ export async function executeModelOperation(
   } catch (error) {
     evidence.preparation ??= preparation.finish();
     const sent = evidence.dispatch.state !== "not_started";
-    evidence.problem = withRequestedModel(barrierProblem ?? problemFrom(error), requestedModel);
+    evidence.problem = withRequestedModel(dispatchProblem ?? problemFrom(error), requestedModel);
     if (sent && evidence.dispatch.state !== "response_received") {
       evidence.dispatch = { ...evidence.dispatch, state: "unknown" };
     }
@@ -303,10 +353,14 @@ async function invokeModelOperation(
   deps: ModelOperationDependencies,
   signal: AbortSignal,
   onDispatch: ModelAdapterContext["onDispatch"],
+  gated: (gate: ModelCreditGate | undefined) => void,
   operationId: string,
   named: (model: string | null) => void,
 ): Promise<ModelCallResult | ImageCallResult> {
   if (params.requestKind === "image") {
+    // A raw command enqueue can reach execution without the HTTP create check.
+    if (params.creditApproval)
+      throw operationError("unsupported_parameter", "Credit approval requires a text request", 400);
     if (params.request.sizeBytes > 144 * 1024 * 1024)
       throw operationError("image_request_too_large", "The image request exceeds 144 MiB", 413);
     const request = await readOwnRequest(
@@ -344,8 +398,14 @@ async function invokeModelOperation(
     named,
   );
   signal.throwIfAborted();
-  const { adapter, profile } = await deps.resolve(request, signal, operationId);
+  const { adapter, profile, creditGate } = await deps.resolve(
+    request,
+    signal,
+    operationId,
+    params.creditApproval,
+  );
   signal.throwIfAborted();
+  gated(creditGate);
   return ModelCallResult.parse(
     await adapter.invoke(request, {
       profile,

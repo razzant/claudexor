@@ -17,6 +17,7 @@ export function validatedRefreshBatches(
     snapshots: QuotaSnapshot[];
     absences: QuotaAbsence[];
     resources: AccountResourceObservation[];
+    codexCreditPayers: NonNullable<QuotaRefreshResult["codexCreditPayers"]>;
   } | null> = [];
   const failures: string[] = [];
   // Validate EVERY fulfilled source batch before the first durable write.
@@ -30,6 +31,9 @@ export function validatedRefreshBatches(
     }
     try {
       batches.push({
+        codexCreditPayers: (result.value.codexCreditPayers ?? []).filter(
+          (row) => !target || (target.harness === "codex" && row.profileId === target.profile_id),
+        ),
         resources: (result.value.resources ?? [])
           .map((value) => AccountResourceObservation.parse(value))
           .filter((value) => !target || resourceKey(value.target) === resourceKey(target)),

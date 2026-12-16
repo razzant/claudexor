@@ -295,6 +295,122 @@ describe("raw model operation HTTP surface", () => {
     },
   );
 
+  it("passes credit consent through and shows dispatch.creditAdmission only on request", async () => {
+    const admission = {
+      client: "ouroboros",
+      harnessId: "codex",
+      profileId: "work",
+      payerId: "payer-fixture",
+    };
+    const admitted = ControlModelOperationDetail.parse({
+      ...detail(),
+      state: "interrupted",
+      dispatch: {
+        state: "unknown",
+        startedAt: "2026-09-06T00:00:01.000Z",
+        route: {
+          source: "codex",
+          credentialProfileId: "work",
+          accountFingerprint: "fp",
+          model: "m",
+        },
+        creditAdmission: admission,
+      },
+    });
+    const createModelOperation = vi.fn(async () => admitted);
+    const modelCatalog = vi.fn(async () => ({
+      source: "codex",
+      credentialProfileId: "work",
+      accountFingerprint: "fp",
+      observedAt: "2026-09-06T00:00:00.000Z",
+      provenance: "fixture",
+      models: [],
+    }));
+    const acknowledgeModelResult = vi.fn(async () => admitted);
+    const cancelModelOperation = vi.fn(async () => admitted);
+    const f = await fixture({
+      createModelOperation,
+      getModelOperation: vi.fn(async () => admitted),
+      modelCatalog,
+      acknowledgeModelResult,
+      cancelModelOperation,
+    });
+    const approval = { client: "ouroboros", revisions: ["rev-fixture"] };
+    const created = await f.request(
+      "/model-operations",
+      { request: ref, creditApproval: approval },
+      { "Idempotency-Key": "credit-consent" },
+    );
+    expect(created.status).toBe(202);
+    expect(createModelOperation).toHaveBeenCalledWith(
+      ref,
+      "credit-consent",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      approval,
+    );
+    const { creditAdmission: _omitted, ...legacyDispatch } = admitted.dispatch;
+    const legacy = { ...admitted, dispatch: legacyDispatch };
+    expect(await created.json()).toEqual(legacy);
+    const optedIn = { "x-claudexor-account-credits": "1" };
+    const replay = await f.request(
+      "/model-operations",
+      { request: ref, creditApproval: approval },
+      {
+        "Idempotency-Key": "credit-consent",
+        ...optedIn,
+      },
+    );
+    expect(await replay.json()).toEqual(admitted);
+    expect(createModelOperation.mock.calls[1]).toEqual(createModelOperation.mock.calls[0]);
+    const shown = await f.request("/model-operations/job-model", undefined, optedIn);
+    expect(await shown.json()).toEqual(admitted);
+    expect(shown.headers.get("vary")).toContain("x-claudexor-account-credits");
+    const ack = { sha256: ref.sha256 };
+    const cancel = { action: "cancel" };
+    expect(await (await f.request("/model-operations/job-model/ack", ack)).json()).toEqual(legacy);
+    expect(
+      await (await f.request("/model-operations/job-model/control", cancel, optedIn)).json(),
+    ).toEqual(admitted);
+    expect(
+      (
+        await f.request(
+          "/model-operations?requestKind=image",
+          { request: ref, creditApproval: approval },
+          {
+            "Idempotency-Key": "invalid-credits-image",
+          },
+        )
+      ).status,
+    ).toBe(400);
+    expect(createModelOperation).toHaveBeenCalledTimes(2);
+    const catalog = await f.request(
+      "/model-sources/codex/models?requestedModel=m&creditClient=ouroboros",
+    );
+    expect(catalog.status).toBe(200);
+    expect(modelCatalog).toHaveBeenCalledWith(
+      "codex",
+      undefined,
+      "m",
+      false,
+      expect.anything(),
+      "ouroboros",
+    );
+    expect(
+      (
+        await f.request(
+          "/model-sources/codex/models?creditClient=ouroboros&requestedModel=m&view=accounts",
+        )
+      ).status,
+    ).toBe(400);
+    expect((await f.request("/model-sources/codex/models?creditClient=ouroboros")).status).toBe(
+      400,
+    );
+  });
+
   it("requires idempotency before accepting refs and never enqueues an Agent Run", async () => {
     const createModelOperation = vi.fn(async () => detail());
     const f = await fixture({ createModelOperation });
@@ -640,7 +756,8 @@ describe("raw model operation HTTP surface", () => {
     expect(response.status).toBe(500);
     expect(await response.json()).toMatchObject({ code: "invalid_service_response" });
     const createModelOperation = vi.fn(async () => detail());
-    const recovery = await fixture({ createModelOperation }, true);
+    const lookupModelOperation = vi.fn(async () => detail());
+    const recovery = await fixture({ createModelOperation, lookupModelOperation }, true);
     expect(
       (
         await recovery.request(
@@ -650,15 +767,26 @@ describe("raw model operation HTTP surface", () => {
         )
       ).status,
     ).toBe(503);
+    const lookup = await recovery.request(
+      "/model-operations/lookup",
+      { request: ref },
+      { "Idempotency-Key": "recovery" },
+    );
+    expect(lookup.status).toBe(503);
+    expect(await lookup.json()).toMatchObject({ code: "daemon_recovery_only" });
     expect((await recovery.request("/model-sources")).status).toBe(503);
     expect(createModelOperation).not.toHaveBeenCalled();
+    expect(lookupModelOperation).not.toHaveBeenCalled();
     const advertised = OPERATION_CATALOG.operations.filter((op) =>
       op.path.startsWith("/v2/model-"),
     );
-    expect(advertised).toHaveLength(7);
+    expect(advertised).toHaveLength(8);
     expect(
       advertised.find((op) => op.path === "/v2/model-operations" && op.method === "POST"),
     ).toMatchObject({ idempotency: "key_required", completion: "durable_handle" });
+    expect(
+      advertised.find((op) => op.path === "/v2/model-operations/lookup" && op.method === "POST"),
+    ).toMatchObject({ idempotency: "key_required", mutability: "read_only" });
   });
 });
 

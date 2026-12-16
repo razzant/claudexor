@@ -15,11 +15,12 @@ import {
   ModelCallResult,
   ModelOperationParams,
   ModelUsage,
+  type CreditAdmission,
   type ModelPayloadRef,
 } from "@claudexor/schema";
 import { DaemonClient } from "./client.js";
 import { DaemonServer } from "./server.js";
-import { ModelOperations } from "./model-operations.js";
+import { ModelOperations, type ModelCreditGate } from "./model-operations.js";
 import { DaemonControlApiServer } from "../../control-api/src/daemon-server.js";
 import { createCodexModelAdapter } from "../../harness-codex/src/model.js";
 import effortFixture from "../../schema/fixtures/effort-resolution.json" with { type: "json" };
@@ -63,7 +64,11 @@ const result = () =>
 
 async function fixture(
   invoke?: ModelAdapter["invoke"],
-  history: { maxHistory?: number; idempotencyRetentionMs?: number } = {},
+  history: {
+    maxHistory?: number;
+    idempotencyRetentionMs?: number;
+    creditGate?: ModelCreditGate;
+  } = {},
 ) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-mo-")));
   let clock = new Date();
@@ -100,7 +105,11 @@ async function fixture(
     now: () => clock,
     enqueue: (envelope) => client.call("claudexor.enqueue", envelope),
     cancel: (id, reason) => client.cancel(id, reason),
-    resolve: async () => ({ adapter, profile }),
+    resolve: async () => ({
+      adapter,
+      profile,
+      creditGate: history.creditGate,
+    }),
   });
   const server = new DaemonServer({
     ...history,
@@ -539,6 +548,74 @@ describe("model operations over the existing daemon command substrate", () => {
       code: "idempotency_conflict",
     });
     expect(captures).toEqual([undefined, true]);
+  });
+
+  it("binds a credit approval to the request identity and keeps its admission on the dispatch", async () => {
+    const creditAdmission: CreditAdmission = {
+      client: "ouroboros",
+      harnessId: "codex",
+      profileId: "fixture",
+      payerId: "payer-fixture",
+    };
+    const approval = { client: "ouroboros", revisions: ["rev-fixture"] };
+    const f = await fixture();
+    await expect(
+      f.operations.create(
+        f.upload(),
+        "credit-image",
+        undefined,
+        undefined,
+        "image",
+        undefined,
+        undefined,
+        approval,
+      ),
+    ).rejects.toMatchObject({ code: "unsupported_parameter" });
+    expect(f.records()).toHaveLength(0);
+    expect(f.sends).not.toHaveBeenCalled();
+    const submit = (target: Awaited<ReturnType<typeof fixture>>, key: string) =>
+      target.operations.create(
+        target.upload(),
+        key,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        approval,
+      );
+    const created = await submit(f, "credit-consent");
+    const accepted = f.store.get(created.id);
+    if (!accepted) throw new Error(`Missing accepted model operation ${created.id}`);
+    expect(ModelOperationParams.parse(accepted.params).creditApproval).toEqual(approval);
+    await f.terminal(created.id);
+    expect((await submit(f, "credit-consent")).id).toBe(created.id);
+    await expect(f.operations.create(f.upload(), "credit-consent")).rejects.toMatchObject({
+      code: "idempotency_conflict",
+    });
+    expect(f.records()).toHaveLength(1);
+    expect(f.sends).toHaveBeenCalledTimes(1);
+    const gate = vi.fn<ModelCreditGate>(async () => creditAdmission);
+    const sent = await fixture(undefined, { creditGate: gate });
+    const done = await sent.terminal((await submit(sent, "gated")).id);
+    expect(done.dispatch).toMatchObject({ state: "response_received", creditAdmission });
+    expect(gate.mock.calls).toEqual([[route], [route]]);
+    expect(sent.sends).toHaveBeenCalledTimes(1);
+    // A gate that no longer admits leaves nothing sent and no paid record.
+    const revoked = vi.fn(async () => {
+      throw Object.assign(new Error("The account's subscription is exhausted"), {
+        code: "subscription_window_exhausted",
+      });
+    });
+    const refused = await fixture(undefined, { creditGate: revoked });
+    const stale = await refused.terminal((await submit(refused, "revoked")).id);
+    expect(stale).toMatchObject({
+      state: "failed",
+      dispatch: { state: "not_started" },
+      problem: { code: "subscription_window_exhausted" },
+    });
+    expect(stale.dispatch).not.toHaveProperty("creditAdmission");
+    expect(refused.sends).not.toHaveBeenCalled();
   });
 
   it.each([false, true])("retains failure bytes through ACK (%s)", async (typedRefusals) => {

@@ -113,6 +113,19 @@ export function terminalPresentation(
     return { state: "ready", primary: primary ?? null };
   }
 
+  if (ctx.mode === "plan") {
+    // Keep the actual planner (or merger) text above the generic retained log,
+    // which can start with other attempts' drafts. Project it as a read-only
+    // report, not a plan that clients can offer to implement.
+    const plan = receipts.findLast(
+      (receipt) =>
+        receipt.state === "diagnostic" &&
+        receipt.kind === "plan" &&
+        optionalMaterializedArtifact(ctx, receipt.path) !== null,
+    );
+    if (plan) return { state: "diagnostic", primary: { kind: "report", path: plan.path } };
+  }
+
   const diagnosticPaths = new Set(
     receipts.filter((receipt) => receipt.state === "diagnostic").map((receipt) => receipt.path),
   );

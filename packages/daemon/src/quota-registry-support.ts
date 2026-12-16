@@ -13,6 +13,7 @@ import {
   quotaSourceTraits,
   quotaSnapshotIdentity,
   quotaConstraintIdentity,
+  quotaConstraintAppliesToRequestKind,
   type QuotaWindowSupersession,
   QuotaWindowObservation,
   type QuotaConstraint,
@@ -20,6 +21,7 @@ import {
   type QuotaSnapshot,
   type QuotaSource,
 } from "@claudexor/schema";
+import { isCodexCreditWindow } from "./codex-credit-admission.js";
 import { hashJson } from "@claudexor/util";
 import {
   MAX_SNAPSHOT_AGE_MS,
@@ -97,6 +99,7 @@ export function withoutSupersededQuotaConstraints(
   observation: QuotaSnapshot,
   now: Date,
   constraintObservedAt?: ReadonlyMap<string, number>,
+  includedUsageDenied = false,
 ): QuotaSnapshot {
   const traits = quotaSourceTraits(observation.source);
   const existingObservedMs = Date.parse(existing.observed_at);
@@ -121,6 +124,22 @@ export function withoutSupersededQuotaConstraints(
     // refused usage or credits returned. Only its own bounded recheck
     // (`cooldown_until`, which no read moves) ends the block.
     if (isReopeningUnknownCooldownId(constraint.id)) return true;
+    // A still-spent window or explicit denial of Codex included text usage
+    // cannot prove recovery from a dated text refusal. The refusal keeps its own clock.
+    if (
+      existing.source === "codex_rollout" &&
+      existing.subject.credential_route === "vendor_native" &&
+      existing.subject.subject_id &&
+      constraint.cooldown_until &&
+      quotaConstraintAppliesToRequestKind(constraint, "text") &&
+      (includedUsageDenied ||
+        observation.constraints.some(
+          (c) =>
+            isCodexCreditWindow(c) &&
+            (constraint.id === "cooldown" || sameQuotaWindow(existing.source, constraint.id, c.id)),
+        ))
+    )
+      return true;
     // A generic refusal retained no window identity. For AGY, `/quota` only
     // measures per-model-group windows (Gemini and Third-party), so a partial
     // read (e.g. Gemini only) does not confirm recovery for the rest of the
@@ -263,6 +282,7 @@ export function reconcileQuotaSnapshot(
   now: Date,
   constraintObservedAt?: ReadonlyMap<string, ReadonlyMap<string, number>>,
   incomingConstraintObservedAt?: ReadonlyMap<string, number>,
+  includedUsageDenied?: (observation: QuotaSnapshot) => boolean,
 ) {
   let snapshot = value;
   const witnesses: QuotaSnapshot[] = [];
@@ -274,6 +294,7 @@ export function reconcileQuotaSnapshot(
       observation,
       atObservation,
       incomingConstraintObservedAt,
+      includedUsageDenied?.(observation),
     );
     const supersession = windowSupersession(snapshot, observation, atObservation);
     if (reduced !== snapshot || supersession) witnesses.push(observation);
@@ -288,6 +309,7 @@ export function reconcileQuotaSnapshot(
       snapshot,
       now,
       constraintObservedAt?.get(snapshotKey(prior)),
+      includedUsageDenied?.(snapshot),
     );
     return next === prior ? [] : [next];
   });

@@ -5,6 +5,8 @@ import type {
   ModelFailureGeneration,
   ModelFailureScope,
 } from "@claudexor/schema";
+import { codexWorkspaceUsageLimit } from "./account-resources.js";
+import { responseRequestId } from "./response-diagnostics.js";
 
 /** Upper transport bound for parsed vendor Retry-After values (1 year: preserves
  * multi-day quota resets while preventing JS timer/date overflow). Soft ordering
@@ -42,10 +44,96 @@ const BAD_REQUEST_PROBLEM_CODES = new Set([
   "model_retry_invalid",
 ]);
 
+/** The native Codex API bridge distinguishes these account denials from 429 pacing. */
+function codexTextAccountDenial(
+  status: number | null,
+  code: string | null,
+  type: string | null,
+  workspaceReason: string | null,
+): { cause: "quota" | "billing"; vendorCode: string; workspaceReason?: string } | null {
+  if (status !== 429 && status !== null) return null;
+  switch (code) {
+    case "api_key_spend_limit_exceeded":
+    case "project_spend_limit_exceeded":
+    case "organization_spend_limit_exceeded":
+      return { cause: "billing", vendorCode: code };
+  }
+  if (
+    status === 429 &&
+    type === "usage_limit_reached" &&
+    workspaceReason !== null &&
+    codexWorkspaceUsageLimit(workspaceReason)
+  )
+    return { cause: "quota", vendorCode: type, workspaceReason };
+  // The Codex API bridge reads the HTTP error type; terminal streams use the code.
+  const usageNotIncluded = "usage_not_included";
+  if ((status === 429 ? type : code) === usageNotIncluded)
+    return { cause: "quota", vendorCode: usageNotIncluded };
+  if (
+    code === "credit_balance_exhausted" ||
+    (status === 429 && code === "organization_usage_limit_exceeded")
+  )
+    return { cause: "quota", vendorCode: code };
+  return null;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+/** Text generation only. A delay or an ordinary quota reset does not say when
+ * the independently denied usage will reopen. */
+export function textAccountDenialProblem(
+  status: number | null,
+  value: unknown,
+  headers: Headers,
+  nowMs: number,
+): ControlProblem | null {
+  const error = asRecord(asRecord(value)?.error);
+  const denial = codexTextAccountDenial(
+    status,
+    typeof error?.code === "string" ? error.code : null,
+    typeof error?.type === "string" ? error.type : null,
+    headers.get("x-codex-rate-limit-reached-type"),
+  );
+  if (!denial) return null;
+  const billing = denial.cause === "billing";
+  const requestId = responseRequestId(headers);
+  const { retryAfterMs } = parseCodexRetryAfter(headers, error, nowMs);
+  const rawReset = error?.resets_at;
+  const reset =
+    typeof rawReset === "number" && Number.isSafeInteger(rawReset) && rawReset >= 0
+      ? new Date(rawReset * 1000)
+      : null;
+  return withFailureFact(
+    {
+      code: billing ? "billing_error" : "vendor_limit_rejected",
+      message: billing
+        ? "Codex reported a spending limit."
+        : "Codex reported an account usage restriction.",
+      retryable: false,
+      fieldErrors: {},
+      requiredActions: [],
+      evidenceRefs: [],
+      context: {
+        ...(status !== null ? { httpStatus: status } : {}),
+        ...(requestId ? { requestId } : {}),
+        vendorCode: denial.vendorCode,
+        ...(denial.workspaceReason ? { rateLimitReachedType: denial.workspaceReason } : {}),
+        ...(reset && Number.isFinite(reset.getTime())
+          ? { reportedResetsAt: reset.toISOString() }
+          : {}),
+        ...(retryAfterMs !== undefined ? { reportedRetryAfterMs: retryAfterMs } : {}),
+      },
+    },
+    {
+      cause: denial.cause,
+      scope: "account",
+      generation: status === null ? "unknown" : "not_started",
+    },
+  );
 }
 
 function headerFromRecord(obj: Record<string, unknown> | null, name: string): string | null {

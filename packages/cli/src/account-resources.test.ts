@@ -64,9 +64,9 @@ describe("provider account resource codecs", () => {
     (value) => {
       const observation = parseCodexAccountResources(
         {
+          ordinaryUsageAllowed: value,
           rateLimits: {
             spendControlReached: value,
-            ordinaryUsageAllowed: value,
             rateLimitReachedType: null,
           },
         },
@@ -81,6 +81,13 @@ describe("provider account resource codecs", () => {
             : "Spending-limit state not reported",
       );
       expect(observation.diagnostics?.value).toHaveLength(3);
+      expect(observation.diagnostics?.value?.[2]?.detail).toBe(
+        value === true
+          ? "Included subscription usage allowed"
+          : value === false
+            ? "Included subscription usage denied"
+            : "Included subscription usage permission not confirmed",
+      );
       expect(
         observation.diagnostics?.value?.some((d) => d.detail === "true" || d.detail === "false"),
       ).toBe(false);

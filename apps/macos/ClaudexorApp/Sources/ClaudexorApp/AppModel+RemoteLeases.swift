@@ -383,6 +383,7 @@ extension AppModel {
         if let currentClient = remoteClients[locationID], currentClient !== newClient {
             retireRunApplicability(at: locationID)
             retireHarnessProjection(at: locationID)
+            accountCreditControls.retire(at: locationID)
         }
         remoteClients[locationID] = newClient
     }

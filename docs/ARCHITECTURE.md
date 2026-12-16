@@ -39,7 +39,7 @@ engine strategies are flags on a mode, never modes:
   `final/report.md`, `final/explore-findings.yaml`, and `final/omissions.md`
   (see §6 for the synthesis reducer that produces `final/report.md`).
 - `plan` - one read-only planner by default; `--council` enables the explicit
-  multi-harness draft-and-merge strategy. Both write one `final/plan.md`.
+  multi-harness draft-and-merge strategy. Both use the same [plan artifacts](#plan).
 - `agent` - default `claudexor agent`; one primary-biased envelope route. Flags
   select the strategy on the SAME mode: `--n N` (best-of-N race with isolated
   candidate envelopes, review, synthesis, arbitration), `--attempts N`
@@ -1590,7 +1590,12 @@ unknown amount/count is null, not zero. Amount strings retain provider units,
 nullable currency and provider-reported `decimal_places`. Reset offer/grant
 `description` is display copy; `clears` retains native scope identifiers. Diagnostic
 codes retain provenance while their detail explains the state, including false/unknown.
-These resources do not enable paid usage or change routing policy.
+For named Codex profiles, a modern reply without payer proof or a legacy reply
+naming a different workspace clears financial facets, including reset offers.
+A missing facet from a confirmed reply never inherits a previous payer's data.
+Transport failures still leave last-known values. Display does not authorize spending; see the
+[admission path](#native-credit-admission) that leaves the quota ratios,
+availability and ordinary `next_up` unchanged.
 
 `cursor-quota-source` uses the bound vendor file store (macOS HOME, Linux XDG,
 Windows APPDATA; config stays CURSOR_CONFIG_DIR). Source-derived layouts are not
@@ -1767,12 +1772,13 @@ the status invocation they already need; no credential file is read, no raw
 status output is persisted, and no extra subprocess is launched for identity.
 
 The orchestrator is the ONE resolve owner. There is no user-settable "Active"
-account: enabling/disabling a row is the only routing control. The
+account: Enabled controls ordinary pool membership. The
 per-harness EFFECTIVE account is resolved by the owner-locked order (INV-135):
 (1) an explicit per-run/per-thread pin (`credentialProfileId`) is STRICT: an
 unknown/disabled/harness-mismatched id is a typed refusal before spawn, a fresh
-exhausted quota window refuses typed (`subscription_window_exhausted` with its
-reset time), and a pin never silently rotates. A saved `headroom_threshold`
+exhausted quota window without [native-credit admission](#native-credit-admission)
+refuses typed (`subscription_window_exhausted`, with the reset time if known).
+A pin never silently rotates. A saved `headroom_threshold`
 below 1 also binds a pin (owner decision, 29 October 2026). The refusal keeps
 the same code and states its basis in `failure.yaml` `quotaRefusal.basis`, the
 problem context `refusal_basis` and the `route.profile.headroom_exceeded`
@@ -1869,14 +1875,14 @@ and no registered row admits a lane, the refusal names every row with its own
 observed readiness (`<harness> has no ready account (<row>: <detail>; …)`)
 instead of the default route's doctor advice, so login advice appears only where
 a row's probe positively reported logged-out; `next_up` names unready rows the
-same way. An empty or exhausted pool is a TYPED TERMINAL (`route.account.pool_exhausted`,
-then `credential_pool_exhausted` with the pool's earliest known reset; owner
-Q3=A): an unpinned run under `auto` or explicit `subscription` waits for a window
-instead of silently taking the paid route. Only the EXPLICIT `api_key` preference
+same way. Where supported, [native-credit admission](#native-credit-admission)
+comes after every selectable ordinary account for the same model. With neither,
+an empty or exhausted pool is a TYPED TERMINAL (`route.account.pool_exhausted`,
+then `credential_pool_exhausted` with the pool's earliest known reset). Only the EXPLICIT `api_key` preference
 moves the exhausted pool onto the paid API-key route (billed as
 `managed_api_key`; the adapter's typed key refusal is the backstop), the same
 principle as kind-aware `limit_action: auto` resolving a metered subject to
-`fail`: `auto` never silently spends money. Harnesses with NO registered rows keep
+`fail`: `auto` never switches an exhausted pool to an API key. Harnesses with NO registered rows keep
 the legacy default-subject ladder (unmigrated stores); an excluded legacy login
 (`native_credentials_enabled: false`) can only be served by the explicitly
 requested paid route, so nothing silently falls back INTO a disabled login. The resolved row becomes
@@ -2086,6 +2092,10 @@ nothing about the account. Unlike the generic refusal, no quota read retires or
 moves it (#318): an empty, unknown or measured read does not show that the
 refused usage or credits returned. Its own recheck alone admits the next demanded
 attempt; nothing probes the vendor, and demand at that instant is not serialized.
+Raw Codex text uses the same undated recheck for explicit credit, workspace or
+organization usage refusals; ordinary window dates remain diagnostic. Explicit
+API-key, project or organization spending limits are billing failures with no
+further hold.
 Cursor's vendor `ActionRequiredError: You have an unpaid invoice` refusal also
 uses this block, labelled as a profile recheck after a prior invoice refusal. A
 late invoice holds after a login change only on the same unchanged registration.
@@ -3399,18 +3409,21 @@ evidence, as an errored race winner does; phase and category are unchanged.
 
 Runs one eligible planner read-only with an explicit "plan, do not implement"
 instruction wrapped around the goal (so the model produces a plan instead of
-trying to build it and dumping code when writes are blocked) and writes
-`final/plan.md` — an honest `# Plan` document with the goal, plan, and open
-questions. Multi-harness plan critique belongs to Council's explicit
-draft-then-merge strategy; Plan never enters the code-review pipeline or carries
-reviewer/protected-approval controls. It
-also writes `final/work_product.yaml` with `result_kind: plan` and a null
-diffstat, so a surface reports "plan only — no files changed" rather than a green
-"succeeded" over nothing. A follow-up turn implements it via the `planRunId`
+trying to build it and dumping code when writes are blocked). The canonical
+`final/plan.md` holds the goal, plan and open questions. Multi-harness plan
+critique belongs to Council's draft-then-merge strategy; Plan never enters the
+code-review pipeline or carries reviewer/protected-approval controls. A
+canonical plan also writes `final/work_product.yaml` with `result_kind: plan`
+and zero file changes, so a surface reports "plan only — no files changed" rather
+than a green "succeeded" over nothing. A follow-up turn implements it via the `planRunId`
 field: Implement freezes the plan (sha256 recorded on the turn) and delivers it
 to the executor as a server-owned file reference. The plan lifecycle — typed
 open questions, server-derived readiness, plan freeze on Implement — is
 plan-owned, not a permanent top-level app sidebar concept.
+If budget settlement fails after Plan or Council produces text, the run fails
+but keeps the text in `final/diagnostic-plan.md` and in retained output. It
+publishes no canonical plan, question artifact or work product, so that result
+cannot be implemented or answered as a plan.
 
 ### Ask --deep-scan (single report, width 1)
 
@@ -3418,6 +3431,93 @@ Runs one selected compatible harness read-only with `intent: audit` and writes
 `final/report.md` (deep scan at width 1 — no swarm fan-out).
 
 ## 7. Control API
+
+### Native credit admission
+
+The config package keeps consent in `<config>/account-credit-grants.json`, a
+private typed list bound to each registration. `credit-admission.ts` reads it
+fresh; the existing global config lock serializes grant and registry writes.
+Revocation keeps a disabled row with a new revision. A verified replacement
+retires the previous payer's binding and grants, even without a reported balance
+or an enabled grant. A delayed enable with the old off revision is rejected even
+if the original payer later returns. An unnamed login resolves the registry
+row by its managed default store, never by a reserved profile name. The quota
+journal can preserve a pending retirement across restart. If its first write
+fails, the in-process fence stays and the locked grant-file retirement still
+runs. Pending retirement blocks credit admission, not ordinary routing or
+explicit revoke. If neither store records the change, restart protection is
+unconfirmed. Profile removal retires grants before publishing the registry
+change and requires a readable grant store for Codex login rows. Unreadable
+consent disables credit controls and admission; display reads never write.
+Grant and revoke leave `config.yaml` unchanged.
+See the [wire and downgrade contract](INTEGRATIONS.md#account-credit-consent).
+
+Codex's `account/rateLimits/read` puts `accountId` and `ordinaryUsageAllowed` on
+the response, not in a bucket. The Boolean proves the backend workspace and user
+matched the active login; the account ID and balances alone do not. The registry
+binds that proof only when the workspace matches the unchanged managed store.
+Credit admission needs explicit `false`, a fresh positive balance and an ordinary
+spent text window from that poll. `false` can block ordinary text at a lower
+measured ratio, without creating a window. That denial keeps its original
+five-minute freshness bound across restart. It still applies while the row's
+payer is temporarily unknown; a verified different payer does not inherit it.
+A newer confirmed `true` for the same payer can clear it without erasing a
+spent window. Unknown proof cannot grant credit. Legacy replies add no new
+denial. A native quota notification or successful managed raw HTTP response
+can invalidate an older paired balance for the same current payer. Both
+credit flags must explicitly be false and the amount zero or unknown (null in
+a notification, absent in the HTTP headers). The last measured amount and its
+timestamp remain visible as historical; the notice supplies no new amount or
+debit. If the stale balance is persisted, it stays historical on replay. If the
+write fails, the depletion still applies in the running daemon, but persistence
+is unconfirmed. Replay restores no payer proof; only a new paired poll can
+supply positive credit evidence. An unobserved sign-in change can go unseen.
+
+On a named Codex text lane, the engine can refresh funding before a new lease:
+a later repair round even after included usage, a queued Best-of candidate or
+Deep Scan scout, a later Ask or Plan candidate, and a separate continuation or
+synthesis. It keeps the selected harness, requested model, Processing intent
+and strategy inputs. Auto prefers recovered included usage. Before keeping an
+unpinned thread's bound account, the engine checks current local quota, reserve,
+and credential refusals after its login probe. If selection opens the pool, it
+reuses that probe result. A pin stays on its named row.
+
+The engine compares alternatives under the current paid policy, including after
+re-admission's login probe. Under `when_unavailable`, a verified included
+alternative that remains eligible blocks credits except on the selected primary.
+A current poller revocation disqualifies that exact native login despite an
+older successful probe, unless newer matching authenticated evidence clears it.
+Disabling the unnamed default login alone does not exclude a named account.
+Repair can take its existing fallback; fixed slots cannot. Funding refresh does
+not repeat the generation-capable doctor. If synthesis cannot be admitted,
+Council keeps its drafts without a merged plan, Best-of keeps the candidates
+for arbitration, and Deep Scan publishes the labeled bundle of scout reports.
+After a typed limit, an in-attempt account rotation checks ordinary accounts
+of the same harness first. Before a paid hop it reuses the lease policy with
+current local facts: an initial attempt remembers the ranked pool before the
+strategy limits its width; a later lease uses its own alternatives. A refusal
+keeps the typed pool failure and does not start a new cross-harness retry.
+
+Managed Codex text sends recheck funding at `turn/start` or the raw dispatch
+barrier. Native quota notices received while awaiting dispatch feed that check
+before the send without reordering the event stream or ingesting them twice.
+The ordinary native check uses the saved reserve for the named profile and
+applicable text window, including fresh 100% usage without a reported reset.
+Built-in review and continuity summary sends also check their saved reserve and
+do not borrow a grant. The paid check applies limits to both the requested and
+native-confirmed models when they differ, and refuses a substitution established
+by the account's catalog. The native run send also repeats the lease's
+`when_unavailable` comparison against current local evidence before reserving
+budget or recording admission. A late veto stops the send without probing an
+alternative, changing the route or converting included usage to credits.
+Provider refusals, model limits and `paid_fallback: never` still bind.
+A positive finite run limit allows at most one unknown-cost paid unit in
+flight. It does not cap provider credits: sequential sends can still spend them.
+If the debit remains unknown, a run with that limit fails budget verification
+even if it saves output, such as a [diagnostic plan](#plan). Without a run limit,
+the debit remains unknown but does not fail budget verification by itself.
+See [integration receipts](INTEGRATIONS.md#account-credit-consent) and
+[read-only recovery](INTEGRATIONS.md#caller-owned-model-operations).
 
 ### Processing and account catalogs
 
@@ -4320,6 +4420,8 @@ visibility, not a permanent roster. Reads add no execution or approval authority
 
 <!-- BEGIN GENERATED ENDPOINTS (node scripts/gen-endpoints-doc.mjs; do not edit by hand) -->
 - `GET /healthz`
+- `GET /v2/account-credits`
+- `PATCH /v2/account-credits`
 - `GET /v2/account-pools`
 - `POST /v2/account-resets`
 - `GET /v2/account-resets/:id`
@@ -4351,6 +4453,7 @@ visibility, not a permanent roster. Reads add no execution or approval authority
 - `POST /v2/model-operations/:id/ack`
 - `POST /v2/model-operations/:id/control`
 - `GET /v2/model-operations/:id/result`
+- `POST /v2/model-operations/lookup`
 - `GET /v2/model-sources`
 - `GET /v2/model-sources/:id/models`
 - `GET /v2/operations`
@@ -5404,11 +5507,11 @@ also has `attempts/<attemptId>/council-input.yaml` with its attempt outcome, Wor
 evidence and draft reference. One admitted member then runs ONE merge iteration
 (intent `synthesize`), preferring the first accepted draft in primary-first order.
 Its prompt points at both files by absolute path; full draft text never rides
-the prompt bubble. The `## Open Questions`
-parser runs on the MERGE output only, so `final/plan.md` + `final/questions.json`
-are shape-identical to a solo plan and the readiness/freeze/Implement flow above
-is unchanged. Council owns no new state machine: it is round-1 attempts plus a
-merge attempt, with a `council/membership.yaml` projection served on
+the prompt bubble. Only the MERGE output is eligible for the same
+[plan publication and budget settlement](#plan) as a solo plan, including
+parsing its open questions when a canonical plan is written. Council owns no
+new state machine: it is round-1 attempts plus a merge attempt, with a
+`council/membership.yaml` projection served on
 `ControlRunDetail.council` (requested/drafted/degraded/mergedBy + per-member
 role and status) and mirrored on the MCP run/read structured results so a host
 can machine-verify the roster without reading local artifacts. Degradation is
@@ -7183,8 +7286,10 @@ kept only for cold import and an independent frozen copy kept for tests.
   commands and admits victims only after 30 days. Exempt and younger commands
   can keep the total above that cap. Each pass selects at most 100 oldest
   eligible victims through keyset pages over a partial
-  index, with needs-decision rows outside the candidate index and continuation/
-  retained-envelope exemptions checked once per candidate. Product completions
+  index. On write, only commands that succeeded with blocked review or failed
+  checks get the decision hold used by pruning and thread closure; prior review
+  and checks on an unsuccessful run remain evidence. Continuation and retained
+  envelope exemptions are checked once per candidate. Product completions
   run the prune immediately while model completions coalesce onto a 2-second /
   100-operation timer (`TerminalPruneCoalescer`, which suppresses all prunes in
   `recovery_only` while preserving synchronous shutdown flushes in `stopping`),
@@ -7781,7 +7886,10 @@ The derived `ApplyEligibility` verdict is delivery-state aware: it consults the
 effective `RunApplyState` BEFORE the pre-delivery gate, so a change already in
 the live tree answers a terminal `already_applied` (and a deliberately reverted
 one `reverted`) with no `requiredAction` — never "run a fresh final check" for
-finished work. Because a review-`blocked` run skips the FinalVerifier by
+finished work. A failed run's unapplied patch reports the failure even if an
+earlier candidate had blocked review or failed checks. Apply points to diagnostics
+and any retained output; see [unverifiable costs](INTEGRATIONS.md#account-credit-consent).
+Because a review-`blocked` run skips the FinalVerifier by
 construction (`final_verify: null`), a hash-bound `accept_risk` /
 `override_needs_human` decision does NOT dead-end that verdict: the read-only
 projection reports `verify_pending` and stays eligible, and the fresh final
@@ -8356,7 +8464,7 @@ projected BESIDE cash on `ControlBudgetSnapshot` (`valuationUsd` +
 `valuationKnowledge`, also on the MCP read result), so proven included ordinary
 work reads as exact `$0` cash with a non-null valuation; an unknown valuation
 stays null, never a fabricated `$0`. A Processing cost basis carrying
-`debit: "unobserved"` (every verified Codex subscription route) is the exception:
+`debit: "unobserved"` on an ordinary included Codex route is the exception:
 the route reports no actual cash or credit debit, so its reported cash stays
 unknown (`spendUsd` null) while `controllableSpendUsd` and `remainingUsd` keep
 the exact part the finite cap governs. The terminal decision record applies the
@@ -8373,6 +8481,8 @@ independent: vendor list prices are valuation, while unknown cash or credit
 consumption stays unknown. Current native transports expose no authoritative
 paid-credit debit amount, and the engine never invents one from token prices or a
 session-level Fast setting.
+See [native credit admission](#native-credit-admission) for the separate paid
+path after included quota.
 A usage event's reported amount is evidence apart from its size. A reported
 `cost_usd` of 0 keeps its cash, valuation or unknown meaning and its exact or
 estimated status through the spend row, settlement, ledger and settled budget
@@ -8438,18 +8548,18 @@ parent. The first ordinary top-level attempt remains unreserved. Estimated work
 therefore counts against shared headroom before usage streams, while final
 settlement remains authoritative.
 
-A budget refusal is projected honestly by ONE shared classifier
-(`classifyBudgetFailure`), not re-invented per mode. The ledger's typed
-lease-denial (`finite_zero`, `hard_cap`, `estimate_headroom`,
-`unknown_paid_in_flight`) and settled terminal (`budget_overshoot`,
-`cost_unverifiable`) are captured at the denial site with the refused
-route/slot, then mapped — across ask, agent/best-of, deep-scan, solo plan, and
-council — onto a `RunFailure` with `phase: budget`, `category: budget`, a
-machine-readable `code`, the refused `harnessId`/`attemptId`, and remediation
-that names the budget control (`--max-usd` or the composer Budget) or a
-proven-zero route. It NEVER recommends authentication/setup for a budget cause,
-and it warns that an unchanged Exact Retry replays the immutable cap. Surfaces
-choose remediation from the typed `code`, never by parsing the message.
+The run's typed outcome reason reports a budget terminal such as
+`budget_exhausted`, `budget_overshoot` or `cost_unverifiable`. Where the run
+projects a budget failure through `classifyBudgetFailure`, `RunFailure` uses
+`phase: budget`, `category: budget` and a detailed `code`. A captured lease
+denial names its cause (`finite_zero`, `hard_cap`, `estimate_headroom`,
+`unknown_paid_in_flight`) and the refused route or attempt when known. After
+output is produced, the failure can keep the execution or arbitration phase
+with `code: null`, as in Ask and Agent on `cost_unverifiable`. Read the outcome
+and any failure details separately, without parsing message text. Check retained
+output and provider usage for an unverifiable cost; a cap denial points to the
+budget control (`--max-usd` or composer Budget) or a proven-zero route. Exact
+Retry keeps the cap.
 
 Quota is typed, vendor-owned, never inferred from prose. Exact `applies_to_models`
 and producer-declared `applies_to_model_prefixes` scope models. Without either,
@@ -9253,8 +9363,9 @@ system prompt on resume). Native and packet continuations pin an initially
 unspecified model to its attested id only when the route lists that id; observed
 display labels are never sent as model ids. An input whose delivery is uncertain (a try that died
 before its first `started`, a steering message admitted but not echoed) rides the notice
-as a reference to reconcile, never a blind replay. Pinned accounts, `fail` /
-`ask` policies and a spent pool end typed. A typed request refusal ends the
+as a reference to reconcile, never a blind replay. A typed provider refusal on
+a pin or with `fail` / `ask` still ends the try. A spent pool with no eligible
+successor ends typed. A typed request refusal ends the
 attempt with no retry, continuation or rotation, after its try settles like any
 other: its progress still counts as acted work and its cause is `other`. Any
 other typed refusal after progress also ends it (`other`), except one: when this

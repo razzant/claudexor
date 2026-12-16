@@ -782,6 +782,82 @@ describe("authorized override unlocks the JIT final verify at apply (QA-032)", (
     expect(verdict.requiredAction).not.toMatch(/run a review/i);
     expect(verdict.requiredAction).toMatch(/accept the risk/i);
   });
+
+  it.each([
+    { review: "blocked", checks: "not_configured" },
+    { review: "not_run", checks: "failed" },
+  ] as const)(
+    "a failed repair with $review review and $checks checks directs to diagnostics, not accept-risk",
+    (axes) => {
+      const { operatorDecision: _omit, ...base } = readOnlyInput;
+      const input = {
+        ...base,
+        state: "failed",
+        applyState: "not_applied" as const,
+        decision: DecisionRecord.parse({
+          ...blockedDecision,
+          facts: makeOutcomeFacts("failed", { ...axes, reason: "harness_failed" }),
+        }),
+      };
+      const verdict = deriveApplyEligibility(input);
+      expect(verdict).toMatchObject({
+        eligible: false,
+        state: "failed",
+        reason: expect.stringContaining("failed"),
+        requiredAction: "Check the run diagnostics and any retained output.",
+      });
+      expect(verdict.reason).not.toMatch(/accept.the.risk|--accept-risk/i);
+      expect(verdict.reason).toContain(verdict.requiredAction);
+      expect(validateApplyGate(input)).toBe(verdict.reason);
+      expect(deriveApplyEligibility({ ...input, state: null }).requiredAction).toBe(
+        verdict.requiredAction,
+      );
+    },
+  );
+
+  it("directs a cancelled result to diagnostics without recommending a retry", () => {
+    const { operatorDecision: _omit, ...base } = readOnlyInput;
+    const decision = DecisionRecord.parse({
+      ...blockedDecision,
+      facts: makeOutcomeFacts("cancelled", { reason: "user_cancelled" }),
+    });
+    for (const state of ["cancelled", null]) {
+      const input = { ...base, state, decision };
+      const verdict = deriveApplyEligibility(input);
+      expect(verdict).toMatchObject({
+        eligible: false,
+        state: "cancelled",
+        requiredAction: "Check the run diagnostics and any retained output.",
+      });
+      expect(verdict.reason).toContain(verdict.requiredAction);
+      expect(validateApplyGate(input)).toBe(verdict.reason);
+      for (const text of [verdict.reason, verdict.requiredAction]) {
+        expect(text).not.toMatch(/re-?run|retry/i);
+      }
+    }
+  });
+
+  it("warns before rerunning a result withheld for unverifiable costs", () => {
+    const { operatorDecision: _omit, ...base } = readOnlyInput;
+    const decision = DecisionRecord.parse({
+      ...blockedDecision,
+      facts: makeOutcomeFacts("failed", { reason: "cost_unverifiable" }),
+    });
+    for (const state of ["failed", null]) {
+      const input = { ...base, state, decision };
+      const verdict = deriveApplyEligibility(input);
+      expect(verdict).toMatchObject({ eligible: false, state: "failed" });
+      for (const text of [verdict.reason, verdict.requiredAction]) {
+        expect(text).toMatch(/cost could not be verified against its spending limit/i);
+        expect(text).toMatch(/retained output and the provider's usage/i);
+        expect(text).toMatch(
+          /rerunning unchanged won't verify this run's cost and may incur new charges/i,
+        );
+        expect(text).not.toMatch(/accept.the.risk|--accept-risk/i);
+      }
+      expect(validateApplyGate(input)).toBe(verdict.reason);
+    }
+  });
 });
 
 describe("a redacted saved copy can never be applied (INV-062, V4C T3)", () => {

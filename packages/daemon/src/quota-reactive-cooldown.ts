@@ -244,10 +244,12 @@ export function quotaEventSnapshot(
   harnessId: string,
   credentialRoute: CredentialRoute,
   event: HarnessEvent,
+  snapshots: ReadonlyMap<string, QuotaSnapshot>,
+  now: number,
 ): QuotaSnapshot | null {
   const quota = event.quota;
   if (!quota) return null;
-  return {
+  const snapshot: QuotaSnapshot = {
     subject: {
       harness: harnessId,
       credential_route: credentialRoute,
@@ -264,6 +266,20 @@ export function quotaEventSnapshot(
     observed_at: event.ts,
     freshness: "fresh",
   };
+  // Codex rollout usage and reactive refusals share a full-snapshot slot.
+  // Usage replaces measurements only. Retain the refusal's own timestamps.
+  if (quota.source === "codex_rollout" && harnessId === "codex") {
+    const prior = snapshots.get(quotaSnapshotIdentity(snapshot));
+    const retained = prior?.constraints.filter(
+      (c) => isReactiveCooldownConstraint(c) && !released(c, now),
+    );
+    if (retained?.length)
+      snapshot.constraints = [
+        ...quota.constraints.filter((c) => !retained.some((r) => r.id === c.id)),
+        ...retained,
+      ];
+  }
+  return snapshot;
 }
 
 /** Apply a snapshot into registry state while keeping per-constraint reactive

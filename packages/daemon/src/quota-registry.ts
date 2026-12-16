@@ -1,3 +1,4 @@
+import { CodexCreditBindings, type CodexCreditBindingsOptions } from "./codex-credit-bindings.js";
 import {
   validatedRefreshBatches,
   refreshCoverage,
@@ -16,7 +17,6 @@ import {
   AccountResourceSnapshot,
   type AccountResourceTarget,
   type AccountTarget,
-  observedResourceFacet,
   HarnessEvent,
   QUOTA_GAP_ABSENCE_REASONS,
   QuotaSnapshot as QuotaSnapshotSchema,
@@ -54,10 +54,10 @@ import {
 import type { QuotaPacerStateStore } from "./quota-poll-pacer.js";
 import { QuotaRefreshCoordinator } from "./quota-refresh-coordinator.js";
 import { quotaSubjectIdentity } from "./quota-refresh-demand.js";
-
 import {
   applyResourceObservation,
   recordAccountResourceObservation,
+  recordAccountUsageEvent,
   recordQuotaUpsert,
   removeQuotaSubject,
   resourceSnapshots,
@@ -77,6 +77,7 @@ export type QuotaSubjectUniverse = () => QuotaSubject[];
 export class QuotaRegistry {
   private readonly resourceCutoffs = new Map<string, string>();
   private readonly resources = new Map<string, AccountResourceSnapshot>();
+  readonly codexCredits: CodexCreditBindings;
   private refreshSerial = 0;
   private readonly snapshots = new Map<string, QuotaSnapshot>();
   private readonly cooldownObservedAt = new Map<string, Map<string, number>>();
@@ -85,9 +86,7 @@ export class QuotaRegistry {
    * journaled: an absence is a live derivation of "who reported nothing this
    * cycle", never a durable fact to replay. */
   private absences: QuotaAbsence[] = [];
-  /** Signature carried by the last durable projection marker. Raw quota
-   * evidence may span several records; this is the commit/recovery boundary
-   * consumed by snapshot-then-SSE clients. */
+  /** Signature of the last durable snapshot-then-SSE commit/recovery marker. */
   private lastPublishedProjectionSignature: string | null = null;
   private readonly refreshCoordinator = new QuotaRefreshCoordinator<
     Awaited<ReturnType<QuotaRegistry["performRefreshCycle"]>>
@@ -102,13 +101,22 @@ export class QuotaRegistry {
     private readonly now: () => Date = () => new Date(),
     private readonly subjects?: QuotaSubjectUniverse,
     pacerStore?: QuotaPacerStateStore,
+    credits?: CodexCreditBindingsOptions,
   ) {
+    this.codexCredits = new CodexCreditBindings(
+      () => this.quotaState(),
+      () => this.now().getTime(),
+      credits,
+      journal,
+    );
     const replay = replayQuotaJournal(journal, {
       apply: (snapshot) => this.apply(snapshot),
       applyWindowSupersession: (value) => this.applyWindowSupersession(value),
       applyResources: (observation) => applyResourceObservation(this.resources, observation),
       invalidateResources: (target, at) => this.retireResourceEvidence(target, at),
       remove: (harness, id, resources) => this.remove(harness, id, resources),
+      restoreIncludedUsage: (value) => this.codexCredits.restoreIncludedUsage(value),
+      restoreCreditRetirement: (value) => this.codexCredits.restorePendingRetirement(value),
     });
     this.lastPublishedProjectionSignature = replay.projectionSignature;
     this.validateProjection();
@@ -138,7 +146,8 @@ export class QuotaRegistry {
 
   /** Admission read: windows age individually at the deciding reader (quotaWindowFreshness). */
   readAdmission(now = this.now().getTime()) {
-    return { snapshots: withInheritedUnspecifiedModelScope(this.activeSnapshots(now, true)) };
+    const snapshots = withInheritedUnspecifiedModelScope(this.activeSnapshots(now, true));
+    return { snapshots: this.codexCredits.projectAdmission(snapshots, now) };
   }
 
   /** Opt-in display read, never used for routing, demand, or journal signatures. */
@@ -147,7 +156,9 @@ export class QuotaRegistry {
   }
 
   readResources(now = this.now().getTime()) {
-    return resourceSnapshots(this.resources.values(), this.resourceCutoffs, now);
+    return resourceSnapshots(this.resources.values(), this.resourceCutoffs, now).map((row) =>
+      this.codexCredits.projectBalance(row),
+    );
   }
 
   /** A reset makes prior usage/inventory historical, not a fabricated new count. */
@@ -159,6 +170,7 @@ export class QuotaRegistry {
   }
 
   private retireResourceEvidence(target: AccountTarget, at: string): void {
+    this.codexCredits.invalidate(target);
     retireAccountResourceEvidence(target, at, this.resourceCutoffs, this.snapshots, this.resources);
   }
 
@@ -174,8 +186,18 @@ export class QuotaRegistry {
    * The cursor is captured inside refreshCycle, synchronously with `response`,
    * so a later append can never be skipped by a client resuming from it.
    * `admission` is the same state's per-window routing read (readAdmission). */
-  async refreshWithCursor() {
-    const { response, quotaEventCursor, resources, admission } = await this.refreshCycle();
+  async refreshWithCursor(
+    target?: AccountResourceTarget,
+    afterCurrent = false,
+    invalidateBeforeRead = false,
+  ) {
+    const { response, quotaEventCursor, resources, admission } = await this.refreshCycle(
+      true,
+      undefined,
+      target,
+      afterCurrent,
+      invalidateBeforeRead,
+    );
     return { response, quotaEventCursor, resources, admission };
   }
 
@@ -184,14 +206,12 @@ export class QuotaRegistry {
     afterCurrent = false,
     invalidateBeforeRead = false,
   ) {
-    const cycle = await this.refreshCycle(
-      true,
-      undefined,
+    const { response, resources } = await this.refreshWithCursor(
       target,
       afterCurrent,
       invalidateBeforeRead,
     );
-    return { ...cycle.response, resources: cycle.resources };
+    return { ...response, resources };
   }
 
   /** One coalesced atomic refresh cycle; a poll passes its lane so only that
@@ -254,22 +274,24 @@ export class QuotaRegistry {
     );
     const settled = await Promise.allSettled(running.map(async ({ refresh }) => refresh()));
     const batches = validatedRefreshBatches(settled, target);
-    // Everything below mutates the journal or live projection without an
-    // await. Fence the whole commit boundary before its first write: a cycle
-    // that captured retired credentials contributes no snapshot, absence,
-    // marker, response, or cursor.
+    // Fence the synchronous commit before writing any retired credential evidence.
     if (!this.refreshCoordinator.isCurrent(credentialGeneration)) {
       throw new Error("quota refresh superseded by a credential change");
     }
     const claims: QuotaAbsence[] = [];
     for (const batch of batches) {
       if (batch === null) continue;
-      // One refresh can contain many vendor subjects. Persist every source
-      // event, but publish ONE projection-level marker after the full response
-      // is assembled so clients never see a marker-per-item burst.
-      for (const snapshot of batch.snapshots) this.recordUpsert(snapshot);
-      for (const observation of batch.resources)
-        recordAccountResourceObservation(this.journal, this.resources, observation);
+      // Persist each source's evidence; publish one marker for the whole cycle.
+      const recovery = this.codexCredits.recoveryEvidence(batch.codexCreditPayers);
+      for (const snapshot of batch.snapshots) {
+        const fact = this.codexCredits.includedUsageRecord(snapshot, batch.codexCreditPayers);
+        this.recordUpsert(snapshot, undefined, recovery, fact);
+      }
+      for (const observation of batch.resources) {
+        const resource = this.codexCredits.projectBalance(observation, batch.codexCreditPayers);
+        recordAccountResourceObservation(this.journal, this.resources, resource);
+        this.codexCredits.record(observation.target, batch.codexCreditPayers);
+      }
       claims.push(...batch.absences);
     }
     const now = this.now().getTime();
@@ -289,9 +311,7 @@ export class QuotaRegistry {
       refreshed_at: refreshedAt,
       ...(skipped.length > 0 ? { refresh_skipped: skipped } : {}),
     });
-    // No await may appear between response construction and this marker/cursor.
-    // The marker makes absence-only and identical refreshes observable; its own
-    // cursor is the exact last event represented by this response.
+    // Publish even absence-only and identical refreshes, synchronously with the response.
     const resources = this.readResources(now);
     const quotaEventCursor = this.appendProjectionMarker(
       "refresh",
@@ -426,30 +446,28 @@ export class QuotaRegistry {
     return sweep;
   }
 
-  ingest(harnessId: string, value: unknown): void {
+  ingest(harnessId: string, value: unknown, codexPayerId?: string): void {
     const event = HarnessEvent.safeParse(value);
     if (!event.success) return;
     const credentialRoute = event.data.credential_route;
-    if (
-      event.data.account_usage &&
-      event.data.credential_profile_id &&
-      credentialRoute === "vendor_native"
-    ) {
-      const diagnostics = event.data.account_usage;
-      recordAccountResourceObservation(this.journal, this.resources, {
-        target: { harness: harnessId, profile_id: event.data.credential_profile_id },
-        diagnostics: observedResourceFacet(
-          diagnostics,
-          "claude_rate_limit_event",
-          new Date(event.data.ts),
-        ),
-      });
-      this.appendProjectionMarker("direct_mutation", this.now().toISOString());
-    }
+    const depleted =
+      harnessId === "codex" &&
+      codexPayerId &&
+      this.codexCredits.observeDepletion(event.data, codexPayerId);
+    const resourcesChanged =
+      recordAccountUsageEvent(this.journal, this.resources, harnessId, event.data) || depleted;
     const eventSnapshot = credentialRoute
-      ? quotaEventSnapshot(harnessId, credentialRoute, event.data)
+      ? quotaEventSnapshot(
+          harnessId,
+          credentialRoute,
+          event.data,
+          this.snapshots,
+          this.now().getTime(),
+        )
       : null;
     if (eventSnapshot) this.upsert(eventSnapshot);
+    else if (resourcesChanged)
+      this.appendProjectionMarker("direct_mutation", this.now().toISOString());
     if (event.data.rate_limit && credentialRoute && harnessId in REACTIVE_COOLDOWN_SOURCE) {
       this.upsertCooldown(harnessId, credentialRoute, event.data);
     }
@@ -470,14 +488,19 @@ export class QuotaRegistry {
   private recordUpsert(
     value: QuotaSnapshot,
     incomingConstraintObservedAt?: ReadonlyMap<string, number>,
+    includedUsageDenied = this.codexCredits.recoveryEvidence(),
+    includedUsage?: ReturnType<CodexCreditBindings["includedUsageRecord"]>,
   ): void {
-    recordQuotaUpsert(
+    const committed = recordQuotaUpsert(
       this.journal,
       this.quotaState(),
       value,
       this.now(),
       incomingConstraintObservedAt,
+      includedUsageDenied,
+      includedUsage,
     );
+    if (committed && includedUsage) this.codexCredits.restoreIncludedUsage(includedUsage);
   }
 
   /** `subjectId: null` retires a harness's legacy default/native subject —
@@ -569,6 +592,7 @@ export class QuotaRegistry {
   }
 
   private remove(harness: string, subjectId: string | null, removeResources = true): number {
+    this.codexCredits.invalidate({ harness, profile_id: subjectId }, removeResources);
     return removeQuotaSubject(harness, subjectId, removeResources, this.quotaState());
   }
 }

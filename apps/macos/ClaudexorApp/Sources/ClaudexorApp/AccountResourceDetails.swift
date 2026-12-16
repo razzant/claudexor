@@ -11,6 +11,8 @@ struct AccountResourceDetails: View {
     var absences: [QuotaAbsence] = []
     var attempts: [AccountResetAttempt] = []
     var refreshState: AccountResourceRefresh? = nil
+    var creditSection: AccountCreditSection? = nil
+    var creditNotice: String? = nil
     let refresh: () -> Void
     let recover: (String) -> Void
     let reset: (AccountResetOffer, AccountResetGrant?) -> Void
@@ -51,11 +53,15 @@ struct AccountResourceDetails: View {
             if let snapshot {
                 balanceSection(snapshot.balances)
                 spendingSection(snapshot.spending)
-                resetSection(snapshot.resets)
-                diagnosticSection(snapshot.diagnostics)
             } else {
                 Text("Balances, spending and reset offers have not been reported.")
                     .font(.caption2).foregroundStyle(.secondary)
+            }
+            if let creditSection { creditSection }
+            else if let creditNotice { Text(creditNotice).font(.caption2).foregroundStyle(.primary) }
+            if let snapshot {
+                resetSection(snapshot.resets)
+                diagnosticSection(snapshot.diagnostics)
             }
             AccountResourceSourceDetails(groups: row.quotaGroups, snapshot: snapshot, absences: absences)
         }

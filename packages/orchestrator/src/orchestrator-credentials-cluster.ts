@@ -1,7 +1,6 @@
 import type {
   AuthVerification,
   CredentialProfile,
-  CredentialProfileStatus,
   HarnessRunSpec,
   RunEventType,
 } from "@claudexor/schema";
@@ -31,7 +30,11 @@ import {
   type ProfileProbe,
   type RecentAskSelection,
 } from "./account-admission-probes.js";
-import { PoolRouteFlags, resolveAccountForRun } from "./account-resolution.js";
+import {
+  PoolRouteFlags,
+  resolveAccountForRun,
+  type AccountResolutionContext,
+} from "./account-resolution.js";
 import {
   admitRouteRows,
   type RouteRowAdmission,
@@ -65,11 +68,9 @@ import type {
   CredentialResolutionHost,
   ReviewerProfileResolutionInput,
 } from "./orchestrator-credentials.js";
-/** Where account resolution records its events: the run's log, or a filter over it. */
 type AccountEventSink = { emit(type: RunEventType, payload: Record<string, unknown>): unknown };
 
 export class OrchestratorCredentials {
-  /** Q3=A explicit paid-route flags, keyed per run input (see PoolRouteFlags). */
   private readonly poolApiKeyRoutes = new PoolRouteFlags();
 
   constructor(private readonly host: CredentialResolutionHost) {}
@@ -83,7 +84,6 @@ export class OrchestratorCredentials {
     return this.host.runStartProbe?.(adapter, rotation) ?? physical;
   }
 
-  /** The EXPLICIT pin (INV-135): strict. Null = unpinned (preflightProfile). */
   effectiveProfileId(input: RunInput, _harnessId: string): string | null {
     return input.credentialProfileId ?? null;
   }
@@ -164,9 +164,7 @@ export class OrchestratorCredentials {
     };
   }
 
-  /** Fresh profile readiness for one rotation decision epoch (composition in
-   * `readyProfilesForRotation`): probe wrapper + vendor overlay + admission
-   * predicate + the A7 live-observation refusal. */
+  /** Fresh profile readiness for one rotation decision epoch, including the A7 overlay. */
   async readyProfileIdsForRotation(
     input: RunInput,
     harnessId: string,
@@ -248,7 +246,6 @@ export class OrchestratorCredentials {
     }
   }
 
-  /** Row admission for one harness lane (route-row-admission.ts). */
   async admitRouteRows(args: RouteRowAdmissionArgs): Promise<RouteRowAdmission> {
     const registry = this.host.config(args.input.repoRoot)?.global.credential_profiles ?? [];
     return admitRouteRows(registry, this.effectiveProfileId(args.input, args.harnessId), args);
@@ -347,13 +344,17 @@ export class OrchestratorCredentials {
     probes: AdmissionProfileProbes | undefined,
     ledger?: BudgetLedger,
   ): Omit<FamilyAccountAdmission, "subject"> {
-    // A `reselect` pool event judged only the accounts left after the excluded
-    // ones; when its refusal goes back to the family decision, that decision
-    // records the pool it states (`poolExhausted`), keeping this event's facts.
+    // Defer a partial pool event to the combined family decision below.
     const withheld = new Map<string, Record<string, unknown>>();
     return {
       memberBlock: (harnessId, defaultRoute, declared) =>
-        familyMemberBlock(() => this.host.quotaSnapshots(), harnessId, defaultRoute, declared),
+        familyMemberBlock(
+          () => this.host.quotaSnapshots(),
+          harnessId,
+          defaultRoute,
+          declared,
+          () => this.profilePolicy(input.repoRoot, harnessId).headroom_threshold,
+        ),
       reselect: async (harnessId, model, defaultRoute, excluded) => {
         if (this.effectiveProfileId(input, harnessId) !== null) return null;
         const held: Array<Record<string, unknown>> = [];
@@ -406,6 +407,7 @@ export class OrchestratorCredentials {
     ledger?: BudgetLedger,
     /** Accounts this lane's family request already found unable to serve it. */
     excludedProfileIds?: ReadonlySet<string>,
+    credits?: Pick<AccountResolutionContext, "creditAdmission" | "onCreditSelected">,
   ): Promise<CredentialProfile | null> {
     const adapter = this.host.registry().get(harnessId);
     const registry = this.host.config(input.repoRoot)?.global.credential_profiles ?? [];
@@ -430,6 +432,7 @@ export class OrchestratorCredentials {
       boundProfileId: input.threadAccountBindings?.[harnessId] ?? null,
       threadId: input.threadId ?? null,
       model,
+      ...credits,
       defaultRoute,
       nativeCredentialsDisabled: this.nativeCredentialsDisabled(input.repoRoot, harnessId),
       authPreference: this.host.authPreferenceForHarness(
@@ -438,17 +441,15 @@ export class OrchestratorCredentials {
         input.authPreference,
       ),
       diagnosticGeneration,
-      ...(probes && this.recentTimeoutEligible(input, harnessId)
-        ? {
-            noteRecentTimeoutSelection: (status: CredentialProfileStatus) =>
-              probes.noteRecentSelection(status),
-            readPoolEvidence: () => {
-              const quota = this.vendorQuotaObservations();
-              ledger?.replacePoolQuotaSnapshots(harnessId, "vendor_native", quota.snapshots);
-              return { quota, unusable: this.host.credentialUnusable() };
-            },
-          }
-        : {}),
+      noteRecentTimeoutSelection:
+        probes && this.recentTimeoutEligible(input, harnessId)
+          ? (status) => probes.noteRecentSelection(status)
+          : undefined,
+      readPoolEvidence: () => {
+        const quota = this.vendorQuotaObservations();
+        ledger?.replacePoolQuotaSnapshots(harnessId, "vendor_native", quota.snapshots);
+        return { quota, unusable: this.host.credentialUnusable() };
+      },
       notePoolApiKeyRoute: () => this.poolApiKeyRoutes.note(input, harnessId),
       emit: (type, payload) => log?.emit(type, payload),
     });
@@ -468,8 +469,7 @@ export class OrchestratorCredentials {
     );
   }
 
-  /** On this path the ordinary quota-aware pool pass owns the physical reads.
-   * No serial lane-gate sweep first: its waiting time could expire the proof. */
+  /** The quota-aware pool owns this Ask's reads to avoid expiring its proof in a separate sweep. */
   recentAskPool(input: RunInput, harnessId: string): boolean {
     return (
       this.recentTimeoutEligible(input, harnessId) &&
@@ -490,7 +490,6 @@ export class OrchestratorCredentials {
     );
   }
 
-  /** Billing uses only the exact profile's probe (#260). */
   async selectedProfileBillingVerification(
     profile: CredentialProfile,
     probes?: AdmissionProfileProbes,

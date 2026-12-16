@@ -1,0 +1,33 @@
+{
+  "$ref": "#/definitions/CreditApproval",
+  "definitions": {
+    "CreditApproval": {
+      "type": "object",
+      "properties": {
+        "client": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Client slug the credit consent belongs to (e.g. claudexor, ouroboros)."
+        },
+        "revisions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Opaque revision of one enabled consent."
+          },
+          "minItems": 1,
+          "description": "Revisions of the enabled consents this request may draw on."
+        }
+      },
+      "required": [
+        "client",
+        "revisions"
+      ],
+      "additionalProperties": false,
+      "description": "Per-request approval to continue on purchased credits after the suitable subscriptions of the same model are exhausted."
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}

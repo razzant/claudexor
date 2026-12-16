@@ -9,10 +9,10 @@
  * (`ReserveResult.denied`) and terminal (`BudgetLedger.terminal()`). This
  * module is the single place that maps that typed truth onto the user-facing
  * `RunFailure` (phase, category, machine `code`, safe copy, and remediation).
- * Authentication/setup guidance NEVER appears here — a budget refusal is
- * corrected by changing the budget or the route, not by re-authenticating.
+ * Authentication/setup guidance NEVER appears here. A settlement failure may
+ * call for inspecting the work and provider usage rather than submitting it again.
  */
-import type { RunFailureCode } from "@claudexor/schema";
+import type { RunFailureCode, RunReason } from "@claudexor/schema";
 import type { BudgetTerminal } from "@claudexor/budget";
 
 // Derived by SUBTRACTION from RunFailureCode, so every code added to that union
@@ -130,10 +130,15 @@ function budgetNextActions(code: BudgetRunFailureCode): string[] {
       ];
     case "cost_unverifiable":
       return [
-        "Choose a route with verifiable cost evidence",
-        "Or relax the finite budget cap explicitly (--max-usd) to admit unverifiable-cost work",
+        "Inspect any retained output and artifacts from this run",
+        "Check the provider's usage before deciding whether to start a new request",
       ];
   }
+}
+
+/** Agent and Ask can publish evidence without changing the terminal's phase or code. */
+export function settlementNextActions(reason: RunReason | null, otherwise: string[]): string[] {
+  return reason === "cost_unverifiable" ? budgetNextActions(reason) : otherwise;
 }
 
 const DENIAL_MESSAGE: Record<BudgetDenial["code"], string> = {

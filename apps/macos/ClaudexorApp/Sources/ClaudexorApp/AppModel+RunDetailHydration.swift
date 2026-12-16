@@ -50,7 +50,7 @@ extension AppModel {
         }
         do {
             let detail = try await requestClient.runDetail(
-                runId: id, includeEarlierAssistantOutput: includeEarlier)
+                runId: id, includeEarlierAssistantOutput: includeEarlier, includeCreditAdmissions: true)
             guard !Task.isCancelled,
                   connectionGeneration == requestGeneration,
                   client === requestClient,

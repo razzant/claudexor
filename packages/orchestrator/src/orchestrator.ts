@@ -1,6 +1,17 @@
 import { modelHandoff } from "./observed-model-telemetry.js";
 import { assertCandidatePoolAvailable, resolveCandidateHarnessIds } from "./route-admission.js";
 import { effectivePaidBudget, probeCandidateStatuses } from "./readiness-probe.js";
+import {
+  runCreditReader,
+  type ConfiguredRunCreditReader,
+  type RunCreditReader,
+} from "./run-credit-dispatch.js";
+import type { CreditAdmission } from "@claudexor/schema";
+import {
+  creditPolicyRotation,
+  laneRankingCandidates,
+  quotaLedgerView,
+} from "./orchestrator-route-ranking.js";
 import { projectCandidateBrowserPool } from "./candidate-browser.js";
 import { emitPrimaryDivergence } from "./primary-divergence.js";
 import { applyWorkEnvelope, ledBy, threadContinuity, turnPrompt } from "./prompt-framing.js";
@@ -36,14 +47,15 @@ import {
   erroredWinnerFailure,
   failedCandidatesResult,
   failAfterCandidates,
-  convergenceAuthor,
   convergenceCause,
-  convergenceFailureGuidance,
   raceStatement,
 } from "./candidateTerminals.js";
+import { convergenceFailureDetails } from "./convergenceFailure.js";
+import { terminalOutcomeFacts } from "./terminalOutcome.js";
 import {
   deepScanFailureResult,
   readOnlyChainFailureResult,
+  readonlyAttemptNotSent,
   type ReadonlyAttempt,
 } from "./readonlyTerminals.js";
 import {
@@ -119,7 +131,6 @@ import {
   candidateRoster,
   candidateStatuses,
   convergenceOutcomeFacts,
-  declaredFailureSpeaks,
   interruptionOf,
   isWorkingCandidate,
   needsPostTurnFence,
@@ -162,6 +173,7 @@ import type {
   WorkspaceKind,
   CredentialUnusableObservation,
   QuotaAbsence,
+  QuotaAdmissionSnapshot,
   QuotaSnapshot,
   RoutingGoal,
   ProtectedPathApproval,
@@ -205,6 +217,7 @@ import {
   QuotaSnapshot as QuotaSnapshotSchema,
   isBlocking,
   makeOutcomeFacts,
+  needsDecision,
   reviewAllowsApply,
   workStateVetoes,
   strictifyOutputSchema,
@@ -224,8 +237,6 @@ import type {
 import {
   assertExplicitFamilyLanesPlaceable,
   prepareRoutedProcessing,
-  quotaAdmissionModel,
-  processingCostEvidence,
   reviewerSeatAdmission,
   type ReviewerRun,
   type SeatPreparationFailure,
@@ -251,19 +262,29 @@ import {
   type DispatchRefusal,
 } from "./modelGovernance.js";
 import * as familyAccount from "./family-account-admission.js";
+import { authModeForPreference } from "./auth-route-classification.js";
 import {
-  authModeForCredentialRoute,
-  authModeForPreference,
-  authRouteEvidenceFor,
-} from "./auth-route-classification.js";
-import { admitLaneAccount, type LaneAdmissionContext } from "./lane-admission.js";
+  admitLaneAccount,
+  canReadmitCreditLane,
+  CreditLeasePolicyRefusal,
+  creditPolicyCheck,
+  readmitNamedNativeLane,
+  selectLaneAccount,
+  type LaneAdmissionContext,
+} from "./lane-admission.js";
 import { isFullAccess, RequestRequirementsResolver } from "./requestRequirements.js";
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { activateDelegationParent } from "./delegation-parent-activation.js";
 import { writeReviewerPreflightFailure, writeRoutingFailureTerminal } from "./routing-failure.js";
 import { familySelectionRefused } from "./routing-failure.js";
 export { routingFailureClassification } from "./routing-failure.js";
-import { resolveReadOnlyCandidates, runParallelCandidates } from "./strategyConcurrency.js";
+import {
+  parallelCandidateLimit,
+  reserveCandidateSlot,
+  resolveReadOnlyCandidates,
+  runParallelCandidates,
+  selectCandidateSlots,
+} from "./strategyConcurrency.js";
 import { planPrompt } from "./plan-prompt.js";
 import { verifiedPlanBrief, withPlanBrief } from "./planBrief.js";
 import { beginAnnouncedRun } from "./runEventLog.js";
@@ -278,7 +299,11 @@ import {
   writeFailure,
   cancelReasonFromSignalToken,
 } from "./runTerminals.js";
-import { type BudgetDenial, budgetFailureRecord, classifyBudgetFailure } from "./budgetFailure.js";
+import {
+  type BudgetDenial,
+  classifyBudgetFailure,
+  settlementNextActions,
+} from "./budgetFailure.js";
 import { finalizeStructuredOutput } from "./structuredOutput.js";
 import { prepareRunAdmission } from "./runAdmission.js";
 import {
@@ -303,7 +328,6 @@ import {
   harnessInactivityTimeoutMs,
   laneSuspension,
   observeAuthSwitch,
-  emitPoolDegraded,
   deliveryRefusalFailure,
   winnerNeedsHuman,
   writeRaceDeliveryDecision,
@@ -399,7 +423,6 @@ import {
   attemptUsageCostSettlement,
   BudgetLedger,
   isBudgetTerminal,
-  type RouterCandidate,
   explainRanking,
   loadHarnessMetrics,
   promptFingerprint,
@@ -427,8 +450,11 @@ export interface OrchestratorDeps {
   reviewers?: ReviewerSpec[];
   paidBudget?: PaidBudget;
   routingGoal?: RoutingGoal;
-  /** Durable global quota projection, injected by the daemon boundary. */
-  quotaSnapshots?: () => readonly QuotaSnapshot[];
+  /** Internal quota admission projection; financial evidence uses public measurements only. */
+  quotaSnapshots?: () => readonly QuotaAdmissionSnapshot[];
+  accountCredits?: ConfiguredRunCreditReader;
+  /** Harness transports with the named native-credit send hook. */
+  accountCreditHarnesses?: readonly string[];
   /** The same projection's typed ABSENCES — the half that carries
    * `auth_revoked`, i.e. the vendor's own rejection of a profile's credential.
    * Without it, admission can only read the local login store. */
@@ -778,6 +804,7 @@ export interface RoutedAdapter {
   /** Pre-spawn credential-route estimate (INV-061 projection of preference x
    * doctor source readiness); null = undecidable, model gates stay fail-closed. */
   authRouteEstimate: "local_session" | "api_key" | null;
+  rankingAuthRoute?: import("@claudexor/budget").RouteAuthEvidence;
   authModes?: familyAccount.DeclaredAuthModes;
   /** Quota identity resolved before pool ranking. The model is frozen for the
    * initial route; a fallback/downgrade model forces a fresh profile preflight
@@ -794,10 +821,13 @@ export interface RoutedAdapter {
     pinnedNative?: true;
     /** The first native attempt was chosen on a dated login after a local timeout. */
     recentTimeout?: true;
+    credit?: CreditAdmission;
   };
   /** Exact-account verification for each physical dispatch, including rotation. */
   billingVerificationForProfile?: (profile: CredentialProfile) => Promise<AuthVerification>;
   assertCurrentAskReadiness?: (spec: HarnessRunSpec) => Promise<void>;
+  readAccountCredits?: RunCreditReader;
+  checkCreditPolicy?: ReturnType<typeof creditPolicyCheck>;
   familyMemberBlock?: familyAccount.FamilyMemberBlock; // see ModelGovernedRoute
   paidFallback?: PaidFallback;
   /** Manifest `synthesize` capability (#27 / D-6): only such routes are eligible
@@ -1535,6 +1565,12 @@ export class Orchestrator {
       diagnosticGeneration,
       authSources: (id) => statusById.get(id)?.authSources ?? [],
       paidFallback: this.config(input.repoRoot).global.routing.paid_fallback,
+      readAccountCredits: runCreditReader(
+        this.deps,
+        input,
+        () => this.config(input.repoRoot).global,
+        diagnosticGeneration,
+      ),
       migrationGate: this.deps.accountsMigrationGate,
     };
     const admitLane = admitLaneAccount.bind(null, laneAdmission);
@@ -1544,26 +1580,13 @@ export class Orchestrator {
     const quotaPrepared = await Promise.all(
       pool.map(async (routed) => {
         const model = input.models?.[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
-        let profile: CredentialProfile | null;
         try {
-          profile = await this.credentials.preflightProfile(
-            input,
-            routed.adapter.id,
-            model,
-            log,
-            routed.authRouteEstimate,
-            diagnosticGeneration,
-            admissionProbes,
-            ledger,
-          );
+          const prepared = await selectLaneAccount(laneAdmission, routed, model, ledger, log);
+          return { prepared, refused: null };
         } catch (err) {
           if (omittable(err)) return { prepared: null, refused: { routed, error: err } };
           throw err;
         }
-        return {
-          prepared: { ...routed, ...(await admitLane(routed, model, profile)) },
-          refused: null,
-        };
       }),
     );
     const admittedPool = quotaPrepared.flatMap((result) =>
@@ -1626,27 +1649,14 @@ export class Orchestrator {
         ? primaryQuotaRefusal.error
         : undefined,
     );
-    const n = input.n ?? ordered.length;
-    const selectionOrder = ordered;
-    const out: RoutedAdapter[] = [];
-    if (droppedLanes.length > 0 && !allowDuplicateFill) {
-      // QA-043: do not hide an AUTO omission by self-racing a survivor.
-      // Deep-scan opts out because its width represents scout coverage.
-      for (let i = 0; i < Math.min(n, selectionOrder.length); i++)
-        out.push(selectionOrder[i] as RoutedAdapter);
-    } else {
-      // Without a drop, preserve intentional best-of-N self-races.
-      for (let i = 0; i < n; i++)
-        out.push(selectionOrder[i % selectionOrder.length] as RoutedAdapter);
-    }
-    // Disclose the requested-vs-effective AUTO pool once (QA-043).
-    emitPoolDegraded(log, {
+    const out = selectCandidateSlots(ordered, input.n ?? ordered.length, allowDuplicateFill, log, {
       requestedHarnesses: ids,
-      effectiveHarnesses: [...new Set(out.map((lane) => lane.adapter.id))],
-      requestedN: n,
-      effectiveN: out.length,
       droppedLanes,
     });
+    if (ledger && laneAdmission.readAccountCredits) {
+      const check = creditPolicyCheck(this.nativeCreditPolicy(input, ledger, ordered));
+      for (const lane of out) if (this.canReadmitCreditLane(lane)) lane.checkCreditPolicy = check;
+    }
     if (runId) {
       // Freeze each selected lane's inherited speed for Exact Retry (first routing wins).
       const store = this.artifactStore(input);
@@ -1729,83 +1739,18 @@ export class Orchestrator {
       const byId = new Map(pool.map((r) => [r.adapter.id, r]));
       // Settled cost is evidence for economy routing, never a provider quality prior.
       const metrics = loadHarnessMetrics(globalConfigDir());
-      const remaining: RouterCandidate[] = pool.map((r) => {
-        const status = statusById.get(r.adapter.id);
-        const authModes = status?.manifest?.auth_modes ?? [];
-        const metric = metrics[r.adapter.id];
-        // Prefer the last settled route: manifest auth_modes declare capability, not actual use.
-        const guessedAuthMode = authModes.includes("local_session")
-          ? ("local_session" as const)
-          : authModes.includes("api_key")
-            ? ("api_key" as const)
-            : ("unknown" as const);
-        // The FROZEN quota-admission route decides outright (round-18 #2):
-        // the admitted profile's credential_kind when a profile exists, else
-        // the config-aware estimate — an api_key lane must never inherit a
-        // subscription classification from the default store's metric. With
-        // no route fact, the RESOLVED preference (per-run > per-harness
-        // config > global config) speaks, never the raw run input (#121);
-        // only then the last settled metric / manifest guess.
-        const authMode =
-          authModeForCredentialRoute(r.quotaAdmission.route) ??
-          authModeForPreference(
-            this.authPreferenceForHarness(input.repoRoot, r.adapter.id, input.authPreference),
-          ) ??
-          metric?.last_auth_mode ??
-          guessedAuthMode;
-        // The exact quota subject selected before ranking: profile id or the
-        // engine default. Profile A's cooldown never excludes profile B or the
-        // default on the same harness and route.
-        const credentialSubjectId = r.quotaAdmission.profile?.profile_id ?? null;
-        // QA-034: the typed auth-route evidence (the admitted profile's own
-        // verification, else doctor source verification, x the resolved route)
-        // is AUTHORITATIVE for billing knowledge in the router — a VERIFIED
-        // native route proves subscription_entitlement, so it survives
-        // paid_fallback:never and ranks with a real economy tuple instead of
-        // reading as unknown/paid. Absent (unknown route) falls back to the
-        // metric-derived billingKnowledge below.
-        const authRoute = authRouteEvidenceFor(
-          authMode,
-          status?.authSources ?? [],
-          r.quotaAdmission.profileVerification,
-        );
-        const processingCost = processingCostEvidence(
-          r.processing,
-          authRoute ? billingKnowledgeForAuthRoute(authRoute) : "unknown",
-          [`harness:${r.adapter.id}`, `profile:${credentialSubjectId ?? "default"}`],
-        );
-        return {
-          harnessId: r.adapter.id,
-          available: true,
-          model: r.quotaAdmission.model,
-          quotaModel: quotaAdmissionModel(r),
-          effort:
-            input.reasoningMode ??
-            input.efforts?.[r.adapter.id] ??
-            input.effort ??
-            config.harnesses[r.adapter.id]?.effort ??
-            undefined,
-          billingKnowledge: authMode === "api_key" ? "metered" : "unknown",
-          costEvidence: processingCost,
-          incrementalCostUsd: processingCost
-            ? processingCost.estimatedUsd
-            : authMode === "api_key"
-              ? (metric?.avg_cost_usd ?? null)
-              : null,
-          credentialRoute:
-            r.quotaAdmission.route ??
-            (authMode === "api_key"
-              ? "managed_api_key"
-              : authMode === "local_session"
-                ? "vendor_native"
-                : undefined),
-          ...(authRoute ? { authRoute } : {}),
-          credentialSubjectId,
-        };
-      });
+      const remaining = laneRankingCandidates(
+        pool,
+        input,
+        config,
+        metrics,
+        (id) => statusById.get(id),
+        (id) => this.authPreferenceForHarness(input.repoRoot, id, input.authPreference),
+      );
       const routeCtx = {
         goal,
         paidFallback: config.routing.paid_fallback,
+        primaryHarness: input.primaryHarness,
         intent,
         qualityTiers: config.routing.quality_tiers,
         ledger: routeLedger,
@@ -1845,55 +1790,6 @@ export class Orchestrator {
       });
     }
     return ordered;
-  }
-
-  /** Harness-only convergence helpers still need the exact quota identity
-   * selected before ranking. This facade keeps their small interface while
-   * preventing a scoped limit on one model/account from cooling another. */
-  private quotaLedgerView(
-    ledger: BudgetLedger,
-    routes: readonly RoutedAdapter[],
-  ): {
-    bindingPaceSlack(id: string): number | null;
-    cooldownActive(id: string): boolean;
-  } {
-    const byId = new Map(routes.map((route) => [route.adapter.id, route]));
-    const identity = (id: string) => {
-      const route = byId.get(id);
-      return route
-        ? {
-            credentialRoute: route.quotaAdmission.route ?? undefined,
-            credentialSubjectId: route.quotaAdmission.profile?.profile_id ?? null,
-            model: quotaAdmissionModel(route),
-          }
-        : null;
-    };
-    return {
-      bindingPaceSlack: (id) => {
-        const selected = identity(id);
-        return selected
-          ? ledger.bindingPaceSlack(
-              id,
-              selected.credentialRoute,
-              selected.credentialSubjectId,
-              Date.now(),
-              selected.model,
-            )
-          : ledger.bindingPaceSlack(id);
-      },
-      cooldownActive: (id) => {
-        const selected = identity(id);
-        return selected
-          ? ledger.cooldownActive(
-              id,
-              selected.credentialRoute,
-              selected.credentialSubjectId,
-              Date.now(),
-              selected.model,
-            )
-          : ledger.cooldownActive(id);
-      },
-    };
   }
 
   /**
@@ -2126,9 +2022,10 @@ export class Orchestrator {
         inputFileDir: paths.contextDir,
         // A dated login serves the requested Ask once. Without an adapter the
         // continuity owner still reads its cache, or uses the mechanical collapse.
-        adapter: route?.quotaAdmission.recentTimeout
-          ? undefined
-          : this.deps.registry.get(harnessId),
+        adapter:
+          route?.quotaAdmission.recentTimeout || route?.quotaAdmission.credit
+            ? undefined
+            : this.deps.registry.get(harnessId),
         ...continuitySummaryModel(
           this.deps.registry.get(harnessId),
           runInput,
@@ -2516,6 +2413,7 @@ export class Orchestrator {
               ...dispatch,
               fallbackFrom: knobs.fallbackFrom,
               onHandoff: modelHandoff(telemetry),
+              telemetry,
             }),
             {
               timeoutMs: inactivityMs,
@@ -3134,7 +3032,7 @@ export class Orchestrator {
       routed: RoutedAdapter;
       attemptId: string;
       label: string;
-      lease: BudgetLease;
+      lease: BudgetLease | null;
     }
     let budgetStopped = false;
     // QA-050: keep the ledger's typed denial so the zero-candidate terminal
@@ -3143,72 +3041,66 @@ export class Orchestrator {
     let softWarned = false;
     const requestedSingleCandidate = adapters.length === 1;
     const kept = custody.forRun(input, requestedSingleCandidate && mutatingRun, runId, paths, log);
+    const reserveSlot = (
+      routed: RoutedAdapter,
+      attemptId: string,
+      parallel: boolean,
+      modelOverride?: string,
+    ) => {
+      const harnessId = routed.adapter.id;
+      const { lease, denial } = reserveCandidateSlot(ledger, log, {
+        taskId,
+        attemptId,
+        harnessId,
+        intent: this.candidateIntent(input),
+        cost: processingAttemptCostEvidence(
+          harnessId,
+          attemptId,
+          this.reservationEstimateUsd(input, parallel),
+          this.routeBillingKnowledge(input, harnessId, routed),
+          routed.processing,
+          modelOverride === undefined ? routed.quotaAdmission.credit : undefined,
+        ),
+      });
+      if (denial) {
+        if (denial.code !== "estimate_headroom") budgetStopped = true;
+        budgetDenial ??= denial;
+      }
+      return lease;
+    };
     const slots: CandidateSlot[] = [];
     for (let i = 0; i < adapters.length; i++) {
       const routed = adapters[i] as RoutedAdapter;
       const attemptId = `a${String(i + 1).padStart(2, "0")}`;
-      const lease = ledger.reserve({
-        taskId,
-        attemptId,
-        intent: this.candidateIntent(input),
-        harnessId: routed.adapter.id,
-        cost: processingAttemptCostEvidence(
-          routed.adapter.id,
-          attemptId,
-          this.reservationEstimateUsd(input, i > 0),
-          this.routeBillingKnowledge(input, routed.adapter.id, routed),
-          routed.processing,
-        ),
-      });
-      log.emit("budget.lease.created", {
-        granted: lease.granted,
-        reason: lease.reason,
-        attempt_id: attemptId,
-        harness_id: routed.adapter.id,
-      });
-      if (!lease.granted) {
-        // Wave-guard denial stops ADDING slots but must not cancel the ones
-        // already granted; only a tripped hard cap stops everything.
-        if (lease.denied !== "estimate_headroom") budgetStopped = true;
-        budgetDenial ??= {
-          code: lease.denied ?? "hard_cap",
-          reason: lease.reason ?? "budget lease denied",
-          harnessId: routed.adapter.id,
-          attemptId,
-        };
-        break; // do not spawn more paid work
-      }
-      slots.push({
-        routed,
-        attemptId,
-        label: `Candidate ${LABELS[i] ?? i + 1}`,
-        lease: lease.lease!,
-      });
+      // This slot will get its own funding and lease when a worker frees up.
+      // An unstarted slot cannot hold the finite budget's unknown-paid unit.
+      const queued = i >= parallelCandidateLimit(this.deps.runtimeConcurrencyCaps);
+      const lease =
+        queued && this.canReadmitCreditLane(routed) ? null : reserveSlot(routed, attemptId, i > 0);
+      if (lease === undefined) break;
+      slots.push({ routed, attemptId, label: `Candidate ${LABELS[i] ?? i + 1}`, lease });
     }
 
     const runsBySlot = new Array<CandidateRun | undefined>(slots.length);
     runContext.attempts = () => runsBySlot.filter((run): run is CandidateRun => run !== undefined);
-    // D-16d: one-shot continuation budget shared across the concurrent candidate
-    // slots (parity with the read-only chain's single counter). Claimed
-    // synchronously (check-then-increment with no await between), so two slots
-    // that both exhaust cannot both consume the single continuation.
+    const readmit = (routed: RoutedAdapter, alternatives = adapters) =>
+      this.readmitCreditLane(input, routed, ledger, log, alternatives);
+    // Claim the run's one continuation synchronously across concurrent slots (D-16d).
     let candidateContinuationCount = 0;
     const runSlot = async (slot: CandidateSlot, slotIdx: number): Promise<void> => {
       if (input.signal?.aborted) {
-        ledger.cancel(slot.lease.lease_id);
+        if (slot.lease) ledger.cancel(slot.lease.lease_id);
         return;
       }
-      // Leases are granted upfront (before spend exists); a worker still
-      // re-checks the circuit breaker so queued slots beyond the parallel wave
-      // do not start after earlier candidates already blew the hard cap.
+      // Recheck the circuit breaker even for slots with upfront leases.
       if (budgetStopped || ledger.tier() === "hard") {
-        ledger.cancel(slot.lease.lease_id);
+        if (slot.lease) ledger.cancel(slot.lease.lease_id);
         log.emit("budget.lease.created", {
           granted: false,
           reason: "budget exhausted (hard cap reached)",
           attempt_id: slot.attemptId,
           harness_id: slot.routed.adapter.id,
-          cancelled_after_grant: true,
+          ...(slot.lease ? { cancelled_after_grant: true } : {}),
         });
         budgetStopped = true;
         return;
@@ -3239,18 +3131,11 @@ export class Orchestrator {
           detail: `budget downgrade — switching to fallback model ${downgradeModel}`,
         });
       }
-      const knobs = routeSpecKnobs(
-        slot.routed,
-        contract,
-        downgradeModel ?? undefined,
-        input.effort,
-      );
-      const effectiveWeb = this.discloseWebUpgrade(
-        log,
-        slot.routed,
-        knobs.webPolicy,
-        slot.attemptId,
-      );
+      let { routed, lease } = slot;
+      const knobsFor = (lane: RoutedAdapter) =>
+        routeSpecKnobs(lane, contract, downgradeModel ?? undefined, input.effort);
+      let knobs = knobsFor(routed);
+      let effectiveWeb = knobs.webPolicy;
       let envelope: WorkspaceEnvelope | undefined;
       // Declared OUTSIDE the try so the catch below can state what the attempt
       // actually ran under, not merely that it stopped — and on which accounts.
@@ -3258,6 +3143,18 @@ export class Orchestrator {
       const tried = new PoolAttemptEvidence(adapter.id, slot.attemptId);
       const retained: { telemetry?: ReturnType<typeof createAttemptTelemetry> } = {};
       try {
+        if (!lease) {
+          if (!downgradeModel || downgradeModel === routed.quotaAdmission.model)
+            routed = await readmit(routed);
+          throwIfCancelled(input.signal);
+          if (budgetStopped || ledger.tier() === "hard") return;
+          lease =
+            reserveSlot(routed, slot.attemptId, slotIdx > 0, downgradeModel ?? undefined) ?? null;
+          if (!lease) return;
+          knobs = knobsFor(routed);
+        }
+        const leaseId = lease.lease_id;
+        effectiveWeb = this.discloseWebUpgrade(log, routed, knobs.webPolicy, slot.attemptId);
         envelope = await kept.envelope(wsm, {
           taskId,
           attemptId: slot.attemptId,
@@ -3272,16 +3169,16 @@ export class Orchestrator {
             !mutatingRun ||
             (input.inPlace === true &&
               requestedSingleCandidate &&
-              slot.routed.implementationTransport !== "git_patch_envelope"),
+              routed.implementationTransport !== "git_patch_envelope"),
           signal: prepSignal(input),
           // A continueFrom envelope already owns its record: never overwrite it.
           seedRawRecords: !input.continuation?.adopt && rawAdoption.seedRawRecords,
         });
-        harnessHome = this.harnessHomeFor(wsm, envelope, slot.routed, input);
+        harnessHome = this.harnessHomeFor(wsm, envelope, routed, input);
         throwIfCancelled(input.signal); // entering the execution path (not proof of a spawn)
         AC.emitHarnessStarted(log, adapter.id, slot.attemptId, knobs);
         const run = await this.runCandidateInEnvelope(
-          slot.routed,
+          routed,
           envelope,
           slot.attemptId,
           slot.label,
@@ -3292,7 +3189,7 @@ export class Orchestrator {
           wsm,
           ledger,
           {
-            lease: slot.lease,
+            lease,
             onDenied: (denial) => {
               budgetStopped = true;
               budgetDenial ??= denial;
@@ -3313,10 +3210,10 @@ export class Orchestrator {
             taskId,
             slot.attemptId,
             adapter.id,
-            slot.routed.supportsInteractive,
+            routed.supportsInteractive,
           ),
           (streamedUsd) => {
-            ledger.updateHold(slot.lease.lease_id, streamedUsd);
+            ledger.updateHold(leaseId, streamedUsd);
             if (ledger.tier() !== "hard") return false;
             budgetStopped = true;
             return true;
@@ -3331,7 +3228,7 @@ export class Orchestrator {
           retained,
         );
         ledger.settle(
-          slot.lease.lease_id,
+          leaseId,
           attemptUsageCostSettlement(
             run.cost,
             run.costEstimated,
@@ -3351,7 +3248,12 @@ export class Orchestrator {
         // fresh session cannot safely resume mutation of the live tree).
         let effectiveRun = run;
         const envInPlace = envelope.worktree_path === envelope.repo_root;
-        if (!run.errored && !input.signal?.aborted && candidateContinuationCount === 0) {
+        if (
+          !run.errored &&
+          !run.telemetry.creditContinuationStopped &&
+          !input.signal?.aborted &&
+          candidateContinuationCount === 0
+        ) {
           const contDecision = decideContinuation({
             contextExhausted: run.telemetry.contextExhausted,
             contextExhaustedCause: run.telemetry.contextExhaustedCause,
@@ -3369,24 +3271,39 @@ export class Orchestrator {
                 priorOutput: run.answerText ?? run.diff ?? "",
               }),
             );
-            // Reserve the continuation lease BEFORE any disclosure: a denied lease
-            // must never emit run.continuation (which claims a continuation
-            // launched) and must not consume the one-shot with no attempt. Grant ->
-            // claim + disclose + run; refusal -> typed run.continuation.denied.
-            const contLease = ledger.reserve({
-              taskId,
-              attemptId: contAttemptId,
-              intent: this.candidateIntent(input),
-              harnessId: adapter.id,
-              cost: processingAttemptCostEvidence(
-                adapter.id,
-                contAttemptId,
-                this.estimateUsdFloor(input.repoRoot),
-                this.routeBillingKnowledge(input, adapter.id, slot.routed),
-                slot.routed.processing,
-              ),
-            });
-            if (contLease.granted) {
+            const denyContinuation = (reason: string) =>
+              log.emit("run.continuation.denied", {
+                from_attempt: run.attemptId,
+                cause: run.telemetry.contextExhaustedCause,
+                reason,
+              });
+            const nextRoute =
+              !downgradeModel && this.canReadmitCreditLane(routed)
+                ? await readmit(routed).catch((error) => {
+                    if (!input.signal?.aborted) denyContinuation(safeErrorMessage(error));
+                    return null;
+                  })
+                : routed;
+            // Another slot may have claimed the one-shot while readiness was read.
+            // Claim synchronously with the grant, never on a route/lease refusal.
+            const contLease =
+              nextRoute && candidateContinuationCount === 0 && !input.signal?.aborted
+                ? ledger.reserve({
+                    taskId,
+                    attemptId: contAttemptId,
+                    intent: this.candidateIntent(input),
+                    harnessId: adapter.id,
+                    cost: processingAttemptCostEvidence(
+                      adapter.id,
+                      contAttemptId,
+                      this.estimateUsdFloor(input.repoRoot),
+                      this.routeBillingKnowledge(input, adapter.id, nextRoute),
+                      nextRoute.processing,
+                      nextRoute.quotaAdmission.credit,
+                    ),
+                  })
+                : null;
+            if (nextRoute && contLease?.granted) {
               candidateContinuationCount += 1; // claim the one-shot only once it launches
               log.emit("run.continuation", {
                 from_attempt: run.attemptId,
@@ -3400,7 +3317,7 @@ export class Orchestrator {
               const contTried = new PoolAttemptEvidence(adapter.id, contAttemptId);
               try {
                 const contRun = await this.runCandidateInEnvelope(
-                  slot.routed,
+                  nextRoute,
                   envelope,
                   contAttemptId,
                   slot.label,
@@ -3432,7 +3349,7 @@ export class Orchestrator {
                     taskId,
                     contAttemptId,
                     adapter.id,
-                    slot.routed.supportsInteractive,
+                    nextRoute.supportsInteractive,
                   ),
                   (streamedUsd) => {
                     ledger.updateHold(contLeaseId, streamedUsd);
@@ -3484,13 +3401,8 @@ export class Orchestrator {
               }
               // Whichever attempt speaks names both attempts' failed tries, in order.
               effectiveRun.poolAttempts = [...(run.poolAttempts ?? []), ...contTried.snapshot()];
-            } else {
-              ledger.cancel(contLease.lease?.lease_id ?? "");
-              log.emit("run.continuation.denied", {
-                from_attempt: run.attemptId,
-                cause: run.telemetry.contextExhaustedCause,
-                reason: contLease.reason ?? contLease.denied ?? "budget lease denied",
-              });
+            } else if (contLease) {
+              denyContinuation(contLease.reason ?? contLease.denied ?? "budget lease denied");
             }
           }
         }
@@ -3500,18 +3412,20 @@ export class Orchestrator {
         reviewEnvelopes.push(envelope);
         envelope = undefined;
       } catch (err) {
-        const stop = { ledger, leaseId: slot.lease.lease_id, log, harnessId: adapter.id };
-        if (AC.releaseStoppedPreparation(err, { ...stop, attemptId: slot.attemptId })) return;
+        if (lease) {
+          const stop = { ledger, leaseId: lease.lease_id, log, harnessId: adapter.id };
+          if (AC.releaseStoppedPreparation(err, { ...stop, attemptId: slot.attemptId })) return;
+        } else if (input.signal?.aborted) return;
         const failureCost = AC.attemptFailureCost(err, "post-stream-error", 0);
         markCandidateFinalizationFailure(retained.telemetry);
-        ledger.settle(slot.lease.lease_id, failureCost.settlement);
+        if (lease) ledger.settle(lease.lease_id, failureCost.settlement);
         const message = safeErrorMessage(err);
         const declared = declaredFailure(err);
         const infraPhase: "workspace" | "harness" =
-          envelope === undefined ? "workspace" : "harness";
+          envelope === undefined && lease !== null ? "workspace" : "harness";
         const applied = appliedAttemptFacts(
           harnessHome,
-          slot.routed.adapterAccess,
+          routed.adapterAccess,
           this.credentials.effectiveProfileId(input, adapter.id),
         );
         log.emit(
@@ -3545,15 +3459,12 @@ export class Orchestrator {
               knobs.webPolicy,
               contract.external_context.web_required,
               effectiveWeb,
-              [
-                slot.routed.browserRequirement,
-                slot.routed.denyRequirement,
-                slot.routed.delegationRequirement,
-              ],
+              [routed.browserRequirement, routed.denyRequirement, routed.delegationRequirement],
               knobs.model,
             ),
           infraPhase,
-          ...(envelope === undefined && delegateFailure.unpreparedWorkspaceRefusal(err, message)),
+          ...(infraPhase === "workspace" &&
+            delegateFailure.unpreparedWorkspaceRefusal(err, message)),
           poolAttempts: tried.snapshot(),
           // Keep a TYPED pre-spawn refusal (spent quota window + its reset)
           // alive past this catch; `message` alone would force the terminal to
@@ -3785,8 +3696,24 @@ export class Orchestrator {
     try {
       await store.writeYamlAsync(join(paths.arbitrationDir, "synthesis.yaml"), synth);
       log.emit("synthesis.started", { synthesize: synth.synthesize, reason: synth.reason });
-      if (synth.synthesize && !budgetStopped) {
-        const synthRouted = adapters[0] as RoutedAdapter;
+      const primary = adapters[0]!;
+      const synthRouted =
+        synth.synthesize && !budgetStopped
+          ? await readmit(
+              primary,
+              adapters.filter((lane) => lane.supportsSynthesize),
+            ).catch((error) => {
+              log.emit("harness.completed", {
+                harness_id: primary.adapter.id,
+                attempt_id: "synth",
+                status: "failed",
+                phase: "harness",
+                error: safeErrorMessage(error),
+              });
+              return null;
+            })
+          : null;
+      if (synthRouted && !input.signal?.aborted) {
         const lease = ledger.reserve({
           taskId,
           attemptId: "synth",
@@ -3798,6 +3725,7 @@ export class Orchestrator {
             this.reservationEstimateUsd(input),
             this.routeBillingKnowledge(input, synthRouted.adapter.id, synthRouted),
             synthRouted.processing,
+            synthRouted.quotaAdmission.credit,
           ),
         });
         if (lease.granted) {
@@ -3814,8 +3742,6 @@ export class Orchestrator {
               candidates: saved.candidates,
             });
             const synthAdapter = synthRouted.adapter;
-            // Disclose against the PER-ROUTE policy (per-harness web defaults
-            // included), exactly like the candidate slots do.
             const synthKnobs = routeSpecKnobs(synthRouted, contract, undefined, input.effort);
             const effectiveWeb = this.discloseWebUpgrade(
               log,
@@ -3895,8 +3821,6 @@ export class Orchestrator {
               await rawAdoption.keep(run.attemptId, envelope.worktree_path);
             reviewEnvelopes.push(envelope);
             envelope = undefined;
-            // D-16 r8: only a WORKING synth is reviewed/adopted (same veto owner
-            // as the race lane); `runs` still records it for telemetry.
             runs.push(run);
             try {
               if (isWorkingCandidate(run)) {
@@ -3943,7 +3867,6 @@ export class Orchestrator {
           } catch (err) {
             const leaseId = lease.lease?.lease_id ?? "";
             const stop = { ledger, leaseId, log, harnessId: synthRouted.adapter.id };
-            // A stopped preparation released its lease; the earlier candidates stand.
             if (!AC.releaseStoppedPreparation(err, { ...stop, attemptId: "synth" })) {
               // Not yet in `runs`: the run goes on, so its tries' accounts stay in the history.
               const recorded = runs.some((run) => run.attemptId === "synth");
@@ -4303,10 +4226,6 @@ export class Orchestrator {
         : (winnerRun?.attemptId ?? null),
     );
 
-    // A needs-decision terminal (review blocked or checks failed) OR a
-    // non-succeeded lifecycle writes a failure record and fires
-    // run.blocked/run.failed; a succeeded, non-needs-decision terminal
-    // (applyable, no_changes, or not-verified) is an honest completion.
     const needsDecisionTerminal = facts.review === "blocked" || facts.checks === "failed";
     const veto = delegateFailure.workStatePublicationRefused(facts, winnerRun);
     const isFailureTerminal = facts.lifecycle !== "succeeded" || needsDecisionTerminal || veto;
@@ -4332,12 +4251,8 @@ export class Orchestrator {
     } else if (veto) {
       record(delegateFailure.workStatePublicationRecord(facts, winnerRun!, pool, keptSources));
     } else if (isFailureTerminal) {
-      // QA-010c: a reviewer-accepted BLOCK/FIX_FIRST (or a failed deterministic
-      // gate) that BLOCKS the run is an operator-decision terminal, not an
-      // internal engine error. Only a genuinely unexpected non-decision terminal
-      // stays `internal`. A review/checks block is `policy` (the acceptance
-      // path), phase `review`, and its remedy names the decision, not "retry
-      // with a different harness".
+      // QA-010c: A review/check block needs an operator decision (review/policy),
+      // not another harness. Only an unexpected non-decision failure is internal.
       record({
         phase: decisionBlock ? "review" : "arbitration",
         category: decisionBlock
@@ -4371,11 +4286,11 @@ export class Orchestrator {
                   ? ["Configure/approve the deterministic test command, then re-run"]
                   : []),
               ]
-            : [
+            : settlementNextActions(facts.reason, [
                 "Open diagnostics",
                 "Inspect candidate artifacts",
                 "Retry with a narrower prompt or different harness pool",
-              ]),
+              ])),
           ...keptSources,
         ],
         ...(decisionBlock ? {} : erroredWinnerFailure(winnerRun, keptSources, facts)),
@@ -4485,20 +4400,16 @@ export class Orchestrator {
     );
   }
 
-  /**
-   * SINGLE funnel for every reviewer-panel invocation: run it inside a per-review
-   * scoped harness HOME (Bible §6) so reviewer scratch state and injected auth
-   * routes do not enter the project or ordinary operator HOME. Native
-   * Codex/Claude routes deliberately keep their vendor-owned host-user stores;
-   * no credential file is copied into the scoped home. Every call site MUST go
-   * through here so the non-native scoping cannot drift. Disposed once the
-   * panel settles (resolve OR reject).
-   */
+  /** All internal panels share scoped HOME and dispose it when the review settles. */
   private reviewScoped(
     input: Parameters<typeof reviewCandidate>[0],
   ): ReturnType<typeof reviewCandidate> {
     return reviewCandidate({
-      ...familyAccount.withReviewerFamilyGate(input, this.deps.quotaSnapshots),
+      ...familyAccount.withReviewerFamilyGate(
+        input,
+        this.deps.quotaSnapshots,
+        (harnessId) => this.credentials.profilePolicy(input.cwd, harnessId).headroom_threshold,
+      ),
       credentialObserverFactory: this.deps.credentialObserverFactory,
       reviewerTimeoutMs: input.reviewerTimeoutMs ?? reviewerTimeoutMs(this.config(input.cwd)),
       transientRetryPolicy:
@@ -4741,6 +4652,13 @@ export class Orchestrator {
     let attempt = 0;
     let converged = false;
     let exhausted = false;
+    let repairRouteRefusal:
+      | {
+          message: string;
+          failure: ReturnType<typeof declaredFailure>;
+          ordinaryHarnesses?: readonly string[];
+        }
+      | undefined;
     let processingBudgetDenial: BudgetDenial | null = null;
     let interrupted: ReturnType<typeof interruptionOf> | null = null; // D-16 r8, #299
 
@@ -4767,9 +4685,36 @@ export class Orchestrator {
     // observed quota cooldown across all harnesses, or genuine no-progress (a stall on the same
     // failure signature after every available harness has tried it).
     const stallThreshold = input.untilClean === true ? 4 : 2;
-    const convergenceQuotaLedger = this.quotaLedgerView(ledger, adapterPool);
+    let convergenceQuotaLedger = quotaLedgerView(ledger, adapterPool);
     const allCooledDown = () =>
       adapterPool.every((a) => convergenceQuotaLedger.cooldownActive(a.adapter.id));
+    const readmitRepair = async () => {
+      try {
+        routed = adapterPool[adapterIdx] = await this.readmitCreditLane(
+          input,
+          routed,
+          ledger,
+          log,
+          adapterPool,
+        );
+        convergenceQuotaLedger = quotaLedgerView(ledger, adapterPool);
+      } catch (error) {
+        if (input.signal?.aborted) return undefined;
+        const failure = declaredFailure(error);
+        if (
+          !(error instanceof HarnessUnavailableError) &&
+          failure.category !== "harness_unavailable"
+        )
+          throw error;
+        return {
+          message: `The next repair was not admitted: ${safeErrorMessage(error)}`,
+          failure,
+          ...(error instanceof CreditLeasePolicyRefusal && {
+            ordinaryHarnesses: error.ordinaryHarnesses,
+          }),
+        };
+      }
+    };
     const attemptTelemetries: TelemetryAttempt[] = [];
     let lastDiffStable = true;
     const observedPaths = new Set<string>();
@@ -4835,6 +4780,7 @@ export class Orchestrator {
             this.reservationEstimateUsd(input),
             this.routeBillingKnowledge(input, adapter.id, routed),
             routed.processing,
+            routed.quotaAdmission.credit,
           ),
         });
         if (!lease.granted) {
@@ -4985,6 +4931,10 @@ export class Orchestrator {
           if (input.delegated === true && harnessHome === undefined) throw err;
         }
         lastRun = run;
+        // An attempt terminated before review cannot inherit its predecessor's verdict.
+        lastFindings = [];
+        lastFinalReviewClean = false;
+        actualReviewVerified = false;
         convergenceRuns.push(run);
         // Fail-closed twin of the candidate lane's gate: this loop terminalizes
         // per attempt, so the proof is spent per attempt.
@@ -5009,7 +4959,8 @@ export class Orchestrator {
         if (
           ledger.terminal() &&
           (delegateFailure.candidateFailureKind(run) === "capture" ||
-            (run.errored && run.telemetry.billingRefused))
+            (run.errored &&
+              (run.telemetry.billingRefused || run.telemetry.creditContinuationStopped)))
         ) {
           exhausted = true;
           break;
@@ -5018,6 +4969,7 @@ export class Orchestrator {
         // repair turn or another harness can choose the level it lacks.
         if (
           endsConvergence(run) ||
+          run.telemetry.creditContinuationStopped ||
           familySelectionRefused(run.declaredFailure, contract.routing_models, routed)
         )
           break;
@@ -5206,29 +5158,39 @@ export class Orchestrator {
           exhausted = true;
           break;
         }
-        if (allCooledDown()) {
-          exhausted = true; // quota exhausted across all harnesses
-          break;
-        }
-        // until_clean honors a user-configured per-harness round cap; an explicit
-        // --attempts cap (max_attempts mode) always wins when set.
+        // An explicit --attempts cap wins over the harness's until-clean cap.
         const roundCap = maxAttempts ?? routed.settings?.maxRounds ?? null;
         if (roundCap !== null && attempt >= roundCap) break;
-        if (readiness.isStalled(sig, stallThreshold)) {
+
+        const stalled = readiness.isStalled(sig, stallThreshold);
+        if (!stalled && this.canReadmitCreditLane(routed))
+          repairRouteRefusal = await readmitRepair();
+        if (input.signal?.aborted) break;
+        if (allCooledDown()) {
+          if (!repairRouteRefusal) exhausted = true;
+          break;
+        }
+        if (repairRouteRefusal || stalled) {
           if (adapterPool.length > 1 && triedSinceProgress.size < adapterPool.length) {
             // Quota-headroom consumer (mid-run, where quota observations EXIST);
             // pick + honest route event owned by runSupport.rotateOnStall.
-            adapterIdx = rotateOnStall(
+            const nextIdx = rotateOnStall(
               adapterPool.map((a) => a.adapter.id),
               adapterIdx,
-              convergenceQuotaLedger,
+              creditPolicyRotation(convergenceQuotaLedger, repairRouteRefusal?.ordinaryHarnesses),
               triedSinceProgress,
               log,
               lastRun?.harnessId ?? null,
             );
+            if (repairRouteRefusal && nextIdx === adapterIdx) break;
+            adapterIdx = nextIdx;
             routed = adapterPool[adapterIdx] as RoutedAdapter;
             if (routed.adapter.id !== adapter.id) replaced = adapter.id;
             adapter = routed.adapter;
+            repairRouteRefusal = this.canReadmitCreditLane(routed)
+              ? await readmitRepair()
+              : undefined;
+            if (repairRouteRefusal || input.signal?.aborted) break;
           } else {
             break; // tried every available harness on this failure and still stuck -> stop
           }
@@ -5240,20 +5202,9 @@ export class Orchestrator {
       if (envelope) await custody.releaseEnvelope(wsm, envelope, log);
     }
 
-    // Base terminal AXES (D8) from the convergence loop outcome. Attempts-cap
-    // exhaustion maps to budget_exhausted (an attempt budget); the give-up
-    // states map to their matching RunReason.
-    //
-    // QA-041 terminal-causality precedence: convergence used to hard-code EVERY
-    // aborted signal to `user_cancelled`, which (a) fabricated an operator action
-    // that never happened when the maxSeconds wall-clock deadline fired, and
-    // (b) discarded an already-proven `stuck_no_progress` terminal. The typed
-    // abort reason (`wall_clock_exceeded` from the deadline controller, carried
-    // on `input.signal.reason` via AbortSignal.any) is now read at the source,
-    // and an established semantic terminal (stuck_no_progress) wins over the
-    // abort so the deadline that only ended a redundant post-proof panel does
-    // not overwrite the actionable no-progress reason. `user_cancelled` is
-    // emitted ONLY for a real control cancel (no typed deadline reason).
+    // Preserve proven no-progress and the actual cancel reason (QA-041).
+    // Denying an unsent repair is separate from exhausting its budget.
+    const routeUnavailable = repairRouteRefusal !== undefined;
     const convAbortReason =
       typeof input.signal?.reason === "string" && input.signal.reason
         ? input.signal.reason
@@ -5268,7 +5219,8 @@ export class Orchestrator {
         interrupted,
         stuckNoProgress,
         aborted: Boolean(input.signal?.aborted),
-        exhausted,
+        exhausted: exhausted || (routeUnavailable && ledger.terminal() !== null),
+        routeUnavailable,
       },
       convCancelFacts,
     );
@@ -5289,14 +5241,11 @@ export class Orchestrator {
       );
       decision = arb.decision;
       await store.writeYamlAsync(join(paths.arbitrationDir, "decision.yaml"), decision);
-      // A converged run adopts the arbitration axes (checks/review); an
-      // otherwise not-converged loop that nonetheless produced an applyable
-      // decision adopts it too.
-      if (converged) {
-        facts = decision.facts;
-      } else if (facts.reason === "not_converged" && decision.facts.lifecycle === "succeeded") {
-        facts = decision.facts;
-      }
+      // Later stops keep their process cause beside the retained candidate's facts.
+      facts =
+        converged || (facts.reason === "not_converged" && decision.facts.lifecycle === "succeeded")
+          ? decision.facts
+          : terminalOutcomeFacts(decision.facts, facts.lifecycle, facts.reason);
     }
     // Captured files decide noChanges; an incomplete capture leaves it unknown.
     if (lastRun?.files || lastRun?.captureRefusal)
@@ -5308,13 +5257,8 @@ export class Orchestrator {
       };
     // A budget terminal turns a succeeded lifecycle into a failed one (D8).
     const convBudgetTerminal = ledger.terminal();
-    if (facts.lifecycle === "succeeded" && convBudgetTerminal) {
-      facts = makeOutcomeFacts("failed", {
-        reason: convBudgetTerminal,
-        noChanges: facts.noChanges,
-        review_requested: contract.review_requested,
-      });
-    }
+    if (facts.lifecycle === "succeeded" && convBudgetTerminal)
+      facts = terminalOutcomeFacts(facts, "failed", convBudgetTerminal);
     // The shared classifier owns a budget terminal's cause and remedy: a
     // processing re-admission denial, or the ledger's settled terminal once it
     // stopped the loop over an incomplete capture (the capture facts and
@@ -5322,7 +5266,10 @@ export class Orchestrator {
     const convBudgetMapping =
       processingBudgetDenial ||
       (convBudgetTerminal &&
-        (lastRun?.captureRefusal || lastRun?.telemetry.billingRefused) &&
+        (routeUnavailable ||
+          lastRun?.captureRefusal ||
+          lastRun?.telemetry.billingRefused ||
+          lastRun?.telemetry.creditContinuationStopped) &&
         isBudgetTerminal(facts.reason))
         ? classifyBudgetFailure({ denial: processingBudgetDenial, terminal: convBudgetTerminal })
         : null;
@@ -5333,11 +5280,6 @@ export class Orchestrator {
       facts.reason !== convBudgetMapping.reason
     )
       facts = { ...facts, reason: convBudgetMapping.reason };
-    // A reviewer escalation to a human forces the REVIEW axis to blocked.
-    const needsHuman = lastFindings.some((f) => f.severity === "NEEDS_HUMAN" && isBlocking(f));
-    if (needsHuman && facts.lifecycle === "succeeded" && facts.review !== "blocked") {
-      facts = { ...facts, review: "blocked", reason: facts.reason ?? "review_blocked" };
-    }
     // FinalVerifier (INV-115) applies to EVERY applyable envelope-mode patch,
     // not only race winners: a convergence run's delivered patch must also
     // survive a fresh tree at its own base + the deterministic gates there.
@@ -5362,10 +5304,12 @@ export class Orchestrator {
       const publication = { store, paths, taskId, facts, log };
       facts = await publishRunDirectoryCandidate(lastRun, publication);
     }
-    const convNeedsDecision = facts.review === "blocked" || facts.checks === "failed";
+    const convNeedsDecision = needsDecision(facts, false);
     // Every attempt's failed tries by the actual outcome; a block is not an account failure.
     const convPool = terminalPoolAttempts(facts, convergenceRuns);
-    const convCause = convergenceCause(lastRun, facts, Boolean(convBudgetMapping));
+    const convRefusal = facts.reason === "harness_failed" ? repairRouteRefusal : undefined;
+    const convCause =
+      convRefusal?.message ?? convergenceCause(lastRun, facts, Boolean(convBudgetMapping));
     if (decision) {
       // Shared honesty owner (same as the race path): a needs-decision terminal
       // overrides the persisted decision; final_verify is recorded either way.
@@ -5374,7 +5318,10 @@ export class Orchestrator {
         ...(convNeedsDecision
           ? blockedDecisionOverride(decision.evidence_facts, facts, convFinalVerify)
           : { facts }),
-        ...(lastRun?.files && lastRun.captureRefusal && { apply_recommendation: "inspect" }),
+        ...((facts.lifecycle !== "succeeded" || (lastRun?.files && lastRun.captureRefusal)) && {
+          apply_recommendation: "inspect",
+          verification_basis: "none",
+        }),
         final_verify: convFinalVerify,
       };
       await store.writeYamlAsync(join(paths.arbitrationDir, "decision.yaml"), decision);
@@ -5484,40 +5431,17 @@ export class Orchestrator {
       const files = Boolean(lastRun?.files);
       record(delegateFailure.verificationFailureRecord(convFinalVerify, files, convPool));
     } else if (convIsFailureTerminal) {
-      // A5 last-result lift: the LAST attempt's typed mid-attempt refusal
-      // survives onto the terminal; budget/cancel/needs-decision outrank it.
-      const convDeclared =
-        !convNeedsDecision && facts.lifecycle === "failed" && !isBudgetTerminal(facts.reason)
-          ? lastRun?.declaredFailure
-          : undefined;
-      const inspect = secretDiff.captureInspectionActions(lastRun?.captureRefusal);
-      const guidance = convergenceFailureGuidance(
-        lastRun,
-        facts,
-        convNeedsDecision,
-        Boolean(convBudgetMapping),
-      );
       record({
-        phase: convNeedsDecision ? "review" : "convergence",
-        category: isBudgetTerminal(facts.reason)
-          ? "budget"
-          : facts.lifecycle === "cancelled"
-            ? "cancelled"
-            : convNeedsDecision
-              ? "policy"
-              : (convDeclared?.category ?? (guidance.billing ? "harness_error" : "internal")),
-        code: convBudgetMapping?.code ?? cancelledMedia?.kind ?? convDeclared?.code ?? null,
-        resetsAt: convDeclared?.resetsAt ?? null,
-        requestRefusal: cancelledMedia ?? convDeclared?.requestRefusal,
-        quotaRefusal: convDeclared?.quotaRefusal,
-        rawContextShortfall: convDeclared?.rawContextShortfall,
-        ...convergenceAuthor(lastRun, facts, convNeedsDecision, convCause, convDeclared),
-        vendorFailure: convCause ? lastRun?.telemetry.vendorFailure : null,
-        runDir: paths.root,
-        nextActions: [...guidance.nextActions, ...inspect],
-        ...(convBudgetMapping
-          ? budgetFailureRecord(convBudgetMapping, { runDir: paths.root, followUps: inspect })
-          : {}),
+        ...convergenceFailureDetails({
+          lastRun,
+          facts,
+          decisionBlock: convNeedsDecision,
+          cause: convCause,
+          admissionRefusal: convRefusal?.failure,
+          cancelledMedia,
+          budget: convBudgetMapping,
+          runDir: paths.root,
+        }),
         safeMessage: withPoolAttempts(
           convBudgetMapping?.safeMessage ??
             (convNeedsDecision
@@ -5839,8 +5763,9 @@ export class Orchestrator {
       };
     }
 
-    // Council strategy (INV-031): N members draft in parallel, the primary
-    // merges them into ONE plan + one question set. It owns roHome disposal.
+    const readmit = (routed: RoutedAdapter, alternatives: RoutedAdapter[]) =>
+      this.readmitCreditLane(input, routed, ledger, log, alternatives, roHome);
+    // Council owns parallel drafts, synthesis and roHome disposal (INV-031).
     if (input.council) {
       return runCouncilPlan(this.planRunDeps(), {
         input,
@@ -5853,6 +5778,7 @@ export class Orchestrator {
         ledger,
         adapters,
         roHome,
+        readmit,
         contextSection,
         laneRun,
         estimateUsdFloor: this.estimateUsdFloor(input.repoRoot),
@@ -5880,6 +5806,9 @@ export class Orchestrator {
           paths,
           ledger,
           routed,
+          ...(idx > 0 && this.canReadmitCreditLane(routed)
+            ? { readmit: () => readmit(routed, adapters.slice(idx + 1)) }
+            : {}),
           attemptId,
           laneRun,
           fallbackHome: roHome.env,
@@ -5910,7 +5839,12 @@ export class Orchestrator {
           if (outcome.telemetry?.effortResolution?.resolution === "rejected") break;
           if (familySelectionRefused(outcome.declaredFailure, contract.routing_models, routed))
             break;
-          if (outcome.telemetry?.turnLimitReached || outcome.telemetry?.billingRefused) break;
+          if (
+            outcome.telemetry?.turnLimitReached ||
+            outcome.telemetry?.billingRefused ||
+            outcome.telemetry?.creditContinuationStopped
+          )
+            break;
           const next = adapters[idx + 1];
           if (next && !input.signal?.aborted) {
             fallbackFrom = outcome.harnessId;
@@ -6047,24 +5981,56 @@ export class Orchestrator {
     });
   }
 
-  /** Bind the few orchestrator methods planRun.ts needs (the rest of its
-   * collaborators are module-level imports). Kept as a factory so each call
-   * gets correctly-bound `this` without leaking the whole orchestrator. */
+  private canReadmitCreditLane(routed: RoutedAdapter): boolean {
+    return canReadmitCreditLane(routed, this.deps.accountCreditHarnesses);
+  }
+
+  private nativeCreditPolicy(
+    input: RunInput,
+    ledger: BudgetLedger,
+    alternatives: readonly RoutedAdapter[],
+  ) {
+    return {
+      input,
+      ledger,
+      alternatives,
+      credentials: this.credentials,
+      readConfig: () => this.config(input.repoRoot).global,
+      unusable: () => this.deps.credentialUnusable?.() ?? [],
+      migrationGate: this.deps.accountsMigrationGate,
+    };
+  }
+
+  private async readmitCreditLane(
+    input: RunInput,
+    routed: RoutedAdapter,
+    ledger: BudgetLedger,
+    log: EventLog,
+    alternatives: readonly RoutedAdapter[],
+    context?: ResolvedRouteContext,
+  ): Promise<RoutedAdapter> {
+    if (!this.canReadmitCreditLane(routed)) return routed;
+    const config = this.config(input.repoRoot).global;
+    const id = routed.adapter.id;
+    return readmitNamedNativeLane({
+      creditPolicy: this.nativeCreditPolicy(input, ledger, alternatives),
+      routed,
+      log,
+      paidBudget: effectivePaidBudget(input, this.deps, config),
+      snapshots: () => this.quotaSnapshotPreflight(),
+      cwd: context?.cwd ?? this.execRootOf(input),
+      envForProfile:
+        context &&
+        ((profile) =>
+          (context.envForHarness && this.laneHomeEnvFor(input, id, profile?.profile_id ?? null)) ??
+          context.env),
+    });
+  }
+
   private planRunDeps(): PlanRunDeps {
     return {
       runPlannerAttempt: (a) => this.runPlannerAttempt(a),
-      writeRunTelemetry: (store, paths, contract, runId, taskId, mode, attempts, finalAttemptId) =>
-        this.writeRunTelemetry(
-          store,
-          paths,
-          contract,
-          runId,
-          taskId,
-          mode,
-          attempts,
-          finalAttemptId,
-        ),
-      execRootOf: (input) => this.execRootOf(input),
+      writeRunTelemetry: this.writeRunTelemetry.bind(this),
       planPrompt,
       maxCouncilMembers:
         this.deps.runtimeConcurrencyCaps?.max_council_members ?? MAX_COUNCIL_MEMBERS_DEFAULT,
@@ -6112,8 +6078,9 @@ export class Orchestrator {
   }
 
   private quotaSnapshotPreflight(): QuotaSnapshot[] {
-    return [...(this.deps.quotaSnapshots?.() ?? [])].map((snapshot) =>
-      QuotaSnapshotSchema.parse(snapshot),
+    // The denial is admission evidence, not a measurement for the budget journal.
+    return (this.deps.quotaSnapshots?.() ?? []).map(
+      ({ includedUsageDenied: _denied, ...measured }) => QuotaSnapshotSchema.parse(measured),
     );
   }
 
@@ -6151,13 +6118,6 @@ export class Orchestrator {
         : "unknown";
   }
 
-  /**
-   * #27 / D-6: build the engine-side deps closure for the deep-scan bounded
-   * synthesis reducer (packages/orchestrator/src/deepScanReducer.ts owns the
-   * spawn/stream/settle machinery). The closure keeps the private
-   * route/session/knob machinery HERE and hands the module only finished public
-   * types (a `HarnessRunSpec`, cost evidence, a disposable home).
-   */
   private deepScanReducerDeps(
     input: RunInput,
     contract: ActiveTaskContract,
@@ -6165,21 +6125,21 @@ export class Orchestrator {
     paths: RunPaths,
   ): DeepScanReducerDeps {
     return {
+      readmit: (routed, ledger, alternatives) =>
+        this.readmitCreditLane(input, routed, ledger, log, alternatives),
       newReadOnlyHome: () =>
         scopedRouteContext(
           resolveReadOnlyRouteContext(this.execRootOf(input)),
           input.runScopeMarker,
         ),
       costEvidence: (harnessId, attemptId, routed) =>
-        // The reducer admits under a finite estimate floor (mirror of the n>1
-        // scout reserve) so a subscription route is not refused for lacking a
-        // cash quote.
         processingAttemptCostEvidence(
           harnessId,
           attemptId,
           this.estimateUsdFloor(input.repoRoot),
           this.routeBillingKnowledge(input, harnessId, routed),
           routed?.processing,
+          routed?.quotaAdmission.credit,
         ),
       buildSpec: async (routed, homeEnv, prompt, attemptId) => {
         const knobs = routeSpecKnobs(routed, contract, undefined, input.effort);
@@ -6359,44 +6319,18 @@ export class Orchestrator {
     // Grant resume to the first slot of each harness only; the rest run fresh.
     const resumeGranted = new Set<string>();
 
-    // QA-019 disclosure: a scout the budget gate refused before spawn is
-    // recorded as a failed attempt with a placeholder telemetry and a
-    // budget_denied marker. It enters the denominator (honest 1/2), omissions,
-    // and telemetry.yaml, and the marker lets the all-denied terminal still
-    // route through the QA-050 budget classifier (never harness_error).
-    const recordBudgetDeniedScout = (
-      harnessId: string,
-      attemptId: string,
-      reason: string,
-    ): void => {
-      const telemetry = createAttemptTelemetry(
-        contract.external_context.policy,
-        contract.external_context.web_required,
-        contract.external_context.effective_mode,
-      );
-      const error = `budget denied before spawn: ${reason}`;
-      setAttemptOutcome(telemetry, {
-        deliverablePresent: false,
-        gatesPassed: null,
-        harnessErrored: false,
-        webRequiredUnsatisfied: false,
-      });
-      attempts.push({
-        attemptId,
-        harnessId,
-        status: "failed",
-        report: "",
-        error,
-        telemetry,
-        budgetDenied: true,
-      });
+    const recordNoSend = async (row: ReadonlyAttempt) => {
+      attempts.push(row);
+      const { attemptId, harnessId, telemetry } = row;
       attemptTelemetries.push({ attemptId, harnessId, telemetry });
-      if (opts.deepScan) {
-        store.writeText(
-          join(paths.findingsDir, `${attemptId}-budget-denied.md`),
-          `# Explorer ${attemptId} not started\n\n${error}\n`,
+      if (opts.deepScan)
+        await store.writeTextAsync(
+          join(
+            paths.findingsDir,
+            `${attemptId}-${row.budgetDenied ? "budget-denied" : "error"}.md`,
+          ),
+          `# Explorer ${attemptId} ${row.budgetDenied ? "not started" : "failed"}\n\n${row.error}\n`,
         );
-      }
     };
 
     const runReadonlyAttempt = async (
@@ -6412,10 +6346,26 @@ export class Orchestrator {
       // the disclosure never precedes (or outlives) a denied lease. The result
       // carries the denial reason so a refusal discloses run.continuation.denied.
       onLaunch?: () => void,
-    ): Promise<{ status: "launched" } | { status: "budget_denied"; reason: string }> => {
+    ): Promise<
+      { status: "launched" } | { status: "budget_denied" | "not_admitted"; reason: string }
+    > => {
       const adapter = routed.adapter;
       const suffix = continuationPointer ? "-cont" : modelOverride ? "-fb" : "";
       const attemptId = `a${String(idx + 1).padStart(2, "0")}${suffix}`;
+      const ids = { attemptId, harnessId: adapter.id };
+      const later = opts.deepScan
+        ? idx >= parallelCandidateLimit(this.deps.runtimeConcurrencyCaps)
+        : idx > 0 || Boolean(onLaunch);
+      if (later && modelOverride === undefined && this.canReadmitCreditLane(routed)) {
+        try {
+          const alternatives = opts.deepScan ? adapters : adapters.slice(idx + 1);
+          routed = await this.readmitCreditLane(input, routed, ledger, log, alternatives, roHome);
+        } catch (cause) {
+          const failed = readonlyAttemptNotSent(contract, ids, { cause });
+          if (!input.signal?.aborted) await recordNoSend(failed);
+          return { status: "not_admitted", reason: failed.error };
+        }
+      }
       const budgetSignalState = { quotaPressureDisclosed: false };
       const lease = ledger.reserve({
         taskId,
@@ -6432,6 +6382,7 @@ export class Orchestrator {
           this.reservationEstimateUsd(input, opts.deepScan && idx > 0),
           this.routeBillingKnowledge(input, adapter.id, routed),
           routed.processing,
+          modelOverride === undefined ? routed.quotaAdmission.credit : undefined,
         ),
       });
       if (!lease.granted) {
@@ -6457,19 +6408,24 @@ export class Orchestrator {
         // sequential ask/audit path has no denominator — a denial there stays a
         // pure budget stop (no phantom failed attempt), preserving its terminal.
         if (opts.deepScan) {
-          recordBudgetDeniedScout(adapter.id, attemptId, lease.reason ?? "budget lease denied");
+          await recordNoSend(
+            readonlyAttemptNotSent(contract, ids, {
+              budget: lease.reason ?? "budget lease denied",
+            }),
+          );
         }
         return { status: "budget_denied", reason: lease.reason ?? "budget lease denied" };
       }
+      const onProcessingDenied = (denial: BudgetDenial) => {
+        budgetStopped = true;
+        budgetDenial ??= denial;
+      };
       const processingAdmission = processingAdmissionForLease(
         ledger,
         lease.lease!,
         adapter.id,
         attemptId,
-        (denial) => {
-          budgetStopped = true;
-          budgetDenial ??= denial;
-        },
+        onProcessingDenied,
       );
       // As with planners, the granted lease owns profile/continuity/spec
       // preparation. Contain a pre-stream rejection as this attempt's failure;
@@ -6596,7 +6552,6 @@ export class Orchestrator {
         (error: unknown) => ({ ok: false as const, error }),
       );
       if (!preparation.ok) {
-        const message = `read-only attempt setup failed: ${safeErrorMessage(preparation.error)}`;
         AC.settleGrantedAttemptLease({
           ledger,
           leaseId: lease.lease!.lease_id,
@@ -6606,38 +6561,7 @@ export class Orchestrator {
           costEstimated: false,
           preStreamFailureSource: "readonly-pre-stream",
         });
-        const telemetry = createAttemptTelemetry(
-          contract.external_context.policy,
-          contract.external_context.web_required,
-          contract.external_context.effective_mode,
-        );
-        setAttemptOutcome(telemetry, {
-          deliverablePresent: false,
-          gatesPassed: null,
-          harnessErrored: true,
-          webRequiredUnsatisfied: false,
-        });
-        const preDeclared = declaredFailure(preparation.error);
-        attempts.push({
-          attemptId,
-          harnessId: adapter.id,
-          status: "failed",
-          report: "",
-          error: message,
-          telemetry,
-          ...(preparation.error instanceof AskReadinessRefusal
-            ? { askRefusalReason: preparation.error.fallbackReason }
-            : {}),
-          // A typed pre-spawn refusal, a provider refusal with no code of its own included (#558).
-          ...(declaredFailureSpeaks(preDeclared) ? { declaredFailure: preDeclared } : {}),
-        });
-        attemptTelemetries.push({ attemptId, harnessId: adapter.id, telemetry });
-        if (opts.deepScan) {
-          await store.writeTextAsync(
-            join(paths.findingsDir, `${attemptId}-error.md`),
-            `# Explorer ${attemptId} failed\n\n${message}\n`,
-          );
-        }
+        await recordNoSend(readonlyAttemptNotSent(contract, ids, { cause: preparation.error }));
         return { status: "launched" };
       }
       const {
@@ -6656,7 +6580,7 @@ export class Orchestrator {
         lease.lease!,
         adapter.id,
         attemptId,
-        undefined,
+        onProcessingDenied,
         processingAdmission,
       );
       const retryPolicy = transientRetryPolicy(this.config(input.repoRoot));
@@ -6727,6 +6651,7 @@ export class Orchestrator {
               runModelGovernedRoute(routed, runSpec, {
                 fallbackFrom: knobs.fallbackFrom,
                 onHandoff: modelHandoff(telemetry),
+                telemetry,
               }),
               {
                 timeoutMs: harnessInactivityTimeoutMs(this.config(input.repoRoot)),
@@ -7068,7 +6993,7 @@ export class Orchestrator {
                   });
                 },
               );
-              if (outcome.status === "budget_denied") {
+              if (outcome.status !== "launched" && !input.signal?.aborted) {
                 log.emit("run.continuation.denied", {
                   from_attempt: exhausted.attemptId,
                   cause: last.telemetry.contextExhaustedCause,
@@ -7090,7 +7015,8 @@ export class Orchestrator {
           if (askRefusalReason && (input.harnesses?.length || contract.strict_model)) break;
           if (
             last?.telemetry.effortResolution?.resolution === "rejected" ||
-            last?.telemetry.billingRefused
+            last?.telemetry.billingRefused ||
+            last?.telemetry.creditContinuationStopped
           )
             break;
           // fallback_model: one same-harness retry on FAILURE (not blocks or max-turns, #299).
@@ -7137,7 +7063,7 @@ export class Orchestrator {
           }
           if (finishFailed) break;
           if (!last) continue; // budget-denied slot
-          if (last.telemetry.billingRefused) break; // including a refusal from the fallback model
+          if (last.telemetry.billingRefused || last.telemetry.creditContinuationStopped) break;
           if (last.status === "success") {
             if (fallbackReason) {
               log.emit("route.fallback.completed", {
@@ -7392,7 +7318,10 @@ export class Orchestrator {
         nextActions:
           terminalFacts.reason === "context_capacity_exhausted"
             ? ["Inspect the partial report", "Re-run with a narrower scope"]
-            : ["Inspect the report artifacts", "Adjust the budget and retry"],
+            : settlementNextActions(terminalFacts.reason, [
+                "Inspect the report artifacts",
+                "Adjust the budget and retry",
+              ]),
       });
       log.emit("run.failed", {
         lifecycle: terminalFacts.lifecycle,

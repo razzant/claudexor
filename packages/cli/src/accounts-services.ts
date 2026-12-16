@@ -118,7 +118,7 @@ export function createCredentialProfilesService(
     const probed = rows.map(({ later: _later, ...row }) => row);
     // Cards keep display freshness; next_up judges each window like run admission (#457).
     const quota = quotaRegistry().read();
-    const admission = quotaRegistry().readAdmission();
+    const admission = quotaRegistry().readAdmission().snapshots;
     const unusable = accounts.unusable.live();
     const evidence = { ...quota, honored: accounts.unusable.honored() };
     const out = withAccountEvidence(probed, evidence, unusable);
@@ -127,7 +127,7 @@ export function createCredentialProfilesService(
       // Unified account model: the legacy carrier stays PRESENT and empty for
       // strict old clients; routing facts ride accountPools.
       harnessAccounts: [],
-      accountPools: await accountPoolsProjection(NO_PROJECT_ROOT, accounts, admission.snapshots, {
+      accountPools: await accountPoolsProjection(NO_PROJECT_ROOT, accounts, admission, {
         profiles: out,
         statuses,
         quota: unrevoked(evidence),
@@ -151,6 +151,7 @@ export function createCredentialProfilesService(
       // #793: a vendor refusal the card each row read took after that read settled.
       const probed = settled.map(({ later, ...row }) => ({ ...row, ...later?.() }));
       const rawQuota = fencedQuota.response;
+      const quotaScope = { admission: fencedQuota.admission.snapshots };
       const unusable = accounts.unusable.live();
       const evidence = { ...rawQuota, honored: accounts.unusable.honored() };
       const out = withAccountEvidence(probed, evidence, unusable);
@@ -178,10 +179,10 @@ export function createCredentialProfilesService(
                 quotaRegistry(),
                 rawQuota,
                 fencedQuota.resources,
-                {},
+                quotaScope,
                 input.includeApiKeys === true,
               )
-            : legacyQuotaResponse(quotaRegistry(), rawQuota, fencedQuota.resources),
+            : legacyQuotaResponse(quotaRegistry(), rawQuota, fencedQuota.resources, quotaScope),
         quotaEventCursor: fencedQuota.quotaEventCursor,
       };
     }

@@ -3,6 +3,7 @@ import type {
   CostEvidence,
   ProcessingCostBasis,
   BillingKnowledge,
+  CreditAdmission,
   CredentialRoute,
   EffortHint,
   Intent,
@@ -45,6 +46,8 @@ export function billingKnowledgeForAuthRoute(evidence: RouteAuthEvidence): Billi
 
 export interface RouterCandidate {
   costEvidence?: CostEvidence;
+  /** Only a selected native text account with authoritative spent-window coverage. */
+  accountCredit?: CreditAdmission;
   harnessId: string;
   available: boolean;
   /** Known model id, null for an intentional vendor-native default, or omitted
@@ -76,6 +79,8 @@ export interface RouteContext {
   intent: Intent;
   qualityTiers: QualityTierSet;
   ledger: BudgetLedger;
+  /** Explicitly ordered lane: its opted-in native fallback may precede another model. */
+  primaryHarness?: string | null;
   /**
    * The instant EVERY clock-dependent axis is evaluated at (cooldown expiry and
    * quota pace slack). Optional: each entry point pins one `Date.now()` for the
@@ -105,6 +110,7 @@ function tierIndex(candidate: RouterCandidate, ctx: RouteContext): number | null
 /** Effective billing knowledge: the typed auth route is authoritative when
  * present (QA-034), else the explicitly supplied value, else unknown. */
 function effectiveBilling(candidate: RouterCandidate): BillingKnowledge {
+  if (candidate.accountCredit) return "metered";
   if (candidate.costEvidence) return candidate.costEvidence.billing;
   if (candidate.authRoute) return billingKnowledgeForAuthRoute(candidate.authRoute);
   return candidate.billingKnowledge ?? "unknown";
@@ -141,7 +147,24 @@ function quotaModelOf(candidate: RouterCandidate): string | null | undefined {
   return candidate.quotaModel !== undefined ? candidate.quotaModel : candidate.model;
 }
 
-function eligible(candidates: RouterCandidate[], ctx: RouteContext): RouterCandidate[] {
+/** An explicitly ordered native-credit lane can precede another model. */
+export function allowsPaidRoute(
+  candidate: Pick<RouterCandidate, "accountCredit" | "harnessId">,
+  ctx: Pick<RouteContext, "paidFallback" | "primaryHarness">,
+  hasOrdinaryAlternative: boolean,
+): boolean {
+  return (
+    ctx.paidFallback === "allowed_within_cap" ||
+    (ctx.paidFallback === "when_unavailable" &&
+      (!hasOrdinaryAlternative ||
+        Boolean(candidate.accountCredit && candidate.harnessId === ctx.primaryHarness)))
+  );
+}
+
+export function eligibleHarnesses(
+  candidates: RouterCandidate[],
+  ctx: Pick<RouteContext, "ledger" | "now" | "paidFallback" | "primaryHarness">,
+): RouterCandidate[] {
   const ready = candidates.filter(
     (candidate) =>
       candidate.available &&
@@ -151,12 +174,13 @@ function eligible(candidates: RouterCandidate[], ctx: RouteContext): RouterCandi
         candidate.credentialSubjectId,
         ctx.now,
         quotaModelOf(candidate),
+        candidate.accountCredit,
       ),
   );
-  const free = ready.filter((candidate) => !isIncrementalPaid(candidate));
-  if (ctx.paidFallback === "never") return free;
-  if (ctx.paidFallback === "when_unavailable" && free.length > 0) return free;
-  return ready;
+  const hasOrdinary = ready.some((candidate) => !isIncrementalPaid(candidate));
+  return ready.filter(
+    (candidate) => !isIncrementalPaid(candidate) || allowsPaidRoute(candidate, ctx, hasOrdinary),
+  );
 }
 
 /** User-declared tier index the comparators order by (missing => MAX). Shared
@@ -225,7 +249,7 @@ export function rankHarnesses(
   context: RouteContext,
 ): RouterCandidate[] {
   const ctx = pinInstant(context);
-  const routes = eligible(candidates, ctx);
+  const routes = eligibleHarnesses(candidates, ctx);
   if (ctx.goal === "quality" && routes.every((candidate) => tierIndex(candidate, ctx) === null)) {
     throw new RoutingPreflightError(
       `quality routing requires a comparable user-declared tier for intent '${ctx.intent}'`,

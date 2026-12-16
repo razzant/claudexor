@@ -187,10 +187,11 @@ public struct RunDetail: Codable, Sendable, Equatable {
     public let planQuestions: [PlanQuestion]
     /// Council plan-strategy projection (D31); null for non-council runs.
     public let council: CouncilInfo?
+    public let attemptExecution: [RunAttemptCreditEvidence]?
 
     enum CodingKeys: String, CodingKey {
         case summary, children, lastSeq, artifacts, primaryOutput, timeline, budget, finalSummary, decision, workProduct, reviewFindings, pendingInteractions, failure, candidates, planProgress, operatorDecision
-        case outcomeBanner, applyEligibility, planReadiness, planQuestions, council
+        case outcomeBanner, applyEligibility, planReadiness, planQuestions, council, attemptExecution
     }
 
     private struct OperatorDecisionDto: Codable { let action: String? }
@@ -218,6 +219,7 @@ public struct RunDetail: Codable, Sendable, Equatable {
         planReadiness = try c.decodeIfPresent(PlanReadiness.self, forKey: .planReadiness)
         planQuestions = try c.decodeIfPresent([PlanQuestion].self, forKey: .planQuestions) ?? []
         council = try c.decodeIfPresent(CouncilInfo.self, forKey: .council)
+        attemptExecution = try c.decodeIfPresent([RunAttemptCreditEvidence].self, forKey: .attemptExecution)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -243,5 +245,6 @@ public struct RunDetail: Codable, Sendable, Equatable {
         try c.encodeIfPresent(planReadiness, forKey: .planReadiness)
         try c.encode(planQuestions, forKey: .planQuestions)
         try c.encodeIfPresent(council, forKey: .council)
+        try c.encodeIfPresent(attemptExecution, forKey: .attemptExecution)
     }
 }

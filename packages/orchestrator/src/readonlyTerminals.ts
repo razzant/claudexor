@@ -2,16 +2,26 @@ import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { BudgetLedger } from "@claudexor/budget";
 import type { EventLog } from "@claudexor/event-log";
-import { makeOutcomeFacts, type ModeKind, type FallbackReason } from "@claudexor/schema";
+import {
+  makeOutcomeFacts,
+  type ModeKind,
+  type FallbackReason,
+  type ActiveTaskContract,
+} from "@claudexor/schema";
 import type { OrchestratorResult } from "./orchestrator.js";
-import type { AttemptTelemetry } from "./attemptTelemetry.js";
+import {
+  createAttemptTelemetry,
+  setAttemptOutcome,
+  type AttemptTelemetry,
+} from "./attemptTelemetry.js";
+import { AskReadinessRefusal } from "./account-admission-refusal.js";
 import {
   attemptInterruption,
   readOnlyNoSuccessTerminal,
   type AttemptInterruption,
 } from "./attemptFinalize.js";
 import { budgetFailureRecord, classifyBudgetFailure, type BudgetDenial } from "./budgetFailure.js";
-import { unanimousDeclaredFailure } from "./candidateEvidence.js";
+import { declaredFailureSpeaks, unanimousDeclaredFailure } from "./candidateEvidence.js";
 import {
   carryingAttempts,
   resumableTerminal,
@@ -24,7 +34,8 @@ import {
   withVendorCause,
 } from "./harnessFailure.js";
 import { poolFailure } from "./pool-attempt-evidence.js";
-import { writeFailure, type declaredFailure } from "./runTerminalResults.js";
+import { writeFailure, declaredFailure } from "./runTerminalResults.js";
+import { safeErrorMessage } from "./runSupport.js";
 
 /** One read-only (Ask/Plan chain or deep-scan scout) attempt as its terminals see it. */
 export interface ReadonlyAttempt extends ContinuityTerminalFacts {
@@ -44,6 +55,41 @@ export interface ReadonlyAttempt extends ContinuityTerminalFacts {
   /** A5: the typed refusal (exhausted credential pool / spent window) this
    * attempt died on, so the chain terminal can speak it machine-readably. */
   declaredFailure?: ReturnType<typeof declaredFailure>;
+}
+
+/** Keep a refused scout in the denominator without inventing an adapter entry. */
+export function readonlyAttemptNotSent(
+  contract: ActiveTaskContract,
+  ids: { attemptId: string; harnessId: string },
+  refusal: { budget: string } | { cause: unknown },
+): ReadonlyAttempt & { error: string } {
+  const telemetry = createAttemptTelemetry(
+    contract.external_context.policy,
+    contract.external_context.web_required,
+    contract.external_context.effective_mode,
+  );
+  const budgetDenied = "budget" in refusal;
+  setAttemptOutcome(telemetry, {
+    deliverablePresent: false,
+    gatesPassed: null,
+    harnessErrored: !budgetDenied,
+    webRequiredUnsatisfied: false,
+  });
+  const declared = budgetDenied ? undefined : declaredFailure(refusal.cause);
+  return {
+    ...ids,
+    status: "failed",
+    report: "",
+    error: budgetDenied
+      ? `budget denied before spawn: ${refusal.budget}`
+      : `read-only attempt setup failed: ${safeErrorMessage(refusal.cause)}`,
+    telemetry,
+    ...(budgetDenied ? { budgetDenied: true } : {}),
+    ...(!budgetDenied && refusal.cause instanceof AskReadinessRefusal
+      ? { askRefusalReason: refusal.cause.fallbackReason }
+      : {}),
+    ...(declared && declaredFailureSpeaks(declared) ? { declaredFailure: declared } : {}),
+  };
 }
 
 interface ReadonlyTerminalContext {

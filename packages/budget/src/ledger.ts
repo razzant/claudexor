@@ -1,3 +1,4 @@
+import { liveCooldownActive, quotaCooldownActive } from "./ledger-cooldown.js";
 import { UNKNOWN_COST } from "./cost-evidence.js";
 export { routeCostEvidence, attemptCostEvidence } from "./cost-evidence.js";
 export type { CashCertainty, CashSettledCallback } from "./shared-financial-state.js";
@@ -453,55 +454,29 @@ export class BudgetLedger {
     credentialSubjectId?: string | null,
     now: number = Date.now(),
     model?: string | null,
+    credit?: import("@claudexor/schema").CreditAdmission,
   ): boolean {
-    // Live observations are subject- AND route-scoped like snapshots
-    // (rounds 17-18): a profiled or API-key rate-limit must never cool the
-    // same harness's other subjects or its healthy other route. `undefined`
-    // caller subject/route = conservative any; a LEGACY observation without
-    // a route stamp stays conservative (applies to every route).
-    const liveObservation = this.observationsFor(harnessId).some((observation) => {
-      if (
-        credentialSubjectId !== undefined &&
-        (observation.subject_id ?? null) !== credentialSubjectId
+    if (
+      liveCooldownActive(
+        this.observationsFor(harnessId),
+        credentialRoute,
+        credentialSubjectId,
+        model,
+        now,
       )
-        return false;
-      if (
-        credentialRoute !== undefined &&
-        observation.credential_route !== undefined &&
-        observation.credential_route !== credentialRoute
+    )
+      return true;
+    return (
+      credentialRoute !== undefined &&
+      quotaCooldownActive(
+        this.snapshotsFor(harnessId, credentialRoute, credentialSubjectId),
+        harnessId,
+        credentialRoute,
+        credentialSubjectId,
+        now,
+        model,
+        credit,
       )
-        return false;
-      if (
-        !quotaConstraintAppliesToRequestKind(observation) ||
-        !quotaConstraintAppliesToModel(observation, model)
-      )
-        return false;
-
-      if (!observation.cooldown_until) return false;
-      const time = Date.parse(observation.cooldown_until);
-      return Number.isFinite(time) && time > now;
-    });
-    if (liveObservation) return true;
-    if (!credentialRoute) return false;
-    return this.snapshotsFor(harnessId, credentialRoute, credentialSubjectId).some((snapshot) =>
-      snapshot.constraints.some((constraint) => {
-        if (
-          !quotaConstraintAppliesToRequestKind(constraint) ||
-          !quotaConstraintAppliesToModel(constraint, model)
-        )
-          return false;
-        const cooldown = constraint.cooldown_until
-          ? Date.parse(constraint.cooldown_until)
-          : Number.NaN;
-        const reset = constraint.resets_at ? Date.parse(constraint.resets_at) : Number.NaN;
-        return (
-          (Number.isFinite(cooldown) && cooldown > now) ||
-          (constraint.used_ratio !== null &&
-            constraint.used_ratio >= 1 &&
-            Number.isFinite(reset) &&
-            reset > now)
-        );
-      }),
     );
   }
 

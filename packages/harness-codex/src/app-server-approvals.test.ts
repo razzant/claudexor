@@ -1,5 +1,7 @@
 import {
   InteractionChannelError,
+  observeCredentialExecution,
+  type CredentialExecutionObserverFactory,
   type InteractionChannel,
   type spawnProcess,
 } from "@claudexor/core";
@@ -40,6 +42,7 @@ function approvalPeer(
   peerOptions: {
     approvalRpcError?: boolean;
     order?: "before-dispatch" | "reply-after-approval";
+    beforeThreadReply?: Frame;
   } = {},
 ) {
   const writes: Frame[] = [];
@@ -114,7 +117,8 @@ function approvalPeer(
           });
         if (frame["method"] === "thread/start" || frame["method"] === "thread/resume") {
           if (peerOptions.order === "before-dispatch") requestApproval();
-          else
+          else {
+            if (peerOptions.beforeThreadReply) push(peerOptions.beforeThreadReply);
             push({
               id: frame["id"],
               result: {
@@ -123,6 +127,7 @@ function approvalPeer(
                 reasoningEffort: "persistent",
               },
             });
+          }
         }
         if (frame["method"] === "turn/start") {
           turnCount += 1;
@@ -260,7 +265,13 @@ function startApprovalRun(
   signal?: AbortSignal,
   access: "readonly" | "workspace_write" | "full" = "full",
   channelFailure?: unknown,
-  exact?: "fresh" | "resume",
+  {
+    exact,
+    admission,
+  }: {
+    exact?: "fresh" | "resume";
+    admission?: { extra: Record<string, unknown>; observer: CredentialExecutionObserverFactory };
+  } = {},
 ) {
   const asked = deferred<InteractionRequest>();
   const reply = deferred<InteractionAnswerSet | null>();
@@ -281,16 +292,21 @@ function startApprovalRun(
     ...(exact === "resume" ? { resume_session_id: "thread-approval" } : {}),
   });
   spec.extra["interactionChannel"] = channel;
+  if (admission) Object.assign(spec.extra, admission.extra);
   if (signal) spec.extra["abortSignal"] = signal;
   const done = (async () => {
-    for await (const event of runCodexAppServer({
+    const source = runCodexAppServer({
       bin: "codex",
       args: [],
       spec,
+      managedSubscription: exact !== undefined || admission !== undefined,
       env: {},
       spawn: peer.spawn,
-      ...(exact ? { managedSubscription: true, effort: "persistent" } : {}),
-    }))
+      ...(exact ? { effort: "persistent" } : {}),
+    });
+    for await (const event of admission
+      ? observeCredentialExecution("codex", spec, source, admission.observer)
+      : source)
       events.push(event);
     return events;
   })();
@@ -526,6 +542,80 @@ describe("Codex app-server approval relay", () => {
       });
   });
 
+  it.each([
+    { name: "included window spent", used: 100 },
+    { name: "credits depleted", balance: "0" },
+    { name: "credits explicitly unavailable without an amount", balance: null },
+    { name: "included headroom remains", used: 17, allowed: true },
+  ])(
+    "checks quota received during tool authorization before follow-up: $name",
+    async ({ used, balance, allowed }) => {
+      const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {});
+      const refusal = new Error("Fixture funding no longer admitted; follow-up not sent");
+      const observed: HarnessEvent[] = [];
+      const checked: boolean[] = [];
+      const check = () => {
+        const blocked = observed.some(
+          (event) =>
+            event.quota?.constraints.some((c) => c.used_ratio === 1) ||
+            event.payload?.["codex_credits_depleted"] === true,
+        );
+        checked.push(blocked);
+        if (blocked) throw refusal;
+      };
+      const run = startApprovalRun(peer, undefined, "workspace_write", undefined, {
+        admission: {
+          extra:
+            used === undefined
+              ? { beforeAccountCreditSend: check }
+              : { assertNativeSendQuota: check },
+          observer: () => ({
+            observe: (event) => {
+              if (event.quota || event.payload?.["codex_credits_depleted"] === true)
+                observed.push(event);
+            },
+            finish() {},
+          }),
+        },
+      });
+      const request = await observedRequest(run);
+      expect(checked).toEqual([false]);
+      peer.push({
+        method: "account/rateLimits/updated",
+        params: {
+          rateLimits: {
+            limitId: "codex",
+            ...(used === undefined
+              ? { credits: { hasCredits: false, unlimited: false, balance } }
+              : {
+                  primary: {
+                    usedPercent: used,
+                    windowDurationMins: 300,
+                    resetsAt: Math.floor(Date.now() / 1000) + 3_600,
+                  },
+                }),
+          },
+        },
+      });
+      // The retry's lifecycle replies are queued behind the vendor update, so
+      // its write cannot race a frame still waiting to be read by the adapter.
+      run.reply(answer(request, ["Authorize one retry"]));
+      if (allowed) {
+        const events = await bounded(run.done);
+        expect(events.filter((event) => event.quota)).toHaveLength(1);
+        expect(events.filter((event) => event.final).at(-1)?.text).toBe("Verified after retry");
+      } else {
+        await expect(bounded(run.done)).rejects.toBe(refusal);
+        expect(run.events.filter((event) => event.final).at(-1)?.text).toBe("Blocked by policy");
+      }
+      expect(checked).toEqual([false, !allowed]);
+      expect(observed).toHaveLength(1);
+      expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(
+        allowed ? 2 : 1,
+      );
+    },
+  );
+
   it("does not retry or grant permission when the controller declines a native denial", async () => {
     const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {});
     const run = startApprovalRun(peer, undefined, "workspace_write");
@@ -626,6 +716,54 @@ describe("Codex app-server approval relay", () => {
   const fixtureChange = {
     changes: [{ path: "smoke.txt", kind: { type: "add" }, diff: "+safe\n" }],
   };
+  it("keeps a funding refusal distinct after confirming exact Persistent mode", async () => {
+    const peer = approvalPeer(
+      "item/fileChange/requestApproval",
+      4,
+      fixtureChange,
+      {},
+      {
+        order: "reply-after-approval",
+        beforeThreadReply: {
+          method: "account/rateLimits/updated",
+          params: {
+            rateLimits: {
+              limitId: "codex",
+              credits: { hasCredits: false, unlimited: false, balance: "0" },
+            },
+          },
+        },
+      },
+    );
+    const refusal = new Error("Fixture credit depleted before the first turn");
+    let depleted = false;
+    const checkedModels: (string | null)[] = [];
+    const run = startApprovalRun(peer, undefined, "workspace_write", undefined, {
+      exact: "fresh",
+      admission: {
+        extra: {
+          beforeAccountCreditSend: (_fingerprint: string | null, model: string | null) => {
+            checkedModels.push(model);
+            if (depleted) throw refusal;
+          },
+        },
+        observer: () => ({
+          observe(event) {
+            if (event.payload?.["codex_credits_depleted"] === true) depleted = true;
+          },
+          finish() {},
+        }),
+      },
+    });
+    await expect(bounded(run.done)).rejects.toBe(refusal);
+    expect(checkedModels).toEqual(["model-a"]);
+    const methods = peer.writes.map((frame) => frame["method"]);
+    expect(methods).toContain("model/list");
+    expect(methods).toContain("thread/start");
+    expect(methods).not.toContain("turn/start");
+    expect(run.events.some((event) => event.effort_resolution || event.interaction)).toBe(false);
+  });
+
   it("relays the fresh exact turn's file request before the start RPC can answer", async () => {
     const peer = approvalPeer(
       "item/fileChange/requestApproval",
@@ -636,7 +774,7 @@ describe("Codex app-server approval relay", () => {
         order: "reply-after-approval",
       },
     );
-    const run = startApprovalRun(peer, undefined, "workspace_write", undefined, "fresh");
+    const run = startApprovalRun(peer, undefined, "workspace_write", undefined, { exact: "fresh" });
     const request = await observedRequest(run);
     expect(request.questions[0]?.question).toContain("smoke.txt");
     expect(run.events).toEqual([]); // No receipt before the scripted peer replies to turn/start.
@@ -667,7 +805,7 @@ describe("Codex app-server approval relay", () => {
       const peer = approvalPeer("item/fileChange/requestApproval", id, fixtureChange, details, {
         order,
       });
-      const run = startApprovalRun(peer, undefined, "workspace_write", undefined, exact);
+      const run = startApprovalRun(peer, undefined, "workspace_write", undefined, { exact });
       const first = await bounded(
         Promise.race([peer.wroteApproval.then(() => "native"), run.asked.then(() => "question")]),
       );

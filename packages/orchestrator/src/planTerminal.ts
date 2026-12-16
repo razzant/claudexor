@@ -1,7 +1,13 @@
 import { makeOutcomeFacts, type RunOutcomeFacts } from "@claudexor/schema";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
+import type { BudgetTerminal } from "@claudexor/budget";
 import type { EventLog } from "@claudexor/event-log";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
+import {
+  budgetFailureRecord,
+  classifyBudgetFailure,
+  type BudgetFailureMapping,
+} from "./budgetFailure.js";
 import { writeFailure } from "./runTerminals.js";
 
 /**
@@ -16,25 +22,39 @@ import { writeFailure } from "./runTerminals.js";
 export interface PlanTerminalFacts {
   planFacts: RunOutcomeFacts;
   planVetoed: boolean;
-  /** The summary.md lifecycle bullet, honest about a veto/interruption. */
+  budgetFailure: BudgetFailureMapping | null;
+  /** The summary.md lifecycle bullet, honest about non-clean outcomes. */
   lifecycleLine: string;
   /** The plan-result summary suffix disclosing a veto/interruption ("" when clean). */
   summarySuffix: string;
 }
 
-/** Select the winner's telemetry by winnerAttemptId and fold its work_state into
- * the plan terminal facts. A terminal context exhaustion with no completed report
- * ⇒ interrupted; a needs_input/incomplete report ⇒ a succeeded lifecycle whose
- * work_state vetoes applyability and a clean exit; a completed/absent report ⇒ the
- * clean plan terminal. A plan changes no files, so noChanges stays true. */
+/** As with Ask, the settled budget can fail a run that produced text. Otherwise
+ * context exhaustion without a completion interrupts, and needs_input/incomplete
+ * veto a clean exit without changing the succeeded lifecycle. */
 export function resolvePlanTerminalFacts(
   attemptTelemetries: { attemptId: string; telemetry: AttemptTelemetry }[],
   winnerAttemptId: string | null,
+  budgetTerminal: BudgetTerminal,
 ): PlanTerminalFacts {
   const winnerTelemetry = attemptTelemetries.find(
     (t) => t.attemptId === winnerAttemptId,
   )?.telemetry;
   const winnerWorkState = winnerTelemetry?.outcome?.workState;
+  if (budgetTerminal) {
+    const budgetFailure = classifyBudgetFailure({ denial: null, terminal: budgetTerminal });
+    return {
+      planFacts: makeOutcomeFacts("failed", {
+        reason: budgetFailure.reason,
+        noChanges: true,
+        ...(winnerWorkState ? { work_state: winnerWorkState } : {}),
+      }),
+      planVetoed: false,
+      budgetFailure,
+      lifecycleLine: `- Lifecycle: failed (${budgetFailure.reason})`,
+      summarySuffix: "",
+    };
+  }
   const planFacts =
     winnerTelemetry?.contextExhausted && winnerWorkState?.state !== "completed"
       ? makeOutcomeFacts("interrupted", { reason: "context_capacity_exhausted", noChanges: true })
@@ -60,33 +80,33 @@ export function resolvePlanTerminalFacts(
     : planFacts.lifecycle === "interrupted"
       ? " — interrupted (context exhausted)"
       : "";
-  return { planFacts, planVetoed, lifecycleLine, summarySuffix };
+  return { planFacts, planVetoed, budgetFailure: null, lifecycleLine, summarySuffix };
 }
 
-/** Emit the D-16 plan terminal event keyed on the folded facts (mirrors the
- * read-only report path): an interrupted context exhaustion is run.failed; a
- * work_state veto is run.blocked (a needs-me terminal whose outcome-aware exit is
- * non-zero); an otherwise-clean plan is run.completed. */
+/** Emit the terminal using the same budget mapping as a plan without text. */
 export function emitPlanTerminal(
   store: ArtifactStore,
   paths: RunPaths,
   log: EventLog,
-  facts: RunOutcomeFacts,
-  planVetoed: boolean,
+  { planFacts: facts, planVetoed, budgetFailure }: PlanTerminalFacts,
 ): void {
   if (facts.lifecycle !== "succeeded") {
-    writeFailure(store, paths, {
-      phase: "harness",
-      category: "harness_error",
-      safeMessage: `plan ended ${facts.lifecycle}${facts.reason ? ` (${facts.reason.replaceAll("_", " ")})` : ""}`,
-      runDir: paths.root,
-      nextActions: ["Inspect the partial plan", "Re-run with a narrower scope"],
-    });
+    const failure = budgetFailure
+      ? budgetFailureRecord(budgetFailure, { runDir: paths.root })
+      : {
+          phase: "harness",
+          category: "harness_error",
+          safeMessage: `plan ended ${facts.lifecycle}${facts.reason ? ` (${facts.reason.replaceAll("_", " ")})` : ""}`,
+          runDir: paths.root,
+          nextActions: ["Inspect the partial plan", "Re-run with a narrower scope"],
+        };
+    writeFailure(store, paths, failure);
     log.emit("run.failed", {
       lifecycle: facts.lifecycle,
       facts,
       reason: facts.reason,
-      phase: "harness",
+      phase: failure.phase,
+      ...(budgetFailure ? { error: budgetFailure.safeMessage } : {}),
       failure_ref: "final/failure.yaml",
     });
   } else if (planVetoed) {
