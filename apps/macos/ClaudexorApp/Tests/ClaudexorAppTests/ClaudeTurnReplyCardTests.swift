@@ -72,7 +72,7 @@ import Vision
                 // Width restoration resolves (turn, shownID). The same words
                 // in the terminal output must not resolve to the reply above.
                 #expect(copies.count == 2 && Set(copies.compactMap(\.shownID)).count == 2)
-                #expect(Set(copies.compactMap(\.messageID)) == [source.detail.turns[0].id])
+                #expect(copies.allSatisfy { $0.messageID == source.detail.turns[0].id })
             }
             let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)

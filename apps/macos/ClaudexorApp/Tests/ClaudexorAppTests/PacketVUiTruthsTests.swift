@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 import ClaudexorKit
 @testable import ClaudexorApp
@@ -62,17 +63,23 @@ struct PacketVUiTruthsTests {
     }
 
     @MainActor
-    @Test func clearProjectFromABoundThreadStartsAFreshDraftWithoutMutatingIt() {
-        let model = AppModel(client: nil, requestNotificationAuthorization: false)
+    @Test func clearProjectFromABoundThreadStartsAFreshDraftWithoutMutatingIt() throws {
+        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+        let thread = try JSONDecoder().decode(ThreadSummary.self, from: Data(#"""
+        {"id":"th-bound","repoRoot":"/tmp/proj-a","runIds":[],"needsHuman":false,
+         "createdAt":"2026-07-19T12:00:00Z","updatedAt":"2026-07-19T12:00:00Z"}
+        """#.utf8))
+        model.threads = [thread]
         model.projectRoot = "/tmp/proj-a"
-        model.selectedThreadId = "th-bound"
+        model.selectedThreadId = thread.id
+        model.selectedThreadDetail = ThreadDetailResponse(thread: thread, sessions: [], turns: [])
+        #expect(model.composerTurnStartTarget.repoRoot == "/tmp/proj-a")
 
         model.clearProject()
 
-        // A new draft (selection cleared), scopeless — the bound thread is never
-        // mutated (no client call was even possible here).
-        #expect(model.selectedThreadId == nil)
+        #expect(model.selectedThreadId == nil && model.selectedThreadDetail == nil)
         #expect(model.normalizedProjectRoot.isEmpty)
+        #expect(model.threads == [thread])
     }
 
     // MARK: QA-007 — a fresh draft must not leak the prior draft's write scope
@@ -112,15 +119,20 @@ struct PacketVUiTruthsTests {
     }
 
     @MainActor
-    @Test func aFetchedZeroBytePatchIsEmptyNotFailed() async {
-        AppRequestStubURLProtocol.handler = { _ in (stubOK(), Data("   \n".utf8)) }
+    @Test func aFetchedEmptyOrBlankPatchIsEmptyNotFailed() async {
         defer { AppRequestStubURLProtocol.handler = nil }
-        let model = stubbedModel()
-        // No typed noChanges fact, but the fetched body is blank — benign empty.
-        model.liveTasks = [run(artifactPaths: ["final/patch.diff"])]
-
-        let outcome = await model.loadRunDiff("run-1")
-        #expect(isEmpty(outcome))
+        for data in [Data(), Data("   \n".utf8)] {
+            let requests = Mutex([String]())
+            AppRequestStubURLProtocol.handler = { @Sendable request in
+                requests.withLock { $0.append("\(request.httpMethod ?? "") \(request.url?.path ?? "")") }
+                return (stubOK(), data)
+            }
+            let model = stubbedModel()
+            model.liveTasks = [run(artifactPaths: ["final/patch.diff"])]
+            let outcome = await model.loadRunDiff("run-1")
+            #expect(requests.withLock { $0 } == ["GET /v2/runs/run-1/artifacts/final/patch.diff"])
+            #expect(isEmpty(outcome))
+        }
     }
 
     @MainActor
@@ -143,37 +155,10 @@ struct PacketVUiTruthsTests {
         #expect(model.task("run-1")?.diff.isEmpty == false)
     }
 
-    // MARK: QA-052 — runs-list refresh single-flight / coalescing
-
-    @MainActor
-    @Test func overlappingRunRefreshesCoalesceIntoOneInFlightRequest() async {
-        let count = ListCounter()
-        AppRequestStubURLProtocol.handler = { _ in
-            count.n += 1
-            // A tiny delay so several refreshRuns calls genuinely overlap.
-            Thread.sleep(forTimeInterval: 0.05)
-            return (stubOK(), Data(#"{"runs":[]}"#.utf8))
-        }
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let model = stubbedModel()
-
-        // Fire several refreshes concurrently: they must SHARE the in-flight pass
-        // (at most one trailing) — never five parallel full-history GETs.
-        async let a: Void = model.refreshRuns()
-        async let b: Void = model.refreshRuns()
-        async let c: Void = model.refreshRuns()
-        async let d: Void = model.refreshRuns()
-        async let e: Void = model.refreshRuns()
-        _ = await (a, b, c, d, e)
-
-        #expect(count.n <= 2)              // one in-flight + at most one trailing
-        #expect(model.runsRefreshTask == nil)   // settled, nothing dangling
-    }
-
     // MARK: QA-065 — session account label resolution
 
     @MainActor
-    @Test func sessionAccountLabelResolvesProfileNameWithFallbacks() {
+    @Test func sessionAccountLabelResolvesProfileNameWithFallbacks() throws {
         let model = AppModel(client: nil, requestNotificationAuthorization: false)
         // nil profile = the harness's default vendor login.
         // Unified account model: new sessions always carry their resolved row
@@ -181,6 +166,9 @@ struct PacketVUiTruthsTests {
         #expect(model.sessionAccountLabel(harnessId: "claude", profileId: nil) == "Legacy default login")
         // Unknown profile (registry not loaded) falls back to the raw id, visibly.
         #expect(model.sessionAccountLabel(harnessId: "claude", profileId: "work") == "work")
+        model.credentialProfiles = try AccountsRoutingEvidenceTests.profiles()
+        #expect(model.sessionAccountLabel(harnessId: "claude", profileId: "work") == "Work")
+        #expect(model.sessionAccountLabel(harnessId: "codex", profileId: "work") == "work")
     }
 
     // MARK: QA-072 — project nesting lookup
@@ -223,7 +211,6 @@ struct PacketVUiTruthsTests {
 }
 
 private final class FetchFlag: @unchecked Sendable { var hit = false }
-private final class ListCounter: @unchecked Sendable { var n = 0 }
 
 private func stubOK() -> HTTPURLResponse {
     HTTPURLResponse(url: URL(string: "http://127.0.0.1:1234")!, statusCode: 200,

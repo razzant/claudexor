@@ -19,6 +19,9 @@ import ClaudexorKit
         let handoff = ExternalArtifactHandoff(root: root)
 
         let url = try handoff.stage(data: Data("hello".utf8), suggestedName: "report.md")
+        let attrs = try FileManager.default.attributesOfItem(atPath: root.path)
+        #expect((attrs[.type] as? FileAttributeType) == .typeDirectory)
+        #expect((attrs[.posixPermissions] as? Int) == 0o700)
 
         #expect(FileManager.default.fileExists(atPath: url.path))
         #expect(url.lastPathComponent == "report.md")
@@ -91,15 +94,6 @@ import ClaudexorKit
     @Test func sweepOnAMissingRootIsANoOp() {
         let root = makeRoot()   // never created
         #expect(ExternalArtifactHandoff(root: root).sweepStale() == 0)
-    }
-
-    @Test func stageCreatesTheTrackedRootPrivate() throws {
-        let root = makeRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        _ = try ExternalArtifactHandoff(root: root).stage(data: Data("x".utf8), suggestedName: "a.txt")
-        let attrs = try FileManager.default.attributesOfItem(atPath: root.path)
-        #expect((attrs[.type] as? FileAttributeType) == .typeDirectory)
-        #expect((attrs[.posixPermissions] as? Int) == 0o700)
     }
 
     @Test func stageRepairsAPreexistingWorldReadableRoot() throws {
@@ -189,10 +183,11 @@ import ClaudexorKit
     }
 
     @Test func credentialsAndRegistryClassesAreNamed() {
-        #expect(ArtifactFetchError.sensitiveRefusalMessage(
-            body: #"{"code":"sensitive_file_refused","message":"x","context":{"sensitiveClass":"credentials_file"}}"#).contains("credentials"))
-        #expect(ArtifactFetchError.sensitiveRefusalMessage(
-            body: #"{"code":"sensitive_file_refused","message":"x","context":{"sensitiveClass":"package_registry_credentials"}}"#).contains("package-registry"))
+        for (kind, expected) in [("credentials_file", "a credentials file"),
+                                 ("package_registry_credentials", "a package-registry credentials file")] {
+            let body = #"{"code":"sensitive_file_refused","message":"x","context":{"sensitiveClass":"\#(kind)"}}"#
+            #expect(ArtifactFetchError.sensitiveRefusalMessage(body: body) == "Refused — Claudexor does not serve \(expected).")
+        }
     }
 
     @Test func patchSecretFenceFallsBackToMessageString() {

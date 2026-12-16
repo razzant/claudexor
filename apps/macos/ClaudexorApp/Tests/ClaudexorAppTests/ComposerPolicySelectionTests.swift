@@ -3,30 +3,36 @@ import Testing
 
 @Suite struct ComposerPolicySelectionTests {
     @Test func browserKeepsAccessAndWebOffWithoutReplacingSelections() {
-        let policy = ComposerBrowserPolicy(
+        var policy = ComposerBrowserPolicy(
             selectedAccess: .workspaceWrite,
             selectedWebPolicy: "off",
             browserArmed: true
         )
+        #expect(ComposerBrowserPolicy.browserArmed(true, afterAvailability: true))
+        #expect(policy.effectiveBrowserArmed)
         #expect(policy.selectedAccess == .workspaceWrite)
         #expect(policy.selectedWebPolicy == "off")
         #expect(policy.effectiveAccess == .workspaceWrite)
         #expect(policy.effectiveWebPolicy == "off")
         #expect(policy.requestProjection == .init(access: nil, web: "off", browser: true))
 
-        let disarmed = policy.disarmingBrowser()
-        #expect(disarmed.effectiveAccess == .workspaceWrite)
-        #expect(disarmed.effectiveWebPolicy == "off")
+        policy.browserArmed = false
+        #expect(policy.effectiveAccess == .workspaceWrite)
+        #expect(policy.effectiveWebPolicy == "off")
+        #expect(policy.requestProjection == .init(access: nil, web: "off", browser: false))
     }
 
     @Test func explicitlySelectedFullSurvivesBrowserReversal() {
-        let policy = ComposerBrowserPolicy(
+        var policy = ComposerBrowserPolicy(
             selectedAccess: .full,
             selectedWebPolicy: "live",
             browserArmed: true
-        ).disarmingBrowser()
+        )
+        #expect(policy.requestProjection == .init(access: "full", web: "live", browser: true))
+        policy.browserArmed = false
         #expect(policy.effectiveAccess == .full)
         #expect(policy.effectiveWebPolicy == "live")
+        #expect(policy.requestProjection == .init(access: "full", web: "live", browser: false))
     }
 
     @Test func readOnlyIntentDisarmsBrowser() {
@@ -47,20 +53,5 @@ import Testing
         #expect(policy.effectiveAccess == .workspaceWrite)
         #expect(policy.effectiveWebPolicy == "off")
         #expect(!ComposerBrowserPolicy.browserArmed(true, afterAvailability: false))
-    }
-
-    @Test func availableBrowserKeepsRequestedAccessAndWebOnTheWire() {
-        let policy = ComposerBrowserPolicy(
-            selectedAccess: .workspaceWrite,
-            selectedWebPolicy: "off",
-            browserArmed: true,
-            browserAvailable: true
-        )
-
-        #expect(policy.effectiveBrowserArmed)
-        #expect(policy.effectiveAccess == .workspaceWrite)
-        #expect(policy.effectiveWebPolicy == "off")
-        #expect(policy.requestProjection == .init(access: nil, web: "off", browser: true))
-        #expect(ComposerBrowserPolicy.browserArmed(true, afterAvailability: true))
     }
 }

@@ -126,7 +126,10 @@ import Testing
             "resets_at": "2026-08-09T12:30:00Z",
             "model_scoped_exhaustions": [[
                 "constraint_id": "weekly_fable", "applies_to_models": ["fable"],
-                "resets_at": "2026-08-10T00:00:00Z",
+                "resets_at": "2026-08-11T00:00:00Z",
+            ], [
+                "constraint_id": "weekly_sonnet", "applies_to_models": ["sonnet"],
+                "resets_at": "2026-08-12T00:00:00Z",
             ]],
         ])
         let group = try #require(QuotaPresentation.groups(from: [reactive, primary]).first)
@@ -134,7 +137,10 @@ import Testing
         #expect(group.availability?.state == "exhausted")
         #expect(group.availability?.blockingConstraints == ["cooldown", "five_hour"])
         #expect(group.availability?.resetsAt == "2026-08-09T12:30:00Z")
-        #expect(group.scopedExhaustions.count == 1)
+        #expect(group.scopedExhaustions == [
+            .init(constraintId: "weekly_fable", appliesToModels: ["fable"], resetsAt: "2026-08-10T00:00:00Z"),
+            .init(constraintId: "weekly_sonnet", appliesToModels: ["sonnet"], resetsAt: "2026-08-12T00:00:00Z"),
+        ])
     }
 
     @Test func everyPrimaryWindowSurvivesGrouping() throws {
@@ -433,8 +439,12 @@ import Testing
             "resets_at": NSNull(),
             "model_scoped_exhaustions": [],
         ])
+        let datedOnly = try #require(QuotaPresentation.groups(from: [dated], now: now).first?.availability)
+        #expect(datedOnly.resetsAt == "2026-07-16T15:00:00Z")
         let group = try #require(QuotaPresentation.groups(from: [dated, unknown], now: now).first)
-        #expect(group.availability?.resetsAt == nil)
+        let availability = try #require(group.availability)
+        #expect(availability.blockingConstraints == ["cooldown:reopening_unknown", "w5h"])
+        #expect(availability.resetsAt == nil)
         #expect(group.cooldownUntil == "2026-07-16T12:05:00Z")
     }
 

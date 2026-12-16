@@ -10,15 +10,13 @@ import Testing
         #expect(ExecutionLocationID.local.rawValue == "local")
         #expect(ExecutionLocationID(rawValue: "ssh:not-a-uuid") == nil)
         #expect(remote.rawValue.hasPrefix("ssh:"))
-    }
-
-    @Test func persistedConnectionContainsNoSecretFields() throws {
-        let value = RemoteConnection(sshAlias: "prod", nickname: "Build box")
-        let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
-        #expect(json.contains("\"sshAlias\":\"prod\""))
-        #expect(!json.lowercased().contains("password"))
-        #expect(!json.lowercased().contains("token"))
-        #expect(!json.lowercased().contains("privatekey"))
+        let thread = try JSONDecoder().decode(ThreadSummary.self, from: Data(
+            #"{"id":"th-1","runIds":[],"needsHuman":false,"createdAt":"t","updatedAt":"t"}"#.utf8))
+        let locations = [remote, ExecutionLocationID.remote(UUID())]
+        let rows = locations.map { LocatedThread(locationID: $0, thread: thread).id }
+        let cached = locations.map { RemoteThreadCacheEntry(locationID: $0, thread: thread, syncedAt: Date()).id }
+        #expect(rows[0] != rows[1])
+        #expect(cached[0] != cached[1])
     }
 
     @Test func directoryListingDecodesBoundedDisclosureAndCompatibleOlderRows() throws {

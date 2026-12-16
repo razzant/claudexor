@@ -6,31 +6,31 @@ import Testing
 @testable import ClaudexorKit
 
 @Suite struct ClaudexorKitTests {
-    @Test func jsonValueDecodesNestedPayload() throws {
-        let json = #"{"type":"harness.event","payload":{"path":"a.ts","exit_code":0},"ok":true,"n":3}"#
+    @Test func jsonValueDecodesAndRoundTripsNestedPayload() throws {
+        let json = #"{"type":"harness.event","payload":{"path":"a.ts","exit_code":0},"ok":true,"n":3,"a":[1,2,3],"b":null,"c":{"d":"x"}}"#
         let value = try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
         #expect(value["type"]?.stringValue == "harness.event")
         #expect(value["payload"]?["path"]?.stringValue == "a.ts")
         #expect(value["payload"]?["exit_code"]?.doubleValue == 0)
         #expect(value["ok"]?.boolValue == true)
         #expect(value["n"]?.doubleValue == 3)
-    }
-
-    @Test func jsonValueRoundTrips() throws {
-        let json = #"{"a":[1,2,3],"b":null,"c":{"d":"x"}}"#
-        let value = try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
-        let reencoded = try JSONEncoder().encode(value)
-        let again = try JSONDecoder().decode(JSONValue.self, from: reencoded)
-        #expect(value == again)
+        #expect(value["a"] == .array([.number(1), .number(2), .number(3)]))
+        #expect(value["b"] == .null)
+        #expect(value["c"]?["d"] == .string("x"))
+        let data = try JSONEncoder().encode(value)
+        #expect(try JSONDecoder().decode(JSONValue.self, from: data) == value)
     }
 
     @Test func runSummaryDecodesBrowserLaneAsymmetry() throws {
         let json = #"{"runId":"run-browser","state":"succeeded","requestRequirements":[{"capability":"browser","harness_id":"codex","eligible":true,"requested":true,"effective":true,"reason":"effective","evidence_refs":["manifest.capabilities.browser_tool"]},{"capability":"browser","harness_id":"cursor","eligible":false,"requested":true,"effective":false,"reason":"manifest_unsupported","evidence_refs":["manifest.capabilities.browser_tool"]}]}"#
         let summary = try JSONDecoder().decode(RunSummary.self, from: Data(json.utf8))
-        #expect(summary.requestRequirements?.count == 2)
-        #expect(summary.requestRequirements?.first?.harnessId == "codex")
-        #expect(summary.requestRequirements?.last?.effective == false)
-        #expect(summary.requestRequirements?.last?.reason == "manifest_unsupported")
+        let rows = try #require(summary.requestRequirements)
+        #expect(rows.map(\.harnessId) == ["codex", "cursor"])
+        #expect(rows.map(\.capability) == ["browser", "browser"])
+        #expect(rows.map(\.requested) == [true, true])
+        #expect(rows.map(\.eligible) == [true, false])
+        #expect(rows.map(\.effective) == [true, false])
+        #expect(rows.map(\.reason) == ["effective", "manifest_unsupported"])
     }
 
     @Test func runAgainDraftPreservesEveryUnknownAndNestedRunField() throws {
@@ -43,6 +43,10 @@ import Testing
         #expect(draft.request["futureControl"]?["enabled"]?.boolValue == true)
         #expect(draft.accessChoice.required == false)
         let encoded = try JSONEncoder().encode(draft)
+        let original = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let actual = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let request = try #require(original["request"] as? NSDictionary)
+        #expect(actual["request"] as? NSDictionary == request)
         let roundTrip = try JSONDecoder().decode(RunAgainDraft.self, from: encoded)
         #expect(roundTrip.request == draft.request)
     }
@@ -90,10 +94,11 @@ import Testing
         #expect(decoded["mode"]?.stringValue == "agent")
         #expect(decoded["scope"]?["kind"]?.stringValue == "project")
         #expect(decoded["scope"]?["root"]?.stringValue == "/tmp/repo")
+        #expect(decoded["scope"]?["context"]?.stringValue == "auto")
         #expect(decoded["execution"]?["isolation"]?.stringValue == "envelope")
         let raw = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let panel = try #require(raw["reviewerPanel"] as? [[String: Any]])
-        #expect(panel.count == 3)
+        try #require(panel.count == 3)
         #expect(panel[0]["harness"] as? String == "claude")
         #expect(panel[0]["model"] as? String == "claude-opus-4-8")
         #expect(panel[0]["effort"] as? String == "max")
@@ -104,16 +109,12 @@ import Testing
         #expect(decoded["reviewerModels"]?["openai"]?.stringValue == "gpt-5.5")
         #expect(decoded["reviewerEfforts"]?["openai"]?.stringValue == "xhigh")
         #expect(decoded["reviewerEfforts"]?["anthropic"]?.stringValue == "high")
-        if case .array(let tests)? = decoded["tests"] {
-            #expect(tests[0]["program"]?.stringValue == "pnpm")
-            if case .array(let args)? = tests[0]["args"] {
-                #expect(args[0].stringValue == "test")
-            } else { Issue.record("expected test args") }
-        } else { Issue.record("expected tests array") }
-        if case .array(let approvals)? = decoded["protectedPathApprovals"] {
-            #expect(approvals[0]["path"]?.stringValue == "packages/**/*.test.ts")
-            #expect(approvals[0]["reason"]?.stringValue == "test authoring requested")
-        } else { Issue.record("expected protectedPathApprovals array") }
+        #expect(decoded["tests"] == .array([.object([
+            "program": .string("pnpm"), "args": .array([.string("test")]), "envAllowlist": .array([]),
+        ])]))
+        #expect(decoded["protectedPathApprovals"] == .array([.object([
+            "path": .string("packages/**/*.test.ts"), "reason": .string("test authoring requested"),
+        ])]))
         #expect(decoded["n"]?.doubleValue == 2)
     }
 
@@ -121,14 +122,15 @@ import Testing
         let middleEmpty = ComposerOptionParser.splitOptionTokens("claude,,cursor=gpt-5.5")
         #expect(middleEmpty == ["claude", "", "cursor=gpt-5.5"])
         let middleEntries = middleEmpty.compactMap { ComposerOptionParser.parseReviewerPanelEntry($0) }
-        #expect(middleEntries.count == 2)
-        #expect(middleEntries.count != middleEmpty.count)
+        #expect(middleEntries == [
+            ReviewerPanelEntry(harness: "claude"),
+            ReviewerPanelEntry(harness: "cursor", model: "gpt-5.5"),
+        ])
 
         let trailingEmpty = ComposerOptionParser.splitOptionTokens("claude,")
         #expect(trailingEmpty == ["claude", ""])
         let trailingEntries = trailingEmpty.compactMap { ComposerOptionParser.parseReviewerPanelEntry($0) }
-        #expect(trailingEntries.count == 1)
-        #expect(trailingEntries.count != trailingEmpty.count)
+        #expect(trailingEntries == [ReviewerPanelEntry(harness: "claude")])
     }
 
     @Test func composerOptionParserPreservesModelColonsAndEffortSuffixes() throws {
@@ -430,6 +432,13 @@ import Testing
         #expect(legacyStatus.disabledIntents.isEmpty)
         #expect(legacyStatus.checks.isEmpty)
         #expect(legacyStatus.setupLogin == .legacyAbsent)
+        #expect(legacyStatus.authSources.isEmpty)
+        let currentHarness = """
+        {"id":"claude","status":"ok","manifest":null,
+         "authSources":[{"source":"native_session","availability":"available","verification":"passed","detail":"OAuth smoke passed"}]}
+        """
+        let current = try JSONDecoder().decode(HarnessStatus.self, from: Data(currentHarness.utf8))
+        #expect(current.authSources.first?.isVerifiedNativeSession == true)
 
         let unavailable = try JSONDecoder().decode(
             HarnessStatus.self,
@@ -693,13 +702,6 @@ import Testing
         #expect(turn.run?.state == "queued")  // but the card is already active
     }
 
-    @Test func createThreadRequestEncodesWorkspace() throws {
-        let body = CreateThreadRequest(scope: .project(root: "/p"), workspace: "isolated")
-        let data = try JSONEncoder().encode(body)
-        let s = String(decoding: data, as: UTF8.self)
-        #expect(s.contains("\"workspace\":\"isolated\""))
-    }
-
     /// D26: the sticky write scope rides thread creation and PATCH. Create omits
     /// `access` when nil (engine applies the trust default); PATCH distinguishes
     /// .some(value) (set), .some(nil) (clear to trust default = explicit JSON
@@ -753,9 +755,11 @@ import Testing
         #expect(r.delivery?["finalVerify"]?["applied_cleanly"]?.boolValue == true)
     }
 
-    @Test func createThreadRequestEncodesEligiblePool() throws {
-        let body = CreateThreadRequest(scope: .project(root: "/p"), primaryHarness: "codex", eligibleHarnesses: ["codex", "claude"])
+    @Test func createThreadRequestEncodesWorkspaceAndEligiblePool() throws {
+        let body = CreateThreadRequest(scope: .project(root: "/p"), workspace: "isolated",
+                                       primaryHarness: "codex", eligibleHarnesses: ["codex", "claude"])
         let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(body)) as? [String: Any]
+        #expect(obj?["workspace"] as? String == "isolated")
         #expect(obj?["primaryHarness"] as? String == "codex")
         #expect(obj?["eligibleHarnesses"] as? [String] == ["codex", "claude"])
     }
@@ -777,6 +781,8 @@ import Testing
                                     authPreference: "api_key")
         let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(req)) as? [String: Any]
         #expect(obj?["primaryHarness"] as? String == "claude")
+        #expect(obj?["harnesses"] as? [String] == ["codex", "claude"])
+        #expect(obj?["attempts"] as? Int == 5)
         let panel = try #require(obj?["reviewerPanel"] as? [[String: Any]])
         #expect(panel.count == 2)
         #expect(panel[0]["effort"] as? String == "max")
@@ -809,16 +815,8 @@ import Testing
     @Test func threadTurnRequestOmitsAbsentOptionalKeys() throws {
         // The turn endpoint is .strict(): absent optionals must NOT serialize as keys.
         let req = ThreadTurnRequest(prompt: "hi")
-        let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(req)) as? [String: Any]
-        #expect(obj?["prompt"] as? String == "hi")
-        #expect(obj?["primaryHarness"] == nil)
-        #expect(obj?["access"] == nil)
-        #expect(obj?["web"] == nil)
-        #expect(obj?["reviewerPanel"] == nil)
-        #expect(obj?["tests"] == nil)
-        #expect(obj?["protectedPathApprovals"] == nil)
-        #expect(obj?["authPreference"] == nil)
-        #expect(obj?["n"] == nil)
+        let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(req)) as? [String: String]
+        #expect(obj == ["prompt": "hi"])
     }
 
     @Test func threadTurnRequestEncodesOnlyFinalizedResourceReferences() throws {
@@ -852,16 +850,6 @@ import Testing
         let renameBody = UpdateThreadRequest(title: "x")
         let r = try JSONSerialization.jsonObject(with: JSONEncoder().encode(renameBody)) as? [String: Any]
         #expect(r?["primaryHarness"] == nil)
-    }
-
-    @Test func threadFolderDecodesAndPatchEncodesClear() throws {
-        let rich = #"{"id":"th-folder","title":"t","repoRoot":"/p","mode":"agent","workspaceMode":"in_place","authPreference":"auto","folder":"Research","primaryHarness":null,"eligibleHarnesses":[],"state":"active","runIds":[],"headRunId":null,"needsHuman":false,"createdAt":"t","updatedAt":"t"}"#
-        let thread = try JSONDecoder().decode(ThreadSummary.self, from: Data(rich.utf8))
-        #expect(thread.folder == "Research")
-        let clear = ThreadFolderUpdateRequest(folder: nil)
-        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(clear)) as? [String: Any]
-        #expect(object?.keys.contains("folder") == true)
-        #expect(object?["folder"] is NSNull)
     }
 
     @Test func harnessSettingsPatchEncodesFullPerHarnessFields() throws {
@@ -938,18 +926,6 @@ import Testing
         #expect((obj?["models"] as? [String: String])?["codex"] == "gpt-5.5")
     }
 
-    @Test func harnessModelsResponseDecodesManifestFreshness() throws {
-        // Manifest-sourced lists carry the CLI version the hints were verified
-        // against; the pickers surface it as a freshness note (INV-104).
-        let json = """
-        {"harnessId":"codex","models":[{"id":"gpt-5.5"}],"source":"manifest","verifiedAgainst":"0.137.0"}
-        """.data(using: .utf8)!
-        let res = try JSONDecoder().decode(HarnessModelsResponse.self, from: json)
-        #expect(res.source == "manifest")
-        #expect(res.verifiedAgainst == "0.137.0")
-        #expect(res.canEnumerate)
-    }
-
     @Test func settingsUpdateEncodesExplicitNullToClearPrimary() throws {
         // No "__none" magic string: .some(nil) encodes JSON null = clear.
         let clear = SettingsUpdateRequest(primaryHarness: .some(nil))
@@ -976,21 +952,12 @@ import Testing
             "needsHuman": false, "createdAt": now, "updatedAt": now,
         ]
         let bad: [String: Any] = ["id": 42, "definitely": "not-a-thread"]
-        let body = try JSONSerialization.data(withJSONObject: ["threads": [good, bad]])
+        var last = good
+        last["id"] = "th-next"
+        let body = try JSONSerialization.data(withJSONObject: ["threads": [good, bad, last]])
         let decoded = try JSONDecoder().decode(ThreadListResponse.self, from: body)
-        #expect(decoded.threads.count == 1)
-        #expect(decoded.threads.first?.id == "th-ok")
+        #expect(decoded.threads.map(\.id) == ["th-ok", "th-next"])
         #expect(decoded.droppedThreads == 1)
-    }
-
-    @Test func runScopeProjectAlwaysEncodesAutoContext() throws {
-        // The schema RunScopeContext enum has exactly one member; the helper
-        // must not be able to produce anything else on the wire.
-        let scope = RunScope.project(root: "/repo")
-        let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(scope)) as? [String: Any]
-        #expect(obj?["kind"] as? String == "project")
-        #expect(obj?["root"] as? String == "/repo")
-        #expect(obj?["context"] as? String == "auto")
     }
 
     @Test func updateThreadEncodesArchiveAndReopenStates() throws {
@@ -1023,16 +990,20 @@ import Testing
         return BusEnvelope(seq: seq, kind: value["type"]?.stringValue ?? "message", event: value)
     }
 
-    @Test func reducerMatchesToolResultToCallByUseId() {
+    @Test func reducerMatchesToolResultToCallByUseId() throws {
         var r = TranscriptReducer()
         r.apply(env(1, #"{"type":"harness.event","payload":{"type":"tool_call","tool":{"name":"bash","use_id":"u1","target":"pnpm test"}}}"#))
-        r.apply(env(2, #"{"type":"harness.event","payload":{"type":"tool_result","tool":{"name":"bash","use_id":"u1","status":"ok","exit_code":0}}}"#))
-        #expect(r.blocks.count == 1)
-        if case .tool(_, let b) = r.blocks[0] {
-            #expect(b.name == "bash")
-            #expect(b.status == .ok)
-            #expect(b.exitCode == 0)
-        } else { Issue.record("expected a tool block") }
+        r.apply(env(2, #"{"type":"harness.event","payload":{"type":"tool_call","tool":{"name":"bash","use_id":"u2","target":"pwd"}}}"#))
+        r.apply(env(3, #"{"type":"harness.event","payload":{"type":"tool_result","tool":{"name":"bash","use_id":"u2","status":"error","exit_code":1}}}"#))
+        r.apply(env(4, #"{"type":"harness.event","payload":{"type":"tool_result","tool":{"name":"bash","use_id":"u1","status":"ok","exit_code":0}}}"#))
+        try #require(r.blocks.count == 2)
+        guard case .tool(_, let first) = r.blocks[0], case .tool(_, let second) = r.blocks[1] else {
+            Issue.record("Expected two tool calls")
+            return
+        }
+        #expect(first.name == "bash" && first.target == "pnpm test")
+        #expect(first.status == .ok && first.exitCode == 0)
+        #expect(second.target == "pwd" && second.status == .error && second.exitCode == 1)
     }
 
     @Test func reducerMergesThinkingAndIsIdempotent() {
@@ -1049,65 +1020,56 @@ import Testing
     @Test func reducerIgnoresNonHarnessEnvelopes() {
         var r = TranscriptReducer()
         r.apply(env(1, #"{"type":"run.completed","payload":{"status":"success"}}"#))
+        r.apply(env(2, #"{"type":"run.completed","payload":{"type":"message","text":"ignored"}}"#))
         #expect(r.blocks.isEmpty)
+        r.apply(env(3, #"{"type":"harness.event","payload":{"type":"message","text":"visible"}}"#))
+        #expect(r.blocks.count == 1)
+        guard case .message(_, let text) = r.blocks.first else {
+            Issue.record("Missing harness message")
+            return
+        }
+        #expect(text == "visible")
     }
 
-    @Test func reducerSurvivesACapTrimWithAnOpenTool() {
-        // Regression r2 #5: after the block window trims, the open-tool index maps
-        // must shift (not clear) so a later result doesn't corrupt blocks or crash.
+    // A surviving call shifts when earlier rows are trimmed. A result whose
+    // call was itself evicted must still appear once, as a standalone card.
+    @Test(arguments: [false, true])
+    func toolResultAfterCapTrim(evictCall: Bool) {
         var r = TranscriptReducer(cap: 4)
-        var seq = 1
-        r.apply(env(seq, #"{"type":"harness.event","payload":{"type":"tool_call","tool":{"name":"bash","use_id":"u1"}}}"#)); seq += 1
-        for _ in 0..<6 { r.apply(env(seq, "{\"type\":\"harness.event\",\"payload\":{\"type\":\"message\",\"text\":\"m\(seq)\"}}")); seq += 1 }
-        r.apply(env(seq, #"{"type":"harness.event","payload":{"type":"tool_result","tool":{"name":"bash","use_id":"u1","status":"ok"}}}"#))
-        #expect(r.trimmed > 0)
-        let toolBlocks = r.blocks.filter { if case .tool = $0 { return true }; return false }
-        #expect(toolBlocks.count <= 1)   // no duplicate tool block
+        r.apply(env(1, #"{"type":"harness.event","payload":{"type":"message","text":"first"}}"#))
+        r.apply(env(2, #"{"type":"harness.event","payload":{"type":"tool_call","tool":{"name":"bash","use_id":"u1","target":"pwd"}}}"#))
+        let count = evictCall ? 6 : 3
+        for seq in 3..<(3 + count) {
+            r.apply(env(seq, #"{"type":"harness.event","payload":{"type":"message","text":"next"}}"#))
+        }
+        r.apply(env(3 + count, #"{"type":"harness.event","payload":{"type":"tool_result","tool":{"name":"bash","use_id":"u1","status":"ok"}}}"#))
+        let tools: [ToolBlock] = r.blocks.compactMap { block in
+            guard case .tool(_, let tool) = block else { return nil }
+            return tool
+        }
+        #expect(r.trimmed == (evictCall ? 5 : 1))
+        #expect(tools.count == 1)
+        #expect(tools.first?.status == .ok)
+        #expect(tools.first?.target == (evictCall ? nil : "pwd"))
     }
 
     // MARK: - Composer Send/Stop gate (the busy-gate that kept regressing)
 
-    @Test func composerIdleWhenNoActiveTurn() {
-        // No runId, no embedded activity, no hydrated row → Send.
-        #expect(resolveComposerTurnState(headRunId: nil, hydratedRowActive: nil,
-                                         embeddedStateActive: false) == .idle)
-    }
-
-    @Test func composerStartingDuringPreBindWindow() {
-        // 202 accepted, runId not bound yet, embedded says active → disabled Starting…
-        // (busy, but no cancel target).
-        #expect(resolveComposerTurnState(headRunId: nil, hydratedRowActive: nil,
-                                         embeddedStateActive: true) == .starting)
-    }
-
-    @Test func composerBusyWhenRunBoundAndHydratedActive() {
-        // runId bound, live row hydrated + active → Stop is actionable.
-        #expect(resolveComposerTurnState(headRunId: "r1", hydratedRowActive: true,
-                                         embeddedStateActive: true) == .busy)
-    }
-
-    @Test func composerBusyWhenRunBoundButRowNotHydrated() {
-        // round-4 regression: runId bound, live row NOT hydrated yet, embedded
-        // active. Must be .busy (the runId is a valid cancel target), NOT a
-        // disabled .starting.
-        #expect(resolveComposerTurnState(headRunId: "r1", hydratedRowActive: nil,
-                                         embeddedStateActive: true) == .busy)
-    }
-
-    @Test func composerIdleAfterCancelEvenIfEmbeddedStale() {
-        // round-3 regression: after Stop, the live row reads .cancelled (inactive)
-        // while the embedded snapshot still says "running". The live row is
-        // authoritative → .idle (composer returns to Send); the stale embedded
-        // state must NOT keep it on Stop.
-        #expect(resolveComposerTurnState(headRunId: "r1", hydratedRowActive: false,
-                                         embeddedStateActive: true) == .idle)
-    }
-
-    @Test func composerIdleWhenBoundRowDoneAndNoEmbeddedActivity() {
-        // runId bound, no hydrated row, embedded says terminal → not busy → Send
-        // (don't show Stop on a finished turn during the bind window).
-        #expect(resolveComposerTurnState(headRunId: "r1", hydratedRowActive: nil,
-                                         embeddedStateActive: false) == .idle)
+    // A live row overrides a stale card. A busy turn can only be stopped after binding.
+    @Test(arguments: [
+        (nil, nil, false, .idle),
+        (nil, nil, true, .starting), // accepted, waiting for a run id
+        ("r1", true, true, .busy),
+        ("r1", nil, true, .busy), // bound before hydration
+        ("r1", false, true, .idle), // cancelled with an old active card
+        ("r1", true, false, .busy),
+        ("r1", nil, false, .idle),
+    ] as [(String?, Bool?, Bool, ComposerTurnState)])
+    func composerStateAtBindingAndHydration(
+        head: String?, hydrated: Bool?, embedded: Bool, expected: ComposerTurnState
+    ) {
+        #expect(resolveComposerTurnState(headRunId: head, hydratedRowActive: hydrated,
+                                         embeddedStateActive: embedded) == expected)
     }
 
     // MARK: - Per-harness model field
@@ -1151,10 +1113,11 @@ import Testing
     }
     """
     let detail = try JSONDecoder().decode(RunDetail.self, from: Data(json.utf8))
-    #expect(detail.candidates.count == 2)
+    try #require(detail.candidates.count == 2)
     let a = detail.candidates[0]
     #expect(a.attemptId == "a01")
-    #expect(a.winner)
+    #expect(detail.candidates.filter(\.winner).map(\.attemptId) == ["a01"])
+    #expect(a.winner && a.finalReviewClean == true)
     #expect(a.diffstat?.additions == 25)
     let b = detail.candidates[1]
     #expect(b.errored)
@@ -1256,32 +1219,20 @@ import Testing
         }
     }
 
-    @Test func loginCreateEncodesExactSubscription() throws {
-        let login = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(
-            SetupJobCreateRequest(harness: .claude, action: .login)
-        )) as? [String: String])
-        #expect(login == ["harness": "claude", "action": "login", "authRequest": "subscription"])
-        let legacyHarness = #"{"id":"claude","status":"ok","manifest":null}"#
-        #expect(try JSONDecoder().decode(HarnessStatus.self, from: Data(legacyHarness.utf8)).authSources.isEmpty)
-        let currentHarness = """
-        {"id":"claude","status":"ok","manifest":null,
-         "authSources":[{"source":"native_session","availability":"available","verification":"passed","detail":"OAuth smoke passed"}]}
-        """
-        let status = try JSONDecoder().decode(HarnessStatus.self, from: Data(currentHarness.utf8))
-        #expect(status.authSources.first?.isVerifiedNativeSession == true)
-    }
-
-    @Test func setupJobCreateEncodesProfileIdOnlyWhenPresent() throws {
-        // A default-store login keeps the EXACT legacy body — no profileId key.
-        let dflt = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(
-            SetupJobCreateRequest(harness: .codex, action: .login)
-        )) as? [String: String])
-        #expect(dflt == ["harness": "codex", "action": "login", "authRequest": "subscription"])
-        // A profile login emits the profileId (INV-135).
-        let profile = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(
-            SetupJobCreateRequest(harness: .claude, action: .login, profileId: "work")
-        )) as? [String: String])
-        #expect(profile == ["harness": "claude", "action": "login", "authRequest": "subscription", "profileId": "work"])
+    @Test func setupLoginEncodesOnlyExplicitProfileAndFlow() throws {
+        func body(_ request: SetupJobCreateRequest) throws -> [String: String] {
+            try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: String])
+        }
+        let claude = ["harness": "claude", "action": "login", "authRequest": "subscription"]
+        let codex = ["harness": "codex", "action": "login", "authRequest": "subscription"]
+        #expect(try body(.init(harness: .claude, action: .login)) == claude)
+        #expect(try body(.init(harness: .codex, action: .login)) == codex)
+        var profile = claude
+        profile["profileId"] = "work"
+        #expect(try body(.init(harness: .claude, action: .login, profileId: "work")) == profile)
+        var browser = codex
+        browser["loginFlow"] = "browser_callback"
+        #expect(try body(.init(harness: .codex, action: .login, loginFlow: .browserCallback)) == browser)
     }
 
     @Test func setupJobDecodesNullableProfileId() throws {
@@ -1341,18 +1292,42 @@ import Testing
         """
         #expect(try JSONDecoder().decode(HarnessSettings.self, from: Data(legacy.utf8)).profileLimitAction == nil)
         // The patch emits the key ONLY when set (absent fields keep their stored value).
-        let patch = SettingsUpdateRequest(harnesses: ["claude": HarnessSettingsPatch(profileLimitAction: "rotate")])
+        let patch = SettingsUpdateRequest(harnesses: [
+            "claude": HarnessSettingsPatch(profileLimitAction: "rotate"),
+            "codex": HarnessSettingsPatch(enabled: false),
+        ])
         let object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(patch)) as? [String: Any])
         let harnesses = try #require(object["harnesses"] as? [String: Any])
         let claude = try #require(harnesses["claude"] as? [String: Any])
         #expect(claude["profileLimitAction"] as? String == "rotate")
         #expect(claude.keys.contains("enabled") == false)
+        let codex = try #require(harnesses["codex"] as? [String: Bool])
+        #expect(codex == ["enabled": false])
     }
 
-    @Test func setupConflictMessageExtractsDaemonReason() {
-        #expect(SetupLifecycleController.conflictMessage(#"{"detail":"another login is active"}"#) == "another login is active")
-        #expect(SetupLifecycleController.conflictMessage(#"{"error":"legacy shape"}"#) == "legacy shape")
-        #expect(SetupLifecycleController.conflictMessage("") == "Another login for this harness is already active for a different account.")
+    @Test func loginConflictReturnsToIdleWithTheDaemonReason() async {
+        defer { RequestStubURLProtocol.handler = nil }
+        let controller = SetupLifecycleController(gateway: RequestStubURLProtocol.client())
+        for (body, reason) in [
+            (#"{"detail":"another login is active"}"#, "another login is active"),
+            (#"{"error":"legacy shape"}"#, "legacy shape"),
+            (#"{"message":"already signing in"}"#, "already signing in"),
+            ("", "Another login for this harness is already active for a different account."),
+        ] {
+            RequestStubURLProtocol.handler = { request in
+                guard request.httpMethod == "POST", request.url?.path == "/v2/setup/jobs" else {
+                    throw TestTransportError.badRequest(request.url?.absoluteString ?? "nil")
+                }
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!
+                return (response, Data(body.utf8))
+            }
+            await controller.start(harness: "claude", action: "login")
+            let snapshot = await controller.snapshot()
+            #expect(snapshot.connection == .idle)
+            #expect(snapshot.job == nil)
+            #expect(snapshot.lastError == reason)
+        }
     }
 
     @Test func setupHarnessRejectsNonNativeLoginHarnesses() throws {
@@ -1453,6 +1428,15 @@ import Testing
         #expect(throws: DecodingError.self) {
             try JSONDecoder().decode(SetupJob.self, from: JSONSerialization.data(withJSONObject: object))
         }
+        // At the receipt boundary no missing job execution can mask the contradiction.
+        let started = try JSONSerialization.data(withJSONObject: native)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(SetupNativeCommandReceipt.self, from: started)
+        }
+        native["errorCode"] = "terminal_transport_failed"
+        let allowed = try JSONDecoder().decode(
+            SetupNativeCommandReceipt.self, from: JSONSerialization.data(withJSONObject: native))
+        #expect(allowed.commandStarted)
     }
 
     @Test func terminalTransportReceiptCodesMatchCommandStartBoundary() throws {
@@ -1528,14 +1512,14 @@ import Testing
         #expect(encoded["costUsd"] == nil)
     }
 
-    @Test func safelyTerminatedLoginCanRetry() {
-        #expect(makeSetupJob(id: "login", state: "timed_out", phase: .completed).canRetry)
-    }
-
     @Test func loginDeadlineCanBeExtendedDuringLaunchAndUserWait() {
         #expect(makeSetupJob(id: "launching", state: "waiting_for_input", phase: .launching).canExtend)
         #expect(makeSetupJob(id: "waiting", state: "waiting_for_input", phase: .awaitingUser).canExtend)
         #expect(!makeSetupJob(id: "verifying", state: "running", phase: .verifying).canExtend)
+        // The daemon carries an issued deadline forward into running/verifying.
+        let verifying = makeSetupJob(id: "verifying", state: "running", phase: .verifying,
+                                     deadlineAt: "2099-01-01T00:00:00Z")
+        #expect(!verifying.canExtend)
     }
 
     /// A VENDOR-owned sign-in window cannot be extended by anyone: Antigravity
@@ -1598,6 +1582,7 @@ import Testing
         #expect(reconciled.canRetry)
         #expect(confirmed.canRetry)
         #expect(confirmed.hasConfirmedTermination)
+        #expect(makeSetupJob(id: "login", state: "timed_out", phase: .completed).canRetry)
     }
 
     @Test func controllerRecoversUnsafeTerminalAndDoesNotRetryIt() async {
@@ -1683,16 +1668,6 @@ import Testing
 
     // MARK: - D-17 device-code disclosure
 
-    @Test func createRequestEmitsLoginFlowOnlyWhenSet() throws {
-        let encoder = JSONEncoder()
-        let plain = try encoder.encode(SetupJobCreateRequest(harness: .codex, action: .login))
-        #expect(!(String(data: plain, encoding: .utf8) ?? "").contains("loginFlow"))
-        let selected = try encoder.encode(
-            SetupJobCreateRequest(harness: .codex, action: .login, loginFlow: .browserCallback))
-        let json = try #require(JSONSerialization.jsonObject(with: selected) as? [String: Any])
-        #expect(json["loginFlow"] as? String == "browser_callback")
-    }
-
     @Test func snapshotAndEventCarryTheTransientDeviceCode() throws {
         let awaiting = makeSetupJob(
             id: "dc", state: "waiting_for_input", phase: .awaitingUser, harness: .codex)
@@ -1708,24 +1683,27 @@ import Testing
         #expect(roundSnap.deviceCode == disclosure)
         #expect(roundEvent.deviceCode == disclosure)
         #expect(roundSnap.deviceCode?.hasUserCode == true)
+        let callback = SetupDeviceCodeDisclosure(
+            flow: .chatgpt, verificationUrl: "https://auth.openai.com/cb", userCode: "")
+        #expect(!callback.hasUserCode)
         // A snapshot without the overlay decodes with a nil disclosure (backward compat).
         let bare = SetupJobSnapshot(job: awaiting, cursor: "c", sequence: 1)
         #expect(try decoder.decode(SetupJobSnapshot.self, from: encoder.encode(bare)).deviceCode == nil)
     }
 
-    /// A terminal-mode claude/cursor login captures its vendor sign-in URL and
-    /// discloses it through the SAME overlay, so the whole card must survive
-    /// the trip. While the DTO admitted codex alone, the wire payload the
-    /// daemon really sends decoded to nothing and the login card stayed blank.
+    /// The link must survive both envelopes. A paste field is distinct from a device code.
     @Test func terminalLoginOauthUrlDisclosureSurvivesEveryManagedHarness() throws {
-        let disclosure = SetupDeviceCodeDisclosure(
-            flow: .oauthUrl,
-            verificationUrl: "https://claude.ai/oauth/authorize?state=abc", userCode: "")
-        let encoder = JSONEncoder(); let decoder = JSONDecoder()
-        // `oauth_url` is the wire spelling; a Swift-only case name would decode
-        // to nothing regardless of what the envelope admits.
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
         #expect(SetupLoginDisclosureFlow.oauthUrl.rawValue == "oauth_url")
-        for harness in [SetupHarness.claude, .cursor, .codex] {
+        #expect(SetupLoginDisclosureFlow.oauthUrlInput.rawValue == "oauth_url_input")
+        let routes: [(SetupHarness, SetupLoginDisclosureFlow)] = [
+            (.claude, .oauthUrl), (.cursor, .oauthUrl), (.codex, .oauthUrl), (.grok, .oauthUrl),
+            (.claude, .oauthUrlInput), (.agy, .oauthUrlInput),
+        ]
+        for (harness, flow) in routes {
+            let disclosure = SetupDeviceCodeDisclosure(
+                flow: flow, verificationUrl: "https://claude.ai/oauth/authorize?state=abc", userCode: "")
             let awaiting = makeSetupJob(
                 id: "oauth", state: "waiting_for_input", phase: .awaitingUser, harness: harness)
             #expect(awaiting.admitsDeviceCodeDisclosure)
@@ -1735,15 +1713,10 @@ import Testing
                 jobId: "oauth", cursor: "c2", previousCursor: "c1", sequence: 2, time: "t",
                 state: .waitingForInput, message: awaiting.message, job: awaiting,
                 deviceCode: disclosure)
-            #expect(
-                try decoder.decode(SetupJobSnapshot.self, from: encoder.encode(snapshot))
-                    .deviceCode == disclosure)
-            #expect(
-                try decoder.decode(SetupJobEvent.self, from: encoder.encode(event))
-                    .deviceCode == disclosure)
-            // URL-only, exactly like the browser-callback flow: the card must
-            // not promise a one-time code it does not have.
-            #expect(!disclosure.hasUserCode)
+            let received = try decoder.decode(SetupJobSnapshot.self, from: encoder.encode(snapshot))
+            let update = try decoder.decode(SetupJobEvent.self, from: encoder.encode(event))
+            #expect(received.deviceCode == disclosure && received.deviceCode?.hasUserCode == false)
+            #expect(update.deviceCode == disclosure && update.deviceCode?.hasUserCode == false)
         }
     }
 
@@ -1786,12 +1759,6 @@ import Testing
         }
     }
 
-    @Test func browserCallbackDisclosureHasNoUserCode() {
-        let disclosure = SetupDeviceCodeDisclosure(
-            flow: .chatgpt, verificationUrl: "https://auth.openai.com/cb", userCode: "")
-        #expect(!disclosure.hasUserCode)
-    }
-
     @Test func controllerThreadsDeviceCodeWhileAwaitingAndClearsOnTerminal() async {
         let awaiting = makeSetupJob(
             id: "login", state: "waiting_for_input", phase: .awaitingUser, harness: .codex)
@@ -1815,6 +1782,7 @@ import Testing
         #expect(awaitingSnap?.deviceCode == disclosure)
         // …and the terminal transition clears it.
         let terminal = await firstSnapshot(in: updates) { $0.connection == .terminal }
+        #expect(terminal?.job == done)
         #expect(terminal?.deviceCode == nil)
     }
 
@@ -1862,18 +1830,25 @@ import Testing
             id: "login-cancel", state: "waiting_for_input", phase: .awaitingUser, harness: .codex)
         let disclosure = SetupDeviceCodeDisclosure(
             flow: .chatgptDeviceCode, verificationUrl: "https://chatgpt.com/device", userCode: "CANCEL-1")
-        let gateway = FakeSetupGateway(
-            listResult: [awaiting], snapshots: [awaiting, awaiting, awaiting],
-            streams: [.pending, .pending], deviceCode: disclosure)
+        let gate = AsyncTestGate()
+        let cancelled = makeSetupJob(
+            id: "login-cancel", state: "cancelled", phase: .completed, harness: .codex)
+        let gateway = MutationRaceGateway(
+            active: awaiting, cancelled: cancelled, cancelGate: gate, deviceCode: disclosure)
         let controller = SetupLifecycleController(gateway: gateway, reconnectDelays: [.zero])
         let initial = await controller.updates()
         await controller.recoverActiveJob(harness: "codex")
         #expect(await firstSnapshot(in: initial) { $0.deviceCode == disclosure } != nil)
 
-        let transitions = await controller.updates()
-        await controller.cancel()
-        let cancelling = await firstSnapshot(in: transitions) { $0.connection == .recovering }
-        #expect(cancelling?.deviceCode == nil)
+        let cancellation = Task { await controller.cancel() }
+        await gate.waitUntilSuspended()
+        let cancelling = await controller.snapshot()
+        #expect(cancelling.connection == .recovering)
+        #expect(cancelling.job == awaiting)
+        #expect(cancelling.deviceCode == nil)
+        await gate.resume()
+        await cancellation.value
+        #expect(await controller.snapshot().job == cancelled)
     }
 
     @Test func authoritativeAwaitingEventCanClearAStaleDeviceCode() async {
@@ -1914,8 +1889,18 @@ import Testing
         let controller = SetupLifecycleController(gateway: gateway, reconnectDelays: [.zero])
         let updates = await controller.updates()
         await controller.recoverActiveJob(harness: "codex")
-        let lost = await firstSnapshot(in: updates) { $0.connection == .streamLost }
-        #expect(lost?.reconnectAttempt == SetupLifecycleController.maximumReconnects)
+        var showedCode = false
+        var lost: SetupLifecycleSnapshot?
+        for await update in updates {
+            if update.connection == .streamLost {
+                lost = update
+                break
+            }
+            if update.job == awaiting, update.deviceCode == disclosure { showedCode = true }
+        }
+        #expect(showedCode)
+        #expect(lost?.job == awaiting)
+        #expect(lost?.reconnectAttempt == 5)
         #expect(lost?.deviceCode == nil)
     }
 
@@ -1940,8 +1925,6 @@ import Testing
     @Test(arguments: ["wrong_predecessor", "duplicate_cursor", "regressive_sequence"])
     func controllerResnapshotsOnBrokenCursorChains(_ defect: String) async {
         let active = makeSetupJob(id: "broken", state: "running", phase: .verifying)
-        let first = SetupJobEvent(jobId: active.jobId, cursor: "cursor-15", previousCursor: "cursor-snapshot-1",
-                                  sequence: 15, time: "t1", state: active.state, message: active.message, job: active)
         let broken: SetupJobEvent = switch defect {
         case "wrong_predecessor":
             SetupJobEvent(jobId: active.jobId, cursor: "cursor-42", previousCursor: "wrong",
@@ -1953,7 +1936,12 @@ import Testing
             SetupJobEvent(jobId: active.jobId, cursor: "cursor-42", previousCursor: "cursor-15",
                           sequence: 14, time: "t2", state: active.state, message: active.message, job: active)
         }
-        let attempts = Array(repeating: FakeStreamResult.events([first, broken]), count: 6)
+        let attempts = (1...6).map { attempt in
+            let first = SetupJobEvent(
+                jobId: active.jobId, cursor: "cursor-15", previousCursor: "cursor-snapshot-\(attempt)",
+                sequence: 15, time: "t1", state: active.state, message: active.message, job: active)
+            return FakeStreamResult.events([first, broken])
+        }
         let gateway = FakeSetupGateway(
             listResult: [active], snapshots: Array(repeating: active, count: 6), streams: attempts
         )
@@ -1962,8 +1950,9 @@ import Testing
         await controller.recoverActiveJob(harness: "claude")
         let lost = await firstSnapshot(in: updates) { $0.connection == .streamLost }
         #expect(lost?.reconnectAttempt == 5)
-        #expect(lost?.lastError?.contains("mismatch") == true)
+        #expect(lost?.lastError?.contains("setup event identity/cursor mismatch") == true)
         #expect(gateway.getCount == 6)
+        #expect(gateway.streamCount == 6)
     }
 
     @Test func interruptedUnknownEventStopsObservationAsTerminal() async {
@@ -2008,7 +1997,8 @@ import Testing
         let controller = SetupLifecycleController(gateway: gateway, reconnectDelays: [.zero])
         let updates = await controller.updates()
         await controller.recoverActiveJob(harness: "claude")
-        _ = await firstSnapshot(in: updates) { $0.connection == .terminal }
+        let terminal = await firstSnapshot(in: updates) { $0.connection == .terminal }
+        #expect(terminal?.job == done)
         await controller.detach()
         #expect(gateway.getCount == 1)
         #expect(gateway.cancelCount == 0)
@@ -2072,36 +2062,42 @@ import Testing
     }
 
     @Test func gatewayRejectsSetupPointResponsesForAnotherRequestedJob() async throws {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let session = URLSession(configuration: config)
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t", session: session)
+        let client = RequestStubURLProtocol.client()
         defer { RequestStubURLProtocol.handler = nil }
 
-        let wrong = makeSetupJob(id: "other", state: "running", phase: .verifying)
-        let jobData = try JSONEncoder().encode(wrong)
-        let snapshotData = try JSONEncoder().encode(
-            SetupJobSnapshot(job: wrong, cursor: "cursor", sequence: 1))
-        RequestStubURLProtocol.handler = { request in
-            let data = request.url?.path.hasSuffix("/snapshot") == true
-                ? snapshotData : jobData
-            return (Self.response(for: request), data)
+        var routes: [String] = []
+        func respond(with job: SetupJob) throws {
+            let data = try JSONEncoder().encode(job)
+            let snapshot = try JSONEncoder().encode(SetupJobSnapshot(job: job, cursor: "cursor", sequence: 1))
+            RequestStubURLProtocol.handler = { request in
+                let path = request.url?.path ?? ""
+                routes.append("\(request.httpMethod ?? "") \(path)")
+                return (Self.response(for: request), path.hasSuffix("/snapshot") ? snapshot : data)
+            }
         }
+        let expected = ["GET /v2/setup/jobs/wanted", "GET /v2/setup/jobs/wanted/snapshot",
+                        "POST /v2/setup/jobs/wanted/cancel", "POST /v2/setup/jobs/wanted/reconcile",
+                        "POST /v2/setup/jobs/wanted/extend"]
+        let wanted = makeSetupJob(id: "wanted", state: "running", phase: .verifying)
+        try respond(with: wanted)
+        #expect(try await client.setupJob(jobId: "wanted") == wanted)
+        #expect(try await client.setupJobSnapshot(jobId: "wanted").job == wanted)
+        #expect(try await client.cancelSetupJob(jobId: "wanted") == wanted)
+        #expect(try await client.reconcileSetupJob(jobId: "wanted") == wanted)
+        #expect(try await client.extendSetupJob(jobId: "wanted") == wanted)
+        #expect(routes == expected)
 
-        await #expect(throws: GatewayError.self) { try await client.setupJob(jobId: "wanted") }
-        await #expect(throws: GatewayError.self) {
+        routes.removeAll()
+        try respond(with: makeSetupJob(id: "other", state: "running", phase: .verifying))
+        let mismatch = GatewayError.decoding("setup response does not match its requested job")
+        await #expect(throws: mismatch) { try await client.setupJob(jobId: "wanted") }
+        await #expect(throws: GatewayError.decoding("setup snapshot does not match its requested job")) {
             try await client.setupJobSnapshot(jobId: "wanted")
         }
-        await #expect(throws: GatewayError.self) {
-            try await client.cancelSetupJob(jobId: "wanted")
-        }
-        await #expect(throws: GatewayError.self) {
-            try await client.reconcileSetupJob(jobId: "wanted")
-        }
-        await #expect(throws: GatewayError.self) {
-            try await client.extendSetupJob(jobId: "wanted")
-        }
+        await #expect(throws: mismatch) { try await client.cancelSetupJob(jobId: "wanted") }
+        await #expect(throws: mismatch) { try await client.reconcileSetupJob(jobId: "wanted") }
+        await #expect(throws: mismatch) { try await client.extendSetupJob(jobId: "wanted") }
+        #expect(routes == expected)
     }
 
     /// The one-shot sign-in input (`POST /v2/setup/jobs/:id/input`) must land on
@@ -2109,11 +2105,7 @@ import Testing
     /// else, and refuse a response describing a DIFFERENT job — the same
     /// identity pin every other setup point response gets.
     @Test func gatewaySendsSignInInputToItsOwnJobAndRejectsAForeignResponse() async throws {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let session = URLSession(configuration: config)
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t", session: session)
+        let client = RequestStubURLProtocol.client()
         defer { RequestStubURLProtocol.handler = nil }
 
         let waiting = makeSetupJob(id: "login-1", state: "waiting_for_input", phase: .awaitingUser)
@@ -2132,7 +2124,8 @@ import Testing
         let body = try #require(seen.body)
         #expect(try JSONDecoder().decode(SetupJobInputRequest.self, from: body).value == "PASTE-42")
         // The body is EXACTLY the one wire field — no job/profile echo riding along.
-        #expect(try #require(JSONSerialization.jsonObject(with: body) as? [String: Any]).count == 1)
+        let sent = try #require(JSONSerialization.jsonObject(with: body) as? [String: String])
+        #expect(sent == ["value": "PASTE-42"])
 
         await #expect(throws: GatewayError.self) {
             try await client.submitSetupJobInput(jobId: "another", value: "PASTE-42")
@@ -2169,17 +2162,20 @@ import Testing
             inputRefusal: GatewayError.http(
                 status: 409, body: #"{"detail":"sign-in input was already submitted for this login"}"#))
         let refused = SetupLifecycleController(gateway: refusing, reconnectDelays: [.zero])
+        let beforeRefusal = await refused.updates()
         await refused.recoverActiveJob(harness: "claude")
+        #expect(await firstSnapshot(in: beforeRefusal) { $0.deviceCode == disclosure } != nil)
         #expect(await refused.submitInput("PASTE-42")
                 == "sign-in input was already submitted for this login")
-        #expect(await refused.snapshot().connection != .streamLost)
+        let afterRefusal = await refused.snapshot()
+        #expect(refusing.inputCount == 1)
+        #expect(afterRefusal.connection == .connected)
+        #expect(afterRefusal.job == awaiting)
+        #expect(afterRefusal.deviceCode == disclosure)
     }
 
     @Test func gatewaySetupSSEFailsVisiblyOnUnknownMalformedMismatchedEOFAndOverflow() async throws {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let session = URLSession(configuration: config)
-        let client = GatewayClient(baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t", session: session)
+        let client = RequestStubURLProtocol.client()
         defer { RequestStubURLProtocol.handler = nil }
 
         func install(_ body: String) {
@@ -2273,11 +2269,9 @@ import Testing
         #expect(String(describing: overflow.1).contains("buffer overflow"))
     }
 
-    @Test func gatewayGlobalSSEUsesAndValidatesOpaqueJournalCursor() async {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let session = URLSession(configuration: config)
-        let client = GatewayClient(baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t", session: session)
+    @Test(arguments: ["epoch-a:42", "epoch-b:42"])
+    func gatewayGlobalSSEUsesAndValidatesOpaqueJournalCursor(_ frameID: String) async {
+        let client = RequestStubURLProtocol.client()
         defer { RequestStubURLProtocol.handler = nil }
 
         RequestStubURLProtocol.handler = { request in
@@ -2285,7 +2279,7 @@ import Testing
                   request.value(forHTTPHeaderField: "Last-Event-ID") == "epoch-a:41" else {
                 throw TestTransportError.badRequest(request.url?.absoluteString ?? "nil")
             }
-            let body = "id: epoch-a:42\nevent: run.event\ndata: {\"schemaVersion\":1,\"cursor\":\"epoch-a:42\",\"partition\":\"global\",\"type\":\"run.event\",\"observedAt\":\"2026-07-15T00:00:00.000Z\",\"payload\":{\"run_id\":\"run-1\",\"type\":\"run.completed\"}}\n\nevent: end\ndata: {}\n\n"
+            let body = "id: \(frameID)\nevent: run.event\ndata: {\"schemaVersion\":1,\"cursor\":\"epoch-a:42\",\"partition\":\"global\",\"type\":\"run.event\",\"observedAt\":\"2026-07-15T00:00:00.000Z\",\"payload\":{\"run_id\":\"run-1\",\"type\":\"run.completed\"}}\n\nevent: end\ndata: {}\n\n"
             let response = HTTPURLResponse(
                 url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
                 headerFields: ["Content-Type": "text/event-stream; charset=utf-8"]
@@ -2296,21 +2290,25 @@ import Testing
         var events: [JournalEvent] = []
         do {
             for try await event in client.globalEvents(lastEventId: "epoch-a:41") { events.append(event) }
+            #expect(frameID == "epoch-a:42")
+            #expect(events.count == 1)
+            #expect(events.first?.cursor == "epoch-a:42")
+            #expect(events.first?.payload["run_id"]?.stringValue == "run-1")
+        } catch GatewayError.decoding {
+            #expect(frameID != "epoch-a:42")
+            #expect(events.isEmpty)
         } catch {
             Issue.record("unexpected global SSE error: \(error)")
         }
-        #expect(events.count == 1)
-        #expect(events.first?.cursor == "epoch-a:42")
-        #expect(events.first?.payload["run_id"]?.stringValue == "run-1")
     }
 
     @Test func gatewayEncodesFreshHarnessAndSetupRecoveryQueries() async throws {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let session = URLSession(configuration: config)
-        let client = GatewayClient(baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t", session: session)
+        defer { RequestStubURLProtocol.handler = nil }
+        let client = RequestStubURLProtocol.client()
+        var gets: [String] = []
 
         RequestStubURLProtocol.handler = { request in
+            if request.httpMethod == "GET" { gets.append(request.url?.path ?? "") }
             guard request.url?.path == "/v2/harnesses", request.url?.query == "fresh=true" else {
                 throw TestTransportError.badRequest(request.url?.absoluteString ?? "nil")
             }
@@ -2321,6 +2319,7 @@ import Testing
         RequestStubURLProtocol.handler = { request in
             let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let values = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+            if request.httpMethod == "GET" { gets.append(request.url?.path ?? "") }
             guard request.url?.path == "/v2/setup/jobs",
                   values == ["harness":"claude", "active":"true", "limit":"1"] else {
                 throw TestTransportError.badRequest(request.url?.absoluteString ?? "nil")
@@ -2328,42 +2327,37 @@ import Testing
             return (Self.response(for: request), Data(#"{"jobs":[]}"#.utf8))
         }
         _ = try await client.listSetupJobs(filter: SetupJobListFilter(harness: "claude", active: true, limit: 1))
-        RequestStubURLProtocol.handler = nil
+        #expect(gets == ["/v2/harnesses", "/v2/setup/jobs"])
     }
 
-    @Test func gatewayHarnessModelsRouteRidesAsAQueryItemNotAPercentEncodedPath() throws {
+    @Test func gatewayHarnessModelsRouteRidesAsAQueryItemNotAPercentEncodedPath() async throws {
         // QA-055b: the model-route filter MUST be a real query item. The prior
         // spelling appended "models?route=api_key" as a PATH segment, so
         // `appendingPathComponent` percent-encoded the `?` into `%3F` and the
         // daemon 404'd (per-turn model rows hung on "Loading models…").
-        let client = GatewayClient(baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t")
-
-        let unfiltered = client.harnessModelsRequest(harnessId: "claude", route: nil)
-        #expect(unfiltered.url?.path == "/v2/harnesses/claude/models")
-        #expect(unfiltered.url?.query == nil)
-
-        let filtered = client.harnessModelsRequest(harnessId: "claude", route: "api_key")
-        // The `?` and query live in the QUERY, never encoded into the path.
-        #expect(filtered.url?.path == "/v2/harnesses/claude/models")
-        let items = URLComponents(url: filtered.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        #expect(items == [URLQueryItem(name: "route", value: "api_key")])
-        let absolute = filtered.url?.absoluteString ?? ""
-        #expect(!absolute.contains("%3F"))
-        #expect(!absolute.contains("models%3F"))
-        #expect(absolute.hasSuffix("/v2/harnesses/claude/models?route=api_key"))
+        defer { RequestStubURLProtocol.handler = nil }
+        let client = RequestStubURLProtocol.client()
+        var urls: [String] = []
+        RequestStubURLProtocol.handler = { request in
+            #expect(request.httpMethod == "GET")
+            urls.append(try #require(request.url?.absoluteString))
+            let reply = #"{"harnessId":"claude","models":[],"source":"none"}"#
+            return (Self.response(for: request), Data(reply.utf8))
+        }
+        _ = try await client.harnessModels(harnessId: "claude")
+        _ = try await client.harnessModels(harnessId: "claude", route: "api_key")
+        #expect(urls == [
+            "http://127.0.0.1:1234/v2/harnesses/claude/models",
+            "http://127.0.0.1:1234/v2/harnesses/claude/models?route=api_key",
+        ])
     }
 
-    @Test func gatewayHandshakeRetainsEngineBuildIdentity() async throws {
+    @Test func handshakeCarriesEngineIdentityAndServingModeAcrossDaemonVersions() async throws {
         // QA-002: the handshake helper must RETAIN the typed engine {version,sha}
         // instead of discarding it — the About panel needs it. `ok` still gates
         // connectivity; a missing engine object never demotes the connection.
         defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config)
-        )
+        let client = RequestStubURLProtocol.client()
         func stub(handshakeBody: String) {
             RequestStubURLProtocol.handler = { request in
                 switch (request.httpMethod, request.url?.path) {
@@ -2383,64 +2377,27 @@ import Testing
         #expect(withEngine.engine == EngineBuildIdentity(
             version: "3.1.0", sha: "abc123def4567890", entry: "/opt/claudexor/daemon.js"))
 
-        // A daemon that omits `engine` still connects; identity is simply nil.
+        // Older daemons omit engine and servingMode. They still admit normal connections.
         stub(handshakeBody: #"{"protocolMajor":3,"compatible":true,"operationsPath":"/v2/operations"}"#)
         let noEngine = try await client.handshake()
         #expect(noEngine.ok)
         #expect(noEngine.engine == nil)
-    }
+        #expect(noEngine.servingMode == nil)
+        #expect(!noEngine.recoveryOnly)
 
-    @Test func gatewayHandshakeCarriesServingModeAndRecoveryOnlyFact() async throws {
-        // Issue #165 D5: a recovery-only daemon reports servingMode in the
-        // handshake so the app can stay in Connecting instead of adopting a
-        // client whose product routes are typed-refused. Absent servingMode
-        // (older daemons) must keep meaning normal admission.
-        defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config)
-        )
-        func stub(handshakeBody: String) {
-            RequestStubURLProtocol.handler = { request in
-                switch (request.httpMethod, request.url?.path) {
-                case ("GET", "/healthz"):
-                    return (Self.response(for: request), Data(#"{"ok":true}"#.utf8))
-                case ("POST", "/v2/handshake"):
-                    return (Self.response(for: request), Data(handshakeBody.utf8))
-                default:
-                    throw TestTransportError.badRequest(request.url?.absoluteString ?? "nil")
-                }
-            }
+        // #165: a recovery-only daemon must not be adopted for product routes.
+        for mode in ["normal", "recovery_only"] {
+            stub(handshakeBody: #"{"protocolMajor":3,"compatible":true,"operationsPath":"/v2/operations","servingMode":"\#(mode)"}"#)
+            let reply = try await client.handshake()
+            #expect(reply.ok)
+            #expect(reply.servingMode == mode)
+            #expect(reply.recoveryOnly == (mode == "recovery_only"))
         }
-
-        stub(handshakeBody: #"{"protocolMajor":3,"compatible":true,"operationsPath":"/v2/operations","servingMode":"recovery_only"}"#)
-        let recovering = try await client.handshake()
-        #expect(recovering.ok)
-        #expect(recovering.servingMode == "recovery_only")
-        #expect(recovering.recoveryOnly)
-
-        stub(handshakeBody: #"{"protocolMajor":3,"compatible":true,"operationsPath":"/v2/operations","servingMode":"normal"}"#)
-        let serving = try await client.handshake()
-        #expect(serving.servingMode == "normal")
-        #expect(!serving.recoveryOnly)
-
-        // Pre-#165 daemons omit the field entirely: normal admission.
-        stub(handshakeBody: #"{"protocolMajor":3,"compatible":true,"operationsPath":"/v2/operations"}"#)
-        let legacy = try await client.handshake()
-        #expect(legacy.servingMode == nil)
-        #expect(!legacy.recoveryOnly)
     }
 
     @Test func gatewayUploadsExactBytesAndFinalizesDigestBeforeReturningReference() async throws {
         defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config)
-        )
+        let client = RequestStubURLProtocol.client()
         let payload = Data("generic sentinel".utf8)
         var step = 0
         RequestStubURLProtocol.handler = { request in
@@ -2494,13 +2451,10 @@ import Testing
 
     @Test func gatewayHealthNegotiatesV3BeforeReportingReady() async throws {
         defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config)
-        )
+        let client = RequestStubURLProtocol.client()
+        var requests: [String] = []
         RequestStubURLProtocol.handler = { request in
+            requests.append(request.url?.path ?? "")
             switch (request.httpMethod, request.url?.path) {
             case ("GET", "/healthz"):
                 return (Self.response(for: request), Data(#"{"ok":true}"#.utf8))
@@ -2521,16 +2475,19 @@ import Testing
             }
         }
         #expect(try await client.health())
+        #expect(requests == ["/healthz", "/v2/handshake"])
+        RequestStubURLProtocol.handler = { request in
+            let data = request.url?.path == "/healthz"
+                ? #"{"ok":true}"#
+                : #"{"protocolMajor":2,"compatible":true,"operationsPath":"/v2/operations"}"#
+            return (Self.response(for: request), Data(data.utf8))
+        }
+        #expect(try await !client.health())
     }
 
     @Test func gatewayRefreshesOneExactAuthSourceAndDecodesControlProblems() async throws {
         defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config)
-        )
+        let client = RequestStubURLProtocol.client()
         RequestStubURLProtocol.handler = { request in
             let body = try #require(testRequestBody(request))
             let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: String])
@@ -2580,59 +2537,34 @@ import Testing
     /// failure propagates as `.decoding` so the load reads as FAILED (the app layer
     /// then renders error + Retry, never a false "no artifacts" over a real error).
     @Test func listRunArtifactsPropagatesMalformed200InsteadOfEmptyGallery() async throws {
-        defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config)
-        )
-        RequestStubURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/r/artifacts" else {
-                throw TestTransportError.badRequest(request.url?.absoluteString ?? "nil")
-            }
-            // 200, but the body is not the `{ "artifacts": [...] }` shape.
-            return (Self.response(for: request), Data(#"{"unexpected":true}"#.utf8))
-        }
-        await #expect(throws: GatewayError.self) {
-            _ = try await client.listRunArtifacts(runId: "r")
-        }
+        try await checkGallery("/v2/runs/r/artifacts") { try await $0.listRunArtifacts(runId: "r") }
     }
 
     @Test func listProducedFilesPropagatesMalformed200InsteadOfEmptyGallery() async throws {
-        defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config)
-        )
-        RequestStubURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/r/produced" else {
-                throw TestTransportError.badRequest(request.url?.absoluteString ?? "nil")
-            }
-            return (Self.response(for: request), Data(#"{"unexpected":true}"#.utf8))
-        }
-        await #expect(throws: GatewayError.self) {
-            _ = try await client.listProducedFiles(runId: "r")
-        }
+        try await checkGallery("/v2/runs/r/produced") { try await $0.listProducedFiles(runId: "r") }
     }
 
-    /// A well-formed 200 with an EMPTY `artifacts` array remains an honest empty
-    /// gallery (never conflated with the malformed-200 failure above).
-    @Test func listRunArtifactsWellFormedEmptyStaysEmpty() async throws {
+    private func checkGallery(
+        _ path: String, load: (GatewayClient) async throws -> [ArtifactInfo]
+    ) async throws {
         defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config)
-        )
+        let client = RequestStubURLProtocol.client()
+        var requests: [String] = []
         RequestStubURLProtocol.handler = { request in
-            (Self.response(for: request), Data(#"{"artifacts":[]}"#.utf8))
+            let json = requests.isEmpty ? #"{"artifacts":[]}"# : #"{"unexpected":true}"#
+            requests.append("\(request.httpMethod ?? "") \(request.url?.path ?? "")")
+            return (Self.response(for: request), Data(json.utf8))
         }
-        let artifacts = try await client.listRunArtifacts(runId: "r")
-        #expect(artifacts.isEmpty)
+
+        let empty = try await load(client)
+        #expect(empty.isEmpty)
+        await #expect {
+            _ = try await load(client)
+        } throws: { error in
+            if case GatewayError.decoding = error { return true }
+            return false
+        }
+        #expect(requests == ["GET \(path)", "GET \(path)"])
     }
 
     @Test func authReadinessRejectsMismatchedAndUnknownResponseFields() throws {
@@ -2644,7 +2576,10 @@ import Testing
         #expect(throws: DecodingError.self) {
             try JSONDecoder().decode(AuthReadinessRefreshResponse.self, from: Data(mismatch.utf8))
         }
-        let unknown = mismatch.replacingOccurrences(
+        let valid = mismatch.replacingOccurrences(of: "api_key_env", with: "native_session")
+        let matched = try JSONDecoder().decode(AuthReadinessRefreshResponse.self, from: Data(valid.utf8))
+        #expect(matched.readiness.source == .nativeSession)
+        let unknown = valid.replacingOccurrences(
             of: #""verification":"passed""#,
             with: #""verification":"passed","future":true"#
         )
@@ -2747,11 +2682,7 @@ import Testing
 
     @Test func gatewayPatchesCredentialProfileEnabled() async throws {
         defer { RequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config))
+        let client = RequestStubURLProtocol.client()
 
         RequestStubURLProtocol.handler = { request in
             guard request.httpMethod == "PATCH",
@@ -2835,7 +2766,7 @@ private func makeSetupJob(id: String, state: String,
                           phase: SetupJobPhase, outcome: SetupJobOutcome? = nil,
                           terminationReconciliation: SetupTerminationReconciliation? = nil,
                           harness: SetupHarness = .claude,
-                          deadlineFixed: Bool? = nil) -> SetupJob {
+                          deadlineFixed: Bool? = nil, deadlineAt: String? = nil) -> SetupJob {
     let typedState = SetupJobState(rawValue: state)!
     let terminal = typedState == .succeeded || typedState == .failed || typedState == .cancelled
         || typedState == .timedOut || typedState == .interruptedUnknown || typedState == .notSupported
@@ -2849,7 +2780,7 @@ private func makeSetupJob(id: String, state: String,
     case .queued, .running, .waitingForInput: nil
     }
     return SetupJob(jobId: id, harness: harness, action: .login, state: typedState, phase: phase,
-             deadlineAt: state == "waiting_for_input" ? "2099-01-01T00:00:00Z" : nil,
+             deadlineAt: deadlineAt ?? (state == "waiting_for_input" ? "2099-01-01T00:00:00Z" : nil),
              deadlineFixed: deadlineFixed,
              outcome: outcome ?? defaultOutcome, message: state, createdAt: "2026-07-13T00:00:00Z",
              startedAt: typedState == .queued ? nil : "2026-07-13T00:00:01Z",
@@ -3028,10 +2959,13 @@ private struct MutationRaceGateway: SetupJobGateway {
     let active: SetupJob
     let cancelled: SetupJob
     let cancelGate: AsyncTestGate
+    var deviceCode: SetupDeviceCodeDisclosure?
 
     func createSetupJob(_ body: SetupJobCreateRequest) async throws -> SetupJob { active }
     func listSetupJobs(filter: SetupJobListFilter) async throws -> [SetupJob] { [active] }
-    func setupJobSnapshot(jobId: String) async throws -> SetupJobSnapshot { SetupJobSnapshot(job: active, cursor: "cursor", sequence: 1) }
+    func setupJobSnapshot(jobId: String) async throws -> SetupJobSnapshot {
+        SetupJobSnapshot(job: active, cursor: "cursor", sequence: 1, deviceCode: deviceCode)
+    }
     func extendSetupJob(jobId: String) async throws -> SetupJob { active }
     func reconcileSetupJob(jobId: String) async throws -> SetupJob { active }
     func submitSetupJobInput(jobId: String, value: String) async throws -> SetupJob { active }
@@ -3065,6 +2999,14 @@ private final class HeldResponseRelease: @unchecked Sendable {
 }
 
 private final class RequestStubURLProtocol: URLProtocol {
+    static func client() -> GatewayClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RequestStubURLProtocol.self]
+        return GatewayClient(
+            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
+            session: URLSession(configuration: config))
+    }
+
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
     /// Non-nil: a response stays open after its body until the client tears it
     /// down. Captured per load, so an earlier finished load can never report.
@@ -3200,10 +3142,14 @@ extension ClaudexorKitTests {
         #expect(refused.availability == "available" && refused.verification == "failed")
         let older = try status(#""availability":"available","verification":"failed","verification_source":"vendor""#)
         #expect(older.verificationReason == nil && !older.isUnsupportedLocation)
-        // Empty or unknown values, a missing source and a contradicting status read as no reason.
+        // An unknown value survives decoding without changing readiness.
+        for reason in ["", "future_reason"] {
+            let unknown = try status(#""availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"\#(reason)""#)
+            #expect(unknown.verificationReason == reason)
+            #expect(!unknown.isUnsupportedLocation)
+        }
         for unread in [
-            #""availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"""#,
-            #""availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"future_reason""#,
+            #""availability":"available","verification":"failed","verification_source":"local_store","verification_reason":"unsupported_location""#,
             #""availability":"available","verification":"failed","verification_reason":"unsupported_location""#,
             #""availability":"available","verification":"passed","verification_source":"vendor","verification_reason":"unsupported_location""#,
             #""availability":"unavailable","verification":"failed","verification_source":"vendor","verification_reason":"unsupported_location""#,

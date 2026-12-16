@@ -17,6 +17,26 @@ extension KeyboardFocusTests {
 @MainActor @Suite(.serialized)
 struct HistoryMockupRenderingTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CX_HISTORY_MOCKUP"] == "1"))
+    func workspaceExposesTerminalOnlyForRemoteThreads() async throws {
+        let app = NSApplication.shared
+        let policy = app.activationPolicy()
+        app.setActivationPolicy(.prohibited)
+        defer { app.setActivationPolicy(policy) }
+
+        let common = ["Changes", "Artifacts", "Evidence"]
+        for remote in [false, true] {
+            let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
+            model.selectedExecutionLocation = remote ? .remote(UUID()) : .local
+            model.selectedThreadDetail = try HistoryMockupFixtures.make(count: 0).0
+            let (host, window) = makeWindow(ThreadWorkspacePanel().environment(model), width: 900, appearance: .aqua)
+            defer { window.close() }
+            await settle(host)
+            let tabs = hostedAccessibilityText(host).filter { common.contains($0) || $0 == "Terminal" }
+            #expect(tabs == (remote ? common + ["Terminal"] : common))
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CX_HISTORY_MOCKUP"] == "1"))
     func evictingSelectedProseClearsItsPresentationFocus() async throws {
         let app = NSApplication.shared
         let policy = app.activationPolicy()
@@ -73,6 +93,7 @@ struct HistoryMockupRenderingTests {
         history.presentation.focusedMessages.insert("mock-turn-0")
         history.presentation.selectedMessages.insert("mock-turn-0")
         await settle(host)
+        #expect(state.atBottom && !history.following)
         #expect(scroll.contentInsets.bottom == 0)
         history.presentation.focusedMessages.removeAll()
         history.presentation.selectedMessages.removeAll()
@@ -174,7 +195,7 @@ struct HistoryMockupRenderingTests {
                     try await checkManualReading(host, state: state, history: history)
                 }
                 manifest.append(try capture(host, window: window, scene: scene, name: name,
-                    directory: directory, claim: claim(scene), state: state))
+                    directory: directory, claim: claim(scene), state: model.selectedHistory == nil ? nil : state))
                 if scene == "05-before-earlier" || short {
                     let anchor = state.mountedIDs.first!
                     let oldIDs = state.mountedIDs
@@ -415,8 +436,11 @@ struct HistoryMockupRenderingTests {
         let start = (view.string as NSString).range(of: starting).location
         let length = min(maxLength ?? view.string.utf16.count, view.string.utf16.count - start)
         (window as? HistoryCaptureWindow)?.captureActiveSelection = true
+        let selection = NSRange(location: start, length: length)
         window.makeFirstResponder(view)
-        view.setSelectedRange(NSRange(location: start, length: length))
+        view.setSelectedRange(selection)
+        #expect(window.firstResponder === view)
+        #expect(view.selectedRange() == selection && selection.length > 0)
         view.needsDisplay = true
     }
 

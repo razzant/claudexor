@@ -159,12 +159,7 @@ enum CursorTranscriptReplay {
         #expect(tools.map(\.status) == [.ok, .error, .unconfirmed, .unconfirmed, .unconfirmed, .error, .error])
         #expect(tools.map(\.exitCode) == [0, 1, nil, nil, nil, nil, nil])
         #expect(TurnPresentation.activitySummary(blocks: blocks) == "7 tools")
-    }
 
-    /// The Swift note and the engine's own stored result text name the same
-    /// state for every unconfirmed command of the replay.
-    @Test func everyUnconfirmedNoteMatchesTheStoredEngineText() throws {
-        let stored = try CursorTranscriptReplay.rows()
         var engineText: [String: String] = [:]
         for row in stored where row["payload"]?["type"]?.stringValue == "tool_result" {
             if let target = row["payload"]?["tool"]?["target"]?.stringValue,
@@ -173,9 +168,7 @@ enum CursorTranscriptReplay {
             }
         }
         let prefix = "tool_result: "
-        let unconfirmed = CursorTranscriptReplay.tools(
-            TranscriptPresentation.rows(CursorTranscriptReplay.reducer(stored).blocks))
-            .filter { $0.status == .unconfirmed }
+        let unconfirmed = tools.filter { $0.status == .unconfirmed }
         #expect(unconfirmed.count == 3)
         for tool in unconfirmed {
             let text = try #require(engineText[tool.target ?? ""])
@@ -309,16 +302,8 @@ enum CursorCompletionReplay {
             "Completion reported; exit code unknown · handed off to background · shell 148490 · pid 148492",
         ])
         #expect(TurnPresentation.activitySummary(blocks: blocks) == "2 tools")
-    }
-
-    /// One vocabulary: each card's note equals the engine's own stored text of
-    /// the latest row about that command.
-    @Test func everyNoteMatchesTheLatestStoredEngineText() throws {
-        let stored = try CursorCompletionReplay.rows()
         let engineText = CursorCompletionReplay.engineText(stored)
         #expect(stored.filter { CursorCompletionReplay.isRefinement($0) }.count == 2)
-        let tools = CursorTranscriptReplay.tools(
-            TranscriptPresentation.rows(CursorTranscriptReplay.reducer(stored).blocks))
         #expect(tools.count == 2)
         for tool in tools {
             #expect(ToolRow.commandNote(tool.commandOutcome) == engineText[tool.target ?? ""])
@@ -363,15 +348,30 @@ enum CursorCompletionReplay {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(width: width, alignment: .leading)).fittingSize.height
         }
-        let notes = [
-            "Completion reported (aborted); exit code unknown · handed off to background after its 30s timeout · shell 148478 · pid 148480",
-            "Handed off to background after its 30s timeout; completion not observed · shell 148478 · pid 148480",
+        func rowHeight(_ tool: ToolBlock, _ width: CGFloat) -> CGFloat {
+            NSHostingView(rootView: ToolRow(tool: tool)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: width, alignment: .leading)).fittingSize.height
+        }
+        let outcomes = [
+            ToolBlock.CommandOutcome(state: .completionReported, timeoutMs: 30000, backgroundReason: .timeout,
+                                     shellId: "148478", pid: 148480, completionStatus: .aborted),
+            ToolBlock.CommandOutcome(state: .backgrounded, timeoutMs: 30000, backgroundReason: .timeout,
+                                     shellId: "148478", pid: 148480),
         ]
         for conversation in [CGFloat(680), 420, 320] {
-            let width = conversation - 3 * Theme.Spacing.lg
-            for note in notes {
-                let lines = (height(note, width) / height("X", width)).rounded()
-                #expect(lines <= 3, "\(lines) lines at \(conversation): \(note)")
+            let width = conversation - 2 * Theme.Spacing.lg
+            let noteWidth = width - Theme.Spacing.lg
+            for outcome in outcomes {
+                let note = ToolRow.commandNote(outcome)
+                let full = height(note, noteWidth)
+                #expect(full <= height("X\nX\nX", noteWidth) + 1)
+                var tool = ToolBlock(name: "shell", kind: "command", target: "sleep 45",
+                                     status: .unconfirmed, commandOutcome: outcome)
+                let row = rowHeight(tool, width)
+                tool.status = .ok
+                let header = rowHeight(tool, width)
+                #expect(row + 1 >= header + Theme.Spacing.xxs + full, "Clipped note at \(conversation) pt: \(note)")
             }
         }
     }
@@ -395,13 +395,7 @@ enum CursorCompletionReplay {
             "Completion reported (aborted); exit code unknown · handed off to background · shell 148510 · pid 148512",
             "Handed off to background; completion not observed · shell 148520 · pid 148522",
         ])
-    }
-
-    @Test func everyNoteMatchesTheLatestStoredEngineText() throws {
-        let stored = try CursorCompletionReplay.rows(CursorCompletionReplay.failures)
         let engineText = CursorCompletionReplay.engineText(stored)
-        let tools = CursorTranscriptReplay.tools(
-            TranscriptPresentation.rows(CursorTranscriptReplay.reducer(stored).blocks))
         #expect(tools.count == 3)
         for tool in tools {
             #expect(ToolRow.commandNote(tool.commandOutcome) == engineText[tool.target ?? ""])
@@ -453,6 +447,11 @@ struct TranscriptCompletionRenderingTests {
             scenes.append(("negative-reports", reducer.blocks))
         }
         for (scene, blocks) in scenes {
+            let targets = blocks.compactMap { block -> String? in
+                if case .tool(_, let tool) = block { return tool.target }
+                return nil
+            }
+            #expect(targets == (scene == "negative-reports" ? ["pnpm test", "pnpm dev", "sleep 600"] : ["sleep 45", "sleep 5"]))
             for width in [CGFloat(680), 420, 320] {
                 for (name, appearance, scheme) in [("light", NSAppearance.Name.aqua, ColorScheme.light),
                                                     ("dark", .darkAqua, .dark)] {

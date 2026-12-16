@@ -178,60 +178,33 @@ struct AccountResourceBindingTests {
         #expect(shown(model, Binding.work)?.spending.value?.first?.remaining == "3")
     }
 
-    @Test func aLateReplyCannotRestoreAKeyRemovedWhileItRan() async throws {
+    @Test(arguments: [false, true])
+    func aLateReplyCannotRestoreARemovedOrReplacedKey(removed: Bool) async throws {
         let fixture = ResourceAppFixture()
         defer { fixture.handler = nil }
         let gate = ResourceResponseGate()
-        fixture.handler = { request in
-            switch (request.method, request.url.path) {
-            case ("GET", "/v2/operations"): return (200, Data(Binding.catalog.utf8))
-            case ("POST", "/v2/quota"):
-                await gate.pause()   // Read with key A before it was removed.
-                return (200, Binding.body(Binding.row(Binding.keyA, left: "36.10"), Binding.row(Binding.workKey, profile: "work", left: "4")))
-            default:   // The key is gone: the engine publishes no default row.
-                return (200, Binding.body(Binding.row(Binding.workKey, profile: "work", left: "4")))
-            }
-        }
+        let work = Binding.other(for: nil)
+        let current = removed ? Binding.body(work) : Binding.body(Binding.unread(Binding.keyB), work)
+        fixture.handler = Binding.engine(target: nil, gate: gate,
+            refreshReply: Binding.body(Binding.row(Binding.keyA, left: "36.10"), work),
+            reads: AccountResourceDisplayReads((200, current)))
         let model = try model(fixture)
         let connection = try #require(model.accountResourceConnection(at: .local))
         let refresh = Task { await model.accountResourceActions.refresh(Binding.key, using: connection) }
         await gate.waitForStart()
         let subscription = model.beginAccountsQuotaSubscription()
         defer { model.endAccountsQuotaSubscription(subscription) }
-        try await settled(model, "the removal's display read never settled")
-        #expect(shown(model) == nil)
+        try await settled(model, "the display read never settled")
+        let expected = removed ? nil : Binding.keyB
+        #expect(shown(model)?.credentialFingerprint == expected)
+        if removed { #expect(shown(model) == nil) }
         await gate.finish()
         await refresh.value
-        #expect(shown(model) == nil)
-        #expect(shown(model, Binding.work)?.credentialFingerprint == Binding.workKey)
-    }
-
-    @Test func aLateReplyCannotRestoreAKeyReplacedWhileItRan() async throws {
-        let fixture = ResourceAppFixture()
-        defer { fixture.handler = nil }
-        let gate = ResourceResponseGate()
-        fixture.handler = { request in
-            switch (request.method, request.url.path) {
-            case ("GET", "/v2/operations"): return (200, Data(Binding.catalog.utf8))
-            case ("POST", "/v2/quota"):
-                await gate.pause()   // Read with key A before it was replaced.
-                return (200, Binding.body(Binding.row(Binding.keyA, left: "36.10"), Binding.row(Binding.workKey, profile: "work", left: "4")))
-            default:   // The engine binds key B now and has not read it yet.
-                return (200, Binding.body(Binding.unread(Binding.keyB), Binding.row(Binding.workKey, profile: "work", left: "4")))
-            }
-        }
-        let model = try model(fixture)
-        let connection = try #require(model.accountResourceConnection(at: .local))
-        let refresh = Task { await model.accountResourceActions.refresh(Binding.key, using: connection) }
-        await gate.waitForStart()
-        let subscription = model.beginAccountsQuotaSubscription()
-        defer { model.endAccountsQuotaSubscription(subscription) }
-        try await settled(model, "the replacement's display read never settled")
-        #expect(shown(model)?.credentialFingerprint == Binding.keyB)
-        await gate.finish()
-        await refresh.value
-        #expect(shown(model)?.credentialFingerprint == Binding.keyB)
+        #expect(shown(model)?.credentialFingerprint == expected)
+        if removed { #expect(shown(model) == nil) }
         #expect(shown(model)?.spending.value == nil)
+        #expect(shown(model, Binding.work)?.credentialFingerprint == Binding.workKey)
+        #expect(model.accountResourceActions.refreshes[.local]?[Binding.key]?.error == nil)
     }
 
     /// Key A, then B, then A again, all committed while one exact refresh ran: its

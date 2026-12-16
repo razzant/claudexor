@@ -10,10 +10,13 @@ import Testing
     @Test func fixturesUseCheckoutScratchWithoutLauncherConfiguration() throws {
         let fixture = try CheckoutFixture()
         defer { fixture.cleanUp() }
-        var checkout = URL(fileURLWithPath: #filePath)
-        for _ in 0..<6 { checkout.deleteLastPathComponent() }
-        #expect(fixture.root.deletingLastPathComponent().path
-            == checkout.appendingPathComponent(".build/test-fixtures").resolvingSymlinksInPath().path)
+        let scratch = fixture.root.deletingLastPathComponent()
+        #expect(scratch.lastPathComponent == "test-fixtures")
+        let build = scratch.deletingLastPathComponent()
+        #expect(build.lastPathComponent == ".build")
+        let checkout = build.deletingLastPathComponent()
+        #expect(FileManager.default.fileExists(atPath: checkout.appendingPathComponent("pnpm-workspace.yaml").path))
+        #expect(URL(fileURLWithPath: #filePath).resolvingSymlinksInPath().path.hasPrefix(checkout.path + "/apps/"))
     }
 
     @Test func uniqueBasenamesStayQuiet() {
@@ -56,6 +59,7 @@ import Testing
         #expect(ProjectPathSelection.recentProjectLabel(anotherHost[0], among: anotherHost) == "app")
         let homeRelative = ["~/red/app", "~/blue/app"]
         #expect(ProjectPathSelection.recentProjectLabel(homeRelative[0], among: homeRelative) == "app — red")
+        #expect(ProjectPathSelection.recentProjectLabel("~/red/app", among: ["other/red/app"]) == "app — ~/red")
     }
 
     @Test func ordinaryDirectoriesStayOrdinaryAndTheProbeDoesNotInitializeGit() throws {
@@ -180,34 +184,24 @@ import Testing
         #expect(fixture.status(main) == .primaryCheckout)
     }
 
-    @Test func reftableCheckoutsAreRecognizedFromGitsDiscoveryPlaceholder() throws {
-        let fixture = try CheckoutFixture()
-        defer { fixture.cleanUp() }
-        let linked = try fixture.linkedWorktree(refFormat: "reftable")
-        let main = fixture.root.appendingPathComponent("primary checkout")
-        let admin = try fixture.adminDirectory(for: linked)
-        // Refs live in reftable/; HEAD is a placeholder Git writes only to stay discoverable.
-        for head in [main.appendingPathComponent(".git/HEAD"), admin.appendingPathComponent("HEAD")] {
-            #expect(try String(contentsOf: head, encoding: .utf8) == "ref: refs/heads/.invalid\n")
-        }
-        #expect(fixture.status(main) == .primaryCheckout)
-        #expect(fixture.status(try fixture.directory("primary checkout/source/nested")) == .primaryCheckout)
-        #expect(fixture.status(linked) == .linkedWorktree("linked checkout"))
-        #expect(fixture.status(try fixture.directory("linked checkout/source/nested")) == .linkedWorktree("linked checkout"))
-    }
-
     @Test(arguments: ["files", "reftable"])
     func classificationLeavesEveryFixtureEntryUnchanged(refFormat: String) throws {
         let fixture = try CheckoutFixture()
         defer { fixture.cleanUp() }
         let linked = try fixture.linkedWorktree(refFormat: refFormat)
-        let folders = [
-            fixture.root.appendingPathComponent("primary checkout"), linked,
-            try fixture.directory("primary checkout/source/nested"), try fixture.directory("linked checkout/nested"),
-        ]
+        let main = fixture.root.appendingPathComponent("primary checkout")
+        let primaryChild = try fixture.directory("primary checkout/source/nested")
+        let linkedChild = try fixture.directory("linked checkout/source/nested")
         let before = try fixture.entries()
         #expect(before.keys.contains("primary checkout/.git/index"))
-        for folder in folders { #expect(fixture.status(folder) != .unavailable) }
+        if refFormat == "reftable" {
+            let admin = try fixture.adminDirectory(for: linked)
+            for head in [main.appendingPathComponent(".git/HEAD"), admin.appendingPathComponent("HEAD")] {
+                #expect(try String(contentsOf: head, encoding: .utf8) == "ref: refs/heads/.invalid\n")
+            }
+        }
+        for folder in [main, primaryChild] { #expect(fixture.status(folder) == .primaryCheckout) }
+        for folder in [linked, linkedChild] { #expect(fixture.status(folder) == .linkedWorktree("linked checkout")) }
         // No index, ref, lock or content change, and no entry created or removed in any directory.
         #expect(try fixture.entries() == before)
     }
@@ -265,6 +259,15 @@ import Testing
         let fixture = try CheckoutFixture()
         defer { fixture.cleanUp() }
         let folder = try fixture.directory("oversized marker")
+        let primary = try fixture.repository("real metadata")
+        let pointer = "gitdir: " + primary.appendingPathComponent(".git").path
+        let full = pointer + String(repeating: "\n", count: 8192 - pointer.utf8.count)
+        let marker = folder.appendingPathComponent(".git")
+        try Data(full.utf8).write(to: marker)
+        #expect(fixture.status(folder) == .primaryCheckout)
+        try Data((full + "\n").utf8).write(to: marker)
+        #expect(fixture.status(folder) == .unavailable)
+
         try Data(("gitdir: " + String(repeating: "x", count: 131_072)).utf8)
             .write(to: folder.appendingPathComponent(".git"))
         #expect(fixture.status(folder) == .unavailable)

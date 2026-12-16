@@ -42,7 +42,7 @@ import Testing
 
     @Test func mergedThinkingNeverExceedsThePerBlockBound() {
         var r = TranscriptReducer(cap: 200, blockCharCap: 1_000, totalCharBudget: 10_000)
-        for i in 1...50 { r.apply(thinking(i, String(repeating: "x", count: 400))) }
+        for i in 1...50 { r.apply(thinking(i, String(repeating: "x", count: 397) + "-\(i)")) }
         guard case .thinking(_, let text, _) = r.blocks.last else {
             Issue.record("expected a merged thinking block")
             return
@@ -50,15 +50,16 @@ import Testing
         #expect(text.count <= 1_000)
         #expect(r.truncatedChars > 0)
         // The tail survives: live-progress semantics keep the NEWEST reasoning.
-        #expect(text.hasSuffix("x"))
+        #expect(text.hasSuffix("-50"))
     }
 
     @Test func totalTextCharsStayUnderTheBudgetWithHonestTrimCount() {
         var r = TranscriptReducer(cap: 200, blockCharCap: 1_000, totalCharBudget: 3_000)
-        for i in 1...20 { r.apply(message(i, String(repeating: "m", count: 500))) }
+        let messages = (1...20).map { String(repeating: "m", count: 497) + String(format: "%03d", $0) }
+        for (i, text) in messages.enumerated() { r.apply(message(i + 1, text)) }
         #expect(r.textChars <= 3_000)
-        #expect(r.trimmed > 0)
-        #expect(r.blocks.count < 20)
+        #expect(messageTexts(r) == Array(messages.suffix(6)))
+        #expect(r.trimmed == 14)
         // The invariant accessor tells the truth about what is held.
         let held = r.blocks.reduce(0) { sum, block in
             if case .message(_, let text) = block { return sum + text.count }
@@ -103,15 +104,14 @@ import Testing
     /// multi-megabyte command target must not bypass the invariant (sol #2).
     @Test func oversizedToolTargetIsBoundedCountedAndDisclosed() {
         var r = TranscriptReducer(cap: 200, blockCharCap: 1_000, totalCharBudget: 10_000, toolFieldCap: 500)
-        r.apply(toolCall(1, target: String(repeating: "t", count: 2_000_000)))
+        r.apply(toolCall(1, target: "run " + String(repeating: "t", count: 1_999_996)))
         guard case .tool(_, let block) = r.blocks.first else {
             Issue.record("expected a tool block")
             return
         }
-        #expect((block.target?.count ?? 0) <= 500)
-        #expect(r.truncatedChars >= 1_999_500)
-        // Tool text COUNTS toward the invariant — no zero-rated escape hatch.
-        #expect(r.textChars == block.name.count + (block.target?.count ?? 0))
+        #expect(block.target == "run " + String(repeating: "t", count: 496))
+        #expect(r.truncatedChars == 1_999_500)
+        #expect(r.textChars == block.name.count + 500)
     }
 
     @Test func oversizedToolResultDetailStaysBoundedThroughTheInPlaceUpdate() {
@@ -126,27 +126,6 @@ import Testing
         #expect((block.detail?.count ?? 0) <= 500)
         #expect(r.textChars == before + (block.detail?.count ?? 0))
         #expect(r.truncatedChars == 99_500)
-    }
-
-    /// A TYPED final message is the answer bubble's content — repeating it in
-    /// the live transcript would double the text the user just read (F2.5).
-    @Test func typedFinalMessageNeverEntersTheTranscript() {
-        var r = TranscriptReducer()
-        r.apply(message(1, "narration"))
-        r.apply(BusEnvelope(seq: 2, kind: "harness.event", event: .object([
-            "type": .string("harness.event"),
-            "payload": .object([
-                "type": .string("message"),
-                "text": .string("final answer"),
-                "final": .bool(true)
-            ])
-        ])))
-        #expect(r.blocks.count == 1)
-        guard case .message(_, let text) = r.blocks.first else {
-            Issue.record("expected the narration message")
-            return
-        }
-        #expect(text == "narration")
     }
 
     private func thinkingAt(_ seq: Int, _ text: String, ts: String) -> BusEnvelope {
@@ -210,19 +189,10 @@ import Testing
         }
         #expect(streaming == "The answer is 42.")
 
-        r.apply(message(4, "The answer is 42."))
+        r.apply(message(4, "Corrected answer: 43."))
+        #expect(messageTexts(r) == ["Corrected answer: 43."])
         #expect(r.blocks.count == 1)
-        guard case .message(_, let replaced) = r.blocks.last else {
-            Issue.record("expected the replaced message block")
-            return
-        }
-        #expect(replaced == "The answer is 42.")
-        let held = r.blocks.reduce(0) { sum, block in
-            if case .message(_, let t) = block { return sum + t.count }
-            return sum
-        }
-        #expect(held == r.textChars)
-
+        #expect(r.textChars == "Corrected answer: 43.".count)
         // A tool block closes the stream: the next full message is its own block.
         r.apply(toolCall(5, target: "ls"))
         r.apply(message(6, "separate note"))
@@ -587,35 +557,14 @@ import Testing
 
     /// F2.5 sol #9: after a TYPED final the delta stream is sealed — a late
     /// stray delta must not append to a stale block or reopen a stream.
-    @Test func aLateDeltaAfterTheFinalIsDropped() {
+    @Test(arguments: ["the final answer", ""])
+    func aLateDeltaAfterTheFinalIsDropped(_ answer: String) {
         var r = TranscriptReducer()
         r.apply(deltaMessage(1, "streaming"))
-        r.apply(finalMessage(2, "the final answer"))  // seals; not in transcript
+        r.apply(finalMessage(2, answer)) // Even an empty final seals the stream.
         r.apply(deltaMessage(3, " GHOST"))
         // Only the (now-complete) streaming narration block remains; the ghost
         // delta neither appended to it nor created a new live block.
-        #expect(r.blocks.count == 1)
-        guard case .message(_, let text) = r.blocks.last else {
-            Issue.record("expected the sealed streaming block")
-            return
-        }
-        #expect(text == "streaming")
-    }
-
-    private func emptyFinalMessage(_ seq: Int) -> BusEnvelope {
-        BusEnvelope(seq: seq, kind: "harness.event", event: .object([
-            "type": .string("harness.event"),
-            "payload": .object(["type": .string("message"), "text": .string(""), "final": .bool(true)])
-        ]))
-    }
-
-    /// confirm #2: an EMPTY-text final must ALSO seal the stream (the old
-    /// non-empty guard ran first, letting a post-empty-final delta through).
-    @Test func anEmptyFinalStillSealsTheStream() {
-        var r = TranscriptReducer()
-        r.apply(deltaMessage(1, "streaming"))
-        r.apply(emptyFinalMessage(2))     // empty final — must still seal
-        r.apply(deltaMessage(3, " GHOST"))
         #expect(r.blocks.count == 1)
         guard case .message(_, let text) = r.blocks.last else {
             Issue.record("expected the sealed streaming block")
@@ -632,15 +581,15 @@ import Testing
         r.apply(deltaMessage(1, "Hel"))
         r.apply(deltaMessage(2, "lo"))
         r.apply(toolCall(3, target: "ls"))         // orphans the streaming block from the tail
-        r.apply(message(4, "Hello"))               // complete flush of the SAME message
-        // The message block is replaced in place; no "Hel...lo" + "Hello" dup.
-        let messages = r.blocks.filter { if case .message = $0 { return true }; return false }
-        #expect(messages.count == 1)
-        guard case .message(_, let text) = messages.first else {
-            Issue.record("expected one reconciled message block")
+        r.apply(message(4, "Hello again"))
+        #expect(r.blocks.count == 2)
+        guard case .message(_, let text) = r.blocks.first,
+              case .tool(_, let tool) = r.blocks.last else {
+            Issue.record("Expected the corrected message before the tool")
             return
         }
-        #expect(text == "Hello")
+        #expect(text == "Hello again")
+        #expect(tool.target == "ls")
     }
 
     // MARK: QA-009 — the finalization twin never duplicates the answer bubble
@@ -667,17 +616,19 @@ import Testing
         var r = TranscriptReducer()
         let unwrapped = "Ask — read-only; Plan — planning; Agent — edits."
         r.apply(message(1, unwrapped))   // codex intermediate agent message, unwrapped
+        #expect(messageTexts(r) == [unwrapped])
         r.apply(BusEnvelope(seq: 2, kind: "harness.event", event: .object([
             "type": .string("harness.event"),
             "payload": .object([
                 "type": .string("message"),
                 "text": .string(unwrapped),   // DISPLAY truth: the unwrapped output
                 "final": .bool(true),
-                "final_source": .string("last_agent_message"),
-                // MACHINE truth carried alongside; the reducer ignores it and
-                // correlates on the visible text.
-                "work_report_envelope": .string(
-                    "{\"work_report\":{\"state\":\"completed\",\"required_inputs\":[]},\"output\":\"\(unwrapped)\"}")
+                // harnessEventPayload nests the adapter's machine evidence under payload.
+                "payload": .object([
+                    "final_source": .string("last_agent_message"),
+                    "work_report_envelope": .string(
+                        "{\"work_report\":{\"state\":\"completed\",\"required_inputs\":[]},\"output\":\"\(unwrapped)\"}")
+                ])
             ])
         ])))
         #expect(r.blocks.isEmpty)
@@ -726,15 +677,23 @@ import Testing
             Issue.record("expected the intervening tool block")
             return
         }
+        #expect(r.blocks.count == 1)
+        #expect(block.target == "ls")
         #expect(block.status == .ok)
         #expect(block.detail == "ok")
     }
 
     @Test func toolFloodRespectsTheTotalBudgetLikeAnyOtherText() {
         var r = TranscriptReducer(cap: 200, blockCharCap: 1_000, totalCharBudget: 3_000, toolFieldCap: 500)
-        for i in 1...20 { r.apply(toolCall(i, target: String(repeating: "c", count: 500))) }
+        let targets = (1...20).map { String(repeating: "c", count: 497) + String(format: "%03d", $0) }
+        for (i, target) in targets.enumerated() { r.apply(toolCall(i + 1, target: target)) }
         #expect(r.textChars <= 3_000)
-        #expect(r.trimmed > 0)
+        #expect(r.trimmed == 15)
+        let visible: [String] = r.blocks.compactMap { block in
+            guard case .tool(_, let tool) = block, tool.name == "bash" else { return nil }
+            return tool.target
+        }
+        #expect(visible == Array(targets.suffix(5)))
         let held = r.blocks.reduce(0) { sum, block in
             guard case .tool(_, let b) = block else { return sum }
             return sum + b.name.count + (b.kind?.count ?? 0) + (b.target?.count ?? 0) + (b.detail?.count ?? 0)

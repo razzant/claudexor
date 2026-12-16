@@ -24,8 +24,7 @@ struct WebAccessFactsRenderTests {
         "cursorReadonly", "inheritNative", "inheritNativeMixed",
     ]
 
-    private static func ocr(_ png: Data) throws -> String {
-        let image = try #require(NSBitmapImageRep(data: png)?.cgImage)
+    static func ocr(_ image: CGImage) throws -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
@@ -47,8 +46,10 @@ struct WebAccessFactsRenderTests {
         for name in Self.scenarios {
             var task = AppModel.liveTask(from: try WebAccessFactsTests.summary(name))
             task.answerText = "Fixture answer for \(name)."
+            let facts = RunFacts.headerPrimary(task) + RunFacts.headerDetails(task)
+            #expect(facts.contains { $0.id == "access" })
             var entry: [String: Any] = [
-                "facts": (RunFacts.headerPrimary(task) + RunFacts.headerDetails(task)).map {
+                "facts": facts.map {
                     ["id": $0.id, "text": $0.text, "glyph": $0.glyph ?? "", "tone": "\($0.tone)", "help": $0.help ?? ""]
                 },
                 "diagnostics": RunDiagnosticsPresentation.summary(
@@ -78,7 +79,14 @@ struct WebAccessFactsRenderTests {
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 let png = try #require(bitmap.representation(using: .png, properties: [:]))
                 try png.write(to: out.appendingPathComponent("\(name)-\(appearanceName).png"))
-                entry["ocr-\(appearanceName)"] = try Self.ocr(png)
+                let text = try Self.ocr(#require(NSBitmapImageRep(data: png)?.cgImage))
+                entry["ocr-\(appearanceName)"] = text
+                for fact in facts {
+                    // Vision can read the middle dot in the access label as a bullet.
+                    for phrase in fact.text.components(separatedBy: " · ") {
+                        #expect(text.contains(phrase), "\(name) \(appearanceName) \(fact.id): \(text)")
+                    }
+                }
             }
             record[name] = entry
         }

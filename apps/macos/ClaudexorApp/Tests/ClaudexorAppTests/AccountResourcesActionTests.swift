@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import ClaudexorApp
 
-/// No AppModel construction, lifecycle, daemon, credentials or live networking.
+/// Requests stay in the fixture URLProtocol. Recovery state lives in memory.
 @MainActor @Suite(.serialized)
 struct AccountResourcesActionTests {
     @Test func concurrentClientsKeepTheirHandlersAndIndependentTeardown() async throws {
@@ -24,11 +24,23 @@ struct AccountResourcesActionTests {
         #expect(!other.refresh)
         // Replacing the first fixture does not change the already-started
         // request; removing the second does not unregister the first client.
-        first.handler = { _ in (200, Data(AccountResourcesFixtures.catalog.utf8)) }
+        first.handler = { _ in (200, Data(#"{"operations":[]}"#.utf8)) }
         second.handler = nil
         await gate.finish()
         #expect(try await pending.value.refresh)
+        let replaced = try await first.gateway().accountResourceCapabilities()
+        #expect(!replaced.refresh)
         #expect(try await firstClient.accountResourceCapabilities().refresh)
+    }
+
+    private func expectReplay(_ requests: [ResourceRecordedRequest], key: String) throws {
+        try #require(requests.count == 2)
+        for request in requests {
+            #expect(request.method == "POST" && request.url.path == "/v2/account-resets")
+            #expect(request.key == key)
+        }
+        #expect(requests[0].body == requests[1].body)
+        #expect(try JSONDecoder().decode(ControlAccountResetRequest.self, from: requests[1].body) == AccountResourcesFixtures.request)
     }
 
     @Test func normalRelaunchRestoresUnresolvedKeyBodyAndLocationBeforeAnyNewRequest() async throws {
@@ -63,8 +75,7 @@ struct AccountResourcesActionTests {
             return (200, try AccountResourcesFixtures.receipt(outcome: "already_redeemed", readback: "fresh"))
         }
         await relaunched.recoverReset(key: recovered.id, using: connection)
-        let requests = await recorder.requests
-        #expect(requests.count == 2 && requests[0].key == requests[1].key && requests[0].body == requests[1].body)
+        try expectReplay(await recorder.requests, key: original.id)
         #expect(bytes == nil) // Resolved receipts remain engine-owned.
     }
 
@@ -152,11 +163,7 @@ struct AccountResourcesActionTests {
         #expect(unknown.receipt == nil && unknown.unconfirmed && !unknown.inFlight)
         #expect(unknown.usageNeedsRefresh)
         await actions.recoverReset(key: unknown.id, using: connection)
-        let requests = await recorder.requests
-        #expect(requests.count == 2)
-        #expect(requests[0].key == requests[1].key)
-        #expect(requests[0].body == requests[1].body)
-        #expect(try JSONDecoder().decode(ControlAccountResetRequest.self, from: requests[1].body) == AccountResourcesFixtures.request)
+        try expectReplay(await recorder.requests, key: unknown.id)
         let resolved = try #require(actions.attempts(for: AccountResourcesFixtures.target, at: .local).last)
         #expect(resolved.receipt?.outcome == .reset)
         #expect(resolved.receipt?.readback.state == .failed)
@@ -246,7 +253,7 @@ struct AccountResourcesActionTests {
         #expect(retired.request == AccountResourcesFixtures.request)
     }
 
-    @Test func retryReadbackOnlyRefreshesExactDisabledDefaultAccount() async throws {
+    @Test func retryReadbackOnlyRefreshesExactDefaultAccount() async throws {
         let fixture = ResourceAppFixture()
         defer { fixture.handler = nil }
         let recorder = ResourceAppRecorder()
@@ -257,9 +264,9 @@ struct AccountResourcesActionTests {
             return (200, try AccountResourcesFixtures.receipt())
         }
         let actions = AccountsResourceActions()
-        var target: AccountTarget?
+        var targets: [AccountTarget] = []
         let connection = AccountResourceConnection(location: .local, client: fixture.gateway(),
-            isCurrent: { true }, accept: { _, value, _ in target = value })
+            isCurrent: { true }, accept: { _, value, _ in targets.append(value) })
         await actions.startReset(AccountResourcesFixtures.request, label: "Reset", using: connection)
         await actions.refresh(AccountResourcesFixtures.target, using: connection)
         let requests = await recorder.requests
@@ -268,7 +275,7 @@ struct AccountResourcesActionTests {
         #expect(refresh.method == "POST" && refresh.url.query == "view=resources")
         struct Body: Decodable { let target: AccountTarget }
         #expect(try JSONDecoder().decode(Body.self, from: refresh.body).target == AccountResourcesFixtures.target)
-        #expect(target == AccountResourcesFixtures.target)
+        #expect(targets == [AccountResourcesFixtures.target, AccountResourcesFixtures.target])
         #expect(actions.attempts(for: AccountResourcesFixtures.target, at: .local).last?.receipt?.outcome == .reset)
         #expect(actions.refreshes[.local]?[AccountResourcesFixtures.target]?.error == nil)
     }
@@ -325,32 +332,28 @@ struct AccountResourcesActionTests {
             return reset ? (200, try AccountResourcesFixtures.receipt(readback: "fresh"))
                 : (200, Data(AccountResourcesFixtures.resources.utf8))
         }
-        let actions = AccountsResourceActions()
-        var displayed: ControlQuotaResponse? = try AccountResourcesFixtures.quota()
-        var displayGeneration: UInt64 = 1
-        let connection = AccountResourceConnection(location: .local, client: fixture.gateway(),
-            isCurrent: { true }, observe: { _ in AccountRequestObservation(displayGeneration: displayGeneration) },
-            accept: { response, target, observation in
-                // The background read below keeps this account's key: not a rebinding.
-                displayed = response.replacingAccount(target, in: displayed, reboundSinceRequest: false,
-                                                      preferPreviousOnTie: observation.displayGeneration != displayGeneration)
-            })
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false, loadPersistedState: false)
+        model.storeAccountsQuotaSnapshot(try AccountResourcesFixtures.quota(), at: .local)
+        let actions = model.accountResourceActions
+        let connection = try #require(model.accountResourceConnection(at: .local))
         let command = Task {
             if reset { await actions.startReset(AccountResourcesFixtures.request, label: "Reset", using: connection) }
             else { await actions.refresh(AccountResourcesFixtures.target, using: connection) }
         }
         await gate.waitForStart()
-        // The existing SSE/background owner publishes newer observations while
-        // the direct HTTP response is held. No AppModel or live engine is used.
+        // An intervening display read wins ties, including equal instants in different zones.
         let newer = AccountResourcesFixtures.resources
             .replacingOccurrences(of: "14:32:00+03:00", with: equalTimestamp ? "11:32:00Z" : "11:33:00Z")
             .replacingOccurrences(of: "\"available_count\":2", with: "\"available_count\":1")
             .replacingOccurrences(of: "\"used_ratio\":1", with: "\"used_ratio\":0.5")
-        displayed = try JSONDecoder().decode(ControlQuotaResponse.self, from: Data(newer.utf8))
-        let background = displayed
-        displayGeneration += 1
+        let background = try JSONDecoder().decode(ControlQuotaResponse.self, from: Data(newer.utf8))
+        model.storeAccountsQuotaSnapshot(background, at: .local)
+        model.accountsNextUpAuthorityFresh[.local] = true
         await gate.finish()
         await command.value
+        // A processed command invalidates Next Up even if it cannot replace the display.
+        #expect(model.accountsNextUpAuthorityFresh[.local] == false)
+        let displayed = model.quotaResponse(at: .local)
         #expect(displayed == background)
         #expect(displayed?.resources?.first?.resets.value?.first?.availableCount == 1)
         if reset {

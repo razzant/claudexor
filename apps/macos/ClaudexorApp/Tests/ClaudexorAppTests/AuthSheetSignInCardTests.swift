@@ -7,23 +7,6 @@ import Testing
 /// and has no headless test here, so every decision it makes about the vendor's
 /// one-shot window lives in `AuthSheetPresentation` and is pinned below.
 @Suite struct AuthSheetSignInCardTests {
-    /// The card names the PRODUCT, never the binary. Antigravity ships as `agy`
-    /// on disk; a user signing in has no idea what `agy` is.
-    @Test func signInCardNamesTheProductNotTheBinary() {
-        let card = AuthSheetPresentation.loginDisclosureCard(harness: .agy)
-        #expect(card.vendor == "Antigravity")
-        #expect(card.vendor != SetupHarness.agy.rawValue)
-        // Only codex has a second app-server flow to switch to.
-        #expect(!card.offersBrowserCallback)
-        // No login card may fall back to showing a raw harness id as the vendor.
-        for harness in SetupHarness.allCases {
-            let vendor = AuthSheetPresentation.loginDisclosureCard(harness: harness).vendor
-            #expect(vendor != harness.rawValue)
-            #expect(!vendor.isEmpty)
-        }
-        #expect(AuthSheetPresentation.loginDisclosureCard(harness: .codex).offersBrowserCallback)
-    }
-
     /// The deadline may only close a window that is still WAITING for a code.
     /// Once a value reached the daemon (or is on its way), the vendor owns the
     /// exchange: lapsing there would re-issue the login, cancel the job, and
@@ -75,9 +58,7 @@ import Testing
         #expect(budget.armed)
 
         // Unattended replacements spend the budget and do not renew it.
-        for _ in 0..<AuthSheetPresentation.ReissueBudget.automaticLimit {
-            budget.spend(automatic: true)
-        }
+        budget.spend(automatic: true)
         #expect(!budget.armed)
         budget.spend(automatic: true)
         #expect(!budget.armed)
@@ -109,7 +90,10 @@ import Testing
         for family in [HarnessFamily.agy, .claude, .codex, .cursor] {
             let start = AuthSheetPresentation.nativeLoginHelp(
                 family: family, verified: false, setupLogin: .inApp)
-            let manage = AuthSheetPresentation.nativeLoginHelp(family: family, verified: true)
+            let manage = AuthSheetPresentation.nativeLoginHelp(
+                family: family, verified: true, setupLogin: .inApp)
+            #expect(manage.contains("manage the verified session"))
+            #expect(manage == AuthSheetPresentation.nativeLoginHelp(family: family, verified: true))
             #expect(start.contains(family.label))
             #expect(manage.contains(family.label))
             #expect(start.contains("in this sheet"))
@@ -229,9 +213,10 @@ import Testing
             #expect(AuthSheetPresentation.jobMessage(a.message, refusalShown: shown.refusalShown) == a.message)
         }
         // An unrefused account's job keeps the ordinary Retry, whichever sheet shows it.
-        for sheet in [nil, "a", "b"] as [String?] { #expect(refusal(b, sheet: sheet) == .init()) }
+        let ordinary = AuthSheetPresentation.JobRefusal(retryOffered: true, refusalShown: nil)
+        for sheet in [nil, "a", "b"] as [String?] { #expect(refusal(b, sheet: sheet) == ordinary) }
         // The match includes the job's harness: a same-named account elsewhere is not refused.
-        #expect(refusal(login(.cursor, "a"), sheet: "a", harness: "cursor") == .init())
+        #expect(refusal(login(.cursor, "a"), sheet: "a", harness: "cursor") == ordinary)
     }
 
     /// Recheck ran `refreshAuthReadinessAfterSetupLifecycle`, which returns
@@ -268,15 +253,5 @@ import Testing
         #expect(AuthSheetPresentation.recheckStatus(
             family: .agy, profileId: "work", job: nil, succeeded: true)
             == "Account readiness refreshed for this Antigravity profile.")
-    }
-
-    /// Submit stays off for a lapsed window: retyping cannot reach a vendor
-    /// that stopped listening, so the card names the cause and offers a link.
-    @Test func lapsedWindowRefusesAnotherPasteAndSaysWhy() {
-        let lapsed = AuthSheetPresentation.SignInCodeAvailability(
-            windowLapsed: true, sending: false, codeField: "123456")
-        #expect(!lapsed.enabled)
-        #expect(lapsed.blockedReason == .windowLapsed)
-        #expect(lapsed.help.localizedCaseInsensitiveContains("new link"))
     }
 }

@@ -2,30 +2,6 @@ import Foundation
 import Testing
 @testable import ClaudexorKit
 
-/// One request path → (status, body) table for this suite's client.
-private final class EvidenceProtocol: URLProtocol {
-    nonisolated(unsafe) static var routes: [String: (Int, String)] = [:]
-    nonisolated(unsafe) static var requested: [String] = []
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() {
-        let path = request.url!.path
-        Self.requested.append(path)
-        let (status, body) = Self.routes[path] ?? (404, #"{"code":"not_found","message":"no route"}"#)
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status,
-            httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-    override func stopLoading() {}
-    static func client() -> GatewayClient {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [Self.self]
-        return GatewayClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "fixture",
-                             session: URLSession(configuration: configuration))
-    }
-}
-
 /// Records each request's path WITH its query, and answers an opt-in query with
 /// `queryStatus`: 200 for a current engine, 400 for one whose strict route
 /// predates the query.
@@ -33,6 +9,8 @@ private final class OptInEvidenceProtocol: URLProtocol {
     nonisolated(unsafe) static var queryStatus = 200
     nonisolated(unsafe) static var requested: [String] = []
     nonisolated(unsafe) static var body = ""
+    static let unsupported = #"{"code":"invalid_request","message":"unsupported query parameter"}"#
+    nonisolated(unsafe) static var failure = unsupported
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -41,7 +19,7 @@ private final class OptInEvidenceProtocol: URLProtocol {
         let (status, body) = url.query == nil
             ? (200, Self.body)
             : (Self.queryStatus, Self.queryStatus == 200
-                ? Self.body : #"{"code":"invalid_request","message":"unsupported query parameter"}"#)
+                ? Self.body : Self.failure)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status,
             httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
@@ -63,7 +41,8 @@ struct AccountRoutingEvidenceTests {
         OptInEvidenceProtocol.body = Self.evidence
         let client = OptInEvidenceProtocol.client()
         // A current engine answers the opt-in read directly.
-        _ = try await client.accountRoutingEvidence()
+        let current = try await client.accountRoutingEvidence()
+        #expect(current.lastService.count == 1)
         #expect(OptInEvidenceProtocol.requested
             == ["/v2/accounts/routing-evidence?includeCredentialUnusable=true"])
         // An engine whose strict route predates the query answers 400; the
@@ -77,10 +56,16 @@ struct AccountRoutingEvidenceTests {
         ])
         #expect(older.refusals.count == 1 && older.lastService.count == 1)
         // Any other failure stays the caller's to disclose, with no second read.
-        OptInEvidenceProtocol.requested = []
         OptInEvidenceProtocol.queryStatus = 500
-        await #expect(throws: GatewayError.self) { try await client.accountRoutingEvidence() }
-        #expect(OptInEvidenceProtocol.requested.count == 1)
+        defer { OptInEvidenceProtocol.failure = OptInEvidenceProtocol.unsupported }
+        for body in [OptInEvidenceProtocol.unsupported, #"{"code":"internal"}"#] {
+            OptInEvidenceProtocol.requested = []
+            OptInEvidenceProtocol.failure = body
+            await #expect(throws: GatewayError.http(status: 500, body: body)) {
+                try await client.accountRoutingEvidence()
+            }
+            #expect(OptInEvidenceProtocol.requested == ["/v2/accounts/routing-evidence?includeCredentialUnusable=true"])
+        }
     }
 
     static let evidence = """
@@ -141,16 +126,5 @@ struct AccountRoutingEvidenceTests {
         #expect(throws: DecodingError.self) {
             try JSONDecoder().decode(AccountRoutingEvidence.self, from: Data(wide.utf8))
         }
-    }
-
-    @Test func readsTheAdditivePathAndReportsItsOwnFailure() async throws {
-        defer { EvidenceProtocol.routes = [:]; EvidenceProtocol.requested = [] }
-        EvidenceProtocol.routes = ["/v2/accounts/routing-evidence": (200, Self.evidence)]
-        let client = EvidenceProtocol.client()
-        let value = try await client.accountRoutingEvidence()
-        #expect(value.lastService.count == 1)
-        #expect(EvidenceProtocol.requested == ["/v2/accounts/routing-evidence"])
-        EvidenceProtocol.routes = ["/v2/accounts/routing-evidence": (500, #"{"code":"internal"}"#)]
-        await #expect(throws: GatewayError.self) { try await client.accountRoutingEvidence() }
     }
 }

@@ -14,7 +14,7 @@ import Testing
 @Suite struct WireFixtureRoundTripTests {
 
     /// Every manifest schema name MUST resolve to a Swift DTO here; an
-    /// unhandled schema returns nil and fails `everyManifestSchemaHasADecoder`.
+    /// unhandled schema returns nil and fails `everyWireFixtureRoundTrips`.
     /// Decode with the DTO, then re-encode — the raw bytes are compared as
     /// canonical JSON by the caller.
     private static func roundTrip(schema: String, _ data: Data) throws -> Data? {
@@ -43,17 +43,6 @@ import Testing
         default: return nil
         }
     }
-
-    /// The set of schema names the switch above handles (kept in lockstep with it).
-    private static let handledSchemas: Set<String> = [
-        "ThreadHistoryPage", "ThreadPromptPart",
-        "ControlHandshakeResponse", "ControlProblem", "ControlThread", "ControlThreadTurn",
-        "RunOutcomeFacts", "DelegationCapability", "RunDelegationInfo", "RunFailure",
-        "ControlRouteControl", "ControlWebEvidence",
-        "ControlBudgetSnapshot", "PlanReadiness", "PlanQuestionsArtifact",
-        "ApplyEligibility", "ControlQuotaResponse", "ControlHarnessSettingsPatch",
-        "ControlSettingsSnapshot", "EffortResolution",
-    ]
 
     private static func recode<T: Codable>(_ type: T.Type, _ data: Data) throws -> Data {
         try JSONEncoder().encode(try JSONDecoder().decode(T.self, from: data))
@@ -97,12 +86,6 @@ import Testing
         )
     }
 
-    @Test func everyManifestSchemaHasADecoder() throws {
-        let manifest = try Self.loadManifest()
-        let missing = Set(manifest.values).subtracting(Self.handledSchemas)
-        #expect(missing.isEmpty, Comment(rawValue: "manifest schemas without a Swift decoder: \(missing.sorted())"))
-    }
-
     @Test func everyWireFixtureFileIsInTheManifest() throws {
         let manifest = try Self.loadManifest()
         let dir = try Self.wireDir()
@@ -116,6 +99,7 @@ import Testing
     @Test func everyWireFixtureRoundTrips() throws {
         let manifest = try Self.loadManifest()
         let dir = try Self.wireDir()
+        try #require(!manifest.isEmpty)
         var failures: [String] = []
 
         for (name, schema) in manifest.sorted(by: { $0.key < $1.key }) {

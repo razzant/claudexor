@@ -18,26 +18,6 @@ import ClaudexorKit
         #expect(!message.localizedCaseInsensitiveContains("restore"))
     }
 
-    @Test func eligibleRequiresASecondEnabledAccountRow() {
-        // Unified account model: every identity is a registry row, so ONE row
-        // has nothing to rotate to and two ENABLED rows make the harness
-        // eligible. Rotation only draws from the enabled pool: two rows with
-        // one disabled leave nothing to switch to, so the toggle stays off.
-        #expect(AccountsAutoBalance.eligibleHarnessIds(
-            profiles: [("claude", true)],
-            serverEligibleHarnessIds: ["claude"]).isEmpty)
-        #expect(AccountsAutoBalance.eligibleHarnessIds(
-            profiles: [("claude", true), ("claude", true)],
-            serverEligibleHarnessIds: ["claude"]) == ["claude"])
-        #expect(AccountsAutoBalance.eligibleHarnessIds(
-            profiles: [("claude", true), ("claude", false)],
-            serverEligibleHarnessIds: ["claude"]).isEmpty)
-        // An absent `enabled` fails open (the same rule as everywhere else).
-        #expect(AccountsAutoBalance.eligibleHarnessIds(
-            profiles: [("claude", nil), ("claude", true)],
-            serverEligibleHarnessIds: ["claude"]) == ["claude"])
-    }
-
     @Test func serverEligibleHarnessesAreSortedWithoutAClientCapableSet() {
         let ids = AccountsAutoBalance.eligibleHarnessIds(profiles: [
             ("cursor", true), ("cursor", true), ("codex", true),
@@ -46,28 +26,12 @@ import ClaudexorKit
         #expect(ids == ["claude", "codex", "cursor"])
     }
 
-    @Test func agyFollowsTheSameTwoRowRule() {
-        #expect(AccountsAutoBalance.eligibleHarnessIds(
-            profiles: [("agy", true)], serverEligibleHarnessIds: ["agy"]).isEmpty)
-        #expect(AccountsAutoBalance.eligibleHarnessIds(
-            profiles: [("agy", true), ("agy", true)],
-            serverEligibleHarnessIds: ["agy"]) == ["agy"])
-    }
-
-    @Test func profilesWithoutServerPoolEligibilityAreIgnored() {
-        #expect(AccountsAutoBalance.eligibleHarnessIds(
-            profiles: [("opencode", true), ("opencode", true)],
-            serverEligibleHarnessIds: []).isEmpty)
-        #expect(AccountsAutoBalance.eligibleHarnessIds(
-            profiles: [("cursor", true), ("cursor", true)],
-            serverEligibleHarnessIds: []).isEmpty)
-    }
-
     @Test func serverPoolTruthExcludesAmbiguousOrUnavailableFamiliesGenerically() {
         let profiles: [(harnessId: String, enabled: Bool?)] = [
             ("agy", true), ("agy", true),
             ("claude", true), ("claude", true),
             ("cursor", true), ("cursor", true),
+            ("opencode", true), ("opencode", true),
         ]
         #expect(AccountsAutoBalance.eligibleHarnessIds(
             profiles: profiles,
@@ -145,8 +109,8 @@ import ClaudexorKit
         let detail = ThreadDetailResponse(
             thread: sampleThread(),
             sessions: [],
-            turns: [turn("a", run: "r1"), turn("b", run: nil), turn("c", run: "r2"), turn("d", run: "r1")])
-        #expect(ThreadWorkspacePanel.threadRunIds(detail) == ["r1", "r2"])
+            turns: [turn("a", run: "r2"), turn("b", run: nil), turn("c", run: "r1"), turn("d", run: "r2")])
+        #expect(ThreadWorkspacePanel.threadRunIds(detail) == ["r2", "r1"])
     }
 
     @Test func emptyWhenNoRuns() {

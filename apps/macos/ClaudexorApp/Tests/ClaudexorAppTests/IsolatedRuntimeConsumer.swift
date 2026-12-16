@@ -5,7 +5,9 @@ import Testing
 /// fixtures honor the runner's explicit directory, including re-executed tests.
 var runtimeTestTemporaryDirectory: URL {
     if let path = ProcessInfo.processInfo.environment["TMPDIR"], !path.isEmpty {
-        return URL(fileURLWithPath: path, isDirectory: true)
+        // The installer rejects nonstandard paths. On Darwin even /private/tmp
+        // standardizes to /tmp. Use that spelling before building the fixture.
+        return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
     }
     return FileManager.default.temporaryDirectory
 }

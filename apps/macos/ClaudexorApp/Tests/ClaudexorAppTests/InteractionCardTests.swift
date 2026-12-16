@@ -7,15 +7,10 @@ import ClaudexorKit
 /// question (waiting_on_user) must expose an INLINE answer affordance on its
 /// turn. D42 retired TaskDetailView — the pinned InteractionCard's only
 /// surface — so `AppModel.answerInteraction` lost its UI caller; TurnCard now
-/// renders one InteractionCard per pending interaction. These lock the gate
-/// that drives the card's presence AND the pure answer composer behind Send, so
-/// the affordance is both present and actually answerable in default config.
+/// renders one InteractionCard per pending interaction. These exercise the
+/// answer composer behind Send. AsyncQuestionPresentationTests covers which
+/// questions TurnCard can offer, including terminal and idle runs.
 @Suite struct InteractionCardTests {
-    @MainActor
-    @Test func disabledInteractionShowsExplicitNoExpiryTruth() {
-        #expect(InteractionExpiryPresentation.label(timeoutAt: nil) == "No automatic expiry")
-    }
-
     private func question(_ id: String, multi: Bool = false) -> InteractionQuestion {
         InteractionQuestion(
             id: id, question: "Which store?", header: nil,
@@ -29,33 +24,6 @@ import ClaudexorKit
             interactionId: "i1", runId: "r1", attemptId: nil, harnessId: "codex",
             sourceTool: nil, questions: questions,
             requestedAt: "2026-07-20T00:00:00Z", timeoutAt: nil)
-    }
-
-    private func run(pending interactions: [PendingInteraction]) -> TaskRun {
-        var task = TaskRun(
-            id: "r1", title: "t", prompt: "", mode: .agent, phase: .running,
-            project: "p", harnesses: [.codex], n: 1, createdAt: .now, updatedAt: .now,
-            spendUsd: 0, capUsd: 0, routeProof: .verified, attentionNote: nil,
-            plan: [], activity: [], candidates: [], findings: [], diff: [])
-        task.pendingInteractions = interactions
-        task.waitingOnUser = !interactions.isEmpty
-        return task
-    }
-
-    /// The gate TurnCard.assistantSection uses to render the answer surface:
-    /// `ForEach(run.openQuestions)` shows one InteractionCard per pending
-    /// question set of a live run, so a parked run ALWAYS exposes an answer
-    /// affordance and an idle run shows none.
-    @Test func runWithPendingInteractionExposesAnswerAffordance() {
-        let parked = run(pending: [pending([question("q1")])])
-        #expect(!parked.pendingInteractions.isEmpty)
-        #expect(parked.waitingOnUser)
-        // Every pending interaction is answerable — the ForEach renders each.
-        #expect(parked.pendingInteractions.allSatisfy { !$0.questions.isEmpty })
-
-        let idle = run(pending: [])
-        #expect(idle.pendingInteractions.isEmpty)
-        #expect(!idle.waitingOnUser)
     }
 
     /// The affordance is actually answerable: a selection composes a typed,

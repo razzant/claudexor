@@ -96,11 +96,13 @@ struct ConversationNativeRoutingTests {
         #expect(window.makeFirstResponder(message))
         window.sendEvent(try key(backward ? "\u{19}" : "\t", code: 48,
             modifiers: backward ? .shift : [], window: window))
-        #expect(window.firstResponder !== message)
-        // The native key-view route really has a destination in this same screen.
+        let destination = try #require(window.firstResponder as? NSView)
+        #expect(destination !== message && destination.window === window)
+        // Compare with native key-view traversal from the same message.
+        #expect(window.makeFirstResponder(message))
         if backward { window.selectPreviousKeyView(message) }
         else { window.selectNextKeyView(message) }
-        #expect(window.firstResponder !== message)
+        #expect(window.firstResponder === destination)
     }
 
     @Test func truncatedPromptContextMenuReadsFullSourceOnlyWhenClicked() async throws {

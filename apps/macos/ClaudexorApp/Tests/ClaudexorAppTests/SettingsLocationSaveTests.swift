@@ -6,10 +6,12 @@ import ClaudexorKit
 @Suite(.serialized)
 struct SettingsLocationSaveTests {
     @MainActor
-    @Test func failedInitialLoadDoesNotMaterializeEditableDefaults() async throws {
+    @Test(arguments: [true, false])
+    func failedInitialLoadDoesNotMaterializeEditableDefaults(visible: Bool) async throws {
         defer { SettingsLocationURLProtocol.handler = nil }
         let (model, remote, _) = makeRemoteModel()
-        model.draftExecutionLocation = remote
+        model.draftExecutionLocation = visible ? remote : .local
+        model.settingsStatus = "Visible local status"
         SettingsLocationURLProtocol.handler = { request in
             (
                 HTTPURLResponse(
@@ -29,37 +31,17 @@ struct SettingsLocationSaveTests {
             return
         }
         #expect(message.contains("Could not load settings"))
-        #expect(model.activeSettingsSnapshot == nil)
-        #expect(model.activeSettingsLoadState == .failed(message))
-    }
-
-    @MainActor
-    @Test func hiddenLocationLoadFailureDoesNotPaintTheVisibleLocation() async throws {
-        defer { SettingsLocationURLProtocol.handler = nil }
-        let (model, remote, _) = makeRemoteModel()
-        model.draftExecutionLocation = .local
-        model.settingsStatus = "Visible local status"
-        SettingsLocationURLProtocol.handler = { request in
-            (
-                HTTPURLResponse(
-                    url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1",
-                    headerFields: ["Content-Type": "application/json"]
-                )!,
-                Data(#"{"error":"remote unavailable"}"#.utf8)
-            )
-        }
-
-        _ = await model.refreshSettings(locationID: remote)
-
-        #expect(model.settingsStatus == "Visible local status")
-        guard case .failed = model.settingsLoadStates[remote] else {
-            Issue.record("the hidden location must retain its own retryable failure")
-            return
+        if visible {
+            #expect(model.activeSettingsSnapshot == nil)
+            #expect(model.activeSettingsLoadState == .failed(message))
+        } else {
+            #expect(model.settingsStatus == "Visible local status")
         }
     }
 
     @MainActor
-    @Test func newerRefreshOwnsTheProjectionWhenAnOlderRequestSettlesFirst() async throws {
+    @Test(arguments: [true, false])
+    func newerRefreshOwnsTheProjectionWhenAnOlderRequestSettlesFirst(olderSucceeded: Bool) async throws {
         defer { SettingsLocationURLProtocol.handler = nil }
         let (model, remote, _) = makeRemoteModel()
         model.draftExecutionLocation = remote
@@ -69,23 +51,18 @@ struct SettingsLocationSaveTests {
         defer { releaseFirst.signal() }
         SettingsLocationURLProtocol.handler = { request in
             calls.increment()
-            if calls.count == 1 {
+            let first = calls.count == 1
+            if first {
                 firstArrived.increment()
                 _ = releaseFirst.wait(timeout: .now() + 5)
-                return (
-                    HTTPURLResponse(
-                        url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1",
-                        headerFields: ["Content-Type": "application/json"]
-                    )!,
-                    Data(#"{"error":"old failure"}"#.utf8)
-                )
             }
+            let success = first == olderSucceeded
             return (
                 HTTPURLResponse(
-                    url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                    url: request.url!, statusCode: success ? 200 : 503, httpVersion: "HTTP/1.1",
                     headerFields: ["Content-Type": "application/json"]
                 )!,
-                Data(Self.settingsSnapshotJSON.utf8)
+                Data((success ? Self.settingsSnapshotJSON : #"{"error":"unavailable"}"#).utf8)
             )
         }
 
@@ -95,62 +72,31 @@ struct SettingsLocationSaveTests {
             try #require(ContinuousClock.now <= deadline, "first settings GET never arrived")
             await Task.yield()
         }
+        let first = try #require(model.settingsLoadTokens[remote])
         let newest = Task { @MainActor in await model.refreshSettings(locationID: remote) }
+        // Admission replaces the token before the serialized second GET can start.
+        while model.settingsLoadTokens[remote] == first {
+            try #require(ContinuousClock.now <= deadline, "second settings load was not admitted")
+            await Task.yield()
+        }
+        try #require(model.settingsLoadTokens[remote] != nil)
+        #expect(calls.count == 1)
         releaseFirst.signal()
 
         #expect(await old.value?.contains("context changed") == true)
-        #expect(await newest.value == nil)
-        #expect(model.settingsLoadStates[remote] == .loaded)
-        #expect(model.remoteSettingsSnapshots[remote]?.routing.goal == "economy")
-        #expect(model.settingsStatus == nil)
-    }
-
-    @MainActor
-    @Test func supersededSuccessfulRefreshCannotSurviveTheNewerRefreshFailure() async throws {
-        defer { SettingsLocationURLProtocol.handler = nil }
-        let (model, remote, _) = makeRemoteModel()
-        model.draftExecutionLocation = remote
-        let calls = SettingsLocationCallCounter()
-        let firstArrived = SettingsLocationCallCounter()
-        let releaseFirst = DispatchSemaphore(value: 0)
-        defer { releaseFirst.signal() }
-        SettingsLocationURLProtocol.handler = { request in
-            calls.increment()
-            if calls.count == 1 {
-                firstArrived.increment()
-                _ = releaseFirst.wait(timeout: .now() + 5)
-                return (
-                    HTTPURLResponse(
-                        url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
-                        headerFields: ["Content-Type": "application/json"]
-                    )!,
-                    Data(Self.settingsSnapshotJSON.utf8)
-                )
-            }
-            return (
-                HTTPURLResponse(
-                    url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1",
-                    headerFields: ["Content-Type": "application/json"]
-                )!,
-                Data(#"{"error":"new failure"}"#.utf8)
-            )
-        }
-
-        let older = Task { @MainActor in await model.refreshSettings(locationID: remote) }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while firstArrived.count == 0 {
-            try #require(ContinuousClock.now <= deadline, "first settings GET never arrived")
-            await Task.yield()
-        }
-        let newer = Task { @MainActor in await model.refreshSettings(locationID: remote) }
-        releaseFirst.signal()
-
-        #expect(await older.value?.contains("context changed") == true)
-        let newestError = await newer.value
-        #expect(newestError?.contains("Could not load settings") == true)
-        #expect(model.remoteSettingsSnapshots[remote] == nil)
-        if let newestError {
-            #expect(model.settingsLoadStates[remote] == .failed(newestError))
+        let newestError = await newest.value
+        #expect(calls.count == 2)
+        if olderSucceeded {
+            let error = try #require(newestError)
+            #expect(error.contains("Could not load settings"))
+            #expect(model.remoteSettingsSnapshots[remote] == nil)
+            #expect(model.settingsLoadStates[remote] == .failed(error))
+            #expect(model.settingsStatus == error)
+        } else {
+            #expect(newestError == nil)
+            #expect(model.settingsLoadStates[remote] == .loaded)
+            #expect(model.remoteSettingsSnapshots[remote]?.routing.goal == "economy")
+            #expect(model.settingsStatus == nil)
         }
     }
 
@@ -184,40 +130,20 @@ struct SettingsLocationSaveTests {
     @MainActor
     @Test func capturedLocationDoesNotRetargetWhenTheActiveLocationChanges() async throws {
         defer { SettingsLocationURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [SettingsLocationURLProtocol.self]
-        let session = URLSession(configuration: config)
-        let local = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:41001")!, token: "local", session: session)
-        let remoteClient = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:41002")!, token: "remote", session: session)
-        let model = AppModel(client: local, requestNotificationAuthorization: false)
-        let remote = ExecutionLocationID.remote(UUID())
-        model.remoteClients[remote] = remoteClient
+        let (model, remote, requestedPorts) = makeRemoteModel()
+        model.draftExecutionLocation = remote
+        let id = try #require(remote.remoteConnectionID)
+        model.remoteConnectionGenerations[id] = 7
+        let location = model.activeExecutionLocation
+        let target = SettingsSaveTarget(locationID: location, generation: model.executionLocationGeneration(for: location))
+        #expect(target == SettingsSaveTarget(locationID: remote, generation: 7))
         model.draftExecutionLocation = .local
         model.settingsStatus = "Visible local status"
-
-        let requestedPorts = SettingsLocationPorts()
-        SettingsLocationURLProtocol.handler = { request in
-            requestedPorts.append(request.url?.port)
-            let body: String
-            if request.url?.path.hasSuffix("/harnesses") == true {
-                body = #"{"harnesses":[]}"#
-            } else {
-                body = #"{"sources":[],"routing":{"goal":"economy","paidFallback":"when_unavailable","qualityTiers":{},"primaryHarness":null,"eligibleHarnesses":[],"envInheritance":"mirror_native","authPreference":"auto"},"budget":{"paidBudgetPerRun":{"kind":"unlimited"}},"runtime":null,"harnesses":{},"interactionTimeoutMs":900000}"#
-            }
-            let response = HTTPURLResponse(
-                url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
-            )!
-            return (response, Data(body.utf8))
-        }
-
-        let capturedGeneration = model.executionLocationGeneration(for: remote)
+        SettingsLocationURLProtocol.handler = successfulSettingsHandler(recording: requestedPorts)
         let ok = await model.saveSettings(
             SettingsUpdateRequest(routingGoal: "economy"),
-            at: remote,
-            admittedGeneration: capturedGeneration
+            at: target.locationID,
+            admittedGeneration: target.generation
         )
         _ = await model.harnessProjectionLanes[remote]?.task?.value
 
@@ -330,7 +256,7 @@ struct SettingsLocationSaveTests {
             let body: String
             if request.url?.path.hasSuffix("/harnesses") == true {
                 refreshArrived.increment()
-                _ = releaseRefresh.wait(timeout: .now() + 5)
+                if refreshArrived.count == 1 { _ = releaseRefresh.wait(timeout: .now() + 5) }
                 refreshFinished.increment()
                 body = #"{"harnesses":[{"id":"claude","status":"ok","manifest":null}]}"#
             } else {
@@ -384,6 +310,8 @@ struct SettingsLocationSaveTests {
         }
         #expect(settingsWrites.count == 2)
         #expect(await secondSave.value == .saved)
+        #expect(refreshFinished.count == 0)
+        let refresh = try #require(model.harnessProjectionLanes[remote]?.task)
 
         let id = try #require(remote.remoteConnectionID)
         model.remoteConnectionGenerations[id, default: 0] += 1
@@ -391,12 +319,9 @@ struct SettingsLocationSaveTests {
         releaseRefresh.signal()
         #expect(await save.value == .saved)
 
-        let finishDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while refreshFinished.count == 0 {
-            try #require(ContinuousClock.now <= finishDeadline, "harness refresh never finished")
-            await Task.yield()
-        }
-        await Task.yield()
+        _ = await refresh.value
+        #expect(refreshArrived.count == 1)
+        #expect(refreshFinished.count == 1)
         #expect(model.remoteHarnesses[remote] == nil)
     }
 
@@ -443,6 +368,7 @@ struct SettingsLocationSaveTests {
             await Task.yield()
         }
 
+        #expect(refreshFinished.count == 0)
         #expect(model.accountsNextUpAuthorityFresh[remote] == false)
         #expect(model.remoteHarnessReadinessFresh[remote] == true)
 

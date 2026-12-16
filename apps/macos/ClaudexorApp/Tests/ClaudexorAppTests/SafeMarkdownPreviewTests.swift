@@ -94,7 +94,7 @@ import Testing
         let root = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("large.md")
-        let limit = SafeFilePreviewRequest.sourceByteLimit
+        let limit = 4 * 1024 * 1024
         let prefix = Data(repeating: 65, count: limit)
         try prefix.write(to: file)
         let exact = SafeFilePreviewRequest.localFile(url: file, kind: .markdown)

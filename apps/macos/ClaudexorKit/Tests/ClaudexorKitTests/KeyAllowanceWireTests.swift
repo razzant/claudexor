@@ -209,20 +209,21 @@ struct KeyAllowanceWireTests {
         defer { KeyAllowanceProtocol.handler = nil }
         let flag = #"{"name":"includeApiKeys","location":"query","enum":["true","false"]}"#
         let view = #"{"name":"view","location":"query","enum":["resources"]}"#
+        let required = ["get:quota", "post:quota", "get:credential-profiles"]
         func catalog(_ ids: [String]) -> String {
-            let ops = ["get:quota", "post:quota", "get:credential-profiles"].map { id in
+            let ops = required.map { id in
                 #"{"id":"\#(id)","parameters":[\#(view)\#(ids.contains(id) ? "," + flag : "")]}"#
             }
             return #"{"operations":[\#(ops.joined(separator: ","))]}"#
         }
         let recorder = KeyAllowanceRecorder()
-        for (ids, expected) in [(["get:quota", "post:quota", "get:credential-profiles"], true), (["get:quota", "post:quota"], false)] {
-            let body = Data(catalog(ids).utf8)
+        for omitted in [nil] + required.map(Optional.some) {
+            let body = Data(catalog(required.filter { $0 != omitted }).utf8)
             KeyAllowanceProtocol.handler = { request in
                 recorder.record(request)
                 return (200, body)
             }
-            #expect(try await Self.client().accountResourceCapabilities().apiKeys == expected)
+            #expect(try await Self.client().accountResourceCapabilities().apiKeys == (omitted == nil))
         }
         KeyAllowanceProtocol.handler = { request in
             recorder.record(request)

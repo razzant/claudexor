@@ -50,11 +50,13 @@ struct ResourceRecordedRequest: Sendable {
     let url: URL
     let method: String
     let key: String?
+    let creditAdmissions: String?
     let body: Data
     init(_ request: URLRequest) {
         url = request.url!
         method = request.httpMethod!
         key = request.value(forHTTPHeaderField: "Idempotency-Key")
+        creditAdmissions = request.value(forHTTPHeaderField: "X-Claudexor-Account-Credits")
         if let data = request.httpBody { body = data; return }
         guard let stream = request.httpBodyStream else { body = Data(); return }
         stream.open()

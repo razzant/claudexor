@@ -10,22 +10,13 @@ import Testing
         PayloadIdentity(runId: run, plane: plane, path: path)
     }
 
-    @Test func freshSlotIsIdle() {
-        let slot = PayloadSlot<[String]>()
+    @Test func slotMovesFromIdleToLoadingAndCommitsOnlyForItsIdentity() {
+        var slot = PayloadSlot<[String]>()
         #expect(slot.state == .idle)
         #expect(slot.identity == nil)
-    }
-
-    @Test func beginMovesToLoadingForNewIdentity() {
-        var slot = PayloadSlot<[String]>()
         slot.begin(id("A"))
         #expect(slot.state == .loading)
         #expect(slot.identity == id("A"))
-    }
-
-    @Test func commitPaintsWhenIdentityMatches() {
-        var slot = PayloadSlot<[String]>()
-        slot.begin(id("A"))
         let applied = slot.commit(.loaded(["x"]), for: id("A"))
         #expect(applied)
         #expect(slot.state == .loaded(["x"]))
@@ -34,7 +25,9 @@ import Testing
     @Test func switchingIdentityDropsPreviousValueImmediately() {
         var slot = PayloadSlot<[String]>()
         slot.begin(id("A"))
-        slot.commit(.loaded(["a-bytes"]), for: id("A"))
+        let applied = slot.commit(.loaded(["a-bytes"]), for: id("A"))
+        #expect(applied)
+        #expect(slot.state == .loaded(["a-bytes"]))
         // Switch to a NEW run: the previous run's bytes must be gone the instant
         // the identity changes — before any new fetch resolves.
         slot.begin(id("B"))
@@ -56,7 +49,9 @@ import Testing
     @Test func planeIsPartOfIdentity() {
         var slot = PayloadSlot<[String]>()
         slot.begin(id("A", .run))
-        slot.commit(.loaded(["run-bytes"]), for: id("A", .run))
+        let applied = slot.commit(.loaded(["run-bytes"]), for: id("A", .run))
+        #expect(applied)
+        #expect(slot.state == .loaded(["run-bytes"]))
         // Same run, DIFFERENT plane (produced) is a distinct identity.
         slot.begin(id("A", .produced))
         #expect(slot.state == .loading)
@@ -67,7 +62,9 @@ import Testing
     @Test func pathIsPartOfIdentity() {
         var slot = PayloadSlot<String>()
         slot.begin(id("A", .run, "one.txt"))
-        slot.commit(.loaded("one"), for: id("A", .run, "one.txt"))
+        let applied = slot.commit(.loaded("one"), for: id("A", .run, "one.txt"))
+        #expect(applied)
+        #expect(slot.state == .loaded("one"))
         slot.begin(id("A", .run, "two.txt"))
         #expect(slot.state == .loading)
         #expect(slot.state.value == nil)

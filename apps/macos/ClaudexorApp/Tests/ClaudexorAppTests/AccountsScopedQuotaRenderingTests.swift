@@ -55,19 +55,19 @@ struct AccountsScopedQuotaRenderingTests {
         let accountWide = #"{"id":"wide","label":"Account week","used_ratio":0.42,"window_seconds":604800,"resets_at":null,"cooldown_until":null}"#
         let oldScoped = #"{"id":"old-scoped","label":"Old scoped","applies_to_models":["claude-*","gpt-*"],"used_ratio":0.8,"window_seconds":604800,"resets_at":null,"cooldown_until":null}"#
         let newScoped = #"{"id":"new-scoped","label":"New scoped","applies_to_models":["gemini-*"],"used_ratio":0.2,"window_seconds":3600,"resets_at":null,"cooldown_until":null}"#
-        let scenes: [(String, [String], String)] = [
-            ("healthy-scoped", [snapshot("scoped", freshness: "fresh", constraints: "\(gemini),\(claude)")], "70% used • Claude, Gpt only"),
-            ("account-wide-control", [snapshot("wide", freshness: "fresh", constraints: "\(accountWide),\(claude)")], "42% used"),
-            ("stale-selected-window", [snapshot("new", freshness: "fresh", constraints: newScoped), snapshot("old", freshness: "stale", constraints: oldScoped)], "Last known: 80% used • Claude, Gpt only"),
-            ("stale-group", [snapshot("stale", freshness: "stale", constraints: claude)], "Last-known quota"),
-            ("unknown-scoped", [snapshot("unknown", freshness: "fresh", constraints: claude.replacingOccurrences(of: #""used_ratio":0.7"#, with: #""used_ratio":null"#))], "Quota unknown"),
+        let scenes: [(String, [String], String, Int?)] = [
+            ("healthy-scoped", [snapshot("scoped", freshness: "fresh", constraints: "\(gemini),\(claude)")], "70% used • Claude, Gpt only", nil),
+            ("account-wide-control", [snapshot("wide", freshness: "fresh", constraints: "\(accountWide),\(claude)")], "42% used", 42),
+            ("stale-selected-window", [snapshot("new", freshness: "fresh", constraints: newScoped), snapshot("old", freshness: "stale", constraints: oldScoped)], "Last known: 80% used • Claude, Gpt only", nil),
+            ("stale-group", [snapshot("stale", freshness: "stale", constraints: claude)], "Last-known quota", nil),
+            ("unknown-scoped", [snapshot("unknown", freshness: "fresh", constraints: claude.replacingOccurrences(of: #""used_ratio":0.7"#, with: #""used_ratio":null"#))], "Quota unknown", nil),
         ]
         let application = NSApplication.shared
         let previousPolicy = application.activationPolicy()
         application.setActivationPolicy(.prohibited)
         defer { application.setActivationPolicy(previousPolicy) }
         var records: [[String: Any]] = []
-        for (scene, snapshotJSON, expected) in scenes {
+        for (scene, snapshotJSON, expected, trigger) in scenes {
             let model = try makeModel(snapshots: snapshotJSON)
             for (name, appearance, scheme) in [("light", NSAppearance.Name.aqua, ColorScheme.light), ("dark", NSAppearance.Name.darkAqua, ColorScheme.dark)] {
                 let host = NSHostingView(rootView: AccountsSurface(family: nil, login: { _ in })
@@ -96,6 +96,7 @@ struct AccountsScopedQuotaRenderingTests {
                 #expect(host.window == nil)
                 #expect(application.windows.isEmpty && !application.isActive)
                 let rowPercent = AccountsPresentation.worstPercent(AccountsPresentation.rows(model: model))
+                #expect(rowPercent == trigger, "\(scene)-\(name) trigger")
                 let filename = "\(scene)-\(name).png"
                 if let root = ProcessInfo.processInfo.environment["CX_ACCOUNT_SCOPED_QUOTA_RENDER_OUTPUT"] {
                     let directory = URL(fileURLWithPath: root, isDirectory: true)

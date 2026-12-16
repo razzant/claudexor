@@ -23,6 +23,13 @@ import Testing
         let store = RemoteConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
         let expected = [RemoteConnection(sshAlias: "prod", nickname: "Production")]
         try store.save(expected)
+        let bytes = try Data(contentsOf: store.fileURL)
+        let saved = try #require(JSONSerialization.jsonObject(with: bytes) as? [[String: Any]])
+        let row = try #require(saved.first)
+        #expect(row["sshAlias"] as? String == "prod")
+        #expect(row["nickname"] as? String == "Production")
+        let contents = String(decoding: bytes, as: UTF8.self).lowercased()
+        for field in ["password", "token", "privatekey"] { #expect(!contents.contains(field)) }
         #expect(try store.load() == expected)
         let attributes = try FileManager.default.attributesOfItem(atPath: store.fileURL.path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
@@ -122,14 +129,15 @@ import Testing
         }
     }
 
-    @Test func secureReaderRefusesAFileOwnedByAnotherExpectedUser() throws {
+    @Test func secureReaderRefusesTheWrongDirectoryOwnerBeforeOpeningTheFile() throws {
         let root = try makePrivateDirectory("remote-store-owner")
         defer { try? manager.removeItem(at: root) }
         let file = root.appendingPathComponent("connections.json")
         try Data("[]".utf8).write(to: file)
         try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
 
-        #expect(throws: SecureLocalFileError.self) {
+        #expect(try SecureLocalFile.readPrivateData(at: file) == Data("[]".utf8))
+        #expect(throws: SecureLocalFileError.insecureDirectory(root.path)) {
             try SecureLocalFile.readPrivateData(
                 at: file,
                 expectedOwner: geteuid() &+ 1)

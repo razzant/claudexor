@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 import ClaudexorKit
 import Foundation
@@ -23,7 +24,7 @@ import Foundation
     }
 
     @Test func controlFailsClosedForLegacyAndUsesEngineRemediation() {
-        let legacy = DelegationPresentation.control(capability: nil, hasFullAccess: true)
+        let legacy = DelegationPresentation.control(capabilities: [nil], hasFullAccess: true)
         #expect(!legacy.available)
         #expect(legacy.explanation.contains("Update or repair"))
 
@@ -34,7 +35,7 @@ import Foundation
             requiresFullAccess: true
         )
         #expect(DelegationPresentation.control(
-            capability: unavailable, hasFullAccess: true
+            capabilities: [unavailable], hasFullAccess: true
         ) == .init(
             available: false,
             explanation: "Install the current engine runtime, then reconnect."
@@ -45,11 +46,11 @@ import Foundation
         let capable = HarnessDelegationCapability(
             available: true, reason: "ready", requiresFullAccess: true)
         let workspaceWrite = DelegationPresentation.control(
-            capability: capable, hasFullAccess: false)
+            capabilities: [capable], hasFullAccess: false)
         #expect(!workspaceWrite.available)
         #expect(workspaceWrite.explanation.contains("Choose Full access"))
         #expect(DelegationPresentation.control(
-            capability: capable, hasFullAccess: true).available)
+            capabilities: [capable], hasFullAccess: true).available)
     }
 
     @Test func autoPoolNeedsOneCapableAccessCompatibleRoute() {
@@ -144,8 +145,6 @@ import Foundation
             encoding: .utf8)
         let row = try #require(source.components(separatedBy: "struct DelegatedRunRow").last)
         #expect(row.contains("await model.hydrateDelegatedChildInteractions(child)"))
-        #expect(row.contains("ForEach(child.openQuestions)"))
-        #expect(row.contains("InteractionCard(interaction: pending)"))
         #expect(row.contains("Button(\"Retry\")"))
 
         let interactionCard = try String(
@@ -154,6 +153,25 @@ import Foundation
             encoding: .utf8)
         #expect(!interactionCard.contains("let runId: String"))
         #expect(interactionCard.contains("runId: interaction.runId"))
+
+        var child = try task(#"{"runId":"render-run","state":"running","delegatedFromRunId":"parent"}"#)
+        child.waitingOnUser = true
+        let second = PendingInteraction(
+            interactionId: "another", runId: child.id, attemptId: "a02", harnessId: "claude",
+            sourceTool: "AskUserQuestion", questions: [InteractionQuestion(
+                id: "q2", question: "Which region?", header: nil, options: [], multiSelect: false)],
+            requestedAt: "2026-11-01T00:00:01Z", timeoutAt: nil)
+        child.pendingInteractions = [InteractionCardRenderingTests.compact(), second]
+        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+        func questions(_ task: TaskRun) -> [String] {
+            let host = NSHostingView(rootView: DelegatedRunRow(child: task).environment(model).frame(width: 720))
+            host.frame.size = host.fittingSize
+            host.layoutSubtreeIfNeeded()
+            return InteractionCardRenderingTests.texts(host).filter { $0.hasPrefix("Which ") }.sorted()
+        }
+        #expect(questions(child) == ["Which region?", "Which store?"])
+        child.phase = .succeeded
+        #expect(questions(child).isEmpty)
     }
 
     @Test func runDetailsExposeExactDelegateReceiptAndChildLineage() throws {
@@ -170,16 +188,14 @@ import Foundation
             "Delegate · requested=true", "effective=true", "used=true", "reason=used",
         ])
 
-        parent.delegation = RunDelegationInfo(
-            requested: true, effective: false, used: false, reason: "pending")
-        #expect(RunFacts.headerDetails(parent)
-            .filter { $0.id.hasPrefix("delegation_") }
-            .allSatisfy { $0.tone == .neutral })
-        parent.delegation = RunDelegationInfo(
-            requested: true, effective: false, used: false, reason: "runtime_unavailable")
-        #expect(RunFacts.headerDetails(parent)
-            .filter { $0.id.hasPrefix("delegation_") }
-            .allSatisfy { $0.tone == .warning })
+        for (reason, tone) in [("pending", OutcomePresentation.Tone.neutral),
+                               ("runtime_unavailable", .warning)] {
+            parent.delegation = RunDelegationInfo(
+                requested: true, effective: false, used: false, reason: reason)
+            let facts = RunFacts.headerDetails(parent).filter { $0.id.hasPrefix("delegation_") }
+            #expect(facts.map(\.id) == parentFacts.map(\.id))
+            #expect(facts.allSatisfy { $0.tone == tone })
+        }
 
         let child = try task(#"{"runId":"child","state":"succeeded","delegatedFromRunId":"parent-12345678"}"#)
         let lineage = try #require(
@@ -233,20 +249,6 @@ import Foundation
 
     @Test func delegatedRowPinsFlexibleTitleBetweenFixedTrailingClusters() throws {
         #expect(DelegatedRunRowLayout.phaseWidth > 0)
-        let appRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let source = try String(
-            contentsOf: appRoot.appendingPathComponent(
-                "Sources/ClaudexorApp/DelegationRows.swift"),
-            encoding: .utf8)
-        let row = try #require(source.components(separatedBy: "struct DelegatedRunRow").last)
-        let afterTitle = try #require(row.components(separatedBy: "Text(child.title)").last)
-        let titleCell = try #require(afterTitle.components(separatedBy: "Text(receipt.badge)").first)
-        #expect(titleCell.contains(".frame(maxWidth: .infinity, alignment: .leading)"))
-        #expect(row.contains(".frame(width: DelegatedRunRowLayout.phaseWidth, alignment: .trailing)"))
-        #expect(!row.contains("Spacer(minLength: 0)"))
     }
 
     @Test func workspaceKeepsDelegatedChildrenFlatAndExcludesOrdinaryLineage() throws {

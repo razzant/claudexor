@@ -70,6 +70,7 @@ import Testing
         #expect(verdict == .clean)
         let stale = run(outcomeFacts: facts("approved"), verdict: .findings)
         #expect(stale.effectiveReviewVerdict == .clean)
+        #expect(reviewVerdictText(stale.effectiveReviewVerdict) == "Verified final review clean.")
         #expect(!stale.reviewNeedsDecision)
     }
 

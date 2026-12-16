@@ -58,9 +58,11 @@ struct HistoryInteractionTests {
             return (200, Data("{\"accepted\":\(accepted),\"status\":\"answered\"}".utf8))
         }
         #expect(await model.answerInteraction(runId: question.runId, interactionId: question.id, answers: answers) != nil)
-        #expect(!returned.wrappedValue.freeText.isEmpty)
+        let retry = InteractionAnswerComposer.payloads(question, selections: returned.wrappedValue.selections,
+            freeText: returned.wrappedValue.freeText)
+        #expect(retry == answers)
         accepted = true
-        #expect(await model.answerInteraction(runId: question.runId, interactionId: question.id, answers: answers) == nil)
+        #expect(await model.answerInteraction(runId: question.runId, interactionId: question.id, answers: retry) == nil)
         #expect(returned.wrappedValue.freeText.isEmpty && returned.wrappedValue.selections.isEmpty)
         #expect(history.renderedRun(for: history.rows.last!, live: model.task(question.runId, at: location))?.pendingInteractions.isEmpty == true)
     }
@@ -88,14 +90,15 @@ struct HistoryInteractionTests {
                 return (200, Data(#"{"accepted":true,"status":"answered"}"#.utf8))
             }
             guard request.url?.path == "/v2/runs/mock-run-0" else { return (404, Data()) }
-            var snapshot: [String: Any] = ["summary": ["runId": question.runId, "state": "running", "mode": "agent", "outputReadyState": "pending"], "lastSeq": 1]
+            var snapshot: [String: Any] = ["summary": ["runId": question.runId, "state": "running", "mode": "agent", "prompt": delayed ? "After" : "Before", "outputReadyState": "pending"], "lastSeq": 1]
             if delayed {
                 snapshot["pendingInteractions"] = [try source.object(question)]
                 await gate.wait()
             }
             return (200, try JSONSerialization.data(withJSONObject: snapshot))
         }
-        _ = await model.loadRunDetail(question.runId, locationID: location)
+        #expect(await model.loadRunDetail(question.runId, locationID: location))
+        #expect(model.task(question.runId, at: location)?.prompt == "Before")
         #expect(model.task(question.runId, at: location)?.pendingInteractions == [question])
         #expect(history.renderedRun(for: history.rows[0], live: nil)?.pendingInteractions == [question])
         delayed = true
@@ -103,7 +106,8 @@ struct HistoryInteractionTests {
         try await gate.entered()
         #expect(await model.answerInteraction(runId: question.runId, interactionId: question.id, answers: []) == nil)
         gate.release()
-        _ = await pending.value
+        #expect(await pending.value)
+        #expect(model.task(question.runId, at: location)?.prompt == "After")
         #expect(model.task(question.runId, at: location)?.pendingInteractions.isEmpty == true)
         #expect(history.renderedRun(for: history.rows[0], live: nil)?.pendingInteractions.isEmpty == true)
     }

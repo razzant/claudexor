@@ -12,6 +12,7 @@ private actor RemoteRuntimeTransportStub: RemoteRuntimeSSHTransport {
 
     private var steps: [Step]
     private(set) var commands: [String] = []
+    private(set) var hosts: [UUID] = []
 
     init(steps: [Step]) { self.steps = steps }
 
@@ -21,6 +22,7 @@ private actor RemoteRuntimeTransportStub: RemoteRuntimeSSHTransport {
         stdin: Data?
     ) async throws -> SSHProcessOutput {
         commands.append(remoteCommand)
+        hosts.append(connection.id)
         guard !steps.isEmpty else {
             throw SSHConnectionError.unavailable("unexpected test transport call")
         }
@@ -66,8 +68,13 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         let acceptedHandshake = activated.acceptHandshake(engine)
         #expect(acceptedHandshake)
         #expect(!activated.mayPublish)
+        var uncommitted = activated
+        let currentBeforeCommit = uncommitted.acceptCurrentRuntime(runtime)
+        #expect(currentBeforeCommit)
+        #expect(!uncommitted.mayPublish)
         let committed = activated.acceptActivationCommit()
         #expect(committed)
+        #expect(!activated.mayPublish)
         let acceptedCurrent = activated.acceptCurrentRuntime(runtime)
         #expect(acceptedCurrent)
         #expect(activated.mayPublish)
@@ -75,6 +82,10 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         var ordinary = RemoteRuntimePublicationGate(
             expectedRuntime: runtime, requiresActivationCommit: false)
         #expect(!ordinary.mayPublish)
+        var unverified = ordinary
+        let currentBeforeHandshake = unverified.acceptCurrentRuntime(runtime)
+        #expect(currentBeforeHandshake)
+        #expect(!unverified.mayPublish)
         let ordinaryHandshake = ordinary.acceptHandshake(engine)
         let ordinaryCurrent = ordinary.acceptCurrentRuntime(runtime)
         #expect(ordinaryHandshake)
@@ -114,17 +125,9 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         """#.utf8)
     }
 
-    private func pendingActivation(
-        followedBy steps: [RemoteRuntimeTransportStub.Step]
-    ) async throws -> (
-        installer: RemoteRuntimeInstaller,
-        transport: RemoteRuntimeTransportStub,
-        connection: RemoteConnection,
-        lease: RemoteRuntimeActivationLease,
-        candidate: RemoteRuntimeProbe,
-        candidateTarget: String
-    ) {
-        let archive = Data("identity-bound candidate".utf8)
+    private func prepareInstall(
+        archive: Data, steps: [RemoteRuntimeTransportStub.Step]
+    ) throws -> (RemoteRuntimeInstaller, RemoteRuntimeTransportStub, RemoteRuntimeManifestV1) {
         let digest = SHA256.hash(data: archive)
             .map { String(format: "%02x", $0) }.joined()
         let archiveName = RemoteRuntimeManifestV1.archiveName(
@@ -146,25 +149,38 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         RemoteRuntimeArchiveURLProtocol.bytes = archive
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [RemoteRuntimeArchiveURLProtocol.self]
-        let transport = RemoteRuntimeTransportStub(steps: [
-            .output(Data()), // pointer before snapshot
-            .output(Data()), // pointer after snapshot
-            .output(Data()), // archive upload
-            .output(Data()), // atomic install/activate
-            .output(bootstrapJSON(version: "3.4.0", buildSha: newBuild)),
-        ] + steps)
+        let transport = RemoteRuntimeTransportStub(steps: steps)
         let installer = RemoteRuntimeInstaller(
             ssh: transport, session: URLSession(configuration: configuration),
             developmentDirectory: nil)
+        return (installer, transport, manifest)
+    }
+
+    private func pendingActivation(
+        followedBy steps: [RemoteRuntimeTransportStub.Step]
+    ) async throws -> (
+        installer: RemoteRuntimeInstaller,
+        transport: RemoteRuntimeTransportStub,
+        connection: RemoteConnection,
+        lease: RemoteRuntimeActivationLease,
+        candidate: RemoteRuntimeProbe
+    ) {
+        let (installer, transport, manifest) = try prepareInstall(
+            archive: Data("identity-bound candidate".utf8),
+            steps: [
+                .output(Data()), // pointer before snapshot
+                .output(Data()), // pointer after snapshot
+                .output(Data()), // archive upload
+                .output(Data()), // atomic install/activate
+                .output(bootstrapJSON(version: "3.4.0", buildSha: newBuild)),
+            ] + steps)
         let connection = RemoteConnection(sshAlias: "identity-settlement")
         let lease = try await installer.install(
             manifest, target: .darwinArm64, on: connection, appVersion: "3.4.0")
         let candidate = RemoteRuntimeProbe(
             target: .darwinArm64, version: "3.4.0", buildSha: newBuild,
             protocolMajor: 3)
-        return (
-            installer, transport, connection, lease, candidate,
-            "versions/3.4.0-\(digest)")
+        return (installer, transport, connection, lease, candidate)
     }
 
     private func activationPayload() -> RemoteRuntimeActivationState.Payload {
@@ -180,18 +196,23 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
     }
 
     @Test func bootstrapRejectsAStaleEngineBehindTheCurrentRuntime() async throws {
-        let transport = RemoteRuntimeTransportStub(steps: [
-            .output(bootstrapJSON(
-                version: "3.4.0", buildSha: newBuild,
-                engineVersion: "3.3.0", engineBuildSha: oldBuild)),
-        ])
-        let installer = RemoteRuntimeInstaller(ssh: transport, developmentDirectory: nil)
-        let connection = RemoteConnection(sshAlias: "stale-bootstrap")
-
-        await #expect(throws: SSHConnectionError.self) {
-            _ = try await installer.bootstrap(on: connection)
+        for (engineVersion, engineSha) in [
+            ("3.3.0", oldBuild), ("3.3.0", newBuild), ("3.4.0", oldBuild),
+        ] {
+            let transport = RemoteRuntimeTransportStub(steps: [
+                .output(bootstrapJSON(
+                    version: "3.4.0", buildSha: newBuild,
+                    engineVersion: engineVersion, engineBuildSha: engineSha)),
+            ])
+            let installer = RemoteRuntimeInstaller(ssh: transport, developmentDirectory: nil)
+            do {
+                _ = try await installer.bootstrap(on: RemoteConnection(sshAlias: "stale-bootstrap"))
+                Issue.record("bootstrap accepted a stale engine")
+            } catch SSHConnectionError.unavailable(let detail) {
+                #expect(detail == "remote bootstrap response was invalid")
+            }
+            #expect(await transport.commands.count == 1)
         }
-        #expect(await transport.commands.count == 1)
     }
 
     @Test func bootstrapAcceptsAnExactNewerInstalledRuntime() async throws {
@@ -250,7 +271,6 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         let fixture = try await pendingActivation(followedBy: [
             .output(Data("\(candidateTarget)\n".utf8)),
         ])
-        #expect(fixture.candidateTarget == candidateTarget)
 
         try await fixture.installer.commitActivation(
             fixture.lease, serving: fixture.candidate, on: fixture.connection)
@@ -344,32 +364,7 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         let archive = Data("candidate archive".utf8)
         let digest = SHA256.hash(data: archive)
             .map { String(format: "%02x", $0) }.joined()
-        let archiveName = RemoteRuntimeManifestV1.archiveName(
-            version: "3.4.0", target: .darwinArm64)
-        let manifest = try JSONDecoder().decode(
-            RemoteRuntimeManifestV1.self,
-            from: Data(#"""
-            {
-              "schemaVersion":1,
-              "kind":"claudexor-remote-runtime",
-              "version":"3.4.0",
-              "buildSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-              "protocolMajor":3,
-              "minAppVersion":"2.1.0",
-              "notes":"actor recovery test",
-              "assets":[{
-                "target":"darwin-arm64","platform":"darwin","arch":"arm64",
-                "nodeVersion":"24.16.0","archiveName":"\#(archiveName)",
-                "archiveUrl":"https://runtime.test/\#(archiveName)",
-                "sha256":"\#(digest)"
-              }],
-              "keyId":"test","algorithm":"Ed25519","signature":"test"
-            }
-            """#.utf8))
-        RemoteRuntimeArchiveURLProtocol.bytes = archive
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [RemoteRuntimeArchiveURLProtocol.self]
-        let transport = RemoteRuntimeTransportStub(steps: [
+        let (installer, transport, manifest) = try prepareInstall(archive: archive, steps: [
             .output(Data()), // pointer before snapshot
             .output(Data()), // pointer after snapshot
             .output(Data()), // archive upload
@@ -378,10 +373,6 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
             .failure("first rollback failed"),
             .output(Data()), // retry of the exact pending rollback
         ])
-        let installer = RemoteRuntimeInstaller(
-            ssh: transport,
-            session: URLSession(configuration: configuration),
-            developmentDirectory: nil)
         let connection = RemoteConnection(sshAlias: "recovery-test")
 
         let recovery: RemoteRuntimeRecoveryRequired
@@ -401,47 +392,17 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         // lease drives the exact rollback on the next attempt and then becomes
         // stale, proving it was neither abandoned nor replaced.
         try await installer.recoverPendingActivation(on: connection)
-        do {
-            try await installer.commitActivation(
-                recovery.lease, serving: activationPayload().candidate, on: connection)
-            Issue.record("a recovered lease must already be settled")
-        } catch {
-            // Expected exact stale-lease refusal.
-        }
-        #expect(await transport.commands.count == 7)
+        let rollback = "sh -s -- 'versions/3.4.0-\(digest)' '-' '3.4.0' '\(newBuild)' '-' '-'"
+        #expect(await transport.commands.suffix(2) == [rollback, rollback])
+        try await expectSettled(recovery, on: connection, installer: installer, transport: transport)
     }
 
     @Test func lostInstallResponseAndUnreadablePointerRetainAnUncertainLease() async throws {
         let archive = Data("uncertain candidate".utf8)
         let digest = SHA256.hash(data: archive)
             .map { String(format: "%02x", $0) }.joined()
-        let archiveName = RemoteRuntimeManifestV1.archiveName(
-            version: "3.4.0", target: .darwinArm64)
-        let manifest = try JSONDecoder().decode(
-            RemoteRuntimeManifestV1.self,
-            from: Data(#"""
-            {
-              "schemaVersion":1,
-              "kind":"claudexor-remote-runtime",
-              "version":"3.4.0",
-              "buildSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-              "protocolMajor":3,
-              "minAppVersion":"2.1.0",
-              "notes":"uncertain activation test",
-              "assets":[{
-                "target":"darwin-arm64","platform":"darwin","arch":"arm64",
-                "nodeVersion":"24.16.0","archiveName":"\#(archiveName)",
-                "archiveUrl":"https://runtime.test/\#(archiveName)",
-                "sha256":"\#(digest)"
-              }],
-              "keyId":"test","algorithm":"Ed25519","signature":"test"
-            }
-            """#.utf8))
-        RemoteRuntimeArchiveURLProtocol.bytes = archive
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [RemoteRuntimeArchiveURLProtocol.self]
         let candidateTarget = "versions/3.4.0-\(digest)"
-        let transport = RemoteRuntimeTransportStub(steps: [
+        let (installer, transport, manifest) = try prepareInstall(archive: archive, steps: [
             .output(Data()), // pointer before snapshot
             .output(Data()), // pointer after snapshot
             .output(Data()), // archive upload
@@ -450,10 +411,6 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
             .output(Data("\(candidateTarget)\n".utf8)), // later recovery observation
             .output(Data(#"{"ok":true,"deactivated":true}"#.utf8)), // exact rollback
         ])
-        let installer = RemoteRuntimeInstaller(
-            ssh: transport,
-            session: URLSession(configuration: configuration),
-            developmentDirectory: nil)
         let connection = RemoteConnection(sshAlias: "uncertain-recovery")
 
         let recovery: RemoteRuntimeRecoveryRequired
@@ -469,49 +426,32 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         #expect(recovery.recoveryMessage.contains("readlink temporarily unavailable"))
 
         try await installer.recoverPendingActivation(on: connection)
-        #expect(await transport.commands.count == 7)
+        let rollback = "sh -s -- '\(candidateTarget)' '-' '3.4.0' '\(newBuild)' '-' '-'"
+        #expect(await transport.commands.last == rollback)
+        try await expectSettled(recovery, on: connection, installer: installer, transport: transport)
+    }
+
+    private func expectSettled(
+        _ recovery: RemoteRuntimeRecoveryRequired, on connection: RemoteConnection,
+        installer: RemoteRuntimeInstaller, transport: RemoteRuntimeTransportStub
+    ) async throws {
         do {
             try await installer.commitActivation(
                 recovery.lease, serving: activationPayload().candidate, on: connection)
-            Issue.record("the recovered uncertain lease must already be settled")
-        } catch {
-            // Exact stale-lease refusal proves recovery removed this owner.
+            Issue.record("a recovered lease must already be settled")
+        } catch SSHConnectionError.unavailable(let detail) {
+            #expect(detail == "the runtime activation lease is stale or already settled")
         }
+        #expect(await transport.commands.count == 7)
+        #expect(await transport.hosts == Array(repeating: connection.id, count: 7))
     }
 
     @Test func lostInstallResponseWithUnchangedPreviousPointerRestartsAndSettlesPrevious() async throws {
         let archive = Data("unchanged previous".utf8)
-        let digest = SHA256.hash(data: archive)
-            .map { String(format: "%02x", $0) }.joined()
-        let archiveName = RemoteRuntimeManifestV1.archiveName(
-            version: "3.4.0", target: .darwinArm64)
-        let manifest = try JSONDecoder().decode(
-            RemoteRuntimeManifestV1.self,
-            from: Data(#"""
-            {
-              "schemaVersion":1,
-              "kind":"claudexor-remote-runtime",
-              "version":"3.4.0",
-              "buildSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-              "protocolMajor":3,
-              "minAppVersion":"2.1.0",
-              "notes":"unchanged activation test",
-              "assets":[{
-                "target":"darwin-arm64","platform":"darwin","arch":"arm64",
-                "nodeVersion":"24.16.0","archiveName":"\#(archiveName)",
-                "archiveUrl":"https://runtime.test/\#(archiveName)",
-                "sha256":"\#(digest)"
-              }],
-              "keyId":"test","algorithm":"Ed25519","signature":"test"
-            }
-            """#.utf8))
-        RemoteRuntimeArchiveURLProtocol.bytes = archive
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [RemoteRuntimeArchiveURLProtocol.self]
         let previousTarget = "versions/3.3.0-previous"
         let previousProbe = #"{"target":"darwin-arm64","version":"3.3.0","buildSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","protocolMajor":3}"#
         let previousBootstrap = #"{"ok":true,"target":"darwin-arm64","version":"3.3.0","buildSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","protocolMajor":3,"engineVersion":"3.3.0","engineBuildSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","endpoint":{"host":"127.0.0.1","port":43123,"token":"memory-only"}}"#
-        let transport = RemoteRuntimeTransportStub(steps: [
+        let (installer, transport, manifest) = try prepareInstall(archive: archive, steps: [
             .output(Data("\(previousTarget)\n".utf8)),
             .output(Data(previousProbe.utf8)),
             .output(Data("\(previousTarget)\n".utf8)),
@@ -520,10 +460,6 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
             .output(Data("\(previousTarget)\n".utf8)),
             .output(Data(previousBootstrap.utf8)),
         ])
-        let installer = RemoteRuntimeInstaller(
-            ssh: transport,
-            session: URLSession(configuration: configuration),
-            developmentDirectory: nil)
         let connection = RemoteConnection(sshAlias: "unchanged-recovery")
 
         do {
@@ -574,18 +510,6 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
         return root
     }
 
-    @Test func bundledDevelopmentManifestIsVerifiedWithoutReleaseNetwork() async throws {
-        let directory = try bundledDevelopmentRuntime()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let ssh = SSHConnectionManager()
-        let installer = RemoteRuntimeInstaller(
-            ssh: ssh, developmentDirectory: directory)
-        let manifest = try await installer.loadManifest()
-        #expect(manifest.version == "3.4.0")
-        #expect(manifest.assets.map(\.target) == RemoteRuntimeTarget.allCases)
-        await ssh.shutdown()
-    }
-
     @Test func bundledDevelopmentManifestFailsClosedOnTampering() async throws {
         let directory = try bundledDevelopmentRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -611,22 +535,24 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
     @Test func bundledDevelopmentManifestRequiresEverySignedAsset() async throws {
         let directory = try bundledDevelopmentRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let manifest = try JSONDecoder().decode(
-            RemoteRuntimeManifestV1.self,
-            from: Data(contentsOf:
-                directory.appendingPathComponent("remote-runtime-manifest.json")))
-        let missing = try #require(manifest.assets.first)
-        try FileManager.default.removeItem(
-            at: directory.appendingPathComponent("assets")
-                .appendingPathComponent(missing.archiveName))
-
-        let ssh = SSHConnectionManager()
-        let installer = RemoteRuntimeInstaller(
-            ssh: ssh, developmentDirectory: directory)
-        await #expect(throws: Error.self) {
-            _ = try await installer.loadManifest()
+        let transport = RemoteRuntimeTransportStub(steps: [])
+        let installer = RemoteRuntimeInstaller(ssh: transport, developmentDirectory: directory)
+        let manifest = try await installer.loadManifest()
+        #expect(manifest.version == "3.4.0")
+        #expect(manifest.assets.map(\.target) == RemoteRuntimeTarget.allCases)
+        #expect(await transport.commands.isEmpty)
+        for asset in manifest.assets {
+            let url = directory.appendingPathComponent("assets").appendingPathComponent(asset.archiveName)
+            let data = try Data(contentsOf: url)
+            try FileManager.default.removeItem(at: url)
+            do {
+                _ = try await installer.loadManifest()
+                Issue.record("accepted a missing archive for \(asset.target)")
+            } catch SSHConnectionError.unavailable(let detail) {
+                #expect(detail.hasPrefix("bundled development remote runtime is unavailable:"))
+            }
+            try data.write(to: url)
         }
-        await ssh.shutdown()
     }
 
     private func runtimeArchive(
@@ -649,6 +575,7 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
                 test "$3" = "3.4.0"
                 test "$4" = "\(buildSha)"
                 if test -f "$HOME/refuse-stop-\(marker)"; then
+                  printf '%s\\n' "\(marker)" >> "$HOME/refused"
                   printf '%s\\n' '{"ok":false,"code":"runtime_replacement_busy","retryable":true}'
                   exit 1
                 fi
@@ -855,6 +782,8 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
             home: home)
 
         #expect(refused.status != 0)
+        let refusal = try? String(contentsOf: home.appendingPathComponent("refused"), encoding: .utf8)
+        #expect(refusal == "old\n")
         #expect(try FileManager.default.destinationOfSymbolicLink(
             atPath: root.appendingPathComponent("current").path) == oldTarget)
     }
@@ -886,6 +815,8 @@ private final class RemoteRuntimeArchiveURLProtocol: URLProtocol {
             home: home)
 
         #expect(refused.status != 0)
+        let refusal = try? String(contentsOf: home.appendingPathComponent("refused"), encoding: .utf8)
+        #expect(refusal == "new\n")
         #expect(try FileManager.default.destinationOfSymbolicLink(
             atPath: home.appendingPathComponent(".claudexor/remote/current").path)
             == candidateTarget)

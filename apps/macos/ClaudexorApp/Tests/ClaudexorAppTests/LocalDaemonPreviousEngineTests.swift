@@ -201,6 +201,7 @@ private final class EngineWorldHarness {
         #expect(daemon.events == replacementThenReturn)
         // A target spawn still queued at that moment could no longer run.
         #expect(daemon.earlierSpawnAdmitted == [false])
+        #expect(daemon.probedBeforeFirstStop.contains(saved))
         #expect(daemon.probedScripts.filter { $0 == saved }.count == 1)
         #expect(sut.model.health == .connected)
         #expect(sut.model.engineIdentity?.version == old.version)
@@ -213,7 +214,8 @@ private final class EngineWorldHarness {
         #expect(sut.model.localDaemonBuildSwitch == nil)
         #expect(sut.outageLaunches == 0)
         // Every later pause was a connected poll that replaced nothing.
-        #expect(sut.seen.suffix(4).allSatisfy { $0 == .init(health: .connected, notice: restarted) })
+        #expect(Array(sut.seen.suffix(4)) == Array(
+            repeating: EngineWorldHarness.Seen(health: .connected, notice: restarted), count: 4))
     }
 
     @MainActor
@@ -310,25 +312,6 @@ private final class EngineWorldHarness {
     /// The exact stop passes while nothing holds the writer lease yet, which is
     /// what a child still booting looks like. Only its own exit proves it gone.
     @MainActor
-    @Test func aLaunchedChildStillRunningGetsNoSecondEngineEvenWhenItsStopPasses() async {
-        let daemon = world()
-        daemon.runningLaunchReads = [selected: .max]
-        let sut = EngineWorldHarness(daemon, selected: selected, port: 41311)
-        defer { sut.finish() }
-        sut.atPause[3] = { daemon.setRunningIdentity(self.target) }
-
-        await sut.run()
-
-        #expect(daemon.events == ["stop 3.1.2", "start \(selected.path)", "stop 3.2.0"])
-        #expect(sut.seen.first == .init(health: .offline, notice: mayStillBeStarting))
-        // It answers later and is adopted; the previous engine never started.
-        #expect(sut.model.health == .connected)
-        #expect(sut.model.engineIdentity?.version == target.version)
-        #expect(sut.model.localDaemonReconciliationNotice == nil)
-        #expect(sut.outageLaunches == 0)
-    }
-
-    @MainActor
     @Test func anUnclearFirstStopIsNotRepeatedByPassivePolls() async {
         let daemon = world()
         daemon.stopThrows = true
@@ -404,11 +387,17 @@ private final class EngineWorldHarness {
     }
 
     @MainActor
-    @Test func aTargetThatMayStillBeStartingGetsNoSecondEngineAndIsAdoptedWhenItAnswers() async {
+    @Test(arguments: [true, false])
+    func aTargetThatMayStillBeStartingGetsNoSecondEngineAndIsAdoptedWhenItAnswers(stopConfirmed: Bool) async {
         let daemon = world()
-        // Its writer lease is held while its socket is not up yet.
-        daemon.targetStopRefusal = .activityUnknown
-        let sut = EngineWorldHarness(daemon, selected: selected, port: 41306)
+        if stopConfirmed {
+            // The child is still starting and has not acquired its lease yet.
+            daemon.runningLaunchReads = [selected: .max]
+        } else {
+            // Its writer lease is held while its socket is not up yet.
+            daemon.targetStopRefusal = .activityUnknown
+        }
+        let sut = EngineWorldHarness(daemon, selected: selected, port: stopConfirmed ? 41311 : 41306)
         defer { sut.finish() }
         sut.atPause[3] = { daemon.setRunningIdentity(self.target) }
 
