@@ -77,12 +77,18 @@ describe.runIf(pinned.ok && process.platform !== "win32")(
       expect((found.stderr + found.stdout).includes(token), "output repeats the value").toBe(false);
     });
 
-    it("does not echo an unreadable tag argument in its failure diagnostic", () => {
+    it.each([
+      ["default", [], `release-${token}`],
+      ["explicit", ["--tree", "HEAD"], "v9.9.9"],
+    ])("refuses an unreadable tag without echoing it (%s tree)", (_, tree, tag) => {
       const r = repo();
-      const found = runScan(r.root, ["--range", `${r.base}..HEAD`, "--tag", `release-${token}`]);
+      const found = runScan(r.root, ["--range", `${r.base}..HEAD`, ...tree, "--tag", tag]);
       expect(found.status).toBe(1);
       expect(found.stderr).toContain("selected release tag cannot be read");
-      expect((found.stderr + found.stdout).includes(token), "failure repeats the argument").toBe(
+      expect((found.stderr + found.stdout).includes(tag), "failure repeats the argument").toBe(
+        false,
+      );
+      expect((found.stderr + found.stdout).includes(token), "failure repeats the value").toBe(
         false,
       );
     });
@@ -111,20 +117,6 @@ describe.runIf(pinned.ok && process.platform !== "win32")(
       expect(found.status).toBe(1);
       expect(found.stderr).toContain("tag v1.0.1 message");
       expect(found.stderr + found.stdout).not.toContain(token);
-    });
-
-    it("refuses typed when the named tag does not exist", () => {
-      const r = repo();
-      const missing = runScan(r.root, [
-        "--range",
-        `${r.base}..HEAD`,
-        "--tree",
-        "HEAD",
-        "--tag",
-        "v9.9.9",
-      ]);
-      expect(missing.status).toBe(1);
-      expect(missing.stderr).toContain("selected release tag cannot be read");
     });
   },
 );

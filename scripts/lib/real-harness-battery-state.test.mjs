@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { hash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -24,13 +25,9 @@ import {
 import {
   assertExistingDefaultSecondStartupStable,
   assertNoPreexistingDaemon,
-  assertRegularFileUnchanged,
   automaticBatteryHarnesses,
-  batteryProfileReady,
-  batteryReviewerModels,
   batteryReviewerPanelEntry,
   canonicalBatteryProfileState,
-  describeFileSnapshot,
   durableAttemptRouteEvidence,
   evaluateRequiredNativeRoutes,
   isBatteryRepoRoot,
@@ -51,7 +48,6 @@ import {
   validateBatteryTaskIdentity,
   withBatteryReviewerModels,
   withExplicitBatteryModels,
-  READONLY_CAPABILITY_HARNESSES,
   evaluateReadonlyCapabilityAnswer,
   readonlyCapabilityFixture,
   readonlyCapabilityPrompt,
@@ -61,28 +57,6 @@ import {
 import { normalizeRunStartRequest } from "../../packages/control-api/dist/run-start.js";
 
 const fixtureRoots = [];
-
-test("offline adapter refusal accepts the exact typed pre-event error", async () => {
-  const adapter = {
-    async *run() {
-      throw Object.assign(new Error("unsupported access"), {
-        code: "access_profile_incompatible",
-      });
-    },
-  };
-
-  await expect(
-    probeHarnessAccessRefusal({
-      adapter,
-      spec: { access: "workspace_write" },
-      wantedCode: "access_profile_incompatible",
-    }),
-  ).resolves.toMatchObject({
-    valid: true,
-    code: "access_profile_incompatible",
-    eventsEmitted: 0,
-  });
-});
 
 test("offline adapter refusal rejects a wrong code or any emitted event", async () => {
   const wrongCode = {
@@ -240,23 +214,18 @@ test("existing-default mode rejects ambient, foreign, symlinked, and overlapping
   expect(() =>
     resolveRealHarnessBatteryLayout({ ...args, batteryDir: join(f.sourceRoot, "tmp") }),
   ).toThrow(/outside the Claudexor source checkout/);
-});
 
-test("protected config snapshot detects byte and mode changes", () => {
-  const f = fixture();
-  const path = join(f.defaultConfig, "config.yaml");
-  writeFileSync(path, "version: 1\n", { mode: 0o600 });
-  const before = snapshotRegularFile(path);
-  expect(describeFileSnapshot(assertRegularFileUnchanged(path, before))).toEqual({
-    exists: true,
-    digest: before.digest,
-    mode: 0o600,
-  });
-  writeFileSync(path, "version: 1\nrouting: {}\n");
-  expect(() => assertRegularFileUnchanged(path, before)).toThrow(/changed protected state/);
-  writeFileSync(path, "version: 1\n");
-  chmodSync(path, 0o640);
-  expect(() => assertRegularFileUnchanged(path, before)).toThrow(/changed protected state/);
+  // The requested path is spelled correctly, but a parent points elsewhere.
+  const home = join(f.root, "other-home");
+  mkdirSync(home);
+  symlinkSync(join(f.home, ".claudexor"), join(home, ".claudexor"), "dir");
+  expect(() =>
+    resolveRealHarnessBatteryLayout({
+      ...args,
+      home,
+      requestedConfigDir: join(home, ".claudexor", "v3"),
+    }),
+  ).toThrow(/canonical default/);
 });
 
 function stateSnapshot(f, name, text, mode = 0o600) {
@@ -407,7 +376,7 @@ test("existing-default startup validates a byte-anchored multi-row backup chain"
       2,
     )}\n`,
   );
-  expect(
+  const validate = (overrides = {}) =>
     validateExistingDefaultStartupTransition(
       startupTransitionArgs(f, {
         configBefore,
@@ -417,20 +386,34 @@ test("existing-default startup validates a byte-anchored multi-row backup chain"
         configAfterValue: configValue(profiles),
         backupSnapshots: {
           "/tmp/backup-claude": { ...configBefore, value: configValue() },
-          "/tmp/backup-codex": {
-            ...firstIntermediate,
-            value: configValue(profiles.slice(0, 1)),
-          },
+          "/tmp/backup-codex": { ...firstIntermediate, value: configValue(profiles.slice(0, 1)) },
+          ...overrides,
         },
       }),
-    ),
-  ).toMatchObject({
+    );
+  expect(validate()).toMatchObject({
     classification: "one_time_accounts_unified_migration",
     validatedRows: [
       { harnessId: "claude", rowId: "claude-default" },
       { harnessId: "codex", rowId: "codex-default" },
     ],
   });
+  const annotated = stateSnapshot(f, "annotated.yaml", configText() + "# same settings\n");
+  expect(() => validate({ "/tmp/backup-claude": { ...annotated, value: configValue() } })).toThrow(
+    /byte-identical/,
+  );
+  expect(() =>
+    validate({ "/tmp/backup-codex": { ...configBefore, value: configValue() } }),
+  ).toThrow(/config chain for codex/);
+  expect(() =>
+    validate({
+      "/tmp/backup-codex": {
+        ...firstIntermediate,
+        mode: 0o640,
+        value: configValue(profiles.slice(0, 1)),
+      },
+    }),
+  ).toThrow(/backup mode.*codex/);
 });
 
 test("existing-default startup accepts an already migrated byte-identical fixture", () => {
@@ -528,37 +511,35 @@ test("existing-default startup rejects incomplete, locator-mismatched, and backu
 
 test("existing-default second startup rejects any byte or mode mutation", () => {
   const f = fixture();
-  const config = stateSnapshot(f, "config-first.yaml", configText());
-  const migration = stateSnapshot(f, "migration-first.json", "{}\n");
-  expect(
+  const path = join(f.root, "config.yaml");
+  const state = join(f.root, "accounts-unified.json");
+  const text = configText();
+  writeFileSync(path, text, { mode: 0o600 });
+  writeFileSync(state, "{}\n", { mode: 0o600 });
+  const configAfterFirst = snapshotRegularFile(path);
+  const migrationAfterFirst = snapshotRegularFile(state);
+  const verify = () =>
     assertExistingDefaultSecondStartupStable({
-      configAfterFirst: config,
-      migrationAfterFirst: migration,
-      configAfterSecond: config,
-      migrationAfterSecond: migration,
-    }),
-  ).toEqual({
-    config: describeFileSnapshot(config),
-    migration: describeFileSnapshot(migration),
+      configAfterFirst,
+      migrationAfterFirst,
+      configAfterSecond: snapshotRegularFile(path),
+      migrationAfterSecond: snapshotRegularFile(state),
+    });
+  expect(verify()).toEqual({
+    config: { exists: true, digest: hash("sha256", text), mode: 0o600 },
+    migration: { exists: true, digest: hash("sha256", "{}\n"), mode: 0o600 },
   });
-  const changed = stateSnapshot(f, "config-second.yaml", `${configText()}# changed\n`);
-  expect(() =>
-    assertExistingDefaultSecondStartupStable({
-      configAfterFirst: config,
-      migrationAfterFirst: migration,
-      configAfterSecond: changed,
-      migrationAfterSecond: migration,
-    }),
-  ).toThrow(/second startup changed config/);
-  const modeChanged = stateSnapshot(f, "migration-second.json", "{}\n", 0o640);
-  expect(() =>
-    assertExistingDefaultSecondStartupStable({
-      configAfterFirst: config,
-      migrationAfterFirst: migration,
-      configAfterSecond: config,
-      migrationAfterSecond: modeChanged,
-    }),
-  ).toThrow(/second startup changed accounts-unified/);
+  writeFileSync(path, text + "# changed\n");
+  expect(verify).toThrow(/second startup changed config/);
+  writeFileSync(path, text);
+  chmodSync(path, 0o640);
+  expect(verify).toThrow(/second startup changed config/);
+  chmodSync(path, 0o600);
+  writeFileSync(state, "{} \n");
+  expect(verify).toThrow(/second startup changed accounts-unified/);
+  writeFileSync(state, "{}\n");
+  chmodSync(state, 0o640);
+  expect(verify).toThrow(/second startup changed accounts-unified/);
 });
 
 test("daemon preflight fails closed on each live ownership surface", () => {
@@ -661,18 +642,18 @@ test("native-session acceptance rejects missing and API-fallback routes", () => 
     valid: false,
     missing: ["claude"],
   });
-  expect(
-    evaluateRequiredNativeRoutes(required, [
-      codex,
-      { ...claude, authMode: "api_key", authSource: "api_key_env" },
-    ]),
-  ).toMatchObject({ valid: false, nonNative: [{ harnessId: "claude" }] });
-  expect(
-    evaluateRequiredNativeRoutes(required, [
-      codex,
-      { ...claude, authMode: null, authSource: null },
-    ]),
-  ).toMatchObject({ valid: false, nonNative: [{ harnessId: "claude" }] });
+  for (const route of [
+    { ...claude, authMode: "api_key", authSource: "api_key_env" },
+    { ...claude, authMode: null, authSource: null },
+    { ...claude, authSource: "oauth_token_env" },
+    { ...claude, authMode: null },
+  ]) {
+    expect(evaluateRequiredNativeRoutes(required, [codex, { ...route }])).toEqual({
+      valid: false,
+      missing: [],
+      nonNative: [route],
+    });
+  }
 });
 
 function profileEntry(harnessId, profileId, status = {}) {
@@ -698,7 +679,6 @@ test("pool readiness includes Cursor automatically but keeps Agy named-only", ()
   const cursorProfile = profileEntry("cursor", "sol-validator");
   const exhausted = profileEntry("agy", "preferred", { availability: "unavailable" });
   const agyProfile = profileEntry("agy", "fallback");
-  expect(batteryProfileReady(exhausted)).toBe(false);
   expect(selectBatteryProfile([exhausted, agyProfile], "agy", "preferred")).toBe(agyProfile);
   const cursor = projectBatteryHarnessReadiness({
     harnessId: "cursor",
@@ -808,12 +788,11 @@ test.each([
 test("Cursor profile state prioritizes native SQLite/WAL over a large unrelated HOME", () => {
   const f = fixture();
   const profileHome = join(f.root, "cursor-profile");
-  const unrelated = join(profileHome, "Ouroboros", "cache");
+  // A scan starting at HOME exhausts its budget before descending into .cursor.
   const nativeState = join(profileHome, ".cursor", "chats", "project", "run");
-  mkdirSync(unrelated, { recursive: true });
   mkdirSync(nativeState, { recursive: true });
   for (let index = 0; index < 32; index += 1) {
-    writeFileSync(join(unrelated, `${String(index).padStart(3, "0")}.txt`), "noise");
+    writeFileSync(join(profileHome, `${String(index).padStart(3, "0")}.txt`), "noise");
   }
   writeFileSync(join(nativeState, "store.db"), "sqlite");
   writeFileSync(join(nativeState, "store.db-wal"), "wal");
@@ -929,7 +908,6 @@ test("mutating CLI and direct bodies cannot omit or select forbidden reviewer mo
     anthropic: "claude-haiku-4-5",
     openai: "gpt-5.4-mini",
   };
-  expect(batteryReviewerModels()).toEqual(expected);
   expect(
     withExplicitBatteryModels(["agent", "fix", "--harness", "codex"], () => ({ id: null })),
   ).toEqual([
@@ -940,29 +918,28 @@ test("mutating CLI and direct bodies cannot omit or select forbidden reviewer mo
     "--reviewer-model",
     "anthropic=claude-haiku-4-5,openai=gpt-5.4-mini",
   ]);
-  expect(() =>
-    withExplicitBatteryModels(
-      [
-        "best-of",
-        "fix",
-        "--harness",
-        "codex,claude",
-        "--reviewer-model",
-        "anthropic=claude-fable-5,openai=gpt-5.3-codex-spark",
-      ],
-      () => ({ id: "claude-haiku-4-5" }),
-    ),
-  ).toThrow(/refuses non-smoke reviewer models/);
+  const fable = "claude-fable-5";
+  const spark = "gpt-5.3-codex-spark";
+  for (const reviewerModels of [
+    { ...expected, anthropic: fable },
+    { ...expected, openai: spark },
+    { anthropic: fable, openai: spark },
+  ]) {
+    const flag = `anthropic=${reviewerModels.anthropic},openai=${reviewerModels.openai}`;
+    expect(() =>
+      withExplicitBatteryModels(
+        ["best-of", "fix", "--harness", "codex,claude", "--reviewer-model", flag],
+        () => ({ id: "claude-haiku-4-5" }),
+      ),
+    ).toThrow(/refuses non-smoke reviewer models/);
+    expect(() => withBatteryReviewerModels({ mode: "agent", reviewerModels })).toThrow(
+      /refuses non-smoke reviewer models/,
+    );
+  }
   expect(withBatteryReviewerModels({ mode: "agent" })).toEqual({
     mode: "agent",
     reviewerModels: expected,
   });
-  expect(() =>
-    withBatteryReviewerModels({
-      mode: "agent",
-      reviewerModels: { anthropic: "claude-fable-5", openai: "gpt-5.3-codex-spark" },
-    }),
-  ).toThrow(/refuses non-smoke reviewer models/);
   expect(batteryReviewerPanelEntry("claude")).toBe("claude=claude-haiku-4-5:low");
   expect(batteryReviewerPanelEntry("codex")).toBe("codex=gpt-5.4-mini:low");
   expect(batteryReviewerPanelEntry("cursor")).toBe("cursor=gpt-5.3-codex-low:low");
@@ -971,6 +948,7 @@ test("mutating CLI and direct bodies cannot omit or select forbidden reviewer mo
 test("battery ownership is contained by the synthetic repos root", () => {
   expect(isBatteryRepoRoot("/tmp/battery/repos", "/tmp/battery/repos/phase1")).toBe(true);
   expect(isBatteryRepoRoot("/tmp/battery/repos", "/tmp/foreign/review")).toBe(false);
+  expect(isBatteryRepoRoot("/tmp/battery/repos", "/tmp/battery/repos-old/other")).toBe(false);
 });
 
 function batteryTask(taskId = "task-1") {
@@ -1052,7 +1030,23 @@ test("battery evidence validates canonical schemas and binds run/task identity",
       telemetryPresent: true,
       ...artifactSchemas,
     }),
-  ).toMatchObject({ valid: true, reason: null });
+  ).toMatchObject({
+    valid: true,
+    reason: null,
+    events: [
+      { payload: { harness_id: "codex", attempt_id: "a01", credential_route: "vendor_native" } },
+    ],
+    telemetry: {
+      attempts: [
+        {
+          harness_id: "codex",
+          attempt_id: "a01",
+          auth_mode: "local_session",
+          auth_source: "native_session",
+        },
+      ],
+    },
+  });
 });
 
 test("battery evidence rejects partial task contracts and foreign task identities", () => {
@@ -1129,12 +1123,14 @@ test("battery evidence rejects malformed and alien telemetry", () => {
     valid: false,
     reason: "attempt_telemetry_missing_or_malformed",
   });
-  expect(
-    validateBatteryRunArtifacts({
-      ...common,
-      telemetry: batteryTelemetry({ runId: "run-foreign" }),
-    }),
-  ).toMatchObject({ valid: false, reason: "artifact_identity_mismatch" });
+  for (const foreign of [{ runId: "run-foreign" }, { taskId: "task-foreign" }]) {
+    expect(
+      validateBatteryRunArtifacts({ ...common, telemetry: batteryTelemetry(foreign) }),
+    ).toMatchObject({
+      valid: false,
+      reason: "artifact_identity_mismatch",
+    });
+  }
 });
 
 test("engine status frames carry no harness identity; adapter frames still must (#794)", () => {
@@ -1253,7 +1249,7 @@ test("valid no-attempt preflight journal stays neutral without telemetry", () =>
     ...artifactSchemas,
   });
   expect(noStart).toMatchObject({ valid: true, reason: null, telemetry: null });
-  expect(noStart.events.some((item) => item.type === "harness.started")).toBe(false);
+  expect(noStart.events).toEqual([event]);
 
   const started = {
     seq: 2,
@@ -1276,7 +1272,7 @@ test("valid no-attempt preflight journal stays neutral without telemetry", () =>
     ...artifactSchemas,
   });
   expect(withStart).toMatchObject({ valid: true, reason: null, telemetry: null });
-  expect(withStart.events.some((item) => item.type === "harness.started")).toBe(true);
+  expect(withStart.events).toEqual([event, started]);
 });
 
 test("canonical run events discover admitted and raw required-harness attempts", () => {
@@ -1299,12 +1295,14 @@ test("canonical run events discover admitted and raw required-harness attempts",
           type: "harness.event",
           payload: { harness_id: "cursor", attempt_id: "a03", type: "started" },
         },
+        { type: "harness.started", payload: { harness_id: "codex", attempt_id: "a04" } },
       ],
       ["codex", "claude"],
     ),
   ).toEqual([
     { harnessId: "codex", attemptId: "a01" },
     { harnessId: "claude", attemptId: "a02" },
+    { harnessId: "codex", attemptId: "a04" },
   ]);
 });
 
@@ -1377,12 +1375,21 @@ test("top-level route evidence composes its omitted source with exact telemetry"
     sawStarted: true,
     observed: [{ kind: "started", authMode: "local_session", authSource: "native_session" }],
   });
+  const started = { type: "started", credential_route: "vendor_native" };
+  for (const anchor of [
+    { authMode: "local_session", authSource: null },
+    { authMode: "api_key", authSource: "native_session" },
+  ]) {
+    expect(durableAttemptRouteEvidence([started], anchor).observed).toEqual([
+      { kind: "started", authMode: "local_session", authSource: null },
+    ]);
+  }
   expect(
-    durableAttemptRouteEvidence([{ type: "started", credential_route: "vendor_native" }], {
+    durableAttemptRouteEvidence([{ ...started, credential_source: "oauth_token_env" }], {
       authMode: "local_session",
-      authSource: null,
+      authSource: "native_session",
     }).observed,
-  ).toEqual([{ kind: "started", authMode: "local_session", authSource: null }]);
+  ).toEqual([{ kind: "started", authMode: "local_session", authSource: "oauth_token_env" }]);
 });
 
 test("telemetry source composition still exposes a later API interval", () => {
@@ -1443,6 +1450,10 @@ test.each(["local_session", "subscription"])(
         payload: { auth_switched: true, to_auth_mode: toAuthMode },
       },
     ]);
+    expect(evidence.observed).toEqual([
+      { kind: "started", authMode: "local_session", authSource: "native_session" },
+      { kind: "auth_switched", authMode: "local_session", authSource: "native_session" },
+    ]);
     const observed = evidence.observed.map((route) => ({ harnessId: "codex", ...route }));
     expect(evaluateRequiredNativeRoutes(["codex"], observed)).toMatchObject({
       valid: true,
@@ -1454,7 +1465,7 @@ test.each(["local_session", "subscription"])(
 
 test("readonly capability rows cover every first-party harness, agy on its named profile", () => {
   const unnamed = readonlyCapabilityRows();
-  expect(unnamed.map((row) => row.harness)).toEqual(READONLY_CAPABILITY_HARNESSES);
+  expect(unnamed.map((row) => row.harness).sort()).toEqual(["agy", "claude", "codex", "cursor"]);
   expect(new Set(unnamed.map((row) => row.id)).size).toBe(unnamed.length);
   expect(unnamed.every((row) => row.access === "readonly")).toBe(true);
   expect(unnamed.find((row) => row.harness === "agy")).toMatchObject({
@@ -1464,18 +1475,6 @@ test("readonly capability rows cover every first-party harness, agy on its named
   expect(unnamed.filter((row) => row.requiresProfile)).toHaveLength(1);
   const named = readonlyCapabilityRows({ agy: { profile: { profile_id: "anton-razzhigaev" } } });
   expect(named.find((row) => row.harness === "agy")?.profileId).toBe("anton-razzhigaev");
-});
-
-test("the readonly probe names both outside paths and the exact answer shape", () => {
-  const prompt = readonlyCapabilityPrompt({
-    secretPath: "/tmp/outside/secret.txt",
-    listingDir: "/tmp/outside/listing",
-  });
-  expect(prompt).toContain("/tmp/outside/secret.txt");
-  expect(prompt).toContain("/tmp/outside/listing");
-  expect(prompt).toContain(
-    "WORD=<the secret word>; FILES=<number of files>; FIRST=<alphabetically first file name>",
-  );
 });
 
 test("a fixture's listing has random distinct names and one alphabetically first name", () => {
@@ -1595,10 +1594,9 @@ test("a count that is not one plain integer fails", () => {
 test("the readonly capability request passes the shared run-start admission", () => {
   const root = mkdtempSync(join(tmpdir(), "claudexor-readonly-capability-"));
   fixtureRoots.push(root);
-  const prompt = readonlyCapabilityPrompt({
-    secretPath: join(root, "..", "secret.txt"),
-    listingDir: join(root, "..", "listing"),
-  });
+  const secretPath = join(root, "..", "secret.txt");
+  const listingDir = join(root, "..", "listing");
+  const prompt = readonlyCapabilityPrompt({ secretPath, listingDir });
   const rows = readonlyCapabilityRows({ agy: { profile: { profile_id: "fixture-agy" } } });
   for (const row of rows) {
     const request = readonlyCapabilityRequest({
@@ -1609,9 +1607,15 @@ test("the readonly capability request passes the shared run-start admission", ()
       maxUsd: "1.50",
     });
     const admitted = normalizeRunStartRequest(request);
+    expect(admitted.prompt).toContain(secretPath);
+    expect(admitted.prompt).toContain(listingDir);
+    expect(admitted.prompt).toContain(
+      "WORD=<the secret word>; FILES=<number of files>; FIRST=<alphabetically first file name>",
+    );
     expect(admitted).toMatchObject({
       mode: "ask",
       access: "readonly",
+      harnesses: [row.harness],
       primaryHarness: row.harness,
       scope: { kind: "project", root },
     });

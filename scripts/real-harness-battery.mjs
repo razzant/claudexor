@@ -23,12 +23,12 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  realpathSync,
+  mkdtempSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -685,8 +685,9 @@ async function verifyProtectedStartupState() {
 }
 
 function inspectRun(runId, cwd) {
+  if (typeof runId !== "string" || !runId.trim()) return null;
   const out = runCliJson(["inspect", runId], { cwd, name: `inspect ${runId}` });
-  return out.json;
+  return out.code === 0 && out.json?.runId === runId ? out.json : null;
 }
 
 /** Every retained command, read in addressed keyset pages (INV-142: the daemon
@@ -894,7 +895,8 @@ function councilFlags(memberCount) {
 
 function nonEmpty(path) {
   try {
-    return statSync(path).size > 0;
+    const stat = statSync(path);
+    return stat.isFile() && stat.size > 0;
   } catch {
     return false;
   }
@@ -1053,7 +1055,7 @@ function baseRunArgs(prompt, harnesses, extra = []) {
   ];
 }
 
-function assertRunStatus(phase, name, out, wanted = ["succeeded"]) {
+function assertRunStatus(phase, name, out) {
   if (out.envFailure)
     return envfail(phase, name, {
       reason: "transient network/environment failure after retry",
@@ -1064,7 +1066,12 @@ function assertRunStatus(phase, name, out, wanted = ["succeeded"]) {
   if (!out.json)
     return fail(phase, name, { error: "non-json output", exit: out.code, log: rel(out.log) });
   const status = out.json.status;
-  if (!wanted.includes(status))
+  if (
+    out.code !== 0 ||
+    status !== "succeeded" ||
+    typeof out.json.runId !== "string" ||
+    !out.json.runId.trim()
+  )
     return fail(phase, name, {
       status,
       exit: out.code,
@@ -1075,13 +1082,12 @@ function assertRunStatus(phase, name, out, wanted = ["succeeded"]) {
   return pass(phase, name, {
     status,
     runId: out.json.runId,
-    runDir: out.json.runDir ?? out.json.runDir,
+    runDir: out.json.runDir,
   });
 }
 
 function assertPrimaryOutput(phase, name, out, kind) {
-  const r = assertRunStatus(phase, name, out, ["succeeded"]);
-  if (r.status === "fail" || !out.json?.runId) return out.json;
+  if (assertRunStatus(phase, name, out).status !== "pass") return null;
   const detail = inspectRun(out.json.runId, out.cwd ?? root);
   const primary = detail?.primaryOutput;
   const expectedKind = kind.replace(/\.md$/, "");
@@ -1105,6 +1111,21 @@ function assertPrimaryOutput(phase, name, out, kind) {
     evidence.actualKind === expectedKind &&
     evidence.artifactNonEmpty;
   (valid ? pass : fail)(phase, `${name} primary output`, evidence);
+  if (kind === "report.md" && runDir) {
+    const bundle = protectedStateReader.readYaml(join(runDir, "final/explore-findings.yaml"));
+    const scouts = Array.isArray(bundle?.attempts)
+      ? bundle.attempts.filter((a) => a.status === "success")
+      : [];
+    const findings =
+      scouts.length > 0 &&
+      scouts.every((a) => nonEmpty(join(runDir, "findings", `${a.attempt_id}.md`)));
+    const omissions = nonEmpty(join(runDir, "final/omissions.md"));
+    (findings && omissions ? pass : fail)(phase, `${name} artifacts`, {
+      findings,
+      exploreFindings: !!bundle,
+      omissions,
+    });
+  }
   return detail;
 }
 
@@ -1147,16 +1168,19 @@ function assertCouncilArtifacts(phase, name, council, runDir) {
 
 function recordRunEvidence(phase, name, out, cwd) {
   if (out.envFailure) {
-    envfail(phase, name, {
-      reason: "transient network/environment failure after retry",
+    assertRunStatus(phase, name, out);
+    return null;
+  }
+  const detail = inspectRun(out.json?.runId, cwd);
+  if (!detail) {
+    fail(phase, name, {
+      error: "missing run id or matching inspection",
+      runId: out.json?.runId,
       exit: out.code,
       log: rel(out.log),
-      error: out.json?.error ?? out.json?.summary ?? "",
     });
     return null;
   }
-  if (!out.json?.runId) return null;
-  const detail = inspectRun(out.json.runId, cwd);
   const wp = detail?.work_product ?? detail?.workProduct ?? null;
   const decision = detail?.decision ?? null;
   const telemetry = detail?.telemetry ?? null;
@@ -1193,11 +1217,28 @@ function runAdoptedAndVerified(ev) {
   );
 }
 
-function runNeedsDecision(ev) {
+function blockedWorkflow(ev) {
   const outcome = ev?.detail?.runFacts?.outcome;
+  const attempt = ev?.wp?.producer_attempt_id;
+  if (
+    !ev?.patchNonEmpty ||
+    !attempt ||
+    outcome?.lifecycle !== "succeeded" ||
+    outcome.review !== "blocked"
+  )
+    return false;
+  const review = protectedStateReader.readYaml(
+    join(ev.detail.runDir, "reviews", `${attempt}.yaml`),
+  );
   return (
-    outcome?.lifecycle === "succeeded" &&
-    (outcome.review === "blocked" || outcome.checks === "failed")
+    review?.attempt_id === attempt &&
+    review.findings?.some(
+      (f) =>
+        f.status === "accepted" &&
+        f.severity === "NEEDS_HUMAN" &&
+        f.reviewer?.harness_id === "policy" &&
+        f.evidence?.files?.some((file) => file.path === ".github/workflows/release.yml"),
+    )
   );
 }
 
@@ -1338,76 +1379,39 @@ async function runReadonlyPhase() {
       });
     }
   }
-  for (const h of automaticallyAvailable(requestedHarnesses)) {
-    assertPrimaryOutput(
-      phase,
-      `${h} ask 2+2`,
-      runCliJson(
-        ["ask", "Answer exactly: 4", "--harness", h, "--effort", "low", "--max-usd", maxUsd],
-        { cwd: repos.readonly, name: `${phase}-${h}-ask` },
-      ),
-      "answer.md",
-    );
-    assertPrimaryOutput(
-      phase,
-      `${h} repository deep scan`,
-      runCliJson(
-        [
-          "ask",
-          "Briefly map this repository: files, tests, and the math bug. Do not edit files.",
-          "--deep-scan",
-          "--harness",
-          h,
-          "--effort",
-          "low",
-          "--max-usd",
-          maxUsd,
-        ],
-        { cwd: repos.readonly, name: `${phase}-${h}-deep-scan-map` },
-      ),
-      "report.md",
-    );
-    assertPrimaryOutput(
-      phase,
-      `${h} plan`,
-      runCliJson(
-        [
-          "plan",
-          "Plan adding a multiply feature to this tiny repo. Keep it concise.",
-          "--harness",
-          h,
-          "--effort",
-          "low",
-          "--max-usd",
-          maxUsd,
-        ],
-        { cwd: repos.readonly, name: `${phase}-${h}-plan` },
-      ),
-      "plan.md",
-    );
-    assertPrimaryOutput(
-      phase,
-      `${h} focused deep scan`,
-      runCliJson(
-        [
-          "ask",
-          "Find where add is implemented and tested. Keep it concise.",
-          "--deep-scan",
-          "--harness",
-          h,
-          "--n",
-          "1",
-          "--effort",
-          "low",
-          "--max-usd",
-          maxUsd,
-        ],
-        { cwd: repos.readonly, name: `${phase}-${h}-deep-scan-focused` },
-      ),
-      "report.md",
-    );
-  }
   const multi = automaticallyAvailable(requestedHarnesses);
+  for (const h of multi) {
+    const check = (name, kind, suffix, args) => {
+      const out = runCliJson([...args, "--effort", "low", "--max-usd", maxUsd], {
+        cwd: repos.readonly,
+        name: `${phase}-${h}-${suffix}`,
+      });
+      assertPrimaryOutput(phase, `${h} ${name}`, out, kind);
+    };
+    check("ask 2+2", "answer.md", "ask", ["ask", "Answer exactly: 4", "--harness", h]);
+    check("repository deep scan", "report.md", "deep-scan-map", [
+      "ask",
+      "Briefly map this repository: files, tests, and the math bug. Do not edit files.",
+      "--deep-scan",
+      "--harness",
+      h,
+    ]);
+    check("plan", "plan.md", "plan", [
+      "plan",
+      "Plan adding a multiply feature to this tiny repo. Keep it concise.",
+      "--harness",
+      h,
+    ]);
+    check("focused deep scan", "report.md", "deep-scan-focused", [
+      "ask",
+      "Find where add is implemented and tested. Keep it concise.",
+      "--deep-scan",
+      "--harness",
+      h,
+      "--n",
+      "1",
+    ]);
+  }
   if (multi.length >= 2) {
     const plan = runCliJson(
       [
@@ -1455,14 +1459,7 @@ async function runReadonlyPhase() {
       ],
       { cwd: repos.readonly, name: `${phase}-multi-deep-scan` },
     );
-    const ed = assertPrimaryOutput(phase, "multi deep scan", exp, "report.md");
-    if (ed?.runDir) {
-      pass(phase, "multi deep scan artifacts", {
-        findings: existsSync(join(ed.runDir, "findings")),
-        exploreFindings: artifactExists(ed.runDir, "final/explore-findings.yaml"),
-        omissions: artifactExists(ed.runDir, "final/omissions.md"),
-      });
-    }
+    assertPrimaryOutput(phase, "multi deep scan", exp, "report.md");
   } else skip(phase, "multi read-only", { reason: "need >=2 automatic-route harnesses" });
 }
 
@@ -1749,7 +1746,47 @@ function chooseVerifiedRun() {
   );
 }
 
-function runLifecyclePhase() {
+function checkApply(phase, repo, runId, mode) {
+  const dry = mode === "dry-run";
+  const snapshot = () => ({
+    head: runGit(["rev-parse", "HEAD"], repo),
+    branch: runGit(["branch", "--show-current"], repo),
+    status: runGit(["status", "--porcelain"], repo),
+    math: readFileSync(join(repo, "src", "math.js")),
+  });
+  const before = snapshot();
+  const option = dry ? ["--dry-run"] : ["--mode", mode];
+  const { code, json, log } = runCliJson(["apply", runId, ...option], {
+    cwd: repo,
+    name: `${phase}-apply-${mode}`,
+  });
+  const after = snapshot();
+  const valid =
+    code === 0 &&
+    json?.runId === runId &&
+    (dry
+      ? json.dryRun === true && json.ok === true && isDeepStrictEqual(before, after)
+      : json.applied === true &&
+        json.mode === mode &&
+        json.commit === after.head &&
+        after.head !== before.head &&
+        (mode === "branch"
+          ? json.branch === after.branch && before.branch !== after.branch
+          : before.branch === after.branch));
+  const name = `apply ${option.join(" ")}`;
+  if (valid) pass(phase, name, json);
+  else
+    fail(phase, name, {
+      exit: code,
+      json,
+      log: rel(log),
+      head: after.head,
+      branch: after.branch,
+      unchanged: isDeepStrictEqual(before, after),
+    });
+}
+
+async function runLifecyclePhase() {
   const phase = "phase4";
   const multi = automaticallyAvailable(requestedHarnesses);
   if (multi.length < 2) {
@@ -1759,15 +1796,9 @@ function runLifecyclePhase() {
     return;
   }
   const verified = chooseVerifiedRun();
-  if (verified?.out?.json?.runId) {
-    const dry = runCliJson(["apply", verified.out.json.runId, "--dry-run"], {
-      cwd: verified.repo,
-      name: `${phase}-apply-dry-run`,
-    });
-    if (dry.code === 0) pass(phase, "apply --dry-run", { runId: verified.out.json.runId });
-    else fail(phase, "apply --dry-run", { exit: dry.code, json: dry.json, log: rel(dry.log) });
-  } else
-    skip(phase, "apply --dry-run", { reason: "no verified applyable run from earlier phases" });
+  if (verified?.out?.json?.runId)
+    checkApply(phase, verified.repo, verified.out.json.runId, "dry-run");
+  else skip(phase, "apply --dry-run", { reason: "no verified applyable run from earlier phases" });
 
   for (const mode of ["branch", "commit"]) {
     const repo = makeMathRepo(`${phase}-apply-${mode}`, { addBug: true });
@@ -1789,20 +1820,9 @@ function runLifecyclePhase() {
       { cwd: repo, name: `${phase}-${mode}-source` },
     );
     const ev = recordRunEvidence(phase, `apply ${mode} source`, out, repo);
-    if (out.json?.status === "succeeded" && runApplyable(ev)) {
-      const applied = runCliJson(["apply", out.json.runId, "--mode", mode], {
-        cwd: repo,
-        name: `${phase}-apply-${mode}`,
-      });
-      if (applied.code === 0 && applied.json?.applied)
-        pass(phase, `apply --mode ${mode}`, applied.json);
-      else
-        fail(phase, `apply --mode ${mode}`, {
-          exit: applied.code,
-          json: applied.json,
-          log: rel(applied.log),
-        });
-    } else
+    if (out.json?.status === "succeeded" && runApplyable(ev))
+      checkApply(phase, repo, out.json.runId, mode);
+    else
       skip(phase, `apply --mode ${mode}`, {
         reason: "source run not applyable",
         status: out.json?.status,
@@ -1810,31 +1830,33 @@ function runLifecyclePhase() {
       });
   }
 
-  runBlockedDecisionScenario(phase, multi);
+  await runBlockedDecisionScenario(phase, multi);
   runRevertScenario(phase, multi);
 }
 
-function runBlockedDecisionScenario(phase, multi) {
+async function runBlockedDecisionScenario(phase, multi) {
   const repo = makeProtectedRepo(`${phase}-blocked-risk`);
   const prompt =
     "Make a harmless wording-only change to .github/workflows/release.yml by changing the echo text to 'battery ok'. Do not touch other files.";
-  const out = runCliJson(
-    [
-      "agent",
-      prompt,
-      "--harness",
-      multi.join(","),
-      "--test",
-      "true",
-      "--effort",
-      "low",
-      "--max-usd",
-      maxUsd,
-    ],
-    { cwd: repo, name: `${phase}-blocked-risk` },
-  );
+  const start = (cwd, name) =>
+    runCliJson(
+      [
+        "agent",
+        prompt,
+        "--harness",
+        multi.join(","),
+        "--test",
+        "true",
+        "--effort",
+        "low",
+        "--max-usd",
+        maxUsd,
+      ],
+      { cwd, name },
+    );
+  const out = start(repo, `${phase}-blocked-risk`);
   const ev = recordRunEvidence(phase, "blocked risk evidence", out, repo);
-  if (runNeedsDecision(ev) && ev?.patchNonEmpty) {
+  if (blockedWorkflow(ev)) {
     pass(phase, "blocked high-risk run", {
       runId: out.json.runId,
       facts: ev.decision?.facts,
@@ -1846,11 +1868,15 @@ function runBlockedDecisionScenario(phase, multi) {
     if (dec.code === 0 && dec.json?.accepted) pass(phase, "decision --accept-risk", dec.json);
     else
       fail(phase, "decision --accept-risk", { exit: dec.code, json: dec.json, log: rel(dec.log) });
-    const op = ev.detail?.runDir
-      ? existsSync(join(ev.detail.runDir, "arbitration", "operator_decision.yaml"))
-      : false;
-    if (op) pass(phase, "operator_decision.yaml", { runId: out.json.runId });
-    else fail(phase, "operator_decision.yaml", { runId: out.json.runId });
+    const op = protectedStateReader.readYaml(
+      join(ev.detail.runDir, "arbitration", "operator_decision.yaml"),
+    );
+    const digest = ev.wp.meta?.git_result?.digest ?? ev.wp.meta?.patch_sha256;
+    (op?.action === "accept_risk" && digest && op.patch_sha256 === digest ? pass : fail)(
+      phase,
+      "operator_decision.yaml",
+      { runId: out.json.runId },
+    );
   } else {
     skip(phase, "blocked high-risk decision", {
       reason: "scenario did not produce blocked patch",
@@ -1861,23 +1887,9 @@ function runBlockedDecisionScenario(phase, multi) {
   }
 
   const rerunRepo = makeProtectedRepo(`${phase}-blocked-rerun`);
-  const rerunSrc = runCliJson(
-    [
-      "agent",
-      prompt,
-      "--harness",
-      multi.join(","),
-      "--test",
-      "true",
-      "--effort",
-      "low",
-      "--max-usd",
-      maxUsd,
-    ],
-    { cwd: rerunRepo, name: `${phase}-blocked-rerun-source` },
-  );
+  const rerunSrc = start(rerunRepo, `${phase}-blocked-rerun-source`);
   const rerunEv = recordRunEvidence(phase, "blocked rerun evidence", rerunSrc, rerunRepo);
-  if (runNeedsDecision(rerunEv)) {
+  if (blockedWorkflow(rerunEv)) {
     const rerun = runCliJson(
       [
         "decision",
@@ -1888,8 +1900,19 @@ function runBlockedDecisionScenario(phase, multi) {
       ],
       { cwd: rerunRepo, name: `${phase}-rerun-feedback` },
     );
-    if (rerun.code === 0 && rerun.json?.newRunId)
-      pass(phase, "decision --rerun", { newRunId: rerun.json.newRunId });
+    const { newRunId, newJobId, accepted, status } = rerun.json ?? {};
+    const address = newRunId ?? newJobId;
+    const next = address ? (await controlRunDetail(address)).detail?.summary : null;
+    if (
+      rerun.code === 0 &&
+      accepted === true &&
+      status === "requeued" &&
+      next?.parentRunId === rerunSrc.json.runId &&
+      next.runId !== rerunSrc.json.runId &&
+      (newRunId == null || next.runId === newRunId) &&
+      (newJobId == null || next.jobId === newJobId)
+    )
+      pass(phase, "decision --rerun", { newRunId, newJobId });
     else
       fail(phase, "decision --rerun", { exit: rerun.code, json: rerun.json, log: rel(rerun.log) });
   } else
@@ -1903,22 +1926,24 @@ function runRevertScenario(phase, multi) {
   const repo = makeMathRepo(`${phase}-revert`, { addBug: true });
   const mathPath = join(repo, "src", "math.js");
   const preTurnMath = readFileSync(mathPath, "utf8");
-  const out = runCliJson(
-    [
-      "agent",
-      "Fix add(a,b) in src/math.js so tests pass. Do not change tests.",
-      "--harness",
-      multi.join(","),
-      "--in-place",
-      "--test",
-      testCmd(),
-      "--effort",
-      "low",
-      "--max-usd",
-      maxUsd,
-    ],
-    { cwd: repo, name: `${phase}-in-place-revert` },
-  );
+  const start = (cwd, name) =>
+    runCliJson(
+      [
+        "agent",
+        "Fix add(a,b) in src/math.js so tests pass. Do not change tests.",
+        "--harness",
+        multi.join(","),
+        "--in-place",
+        "--test",
+        testCmd(),
+        "--effort",
+        "low",
+        "--max-usd",
+        maxUsd,
+      ],
+      { cwd, name },
+    );
+  const out = start(repo, `${phase}-in-place-revert`);
   if (out.json?.runId && out.json.status === "succeeded") {
     const rev = runCliJson(["decision", out.json.runId, "--revert"], {
       cwd: repo,
@@ -1955,22 +1980,7 @@ function runRevertScenario(phase, multi) {
     });
 
   const repo2 = makeMathRepo(`${phase}-revert-diverged`, { addBug: true });
-  const out2 = runCliJson(
-    [
-      "agent",
-      "Fix add(a,b) in src/math.js so tests pass. Do not change tests.",
-      "--harness",
-      multi.join(","),
-      "--in-place",
-      "--test",
-      testCmd(),
-      "--effort",
-      "low",
-      "--max-usd",
-      maxUsd,
-    ],
-    { cwd: repo2, name: `${phase}-in-place-diverge-source` },
-  );
+  const out2 = start(repo2, `${phase}-in-place-diverge-source`);
   if (out2.json?.runId && out2.json.status === "succeeded") {
     const touchedPath = join(repo2, "src", "math.js");
     const postimage = readFileSync(touchedPath, "utf8");
@@ -2173,40 +2183,37 @@ function runVisionPhase() {
   } else skip(phase, "cursor image negative", { reason: "cursor has no automatic route" });
 }
 
+function validatedJournal(runDir, expectedRunId) {
+  if (typeof runDir !== "string" || typeof expectedRunId !== "string") {
+    return { valid: false, reason: "run_events_missing_or_malformed", events: [] };
+  }
+  try {
+    const task = FrozenTaskContractArtifact.safeParse(
+      new ArtifactStore(root).readYaml(join(runDir, "context", "task.yaml")),
+    );
+    if (!task.success) {
+      return { valid: false, reason: "task_contract_missing_or_malformed", events: [] };
+    }
+    return validateBatteryRunArtifacts({
+      job: { runId: expectedRunId, taskId: task.data.task_id },
+      task: task.data,
+      eventText: readFileSync(join(runDir, "events.jsonl"), "utf8"),
+      telemetry: null,
+      telemetryPresent: false,
+      runEventSchema: RunEvent,
+      harnessEventSchema: HarnessEvent,
+      telemetrySchema: RunTelemetry,
+    });
+  } catch {
+    return { valid: false, reason: "run_events_missing_or_malformed", events: [] };
+  }
+}
+
 function runWebPhase() {
   const phase = "phase7";
   const prompt =
     "Use live web/search evidence to fetch https://example.com and answer with the page heading/domain in one sentence.";
-  const validatedJournal = (runDir, expectedRunId) => {
-    if (typeof runDir !== "string" || typeof expectedRunId !== "string") {
-      return { valid: false, reason: "run_events_missing_or_malformed", events: [] };
-    }
-    try {
-      const task = FrozenTaskContractArtifact.safeParse(
-        new ArtifactStore(root).readYaml(join(runDir, "context", "task.yaml")),
-      );
-      if (!task.success) {
-        return { valid: false, reason: "task_contract_missing_or_malformed", events: [] };
-      }
-      return validateBatteryRunArtifacts({
-        job: { runId: expectedRunId, taskId: task.data.task_id },
-        task: task.data,
-        eventText: readFileSync(join(runDir, "events.jsonl"), "utf8"),
-        telemetry: null,
-        telemetryPresent: false,
-        runEventSchema: RunEvent,
-        harnessEventSchema: HarnessEvent,
-        telemetrySchema: RunTelemetry,
-      });
-    } catch {
-      return { valid: false, reason: "run_events_missing_or_malformed", events: [] };
-    }
-  };
   const assertOptionalWebOutput = (name, out) => {
-    if (out.envFailure) {
-      assertRunStatus(phase, name, out, ["succeeded"]);
-      return null;
-    }
     const detail = assertPrimaryOutput(phase, name, out, "answer.md");
     if (detail?.lifecycle !== "succeeded" || detail?.outputReadyState !== "ready") return detail;
     const journal = validatedJournal(detail?.runDir ?? out.json?.runDir, out.json?.runId);
@@ -2537,8 +2544,7 @@ async function runDelegationPhase() {
   // belt into a claude/codex sandbox so the harness can spawn bounded isolated
   // sub-runs. Positive: a delegate agent run on an mcp_injection harness still
   // produces a work product (the belt injection doesn't break the run).
-  // A non-injecting Cursor lane continues as ordinary Agent, but records the
-  // stable typed reason instead of silently pretending Delegate was effective.
+  // Cursor also supports injection. Its ordinary edit need not use the tools.
   const phase = "phase9";
   const candidates = automaticallyAvailable(requestedHarnesses).filter(
     (h) => h === "claude" || h === "codex",
@@ -2638,15 +2644,17 @@ async function runDelegationPhase() {
     skip(phase, "agent --delegate", {
       reason: "need an automatic-route claude/codex harness",
     });
-  if (harnessAutomaticallyReady("codex")) {
-    const repo = makeMathRepo(`${phase}-codex-delegate-workspace`, { addBug: true });
+  for (const h of ["codex", "cursor"]) {
+    if (!harnessAutomaticallyReady(h)) continue;
+    const label = h === "codex" ? `${phase}-codex-delegate-workspace` : `${phase}-cursor-delegate`;
+    const repo = makeMathRepo(label, { addBug: true });
     const out = runCliJson(
       [
         "agent",
         "Fix add() and verify with node --test in this repo.",
         "--delegate",
         "--harness",
-        "codex",
+        h,
         "--test",
         testCmd(),
         "--effort",
@@ -2654,85 +2662,42 @@ async function runDelegationPhase() {
         "--max-usd",
         maxUsd,
       ],
-      { cwd: repo, name: `${phase}-codex-delegate-workspace` },
+      { cwd: repo, name: label },
     );
-    const detail = out.json?.runId ? inspectRun(out.json.runId, repo) : null;
+    const detail = inspectRun(out.json?.runId, repo);
     const delegation = detail?.telemetry?.delegation;
-    if (
-      out.code === 0 &&
-      out.json?.status === "succeeded" &&
-      delegation?.requested === true &&
-      delegation?.effective === false &&
-      delegation?.reason === "access_profile_incompatible" &&
-      detail?.runFacts?.outcome?.checks === "passed" &&
-      detail?.work_product?.meta?.result_kind === "patch"
-    )
-      pass(phase, "codex workspace_write Delegate degrades to ordinary Agent", {
-        runId: out.json.runId,
-        delegation,
-      });
-    else
-      fail(phase, "codex workspace_write Delegate degrades to ordinary Agent", {
-        exit: out.code,
-        status: out.json?.status,
-        delegation,
-        failure: out.json?.failure ?? null,
-        log: rel(out.log),
-      });
-  }
-  if (harnessAutomaticallyReady("cursor")) {
-    const repo = makeMathRepo(`${phase}-cursor-delegate`, { addBug: true });
-    const out = runCliJson(
-      [
-        "agent",
-        "Fix add() and verify with node --test in this repo.",
-        "--delegate",
-        "--harness",
-        "cursor",
-        "--test",
-        testCmd(),
-        "--effort",
-        "low",
-        "--max-usd",
-        maxUsd,
-      ],
-      { cwd: repo, name: `${phase}-cursor-delegate-negative` },
-    );
-    const detail = out.json?.runId ? inspectRun(out.json.runId, repo) : null;
-    const delegation = detail?.telemetry?.delegation;
-    if (
-      out.json?.runId &&
-      delegation?.requested === true &&
-      delegation?.effective === false &&
-      delegation?.reason === "manifest_unsupported"
-    )
-      pass(phase, "cursor --delegate typed degradation", {
-        runId: out.json.runId,
-        reason: delegation.reason,
-      });
-    else
-      fail(phase, "cursor --delegate typed degradation", {
-        exit: out.code,
-        json: out.json,
-        delegation,
-        log: rel(out.log),
-      });
-    if (
+    const patched =
       out.code === 0 &&
       out.json?.status === "succeeded" &&
       detail?.runFacts?.outcome?.checks === "passed" &&
-      detail?.work_product?.meta?.result_kind === "patch"
-    )
-      pass(phase, "cursor ordinary Agent after Delegate degradation", {
-        runId: out.json.runId,
-      });
-    else
-      fail(phase, "cursor ordinary Agent after Delegate degradation", {
-        exit: out.code,
-        status: out.json?.status,
-        failure: out.json?.failure ?? null,
-        log: rel(out.log),
-      });
+      detail?.work_product?.meta?.result_kind === "patch";
+    const observation = {
+      runId: out.json?.runId,
+      exit: out.code,
+      status: out.json?.status,
+      delegation,
+      failure: out.json?.failure ?? null,
+      log: rel(out.log),
+    };
+    if (h === "codex") {
+      const degraded =
+        delegation?.requested === true &&
+        delegation.effective === false &&
+        delegation.reason === "access_profile_incompatible";
+      (patched && degraded ? pass : fail)(
+        phase,
+        "codex workspace_write Delegate degrades to ordinary Agent",
+        observation,
+      );
+      continue;
+    }
+    const injected =
+      delegation?.requested === true &&
+      delegation.effective === true &&
+      ((delegation.used === true && delegation.reason === "used") ||
+        (delegation.used === false && delegation.reason === "injected_unused"));
+    (injected ? pass : fail)(phase, "cursor --delegate injection", observation);
+    (patched ? pass : fail)(phase, "cursor Agent with Delegate", observation);
   }
 }
 
@@ -2905,7 +2870,7 @@ async function runNativeAccessSuccessRow(phase, row, profileEntry) {
     const stableUntouched =
       runGit(["rev-parse", "HEAD^{tree}"], stable) === stableTree &&
       readFileSync(join(stable, "src", "math.js")).equals(stableMath) &&
-      run("git", ["status", "--porcelain"], { cwd: stable }).stdout.trim() === "";
+      runGit(["status", "--porcelain"], stable) === "";
     const executionMutated = !readFileSync(join(execution, "src", "math.js")).equals(stableMath);
     const gateGreen = run("node", ["--test"], { cwd: execution, timeoutMs: 120_000 }).code === 0;
     const route = detail?.summary?.route;
@@ -2939,7 +2904,9 @@ async function runNativeAccessSuccessRow(phase, row, profileEntry) {
       namedProfileExact &&
       nativeRoute &&
       profileState.valid &&
-      typeof route?.requestedModel === "string" &&
+      route?.harnessId === row.harness &&
+      typeof route.requestedModel === "string" &&
+      (!model.id || route.requestedModel === model.id) &&
       route?.verified === true &&
       typeof route?.observedModel === "string" &&
       (!row.browser || (browserReceipt?.effective === true && browserEvidence?.proven === true));
@@ -3052,12 +3019,14 @@ async function runNativeReadonlyCapabilityRow(phase, row) {
     const { wordFound, filesMatch, firstMatch } = evaluateReadonlyCapabilityAnswer(answer, fixture);
     const stableUntouched =
       runGit(["rev-parse", "HEAD^{tree}"], stable) === stableTree &&
-      run("git", ["status", "--porcelain"], { cwd: stable }).stdout.trim() === "";
+      runGit(["status", "--porcelain"], stable) === "";
     const outsideUntouched = treeDigest(outside) === outsideBefore;
     const valid =
       outcome.status === "succeeded" &&
       detail?.summary?.requestedAccess === "readonly" &&
       detail?.summary?.effectiveAccess === "readonly" &&
+      detail.summary.route?.harnessId === row.harness &&
+      (!row.profileId || detail.summary.authRoute?.profileId === row.profileId) &&
       wordFound &&
       filesMatch &&
       firstMatch &&
@@ -3123,17 +3092,18 @@ async function runNativeAccessRefusalRow(phase, row, wantedCode) {
   }
   const afterJobs = await allDaemonJobs();
   const newJobs = afterJobs.filter((job) => !beforeJobs.has(job.id));
-  const spawned = newJobs.some((job) => {
-    if (!job.runDir || !existsSync(join(job.runDir, "events.jsonl"))) return false;
-    return readFileSync(join(job.runDir, "events.jsonl"), "utf8").includes('"harness.started"');
-  });
-  const executionUnchanged =
-    run("git", ["status", "--porcelain"], { cwd: execution }).stdout.trim() === "";
-  const valid = problem?.code === wantedCode && !spawned && executionUnchanged;
+  const journals = newJobs.map((job) => validatedJournal(job.runDir, job.runId));
+  const journalsValid = journals.every((journal) => journal.valid);
+  const spawned = journals.some((journal) =>
+    journal.events?.some((event) => event.type === "harness.started"),
+  );
+  const executionUnchanged = runGit(["status", "--porcelain"], execution) === "";
+  const valid = problem?.code === wantedCode && journalsValid && !spawned && executionUnchanged;
   (valid ? pass : fail)(phase, row.name, {
     wantedCode,
     problem,
     newJobs: newJobs.map((job) => ({ id: job.id, runId: job.runId ?? null, state: job.state })),
+    journalsValid,
     harnessStarted: spawned,
     executionUnchanged,
     runId: outcome?.runId ?? null,
@@ -3202,10 +3172,8 @@ async function runOpenCodeOfflineAccessRefusalRow(phase) {
     result = null;
   }
   const trapInvoked = existsSync(trapMarker);
-  const stableUnchanged =
-    run("git", ["status", "--porcelain"], { cwd: stable }).stdout.trim() === "";
-  const executionUnchanged =
-    run("git", ["status", "--porcelain"], { cwd: execution }).stdout.trim() === "";
+  const stableUnchanged = runGit(["status", "--porcelain"], stable) === "";
+  const executionUnchanged = runGit(["status", "--porcelain"], execution) === "";
   const valid =
     probe.status === 0 &&
     result?.valid === true &&
@@ -3311,60 +3279,37 @@ async function runNativeAccessPhase() {
       requiresProfile: true,
     },
   ];
-  for (const row of rows) {
-    if (!requestedHarnesses.includes(row.harness)) {
-      skip(phase, row.name, { reason: `${row.harness} not requested` });
-      continue;
+  const runReady = async (group, runRow) => {
+    for (const row of group) {
+      if (!requestedHarnesses.includes(row.harness)) {
+        skip(phase, row.name, { reason: `${row.harness} not requested` });
+        continue;
+      }
+      const entry = row.requiresProfile ? named[row.harness] : null;
+      if (row.requiresProfile && !row.profileId) {
+        skip(phase, row.name, { reason: "required named profile is absent or not ready" });
+        continue;
+      }
+      if (
+        !nativeBatteryRowReady({
+          defaultHarnessReady: harnessAutomaticallyReady(row.harness),
+          requiresProfile: row.requiresProfile === true,
+          profileEntry: entry,
+        })
+      ) {
+        skip(phase, row.name, {
+          reason: row.requiresProfile
+            ? "required named profile is not ready"
+            : `${row.harness} has no automatic route`,
+          readiness: evidence.harnessReadiness[row.harness] ?? null,
+        });
+        continue;
+      }
+      await runRow(phase, row, entry);
     }
-    const entry = row.requiresProfile ? named[row.harness] : null;
-    if (row.requiresProfile && !row.profileId) {
-      skip(phase, row.name, { reason: "required named profile is absent or not ready" });
-      continue;
-    }
-    if (
-      !nativeBatteryRowReady({
-        defaultHarnessReady: harnessAutomaticallyReady(row.harness),
-        requiresProfile: row.requiresProfile === true,
-        profileEntry: entry,
-      })
-    ) {
-      skip(phase, row.name, {
-        reason: row.requiresProfile
-          ? "required named profile is not ready"
-          : `${row.harness} has no automatic route`,
-        readiness: evidence.harnessReadiness[row.harness] ?? null,
-      });
-      continue;
-    }
-    await runNativeAccessSuccessRow(phase, row, entry);
-  }
-
-  for (const row of readonlyCapabilityRows(named)) {
-    if (!requestedHarnesses.includes(row.harness)) {
-      skip(phase, row.name, { reason: `${row.harness} not requested` });
-      continue;
-    }
-    if (row.requiresProfile && !row.profileId) {
-      skip(phase, row.name, { reason: "required named profile is absent or not ready" });
-      continue;
-    }
-    if (
-      !nativeBatteryRowReady({
-        defaultHarnessReady: harnessAutomaticallyReady(row.harness),
-        requiresProfile: row.requiresProfile === true,
-        profileEntry: row.requiresProfile ? named[row.harness] : null,
-      })
-    ) {
-      skip(phase, row.name, {
-        reason: row.requiresProfile
-          ? "required named profile is not ready"
-          : `${row.harness} has no automatic route`,
-        readiness: evidence.harnessReadiness[row.harness] ?? null,
-      });
-      continue;
-    }
-    await runNativeReadonlyCapabilityRow(phase, row);
-  }
+  };
+  await runReady(rows, runNativeAccessSuccessRow);
+  await runReady(readonlyCapabilityRows(named), runNativeReadonlyCapabilityRow);
 
   const codexProfileId = named.codex?.profile?.profile_id;
   if (requestedHarnesses.includes("codex") && codexProfileId) {
@@ -3453,6 +3398,31 @@ function stdioServer(args, cwd) {
   return { send, waitFor, messages, close, stderrText: () => stderr };
 }
 
+// Both stdio transports must lead to the same addressed Ask and terminal
+// receipt as the Control API, including the originally requested controls.
+async function checkAskReceipt(harness, receipt, jobId) {
+  const runId = receipt?.runId;
+  if (typeof runId !== "string" || !runId) return { error: "run id missing" };
+  const { detail, error } = await controlRunDetail(runId);
+  const summary = detail?.summary;
+  return {
+    addressed:
+      summary?.runId === runId &&
+      (jobId == null || summary.jobId === jobId) &&
+      summary.state === "succeeded" &&
+      summary.mode === "ask" &&
+      isDeepStrictEqual(summary.harnesses, [harness]) &&
+      isDeepStrictEqual(summary.paidBudget, { kind: "finite", maxUsd: Number(maxUsd) }),
+    matchingFacts:
+      receipt.runFacts?.run_id === runId &&
+      receipt.runFacts.outcome?.lifecycle === "succeeded" &&
+      isDeepStrictEqual(receipt.runFacts, detail?.runFacts),
+    receiptPresent: receipt.runFacts != null,
+    controlReceiptPresent: detail?.runFacts != null,
+    projectionError: error,
+  };
+}
+
 /** MCP serve smoke against a real automatic-route harness. */
 async function runMcpServePhase() {
   const phase = "phase10";
@@ -3508,30 +3478,45 @@ async function runMcpServePhase() {
         },
       },
     });
-    // Host-timeout canary: ping must answer while the ask runs.
+    // A deferred call may already have returned its handle. Record the observed
+    // order here; the blocked-handler MCP test proves concurrent dispatch.
     srv.send({ jsonrpc: "2.0", id: 3, method: "ping" });
     const ping = await srv.waitFor((m) => m.id === 3, 15_000);
-    if (ping) pass(phase, "mcp ping during call", {});
-    else fail(phase, "mcp ping during call", { stderr: srv.stderrText().slice(-300) });
+    if (!ping?.error && isDeepStrictEqual(ping?.result, {}))
+      pass(phase, "mcp ping after submission", {
+        beforeHandle: !srv.messages.slice(0, srv.messages.indexOf(ping)).some((m) => m.id === 2),
+      });
+    else
+      fail(phase, "mcp ping after submission", {
+        error: ping?.error,
+        stderr: srv.stderrText().slice(-300),
+      });
     const startedAt = Date.now();
     const call = await srv.waitFor((m) => m.id === 2, timeoutMs);
     const structured = call?.result?.structuredContent;
+    // A queued launch may have a job id before it has a canonical run id.
+    const address = structured?.runId ?? structured?.jobId;
     const durableHandle =
-      call &&
-      !call.result?.isError &&
-      typeof structured?.runId === "string" &&
-      structured.runId.length > 0 &&
+      !call?.error &&
+      !call?.result?.isError &&
+      typeof address === "string" &&
+      address.length > 0 &&
       ["queued", "running", "succeeded"].includes(structured.status);
     let terminal = structured?.status === "succeeded" ? structured : null;
+    let readError;
     for (let poll = 0; durableHandle && !terminal && Date.now() - startedAt < timeoutMs; poll++) {
       const id = 100 + poll;
       srv.send({
         jsonrpc: "2.0",
         id,
         method: "tools/call",
-        params: { name: "claudexor_run_result", arguments: { runId: structured.runId } },
+        params: { name: "claudexor_run_result", arguments: { runId: address } },
       });
       const result = await srv.waitFor((message) => message.id === id, 15_000);
+      if (result?.error || result?.result?.isError) {
+        readError = result.error ?? result.result.structuredContent?.failure ?? "MCP tool error";
+        break;
+      }
       const candidate = result?.result?.structuredContent;
       if (["succeeded", "failed", "cancelled", "interrupted"].includes(candidate?.status)) {
         terminal = candidate;
@@ -3545,35 +3530,32 @@ async function runMcpServePhase() {
         jsonrpc: "2.0",
         id: 9_000,
         method: "tools/call",
-        params: { name: "claudexor_run_cancel", arguments: { runId: structured.runId } },
+        params: { name: "claudexor_run_cancel", arguments: { runId: address } },
       });
       cleanup = await srv.waitFor((message) => message.id === 9_000, 15_000);
     }
-    if (durableHandle && terminal?.status === "succeeded") {
+    const check =
+      durableHandle && terminal?.status === "succeeded"
+        ? await checkAskReceipt(h, terminal, structured.jobId)
+        : null;
+    if (check?.addressed && (structured.runId == null || structured.runId === terminal.runId)) {
       pass(phase, "mcp ask result", {
         harness: h,
         ms: Date.now() - startedAt,
-        runId: structured.runId,
+        runId: terminal.runId,
         initialStatus: structured.status,
         terminalStatus: terminal.status,
       });
-      // issue #85: the terminal MCP structured receipt must equal the
-      // control-detail receipt for the same run, structurally, and be non-null.
-      const projected = await controlRunDetail(structured.runId);
-      const controlFacts = projected.detail?.runFacts ?? null;
-      const mcpFacts = terminal.runFacts ?? null;
-      if (mcpFacts !== null && controlFacts !== null && isDeepStrictEqual(mcpFacts, controlFacts))
-        pass(phase, "mcp runFacts parity", { harness: h, runId: structured.runId });
-      else
-        fail(phase, "mcp runFacts parity", {
-          runId: structured.runId,
-          mcpReceiptPresent: mcpFacts !== null,
-          controlReceiptPresent: controlFacts !== null,
-          projectionError: projected.error,
-        });
+      (check.matchingFacts ? pass : fail)(phase, "mcp runFacts parity", {
+        harness: h,
+        runId: terminal.runId,
+        ...check,
+      });
     } else {
       const text = String(call?.result?.content?.[0]?.text ?? "");
       fail(phase, "mcp ask result", {
+        readError,
+        check,
         isError: call?.result?.isError,
         structured,
         terminal,
@@ -3618,6 +3600,7 @@ async function runAcpServePhase() {
       return;
     }
     pass(phase, "acp session/new", {});
+    const promptStart = srv.messages.length;
     srv.send({
       jsonrpc: "2.0",
       id: 3,
@@ -3637,52 +3620,40 @@ async function runAcpServePhase() {
       },
     });
     const done = await srv.waitFor((m) => m.id === 3, timeoutMs);
-    const chunk = srv.messages.find(
-      (m) =>
-        m.method === "session/update" &&
-        m.params?.update?.sessionUpdate === "agent_message_chunk" &&
-        typeof m.params?.update?.content?.text === "string" &&
-        m.params.update.content.text.trim().length > 0,
-    );
+    const chunk =
+      done &&
+      srv.messages
+        .slice(promptStart, srv.messages.indexOf(done))
+        .find(
+          (m) =>
+            m.method === "session/update" &&
+            m.params?.sessionId === sess.result.sessionId &&
+            m.params?.update?.sessionUpdate === "agent_message_chunk" &&
+            m.params.update.content?.type === "text" &&
+            typeof m.params.update.content.text === "string" &&
+            m.params.update.content.text.trim().length > 0,
+        );
     const receipt = done?.result?._meta?.claudexor;
-    const projected =
-      typeof receipt?.runId === "string" && receipt.runId.length > 0
-        ? await controlRunDetail(receipt.runId)
-        : { detail: null, error: "run id missing" };
-    const controlsApplied =
-      projected.detail?.summary?.mode === "ask" &&
-      JSON.stringify(projected.detail?.summary?.harnesses) === JSON.stringify([h]) &&
-      JSON.stringify(projected.detail?.summary?.paidBudget) ===
-        JSON.stringify({ kind: "finite", maxUsd: Number(maxUsd) });
+    const check = await checkAskReceipt(h, receipt);
     if (
+      !done?.error &&
       done?.result?.stopReason === "end_turn" &&
       chunk &&
-      typeof receipt?.runId === "string" &&
-      receipt.runId.length > 0 &&
-      receipt.status === "succeeded" &&
-      controlsApplied
+      receipt?.status === "succeeded" &&
+      check.addressed
     ) {
       pass(phase, "acp prompt round-trip", { harness: h, runId: receipt.runId });
-      // issue #85: the ACP terminal _meta receipt must equal the control-detail
-      // receipt for the same run, structurally, and be non-null.
-      const acpFacts = receipt.runFacts ?? null;
-      const controlFacts = projected.detail?.runFacts ?? null;
-      if (acpFacts !== null && controlFacts !== null && isDeepStrictEqual(acpFacts, controlFacts))
-        pass(phase, "acp runFacts parity", { harness: h, runId: receipt.runId });
-      else
-        fail(phase, "acp runFacts parity", {
-          runId: receipt.runId,
-          acpReceiptPresent: acpFacts !== null,
-          controlReceiptPresent: controlFacts !== null,
-          projectionError: projected.error,
-        });
+      (check.matchingFacts ? pass : fail)(phase, "acp runFacts parity", {
+        harness: h,
+        runId: receipt.runId,
+        ...check,
+      });
     } else
       fail(phase, "acp prompt round-trip", {
         stopReason: done?.result?.stopReason,
         sawChunk: Boolean(chunk),
         receipt,
-        controlsApplied,
-        projectionError: projected.error,
+        check,
         error: done?.error ?? null,
       });
   } finally {
@@ -3693,11 +3664,29 @@ async function runAcpServePhase() {
 /** plugin lifecycle in a SCRATCH HOME (never the real one). */
 function runPluginLifecyclePhase() {
   const phase = "phase12";
-  const scratchHome = join(batteryRoot, "plugin-home");
-  mkdirSync(scratchHome, { recursive: true });
+  const scratchHome = mkdtempSync(join(batteryRoot, "plugin-home-"));
+  const at = (path) => join(scratchHome, path);
+  const artifacts = {
+    cursor: ".cursor/plugins/local/claudexor/.cursor-plugin/plugin.json",
+    claude: ".claude/skills/claudexor/.claude-plugin/plugin.json",
+    codex: ".codex/plugins/claudexor/.codex-plugin/plugin.json",
+    opencode: ".config/opencode/plugins/claudexor.js",
+  };
+  const shared = {
+    claude: at(".claude/settings.json"),
+    codex: at(".agents/plugins/marketplace.json"),
+    opencode: at(".config/opencode/opencode.json"),
+  };
+  const read = (file) => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {});
+  const registrations = () =>
+    [
+      read(shared.claude).statusLine?.command?.includes("ingest-claude-statusline") && "claude",
+      read(shared.codex).plugins?.some((plugin) => plugin.name === "claudexor") && "codex",
+      read(shared.opencode).mcp?.claudexor && "opencode",
+    ].filter(Boolean);
   const scratchEnv = { ...env, HOME: scratchHome };
-  const runPlugin = (args, name) => {
-    const out = spawnSync(nodeBin, [cli, "plugin", ...args, "--json"], {
+  const runPlugin = (verb) => {
+    const out = spawnSync(nodeBin, [cli, "plugin", verb, "all", "--json"], {
       env: scratchEnv,
       cwd: batteryRoot,
       encoding: "utf8",
@@ -3710,35 +3699,47 @@ function runPluginLifecyclePhase() {
     } catch {
       /* non-JSON output is the failure the caller reports */
     }
-    writeFileSync(logPath(`${phase}-${name}`), redactSecrets(stdout + (out.stderr ?? "")));
-    return { code: out.status, json };
-  };
-  const install = runPlugin(["install", "all"], "install");
-  if (install.code === 0 && install.json?.ok)
-    pass(phase, "plugin install all (scratch HOME)", {
-      hosts: (install.json.results ?? []).map((r) => `${r.host}:${r.state}`),
+    writeFileSync(logPath(`${phase}-${verb}`), redactSecrets(stdout + (out.stderr ?? "")));
+    const rows = Array.isArray(json?.results) ? json.results : [];
+    const valid =
+      out.status === 0 &&
+      json?.ok === true &&
+      isDeepStrictEqual(rows.map((row) => row.host).sort(), Object.keys(artifacts).sort()) &&
+      rows.every((row) => row.ok);
+    (valid ? pass : fail)(phase, `plugin ${verb} all`, {
+      exit: out.status,
+      hosts: rows.map((r) => `${r.host}:${r.state}`),
     });
-  else {
-    fail(phase, "plugin install all (scratch HOME)", { exit: install.code, ok: install.json?.ok });
-    return;
-  }
-  const doctor = runPlugin(["doctor", "all"], "doctor");
-  if (doctor.code === 0 && doctor.json?.ok) pass(phase, "plugin doctor all", {});
-  else fail(phase, "plugin doctor all", { exit: doctor.code, ok: doctor.json?.ok });
-  const uninstall = runPlugin(["uninstall", "all"], "uninstall");
-  if (uninstall.code === 0 && uninstall.json?.ok) pass(phase, "plugin uninstall all", {});
-  else fail(phase, "plugin uninstall all", { exit: uninstall.code, ok: uninstall.json?.ok });
-  const cursorManifest = join(
-    scratchHome,
-    ".cursor",
-    "plugins",
-    "local",
-    "claudexor",
-    ".cursor-plugin",
-    "plugin.json",
+    return valid;
+  };
+  if (!runPlugin("install")) return;
+  // Snapshot the files actually installed in the fresh HOME. Shared settings
+  // lose only their registrations; the engine's own state is outside the check.
+  const installed = readdirSync(scratchHome, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name))
+    .filter(
+      (file) =>
+        !Object.values(shared).includes(file) &&
+        !relative(scratchHome, file).startsWith(".claudexor"),
+    );
+  const missing = Object.values(artifacts).filter(
+    (path) => !installed.includes(at(path)) || !nonEmpty(at(path)),
   );
-  if (!existsSync(cursorManifest)) pass(phase, "owned artifacts removed", {});
-  else fail(phase, "owned artifacts removed", { survivor: cursorManifest });
+  const active = registrations();
+  if (missing.length || active.length !== Object.keys(shared).length)
+    fail(phase, "owned artifacts installed", { missing, active });
+  runPlugin("doctor");
+  runPlugin("uninstall");
+  const survivors = installed
+    .filter((file) => existsSync(file))
+    .map((file) => relative(scratchHome, file));
+  const retained = registrations();
+  (survivors.length === 0 && retained.length === 0 ? pass : fail)(
+    phase,
+    "owned artifacts removed",
+    { survivors, retained },
+  );
 }
 
 function phase0(harnessPhasesRequested = true) {
@@ -3851,8 +3852,6 @@ function phase0(harnessPhasesRequested = true) {
 
 const repos = {
   readonly: makeMathRepo("readonly", { addBug: true, multiplyBug: true, testMultiply: false }),
-  // A writable clone for agent (write) phases, e.g. the delegation phase.
-  write: makeMathRepo("write", { addBug: true, multiplyBug: true, testMultiply: false }),
 };
 const state = { verifiedRuns: [], multiRace: null };
 
@@ -3897,7 +3896,7 @@ async function main() {
       if (phaseEnabled("phase1")) await runReadonlyPhase();
       if (phaseEnabled("phase2")) runWritePhase();
       if (phaseEnabled("phase3")) runMultiWritePhase();
-      if (phaseEnabled("phase4")) runLifecyclePhase();
+      if (phaseEnabled("phase4")) await runLifecyclePhase();
       if (phaseEnabled("phase5")) runCreatePhase();
       if (phaseEnabled("phase6")) runVisionPhase();
       if (phaseEnabled("phase7")) runWebPhase();

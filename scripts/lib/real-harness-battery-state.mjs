@@ -220,7 +220,7 @@ export function evaluateRequiredNativeRoutes(requiredHarnesses, observed) {
   return { valid: missing.length === 0 && nonNative.length === 0, missing, nonNative };
 }
 
-export function batteryProfileReady(entry) {
+function batteryProfileReady(entry) {
   return Boolean(
     entry?.profile?.enabled === true &&
     entry?.status?.availability === "available" &&
@@ -307,7 +307,7 @@ export function nativeBatteryRowReady({ defaultHarnessReady, requiresProfile, pr
 
 /** First-party harnesses whose readonly promise the battery must exercise.
  * Agy routes only through named accounts, so its row pins the named profile. */
-export const READONLY_CAPABILITY_HARNESSES = ["codex", "claude", "cursor", "agy"];
+const READONLY_CAPABILITY_HARNESSES = ["codex", "claude", "cursor", "agy"];
 
 /** Readonly keeps what its callers rely on: reading files outside the project
  * and listing a directory there. A write-denial probe and an echo prompt both
@@ -579,10 +579,6 @@ function reviewerModelFlagIsCheap(value) {
   );
 }
 
-export function batteryReviewerModels() {
-  return { ...cheapBatteryReviewerModels };
-}
-
 /** Stamp direct Control API bodies with the same cheap cross-family review
  * models. Existing conflicting choices fail rather than silently spending a
  * forbidden Fable/Spark route. */
@@ -593,7 +589,7 @@ export function withBatteryReviewerModels(input) {
   ) {
     throw new Error("real-harness battery refuses non-smoke reviewer models");
   }
-  return { ...input, reviewerModels: batteryReviewerModels() };
+  return { ...input, reviewerModels: { ...cheapBatteryReviewerModels } };
 }
 
 export function batteryReviewerPanelEntry(harnessId) {
@@ -834,16 +830,6 @@ export function describeFileSnapshot(snapshot) {
     digest: snapshot.digest,
     mode: snapshot.mode,
   };
-}
-
-export function assertRegularFileUnchanged(path, before) {
-  const after = snapshotRegularFile(path);
-  const same =
-    before.exists === after.exists &&
-    before.mode === after.mode &&
-    (before.bytes === null ? after.bytes === null : before.bytes.equals(after.bytes));
-  if (!same) throw new Error(`battery changed protected state file: ${path}`);
-  return after;
 }
 
 function sameFileSnapshot(left, right) {

@@ -9,7 +9,6 @@ import { harnessEventPayload } from "../../packages/orchestrator/dist/runSupport
 import {
   browserProbeInstruction,
   evaluateBrowserPageEvidence,
-  isBrowserTool,
   readRunJournal,
   startBrowserProbePage,
 } from "./real-harness-browser-probe.mjs";
@@ -227,6 +226,7 @@ test("rejects names, closes, failures, prose, commands, foreign servers and unco
       harness("tool_result", ok({ ...codexCall, target: "playwright:browser_navigate" })),
     ],
     "result without its call": [harness("tool_result", ok(codex))],
+    "result before its call": [harness("tool_result", ok(codex)), harness("tool_call", codex)],
     "result of another call": [
       harness("tool_call", {
         ...codex,
@@ -240,22 +240,58 @@ test("rejects names, closes, failures, prose, commands, foreign servers and unco
       { type: "run.event", payload: { type: "tool_result", tool: ok(codex) } },
     ],
   };
+  for (const [key, other] of Object.entries({
+    name: "browser_snapshot",
+    target: "browser:browser_snapshot",
+    use_id: "mcp-2",
+  })) {
+    cases["different " + key] = [
+      harness("tool_call", { ...codex, [key]: other }),
+      harness("tool_result", ok(codex)),
+    ];
+  }
+  const anonymous = { ...codex, use_id: "" };
+  cases["empty call id"] = [harness("tool_call", anonymous), harness("tool_result", ok(anonymous))];
+  for (const key of ["harness_id", "attempt_id", "session_id"]) {
+    cases["different " + key] = [
+      harness("tool_call", codex, { [key]: "a" }),
+      harness("tool_result", ok(codex), { [key]: "b" }),
+    ];
+  }
   const verdicts = Object.fromEntries(
     Object.entries(cases).map(([name, journal]) => [name, proven(journal)]),
   );
   expect(verdicts).toEqual(Object.fromEntries(Object.keys(cases).map((name) => [name, false])));
   const journal = [harness("tool_call", codex), harness("tool_result", ok(codex))];
+  // A later call with a reused id cannot change an earlier result.
+  expect(proven([...journal, harness("tool_call", { ...codex, name: "browser_close" })])).toBe(
+    true,
+  );
+  const inFlight = [
+    harness("tool_call", codex, { attempt_id: "a" }),
+    harness("tool_call", { ...codex, name: "browser_close" }, { attempt_id: "b" }),
+    harness("tool_result", ok(codex), { attempt_id: "a" }),
+  ];
+  expect(evaluateBrowserPageEvidence(inFlight, { url, value, requests: served })).toMatchObject({
+    proven: true,
+    calls: 2,
+  });
+  for (const tool of [
+    { ...codex, kind: "web" },
+    codexCall,
+    { ...codexCall, name: "mcp__browser_tools__open" },
+    undefined,
+  ]) {
+    const events = [harness("tool_call", tool), harness("tool_result", tool && ok(tool))];
+    expect(evaluateBrowserPageEvidence(events, { url, value, requests: served })).toMatchObject({
+      proven: false,
+      calls: 0,
+      results: 0,
+      okResults: 0,
+    });
+  }
   expect(proven(journal, [])).toBe(false);
   expect(proven(journal, [{ ...served[0], served: false }])).toBe(false);
-});
-
-test("matches only the engine-injected Browser namespace", () => {
-  expect(isBrowserTool(codex)).toBe(true);
-  expect(isBrowserTool(claude)).toBe(true);
-  expect(isBrowserTool({ ...codex, kind: "web" })).toBe(false);
-  expect(isBrowserTool({ name: "browser_navigate", kind: "mcp" })).toBe(false);
-  expect(isBrowserTool({ name: "mcp__browser_tools__open", kind: "mcp" })).toBe(false);
-  expect(isBrowserTool(undefined)).toBe(false);
 });
 
 test("reads a run journal, skipping malformed lines", () => {

@@ -15,8 +15,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { BETTERLEAKS_RELEASES } from "../../packages/delivery/src/publication-scanner-pin.ts";
-import { provisionAtPath } from "./betterleaks-stage.mjs";
-import { refreshProvenance, stagePlatform, stagedPlatforms } from "./betterleaks-stage.mjs";
+import { shellQuote } from "../../packages/core/src/test-support/process-fixtures.ts";
+import {
+  awaitFixtureEnd,
+  trackScannerChild,
+} from "../../packages/delivery/test-support/scanner-fixture.ts";
+import {
+  provisionAtPath,
+  refreshProvenance,
+  stagePlatform,
+  stagedPlatforms,
+} from "./betterleaks-stage.mjs";
 
 const roots = [];
 afterEach(() => {
@@ -53,7 +62,7 @@ tarTest("stages exactly the verified binary, its license and provenance", async 
   expect(sha(readFileSync(layout.binary))).toBe(a.release.binarySha256);
   expect(statSync(layout.binary).mode & 0o777).toBe(0o755);
   expect(readFileSync(layout.license, "utf8")).toContain("MIT License");
-  expect(existsSync(join(layout.dir, "README.md"))).toBe(false);
+  expect(readdirSync(layout.dir).sort()).toEqual(["LICENSE", "betterleaks", "provenance.json"]);
   expect(JSON.parse(readFileSync(layout.provenance, "utf8"))).toEqual({
     name: "betterleaks",
     version: "1.10.1",
@@ -135,10 +144,13 @@ tarTest(
     expect(readFileSync(join(d.dir, "other-tool"), "utf8")).toBe("kept\n");
     expect(readdirSync(d.dir).sort()).toEqual(["LICENSE", "betterleaks", "other-tool"]);
     const first = d.files();
+    writeFileSync(placed.license, "stale license\n");
     await provisionAtPath("linux-x64", source, d.dest, { release: a.release });
     const again = d.files();
     expect(again.betterleaks[1]).toBe(a.release.binarySha256);
     expect(again.betterleaks[0]).not.toBe(first.betterleaks[0]);
+    expect(again.LICENSE[1]).toBe(first.LICENSE[1]);
+    expect(again["other-tool"]).toEqual(first["other-tool"]);
     expect(readdirSync(d.dir).sort()).toEqual(["LICENSE", "betterleaks", "other-tool"]);
   },
 );
@@ -156,50 +168,29 @@ tarTest("--dest keeps the old files when the proof fails", async () => {
   expect(d.files()).toEqual(d.before);
 });
 
-/** Await the end of an owned fixture on every path through its test. One still running after
- * 10 s keeps its root, so nothing is deleted under it, and adds a soft failure that is reported
- * alongside any failure of the test itself. */
-async function awaitFixtureEnd(root, what, ended) {
-  const deadline = Date.now() + 10_000;
-  while (!ended() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-  const running = !ended();
-  if (running) {
-    const at = roots.indexOf(root);
-    if (at >= 0) roots.splice(at, 1);
-  }
-  expect.soft(running, `${what} was still running after 10 s, so ${root} was kept`).toBe(false);
-}
-
 tarTest("--dest keeps the old files when interrupted before the replacement", async () => {
   const a = archive();
   const d = occupiedDest(a);
   const pidFile = join(a.root, "tar.pid");
   const tarCommand = join(a.root, "slow-tar");
-  writeFileSync(tarCommand, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`, { mode: 0o755 });
+  writeFileSync(tarCommand, `#!/bin/sh\necho $$ > ${shellQuote(pidFile)}\nexec sleep 30\n`, {
+    mode: 0o755,
+  });
   const controller = new AbortController();
   const placing = provisionAtPath("linux-x64", { kind: "file", path: a.path }, d.dest, {
     release: a.release,
     signal: controller.signal,
     tarCommand,
   });
-  // Observed from the start: an early rejection is handled, and cleanup can tell it ended.
-  let ended = false;
-  placing.then(
-    () => (ended = true),
-    () => (ended = true),
-  );
+  const child = trackScannerChild(placing, pidFile);
   try {
-    const deadline = Date.now() + 15_000;
-    while (!existsSync(pidFile) || readFileSync(pidFile, "utf8").trim() === "") {
-      if (Date.now() > deadline) throw new Error("the extractor did not start");
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    await child.waitForStart();
     controller.abort();
     await expect(placing).rejects.toMatchObject({ code: "scanner_prepare_cancelled" });
-    expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
+    expect(child.childEnded()).toBe(true);
     expect(d.files()).toEqual(d.before);
   } finally {
     controller.abort();
-    await awaitFixtureEnd(a.root, "the cancelled placement", () => ended);
+    await awaitFixtureEnd(roots, a.root, "the cancelled placement and its child", child.finished);
   }
 });

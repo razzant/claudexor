@@ -13,7 +13,7 @@ import { join } from "node:path";
 /** The engine-injected Browser namespace (QA-040): Claude names its tools
  * `mcp__browser__<tool>`; Codex keeps the native tool name and records the
  * server boundary in `target` as `browser:<tool>`. */
-export function isBrowserTool(tool) {
+function isBrowserTool(tool) {
   if (!tool || tool.kind !== "mcp") return false;
   return (
     (typeof tool.name === "string" && tool.name.startsWith("mcp__browser__")) ||
@@ -132,39 +132,47 @@ function showsProbePage(tool, url, value) {
 
 /**
  * A navigation or snapshot result of the Browser MCP with typed `ok` status,
- * whose call was journaled with the same use id, name and target, and whose own
- * Page block lists the exact requested URL with the page-only title; the page
- * server must also have served that path. Tool names, model prose, command
+ * whose call came first in the same attempt and session with a matching use id,
+ * name and target. Its Page block must list the exact URL and page-only title,
+ * and the server must have served that path. Tool names, model prose, command
  * output, failed calls, other Browser tools (closing, evaluating, running code)
  * and echoed or cut-off text cannot satisfy it.
  */
 export function evaluateBrowserPageEvidence(journal, { url, value, requests }) {
   const calls = new Map();
-  const results = [];
+  let results = 0,
+    okResults = 0;
+  let proof;
   for (const entry of journal) {
     const event = entry?.type === "harness.event" ? entry.payload : null;
-    if (!event || !isBrowserTool(event.tool)) continue;
-    if (event.type === "tool_call" && typeof event.tool.use_id === "string") {
-      calls.set(event.tool.use_id, event.tool);
-    } else if (event.type === "tool_result") {
-      results.push(event.tool);
-    }
-  }
-  const proof = results.find((tool) => {
-    const call = typeof tool.use_id === "string" ? calls.get(tool.use_id) : undefined;
-    return (
-      tool.status === "ok" &&
-      call?.name === tool.name &&
+    if (!isBrowserTool(event?.tool)) continue;
+    const { tool } = event;
+    // Vendor call IDs are local to the attempt and session that emitted them.
+    const key =
+      typeof tool.use_id === "string" && tool.use_id.length > 0
+        ? JSON.stringify([event.harness_id, event.attempt_id, event.session_id, tool.use_id])
+        : null;
+    if (event.type === "tool_call" && key) calls.set(key, tool);
+    if (event.type !== "tool_result") continue;
+    results++;
+    if (tool.status !== "ok") continue;
+    okResults++;
+    const call = key && calls.get(key);
+    if (
+      !proof &&
+      call &&
+      call.name === tool.name &&
       (call.target ?? null) === (tool.target ?? null) &&
       showsProbePage(tool, url, value)
-    );
-  });
+    )
+      proof = tool;
+  }
   const served = requests.some((request) => request.served);
   return {
     proven: proof !== undefined && served,
     calls: calls.size,
-    results: results.length,
-    okResults: results.filter((tool) => tool.status === "ok").length,
+    results,
+    okResults,
     served,
     proof: proof ? { name: proof.name, target: proof.target ?? null, useId: proof.use_id } : null,
   };

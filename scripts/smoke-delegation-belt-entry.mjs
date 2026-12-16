@@ -229,6 +229,12 @@ async function main() {
       const response = await roundtripBelt.waitFor(requestId);
       observed = String(response?.result?.content?.[0]?.text ?? "");
       if (response?.result?.isError === true && /no such run/i.test(observed)) {
+        const detail = response.result.structuredContent;
+        if (detail?.status !== "failed" || detail.failure?.code !== "http_404") {
+          throw new Error(
+            "belt missing-run reply lost its structured failed status or http_404 code",
+          );
+        }
         sawTypedMissing = true;
         break;
       }

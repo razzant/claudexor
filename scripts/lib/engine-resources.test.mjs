@@ -8,6 +8,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  readdirSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +18,12 @@ import { afterEach, expect, test } from "vitest";
 import { copyTreeMaterialized } from "./remote-runtime-archive.mjs";
 
 const source = fileURLToPath(new URL("../build-engine-resources.sh", import.meta.url));
+const bundles = [
+  ["cli/dist/claudexord.js", "claudexord.bundle.cjs", true],
+  ["cli/dist/cli.js", "claudexor.bundle.cjs", true],
+  ["cli/dist/setup-login-runner.js", "setup-login-runner.cjs", false],
+  ["daemon/dist/run-deadline-warden-main.js", "run-deadline-warden.cjs", false],
+];
 const roots = [];
 const shellTest = existsSync("/bin/bash") ? test : test.skip;
 afterEach(() => {
@@ -26,7 +33,7 @@ afterEach(() => {
 /** Stand-in for scripts/provision-betterleaks.mjs: logs its argv; `--stage`
  * writes a scanner answering `version` with `version`, and
  * `--refresh-provenance` logs how many signatures each staged copy carries. */
-function provisionerStub(log, { fail = false, version = "1.10.1" } = {}) {
+function provisionerStub(log, { fail = false, partial = false, version = "1.10.1" } = {}) {
   return `import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const args = process.argv.slice(2);
@@ -35,6 +42,10 @@ if (args[0] === "--stage") {
   for (const key of args[args.indexOf("--platforms") + 1].split(",")) {
     mkdirSync(join(args[1], "betterleaks", key), { recursive: true });
     writeFileSync(join(args[1], "betterleaks", key, "betterleaks"), "#!/bin/sh\\necho ${version}\\n", { mode: 0o755 });
+    if(${partial}) {
+      appendFileSync(${JSON.stringify(log)},key+"\\n");
+      process.exit(1);
+    }
   }
 } else {
   const root = join(args[1], "betterleaks");
@@ -55,6 +66,16 @@ function fixture({ darwin = false, scanner = null } = {}) {
   mkdirSync(dirname(script), { recursive: true });
   mkdirSync(bin);
   copyFileSync(source, script);
+  symlinkSync(process.execPath, join(bin, "node"));
+  symlinkSync(fileURLToPath(import.meta.resolve("esbuild/bin/esbuild")), join(bin, "esbuild"));
+  for (const [entry] of bundles) {
+    const path = join(repo, "packages", entry);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(
+      path,
+      `console.log(JSON.stringify({entry:${JSON.stringify(entry)},sha:process.env.CLAUDEXOR_BUILD_SHA}));`,
+    );
+  }
   if (darwin) {
     mkdirSync(dirname(native), { recursive: true });
     writeFileSync(
@@ -74,19 +95,15 @@ function fixture({ darwin = false, scanner = null } = {}) {
       join(repo, "scripts/provision-betterleaks.mjs"),
       provisionerStub(scannerLog, scanner),
     );
-    symlinkSync(process.execPath, join(bin, "node"));
   }
   writeFileSync(
     join(bin, "pnpm"),
     `#!/bin/bash
 set -eu
 if [ "$1" = "-w" ]; then exit 0; fi
-if [ "$1" = "exec" ]; then
-  for arg in "$@"; do
-    case "$arg" in --outfile=*) printf '// sha=%s\\n' "$CLAUDEXOR_BUILD_SHA" > "\${arg#--outfile=}";; esac
-  done
-  exit 0
-fi
+if [ "$1" = "exec" ]; then shift; exec "$@"; fi
+printf '%s\\n' "$@" >> "$DEPLOY_LOG"
+if [ -n "$DEPLOY_PATH" ]; then PATH="$DEPLOY_PATH" exec pnpm --offline "$@"; fi
 for dest in "$@"; do :; done
 mkdir -p "$dest/dist/native" "$dest/node_modules/.pnpm/node_modules/@claudexor"
 if [ -f "$PWD/packages/core/dist/native/claudexor-process-identity" ]; then
@@ -103,6 +120,7 @@ ln -s "$PWD/packages/core" "$dest/node_modules/.pnpm/node_modules/@claudexor/cor
 set -eu
 if [ "$1" = "--verify" ]; then exit 0; fi
 for target in "$@"; do :; done
+[ -f "$target" ] && [[ " $* " == *" --sign fixture "* ]] || exit 1
 printf '# signature\\n' >> "$target"
 `,
     { mode: 0o755 },
@@ -112,35 +130,55 @@ printf '# signature\\n' >> "$target"
     ...process.env,
     PATH: `${bin}:/usr/bin:/bin`,
     CLAUDEXOR_BUILD_SHA: "0123456789abcdef0123456789abcdef01234567",
+    DEPLOY_LOG: join(root, "deploy.args"),
+    DEPLOY_PATH: "",
     CLAUDEXOR_WIN32_CONPTY_HELPER: "",
     CLAUDEXOR_WIN32_CONPTY_SHA256: "",
     CLAUDEXOR_REQUIRE_WIN32_CONPTY_HELPER: "0",
     SIGN_IDENTITY: darwin ? "fixture" : "",
     CLAUDEXOR_REQUIRE_BETTERLEAKS: "0",
   };
-  return { root, script, native, out, env, scannerLog };
+  return { root, repo, script, native, out, env, scannerLog };
 }
 
 shellTest(
   "Darwin engine resources build without Swift/app packaging and sign native bytes once",
   () => {
-    const f = fixture({ darwin: true });
+    const f = fixture({ darwin: true, scanner: { fail: true } });
+    const original = readFileSync(f.native, "utf8");
     const result = spawnSync("/bin/bash", [f.script, f.out], { env: f.env, encoding: "utf8" });
     expect(result.status, result.stderr).toBe(0);
-    for (const name of [
-      "claudexord.bundle.cjs",
-      "claudexor.bundle.cjs",
-      "setup-login-runner.cjs",
-      "run-deadline-warden.cjs",
-    ]) {
-      expect(readFileSync(join(f.out, name), "utf8")).toContain(f.env.CLAUDEXOR_BUILD_SHA);
+    for (const [entry, name, stamped] of bundles) {
+      // Prove the packaged program carries the stamp without inheriting it.
+      const probe = execFileSync(process.execPath, [join(f.out, name)], {
+        env: {},
+        encoding: "utf8",
+      });
+      expect(JSON.parse(probe), name).toMatchObject({
+        entry,
+        ...(stamped ? { sha: f.env.CLAUDEXOR_BUILD_SHA } : {}),
+      });
     }
+    const deploy = readFileSync(f.env.DEPLOY_LOG, "utf8").trimEnd().split("\n");
+    expect(deploy).toEqual(
+      expect.arrayContaining([
+        "--filter",
+        "@claudexor/core",
+        "deploy",
+        "--prod",
+        "--config.inject-workspace-packages=true",
+        "--config.node-linker=hoisted",
+        join(realpathSync(f.out), "browser-mcp-runtime"),
+      ]),
+    );
+    expect(result.stderr).toMatch(/publication scanner not bundled/);
+    expect(existsSync(join(f.out, "native/betterleaks"))).toBe(false);
     expect(existsSync(join(f.out, "node"))).toBe(false);
     for (const name of [
       "native/claudexor-process-identity",
       "browser-mcp-runtime/dist/native/claudexor-process-identity",
     ]) {
-      expect(readFileSync(join(f.out, name), "utf8").match(/# signature/g)).toHaveLength(1);
+      expect(readFileSync(join(f.out, name), "utf8"), name).toBe(original + "# signature\n");
     }
     expect(
       existsSync(
@@ -205,12 +243,13 @@ shellTest.each([
   );
 });
 
-shellTest("Darwin development builds without a stageable scanner say so and ship none", () => {
-  const f = fixture({ darwin: true, scanner: { fail: true } });
+shellTest("Darwin development builds remove a partially staged scanner and warn", () => {
+  const f = fixture({ darwin: true, scanner: { partial: true } });
   const result = spawnSync("/bin/bash", [f.script, f.out], { env: f.env, encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stderr).toMatch(/publication scanner not bundled/);
   expect(existsSync(join(f.out, "native/betterleaks"))).toBe(false);
+  expect(readFileSync(f.scannerLog, "utf8")).toBe("darwin-arm64\n");
   expect(
     readFileSync(join(f.out, "native/claudexor-process-identity"), "utf8").match(/# signature/g),
   ).toHaveLength(1);
@@ -230,11 +269,10 @@ shellTest.each(["missing", "failed_probe"])("Darwin refuses a %s native helper",
 shellTest(
   "shared-lockfile hoisted deploy preserves transitive requires after materialization",
   () => {
-    const root = mkdtempSync(join(tmpdir(), "engine-dependency-closure-"));
-    roots.push(root);
-    const repo = join(root, "repo");
+    const f = fixture({ darwin: true, scanner: { fail: true } });
+    const { root, repo } = f;
     for (const [name, dependencies, code] of [
-      ["entry", { middle: "workspace:*" }, "module.exports = require('middle');"],
+      ["core", { middle: "workspace:*" }, "module.exports = require('middle');"],
       ["middle", { leaf: "workspace:*" }, "module.exports = require('leaf');"],
       ["leaf", {}, "module.exports = 'exact leaf bytes';"],
     ]) {
@@ -242,7 +280,12 @@ shellTest(
       mkdirSync(dir, { recursive: true });
       writeFileSync(
         join(dir, "package.json"),
-        JSON.stringify({ name, version: "1.0.0", main: "index.cjs", dependencies }),
+        JSON.stringify({
+          name: name === "core" ? "@claudexor/core" : name,
+          version: "1.0.0",
+          main: "index.cjs",
+          dependencies,
+        }),
       );
       writeFileSync(join(dir, "index.cjs"), code);
     }
@@ -256,25 +299,20 @@ shellTest(
       }),
     );
     writeFileSync(join(repo, "pnpm-workspace.yaml"), 'packages:\n  - "packages/*"\n');
-    const command = (args) =>
-      execFileSync("pnpm", args, { cwd: repo, encoding: "utf8", timeout: 15000, stdio: "pipe" });
-    command(["install", "--lockfile-only", "--offline", "--ignore-scripts"]);
+    execFileSync("pnpm", ["install", "--lockfile-only", "--offline", "--ignore-scripts"], {
+      cwd: repo,
+      timeout: 15000,
+      stdio: "pipe",
+    });
     const lock = readFileSync(join(repo, "pnpm-lock.yaml"));
-    const deployed = join(root, "deployed");
-    const args = [
-      "--filter",
-      "entry",
-      "deploy",
-      "--prod",
-      "--offline",
-      "--config.inject-workspace-packages=true",
-      "--config.node-linker=hoisted",
-      deployed,
-    ];
-    for (const option of args.filter((arg) => arg.startsWith("--config."))) {
-      expect(readFileSync(source, "utf8")).toContain(option);
-    }
-    command(args);
+    // Forward the builder's actual deploy command to the offline package manager.
+    const build = spawnSync("/bin/bash", [f.script, f.out], {
+      env: { ...f.env, DEPLOY_PATH: process.env.PATH },
+      encoding: "utf8",
+      timeout: 30000,
+    });
+    expect(build.status, build.stderr).toBe(0);
+    const deployed = join(f.out, "browser-mcp-runtime");
     const materialized = join(root, "materialized");
     copyTreeMaterialized(deployed, materialized);
     expect(
@@ -288,11 +326,16 @@ shellTest(
 );
 
 shellTest("a previous resource tree is never overwritten", () => {
-  const f = fixture();
+  const f = fixture({ darwin: true, scanner: {} });
   mkdirSync(f.out);
   writeFileSync(join(f.out, "sentinel"), "old bytes");
-  expect(() =>
-    execFileSync("/bin/bash", [f.script, f.out], { env: f.env, stdio: "pipe" }),
-  ).toThrow();
+  writeFileSync(join(f.out, "claudexord.bundle.cjs"), "old daemon");
+  const result = spawnSync("/bin/bash", [f.script, f.out], { env: f.env, encoding: "utf8" });
+  expect(result.error).toBeUndefined();
+  expect(result.signal).toBeNull();
+  expect(result.status).toBeGreaterThan(0);
+  expect(result.stderr).toContain(f.out);
+  expect(readdirSync(f.out).sort()).toEqual(["claudexord.bundle.cjs", "sentinel"]);
+  expect(readFileSync(join(f.out, "claudexord.bundle.cjs"), "utf8")).toBe("old daemon");
   expect(readFileSync(join(f.out, "sentinel"), "utf8")).toBe("old bytes");
 });

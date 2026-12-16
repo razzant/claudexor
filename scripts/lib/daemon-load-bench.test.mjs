@@ -8,7 +8,12 @@ import {
   runSummary,
   trialOrder,
 } from "./daemon-load-bench.mjs";
-import { measureSyncSection, SyncWindowObserver, syncWindows } from "./daemon-load-observer.mjs";
+import {
+  measureSyncSection,
+  SyncWindowObserver,
+  syncWindows,
+  withWorkerSections,
+} from "./daemon-load-observer.mjs";
 
 describe("daemon load comparison", () => {
   it("accepts both option spellings and more than four AB/BA pairs", () => {
@@ -47,13 +52,36 @@ describe("daemon load comparison", () => {
     const observer = new SyncWindowObserver();
     for (let i = 0; i < 50; i++) observer.record("store.commit", i, 10_000);
     observer.record("store.external_write", 200, 10_000);
-    const first = observer.roll({ windowEndedAt: "first", windowMs: 1_000 });
+    observer.record("store.external_write", 1, 10_000);
+    const at = (ms) => new Date(ms).toISOString();
+    const first = observer.roll({ windowEndedAt: at(10_000), windowMs: 1_000 });
     expect(first.worstSync).toMatchObject({ operation: "store.external_write", durationMs: 200 });
-    expect(first.syncSections).toHaveLength(2);
+    expect(first.syncSections).toMatchObject([
+      { operation: "store.external_write", count: 2 },
+      { operation: "store.commit", count: 50, durationMs: 49 },
+    ]);
     observer.record("store.begin_immediate", 3, 11_000);
-    const second = observer.roll({ windowEndedAt: "second", windowMs: 1_000 });
+    const second = observer.roll({ windowEndedAt: at(11_000), windowMs: 1_000 });
     expect(second.worstSync).toMatchObject({ operation: "store.begin_immediate", durationMs: 3 });
-    expect(first.worstSync.durationMs).toBe(200);
+    const operation = "control.run_detail";
+    // Delayed worker messages can arrive out of order or span two windows.
+    const windows = withWorkerSections(
+      [first, second],
+      [
+        { operation, durationMs: 700, endedAt: 10_300 },
+        { operation, durationMs: 900, endedAt: 10_000 },
+        { operation, durationMs: 1, endedAt: 9_999 },
+      ],
+    );
+    expect(windows.map((window) => window.workerSections)).toEqual([
+      [{ operation, count: 2, durationMs: 900, startedAt: at(9_100), at: at(10_000) }],
+      [{ operation, count: 1, durationMs: 700, startedAt: at(9_600), at: at(10_300) }],
+    ]);
+    expect(windows.map((window) => window.worstSync.durationMs)).toEqual([200, 3]);
+    expect(windows.map((window) => window.syncSections.length)).toEqual([2, 1]);
+    expect(() =>
+      withWorkerSections([first], [{ operation, durationMs: 1, endedAt: 10_001 }]),
+    ).toThrow("outside the completed loop windows");
     expect(observer.roll({}).worstSync).toBeNull();
     observer.record("store.commit", 100, 12_000);
     observer.reset(); // preparation before the measured workload is excluded
