@@ -10,7 +10,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
+import {
+  endIdentified,
+  identify,
+  publishedPid,
+  stateOf,
+  type Identity,
+} from "../../core/src/test-support/process-fixtures.js";
 import {
   ConformanceReport,
   HarnessRunSpec,
@@ -22,6 +30,7 @@ import {
   reapScopeMembers,
   runCapture,
   scopeMarkerEnv,
+  withinRunScope,
   stampCredentialProfileSelection,
   type CliRunLoopOptions,
   type HarnessAdapter,
@@ -44,17 +53,22 @@ import {
 // Accounts keep the ordinary CURSOR_STATUS_TIMEOUT_MS decision.
 
 const roots: string[] = [];
+const children: Identity[] = [];
 let root: string;
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-cursor-pin-wait-")));
   roots.push(root);
   vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
 });
-afterEach(() => {
+afterEachClosed(async () => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
-  for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
-}, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
+  const owned = roots.splice(0);
+  await endIdentified(children.splice(0));
+  return () => {
+    for (const dir of owned) rmSync(dir, { recursive: true, force: true });
+  };
+});
 
 function row(id: string): CredentialProfile {
   const home = join(root, "profiles", `cursor-${id}`);
@@ -408,44 +422,23 @@ describe.skipIf(process.platform === "win32")(
   () => {
     it("cancelling the only pinned waiter kills the real cursor-agent status process", async () => {
       const a = row("a");
-      const pidFile = join(root, "status.pid");
-      const bin = join(root, "cursor-agent");
-      writeFileSync(
-        bin,
-        `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`,
-      );
-      chmodSync(bin, 0o755);
-      vi.stubEnv("CLAUDEXOR_CURSOR_BIN", bin);
-      const coordinator = createCursorStatusCoordinator({
-        probe: (env, signal, budgetMs) => probeCursorNativeAuth(env, signal, undefined, budgetMs),
-        mutating: () => false,
-      });
-      const adapter = createCursorAdapter({ nativeAuthOk: coordinator.status });
+      const { pidFile } = answeringStatusBin();
+      const adapter = createCursorAdapter({ nativeAuthOk: realCoordinator().status });
       const cancel = new AbortController();
       const waiting = adapter.probeCredentialProfile!(a, cancel.signal, { pinned: true });
-      await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").length > 0, "the pid");
-      const pid = Number(readFileSync(pidFile, "utf8"));
-      expect(() => process.kill(pid, 0)).not.toThrow();
+      const child = await statusChild(pidFile);
+      expect(stateOf(child)).toBe("alive");
       cancel.abort();
       expect(await waiting).toMatchObject({ availability: "unknown", verification: "not_run" });
-      const deadline = Date.now() + 8_000;
-      let alive = true;
-      while (alive && Date.now() < deadline) {
-        try {
-          process.kill(pid, 0);
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        } catch {
-          alive = false;
-        }
-      }
-      expect(alive).toBe(false);
+      expect(await gone(child)).toBe(true);
     });
 
     // Run custody is a per-run scope marker that the run's terminal reaps. The
     // tests mint their own synthetic scopes and reap only those: never a marker
     // this process inherited from its host or from the run executing it.
     /** A real status child that answers signed-in once `goFile` exists. */
-    function answeringStatusBin() {
+    function answeringStatusBin(marker?: string) {
+      const inherited = join(root, "inherited");
       const pidFile = join(root, "status.pid");
       const goFile = join(root, "answer.now");
       const bin = join(root, "cursor-agent");
@@ -454,8 +447,16 @@ describe.skipIf(process.platform === "win32")(
         [
           "#!/usr/bin/env node",
           'const fs = require("node:fs");',
-          `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+          ...(marker
+            ? [
+                `fs.writeFileSync(${JSON.stringify(inherited)},String(process.env[${JSON.stringify(marker)}]!==undefined));`,
+              ]
+            : []),
+          `const file=${JSON.stringify(pidFile)};`,
+          'fs.writeFileSync(file+".tmp",String(process.pid));',
+          'fs.renameSync(file+".tmp",file);',
           "const timer = setInterval(() => {",
+          `  if (!fs.existsSync(${JSON.stringify(root)})) process.exit(2);`,
           `  if (!fs.existsSync(${JSON.stringify(goFile)})) return;`,
           "  clearInterval(timer);",
           '  process.stdout.write(JSON.stringify({ authenticated: true, email: "pin@example.invalid" }) + "\\n");',
@@ -465,20 +466,23 @@ describe.skipIf(process.platform === "win32")(
       );
       chmodSync(bin, 0o755);
       vi.stubEnv("CLAUDEXOR_CURSOR_BIN", bin);
-      return { pidFile, goFile };
+      return { pidFile, goFile, inherited };
     }
-    const isAlive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
+
+    async function statusChild(file: string) {
+      await until(() => existsSync(file), "the pid");
+      const [child] = await identify([publishedPid(readFileSync(file, "utf8"), file)]);
+      children.push(child!);
+      return child!;
+    }
+
+    async function gone(child: Identity) {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        if (stateOf(child) === "ended") return true;
+        await new Promise((resolve) => setTimeout(resolve, 50));
       }
-    };
-    async function gone(pid: number): Promise<boolean> {
-      const deadline = Date.now() + 8_000;
-      while (isAlive(pid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-      return !isAlive(pid);
+      return stateOf(child) === "ended";
     }
     function realCoordinator() {
       return createCursorStatusCoordinator({
@@ -488,31 +492,27 @@ describe.skipIf(process.platform === "win32")(
     }
 
     it("ending the scope of the run that started the shared child leaves it answering another run's pin", async () => {
-      const { pidFile, goFile } = answeringStatusBin();
+      const [firstScope, secondScope] = [mintRunScopeMarker(), mintRunScopeMarker()];
+      const { pidFile, goFile, inherited } = answeringStatusBin(firstScope);
       const coordinator = realCoordinator();
       const store = cursorProfileRunEnv(row("a").isolation_locator!);
-      const [firstScope, secondScope] = [mintRunScopeMarker(), mintRunScopeMarker()];
       const firstCancel = new AbortController();
-      const first = coordinator.status(
-        { ...store, ...scopeMarkerEnv(firstScope) },
-        firstCancel.signal,
-        {
-          pinned: true,
-        },
-      );
-      await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").length > 0, "the pid");
-      const pid = Number(readFileSync(pidFile, "utf8"));
-      const second = coordinator.status({ ...store, ...scopeMarkerEnv(secondScope) }, undefined, {
-        pinned: true,
-      });
+      const read = (marker: string, signal?: AbortSignal) =>
+        withinRunScope(marker, () =>
+          coordinator.status({ ...store, ...scopeMarkerEnv(marker) }, signal, { pinned: true }),
+        );
+      const first = read(firstScope, firstCancel.signal);
+      const child = await statusChild(pidFile);
+      const second = read(secondScope);
       // The first run is cancelled and its terminal ends what its scope holds.
       firstCancel.abort();
       expect(await first).toMatchObject({ kind: "unknown" });
       await reapScopeMembers({ marker: firstScope, graceMs: 200 });
-      expect(isAlive(pid)).toBe(true);
+      expect(readFileSync(inherited, "utf8")).toBe("false");
+      expect(stateOf(child)).toBe("alive");
       writeFileSync(goFile, "");
       expect(await second).toMatchObject({ kind: "authenticated", email: "pin@example.invalid" });
-      expect(await gone(pid)).toBe(true);
+      expect(await gone(child)).toBe(true);
     });
 
     it("the last waiting run's cancellation still stops the shared child", async () => {
@@ -525,15 +525,14 @@ describe.skipIf(process.platform === "win32")(
           pinned: true,
         }),
       );
-      await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").length > 0, "the pid");
-      const pid = Number(readFileSync(pidFile, "utf8"));
+      const child = await statusChild(pidFile);
       cancels[0]!.abort();
       expect(await waits[0]).toMatchObject({ kind: "unknown" });
-      expect(isAlive(pid)).toBe(true);
+      expect(stateOf(child)).toBe("alive");
       cancels[1]!.abort();
       expect(await waits[1]).toMatchObject({ kind: "unknown" });
       // No scope was reaped: the coordinator itself stopped its child.
-      expect(await gone(pid)).toBe(true);
+      expect(await gone(child)).toBe(true);
     });
   },
 );

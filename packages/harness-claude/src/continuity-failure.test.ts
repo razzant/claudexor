@@ -36,7 +36,10 @@ it.each(["size", "sidecar"])(
       { CLAUDEXOR_PROFILE_LOCATOR: b },
       "/w",
     );
-    expect(moved.ok).toBe(false);
+    expect(moved).toMatchObject({
+      ok: false,
+      reason: failure === "size" ? "transcript copy size mismatch" : "fixture sidecar failure",
+    });
     expect(existsSync(target)).toBe(false);
     expect(existsSync(join(b, rel, "sid"))).toBe(false);
     expect(readFileSync(source, "utf8")).toBe("complete history");

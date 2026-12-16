@@ -50,6 +50,10 @@ describe("agy adapter conformance fixtures", () => {
         // surface as a typed error, never an empty success (PLAN §1.2 F6).
         expect(stats.errors).toBe(1);
         expect(stats.messages).toBe(0);
+        expect(events[0]).toMatchObject({
+          type: "error",
+          error: "authentication failed or timed out",
+        });
       }
       if (name === "fragment-error-run.jsonl") {
         // Synthetic: fragments concatenate exactly (whitespace and repeats kept)
@@ -74,6 +78,12 @@ describe("agy adapter conformance fixtures", () => {
       if (name === "readonly-deny-continue.jsonl") {
         // Recorded 1.5.0 (#653): the denied command's ERROR step is its own
         // error result; the model then reads a file and answers in the same turn.
+        const read = events.find((e) => e.type === "tool_call" && e.tool?.use_id === "step-4");
+        expect(read?.tool).toMatchObject({
+          name: "read_file",
+          kind: "file",
+          target: "/data/nonce.txt",
+        });
         const results = events.filter((e) => e.type === "tool_result");
         expect(results.map((e) => [e.tool?.name, e.tool?.use_id, e.tool?.status])).toEqual([
           ["run_command", "step-2", "error"],
@@ -116,9 +126,10 @@ describe("agy adapter conformance fixtures", () => {
       }
       if (name.startsWith("session-resume")) {
         // The vendor conversation id is surfaced for INV-137 lane resume.
-        const started = events.find((e) => (e as { type?: string }).type === "started") as
-          { payload?: Record<string, unknown> } | undefined;
-        expect(started?.payload?.["native_session_id"]).toBeTruthy();
+        const started = events.find((e) => e.type === "started");
+        expect(started?.payload?.native_session_id).toBe(
+          "2b8b7f7e-resume-fixture-0000-000000000000",
+        );
       }
     });
   }

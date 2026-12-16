@@ -394,7 +394,10 @@ it.each<[string, Rollout]>([
   ["torn header", { raw: header(id(5), id(1)).slice(0, 40) }],
   ["complete JSON without its newline", { raw: header(id(5)).trimEnd() }],
   ["malformed JSON with a newline", { raw: '{"type":"session_meta",}\n' }],
-  ["non-header record", { raw: '{"type":"event_msg","payload":{}}\n' }],
+  [
+    "non-header record",
+    { raw: JSON.stringify({ type: "event_msg", payload: { id: id(5) } }) + "\n" },
+  ],
   ["missing payload", { raw: '{"type":"session_meta"}\n' }],
   ["empty session metadata", { raw: '{"type":"session_meta","payload":{}}\n' }],
   ["oversized header", { raw: " ".repeat(512) + header(id(5)) }],
@@ -430,7 +433,7 @@ it("holds two unreadable rollouts through a cap and a late reference until both 
   const refs = new Set<string>();
   const late = h.prune({ refs });
   refs.add(id(2));
-  expect((await late).deleted_files).toEqual([]);
+  expect(await late).toMatchObject({ deleted_files: [], kept_referenced: 2 });
   expect([a, b, leaf, other].every(existsSync)).toBe(true);
   h.write(id(1));
   const stillHeld = await h.prune({ refs });
@@ -871,9 +874,13 @@ it.runIf(process.platform !== "win32")(
     const link = join(day, `rollout-2020-01-01T00-00-00-${id(2)}.jsonl`);
     symlinkSync(target, link);
     writeFileSync(join(day, ".DS_Store"), "foreign metadata");
+    resetRolloutReadStatsForTests();
     const noCandidates = await h.prune({ refs: new Set([id(1)]) });
     expect(noCandidates).toMatchObject({ kept_unknown: 2, errors: [] });
+    expect(rolloutReadStatsForTests()).toMatchObject({ headReads: 0, bytes: 0 });
+    resetRolloutReadStatsForTests();
     const held = await h.prune();
+    expect(rolloutReadStatsForTests()).toMatchObject({ headReads: 0, bytes: 0 });
     expect(held.deleted_files).toEqual([]);
     expect(held.errors.join("\n")).toContain(link);
     expect(held.kept_unknown).toBe(1);
@@ -881,14 +888,18 @@ it.runIf(process.platform !== "win32")(
     for (const name of ["02", "imported"]) {
       const linkedDay = join(dirname(day), name);
       symlinkSync(outside, linkedDay, "dir");
+      resetRolloutReadStatsForTests();
       const dayHeld = await h.prune();
+      expect(rolloutReadStatsForTests()).toMatchObject({ headReads: 0, bytes: 0 });
       expect(dayHeld.deleted_files).toEqual([]);
       expect(dayHeld.errors.join()).toContain(linkedDay);
       expect(dayHeld.kept_unknown).toBe(1);
       rmSync(linkedDay);
     }
     symlinkSync(outside, join(h.home, "archived_sessions"), "dir");
+    resetRolloutReadStatsForTests();
     await expect(h.prune()).rejects.toThrow("archived_sessions");
+    expect(rolloutReadStatsForTests()).toMatchObject({ headReads: 0, bytes: 0 });
     expect(existsSync(old) && existsSync(target)).toBe(true);
   },
 );

@@ -4,11 +4,12 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { EventEmitter } from "node:events";
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnOptions, type ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +21,6 @@ import { AgyProfileKeychainError } from "./keychain.js";
 import {
   agyProfileLoginIdentity,
   agyProfileRunEnv,
-  agyTokenPath,
   classifyAgyModelProbeResult,
   defaultAgyModelProbe,
   probeAgyCredentialProfile,
@@ -28,11 +28,39 @@ import {
   type AgyModelProbe,
 } from "./profile.js";
 import {
-  agyPrintSpawnOptions,
   classifyAgyPrintResult,
   runAgyPrintCommand,
   type AgyPrintCommandOptions,
 } from "./print-command.js";
+
+const tokenFile = (home: string) =>
+  join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+function startProbe(
+  command: "/model" | "/quota",
+  options: AgyPrintCommandOptions = {},
+  fakeOwnedPid?: number,
+  env: NodeJS.ProcessEnv = {},
+) {
+  const child = Object.assign(new EventEmitter(), {
+    pid: fakeOwnedPid,
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill: (): boolean => true,
+  });
+  const starts: SpawnOptions[] = [];
+  const run = runAgyPrintCommand("agy", command, env, {
+    platform: "linux",
+    drainMs: 1,
+    resolveBinary: () => "/fake/agy",
+    ...options,
+    spawnProcess: (_binary, _args, opts) => {
+      starts.push(opts);
+      return child as unknown as ChildProcess;
+    },
+  });
+  return { child, run, starts };
+}
 
 function profile(home: string): CredentialProfile {
   return {
@@ -79,12 +107,15 @@ describe("agy profile route and vendor probe", () => {
       const subject = profile(home);
       expect(await agyProfileLoginIdentity(subject)).toBeNull();
       mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
-      writeFileSync(agyTokenPath(home), "synthetic store bytes");
+      writeFileSync(tokenFile(home), "synthetic store bytes");
       const before = await agyProfileLoginIdentity(subject);
-      expect(before).not.toBeNull();
+      expect(before).toBeTruthy();
       expect(before).not.toContain("synthetic store bytes");
-      writeFileSync(agyTokenPath(home), "synthetic store bytes with a changed version");
-      expect(await agyProfileLoginIdentity(subject)).not.toBe(before);
+      writeFileSync(tokenFile(home), "synthetic store bytes with a changed version");
+      const after = await agyProfileLoginIdentity(subject);
+      expect(after).toBeTruthy();
+      expect(after).not.toBe(before);
+      expect(after).not.toContain("synthetic store bytes");
     },
   );
 
@@ -158,7 +189,7 @@ describe("agy profile route and vendor probe", () => {
       '#!/bin/sh\nprintf \'%s\\n\' \'{"status":"ERROR","error":"authentication required. Run agy to log in"}\'\n',
     );
     mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
-    writeFileSync(agyTokenPath(home), "stale", { mode: 0o600 });
+    writeFileSync(tokenFile(home), "stale", { mode: 0o600 });
     const status = await probeAgyCredentialProfile(profile(home), {
       runModelProbe: defaultAgyModelProbe,
       prepareProfileKeychain: () => undefined,
@@ -411,6 +442,42 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"ok","u
     expect(events.some((event) => event.type === "message" && event.final)).toBe(true);
   });
 
+  it("adapter.cancel on the permission notice prevents a second vendor process", async () => {
+    const { root, home } = fixture(`#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.5.25; exit 0; fi
+echo task >> "$TASK_LOG"
+cat >/dev/null
+cat "$TURN_FILE"
+`);
+    const log = join(root, "launches");
+    const recording = join(root, "recording.jsonl");
+    writeFileSync(
+      recording,
+      readFileSync(new URL("../fixtures/workspace-write-denied-after-text.jsonl", import.meta.url)),
+    );
+    const adapter = createAgyAdapter({ prepareProfileKeychain: () => undefined });
+    const spec = HarnessRunSpec.parse({
+      session_id: "notice",
+      intent: "implement",
+      cwd: home,
+      access: "workspace_write",
+      prompt: "Continue.",
+      credential_profile: profile(home),
+      env: { TASK_LOG: log, TURN_FILE: recording },
+    });
+    const events = [];
+    for await (const ev of adapter.run(spec)) {
+      events.push(ev);
+      if (ev.payload?.code === "agy_permission_denial_continued")
+        await adapter.cancel!(spec.session_id);
+    }
+    expect(readFileSync(log, "utf8")).toBe("task\n");
+    expect(events.filter((e) => e.permission_denial)).toMatchObject([
+      { payload: { continuations: 0, continuation_stopped: "stopped" } },
+    ]);
+    expect(events.filter((e) => e.type === "completed")).toMatchObject([{ aborted: true }]);
+  });
+
   it("refuses the run before the vendor when the private path is unsafe", async () => {
     const { root, home } = fixture('#!/bin/sh\ntouch "$RUN_SENTINEL"\nexit 0\n');
     const sentinel = join(root, "vendor-spawned");
@@ -476,19 +543,6 @@ console.log(JSON.stringify({characterDevice, interactive, eof}));
     },
   );
 
-  it("uses the exact console-free Windows spawn shape", () => {
-    expect(agyPrintSpawnOptions("win32", {})).toMatchObject({
-      detached: true,
-      windowsHide: true,
-      shell: false,
-    });
-    expect(agyPrintSpawnOptions("linux", {})).toMatchObject({
-      detached: true,
-      windowsHide: false,
-      shell: false,
-    });
-  });
-
   it("bounds timeout and output overflow", async () => {
     const slow = fixture("#!/bin/sh\nsleep 30\n");
     const timed = await runAgyPrintCommand(slow.bin, "/model", agyProfileRunEnv(slow.home), {
@@ -505,74 +559,24 @@ console.log(JSON.stringify({characterDevice, interactive, eof}));
 
   it("treats bytes after an exactly-full cap (and a zero cap) as overflow", async () => {
     for (const cap of [4, 0]) {
-      const stdout = new PassThrough();
-      const stderr = new PassThrough();
-      const child = Object.assign(new EventEmitter(), {
-        pid: undefined,
-        stdin: new PassThrough(),
-        stdout,
-        stderr,
-        kill: () => {
-          queueMicrotask(() => child.emit("exit", null, "SIGKILL"));
-          return true;
-        },
-      });
-      const run = runAgyPrintCommand(
-        "agy",
-        "/quota",
-        {},
-        {
-          maxStdoutBytes: cap,
-          cancelDeadlineMs: 50,
-          drainMs: 1,
-          resolveBinary: () => "/fake/agy",
-          spawnProcess: (() => child) as never,
-        },
-      );
-      queueMicrotask(() => {
-        if (cap > 0) stdout.write(Buffer.alloc(cap, "x"));
-        stdout.write("y");
-      });
-      await expect(run).resolves.toMatchObject({ kind: "failed", reason: "output_overflow" });
-    }
-  });
-
-  it("settles from an abort-relative deadline when neither child nor reaper settles", async () => {
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    let kills = 0;
-    const child = Object.assign(new EventEmitter(), {
-      pid: undefined,
-      stdin: new PassThrough(),
-      stdout,
-      stderr,
-      kill: () => {
-        kills += 1;
+      const { child, run } = startProbe("/quota", { maxStdoutBytes: cap, cancelDeadlineMs: 50 });
+      const kill = vi.fn(() => {
+        queueMicrotask(() => child.emit("exit", null, "SIGKILL"));
         return true;
-      },
-    });
-    const controller = new AbortController();
-    const started = Date.now();
-    const run = runAgyPrintCommand(
-      "agy",
-      "/model",
-      {},
-      {
-        timeoutMs: 30_000,
-        cancelDeadlineMs: 25,
-        drainMs: 1,
-        abortSignal: controller.signal,
-        resolveBinary: () => "/fake/agy",
-        spawnProcess: (() => child) as never,
-      },
-    );
-    controller.abort();
-    await expect(run).resolves.toMatchObject({
-      kind: "failed",
-      reason: "termination_unconfirmed",
-    });
-    expect(kills).toBeGreaterThan(0);
-    expect(Date.now() - started).toBeLessThan(500);
+      });
+      child.kill = kill;
+      if (cap > 0) child.stdout.write(Buffer.alloc(cap, "x"));
+      const early = kill.mock.calls.length;
+      child.stdout.write("y");
+      const result = await run;
+      expect(early).toBe(0);
+      expect(kill).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({
+        kind: "failed",
+        reason: "output_overflow",
+        stdout: "x".repeat(cap),
+      });
+    }
   });
 
   it("observes an abort that races inside synchronous spawn", async () => {
@@ -612,97 +616,95 @@ console.log(JSON.stringify({characterDevice, interactive, eof}));
     });
   });
 
-  it("keeps an unconfirmed live child in the passive process registry", async () => {
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    const child = Object.assign(new EventEmitter(), {
-      pid: 42_424,
-      stdin: new PassThrough(),
-      stdout,
-      stderr,
-      kill: () => true,
-    });
-    const registered: number[] = [];
-    const unregistered: number[] = [];
-    const controller = new AbortController();
-    const run = runAgyPrintCommand(
-      "agy",
-      "/model",
-      {},
-      {
-        platform: "win32",
-        timeoutMs: 30_000,
-        cancelDeadlineMs: 10,
-        drainMs: 1,
-        abortSignal: controller.signal,
-        resolveBinary: () => "/fake/agy.exe",
-        spawnProcess: (() => child) as never,
-        reap: (() => new Promise(() => {})) as never,
-        processRegistry: {
-          register: (pid) => {
-            registered.push(pid);
-            return pid; // what `unregister` is handed back
-          },
-          unregister: (registration) => unregistered.push(registration as number),
+  it.each([
+    { platform: "linux", pid: undefined, deadline: 25 },
+    { platform: "win32", pid: 42424, deadline: 10 },
+  ] as const)(
+    "bounds an aborted /model with a stuck child on $platform (pid: $pid)",
+    async ({ platform, pid, deadline }) => {
+      const controller = new AbortController();
+      const registration = { pid };
+      const register = vi.fn((_pid: number) => registration);
+      const unregister = vi.fn<(entry: unknown) => void>();
+      const reap = vi.fn(() => new Promise<never>(() => {}));
+      const kill = vi.fn(() => true);
+      const started = Date.now();
+      const { child, run, starts } = startProbe(
+        "/model",
+        {
+          platform,
+          timeoutMs: 30_000,
+          cancelDeadlineMs: deadline,
+          abortSignal: controller.signal,
+          resolveBinary: () => (platform === "win32" ? "/fake/agy.exe" : "/fake/agy"),
+          reap,
+          processRegistry: { register, unregister },
         },
-      },
-    );
-    controller.abort();
-    await expect(run).resolves.toMatchObject({
-      kind: "failed",
-      reason: "termination_unconfirmed",
-    });
-    expect(registered).toEqual([42_424]);
-    expect(unregistered).toEqual([]);
-
-    child.emit("exit", null, "SIGKILL");
-    expect(unregistered).toEqual([42_424]);
-  });
+        pid,
+      );
+      child.kill = kill;
+      controller.abort();
+      await expect(run).resolves.toMatchObject({
+        kind: "failed",
+        reason: "termination_unconfirmed",
+      });
+      expect(Date.now() - started).toBeLessThan(500);
+      expect(starts).toMatchObject([
+        {
+          detached: true,
+          shell: false,
+          windowsHide: platform === "win32",
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      ]);
+      expect(kill).toHaveBeenCalled();
+      expect(reap).toHaveBeenCalledTimes(pid === undefined ? 0 : 1);
+      expect(register).toHaveBeenCalledTimes(pid === undefined ? 0 : 1);
+      expect(unregister).not.toHaveBeenCalled();
+      if (pid !== undefined) {
+        expect(register.mock.calls[0]?.[0]).toBe(pid);
+        expect(reap).toHaveBeenCalledWith(
+          expect.objectContaining({ rootPid: pid, deadlineMs: deadline }),
+        );
+        child.emit("exit", null, "SIGKILL");
+        expect(unregister).toHaveBeenCalledOnce();
+        expect(unregister.mock.calls[0]?.[0]).toBe(registration);
+      }
+    },
+  );
 
   it("registers the print probe under the run's scope marker its env carries (run-deadline/1)", async () => {
     const marker = `CLAUDEXOR_RUN_SCOPE_${"9".repeat(32)}`;
-    const child = Object.assign(new EventEmitter(), {
-      pid: 42_425,
-      stdin: Object.assign(new EventEmitter(), { end: () => {} }),
-      stdout: new EventEmitter(),
-      stderr: new EventEmitter(),
-      kill: () => true,
-    });
     const markers: Array<string | undefined> = [];
-    const envs: Array<NodeJS.ProcessEnv | undefined> = [];
-    // Hermetic: the daemon is launched without any enclosing run's marker.
-    const inherited = Object.keys(process.env).filter((key) =>
-      key.startsWith("CLAUDEXOR_RUN_SCOPE_"),
-    );
-    const saved = inherited.map((key) => [key, process.env[key]] as const);
-    for (const key of inherited) delete process.env[key];
-    const run = runAgyPrintCommand(
-      "agy",
-      "/model",
-      { [marker]: "1" },
-      {
-        timeoutMs: 30_000,
-        drainMs: 1,
-        resolveBinary: () => "/fake/agy",
-        spawnProcess: ((_binary: string, _args: string[], options: { env?: NodeJS.ProcessEnv }) => {
-          envs.push(options.env);
-          return child;
-        }) as never,
-        processRegistry: {
-          register: (_pid, _command, scopeMarker) => {
-            markers.push(scopeMarker);
-            return 1;
+    // No outer run and no host process-table lookup for the synthetic PID.
+    for (const key of Object.keys(process.env))
+      if (key.startsWith("CLAUDEXOR_RUN_SCOPE_")) vi.stubEnv(key, undefined);
+    try {
+      const { child, run, starts } = startProbe(
+        "/model",
+        {
+          platform: "win32",
+          resolveBinary: () => "/fake/agy.exe",
+          timeoutMs: 30_000,
+          processRegistry: {
+            register: (_pid, _cmd, scope) => markers.push(scope),
+            unregister: () => {},
           },
-          unregister: () => {},
+          reap: async () => ({ state: "unconfirmed", survivors: [], unresolved: [] }),
         },
-      },
-    );
-    child.emit("exit", 0, null);
-    child.emit("close", 0, null);
-    await run.catch(() => null);
-    for (const [key, value] of saved) process.env[key] = value;
-    expect(markers).toEqual([marker]);
-    expect(envs[0]?.[marker]).toBe("1");
+        42425,
+        { [marker]: "1" },
+      );
+      child.stdout.end("ok");
+      child.stderr.end();
+      child.emit("exit", 0, null);
+      child.emit("close", 0, null);
+      await expect(run).resolves.toMatchObject({ kind: "completed", code: 0, stdout: "ok" });
+      expect(markers).toEqual([marker]);
+      expect(starts[0]?.env?.[marker]).toBe("1");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("normalizes a synchronous spawn throw to spawn_failed", async () => {
@@ -998,33 +1000,6 @@ describe("shared agy print classifier", () => {
 });
 
 describe("agy print command failure diagnostics", () => {
-  function startProbe(
-    command: "/model" | "/quota",
-    options: AgyPrintCommandOptions = {},
-    fakeOwnedPid?: number,
-  ) {
-    const child = Object.assign(new EventEmitter(), {
-      pid: fakeOwnedPid,
-      stdin: new PassThrough(),
-      stdout: new PassThrough(),
-      stderr: new PassThrough(),
-      kill: (): boolean => true,
-    });
-    const run = runAgyPrintCommand(
-      "agy",
-      command,
-      {},
-      {
-        platform: "linux",
-        drainMs: 1,
-        resolveBinary: () => "/fake/agy",
-        ...options,
-        spawnProcess: (() => child) as never,
-      },
-    );
-    return { child, run };
-  }
-
   it.each(["quiet", "partial", "unconfirmed", "natural refusal"] as const)(
     "keeps %s distinct at the physical probe's deadline",
     async (kind) => {
@@ -1072,6 +1047,10 @@ describe("agy print command failure diagnostics", () => {
           expect(result).toMatchObject({ kind: "completed", code: 17 });
           expect(probe).toEqual({ kind: "unauthenticated", detail: "login required" });
         } else {
+          expect(result).toMatchObject({
+            kind: "failed",
+            reason: kind === "partial" ? "timed_out" : "termination_unconfirmed",
+          });
           expect(result).not.toHaveProperty("quietLocalTimeout");
           expect(probe.kind).toBe("probe_failed");
         }

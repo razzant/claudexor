@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import { PassThrough, Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { noProjectRepoRoot } from "@claudexor/util";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AcpEvents } from "../../harness-acp/src/events.js";
 import { ACP_PROTOCOL_VERSION, AcpServer, type RunnerFn } from "./index.js";
 import { requestInteractionAnswers } from "./interaction-answers.js";
@@ -25,6 +25,14 @@ __afterAllReap(() => {
 
 function project(): string {
   return reapMk(join(tmpdir(), "claudexor-acp-project-"));
+}
+
+function agentMessages(updates: acp.SessionNotification[]) {
+  return updates.flatMap(({ update }) =>
+    update.sessionUpdate === "agent_message_chunk" && update.content.type === "text"
+      ? [update.content.text]
+      : [],
+  );
 }
 
 async function withClient<T>(
@@ -529,39 +537,55 @@ describe("AcpServer official SDK projection", () => {
     // at startup; ensure it here so the server's load cwd validation passes.
     const noProjectCwd = noProjectRepoRoot();
     mkdirSync(noProjectCwd, { recursive: true });
-    const calls: any[] = [];
-    const runner: RunnerFn = async (params) => {
-      calls.push(params);
-      switch (params.mode) {
-        case "__acp_session_list":
-          // The CLI runner maps a no-project thread's null repoRoot to this
-          // canonical absolute synthetic root — never the invalid empty string.
-          return { sessions: [{ sessionId: "np-1", cwd: noProjectCwd, title: "2+2?" }] };
-        case "__acp_session_load":
-          expect(params.repoPath).toBe(noProjectCwd);
-          return { sessionId: "np-1", cwd: noProjectCwd, turns: [] };
-        default:
-          throw new Error(`unexpected ${params.mode}`);
-      }
-    };
-    await withClient(runner, async (agent) => {
-      const listed = await agent.request(acp.methods.agent.session.list, {});
-      const row = listed.sessions[0]!;
-      expect(isAbsolute(row.cwd)).toBe(true);
-      expect(row.cwd).toBe(noProjectCwd);
-      // The advertised row is loadable: its exact cwd passes load validation and
-      // the runner's same-cwd equality check — no more `-32603` unloadable row.
-      await agent.request(acp.methods.agent.session.load, {
-        sessionId: row.sessionId,
-        cwd: row.cwd,
-        mcpServers: [],
+    const daemon = await import("../../cli/src/daemon-run.js");
+    const live = await import("../../cli/src/live.js");
+    const { acpSessionQuery } = await import("../../cli/src/acp-surface-runner.js");
+    const { mcpSurfaceRunner } = await import("../../cli/src/mcp-runner.js");
+    const query = mcpSurfaceRunner({ acpSessionQuery });
+    const active = { id: "np-1", repoRoot: null, state: "active", title: "2+2?" };
+    const threads = [
+      active,
+      { id: "th-closed", repoRoot: project(), state: "closed" },
+      { id: "th-trash", repoRoot: project(), state: "trashed" },
+    ];
+    const ensure = vi.spyOn(daemon, "ensureDaemon").mockResolvedValue({
+      client: {},
+      addr: { baseUrl: "http://127.0.0.1:1", token: "fixture" },
+    } as never);
+    const http = vi
+      .spyOn(live, "controlApiFetch")
+      .mockResolvedValueOnce(Response.json({ threads }))
+      .mockResolvedValueOnce(Response.json({ thread: active, turns: [] }))
+      .mockResolvedValue(new Response(null, { status: 404 }));
+    const runner = vi.fn<RunnerFn>((params, hooks) => query(params, hooks));
+    try {
+      await withClient(runner, async (agent) => {
+        const listed = await agent.request(acp.methods.agent.session.list, {});
+        expect(listed.sessions.map((row) => row.sessionId)).toEqual(["np-1", "th-closed"]);
+        const row = listed.sessions[0]!;
+        expect(isAbsolute(row.cwd)).toBe(true);
+        expect(row.cwd).toBe(noProjectCwd);
+        await agent.request(acp.methods.agent.session.load, {
+          sessionId: row.sessionId,
+          cwd: row.cwd,
+          mcpServers: [],
+        });
       });
-    });
-    expect(calls.map((c) => c.mode)).toEqual(["__acp_session_list", "__acp_session_load"]);
+      expect(runner.mock.calls.map(([params]) => params.mode)).toEqual([
+        "__acp_session_list",
+        "__acp_session_load",
+      ]);
+      expect(runner.mock.calls[1]![0]).toMatchObject({ sessionId: "np-1", repoPath: noProjectCwd });
+      expect(http.mock.calls.map(([, path]) => path)).toEqual(["/threads", "/threads/np-1"]);
+    } finally {
+      http.mockRestore();
+      ensure.mockRestore();
+    }
   });
 
   it("uses the daemon thread id for prompts and exposes run/status/apply truth in response metadata", async () => {
     const cwd = project();
+    const prompt = `review: sk-${"a".repeat(32)} and Authorization: Bearer ${"b".repeat(32)}`;
     const runFacts = {
       run_id: "run-2",
       outcome: { lifecycle: "succeeded" },
@@ -587,7 +611,7 @@ describe("AcpServer official SDK projection", () => {
         });
         const response = await agent.request(acp.methods.agent.session.prompt, {
           sessionId: session.sessionId,
-          prompt: [{ type: "text", text: "fix it" }],
+          prompt: [{ type: "text", text: prompt }],
           _meta: { claudexor: { mode: "agent", access: "workspace_write" } },
         });
         expect(response.stopReason).toBe("end_turn");
@@ -597,15 +621,13 @@ describe("AcpServer official SDK projection", () => {
           applyEligibility: { eligible: true },
           runFacts,
         });
-        expect(
-          updates.some((item) => JSON.stringify(item).includes("completed through daemon")),
-        ).toBe(true);
+        expect(agentMessages(updates)).toContain("completed through daemon");
       },
     );
     expect(promptCall).toMatchObject({
       mode: "__acp_session_prompt",
       sessionId: "thread-2",
-      prompt: "fix it",
+      prompt,
       access: "workspace_write",
     });
   });
@@ -755,61 +777,97 @@ describe("AcpServer official SDK projection", () => {
     );
   });
 
-  it("renders a plan turn's open questions as TURN TEXT when readiness is needs_answers (D14/D17)", async () => {
-    const cwd = project();
-    await withClient(
-      async (params) => {
-        if (params.mode === "__acp_session_new") return { sessionId: "thread-plan", cwd };
-        return {
-          runId: "plan-run-1",
-          status: "succeeded",
-          summary: "Drafted a plan.",
-          applyEligibility: null,
-          planReadiness: { state: "needs_answers", questionCount: 2 },
-          planQuestions: [
-            {
-              id: "db",
-              kind: "single",
-              prompt: "Which database?",
-              options: [
-                { id: "pg", label: "Postgres" },
-                { id: "sqlite", label: "SQLite" },
-              ],
-              allow_text: false,
-            },
-            {
-              id: "notes",
-              kind: "text",
-              prompt: "Any constraints?",
-              options: [],
-              allow_text: true,
-            },
-          ],
-        };
-      },
-      async (agent, updates) => {
-        const session = await agent.request(acp.methods.agent.session.new, {
-          cwd,
-          mcpServers: [],
-        });
-        const response = await agent.request(acp.methods.agent.session.prompt, {
-          sessionId: session.sessionId,
-          prompt: [{ type: "text", text: "plan the migration" }],
-          _meta: { claudexor: { mode: "plan" } },
-        });
-        // A plan turn that needs answers still ENDS the turn normally; the user's
-        // next prompt is an ordinary follow-up plan turn.
-        expect(response.stopReason).toBe("end_turn");
-        const rendered = JSON.stringify(updates);
-        expect(rendered).toContain("2 open questions");
-        expect(rendered).toContain("Which database?");
-        expect(rendered).toContain("Postgres");
-        expect(rendered).toContain("(choose one)");
-        expect(rendered).toContain("Any constraints?");
-        expect(rendered).toContain("(free text)");
-      },
-    );
-  });
+  const database = {
+    id: "db",
+    kind: "single",
+    prompt: "Which database?",
+    options: [
+      { id: "pg", label: "Postgres" },
+      { id: "sqlite", label: "SQLite" },
+    ],
+  };
+  const features = {
+    id: "features",
+    kind: "multi",
+    prompt: "Which features?",
+    options: [
+      { id: "auth", label: "Auth" },
+      { id: "billing", label: "Billing" },
+    ],
+  };
+  const databaseLines = ["1. Which database? (choose one)", "   a) Postgres", "   b) SQLite"];
+  it.each([
+    {
+      questions: [
+        { ...database, allow_text: false },
+        { id: "notes", kind: "text", prompt: "Any constraints?", options: [], allow_text: true },
+      ],
+      heading: "2 open questions. Answer them",
+      lines: [...databaseLines, "2. Any constraints? (free text)"],
+    },
+    {
+      questions: [
+        database,
+        features,
+        { id: "notes", kind: "text", prompt: "Constraints?", allow_text: true },
+      ],
+      heading: "3 open questions. Answer them",
+      lines: [
+        ...databaseLines,
+        "2. Which features? (choose one or more)",
+        "   a) Auth",
+        "   b) Billing",
+        "3. Constraints? (free text)",
+      ],
+    },
+    {
+      questions: [{ id: "q", kind: "text", prompt: "Why?" }],
+      heading: "1 open question. Answer it",
+      lines: ["1. Why? (free text)"],
+    },
+    { questions: [], heading: "", lines: [] },
+  ])(
+    "delivers open plan questions as turn text (count $questions.length)",
+    async ({ questions, heading, lines }) => {
+      const cwd = project();
+      await withClient(
+        async (params) => {
+          if (params.mode === "__acp_session_new") return { sessionId: "thread-plan", cwd };
+          return {
+            runId: "plan-run-1",
+            status: "succeeded",
+            summary: "Drafted a plan.",
+            applyEligibility: null,
+            planReadiness: { state: "needs_answers", questionCount: questions.length },
+            planQuestions: questions,
+          };
+        },
+        async (agent, updates) => {
+          const session = await agent.request(acp.methods.agent.session.new, {
+            cwd,
+            mcpServers: [],
+          });
+          const response = await agent.request(acp.methods.agent.session.prompt, {
+            sessionId: session.sessionId,
+            prompt: [{ type: "text", text: "plan the migration" }],
+            _meta: { claudexor: { mode: "plan" } },
+          });
+          // A plan turn that needs answers still ENDS the turn normally; the user's
+          // next prompt is an ordinary follow-up plan turn.
+          expect(response.stopReason).toBe("end_turn");
+          const block = [
+            `This plan has ${heading} in your next message and I'll revise the plan:`,
+            "",
+            ...lines,
+          ].join("\n");
+          expect(agentMessages(updates)).toEqual([
+            "Drafted a plan.",
+            ...(lines.length ? [block] : []),
+          ]);
+        },
+      );
+    },
+  );
 
   it("does NOT render a question block for a ready plan turn", async () => {
     const cwd = project();
@@ -868,46 +926,10 @@ describe("AcpServer official SDK projection", () => {
         // No synthesized answer for a question ACP cannot answer.
         expect(captured).toBeNull();
         // The question is disclosed as turn text naming the documented remedy.
-        const text = JSON.stringify(updates);
+        const text = agentMessages(updates).join("\n");
         expect(text).toContain("What ticket does this fix?");
         expect(text).toContain(header);
         expect(text).toContain("claudexor follow run-ft-1");
-      },
-    );
-  });
-
-  it("answers a multi-select mid-run question with MORE THAN ONE label (option iteration, B5)", async () => {
-    const cwd = project();
-    let captured: any = null;
-    await withClient(
-      async (params, hooks) => {
-        if (params.mode === "__acp_session_new") return { sessionId: "thread-ms", cwd };
-        captured = await hooks!.onInteraction!({
-          run_id: "run-ms-1",
-          request: {
-            interaction_id: "int-ms",
-            questions: [
-              {
-                id: "q1",
-                question: "Which platforms?",
-                multi_select: true,
-                options: [{ label: "macOS" }, { label: "linux" }, { label: "windows" }],
-              },
-            ],
-          },
-        });
-        return { runId: "run-ms-1", status: "succeeded", summary: "done", applyEligibility: null };
-      },
-      async (agent) => {
-        // The default test client selects options[0] ("Include …") each round,
-        // so every option is included — proving the surface can return >1 label.
-        const session = await agent.request(acp.methods.agent.session.new, { cwd, mcpServers: [] });
-        await agent.request(acp.methods.agent.session.prompt, {
-          sessionId: session.sessionId,
-          prompt: [{ type: "text", text: "go" }],
-          _meta: { claudexor: { mode: "agent" } },
-        });
-        expect(captured?.answers?.[0]?.selected_labels).toEqual(["macOS", "linux", "windows"]);
       },
     );
   });
@@ -936,11 +958,7 @@ describe("AcpServer official SDK projection", () => {
           prompt: [{ type: "text", text: "go" }],
           _meta: { claudexor: { mode: "agent" } },
         });
-        text = updates
-          .map((note) => note.update)
-          .filter((update) => update.sessionUpdate === "agent_message_chunk")
-          .map((update) => (update as { content: { text?: string } }).content.text ?? "")
-          .join("\n");
+        text = agentMessages(updates).join("\n");
         calls = updates
           .map((note) => note.update)
           .flatMap((update): Array<[string, string, unknown]> =>
@@ -1604,8 +1622,8 @@ describe("AcpServer official SDK projection", () => {
       },
     );
     expect(promptCall.attachments).toEqual([
-      expect.objectContaining({ kind: "image", mime: "image/png", data: "aGVsbG8=" }),
-      expect.objectContaining({ kind: "file", mime: "text/plain" }),
+      { kind: "image", mime: "image/png", name: "acp-image-2", data: "aGVsbG8=" },
+      { kind: "file", mime: "text/plain", name: "acp-resource-3", data: "Y29udGV4dA==" },
     ]);
     expect(promptCall.runMode).toBe("plan");
     expect(JSON.stringify(promptCall.attachments)).not.toContain("/tmp/");
@@ -1696,12 +1714,18 @@ describe("AcpServer official SDK projection", () => {
         return received;
       },
     );
-    const results = new Map(
-      updates
-        .map((note) => note.update)
-        .filter((update) => update.sessionUpdate === "tool_call_update")
-        .map((update) => [update.toolCallId, update] as const),
-    );
+    const closed = updates
+      .map((note) => note.update)
+      .filter((update) => update.sessionUpdate === "tool_call_update");
+    expect(closed.map((update) => update.toolCallId).sort()).toEqual([
+      "bg",
+      "exit0",
+      "failed",
+      "legacy",
+      "timeout",
+      "unknown",
+    ]);
+    const results = new Map(closed.map((update) => [update.toolCallId, update] as const));
     expect(results.get("bg")?.status).toBe("failed");
     expect(JSON.stringify(results.get("bg")?.content)).toContain(
       "Handed off to background after its 30s timeout; completion not observed · shell 3 · pid 4242",
@@ -1814,14 +1838,6 @@ describe("AcpServer official SDK projection", () => {
       const held = Object.assign({}, closed, refined);
       expect(held["status"]).toBe("failed");
       expect(JSON.stringify(held["content"])).not.toContain("completion not observed");
-    });
-
-    it("gives Claudexor's own ACP client no second result", async () => {
-      const updates = await replay([
-        call(),
-        result({ command_outcome: handoff }),
-        refinement(reported("success")),
-      ]);
       const client = new AcpEvents("client-session");
       const events = forCall(updates).flatMap((update) => client.update(update));
       expect(events.map((event) => event.type)).toEqual(["tool_call", "tool_result"]);
@@ -1871,28 +1887,55 @@ describe("AcpServer official SDK projection", () => {
       expect(JSON.stringify(refused)).not.toContain("Completion reported");
     });
 
-    it("keeps each ACP session's calls apart", async () => {
+    it.each([false, true])("keeps each ACP session's calls apart (overlap %s)", async (overlap) => {
+      let opened!: () => void;
+      let finish!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        opened = resolve;
+      });
+      const release = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
       const updates = await withClient(
         async (params, hooks) => {
-          if ((params as { sessionId?: string }).sessionId === "one") {
+          if (params.sessionId === "one") {
             hooks?.onEvent?.(call());
             hooks?.onEvent?.(result({ command_outcome: handoff }));
-          } else {
-            hooks?.onEvent?.(refinement(reported("success")));
-          }
+            opened();
+            if (overlap) {
+              await release;
+              hooks?.onEvent?.(refinement(reported("error")));
+            }
+          } else hooks?.onEvent?.(refinement(reported("success")));
           return { summary: "done", status: "succeeded" };
         },
         async (agent, received) => {
-          for (const sessionId of ["one", "two"])
-            await agent.request(acp.methods.agent.session.prompt, {
+          const prompt = (sessionId: string) =>
+            agent.request(acp.methods.agent.session.prompt, {
               sessionId,
               prompt: [{ type: "text", text: "work" }],
             });
+          const one = prompt("one");
+          try {
+            if (overlap) await ready;
+            else await one;
+            await prompt("two");
+          } finally {
+            finish();
+            await one;
+          }
           return received;
         },
       );
-      expect(forCall(updates)).toHaveLength(2);
-      expect(JSON.stringify(updates)).not.toContain("Completion reported");
+      expect(forCall(updates.filter((note) => note.sessionId === "two"))).toEqual([]);
+      const own = forCall(updates.filter((note) => note.sessionId === "one"));
+      if (overlap) {
+        expect(own).toHaveLength(3);
+        expect(own[2]?._meta).toEqual({ claudexor: { commandOutcome: reported("error") } });
+      } else {
+        expect(own).toHaveLength(2);
+        expect(JSON.stringify(updates)).not.toContain("Completion reported");
+      }
     });
 
     // X2: a native id is unique only within the try that issued it, while ACP

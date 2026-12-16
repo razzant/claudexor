@@ -5,7 +5,6 @@ import {
 } from "@claudexor/core";
 import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { describe, expect, it } from "vitest";
-import { CodexContextWindow } from "./app-server-context-window.js";
 import type { JsonObject } from "./app-server-protocol.js";
 import { runCodexAppServer } from "./app-server-run.js";
 
@@ -80,12 +79,15 @@ async function runFixture(
 ) {
   const calls: JsonObject[] = [];
   const launches: JsonObject[] = [];
+  const readEnd: (boolean | undefined)[] = [];
   const stop = new AbortController();
   let catalogAborted: boolean | undefined;
   const spawn: typeof spawnProcess = async function* (bin, args, opts = {}) {
-    launches.push({ bin, args, cwd: opts.cwd, env: opts.env, inheritEnv: opts.inheritEnv });
+    launches.push(
+      structuredClone({ bin, args, cwd: opts.cwd, env: opts.env, inheritEnv: opts.inheritEnv }),
+    );
+    readEnd.push(opts.allowUnconfirmedReadEnd);
     if (args.includes("debug")) {
-      expect(opts.allowUnconfirmedReadEnd).toBe(true);
       if (options.stopAt === "catalog") stop.abort();
       const report = options.catalogCleanup;
       const evidence = report?.startsWith("survivor")
@@ -113,7 +115,6 @@ async function runFixture(
       if (report) yield { type: "termination_unconfirmed", ...evidence };
       return;
     }
-    expect(opts.allowUnconfirmedReadEnd).toBeUndefined();
     const queue: string[] = [];
     let wake: (() => void) | undefined;
     let ended = false;
@@ -344,6 +345,8 @@ async function runFixture(
     )
       stop.abort();
   }
+  // The adapter catches discovery failures, so check both process options after the run.
+  expect(readEnd).toEqual(launches.length === 1 ? [undefined] : [undefined, true]);
   const thread = calls.find(
     ({ method }) => method === "thread/start" || method === "thread/resume",
   );
@@ -367,6 +370,7 @@ describe("managed native Codex context window", () => {
     const { args, ...native } = launches[0]!;
     const launchArgs = (args as string[]).slice(0, -2);
     expect(launches[1]).toEqual({ ...native, args: [...launchArgs, "debug", "models"] });
+    expect(thread?.method).toBe("thread/start");
     expect(calls.find(({ method }) => method === "config/read")?.["params"]).toEqual({
       cwd: process.cwd(),
       includeLayers: false,
@@ -635,7 +639,10 @@ describe("managed native Codex context window", () => {
       expect(calls.map(({ method }) => method)).not.toContain("turn/start");
       expect(completed.payload?.["code"]).toBe("user_cancelled");
       expect(events.some(({ type }) => type === "error")).toBe(false);
-      expect(completed.native_context_window).toEqual(new CodexContextWindow().receipt());
+      expect(completed.native_context_window).toEqual({
+        requested_tokens: null,
+        observed_tokens: null,
+      });
     },
   );
 

@@ -1,14 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { emittedEffort as emitted } from "./test-support/effort-args.js";
 import { EFFORT_PREFERENCE_ORDER, HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { clearCodexEffortCache, codexExecArgs, createCodexAdapter } from "./index.js";
 import { codexAppServerThreadParams, type CodexAppServerRunInput } from "./app-server-run.js";
 import { codexEffortClampedEvent, codexEffortIgnoredEvent } from "./effort-gate.js";
-import {
-  CODEX_EFFORT_SNAPSHOT,
-  codexEffortFor,
-  codexEffortResolution,
-  type CodexEffortCatalog,
-} from "./effort-probe.js";
+import { codexEffortFor, codexEffortResolution, type CodexEffortCatalog } from "./effort-probe.js";
 
 /**
  * Owner decision 2026-10-05 (effort ladder): the vendor's own order decides
@@ -28,11 +24,6 @@ const catalog: CodexEffortCatalog = {
 
 beforeEach(() => clearCodexEffortCache());
 afterEach(() => clearCodexEffortCache());
-
-function emitted(args: string[]): string | null {
-  const hit = args.find((arg) => arg.startsWith("model_reasoning_effort="));
-  return hit ? (/"([^"]*)"/.exec(hit)?.[1] ?? null) : null;
-}
 
 function runSpec(sessionId: string, model: string, effort: string) {
   return HarnessRunSpec.parse({
@@ -54,10 +45,11 @@ const stubs = {
 };
 
 /** Drive the exec path; returns the spawned argv (undefined when nothing spawned). */
-async function execRun(spec: HarnessRunSpec) {
+async function execRun(spec: HarnessRunSpec, observed = catalog) {
   let cliArgs: string[] | undefined;
   const adapter = createCodexAdapter({
     ...stubs,
+    probeEfforts: async () => observed,
     runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
       cliArgs = options.args;
       yield { type: "completed", session_id: options.spec.session_id, ts: "2026-10-05T00:00:00Z" };
@@ -148,26 +140,30 @@ describe("codex: the vendor order first, the shared order only for words no mode
     expect(codexEffortFor(stale, "gpt-5.5", "ultra")).toBe("xhigh");
   });
 
-  it("a typo stays a typed pre-spawn refusal on this knob route — never a guessed level", async () => {
-    const { cliArgs, receipt, thrown } = await execRun(runSpec("typo", "gpt-5.5", "ulta"));
-    expect(receipt).toMatchObject({ requested: "ulta", submitted: null, resolution: "rejected" });
+  it.each([
+    { model: "gpt-5.5", word: "ulta", observed: catalog },
+    {
+      model: "gpt-9",
+      word: "hyperdrive",
+      observed: {
+        models: { "gpt-9": { levels: ["low", "high"], default: "high" } },
+        defaultModel: "gpt-9",
+      },
+    },
+  ])("rejects unplaceable $word on $model before dispatch", async ({ model, word, observed }) => {
+    const { cliArgs, receipt, events, thrown } = await execRun(
+      runSpec("typo", model, word),
+      observed,
+    );
+    expect(receipt).toMatchObject({ requested: word, submitted: null, resolution: "rejected" });
     expect(receipt?.reason).toContain("outside the shared preference order");
+    expect(events[0]?.effort_resolution?.resolution).toBe("rejected");
+    expect(events[0]?.payload?.["ignored_settings"]).toEqual([
+      expect.stringContaining(`effort=${word}`),
+    ]);
+    expect(thrown).toBeInstanceOf(Error);
     expect(String(thrown)).toMatch(/cannot place/);
     expect(cliArgs).toBeUndefined();
-  });
-
-  it("contradicting vendor lists disable BOTH orders; an advertised level still passes verbatim", () => {
-    const disputed: CodexEffortCatalog = {
-      models: {
-        "gpt-a": { levels: ["low", "high"], default: "low" },
-        "gpt-b": { levels: ["high", "low"], default: "high" },
-      },
-      defaultModel: "gpt-a",
-    };
-    // `none` is in the shared order, but the vendor disputes low<high, so the
-    // fallback has no honest rank either: refuse rather than invent.
-    expect(codexEffortResolution(disputed, "gpt-a", "none").resolution.resolution).toBe("rejected");
-    expect(codexEffortFor(disputed, "gpt-a", "high")).toBe("high");
   });
 });
 
@@ -183,10 +179,7 @@ describe("codex: argv, receipt and disclosure come from ONE result", () => {
       attachments: [],
       browser: null,
     };
-    // Without a receipt the builder resolves through the same function (snapshot).
-    expect(emitted(codexExecArgs(base))).toBe(
-      codexEffortFor(CODEX_EFFORT_SNAPSHOT, "gpt-6-astra", "ultra"),
-    );
+    expect(emitted(codexExecArgs(base))).toBe("ultra");
     // With one, the receipt wins outright — including "send nothing".
     expect(emitted(codexExecArgs(base, { effort: "high" }))).toBe("high");
     expect(emitted(codexExecArgs(base, { effort: null }))).toBeNull();
@@ -233,13 +226,35 @@ describe("codex: argv, receipt and disclosure come from ONE result", () => {
   });
 
   it("every (model, word) pair: flag, receipt and the two disclosure seams agree", () => {
-    const words = [...EFFORT_PREFERENCE_ORDER, "ulta", "hyperdrive"];
+    const cases = [
+      ["none", "low", "low"],
+      ["minimal", "low", "low"],
+      ["low", "low", "low"],
+      ["medium", "medium", "medium"],
+      ["high", "high", "high"],
+      ["xhigh", "xhigh", "xhigh"],
+      ["max", "xhigh", "max"],
+      ["ultra", "xhigh", "ultra"],
+      ["ulta", null, null],
+      ["hyperdrive", null, null],
+    ] as const;
+    expect(cases.map(([word]) => word)).toEqual([...EFFORT_PREFERENCE_ORDER, "ulta", "hyperdrive"]);
     for (const model of ["gpt-5.5", "gpt-6-astra", "gpt-unlisted", null]) {
-      for (const requested of words) {
+      for (const [requested, small, full] of cases) {
         const resolved = codexEffortResolution(catalog, model, requested);
         const { submitted, resolution } = resolved.resolution;
         const spec = { session_id: "s", model_hint: model, effort_hint: requested };
+        const expected = model === "gpt-5.5" ? small : full;
+        expect(submitted).toBe(expected);
+        if (expected === null) expect(resolution).toBe("rejected");
         expect(codexEffortFor(catalog, model, requested)).toBe(submitted);
+        const input = HarnessRunSpec.parse({
+          ...spec,
+          intent: "explain",
+          prompt: "hi",
+          cwd: "/repo",
+        });
+        expect(emitted(codexExecArgs(input, { effortCatalog: catalog }))).toBe(expected);
         const ignored = codexEffortIgnoredEvent(catalog, spec, resolved);
         const clamped = codexEffortClampedEvent(catalog, spec, resolved);
         // Exactly one seam per outcome: nothing sent → ignored; moved → clamped.

@@ -11,11 +11,17 @@ const WITHHELD = /verification not run: paid diagnostic generation is disabled/;
 function fixture() {
   const smokes: string[] = [];
   const listed: Array<string | null | undefined> = [];
+  const refs: string[] = [];
   const adapter = createCursorAdapter({
     detectVersion: async () => "cursor-test",
     nativeAuthOk: async () => ({ kind: "loggedOut" }),
     cursorApiKey: () => "fixture-not-a-real-key",
-    resolveProfileSecret: () => "fixture-not-a-real-key",
+    resolveProfileSecret: (ref) => {
+      refs.push(ref);
+      if (ref === "cursor:acc2") return "second-key";
+      if (ref === "cursor:valentine") return "cursor-key";
+      return null;
+    },
     listCursorModels: async (env) => {
       listed.push(env?.["CURSOR_API_KEY"]);
       return [HarnessModel.parse({ id: "fixture-model" })];
@@ -25,10 +31,10 @@ function fixture() {
       return { ok: true, detail: "fixture smoke" };
     },
   });
-  return { adapter, smokes, listed };
+  return { adapter, smokes, listed, refs };
 }
 
-const apiProfile = {
+const apiProfile: CredentialProfile = {
   profile_id: "acc2",
   harness_id: "cursor",
   display_name: "Second",
@@ -37,7 +43,7 @@ const apiProfile = {
   secret_ref: "cursor:acc2",
   enabled: true,
   created_at: null,
-} as never;
+};
 
 describe("Cursor diagnostic generation (forbidden at a $0 paid limit)", () => {
   let root = "";
@@ -106,21 +112,38 @@ describe("Cursor diagnostic generation (forbidden at a $0 paid limit)", () => {
     expect(listed).toEqual(["fixture-not-a-real-key"]);
   });
 
-  it("model inventory of an API-key account row resolves no key smoke", async () => {
-    const { adapter, smokes } = fixture();
-    const spec = {
-      cwd: "/repo",
-      env: { HOME: "/scoped/home" },
-      authPreference: "auto" as const,
-      credentialProfile: apiProfile,
-      model: null,
-      effort: null,
-    };
-    await adapter.prepareProcessing!({ ...spec, diagnosticGeneration: "forbidden" });
-    expect(smokes).toEqual([]);
-    await adapter.prepareProcessing!(spec);
-    expect(smokes).toHaveLength(1);
-  });
+  it.each([
+    { row: apiProfile, key: "second-key" },
+    {
+      row: {
+        ...apiProfile,
+        profile_id: "valentine",
+        display_name: "Valentine",
+        secret_ref: "cursor:valentine",
+      },
+      key: "cursor-key",
+    },
+  ])(
+    "model inventory uses only the permitted account key for $row.profile_id",
+    async ({ row, key }) => {
+      const { adapter, smokes, listed, refs } = fixture();
+      const spec = {
+        cwd: "/repo",
+        env: { HOME: "/scoped/home" },
+        authPreference: "auto" as const,
+        credentialProfile: row,
+        model: null,
+        effort: null,
+      };
+      await adapter.prepareProcessing!({ ...spec, diagnosticGeneration: "forbidden" });
+      expect(smokes).toEqual([]);
+      expect(listed).toEqual([]);
+      await adapter.prepareProcessing!(spec);
+      expect(new Set(refs)).toEqual(new Set([row.secret_ref]));
+      expect(smokes).toEqual([key]);
+      expect(listed).toEqual([key]);
+    },
+  );
 
   it("the default-key inventory read (no scoped env) resolves no key smoke", async () => {
     const { adapter, smokes } = fixture();

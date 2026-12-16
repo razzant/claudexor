@@ -82,16 +82,9 @@ describe("claude live input: message()", () => {
     });
     // A foreign uuid's queued frame is not ours (two-sided guard).
     expect(observe(lifecycle("someone-else", "queued"))).toEqual([]);
+    expect(await Promise.race([receipt, Promise.resolve(null)])).toBeNull();
     expect(observe(lifecycle(MSG, "queued"))).toEqual([]);
     await expect(receipt).resolves.toEqual({ outcome: "accepted" });
-  });
-
-  it("answers delivery_unknown/response_timeout when no queued frame arrives within the deadline", async () => {
-    const { live } = openSession(20);
-    await expect(live.message(SESSION, { messageId: MSG, text: "x" })).resolves.toEqual({
-      outcome: "delivery_unknown",
-      reason: "response_timeout",
-    });
   });
 
   it("answers delivery_unknown/transport_lost when the write throws or the session closes first", async () => {
@@ -173,33 +166,38 @@ describe("claude live input: consumption receipts", () => {
     ]);
   });
 
-  it("types a cancelled/discarded/refused lifecycle state as live_input_refused without failing the run", async () => {
-    const { live, observe } = openSession(1_000);
-    const receipt = live.message(SESSION, { messageId: MSG, text: "x" });
-    const events = observe(lifecycle(MSG, "refused"));
-    expect(events).toEqual([
-      expect.objectContaining({
-        type: "status",
-        payload: { code: LIVE_INPUT_REFUSED, message_id: MSG, state: "refused" },
-      }),
-    ]);
-    expect(events.some((e) => e.type === "error")).toBe(false);
-    await expect(receipt).resolves.toEqual({ outcome: "rejected", reason: "rpc_refused" });
-    // A refused message never receipts as delivered afterwards.
-    expect(observe(lifecycle(MSG, "queued"))).toEqual([]);
-    expect(observe(lifecycle(MSG, "started"))).toEqual([]);
-    expect(observe(replay(MSG))).toEqual([]);
-    expect(live.closeStdinOn(SESSION, result([]))).toBe(false);
-    observe(result([]));
-    expect(live.closeStdinOn(SESSION, {})).toBe(true);
-  });
+  it.each(["cancelled", "discarded", "refused"])(
+    "receipts %s as live_input_refused before consumption",
+    async (state) => {
+      const { live, observe } = openSession(1_000);
+      const receipt = live.message(SESSION, { messageId: MSG, text: "x" });
+      const events = observe(lifecycle(MSG, state));
+      expect(events).toEqual([
+        expect.objectContaining({
+          type: "status",
+          payload: { code: LIVE_INPUT_REFUSED, message_id: MSG, state },
+        }),
+      ]);
+      expect(events.some((e) => e.type === "error")).toBe(false);
+      await expect(receipt).resolves.toEqual({ outcome: "rejected", reason: "rpc_refused" });
+      // A refused message never receipts as delivered afterwards.
+      expect(observe(lifecycle(MSG, "queued"))).toEqual([]);
+      expect(observe(lifecycle(MSG, "started"))).toEqual([]);
+      expect(observe(replay(MSG))).toEqual([]);
+      expect(live.closeStdinOn(SESSION, result([]))).toBe(false);
+      observe(result([]));
+      expect(live.closeStdinOn(SESSION, {})).toBe(true);
+    },
+  );
 
   it("passes parser events through untouched and returns null for an unrecognized frame when nothing correlates", () => {
     const { live } = openSession();
     const parsed: HarnessEvent[] = [
       { type: "message", session_id: SESSION, ts: new Date().toISOString(), text: "x" },
     ];
+    const original = structuredClone(parsed);
     expect(live.observe({ type: "assistant" }, parsed, SESSION)).toBe(parsed);
+    expect(parsed).toEqual(original);
     expect(live.observe({ type: "weird" }, null, SESSION)).toBeNull();
     expect(live.observe({ type: "weird" }, null, "unknown-session")).toBeNull();
   });
@@ -300,6 +298,8 @@ describe("Claude live input through the adapter and CLI run loop", () => {
       const end = vi.fn();
       const stdout = (frame: unknown) => ({ type: "stdout" as const, line: JSON.stringify(frame) });
       let openAfterResult: boolean | undefined;
+      let openBeforeDeadline: boolean | undefined;
+      let pendingBeforeDeadline: boolean | undefined;
       let openAfterDeadline: boolean | undefined;
       let unacknowledged: Promise<LiveMessageResult> | undefined;
       let started: Promise<LiveMessageResult> | undefined;
@@ -319,7 +319,11 @@ describe("Claude live input through the adapter and CLI run loop", () => {
               yield stdout(result([prompt.uuid]));
               // The loop is waiting for stdout again. No frame wakes it at the deadline.
               openAfterResult = end.mock.calls.length === 0;
-              vi.advanceTimersByTime(CLAUDE_LIVE_ACCEPT_DEADLINE_MS);
+              vi.advanceTimersByTime(1999);
+              openBeforeDeadline = end.mock.calls.length === 0;
+              pendingBeforeDeadline =
+                (await Promise.race([unacknowledged, Promise.resolve(null)])) === null;
+              vi.advanceTimersByTime(1);
               openAfterDeadline = end.mock.calls.length === 0;
               if (active) yield stdout(lifecycle("active", "cancelled"));
               // Only EOF allows a clean exit. This also checks the adapter before loop cleanup.
@@ -350,7 +354,10 @@ describe("Claude live input through the adapter and CLI run loop", () => {
             started = adapter.message!(SESSION, { messageId: "active", text: "Read the summary." });
         }
       }
+      expect(CLAUDE_LIVE_ACCEPT_DEADLINE_MS).toBe(2000);
       expect(openAfterResult).toBe(true);
+      expect(openBeforeDeadline).toBe(true);
+      expect(pendingBeforeDeadline).toBe(true);
       expect(openAfterDeadline).toBe(active);
       expect(await unacknowledged).toEqual({
         outcome: "delivery_unknown",
@@ -581,6 +588,7 @@ describe("claude live input: the current prompt's own result (#536)", () => {
         SESSION,
       )!;
       expect(out[0]).toBe(usage);
+      expect(out[0]).toEqual({ ...base, type: "usage", usage: { cost_usd: 0 } });
       expect(out.slice(1).map((e) => [e.payload?.["event_type"], e.text])).toEqual([
         ["status", "partial"],
         ["status", "entitlement: denied"],
@@ -613,7 +621,7 @@ describe("claude live input: the current prompt's own result (#536)", () => {
       });
       for (const uuids of [[PROMPT], [PROMPT, "previous-turn"], [], undefined]) {
         const { live } = openWithPrompt();
-        expect(live.observe(failing(uuids), events, SESSION)).toEqual(events);
+        expect(live.observe(failing(uuids), structuredClone(events), SESSION)).toEqual(events);
       }
 
       const withMessage = openWithPrompt();
@@ -621,17 +629,19 @@ describe("claude live input: the current prompt's own result (#536)", () => {
       withMessage.observe(lifecycle(MSG, "queued"));
       await receipt;
       // The result names the message, so it is receipted beside the kept error.
-      expect(withMessage.live.observe(failing([MSG]), events, SESSION)).toEqual([
+      expect(withMessage.live.observe(failing([MSG]), structuredClone(events), SESSION)).toEqual([
         ...events,
         expect.objectContaining({ payload: { code: LIVE_INPUT_DELIVERED, message_id: MSG } }),
       ]);
-      expect(withMessage.live.observe(failing([MSG, "previous-turn"]), events, SESSION)).toEqual(
-        events,
-      );
+      expect(
+        withMessage.live.observe(failing([MSG, "previous-turn"]), structuredClone(events), SESSION),
+      ).toEqual(events);
 
       const ended = openWithPrompt();
       ended.observe(result([PROMPT]));
-      expect(ended.live.observe(failing(["later-turn"]), events, SESSION)).toEqual(events);
+      expect(ended.live.observe(failing(["later-turn"]), structuredClone(events), SESSION)).toEqual(
+        events,
+      );
     });
 
     it("cannot decide ownership without the prompt's identity, so a session that has none keeps every result's events", () => {
@@ -639,8 +649,10 @@ describe("claude live input: the current prompt's own result (#536)", () => {
       const { io } = fakeIo();
       live.onIo(io, SESSION);
       const events: HarnessEvent[] = [{ ...base, type: "error", error: "result subtype: x" }];
-      expect(live.observe(earlierFailure, events, SESSION)).toEqual(events);
-      expect(live.observe(earlierFailure, events, "unknown-session")).toEqual(events);
+      expect(live.observe(earlierFailure, structuredClone(events), SESSION)).toEqual(events);
+      expect(live.observe(earlierFailure, structuredClone(events), "unknown-session")).toEqual(
+        events,
+      );
     });
   });
 });

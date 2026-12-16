@@ -3,14 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { getGlobalDispatcher, setGlobalDispatcher, type Dispatcher } from "undici";
 import { CredentialProfile, ImageCallRequest, ImageCallResult } from "@claudexor/schema";
-import {
-  CODEX_IMAGE_CAPABILITY,
-  buildImageRequest,
-  createCodexImageFacet,
-  parseImageResponse,
-  sniffImageMime,
-  validateImageInputs,
-} from "./images.js";
+import { createCodexImageFacet } from "./images.js";
 
 // Smallest real PNG header + IHDR prefix; enough for a magic-byte sniff.
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72]);
@@ -74,8 +67,9 @@ function setup(
   );
   const posts: Array<{ url: string; headers: Headers; body: string }> = [];
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
-    expect(init?.method).toBe("POST");
-    expect(onDispatch).toHaveBeenCalledTimes(1);
+    // A thrown assertion here can itself become a transport_unknown result.
+    expect.soft(init?.method).toBe("POST");
+    expect.soft(onDispatch).toHaveBeenCalledTimes(1);
     posts.push({
       url: String(url),
       headers: new Headers(init?.headers),
@@ -91,6 +85,7 @@ function setup(
   return {
     facet,
     fetcher,
+    readAuthFile,
     onDispatch,
     posts,
     context: {
@@ -102,165 +97,140 @@ function setup(
   };
 }
 
-describe("codex image wire", () => {
-  it("sniffs the three accepted formats and nothing else", () => {
-    expect(sniffImageMime(PNG)).toBe("image/png");
-    expect(sniffImageMime(JPEG)).toBe("image/jpeg");
-    expect(sniffImageMime(WEBP)).toBe("image/webp");
-    expect(sniffImageMime(Buffer.from("GIF89a"))).toBeNull();
-    expect(sniffImageMime(Buffer.alloc(0))).toBeNull();
-  });
-
-  it("serializes exactly the upstream generation request with only explicit options", () => {
-    expect(
-      buildImageRequest(
-        request({ options: { background: "opaque", quality: "medium", size: "1024x1536" } }),
-      ),
-    ).toEqual({
-      path: "images/generations",
-      operation: "generate",
-      body: {
+describe("codex image facet over the real adapter path", () => {
+  it.each([
+    { options: { quality: "medium" }, many: false },
+    { options: { background: "opaque", quality: "medium", size: "1024x1536" }, many: true },
+    { options: {}, many: false },
+    { options: { n: 2 }, many: false },
+  ] as const)(
+    "POSTs once to images/generations and keeps all items ($options)",
+    async ({ options, many }) => {
+      const f = setup(() => {
+        const response = Response.json(
+          upstreamResponse(
+            many
+              ? [
+                  { b64_json: PNG.toString("base64"), generation_id: "gen-first" },
+                  { b64_json: JPEG.toString("base64"), generation_id: "gen-second" },
+                  { b64_json: WEBP.toString("base64") },
+                ]
+              : undefined,
+          ),
+        );
+        response.headers.set("x-codex-imagegen-request-id", "req-imagegen-123");
+        response.headers.set("x-request-id", "req-outer-456");
+        return response;
+      });
+      const result = ImageCallResult.parse(
+        await f.facet.invoke(request({ options: { ...options } }), f.context),
+      );
+      expect(f.fetcher).toHaveBeenCalledTimes(1);
+      expect(f.posts[0]!.url).toBe("https://chatgpt.com/backend-api/codex/images/generations");
+      expect(f.posts[0]!.headers.get("authorization")).toMatch(/^Bearer fixture\./);
+      expect(f.posts[0]!.headers.get("chatgpt-account-id")).toBe("account-one");
+      expect(f.posts[0]!.headers.get("x-codex-image-turn-id")).toBe("turn-fixture");
+      // The image request is not compressed; only the inference body is.
+      expect(f.posts[0]!.headers.has("content-encoding")).toBe(false);
+      expect(f.posts[0]!.headers.get("content-length")).toBe(
+        String(Buffer.byteLength(f.posts[0]!.body)),
+      );
+      expect(JSON.parse(f.posts[0]!.body)).toEqual({
         prompt: "a red fox in a field",
         model: "gpt-image-1.5",
+        ...options,
+      });
+      expect(result).toMatchObject({
+        outcome: "completed",
+        operation: "generate",
+        requestedModel: "gpt-image-1.5",
+        route: { source: "codex", credentialProfileId: "work", model: null },
+        providerRequestId: "req-imagegen-123",
+        problem: null,
+        usage: { input_tokens: 1474, output_tokens: 1372 },
+        cost: { knowledge: "unknown", cashUsd: null, source: "codex.images" },
+      });
+      expect(result.route.accountFingerprint).toEqual(expect.any(String));
+      expect(result.appliedOptions).toEqual({
         background: "opaque",
         quality: "medium",
         size: "1024x1536",
-      },
-    });
-    // No engine defaults: an empty options object sends no size/quality/background/n.
-    expect(buildImageRequest(request()).body).toEqual({
-      prompt: "a red fox in a field",
-      model: "gpt-image-1.5",
-    });
-    // n is an optional upstream field; one POST still means one dispatch.
-    expect(buildImageRequest(request({ options: { n: 2 } })).body).toMatchObject({ n: 2 });
-  });
+      });
+      const entries = many
+        ? ([
+            [PNG, "image/png", "gen-first"],
+            [JPEG, "image/jpeg", "gen-second"],
+            [WEBP, "image/webp", null],
+          ] as const)
+        : ([[PNG, "image/png", null]] as const);
+      expect(result.images).toEqual(
+        entries.map(([bytes, mime, generationId]) => ({
+          mime,
+          generationId,
+          sizeBytes: bytes.length,
+          dataBase64: bytes.toString("base64"),
+          sha256: sha(bytes),
+        })),
+      );
+    },
+  );
 
-  it("serializes the upstream edit request with caller bytes verbatim as data URLs", () => {
-    const first = input();
-    const second = input(JPEG, "image/jpeg");
-    const built = buildImageRequest(request({ prompt: "add a red hat", images: [first, second] }));
-    expect(built).toEqual({
-      path: "images/edits",
-      operation: "edit",
-      body: {
-        images: [
-          { image_url: `data:image/png;base64,${first.dataBase64}` },
-          { image_url: `data:image/jpeg;base64,${second.dataBase64}` },
-        ],
+  it.each([1, 2])(
+    "sends exact data URLs in order for an edit (reference count %i)",
+    async (count) => {
+      const images = [input(), input(JPEG, "image/jpeg")].slice(0, count);
+      const f = setup(() => Response.json(upstreamResponse()));
+      const result = await f.facet.invoke(request({ prompt: "add a red hat", images }), f.context);
+      expect(f.fetcher).toHaveBeenCalledOnce();
+      expect(f.posts[0]!.url).toBe("https://chatgpt.com/backend-api/codex/images/edits");
+      expect(JSON.parse(f.posts[0]!.body)).toEqual({
         prompt: "add a red hat",
         model: "gpt-image-1.5",
-      },
-    });
-  });
+        images: [
+          { image_url: `data:image/png;base64,${PNG.toString("base64")}` },
+          { image_url: `data:image/jpeg;base64,${JPEG.toString("base64")}` },
+        ].slice(0, count),
+      });
+      expect(result.operation).toBe("edit");
+      expect(result.outcome).toBe("completed");
+    },
+  );
 
-  it("refuses bad base64, mime/magic disagreement, digest mismatch and too many references before dispatch", () => {
-    const bad = (images: unknown[]) => () =>
-      validateImageInputs(request({ images: images as ImageCallRequest["images"] }));
-    expect(bad([{ ...input(), dataBase64: "@@@@" }])).toThrow(/not valid base64/);
-    expect(bad([{ ...input(), mime: "image/jpeg" }])).toThrow(/do not match its declared MIME/);
-    expect(bad([{ ...input(), sha256: sha(JPEG) }])).toThrow(/declared digest/);
-    const six = Array.from({ length: CODEX_IMAGE_CAPABILITY.maxInputImages + 1 }, () => input());
-    expect(bad(six)).toThrow(/at most 5 edit reference images/);
-    expect(() => validateImageInputs(request({ images: [input()] }))).not.toThrow();
-  });
-
-  it("retains every returned item with sniffed mime, digest and generation ids", () => {
-    const parsed = parseImageResponse(
-      upstreamResponse([
-        { b64_json: PNG.toString("base64"), generation_id: "gen-first" },
-        { b64_json: JPEG.toString("base64"), generation_id: "gen-second" },
-        { b64_json: WEBP.toString("base64") },
-      ]),
-    );
-    expect(parsed.images.map((image) => [image.mime, image.generationId, image.sizeBytes])).toEqual(
-      [
-        ["image/png", "gen-first", PNG.length],
-        ["image/jpeg", "gen-second", JPEG.length],
-        ["image/webp", null, WEBP.length],
-      ],
-    );
-    expect(parsed.images[0]!.sha256).toBe(sha(PNG));
-    expect(parsed.appliedOptions).toEqual({
-      background: "opaque",
-      quality: "medium",
-      size: "1024x1536",
-    });
-    expect(parsed.usage).toMatchObject({ input_tokens: 1474, output_tokens: 1372 });
-    expect(() => parseImageResponse({ created: 1 })).toThrow(/no image data array/);
-    expect(parseImageResponse(upstreamResponse([{ b64_json: "R0lGODlh" }]))).toMatchObject({
-      images: [],
-      problem: { code: "response_rejected", context: { rejectedIndexes: [0] } },
-    });
-  });
-});
-
-describe("codex image facet over the real adapter path", () => {
-  it("POSTs once to images/generations with the model headers and completes with all items", async () => {
-    const f = setup(() => {
-      const response = Response.json(upstreamResponse());
-      response.headers.set("x-codex-imagegen-request-id", "req-imagegen-123");
-      response.headers.set("x-request-id", "req-outer-456");
-      return response;
-    });
-    const result = ImageCallResult.parse(
-      await f.facet.invoke(request({ options: { quality: "medium" } }), f.context),
-    );
-    expect(f.fetcher).toHaveBeenCalledTimes(1);
-    expect(f.posts[0]!.url).toBe("https://chatgpt.com/backend-api/codex/images/generations");
-    expect(f.posts[0]!.headers.get("authorization")).toMatch(/^Bearer fixture\./);
-    expect(f.posts[0]!.headers.get("chatgpt-account-id")).toBe("account-one");
-    expect(f.posts[0]!.headers.get("x-codex-image-turn-id")).toBe("turn-fixture");
-    // The image request is not compressed; only the inference body is.
-    expect(f.posts[0]!.headers.has("content-encoding")).toBe(false);
-    expect(f.posts[0]!.headers.get("content-length")).toBe(
-      String(Buffer.byteLength(f.posts[0]!.body)),
-    );
-    expect(JSON.parse(f.posts[0]!.body)).toEqual({
-      prompt: "a red fox in a field",
-      model: "gpt-image-1.5",
-      quality: "medium",
-    });
-    expect(result).toMatchObject({
-      outcome: "completed",
-      operation: "generate",
-      requestedModel: "gpt-image-1.5",
-      route: { source: "codex", credentialProfileId: "work", model: null },
-      providerRequestId: "req-imagegen-123",
-      problem: null,
-      usage: { input_tokens: 1474, output_tokens: 1372 },
-      cost: { knowledge: "unknown", cashUsd: null, source: "codex.images" },
-    });
-    expect(result.route.accountFingerprint).toEqual(expect.any(String));
-    expect(result.images).toHaveLength(1);
-    expect(result.images[0]!.dataBase64).toBe(PNG.toString("base64"));
-  });
-
-  it("maps an edit to images/edits with the caller's exact base64", async () => {
-    const reference = input();
-    const f = setup(() => Response.json(upstreamResponse()));
-    const result = await f.facet.invoke(
-      request({ prompt: "add a red hat", images: [reference] }),
-      f.context,
-    );
-    expect(f.posts[0]!.url).toBe("https://chatgpt.com/backend-api/codex/images/edits");
-    expect(JSON.parse(f.posts[0]!.body).images).toEqual([
-      { image_url: `data:image/png;base64,${reference.dataBase64}` },
-    ]);
-    expect(result.operation).toBe("edit");
-    expect(result.outcome).toBe("completed");
-  });
-
-  it("refuses invalid references before auth or dispatch", async () => {
-    const f = setup(() => Response.json(upstreamResponse()));
-    const result = await f.facet.invoke(
-      request({ images: [{ ...input(), sha256: sha(JPEG) }] }),
-      f.context,
-    );
-    expect(result).toMatchObject({ outcome: "failed", problem: { code: "invalid_request" } });
-    expect(f.onDispatch).not.toHaveBeenCalled();
-    expect(f.fetcher).not.toHaveBeenCalled();
-  });
+  it.each([
+    {
+      images: [{ ...input(), dataBase64: "@@@@" }],
+      code: "invalid_request",
+      reason: "not valid base64",
+    },
+    {
+      images: [input(PNG, "image/jpeg")],
+      code: "invalid_request",
+      reason: "do not match its declared MIME",
+    },
+    {
+      images: [{ ...input(), sha256: sha(JPEG) }],
+      code: "invalid_request",
+      reason: "declared digest",
+    },
+    {
+      images: Array.from({ length: 6 }, () => input()),
+      code: "unsupported_parameter",
+      reason: "at most 5 edit reference images",
+    },
+  ])(
+    "refuses invalid references before auth or dispatch ($reason)",
+    async ({ images, code, reason }) => {
+      const f = setup(() => Response.json(upstreamResponse()));
+      const result = await f.facet.invoke(request({ images }), f.context);
+      expect(result).toMatchObject({
+        outcome: "failed",
+        problem: { code, message: expect.stringContaining(reason) },
+      });
+      expect(f.readAuthFile).not.toHaveBeenCalled();
+      expect(f.onDispatch).not.toHaveBeenCalled();
+      expect(f.fetcher).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps a completed empty or unusable response as provider finality with response_rejected", async () => {
     const empty = setup(() => Response.json(upstreamResponse([])));
@@ -271,13 +241,23 @@ describe("codex image facet over the real adapter path", () => {
       usage: { input_tokens: 1474 },
       problem: { code: "response_rejected" },
     });
-    const garbage = setup(() => Response.json(upstreamResponse([{ b64_json: "R0lGODlh" }])));
-    const bad = await garbage.facet.invoke(request(), garbage.context);
-    expect(bad).toMatchObject({
+    for (const b64_json of ["R0lGODlh", ""]) {
+      const garbage = setup(() => Response.json(upstreamResponse([{ b64_json }])));
+      expect(await garbage.facet.invoke(request(), garbage.context)).toMatchObject({
+        outcome: "completed",
+        images: [],
+        usage: { input_tokens: 1474 },
+        problem: { code: "response_rejected", context: { index: 0, rejectedIndexes: [0] } },
+      });
+    }
+    const missing = setup(() => Response.json({ created: 1 }));
+    expect(await missing.facet.invoke(request(), missing.context)).toMatchObject({
       outcome: "completed",
       images: [],
-      usage: { input_tokens: 1474 },
-      problem: { code: "response_rejected", context: { index: 0 } },
+      problem: {
+        code: "response_rejected",
+        message: expect.stringContaining("no image data array"),
+      },
     });
   });
 
@@ -293,7 +273,24 @@ describe("codex image facet over the real adapter path", () => {
       response.headers.set("x-image-gen-primary-reset-at", "1900003600");
       return response;
     });
-    const result = await f.facet.invoke(request(), f.context);
+    const onQuota = vi.fn();
+    const result = await f.facet.invoke(request(), { ...f.context, onQuota });
+    expect(onQuota.mock.calls).toMatchObject([
+      [
+        {
+          subject: { subject_id: "work" },
+          source: "codex_image_response",
+          constraints: [
+            {
+              id: "image_gen:primary",
+              applies_to_request_kinds: ["image"],
+              resets_at: "2030-03-17T18:46:40.000Z",
+              cooldown_until: "2030-03-17T18:46:40.000Z",
+            },
+          ],
+        },
+      ],
+    ]);
     expect(result).toMatchObject({
       outcome: "failed",
       images: [],
@@ -340,6 +337,7 @@ describe("codex image facet over the real adapter path", () => {
       outcome: "failed",
       problem: { code: "auth_required" },
     });
+    expect(unauthorized.fetcher).toHaveBeenCalledOnce();
     const failing = setup(() => new Response("upstream", { status: 503 }));
     expect(await failing.facet.invoke(request(), failing.context)).toMatchObject({
       outcome: "failed",
@@ -369,21 +367,34 @@ describe("codex image facet over the real adapter path", () => {
   );
 
   it("reports a torn 200 body as unknown, not completed and not free", async () => {
-    const f = setup(() => {
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode('{"created":1,"data":[{"b64_json":"'));
-          controller.error(new Error("socket reset"));
-        },
-      });
-      return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
-    });
+    let reads = 0;
+    const f = setup(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                if (++reads === 1)
+                  controller.enqueue(
+                    new TextEncoder().encode('{"created":1,"data":[{"b64_json":"'),
+                  );
+                else controller.error(new Error("socket reset"));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
     const result = await f.facet.invoke(request(), f.context);
+    expect(f.posts).toHaveLength(1);
+    expect(reads).toBe(2);
+    expect(f.fetcher.mock.calls[0]?.[1]?.method).toBe("POST");
     expect(result).toMatchObject({
       outcome: "unknown",
       images: [],
       cost: { knowledge: "unknown" },
-      problem: { code: "transport_unknown" },
+      problem: { code: "transport_unknown", context: { stage: "read" } },
     });
   });
 
@@ -411,10 +422,17 @@ describe("codex image facet over the real adapter path", () => {
       setGlobalDispatcher(original);
     }
   }
-  const dispatchOnce = (init: RequestInit | undefined) =>
+  const dispatchOnce = (init: RequestInit | undefined, callbacks?: string[]) =>
     (init!.dispatcher as unknown as Dispatcher).dispatch(
       { origin: "http://localhost", path: "/", method: "POST" },
-      { onConnect() {}, onError() {} },
+      {
+        onConnect() {
+          callbacks?.push("connect");
+        },
+        onError() {
+          callbacks?.push("error");
+        },
+      },
     );
 
   it("leaves the image request's timeouts to the dispatcher", async () => {
@@ -455,6 +473,7 @@ describe("codex image facet over the real adapter path", () => {
       { outcome: "unknown", problem: { code: "transport_unknown" } },
     ],
   ] as const)("reads a dispatcher error %s", async (_when, started, expected) => {
+    const callbacks: string[] = [];
     const result = await withDispatcher(
       (_options, handler) => {
         if (started) handler.onConnect?.(() => {});
@@ -462,12 +481,14 @@ describe("codex image facet over the real adapter path", () => {
       },
       async () => {
         const f = setup((_url, init) => {
-          dispatchOnce(init);
+          dispatchOnce(init, callbacks);
           throw new TypeError("fetch failed");
         });
         return f.facet.invoke(request(), f.context);
       },
     );
+    expect(callbacks).toEqual(started ? ["connect", "error"] : ["error"]);
+    expect(result.problem?.context.requestDelivery).toMatchObject({ dispatches: 1 });
     expect(result).toMatchObject(expected);
   });
 
@@ -507,16 +528,20 @@ describe("bounded image transport and operation identity", () => {
     expect(f.fetcher).toHaveBeenCalledOnce();
     expect(f.posts[0]!.headers.get("x-codex-image-turn-id")).toBe(f.context.imageTurnId);
   });
-  it("rejects oversized input and bad turn identity before auth or dispatch", async () => {
+  it("rejects oversized input before auth and bad turn headers before dispatch", async () => {
     const bytes = Buffer.alloc(32 * 1024 * 1024 + 1);
     PNG.copy(bytes);
     const f = setup(() => Response.json(upstreamResponse()));
     expect(
-      (await f.facet.invoke(request({ images: [input(bytes)] }), f.context)).problem?.code,
-    ).toBe("invalid_request");
+      (await f.facet.invoke(request({ images: [input(bytes)] }), f.context)).problem,
+    ).toMatchObject({
+      code: "invalid_request",
+      context: { parameter: "images[0].dataBase64" },
+    });
+    expect(f.readAuthFile).not.toHaveBeenCalled();
     expect(
-      (await f.facet.invoke(request(), { ...f.context, imageTurnId: "bad\nheader" })).problem?.code,
-    ).toBe("invalid_request");
+      (await f.facet.invoke(request(), { ...f.context, imageTurnId: "bad\nheader" })).problem,
+    ).toMatchObject({ code: "invalid_request", message: "Invalid image turn identity." });
     expect(f.fetcher).not.toHaveBeenCalled();
     expect(f.onDispatch).not.toHaveBeenCalled();
   });
@@ -534,23 +559,34 @@ describe("bounded image transport and operation identity", () => {
     const result = await f.facet.invoke(request(), f.context);
     expect(result.route.model).toBe("provider-observed-image");
     expect(result.requestedModel).toBe("gpt-image-1.5");
-    expect(result.images).toHaveLength(2);
+    expect(result.images.map((image) => image.dataBase64)).toEqual([
+      PNG.toString("base64"),
+      JPEG.toString("base64"),
+    ]);
     expect(result.problem?.context.rejectedIndexes).toEqual([1]);
     expect(result.usage.output_tokens).toBe(1372);
   });
   it("keeps HTTP refusal authoritative when its bounded body is oversized", async () => {
-    const f = setup(
-      () => new Response("x".repeat(65537), { status: 429, headers: { "retry-after": "12" } }),
-    );
+    // Valid JSON beyond the error-body limit. Reading it would turn the 429 into overload.
+    const body = JSON.stringify({ error: { code: "server_is_overloaded" } }).padEnd(65537, " ");
+    const f = setup(() => new Response(body, { status: 429, headers: { "retry-after": "12" } }));
     const onQuota = vi.fn();
     const result = await f.facet.invoke(request(), { ...f.context, onQuota });
     expect(result.problem?.code).toBe("image_generation_limit_reached");
-    expect(onQuota).toHaveBeenCalledWith(
-      expect.objectContaining({
-        source: "codex_image_response",
-        constraints: [expect.objectContaining({ applies_to_request_kinds: ["image"] })],
-      }),
-    );
+    expect(onQuota.mock.calls).toMatchObject([
+      [
+        {
+          source: "codex_image_response",
+          constraints: [
+            {
+              applies_to_request_kinds: ["image"],
+              resets_at: null,
+              cooldown_until: "2030-03-17T17:46:52.000Z",
+            },
+          ],
+        },
+      ],
+    ]);
     expect(f.fetcher).toHaveBeenCalledOnce();
   });
 });

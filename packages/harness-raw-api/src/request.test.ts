@@ -17,13 +17,7 @@ import {
 } from "@claudexor/schema";
 import { withDispatchModelCatalog, type HarnessAdapter } from "@claudexor/core";
 import { createRawApiAdapter } from "./index.js";
-import {
-  RAW_API_DEFAULT_OUTPUT_ALLOWANCE_TOKENS,
-  RAW_API_IMAGE_TOKEN_ESTIMATE,
-  estimateFramingTokens,
-  estimateMessageTokens,
-  rawApiMessages,
-} from "./request.js";
+import { estimateFramingTokens, estimateMessageTokens, rawApiMessages } from "./request.js";
 
 const ORIGINAL_ENV = { ...process.env };
 const ROUTER = {
@@ -80,10 +74,11 @@ function fakeRouter(catalog: unknown, content = "done", finishReason = "stop") {
   };
 }
 
+const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
 function image(): HarnessRunSpec["attachments"][number] {
   const dir = mkdtempSync(join(tmpdir(), "claudexor-raw-image-"));
   dirs.push(dir);
-  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+  const bytes = png;
   const path = join(dir, "shot.png");
   writeFileSync(path, bytes);
   return {
@@ -164,12 +159,6 @@ describe("declared routing variants (#145)", () => {
     const generic = await createRawApiAdapter().discover();
     expect(generic.capabilities.model_routing_variants).toBeUndefined();
   });
-
-  it("sends a routing-variant id byte-identical", async () => {
-    const router = fakeRouter({ data: [{ id: "vendor/a" }] });
-    await collect(createRawApiAdapter(ROUTER).run(spec({ model_hint: "vendor/a:nitro" })));
-    expect(router.posts[0]?.model).toBe("vendor/a:nitro");
-  });
 });
 
 describe("raw request capacity (#147)", () => {
@@ -185,7 +174,12 @@ describe("raw request capacity (#147)", () => {
   }
 
   it("takes the window and completion limit from the requested model's row of the gate's read", async () => {
-    const router = fakeRouter({ data: [row] });
+    const router = fakeRouter({
+      data: [
+        { id: "vendor/other", context_length: 8192, top_provider: { max_completion_tokens: 1024 } },
+        row,
+      ],
+    });
     const adapter = createRawApiAdapter(ROUTER);
     const run = spec({ intent: "implement", model_hint: "vendor/small", instructions: "be terse" });
     const rows = await gateRows(adapter);
@@ -216,7 +210,7 @@ describe("raw request capacity (#147)", () => {
     expect(adapter.rawRequestCapacity!(spec({ intent: "implement" }), rows)).toMatchObject({
       model: "vendor/default",
       contextWindow: 8192,
-      outputAllowance: Math.min(RAW_API_DEFAULT_OUTPUT_ALLOWANCE_TOKENS, 4096),
+      outputAllowance: 4096,
       outputAllowanceSource: "default",
     });
   });
@@ -230,16 +224,22 @@ describe("raw request capacity (#147)", () => {
         adapter.rawRequestCapacity!(spec({ intent: "implement", model_hint: model }), rows),
       ).toMatchObject({
         contextWindow: null,
-        outputAllowance: RAW_API_DEFAULT_OUTPUT_ALLOWANCE_TOKENS,
+        outputAllowance: 16_384,
+        outputAllowanceSource: "default",
       });
     // A failed gate read hands no rows.
-    fakeRouter(new Response("down", { status: 503 }));
+    const down = fakeRouter(new Response("down", { status: 503 }));
     expect(
       adapter.rawRequestCapacity!(
         spec({ intent: "implement", model_hint: "vendor/small" }),
         await gateRows(adapter),
       ),
-    ).toMatchObject({ contextWindow: null, outputAllowanceSource: "default" });
+    ).toMatchObject({
+      contextWindow: null,
+      outputAllowance: 16_384,
+      outputAllowanceSource: "default",
+    });
+    expect(down.gets()).toHaveLength(1);
   });
 
   it("caps a declared completion limit that equals the window at half of it", async () => {
@@ -269,12 +269,25 @@ describe("raw request capacity (#147)", () => {
       instructions: "i".repeat(400),
       attachments: [image()],
     });
-    expect(estimateFramingTokens(rich) - estimateFramingTokens(bare)).toBe(
-      100 + RAW_API_IMAGE_TOKEN_ESTIMATE,
-    );
+    // The documented estimate is 1 token per 4 characters and 1,600 per image.
+    const base = estimateFramingTokens(bare);
+    expect(base).toBeGreaterThan(1);
+    expect(estimateFramingTokens({ ...bare, prompt: "x".repeat(401) }) - base).toBe(100);
+    expect(estimateFramingTokens({ ...bare, instructions: rich.instructions }) - base).toBe(100);
+    expect(estimateFramingTokens({ ...bare, attachments: rich.attachments }) - base).toBe(1_600);
+    expect(estimateFramingTokens(rich) - base).toBe(1_700);
     const withPacket = { ...rich, raw_context_packet: packet(budget()) };
     const packetTokens = Math.ceil(JSON.stringify(withPacket.raw_context_packet).length / 4);
-    expect(estimateMessageTokens(rawApiMessages(withPacket))).toBeLessThanOrEqual(
+    const messages = rawApiMessages(withPacket);
+    expect(messages[0]).toEqual({ role: "system", content: "i".repeat(400) });
+    const [user] = messages[1]!.content as Array<{ text: string }>;
+    const wire = user!.text;
+    const packetText = JSON.stringify(withPacket.raw_context_packet);
+    expect(wire.startsWith("x\n")).toBe(true);
+    expect(wire.endsWith(packetText)).toBe(true);
+    expect(base).toBe(Math.ceil((wire.length - packetText.length) / 4));
+    expect(estimateMessageTokens(messages)).toBe(100 + Math.ceil(wire.length / 4) + 1_600);
+    expect(estimateMessageTokens(messages)).toBeLessThanOrEqual(
       estimateFramingTokens(rich) + packetTokens,
     );
   });
@@ -305,48 +318,51 @@ describe("raw request pre-POST checks and disclosures", () => {
 
   it("discloses how the packet was sized, then sends", async () => {
     const router = fakeRouter({ data: [] }, JSON.stringify({ patch: "x" }));
-    const events = await collect(
-      createRawApiAdapter(ROUTER).run(
+    const send = async (details: NonNullable<RawContextPacket["budget"]>) => {
+      const before = router.fetchMock.mock.calls.length;
+      const events: HarnessEvent[] = [];
+      for await (const event of createRawApiAdapter(ROUTER).run(
         spec({
           intent: "implement",
           model_hint: "vendor/small",
-          raw_context_packet: packet(budget()),
+          raw_context_packet: packet(details),
         }),
-      ),
-    );
-    const sized = events.find((event) => event.type === "status");
-    const status = sized?.text ?? "";
+      )) {
+        if (event.type === "status") {
+          expect(router.fetchMock).toHaveBeenCalledTimes(before);
+          events.push(event);
+        }
+      }
+      expect(events).toHaveLength(1);
+      expect(router.fetchMock.mock.calls.slice(before).map(([, init]) => init?.method)).toEqual([
+        "POST",
+      ]);
+      expect(router.posts).toHaveLength(before + 1);
+      const sized = events[0]!;
+      const tokens = Math.ceil(router.posts[before]!.messages[0].content.length / 4);
+      expect(sized.raw_context).toEqual({
+        model: "vendor/small",
+        estimated_request_tokens: tokens,
+        budget: details,
+      });
+      expect(HarnessEvent.parse(sized).raw_context).toEqual(sized.raw_context);
+      expect(sized.text).toContain(`estimated at ${tokens} tokens`);
+      return sized.text;
+    };
+    const status = await send(budget());
     expect(status).toMatch(
       /^raw context sized for "vendor\/small": request estimated at \d+ tokens \(chars\/4\) with 1000 reserved for the answer, within its 100000-token context window; 2 optional file\(s\) omitted for the budget are listed in the packet omissions; mandatory files included complete: a\.txt$/,
     );
-    // The same facts ride the event typed (#147): no consumer reads the sentence.
-    const estimated = Number(/estimated at (\d+) tokens/.exec(status)?.[1]);
-    expect(sized?.raw_context).toEqual({
-      model: "vendor/small",
-      estimated_request_tokens: estimated,
-      budget: budget(),
-    });
-    expect(HarnessEvent.parse(sized).raw_context).toEqual(sized?.raw_context);
-    expect(router.posts).toHaveLength(1);
-
-    const unknown = await collect(
-      createRawApiAdapter(ROUTER).run(
-        spec({
-          intent: "implement",
-          model_hint: "vendor/small",
-          raw_context_packet: packet(
-            budget({
-              basis: "assumed_ceiling",
-              context_window: null,
-              selection_limit_tokens: 200_000,
-              omitted_for_budget: 0,
-              mandatory_paths: [],
-            }),
-          ),
-        }),
-      ),
+    const unknown = await send(
+      budget({
+        basis: "assumed_ceiling",
+        context_window: null,
+        selection_limit_tokens: 200_000,
+        omitted_for_budget: 0,
+        mandatory_paths: [],
+      }),
     );
-    expect(unknown.find((event) => event.type === "status")?.text).toMatch(
+    expect(unknown).toMatch(
       /^raw context: no context window is known for "vendor\/small", so optional file contents were selected under an assumed 200000-token ceiling that is not a model fact; request estimated at \d+ tokens \(chars\/4\)$/,
     );
   });
@@ -370,54 +386,63 @@ describe("image attachments and catalog modalities (#146)", () => {
   const disclosure = (events: HarnessEvent[]) =>
     events.filter((event) => event.type === "status").map((event) => event.text);
 
-  it("sends the image and discloses once when the catalog lists modalities without image", async () => {
-    const router = fakeRouter({
-      data: [{ id: "vendor/text", architecture: { input_modalities: ["text"] } }],
-    });
-    const events = await collect(
-      createRawApiAdapter(ROUTER).run(spec({ model_hint: "vendor/text", attachments: [image()] })),
-    );
-    expect(disclosure(events)).toEqual([
-      'the model catalog does not list image input for "vendor/text" (input modalities: text); the image is sent unchanged and the provider decides',
-    ]);
-    const parts = router.posts[0]?.messages[0].content as Array<{ type: string }>;
-    expect(parts.map((part) => part.type)).toEqual(["text", "image_url"]);
-    expect(events.some((event) => event.type === "error")).toBe(false);
-  });
-
-  it("says nothing when image is listed, when modalities are unknown, or when the catalog is unread", async () => {
-    for (const catalog of [
+  const imagePart = {
+    type: "image_url",
+    image_url: { url: `data:image/png;base64,${png.toString("base64")}` },
+  };
+  const warning = (model: string) =>
+    `the model catalog does not list image input for "${model}" (input modalities: text); the image is sent unchanged and the provider decides`;
+  it.each([
+    [
+      "text only",
+      "vendor/text",
+      { data: [{ id: "vendor/text", architecture: { input_modalities: ["text"] } }] },
+      [warning("vendor/text")],
+    ],
+    [
+      "image listed",
+      "vendor/m",
       { data: [{ id: "vendor/m", architecture: { input_modalities: ["text", "image"] } }] },
-      { data: [{ id: "vendor/m" }] },
-      new Response("down", { status: 500 }),
-    ]) {
+      [],
+    ],
+    ["unknown", "vendor/m", { data: [{ id: "vendor/m" }] }, []],
+    ["unread", "vendor/m", new Response("down", { status: 500 }), []],
+  ] as const)(
+    "sends the same image and reports only a known mismatch (%s)",
+    async (_, model_hint, catalog, expected) => {
       const router = fakeRouter(catalog);
       const events = await collect(
-        createRawApiAdapter(ROUTER).run(spec({ model_hint: "vendor/m", attachments: [image()] })),
+        createRawApiAdapter(ROUTER).run(spec({ model_hint, attachments: [image()] })),
       );
-      expect(disclosure(events)).toEqual([]);
+      expect(disclosure(events)).toEqual(expected);
+      expect(router.fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "POST"]);
       expect(router.posts).toHaveLength(1);
-    }
-  });
+      expect(router.posts[0]?.messages[0].content).toEqual([
+        { type: "text", text: "describe it" },
+        imagePart,
+      ]);
+      expect(events.some((event) => event.type === "error")).toBe(false);
+    },
+  );
 
   it("judges the adapter default model and a routing variant by their own listed rows", async () => {
-    fakeRouter({
+    const router = fakeRouter({
       data: [
         { id: "vendor/default", architecture: { input_modalities: ["text"] } },
         { id: "vendor/vision", architecture: { input_modalities: ["image", "text"] } },
       ],
     });
     const adapter = createRawApiAdapter(ROUTER);
-    expect(disclosure(await collect(adapter.run(spec({ attachments: [image()] }))))).toHaveLength(
-      1,
-    );
-    expect(
-      disclosure(
-        await collect(
-          adapter.run(spec({ model_hint: "vendor/vision:nitro", attachments: [image()] })),
-        ),
-      ),
-    ).toEqual([]);
+    for (const [model_hint, expected] of [
+      [null, [warning("vendor/default")]],
+      ["vendor/vision:nitro", []],
+      ["vendor/default:nitro", [warning("vendor/default:nitro")]],
+    ] as const) {
+      const before = router.posts.length;
+      const events = await collect(adapter.run(spec({ model_hint, attachments: [image()] })));
+      expect(disclosure(events)).toEqual(expected);
+      expect(router.posts.slice(before)).toMatchObject([{ model: model_hint ?? "vendor/default" }]);
+    }
   });
 
   it("reuses the dispatch gate's read for the disclosure and never reads the catalog again", async () => {
@@ -436,9 +461,9 @@ describe("image attachments and catalog modalities (#146)", () => {
     const listed = await collect(
       adapter.run(withDispatchModelCatalog(run, { status: "listed", models: [textOnly] })),
     );
-    expect(disclosure(listed)).toEqual([
-      'the model catalog does not list image input for "vendor/text" (input modalities: text); the image is sent unchanged and the provider decides',
-    ]);
+    expect(disclosure(listed)).toEqual([warning("vendor/text")]);
+    expect(router.posts).toHaveLength(1);
+    expect(router.posts[0]?.messages[0].content[1]).toEqual(imagePart);
     // A failed gate read stays unknown: nothing is said and the image is still sent.
     const failure = { cause: "http_status" as const, httpStatus: 503, detail: "down" };
     const unread = await collect(
@@ -447,15 +472,23 @@ describe("image attachments and catalog modalities (#146)", () => {
     expect(disclosure(unread)).toEqual([]);
     expect(router.gets()).toHaveLength(0);
     expect(router.posts).toHaveLength(2);
+    expect(router.posts[1]?.messages[0].content[1]).toEqual(imagePart);
   });
 
-  it("does not read the catalog for a request without an image", async () => {
-    const router = fakeRouter({
-      data: [{ id: "vendor/text", architecture: { input_modalities: ["text"] } }],
-    });
-    await collect(createRawApiAdapter(ROUTER).run(spec({ model_hint: "vendor/text" })));
-    expect(router.gets()).toHaveLength(0);
-  });
+  it.each(["vendor/text", "vendor/a:nitro"])(
+    "sends %s unchanged without reading the catalog when no image is attached",
+    async (model) => {
+      const router = fakeRouter({
+        data: [
+          { id: "vendor/text", architecture: { input_modalities: ["text"] } },
+          { id: "vendor/a" },
+        ],
+      });
+      await collect(createRawApiAdapter(ROUTER).run(spec({ model_hint: model })));
+      expect(router.fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
+      expect(router.posts).toMatchObject([{ model }]);
+    },
+  );
 });
 
 describe("a request whose model changed after its packet was sized", () => {
@@ -510,49 +543,53 @@ describe("native media on the OpenRouter wire", () => {
   const userParts = (post: Record<string, any> | undefined) =>
     post?.messages.at(-1).content as Array<Record<string, any>>;
 
-  it("sends an MP4 as a video_url data URL carrying the exact bytes, with sound untouched", async () => {
-    const router = fakeRouter({
-      data: [
+  it.each([
+    ["clip.mp4", "video/mp4", "video/mp4", true],
+    ["cut.mov", "video/quicktime", "video/mov", null],
+  ] as const)(
+    "sends %s from %s as %s with the original bytes",
+    async (name, mime, wire, listed) => {
+      const router = fakeRouter({
+        data: listed
+          ? [
+              {
+                id: "google/gemini",
+                architecture: { input_modalities: ["text", "image", "video", "audio", "file"] },
+              },
+            ]
+          : [],
+      });
+      const clip = media(name, mime, MP4);
+      const events = await collect(
+        createRawApiAdapter(MEDIA_ROUTER).run(
+          spec({ model_hint: "google/gemini", attachments: [clip] }),
+        ),
+      );
+      expect(events.filter((event) => event.type === "error")).toEqual([]);
+      expect(router.posts).toHaveLength(1);
+      const parts = userParts(router.posts[0]);
+      expect(parts.map((part) => part.type)).toEqual(["text", "video_url"]);
+      expect(parts[1]!.video_url.url).toBe(`data:${wire};base64,${MP4.toString("base64")}`);
+      // No PDF, no plugin: a video request names only model and messages.
+      expect(Object.keys(router.posts[0]!).sort()).toEqual(["messages", "model"]);
+      const status = statuses(events).find((event) => event.payload?.["native_media_prepared"]);
+      expect(status?.text).toContain(`${name} (${mime}, 15 bytes, video)`);
+      expect(status?.text).toContain("prepared for this request before sending");
+      expect(status?.text).toContain("excluded from the chars/4 estimate");
+      expect(status?.text).not.toMatch(/\bsent natively\b/);
+      expect(status?.text).not.toContain("catalog lists no");
+      expect(status?.payload?.["native_media_prepared"]).toEqual([
         {
-          id: "google/gemini",
-          architecture: { input_modalities: ["text", "image", "video", "audio", "file"] },
+          resource_id: `res-${name}`,
+          mime,
+          size_bytes: MP4.length,
+          sha256: clip.sha256,
+          media_class: "video",
+          catalog_lists_modality: listed,
         },
-      ],
-    });
-    const clip = media("clip.mp4", "video/mp4", MP4);
-    const events = await collect(
-      createRawApiAdapter(MEDIA_ROUTER).run(
-        spec({ model_hint: "google/gemini", attachments: [clip] }),
-      ),
-    );
-    expect(events.filter((event) => event.type === "error")).toEqual([]);
-    expect(router.posts).toHaveLength(1);
-    const parts = userParts(router.posts[0]);
-    expect(parts.map((part) => part.type)).toEqual(["text", "video_url"]);
-    const url = parts[1]!.video_url.url as string;
-    expect(url.startsWith("data:video/mp4;base64,")).toBe(true);
-    expect(Buffer.from(url.slice("data:video/mp4;base64,".length), "base64").equals(MP4)).toBe(
-      true,
-    );
-    // No PDF, no plugin: a video request names only model and messages.
-    expect(Object.keys(router.posts[0]!).sort()).toEqual(["messages", "model"]);
-    const status = statuses(events).find((event) => event.payload?.["native_media_prepared"]);
-    expect(status?.text).toContain("clip.mp4 (video/mp4, 15 bytes, video)");
-    expect(status?.text).toContain("prepared for this request before sending");
-    expect(status?.text).toContain("excluded from the chars/4 estimate");
-    expect(status?.text).not.toMatch(/\bsent natively\b/);
-    expect(status?.text).not.toContain("catalog lists no");
-    expect(status?.payload?.["native_media_prepared"]).toEqual([
-      {
-        resource_id: "res-clip.mp4",
-        mime: "video/mp4",
-        size_bytes: MP4.length,
-        sha256: clip.sha256,
-        media_class: "video",
-        catalog_lists_modality: true,
-      },
-    ]);
-  });
+      ]);
+    },
+  );
 
   it.each([
     ["voice.ogg", "audio/ogg", "ogg"],
@@ -613,10 +650,11 @@ describe("native media on the OpenRouter wire", () => {
     expect(status?.text).toContain(
       'the model catalog lists no video/audio input for "vendor/text" (input modalities: text, image), the provider decides',
     );
-    expect(userParts(router.posts[0]).map((part) => part.type)).toEqual([
-      "text",
-      "video_url",
-      "input_audio",
+    expect(router.posts).toHaveLength(1);
+    expect(userParts(router.posts[0])).toMatchObject([
+      { type: "text" },
+      { type: "video_url", video_url: { url: `data:video/mp4;base64,${MP4.toString("base64")}` } },
+      { type: "input_audio", input_audio: { data: OGG.toString("base64"), format: "ogg" } },
     ]);
   });
 
@@ -643,10 +681,12 @@ describe("native media on the OpenRouter wire", () => {
 
   it("discloses media as prepared before the POST, so a provider refusal still follows it", async () => {
     const posts: unknown[] = [];
+    const attempts: (string | undefined)[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (_url: string, init?: RequestInit) => {
         if (init?.method === "GET") return new Response(JSON.stringify({ data: [] }));
+        attempts.push(init?.method);
         posts.push(await new Response(init?.body).json());
         return new Response(
           JSON.stringify({
@@ -660,11 +700,14 @@ describe("native media on the OpenRouter wire", () => {
         );
       }),
     );
-    const events = await collect(
-      createRawApiAdapter(MEDIA_ROUTER).run(
-        spec({ model_hint: "google/gemini", attachments: [media("clip.mp4", "video/mp4", MP4)] }),
-      ),
-    );
+    const events: HarnessEvent[] = [];
+    for await (const event of createRawApiAdapter(MEDIA_ROUTER).run(
+      spec({ model_hint: "google/gemini", attachments: [media("clip.mp4", "video/mp4", MP4)] }),
+    )) {
+      if (event.payload?.["native_media_prepared"]) expect(attempts).toEqual([]);
+      events.push(event);
+    }
+    expect(attempts).toEqual(["POST"]);
     const prepared = events.findIndex((event) => event.payload?.["native_media_prepared"]);
     const refused = events.findIndex((event) => event.type === "error");
     expect(posts).toHaveLength(1);
@@ -675,6 +718,7 @@ describe("native media on the OpenRouter wire", () => {
     expect(error.length).toBeLessThanOrEqual("openrouter HTTP 400: ".length + 500);
     expect(error).not.toContain("\n");
     expect(error).toContain("[REDACTED]");
+    expect(error).not.toContain("sk-env");
   });
 
   it.each(["application/octet-stream", "constructor", "__proto__", "toString", "hasOwnProperty"])(
@@ -716,8 +760,11 @@ describe("native media on the OpenRouter wire", () => {
     const events = await collect(
       createRawApiAdapter(MEDIA_ROUTER).run(spec({ model_hint: "vendor/m", attachments: [clip] })),
     );
-    expect(router.posts).toHaveLength(0);
-    expect(events.some((event) => event.type === "error")).toBe(true);
+    expect(router.fetchMock).not.toHaveBeenCalled();
+    expect(events.find((event) => event.type === "error")?.error).toContain(
+      "attachment bytes no longer match resource res-clip.mp4",
+    );
+    expect(events.at(-1)?.type).toBe("completed");
   });
 
   it("declares the media classes only on the media wire and keeps images and text unchanged", async () => {
@@ -726,6 +773,10 @@ describe("native media on the OpenRouter wire", () => {
     const withMedia = (await createRawApiAdapter(MEDIA_ROUTER).discover()).capability_profile
       ?.attachment_inputs;
     expect(plain?.map((c) => c.transport)).toEqual(["base64_inline", "text_inline"]);
+    expect(plain?.map((c) => [...c.mime_types].sort())).toEqual([
+      ["image/gif", "image/jpeg", "image/png", "image/webp"],
+      ["application/json", "text/markdown", "text/plain"],
+    ]);
     expect(withMedia?.slice(0, 2)).toEqual(plain);
     const mimes = (withMedia ?? []).slice(2).flatMap((c) => c.mime_types);
     for (const mime of [
@@ -743,36 +794,20 @@ describe("native media on the OpenRouter wire", () => {
     }
   });
 
-  it("sends a macOS .mov (video/quicktime) as OpenRouter's video/mov with the exact bytes", async () => {
-    const router = fakeRouter({ data: [] });
-    const events = await collect(
-      createRawApiAdapter(MEDIA_ROUTER).run(
-        spec({
-          model_hint: "google/gemini",
-          attachments: [media("cut.mov", "video/quicktime", MP4)],
-        }),
-      ),
-    );
-    expect(events.filter((event) => event.type === "error")).toEqual([]);
-    const url = userParts(router.posts[0])[1]!.video_url.url as string;
-    expect(url.startsWith("data:video/mov;base64,")).toBe(true);
-    expect(Buffer.from(url.slice("data:video/mov;base64,".length), "base64").equals(MP4)).toBe(
-      true,
-    );
-  });
-
   describe("a media request whose outcome is unknown is never re-sent automatically", () => {
     /** The catalog answers; the POST fails as `fail` says, after `fetch` was called. */
-    function failingPost(fail: () => Promise<Response>) {
-      const fetchMock = vi.fn(async (_url: string, init?: RequestInit) =>
-        init?.method === "GET" ? new Response(JSON.stringify({ data: [] })) : fail(),
+    function failingPost(fail: (init: RequestInit) => Promise<Response>) {
+      const fetchMock = vi.fn(async (_url: string, init: RequestInit = {}) =>
+        init.method === "GET" ? Response.json({ data: [] }) : fail(init),
       );
       vi.stubGlobal("fetch", fetchMock);
       return () => fetchMock.mock.calls.filter((c) => c[1]?.method === "POST").length;
     }
-    const run = (attachments: HarnessRunSpec["attachments"]) =>
+    const run = (attachments: HarnessRunSpec["attachments"], providerUsageCostUnit?: "usd") =>
       collect(
-        createRawApiAdapter(MEDIA_ROUTER).run(spec({ model_hint: "google/gemini", attachments })),
+        createRawApiAdapter({ ...MEDIA_ROUTER, providerUsageCostUnit }).run(
+          spec({ model_hint: "google/gemini", attachments }),
+        ),
       );
     const errorOf = (events: HarnessEvent[]) => events.find((event) => event.type === "error")!;
     const connectionError = (code: string) =>
@@ -802,11 +837,28 @@ describe("native media on the OpenRouter wire", () => {
     );
 
     it.each([408, 500, 502, 503, 504])(
-      "HTTP %i after the upload was accepted: typed delivery_unknown, no transient",
+      "HTTP %i after reading the media POST yields delivery_unknown without retry",
       async (status) => {
-        const posts = failingPost(() => Promise.resolve(new Response("upstream", { status })));
+        let body: unknown;
+        const posts = failingPost(async ({ body: sent }) => {
+          body = await new Response(sent).json();
+          return new Response("upstream", { status });
+        });
         const error = errorOf(await run([media("clip.mp4", "video/mp4", MP4)]));
         expect(posts()).toBe(1);
+        expect(body).toMatchObject({
+          messages: [
+            {
+              content: [
+                { type: "text" },
+                {
+                  type: "video_url",
+                  video_url: { url: `data:video/mp4;base64,${MP4.toString("base64")}` },
+                },
+              ],
+            },
+          ],
+        });
         expect(error.transient).toBeUndefined();
         expect(error.request_refusal).toEqual({
           kind: "delivery_unknown",
@@ -831,13 +883,17 @@ describe("native media on the OpenRouter wire", () => {
     });
 
     it("keeps the transient retry when no connection opened, and for a text-only request", async () => {
-      failingPost(() => Promise.reject(connectionError("ECONNREFUSED")));
+      const mediaPosts = failingPost(() => Promise.reject(connectionError("ECONNREFUSED")));
       const refused = errorOf(await run([media("clip.mp4", "video/mp4", MP4)]));
+      expect(mediaPosts()).toBe(1);
       expect(refused.request_refusal).toBeUndefined();
       expect(refused.transient?.kind).toBe("network");
 
-      failingPost(() => Promise.reject(new DOMException("timed out", "TimeoutError")));
+      const textPosts = failingPost(() =>
+        Promise.reject(new DOMException("timed out", "TimeoutError")),
+      );
       const text = errorOf(await run([]));
+      expect(textPosts()).toBe(1);
       expect(text.request_refusal).toBeUndefined();
       expect(text.transient?.kind).toBe("timeout");
     });
@@ -856,11 +912,16 @@ describe("native media on the OpenRouter wire", () => {
       usage: { prompt_tokens: 900, completion_tokens: 3, cost: 0.42 },
     });
 
-    it.each(["timeout", "rate_limit_exceeded"])(
-      "a provider error inside HTTP 200 (%s) on a media request: one POST, typed refusal, diagnostics and cost kept",
-      async (errorType) => {
+    it.each([
+      ["timeout", undefined],
+      ["rate_limit_exceeded", undefined],
+      ["timeout", "usd"],
+      ["rate_limit_exceeded", "usd"],
+    ] as const)(
+      "keeps the typed media refusal and known usage for HTTP 200 %s (cost unit %s)",
+      async (errorType, unit) => {
         const posts = failingPost(answered(failedChoice(errorType)));
-        const events = await run([media("clip.mp4", "video/mp4", MP4)]);
+        const events = await run([media("clip.mp4", "video/mp4", MP4)], unit);
         const error = errorOf(events);
         expect(posts()).toBe(1);
         expect(error.transient).toBeUndefined();
@@ -875,10 +936,13 @@ describe("native media on the OpenRouter wire", () => {
           provider_error: { code: 502, error_type: errorType },
           partial_output: "partial",
         });
-        expect(events.find((event) => event.type === "usage")?.usage).toMatchObject({
-          input_tokens: 900,
-          output_tokens: 3,
-        });
+        expect(
+          events.filter((event) => event.type === "usage").map((event) => event.usage),
+        ).toStrictEqual([
+          unit === "usd"
+            ? { input_tokens: 900, output_tokens: 3, cost_usd: 0.42 }
+            : { input_tokens: 900, output_tokens: 3 },
+        ]);
       },
     );
 
@@ -889,29 +953,8 @@ describe("native media on the OpenRouter wire", () => {
       expect(text.transient?.kind).toBe("timeout");
     });
 
-    it("reads an HTTP 200 without a choice as no answer, and a valid empty choice as an answer", async () => {
-      const posts = failingPost(answered({ model: "vendor/served", choices: [] }));
-      const missing = errorOf(await run([media("clip.mp4", "video/mp4", MP4)]));
-      expect(posts()).toBe(1);
-      expect(missing.request_refusal).toMatchObject({ reason: "unreadable_response" });
-      expect(missing.transient).toBeUndefined();
-
-      failingPost(answered({ error: { code: 503, message: "no provider available" } }));
-      const topLevel = errorOf(await run([media("clip.mp4", "video/mp4", MP4)]));
-      expect(topLevel.request_refusal).toMatchObject({ reason: "provider_error" });
-      expect(topLevel.payload).toMatchObject({ provider_error: { code: 503 } });
-
-      failingPost(answered({ choices: [] }));
-      const text = errorOf(await run([]));
-      expect(text.request_refusal).toBeUndefined();
-      expect(text.transient?.kind).toBe("service_unavailable");
-
-      failingPost(answered({ choices: [{ message: { content: "" }, finish_reason: "stop" }] }));
-      const empty = await run([media("clip.mp4", "video/mp4", MP4)]);
-      expect(empty.filter((event) => event.type === "error")).toEqual([]);
-    });
-
     it.each([
+      ["no choices", [], null],
       ["an empty choice", [{}], null],
       ["a choice with only a finish reason", [{ finish_reason: "stop" }], "stop"],
       ["a null message", [{ message: null, finish_reason: "stop" }], "stop"],
@@ -919,7 +962,10 @@ describe("native media on the OpenRouter wire", () => {
     ] as const)(
       "%s is no answer: on media one POST, delivery_unknown with its evidence and usage; text retries",
       async (_label, choices, finishReason) => {
-        const body = { model: "vendor/served", choices, usage: { prompt_tokens: 900 } };
+        const missing = choices.length === 0;
+        const body = missing
+          ? { model: "vendor/served", choices }
+          : { model: "vendor/served", choices, usage: { prompt_tokens: 900 } };
         const posts = failingPost(answered(body));
         const events = await run([media("clip.mp4", "video/mp4", MP4)]);
         const error = errorOf(events);
@@ -930,15 +976,19 @@ describe("native media on the OpenRouter wire", () => {
           source: "raw_api_post",
           reason: "unreadable_response",
         });
-        expect(error.error).toContain("the HTTP 200 answer's first choice carried no message");
+        const reason = missing
+          ? "the HTTP 200 answer carried no choice"
+          : "the HTTP 200 answer's first choice carried no message";
+        expect(error.error).toContain(reason);
         expect(error.payload).toEqual(finishReason ? { finish_reason: finishReason } : undefined);
-        expect(events.find((event) => event.type === "usage")).toMatchObject({
-          usage: { input_tokens: 900 },
-          observed_model: "vendor/served",
-        });
+        const usage = events.find((event) => event.type === "usage");
+        expect(usage?.observed_model).toBe("vendor/served");
+        expect(usage?.usage).toStrictEqual(missing ? {} : { input_tokens: 900 });
 
-        failingPost(answered(body));
+        const textPosts = failingPost(answered(missing ? { choices: [] } : body));
         const text = errorOf(await run([]));
+        expect(textPosts()).toBe(1);
+        expect(text.error).toContain(reason);
         expect(text.request_refusal).toBeUndefined();
         expect(text.transient?.kind).toBe("service_unavailable");
       },
@@ -954,31 +1004,37 @@ describe("native media on the OpenRouter wire", () => {
         expect(events.filter((event) => event.type === "error")).toEqual([]);
         expect(events.at(-1)?.type).toBe("completed");
       }
-      failingPost(answered({ choices: [{}], error: { code: 503, message: "no provider" } }));
-      const topLevel = errorOf(await run([media("clip.mp4", "video/mp4", MP4)]));
-      expect(topLevel.request_refusal).toMatchObject({ reason: "provider_error" });
-      expect(topLevel.payload).toMatchObject({ provider_error: { code: 503 } });
+      for (const [code, body] of [
+        [503, { error: { code: 503, message: "no provider available" } }],
+        [503, { choices: [{}], error: { code: 503, message: "no provider" } }],
+        [502, { choices: [{ error: { code: 502, message: "choice failed" } }] }],
+      ] as const) {
+        const posts = failingPost(answered(body));
+        const failed = errorOf(await run([media("clip.mp4", "video/mp4", MP4)]));
+        expect(posts()).toBe(1);
+        expect(failed.request_refusal).toMatchObject({ reason: "provider_error" });
+        expect(failed.payload).toMatchObject({ provider_error: { code } });
+      }
     });
 
     it("publishes ordered text parts and rejects a role-only message with its usage", async () => {
       const attachments = [media("clip.mp4", "video/mp4", MP4)];
-      failingPost(
-        answered({
-          choices: [
-            {
-              message: {
-                content: [
-                  { type: "text", text: "first " },
-                  { type: "refusal", refusal: "metadata" },
-                  { type: "text", text: "second" },
-                ],
-              },
-            },
-          ],
-        }),
-      );
-      const rich = await run(attachments);
-      expect(rich.find((event) => event.type === "message")?.text).toBe("first second");
+      for (const [start, refusal, end, finish_reason, expected] of [
+        ["first ", "metadata", "second", undefined, "first second"],
+        ["Here is ", "one part withheld", "the plan.", "stop", "Here is the plan."],
+      ] as const) {
+        const content = [
+          { type: "text", text: start },
+          { type: "refusal", refusal },
+          { type: "text", text: end },
+        ];
+        failingPost(answered({ choices: [{ message: { content }, finish_reason }] }));
+        const rich = await run(attachments);
+        expect(rich.filter((event) => event.type === "message")).toMatchObject([
+          { text: expected },
+        ]);
+        expect(rich.some((event) => event.final || event.type === "error")).toBe(false);
+      }
       for (const message of [{ role: "assistant" }, { content: [{ type: "image_url" }] }]) {
         failingPost(answered({ choices: [{ message }], usage: { prompt_tokens: 5 } }));
         const events = await run(attachments);
@@ -1001,11 +1057,7 @@ describe("native media on the OpenRouter wire", () => {
             usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0.42 },
           }),
         );
-        const events = await collect(
-          createRawApiAdapter({ ...MEDIA_ROUTER, providerUsageCostUnit: "usd" }).run(
-            spec({ model_hint: "google/gemini", attachments }),
-          ),
-        );
+        const events = await run(attachments, "usd");
         expect(posts()).toBe(1);
         expect(events.filter((event) => event.type === "error")).toEqual([]);
         expect(events.find((event) => event.type === "message")).toMatchObject({
@@ -1028,17 +1080,26 @@ describe("native media on the OpenRouter wire", () => {
       "the engine cancels the in-flight media POST with %s: aborted, never network, never re-sent",
       async (_label, cancel) => {
         const controller = new AbortController();
-        const posts = failingPost(() => {
+        let signal: AbortSignal | null | undefined;
+        let initiallyAborted: boolean | undefined;
+        const posts = failingPost(async (init) => {
+          signal = init.signal;
+          initiallyAborted = signal?.aborted;
           cancel(controller);
-          return Promise.reject(controller.signal.reason);
+          signal?.throwIfAborted();
+          return new Response("request was not cancelled", { status: 500 });
         });
-        const cancelled = (attachments: HarnessRunSpec["attachments"]) => {
-          const request = spec({ model_hint: "google/gemini", attachments });
-          request.extra = { abortSignal: controller.signal };
-          return collect(createRawApiAdapter(MEDIA_ROUTER).run(request));
-        };
-        const error = errorOf(await cancelled([media("clip.mp4", "video/mp4", MP4)]));
+        const request = spec({
+          model_hint: "google/gemini",
+          attachments: [media("clip.mp4", "video/mp4", MP4)],
+        });
+        request.extra = { abortSignal: controller.signal };
+        const events = await collect(createRawApiAdapter(MEDIA_ROUTER).run(request));
         expect(posts()).toBe(1);
+        expect(initiallyAborted).toBe(false);
+        expect(signal?.aborted).toBe(true);
+        expect(signal?.reason).toBe(controller.signal.reason);
+        const error = errorOf(events);
         expect(error.transient).toBeUndefined();
         expect(error.request_refusal).toMatchObject({ reason: "aborted" });
       },
@@ -1047,15 +1108,20 @@ describe("native media on the OpenRouter wire", () => {
     it("refuses a body that cannot be built before anything is sent, without a retry signal", async () => {
       const posts = failingPost(answered(failedChoice("timeout")));
       const stringify = JSON.stringify;
+      let attempted = false;
       const spy = vi.spyOn(JSON, "stringify").mockImplementation(((value: unknown, ...rest) => {
         // V8 refuses a string past its maximum length; no giant body is allocated here.
-        if (value && typeof value === "object" && "messages" in value)
+        if (value && typeof value === "object" && "messages" in value) {
+          attempted = true;
           throw new RangeError("Invalid string length");
+        }
         return stringify(value, ...(rest as []));
       }) as typeof JSON.stringify);
       try {
         const error = errorOf(await run([media("clip.mp4", "video/mp4", MP4)]));
+        expect(attempted).toBe(true);
         expect(posts()).toBe(0);
+        expect(error.error).toContain("request body could not be built (Invalid string length)");
         expect(error.error).toContain("nothing was sent");
         expect(error.transient).toBeUndefined();
         expect(error.request_refusal).toBeUndefined();

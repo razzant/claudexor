@@ -1,9 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, writeFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CredentialProfile, HarnessRunSpec } from "@claudexor/schema";
-import { codexExecArgs, createCodexAdapter, canonicalCodexProfileHome } from "./index.js";
+import { codexExecArgs, createCodexAdapter, clearCodexEffortCache } from "./index.js";
 import { readModelListEfforts } from "./effort-probe.js";
 import {
   codexProcessingCapability,
@@ -24,6 +24,8 @@ const capability = codexProcessingCapability(
   "fixture",
 );
 
+afterEach(() => clearCodexEffortCache());
+
 describe("Codex processing preserves exact native intent", () => {
   it("enumerates the actual selected account without borrowing another account's Fast tier", async () => {
     const home = join(process.env.CLAUDEXOR_CONFIG_DIR!, "processing-catalog-one");
@@ -34,17 +36,23 @@ describe("Codex processing preserves exact native intent", () => {
       credential_kind: "config_dir_login",
       isolation_locator: home,
     });
+    const requested: Array<string | undefined> = [];
+    const expected = join(
+      realpathSync(process.env.CLAUDEXOR_CONFIG_DIR!),
+      "processing-catalog-one",
+    );
     const adapter = createCodexAdapter({
-      probeEfforts: async (_bin, env) =>
-        readModelListEfforts([
+      probeEfforts: async (_bin, env) => {
+        requested.push(env?.CODEX_HOME);
+        return readModelListEfforts([
           {
             id: "account-model",
             displayName: "Account Model",
             supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-            serviceTiers:
-              env?.CODEX_HOME === canonicalCodexProfileHome(home) ? [{ id: "priority" }] : [],
+            serviceTiers: env?.CODEX_HOME === expected ? [{ id: "priority" }] : [],
           },
-        ]),
+        ]);
+      },
     });
     const first = await adapter.models?.({ cwd: "/repo", credentialProfile: profile });
     expect(first?.[0]).toMatchObject({
@@ -60,6 +68,7 @@ describe("Codex processing preserves exact native intent", () => {
         isolation_locator: home + "-two",
       },
     });
+    expect(requested).toEqual([expected, expected + "-two"]);
     expect(second?.[0].processing?.modes).toEqual(["standard"]);
   });
   it("reads only an explicit native root setting and does not reapply it for legacy clients", () => {
@@ -178,7 +187,7 @@ describe("Codex Fast and Ultrafast are separate modes", () => {
         expect(
           prepareCodexProcessing("fast", listed(a, b), undefined, allowPaid, subscription)
             ?.submittedNative,
-        ).not.toBe("ultrafast");
+        ).toBe(allowPaid || subscription === true ? ordinary : "default");
   });
 
   it("projects Ultrafast as its own advertised mode and submits it only when asked", () => {
@@ -295,11 +304,25 @@ describe("Codex Fast and Ultrafast are separate modes", () => {
 
 describe("Codex inventory route isolation", () => {
   it("declares native-only inventory and never reads native auth for an API-key query", async () => {
-    const probeEfforts = vi.fn(async () => null);
+    clearCodexEffortCache();
+    const probeEfforts = vi.fn(async () =>
+      readModelListEfforts([
+        {
+          id: "native-only",
+          displayName: "Native",
+          supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+        },
+      ]),
+    );
+    const probeLogin = vi.fn(async () => ({
+      authed: false,
+      method: "logged_out" as const,
+      probeError: null,
+    }));
     const adapter = createCodexAdapter({
       detectVersion: async () => "0.0.0-fixture",
       hasApiKey: () => true,
-      probeLogin: async () => ({ authed: false, method: "logged_out", probeError: null }),
+      probeLogin,
       probeEfforts,
     });
     const manifest = await adapter.discover();
@@ -311,6 +334,9 @@ describe("Codex inventory route isolation", () => {
       "economy",
     ]);
     expect(manifest.capabilities.known_models).toContain("gpt-6-astra");
+    expect(await adapter.models?.({ cwd: "/repo" })).toMatchObject([{ id: "native-only" }]);
+    clearCodexEffortCache();
+    probeLogin.mockClear();
     probeEfforts.mockClear();
     const profile = CredentialProfile.parse({
       profile_id: "managed-api",
@@ -322,5 +348,6 @@ describe("Codex inventory route isolation", () => {
     expect(await adapter.models?.({ cwd: "/repo", credentialProfile: profile })).toEqual([]);
     expect(await adapter.models?.({ cwd: "/repo", authPreference: "api_key" })).toEqual([]);
     expect(probeEfforts).not.toHaveBeenCalled();
+    expect(probeLogin).not.toHaveBeenCalled();
   });
 });

@@ -8,46 +8,61 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
+import {
+  endIdentified,
+  identify,
+  publishedPid,
+  shellQuote,
+  stateOf,
+  until,
+  type Identity,
+} from "../../core/src/test-support/process-fixtures.js";
 import { runCapture } from "@claudexor/core";
 import { CredentialProfile, HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { createCursorAdapter } from "./index.js";
 import { queryCursorModels } from "./models.js";
 
 const roots: string[] = [];
-afterEach(() => {
+const children: Identity[] = [];
+afterEachClosed(async () => {
   vi.unstubAllEnvs();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-}, 0);
+  const owned = roots.splice(0);
+  await endIdentified(children.splice(0));
+  return () => {
+    for (const root of owned) rmSync(root, { recursive: true, force: true });
+  };
+});
 
 const ROWS = `echo "grok-4.7-low - Grok 4.7 Low"; echo "grok-4.7-high - Grok 4.7 High"`;
 /** What `--list-models` does. `slow` sleeps 20 s (below its own 30 s limit);
  * `cooperative` prints one valid row, then exits 0 on its stop signal. */
-const LISTING = {
-  fast: ROWS,
-  slow: `sleep 20; ${ROWS}`,
-  empty: ":",
-  cooperative: `echo "grok-4.7-low - Grok 4.7 Low"; trap 'kill $! 2>/dev/null; exit 0' INT TERM; sleep 20 >/dev/null 2>&1 & wait $!`,
-};
+type Listing = "fast" | "slow" | "empty" | "cooperative";
 
 /** `counted` wraps the same real reader to count inventory reads: a process
  * stopped at once may be killed before it logs its own argv. */
-function scriptedCursor(slow: boolean | keyof typeof LISTING, options: { counted?: boolean } = {}) {
+function scriptedCursor(slow: boolean | Listing, options: { counted?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "cursor-models-abort-"));
   roots.push(root);
   const bin = join(root, "cursor");
   const log = join(root, "args");
   const started = join(root, "listing");
   const mode = slow === true ? "slow" : slow === false ? "fast" : slow;
-  // The cooperative CLI announces itself only once its row is out and its trap set.
-  const listing =
-    mode === "cooperative"
-      ? LISTING.cooperative.replace("sleep", `touch '${started}'; sleep`)
-      : `touch '${started}'; ${LISTING[mode]}`;
+  // Announce the actual listing process. For cooperative cancellation the
+  // row must already be printed and the handler installed.
+  const path = shellQuote(started);
+  const startedListing = `printf '%s' "$$" > ${path}.tmp && mv ${path}.tmp ${path}`;
+  const listing = {
+    slow: `${startedListing}; sleep 20; ${ROWS}`,
+    cooperative: `echo "grok-4.7-low - Grok 4.7 Low"; trap 'kill "$sleeper" 2>/dev/null; exit 0' INT TERM; sleep 20 >/dev/null 2>&1 & sleeper=$!; ${startedListing}; wait "$sleeper"`,
+    fast: ROWS,
+    empty: ":",
+  }[mode];
   writeFileSync(
     bin,
     `#!/bin/sh
-printf '%s\\n' "$*" >> '${log}'
+printf '%s\\n' "$*" >> ${shellQuote(log)}
 [ "$1" = "--disable-auto-update" ] && shift
 case "$1" in
   --version) echo 2026.08.11-e8db854 ;;
@@ -87,17 +102,32 @@ async function abortWhileListing(
     (value) => ({ value }),
     (error: unknown) => ({ error }),
   );
-  while (!existsSync(started)) await new Promise((resolve) => setTimeout(resolve, 20));
-  const t0 = Date.now();
-  abort.abort();
-  const outcome = await pending;
-  return { ms: Date.now() - t0, outcome };
+  let settled = false;
+  void pending.then(() => {
+    settled = true;
+  });
+  try {
+    await until("Cursor --list-models", () => settled || existsSync(started), 10_000);
+    expect(existsSync(started)).toBe(true);
+    const [listing] = await identify([publishedPid(readFileSync(started, "utf8"), started)]);
+    children.push(listing!);
+    const t0 = Date.now();
+    abort.abort();
+    const outcome = await pending;
+    const ms = Date.now() - t0;
+    // An early [] alone would also pass if the process kept running.
+    expect(stateOf(listing!)).toBe("ended");
+    return { ms, outcome };
+  } finally {
+    abort.abort();
+  }
 }
 
 describe("a cancelled Cursor catalog read ends its --list-models process", () => {
   it("a pinned account's models(): ends promptly, an unknown [] answer", async () => {
     const lane = scriptedCursor(true);
-    const home = join(process.env["CLAUDEXOR_CONFIG_DIR"]!, "profiles", "cursor-abort");
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", lane.root);
+    const home = join(lane.root, "profiles", "cursor-abort");
     mkdirSync(home, { recursive: true });
     const credentialProfile = CredentialProfile.parse({
       profile_id: "work",

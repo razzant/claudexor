@@ -57,7 +57,7 @@ it("deletes old unreferenced parts and preserves resume, recent groups, credenti
   const compressed = f.seed(1, ".jsonl.zst");
   const held = f.seed(2);
   const recentSibling = f.seed(3);
-  f.seed(3, ".jsonl.zst", new Date());
+  const recent = f.seed(3, ".jsonl.zst", new Date());
   const protectedPaths = [
     "auth.json",
     "config.toml",
@@ -73,14 +73,13 @@ it("deletes old unreferenced parts and preserves resume, recent groups, credenti
   }
   const preview = await f.prune([id(2)], true);
   expect(preview.deleted_files.sort()).toEqual([discard, compressed].sort());
-  expect(existsSync(discard)).toBe(true);
+  expect([discard, compressed, held, recentSibling, recent].every(existsSync)).toBe(true);
   const discardedBytes = statSync(discard).size + statSync(compressed).size;
   const result = await f.prune([id(2)]);
   expect(result.deleted_files.sort()).toEqual(preview.deleted_files);
   expect(result.freed_bytes).toBe(discardedBytes);
-  expect(existsSync(discard)).toBe(false);
-  expect(existsSync(held)).toBe(true);
-  expect(existsSync(recentSibling)).toBe(true);
+  expect([discard, compressed].map(existsSync)).toEqual([false, false]);
+  expect([held, recentSibling, recent].every(existsSync)).toBe(true);
   expect(result.kept_referenced).toBe(1);
   expect(result.kept_recent).toBe(2);
   for (const name of protectedPaths)
@@ -99,7 +98,7 @@ it("fails closed on unrecognized references, then prunes when proof is valid", a
   expect(existsSync(file)).toBe(true);
   expect((await f.prune()).deleted_files).toEqual([file]);
 });
-it("never follows linked stores or unknown layouts and rejects an outside home", async () => {
+it("rejects linked session stores and homes outside the managed root", async () => {
   const f = fixture();
   const outside = fixture();
   const target = outside.seed(4);
@@ -112,15 +111,19 @@ it("never follows linked stores or unknown layouts and rejects an outside home",
 });
 it("continues a bounded cold-store pass", async () => {
   const f = fixture();
-  for (let n = 0; n < 3; n++) f.seed(n);
-  expect(await f.prune([], false, 2)).toMatchObject({
-    truncated: true,
-    deleted_files: expect.any(Array),
-  });
-  expect(await f.prune([], false, 2)).toMatchObject({
-    truncated: false,
-    deleted_files: expect.arrayContaining([expect.stringContaining(id(2))]),
-  });
+  const files = [0, 1, 2].map((n) => f.seed(n));
+  const first = await f.prune([], false, 2);
+  expect(first).toMatchObject({ truncated: true, budgetExhausted: true, errors: [] });
+  expect(first.deleted_files).toHaveLength(2);
+  expect(first.deleted_files.slice().sort()).toEqual(
+    files.filter((path) => !existsSync(path)).sort(),
+  );
+  const remaining = files.filter(existsSync);
+  expect(remaining).toHaveLength(1);
+  const next = await f.prune([], false, 2);
+  expect(next).toMatchObject({ truncated: false, errors: [] });
+  expect(next.deleted_files).toEqual(remaining);
+  expect(files.some(existsSync)).toBe(false);
 });
 
 it.each(["changed", "unreadable"])(

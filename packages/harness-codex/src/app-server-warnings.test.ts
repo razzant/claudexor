@@ -23,6 +23,7 @@ const warning = (params: Record<string, unknown>): Frame => ({ method: "warning"
 
 /** Scripted app-server: answers the adapter's own requests and emits each frame group where Codex does. */
 function scriptedCodex(frames: {
+  requests?: string[];
   afterInitialize: Frame[];
   afterThreadStart: Frame[];
   inTurn: Frame[];
@@ -52,6 +53,7 @@ function scriptedCodex(frames: {
     options.onSpawn?.({
       write(data) {
         const { id, method } = JSON.parse(data) as { id?: number; method: string };
+        frames.requests?.push(method);
         const refused = {
           id,
           error: {
@@ -252,11 +254,16 @@ describe("Codex native warning notifications", () => {
     ["configWarning", { summary: ["S"] }, null],
     ["warning", { message: "M" }, "M"],
     ["warning", { threadId: "t", message: "M" }, "M"],
+    [
+      "warning",
+      { threadId: null, message: LOG_WRITE, extra: { n: 1, list: ["a", 2, null] } },
+      LOG_WRITE,
+    ],
     ["warning", { threadId: "t", summary: "S" }, null],
   ] as const)(
     "maps %s %j to text %j, keeping a secret-free params object as it came",
     (method, params, text) => {
-      const events = codexNativeWarningEvents(method, { ...params }, "session-map");
+      const events = codexNativeWarningEvents(method, structuredClone(params), "session-map");
       if (text === null) {
         expect(events).toBeNull();
         return;
@@ -270,6 +277,7 @@ describe("Codex native warning notifications", () => {
           payload: { code: "codex_native_warning", native_method: method, native_params: params },
         },
       ]);
+      expect(JSON.stringify(events?.[0]?.payload?.native_params)).toBe(JSON.stringify(params));
     },
   );
 });
@@ -317,20 +325,13 @@ describe("Codex native warning diagnostic masking", () => {
     });
   });
 
-  it("leaves a secret-free warning's params as the same object", () => {
-    const params = { threadId: null, message: LOG_WRITE, extra: { n: 1, list: ["a", 2, null] } };
-    const event = only("warning", params);
-    expect(event.text).toBe(LOG_WRITE);
-    expect(event.payload?.["native_params"]).toBe(params);
-  });
-
   it("keeps the masked text when masking the params' JSON no longer parses", () => {
     // A key block opens in one string and closes in a later one: masking the JSON text
     // cuts across the structure, so the masked text itself is kept, secret-free.
     const params = { message: "m", a: [`${PEM_BEGIN}\nSECRETBODY`], b: `${PEM_END} tail` };
     const event = only("warning", params);
     const kept = event.payload?.["native_params"];
-    expect(typeof kept).toBe("string");
+    expect(kept).toBe('{"message":"m","a":["[redacted] tail"}');
     expect(kept).not.toContain("SECRETBODY");
     expect(event.text).toBe("m");
     expect(event.payload).toMatchObject({ native_method: "warning" });
@@ -361,10 +362,10 @@ describe("Codex native warnings the run had not read when it stopped", () => {
       expect(events.find(({ type }) => type === "error")?.error).toContain(
         "claudexor harness inspect codex --latest",
       );
-      expect(
-        (await collect({ ...base, refusalCode: -32600 })).find(({ type }) => type === "error")
-          ?.payload?.["code"],
-      ).not.toBe("codex_capability_unsupported");
+      const invalid = await collect({ ...base, refusalCode: -32600 });
+      expect(invalid.find(({ type }) => type === "error")?.payload?.code).toBe(
+        "codex_app_server_failure",
+      );
     },
   );
 
@@ -577,20 +578,29 @@ describe("Codex native warnings the run had not read when it stopped", () => {
       inTurn: [],
       resume: "expected-thread",
     };
-    const events = await collect(script);
+    const run = async (afterInitialize: Frame[]) => {
+      const requests: string[] = [];
+      const events = await collect({ ...script, afterInitialize, requests });
+      expect(requests).toContain("thread/resume");
+      expect(requests).not.toContain("turn/start");
+      return events;
+    };
+    const events = await run(script.afterInitialize);
+    const plain = await run([]);
     expect(events.map((event) => event.type)).toEqual(["status", "error", "completed"]);
     expect(texts(events)).toEqual([BWRAP]);
-    expect(events[1]).toMatchObject({
+    expect(plain.map((event) => event.type)).toEqual(["error", "completed"]);
+    expect(plain[0]).toMatchObject({
+      session_id: "session-warnings",
+      error: expect.stringContaining("no turn was started"),
       payload: {
         code: "resume_identity_mismatch",
         expected_thread_id: "expected-thread",
         observed_thread_id: "thread-1",
       },
     });
-    expect(events[2]?.payload).toMatchObject({ code: "resume_identity_mismatch" });
-    expect(withoutWarnings(events)).toEqual(
-      withoutWarnings(await collect({ ...script, afterInitialize: [] })),
-    );
+    expect(plain[1]?.payload).toEqual({ code: "resume_identity_mismatch" });
+    expect(withoutWarnings(events)).toEqual(withoutWarnings(plain));
   });
 
   it("attributes a sub-agent's late warning to its own thread, as the run loop does", async () => {

@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
 import { HarnessEvent } from "@claudexor/schema";
@@ -58,6 +66,16 @@ describe("claude continuity", () => {
       env,
     );
     expect(other).toMatchObject({ found: true, file });
+    const newer = seed(a, "/other", "sid-1", false);
+    utimesSync(file, 1000, 1000);
+    utimesSync(newer, 2000, 2000);
+    expect(
+      await claudeContinuity.locate({ nativeSessionId: "sid-1", cwd: "/w" }, env),
+    ).toMatchObject({
+      found: true,
+      file: newer,
+      sidecars: [],
+    });
   });
 
   it("moves the transcript and its sidecar into the target store at the target cwd, then retires the source", async () => {
@@ -79,16 +97,21 @@ describe("claude continuity", () => {
     expect(moved).toMatchObject({ ok: true, resumeRef: { nativeSessionId: "sid-2" } });
     expect(existsSync(file)).toBe(true);
     if (!moved.ok) throw new Error(moved.reason);
-    await moved.retire?.();
     const targetDir = join(b, "projects", claudeProjectDirName("/w2"));
-    expect(readFileSync(join(targetDir, "sid-2.jsonl"), "utf8")).toContain("sid-2");
-    expect(readFileSync(join(targetDir, "sid-2", "tool-results", "big.txt"), "utf8")).toBe(
-      "spilled output\n",
-    );
+    const checkCopy = () => {
+      expect(readFileSync(join(targetDir, "sid-2.jsonl"), "utf8")).toBe(
+        '{"type":"user","session_id":"sid-2"}\n',
+      );
+      expect(readFileSync(join(targetDir, "sid-2", "tool-results", "big.txt"), "utf8")).toBe(
+        "spilled output\n",
+      );
+      expect(existsSync(join(b, ".claude.json"))).toBe(false);
+    };
+    checkCopy();
+    await moved.retire?.();
+    checkCopy();
     expect(existsSync(file)).toBe(false);
     expect(existsSync(join(a, "projects", claudeProjectDirName("/w"), "sid-2"))).toBe(false);
-    // Credentials never move.
-    expect(existsSync(join(b, ".claude.json"))).toBe(false);
     // The target resume now locates it; a → b → a would move it back the same way.
     expect(
       await claudeContinuity.locate({ nativeSessionId: "sid-2", cwd: "/w2" }, envB),
@@ -165,7 +188,7 @@ it("a failed sidecar copy removes the copied destination transcript and keeps th
     { CLAUDEXOR_PROFILE_LOCATOR: b },
     "/w",
   );
-  expect(moved.ok).toBe(false);
+  expect(moved).toMatchObject({ ok: false, reason: expect.stringContaining("missing-sidecar") });
   expect(existsSync(file)).toBe(true);
   expect(existsSync(join(b, "projects", claudeProjectDirName("/w"), "sid-failed.jsonl"))).toBe(
     false,

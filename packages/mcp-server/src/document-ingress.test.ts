@@ -33,6 +33,7 @@ describe("document ingress tool contracts", () => {
         { path: "/host/file" },
         { base64: "abc" },
         { resourceId: "r", path: "/host/file" },
+        { resourceId: "r", base64: "abc" },
         { resource_id: "r", kind: "file" },
       ]) {
         expect(validate({ ...args, attachments: [attachment] })).toBe(false);

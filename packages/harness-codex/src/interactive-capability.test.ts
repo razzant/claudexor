@@ -11,6 +11,9 @@ it.each([true, false])(
       probeEfforts: async () => null,
       ...(appServer ? {} : { runCliHarness: async function* () {} }),
     });
-    expect((await adapter.discover()).capabilities.interactive).toBe(appServer);
+    const manifest = await adapter.discover();
+    expect(manifest.capabilities.interactive).toBe(appServer);
+    if (appServer)
+      expect(manifest.capability_profile.access_control.auxiliary_writable_roots).toBe(true);
   },
 );

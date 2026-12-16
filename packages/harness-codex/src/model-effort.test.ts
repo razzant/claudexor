@@ -97,7 +97,8 @@ it.each([
     expect(result.outcome).toBe("completed");
     expect(f.fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
     const body = JSON.parse(await requestBodyText(f.fetch.mock.calls[1]![1]));
-    expect(body.reasoning?.effort ?? null).toBe(submitted);
+    if (submitted === null) expect(body).not.toHaveProperty("reasoning.effort");
+    else expect(body.reasoning?.effort).toBe(submitted);
     expect(ModelCallResult.parse(result)).toMatchObject({
       effortResolution: { requested, submitted, resolution, source: "account_catalog" },
     });

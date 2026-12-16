@@ -1,9 +1,8 @@
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { CredentialProfile, ModelCallRequest, ModelCallResult } from "@claudexor/schema";
 import { createCodexModelAdapter } from "./model.js";
-import { emptyModelResult, readResponsesStream } from "./responses.js";
-import { ResponseFailureCapture } from "./failure-evidence.js";
+import { readResponsesStream } from "./responses.js";
 import { requestBodyText } from "./test-support/request-body.js";
 
 const route = {
@@ -43,64 +42,13 @@ const socketError = () =>
   });
 
 describe("exact failed Responses evidence", () => {
-  it("records first-byte, final silence and largest inter-chunk gaps", () => {
-    let now = 1000;
-    const capture = new ResponseFailureCapture(false, () => now);
-    capture.response(new Response(null));
-    now += 20;
-    capture.receive(new Uint8Array([1]));
-    now += 80;
-    capture.receive(new Uint8Array([2]));
-    now += 120;
-    const result = emptyModelResult(route);
-    result.outcome = "unknown";
-    result.problem = {
-      code: "transport_unknown",
-      message: "interrupted",
-      context: {},
-      retryable: false,
-      fieldErrors: {},
-      requiredActions: [],
-      evidenceRefs: [],
-    };
-    capture.finish(result);
-    expect(result.problem?.context).toMatchObject({
-      timeToFirstChunkMs: 20,
-      lastChunkAfterResponseMs: 100,
-      silenceMs: 120,
-      largestSilenceMs: 120,
-    });
-  });
-
-  it("ignores a zero-length chunk before recording timing", () => {
-    let now = 1000;
-    const capture = new ResponseFailureCapture(false, () => now);
-    capture.response(new Response(null));
-    now += 20;
-    capture.receive(new Uint8Array());
-    const result = emptyModelResult(route);
-    result.outcome = "unknown";
-    result.problem = {
-      code: "transport_unknown",
-      message: "empty",
-      context: {},
-      retryable: false,
-      fieldErrors: {},
-      requiredActions: [],
-      evidenceRefs: [],
-    };
-    capture.finish(result);
-    expect(result.problem?.context).not.toHaveProperty("timeToFirstChunkMs");
-    expect(result.problem?.context).not.toHaveProperty("silenceMs");
-    expect(result.problem?.context).not.toHaveProperty("largestSilenceMs");
-    expect(result.problem?.context).not.toHaveProperty("lastChunkAfterResponseMs");
-    expect(result.problem?.context).not.toHaveProperty("lastEventAfterResponseMs");
-    expect(result.problem?.context).not.toHaveProperty("eventSilenceMs");
-  });
-
-  it.each([": heartbeat\n\n", 'data: {"type":"response.output_text.delta"'])(
-    "keeps event silence independent of a later non-event chunk: %s",
-    async (tail) => {
+  it.each([
+    { tail: ": heartbeat\n\n", capture: true, silence: 20, largest: 80 },
+    { tail: 'data: {"type":"response.output_text.delta"', capture: true, silence: 20, largest: 80 },
+    { tail: ": heartbeat\n\n", capture: false, silence: 120, largest: 120 },
+  ])(
+    "separates event and chunk times after $tail with $silence ms of silence",
+    async ({ tail, capture, silence, largest }) => {
       let now = 1000;
       const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
       const reader = {
@@ -115,7 +63,7 @@ describe("exact failed Responses evidence", () => {
             return { done: false, value: Buffer.from(tail) };
           })
           .mockImplementationOnce(async () => {
-            now = 1120;
+            now = 1100 + silence;
             throw Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" });
           }),
         cancel: vi.fn().mockResolvedValue(undefined),
@@ -124,7 +72,7 @@ describe("exact failed Responses evidence", () => {
       const response = new Response(null);
       Object.defineProperty(response, "body", { value: { getReader: () => reader } });
       try {
-        const result = await readResponsesStream(response, route, true);
+        const result = await readResponsesStream(response, route, capture);
         expect(result.outcome).toBe("unknown");
         expect(result.problem).toMatchObject({
           code: "transport_unknown",
@@ -134,12 +82,14 @@ describe("exact failed Responses evidence", () => {
             errorCode: "ETIMEDOUT",
             timeToFirstChunkMs: 20,
             lastChunkAfterResponseMs: 100,
-            silenceMs: 20,
+            silenceMs: silence,
+            largestSilenceMs: largest,
             lastEventAfterResponseMs: 20,
-            eventSilenceMs: 100,
+            eventSilenceMs: 80 + silence,
           },
         });
-        expect(result.failureEvidence?.bodyComplete).toBe(false);
+        if (capture) expect(result.failureEvidence?.bodyComplete).toBe(false);
+        else expect(result).not.toHaveProperty("failureEvidence");
         expect(reader.read).toHaveBeenCalledTimes(3);
       } finally {
         clock.mockRestore();
@@ -163,12 +113,18 @@ describe("exact failed Responses evidence", () => {
   });
 
   it.each([
-    ["created", 'data: {"type":"response.created","response":{"id":"resp_1"}}\n\n'],
-    ["reasoning", 'data: {"type":"response.reasoning_summary_text.delta","delta":"x"}\n\n'],
-    ["mid-delta", 'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'],
+    ["response.created", 'data: {"type":"response.created","response":{"id":"resp_1"}}\n\n'],
+    [
+      "response.reasoning_summary_text.delta",
+      'data: {"type":"response.reasoning_summary_text.delta","delta":"x"}\n\n',
+    ],
+    [
+      "response.output_text.delta",
+      'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+    ],
   ] as const)(
     "classifies a reader break after %s as unknown with captured breakpoint",
-    async (_label, raw) => {
+    async (expected, raw) => {
       const result = await readResponsesStream(
         brokenReader(Buffer.from(raw), new Error("read ETIMEDOUT")),
         route,
@@ -179,7 +135,7 @@ describe("exact failed Responses evidence", () => {
         problem: { code: "transport_unknown", context: { stage: "read" } },
         failureEvidence: { bodyComplete: false, errors: [{ message: "read ETIMEDOUT" }] },
       });
-      expect(result.problem?.context.lastEventType).toBeTruthy();
+      expect(result.problem?.context.lastEventType).toBe(expected);
     },
   );
 
@@ -276,41 +232,44 @@ describe("exact failed Responses evidence", () => {
     expect(JSON.stringify(result.problem)).not.toContain(error.code);
   });
 
-  it("keeps an unrecognized event and exception identifiers in private capture", async () => {
+  it.each([
+    ["PicnicNotes", "notes/picnic.txt", false],
+    ["PicnicError", "UND_ERR_CLOSED", true],
+    ["PicnicError", undefined, false],
+  ] as const)("keeps an unknown event and %s private (code %s)", async (name, code, known) => {
     const bytes = Buffer.from('data: {"type":"response.picnic_notes"}\n\n');
-    const error = Object.assign(new Error("picnic notes"), {
-      name: "PicnicNotes",
-      code: "notes/picnic.txt",
-    });
+    const error = Object.assign(new Error("picnic notes"), { name, code });
     const result = await readResponsesStream(brokenReader(bytes, error), route, true);
     expect(result.problem).toMatchObject({
       code: "transport_unknown",
       context: { stage: "read", eventCount: 1, lastEventType: null },
     });
     expect(result.problem?.context).not.toHaveProperty("errorName");
-    expect(result.problem?.context).not.toHaveProperty("errorCode");
+    if (known) expect(result.problem?.context.errorCode).toBe("UND_ERR_CLOSED");
+    else expect(result.problem?.context).not.toHaveProperty("errorCode");
     expect(JSON.stringify(result.problem)).not.toMatch(/picnic/i);
     expect(result.failureEvidence).toMatchObject({
       bodyBase64: bytes.toString("base64"),
-      errors: [{ name: error.name, code: error.code, message: error.message }],
+      errors: [{ name, code: code ?? null, message: "picnic notes" }],
     });
   });
-
-  it("keeps a recognized reasoning event and an undici error's class and code public", async () => {
-    const bytes = Buffer.from('data: {"type":"response.reasoning_summary_part.added"}\n\n');
-    const error = Object.assign(new Error("private library words"), {
-      name: "SocketError",
-      code: "UND_ERR_CLOSED",
-    });
+  it.each([
+    ["SocketError", "UND_ERR_CLOSED", "response.reasoning_summary_part.added"],
+    ["Error", undefined, "response.reasoning_summary_part.done"],
+    ["TypeError", "ERR_PICNIC", "response.reasoning_summary_part.done"],
+    ["AggregateError", undefined, "response.reasoning_summary_part.done"],
+    ["AbortError", undefined, "response.reasoning_summary_part.done"],
+    ["CodexModelError", undefined, "response.reasoning_summary_part.done"],
+  ] as const)("publishes the known class %s independently of code %s", async (name, code, type) => {
+    const bytes = Buffer.from(`data: ${JSON.stringify({ type })}\n\n`);
+    const error = Object.assign(new Error("private library words"), { name, code });
     const result = await readResponsesStream(brokenReader(bytes, error), route, false);
     expect(result.problem).toMatchObject({
       code: "transport_unknown",
-      context: {
-        lastEventType: "response.reasoning_summary_part.added",
-        errorName: "SocketError",
-        errorCode: "UND_ERR_CLOSED",
-      },
+      context: { lastEventType: type, errorName: name },
     });
+    if (code === "UND_ERR_CLOSED") expect(result.problem?.context.errorCode).toBe(code);
+    else expect(result.problem?.context).not.toHaveProperty("errorCode");
     expect(JSON.stringify(result.problem)).not.toContain("private library words");
   });
 
@@ -327,14 +286,36 @@ describe("exact failed Responses evidence", () => {
     expect(result.failureEvidence?.bodyBase64).toBe(Buffer.from(wire).toString("base64"));
   });
 
-  it.each([false, undefined])(
-    "keeps legacy failure results strict when capture is %s",
-    async (capture) => {
+  it.each([
+    [false, "partial"],
+    [undefined, "partial"],
+    [false, ""],
+  ] as const)(
+    "keeps legacy failure results strict when capture is %s and bytes are %j",
+    async (capture, input) => {
       const result = await readResponsesStream(
-        brokenReader(Buffer.from("partial"), socketError()),
+        brokenReader(Buffer.from(input), socketError()),
         route,
         capture,
       );
+      expect(result).toMatchObject({
+        outcome: "unknown",
+        problem: {
+          code: "transport_unknown",
+          context: { stage: "read", receivedBytes: input.length },
+        },
+      });
+      if (!input) {
+        for (const field of [
+          "timeToFirstChunkMs",
+          "silenceMs",
+          "largestSilenceMs",
+          "lastChunkAfterResponseMs",
+          "lastEventAfterResponseMs",
+          "eventSilenceMs",
+        ])
+          expect(result.problem?.context).not.toHaveProperty(field);
+      }
       expect(result).not.toHaveProperty("failureEvidence");
       expect(ModelCallResult.omit({ failureEvidence: true }).strict().parse(result)).toEqual(
         result,
@@ -446,7 +427,7 @@ function adapterFixture(respond: () => Response | Promise<Response>) {
     fetch: async (_url, init) => {
       if (init?.method === "POST") {
         posts(init);
-        expect(await requestBodyText(init)).not.toContain("captureFailureEvidence");
+        expect.soft(await requestBodyText(init)).not.toContain("captureFailureEvidence");
         return respond();
       }
       return Response.json({ models: [{ slug: "one", service_tiers: [{ id: "flex" }] }] });
@@ -464,7 +445,8 @@ function adapterFixture(respond: () => Response | Promise<Response>) {
     account: { mode: "pin", profileId: "fixture" },
     messages: [{ role: "user", content: "synthetic prompt" }],
   });
-  return { adapter, context, request, posts };
+  onTestFinished(() => adapter.close?.());
+  return { adapter, context, request, posts, token };
 }
 
 describe("inference HTTP and fetch failure evidence", () => {
@@ -567,6 +549,7 @@ describe("inference HTTP and fetch failure evidence", () => {
         errors: [{ message: error.message }, { code: "UND_ERR_SOCKET" }],
       },
     });
+    expect(JSON.stringify(result)).not.toContain(f.token);
     expect(f.posts).toHaveBeenCalledTimes(1);
     expect(f.context.onDispatch).toHaveBeenCalledTimes(1);
   });

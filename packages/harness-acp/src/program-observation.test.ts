@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { observeHarnessProgram } from "@claudexor/core";
+import { observeHarnessProgram, observeRunOwnedLaunches } from "@claudexor/core";
 import { copilot } from "./entry.js";
 import { acpCapabilityProfile } from "./manifest.js";
 import { acpProbes } from "./probes.js";
@@ -103,6 +103,15 @@ it("does not let a late old paid probe restore the new program's unproven write 
 
 it("concurrent first program readers share the observation without invalidating each other", async () => {
   const f = fixture();
-  const manifests = await Promise.all(Array.from({ length: 18 }, () => f.probes.discover()));
-  expect(manifests.every((m) => m.sourceProgram?.version === "1.0.0")).toBe(true);
+  const probe = vi.fn();
+  const stop = observeRunOwnedLaunches(({ binary, args }) => {
+    if (binary === f.entry.program.launchers[0]!.name && args.includes("--version")) probe();
+  });
+  try {
+    const manifests = await Promise.all(Array.from({ length: 18 }, () => f.probes.discover()));
+    expect(manifests.every((m) => m.sourceProgram?.version === "1.0.0")).toBe(true);
+    expect(probe).toHaveBeenCalledTimes(1);
+  } finally {
+    stop();
+  }
 });

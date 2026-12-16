@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -11,10 +11,10 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-function fixture(mime = "text/plain") {
+function fixture(mime = "text/plain", contents?: string) {
   const root = mkdtempSync(join(tmpdir(), "fake-doc-"));
   roots.push(root);
-  const text = `\uFEFF文書 e\u0301 Привет 🙂 ${randomUUID()}\r\n`;
+  const text = contents ?? `\uFEFF文書 e\u0301 Привет 🙂 ${randomUUID()}\r\n`;
   const path = join(root, "文書.txt");
   const bytes = Buffer.from(text);
   writeFileSync(path, bytes);
@@ -37,8 +37,7 @@ function fixture(mime = "text/plain") {
   return { root, text, spec, resource };
 }
 
-async function collect(spec: HarnessRunSpec) {
-  const events: HarnessEvent[] = [];
+async function collect(spec: HarnessRunSpec, events: HarnessEvent[] = []) {
   for await (const event of createFakeHarness("fake-document").run(spec)) events.push(event);
   return events;
 }
@@ -82,20 +81,30 @@ it.each(["text/plain", "text/markdown", "application/json"])(
     expect(events.at(-1)).toMatchObject({ type: "completed" });
     expect(JSON.stringify(events)).not.toContain(spec.prompt);
     expect(readdirSync(root)).toEqual(["文書.txt"]);
+    expect(readFileSync(resource.path)).toEqual(Buffer.from(text));
   },
 );
 
-it.each(["tamper", "size", "missing", "mime", "kind", "limit", "count"])(
-  "refuses %s before producing a document answer",
-  async (fault) => {
-    const { spec, resource } = fixture();
-    if (fault === "tamper") writeFileSync(resource.path, Buffer.alloc(resource.size_bytes));
-    if (fault === "size") spec.attachments[0]!.size_bytes++;
-    if (fault === "missing") rmSync(resource.path);
-    if (fault === "mime") spec.attachments[0]!.mime = "application/pdf";
-    if (fault === "kind") spec.attachments[0]!.kind = "image";
-    if (fault === "limit") spec.attachments[0]!.size_bytes = 65_537;
-    if (fault === "count") spec.attachments = Array(5).fill(resource);
-    await expect(collect(spec)).rejects.toBeDefined();
-  },
-);
+it.each([
+  ["tamper", "attachment_digest_mismatch"],
+  ["size", "attachment_digest_mismatch"],
+  ["missing", "ENOENT"],
+  ["mime", "attachment_unsupported"],
+  ["kind", "attachment_unsupported"],
+  ["limit", "attachment_unsupported"],
+  ["count", "attachment_unsupported"],
+])("refuses %s before producing a document answer", async (fault, code) => {
+  const { spec, resource } = fixture(
+    "text/plain",
+    fault === "limit" ? "a".repeat(65_537) : undefined,
+  );
+  if (fault === "tamper") writeFileSync(resource.path, Buffer.alloc(resource.size_bytes));
+  if (fault === "size") spec.attachments[0]!.size_bytes++;
+  if (fault === "missing") rmSync(resource.path);
+  if (fault === "mime") spec.attachments[0]!.mime = "application/pdf";
+  if (fault === "kind") spec.attachments[0]!.kind = "image";
+  if (fault === "count") spec.attachments = Array(5).fill(resource);
+  const events: HarnessEvent[] = [];
+  await expect(collect(spec, events)).rejects.toMatchObject({ code });
+  expect(events.map((event) => event.type)).toEqual(["started"]);
+});

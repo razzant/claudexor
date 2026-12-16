@@ -7,6 +7,9 @@ import { HarnessRunSpec, type CredentialProfile, type HarnessEvent } from "@clau
 import type { CliRunLoopOptions } from "@claudexor/core";
 import { createCodexAdapter } from "./index.js";
 import { withCodexVendorFailure } from "./vendor-failure.js";
+import { runCodexAppServer } from "./app-server-run.js";
+import { vendor } from "./test-support/app-server-failure.js";
+import { rolloutReadStatsForTests } from "./rollout-file.js";
 
 // The post-terminal side channel: only a `completed` event on which the run
 // loop disclosed that codex VOICED its own error is enriched with the rollout's
@@ -68,6 +71,7 @@ async function wrap(
   events: HarnessEvent[],
   opts: { spec?: HarnessRunSpec; codexHome?: string | null; thread?: string | undefined } = {},
 ): Promise<HarnessEvent[]> {
+  const original = structuredClone(events);
   const out: HarnessEvent[] = [];
   const env = { CODEX_HOME: opts.codexHome === undefined ? home : opts.codexHome };
   const thread = "thread" in opts ? opts.thread : THREAD;
@@ -78,20 +82,36 @@ async function wrap(
     () => thread,
   ))
     out.push(ev);
+  expect(events).toEqual(original);
   return out;
 }
 
 describe("withCodexVendorFailure", () => {
   it("attaches the rollout's typed failure to a completed event the harness voiced an error on", async () => {
-    const input = [started, error, completed({ exit_code: 1, harness_reported_error: true })];
+    const usage: HarnessEvent = {
+      type: "usage",
+      session_id: "ses-vf",
+      ts,
+      usage: { input_tokens: 1 },
+    };
+    const input = [
+      started,
+      usage,
+      error,
+      completed({ exit_code: 1, harness_reported_error: true }),
+    ];
+    const before = rolloutReadStatsForTests();
     const out = await wrap(input);
-    expect(out).toHaveLength(3);
-    expect(out.slice(0, 2)).toEqual([started, error]);
-    expect(out[2]).toEqual(
+    expect(out.map((e) => e.type)).toEqual(["started", "usage", "error", "completed"]);
+    expect(out[0]).toBe(started);
+    expect(out[1]).toBe(usage);
+    expect(out[2]).toBe(error);
+    expect(out[3]).toEqual(
       completed({ exit_code: 1, harness_reported_error: true, vendor_failure: VENDOR_FAILURE }),
     );
-    // The source event is not mutated.
-    expect(input[2]?.payload).toEqual({ exit_code: 1, harness_reported_error: true });
+    const after = rolloutReadStatsForTests();
+    expect(after.bytes).toBeGreaterThan(before.bytes);
+    expect(after.reads).toBeGreaterThan(before.reads);
   });
 
   it("stays quiet on a completion the harness did NOT voice an error on (silent exit, clean exit)", async () => {
@@ -122,7 +142,9 @@ describe("withCodexVendorFailure", () => {
 
   it("stays quiet under evidence_policy stream_only (the rollout is never read)", async () => {
     const input = [started, error, completed({ exit_code: 1, harness_reported_error: true })];
+    const { bytes, reads } = rolloutReadStatsForTests();
     expect(await wrap(input, { spec: spec({ evidence_policy: "stream_only" }) })).toEqual(input);
+    expect(rolloutReadStatsForTests()).toMatchObject({ bytes, reads });
   });
 
   it("leaves the payload untouched when the read yields nothing (no thread id, no home, a prior turn)", async () => {
@@ -168,26 +190,6 @@ describe("withCodexVendorFailure", () => {
     ])
       expect(quiet).toEqual(input);
   });
-
-  it("passes every other event through identical and in order", async () => {
-    const usage: HarnessEvent = {
-      type: "usage",
-      session_id: "ses-vf",
-      ts,
-      usage: { input_tokens: 1 },
-    };
-    const input = [
-      started,
-      usage,
-      error,
-      completed({ exit_code: 1, harness_reported_error: true }),
-    ];
-    const out = await wrap(input);
-    expect(out.map((e) => e.type)).toEqual(["started", "usage", "error", "completed"]);
-    expect(out[0]).toBe(started);
-    expect(out[1]).toBe(usage);
-    expect(out[2]).toBe(error);
-  });
 });
 
 // The wiring: the real adapter run wraps its CLI stream, binds the read to the
@@ -201,7 +203,10 @@ describe("codex adapter run (wiring)", () => {
     for (const dir of profileHomes) rmSync(dir, { recursive: true, force: true });
   }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-  async function run(announceThread: boolean): Promise<HarnessEvent[]> {
+  async function run(
+    transport: "exec" | "app-server",
+    announceThread = true,
+  ): Promise<HarnessEvent[]> {
     mkdirSync(ownedTmp, { recursive: true });
     const profileHome = mkdtempSync(join(ownedTmp, "claudexor-codex-vendor-failure-"));
     profileHomes.push(profileHome);
@@ -209,6 +214,24 @@ describe("codex adapter run (wiring)", () => {
     mkdirSync(day, { recursive: true });
     copyFileSync(FIXTURE, join(day, `rollout-2026-09-15T12-42-52-${THREAD}.jsonl`));
     const adapter = createCodexAdapter({
+      ...(transport === "app-server"
+        ? {
+            runAppServer: (input) => {
+              const server = vendor({
+                threadId: THREAD,
+                turnId: "00000000-0000-7000-0000-000000000001",
+                afterTurn: [
+                  {
+                    method: "thread/status/changed",
+                    params: { threadId: THREAD, status: { type: "systemError" } },
+                  },
+                ],
+                status: "systemError",
+              });
+              return runCodexAppServer({ ...input, spawn: server.spawn, pollIntervalMs: 0 });
+            },
+          }
+        : {}),
       detectVersion: async () => "codex 0.1-test",
       probeEfforts: async () => null,
       probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
@@ -240,15 +263,27 @@ describe("codex adapter run (wiring)", () => {
     return events;
   }
 
-  it("the terminal event of a voiced failure carries codex's own code from the run's rollout", async () => {
-    const events = await run(true);
-    expect(events.some((e) => e.type === "error")).toBe(true);
-    expect(events.at(-1)?.type).toBe("completed");
-    expect(events.at(-1)?.payload?.["vendor_failure"]).toEqual(VENDOR_FAILURE);
-  });
+  it.each(["exec", "app-server"] as const)(
+    "the terminal event of a voiced %s failure carries the code from the run's rollout",
+    async (transport) => {
+      const events = await run(transport);
+      expect(events.some((e) => e.type === "error")).toBe(true);
+      const terminal = events.at(-1);
+      expect(terminal?.type).toBe("completed");
+      expect(terminal?.payload?.["vendor_failure"]).toEqual(VENDOR_FAILURE);
+      if (transport === "app-server") {
+        expect(terminal?.payload).toMatchObject({
+          native_session_id: THREAD,
+          native_turn_id: "00000000-0000-7000-0000-000000000001",
+          harness_reported_error: true,
+        });
+        expect(terminal?.payload).not.toHaveProperty("exit_code");
+      } else expect(terminal?.payload?.["exit_code"]).toBe(1);
+    },
+  );
 
   it("without an announced thread id nothing binds the rollout to this run: no vendor_failure", async () => {
-    const events = await run(false);
+    const events = await run("exec", false);
     expect(events.at(-1)?.type).toBe("completed");
     expect(events.at(-1)?.payload).toEqual({ exit_code: 1, harness_reported_error: true });
   });

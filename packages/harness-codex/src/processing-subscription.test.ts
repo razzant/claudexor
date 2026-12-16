@@ -41,22 +41,7 @@ function adapter(tiers: string[] = ["priority"]) {
 
 describe("Codex subscription allowance is native-mode qualified", () => {
   it.each(["fast", "priority"])(
-    "selects advertised ordinary %s even when Ultrafast is listed first",
-    async (tier) => {
-      const native = adapter(["ultrafast", tier]);
-      const prepared = await native.prepareProcessing!({
-        model: "model",
-        effort: "high",
-        cwd: "/fixture",
-        preference: "fast",
-        allowPaid: false,
-        credentialProfile: profile(),
-      });
-      expect(prepared.receipt.submittedNative).toBe(tier);
-    },
-  );
-  it.each(["fast", "priority"])(
-    "keeps ordinary %s and a first-listed Ultrafast apart when paid service is allowed",
+    "keeps ordinary %s and a first-listed Ultrafast apart under both payment policies",
     async (tier) => {
       const native = adapter(["ultrafast", tier]);
       const input = {
@@ -66,6 +51,12 @@ describe("Codex subscription allowance is native-mode qualified", () => {
         allowPaid: true,
         credentialProfile: profile(),
       };
+      const included = await native.prepareProcessing!({
+        ...input,
+        preference: "fast",
+        allowPaid: false,
+      });
+      expect(included.receipt.submittedNative).toBe(tier);
       const fast = await native.prepareProcessing!({ ...input, preference: "fast" });
       expect(fast.receipt).toMatchObject({ submitted: "fast", submittedNative: tier });
       expect(fast.costBasis.kind).toBe("included");
@@ -120,13 +111,17 @@ describe("Codex subscription allowance is native-mode qualified", () => {
     async (allowPaid) => {
       const native = adapter(["priority"]);
       const input = { model: "model", effort: "high", cwd: "/fixture", allowPaid };
-      for (const credentialProfile of [profile(), profile("api", true), undefined]) {
+      for (const [credentialProfile, basis] of [
+        [profile(), "included"],
+        [profile("api", true), "cash"],
+        [undefined, "unknown"],
+      ] as const) {
         const prepared = await native.prepareProcessing!({
           ...input,
           preference: "ultrafast",
           ...(credentialProfile ? { credentialProfile } : {}),
         });
-        const fastAvailable = credentialProfile?.credential_kind === "config_dir_login";
+        const fastAvailable = basis === "included";
         expect(prepared.receipt).toMatchObject({
           requested: "ultrafast",
           submitted: fastAvailable ? "fast" : "standard",
@@ -135,6 +130,20 @@ describe("Codex subscription allowance is native-mode qualified", () => {
             ? "ultrafast_unavailable; fast_selected"
             : "requested_mode_not_advertised; ordinary_service_requested",
         });
+        expect(prepared.costBasis.kind).toBe(basis);
+        if (fastAvailable && !allowPaid) {
+          const second = await native.prepareProcessing!({
+            ...input,
+            preference: "ultrafast",
+            chosen: prepared.receipt,
+            credentialProfile: profile("two"),
+          });
+          expect(second.receipt).toMatchObject({
+            submitted: "standard",
+            submittedNative: "default",
+            reason: "requested_mode_not_advertised; ordinary_service_requested",
+          });
+        }
       }
       // The same account still serves an ordinary Fast request.
       const fast = await native.prepareProcessing!({
@@ -235,7 +244,7 @@ describe("Codex subscription allowance is native-mode qualified", () => {
   it.each(["fast", "priority", "ultrafast", "scale"])(
     "re-prepares inherited %s under the same no-paid policy",
     async (tier) => {
-      const credentialProfile = profile();
+      const credentialProfile = profile("configured");
       mkdirSync(credentialProfile.isolation_locator!, { recursive: true });
       writeFileSync(
         join(credentialProfile.isolation_locator!, "config.toml"),
@@ -271,59 +280,32 @@ describe("Codex subscription allowance is native-mode qualified", () => {
     },
   );
 
-  it("reselects Ultrafast fallback for each account without borrowing inclusion or catalog", async () => {
-    const native = adapter();
-    const input = {
-      model: "model",
-      effort: "high",
-      cwd: "/fixture",
-      preference: "ultrafast" as const,
-      allowPaid: false,
-    };
-    const first = await native.prepareProcessing!({ ...input, credentialProfile: profile() });
-    expect(first.receipt).toMatchObject({ requested: "ultrafast", submittedNative: "priority" });
-    expect(first.costBasis.kind).toBe("included");
-    const second = await native.prepareProcessing!({
-      ...input,
-      chosen: first.receipt,
-      credentialProfile: profile("two"),
-    });
-    expect(second.receipt).toMatchObject({
-      submitted: "standard",
-      submittedNative: "default",
-      reason: "requested_mode_not_advertised; ordinary_service_requested",
-    });
-    const api = await native.prepareProcessing!({
-      ...input,
-      credentialProfile: profile("api", true),
-    });
-    expect(api.receipt.submittedNative).toBe("default");
-    expect(api.costBasis.kind).toBe("cash");
-    const unknown = await native.prepareProcessing!(input);
-    expect(unknown.receipt.submittedNative).toBe("default");
-    expect(unknown.costBasis.kind).toBe("unknown");
-  });
-
-  it("does not select an unadvertised mode, another model's Fast, or introduce Fast on omission", async () => {
-    const native = adapter(["ultrafast"]);
-    const input = {
-      model: "model",
-      effort: "high",
-      cwd: "/fixture",
-      credentialProfile: profile(),
-      allowPaid: false,
-    };
-    expect(
-      (await native.prepareProcessing!({ ...input, preference: "fast" })).receipt.submittedNative,
-    ).toBe("default");
-    expect(
-      (await native.prepareProcessing!({ ...input, model: "unlisted-model", preference: "fast" }))
-        .receipt.submittedNative,
-    ).toBe("default");
-    const omitted = await native.prepareProcessing!(input);
-    expect(omitted.receipt.requested).toBeNull();
-    expect(omitted.receipt.submitted).not.toBe("fast");
-  });
+  it.each([
+    ["ultrafast", "default"],
+    ["priority", "priority"],
+  ] as const)(
+    "limits Fast to an explicit request for a model that advertises it (listed tier %s)",
+    async (tier, expected) => {
+      const native = adapter([tier]);
+      const input = {
+        model: "model",
+        effort: "high",
+        cwd: "/fixture",
+        credentialProfile: profile("isolated-" + tier),
+        allowPaid: false,
+      };
+      expect(
+        (await native.prepareProcessing!({ ...input, preference: "fast" })).receipt.submittedNative,
+      ).toBe(expected);
+      expect(
+        (await native.prepareProcessing!({ ...input, model: "unlisted-model", preference: "fast" }))
+          .receipt.submittedNative,
+      ).toBe("default");
+      const omitted = await native.prepareProcessing!(input);
+      expect(omitted.receipt.requested).toBeNull();
+      expect(omitted.receipt.submitted).not.toBe("fast");
+    },
+  );
 
   it.each(["fast", "priority"])(
     "final native preparation preserves %s only on a subscription route",

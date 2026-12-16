@@ -120,6 +120,29 @@ const ofType = (events: HarnessEvent[], type: HarnessEvent["type"]) =>
 const codes = (events: HarnessEvent[]) =>
   events.map((event) => event.payload?.["code"]).filter(Boolean);
 
+function expectContinuation(input: string, turn: number) {
+  expect(input).toBe(agyPermissionContinuationNote(turn, ["command"]));
+  expect(input).toContain(`continuation ${turn} of 2`);
+  expect(input).toContain("refused: command");
+  expect(input).toContain("do not repeat it, and do not work around it");
+  expect(input).toContain("Continue the original task");
+  expect(input).toContain("work_report");
+}
+
+function expectCutSpeech(out: HarnessEvent[], key: string) {
+  const cut = out.filter((e) => e.speech?.key === key && e.speech.op === "fragment");
+  const parts = frames(AFTER_TEXT).flatMap((f) => {
+    const delta = (f.step_update as { text_delta?: string } | undefined)?.text_delta;
+    return delta ? [delta] : [];
+  });
+  expect(parts).toHaveLength(9);
+  expect(cut.map((e) => e.text)).toEqual([...parts, parts.join("")]);
+  expect(cut.at(-1)?.payload).toMatchObject({ non_success_result: true, buffered: true });
+  expect(out.filter((event) => event.speech?.op === "abandoned")).toMatchObject([
+    { type: "status", speech: { key, op: "abandoned" } },
+  ]);
+}
+
 describe("agy permission continuation (#818)", () => {
   it("continues a cut turn in the same conversation and returns the continued turn's final", async () => {
     const run = harness([{ frames: frames(AFTER_TEXT) }, { frames: frames(CONTINUED) }]);
@@ -129,8 +152,7 @@ describe("agy permission continuation (#818)", () => {
     const [first, second] = run.launched;
     expect(second!.args).toEqual([...first!.args, "--conversation", CONVERSATION]);
     expect(second!.args).toContain("--settings");
-    expect(second!.input).toBe(agyPermissionContinuationNote(1, ["command"]));
-    expect(second!.input).toContain("work_report");
+    expectContinuation(second!.input, 1);
     // Externally one try: one started, one completed, one final, no refusal flag.
     expect(ofType(out, "started")).toHaveLength(1);
     expect(ofType(out, "completed")).toHaveLength(1);
@@ -199,7 +221,7 @@ describe("agy permission continuation (#818)", () => {
     const run = harness([cut, cut, cut]);
     const out = await run.collect();
     expect(run.launched).toHaveLength(AGY_MAX_PERMISSION_CONTINUATIONS + 1);
-    expect(run.launched[2]!.input).toBe(agyPermissionContinuationNote(2, ["command"]));
+    expectContinuation(run.launched[2]!.input, 2);
     const refusals = out.filter((event) => event.permission_denial);
     expect(refusals).toHaveLength(1);
     expect(refusals[0]).toMatchObject({
@@ -224,20 +246,6 @@ describe("agy permission continuation (#818)", () => {
       continuations: 1,
       continuation_stopped: "repeated_without_progress",
     });
-  });
-
-  it("stops with the saved work when the continuation is another conversation", async () => {
-    const run = harness([
-      { frames: frames(AFTER_TEXT) },
-      { frames: inConversation(frames(CONTINUED), "another-conversation") },
-    ]);
-    const out = await run.collect();
-    expect(run.launched).toHaveLength(2);
-    expect(codes(out)).toContain("agy_permission_continuation_mismatch");
-    expect(out.filter((event) => event.permission_denial)).toHaveLength(1);
-    expect(ofType(out, "completed")).toHaveLength(1);
-    expect(ofType(out, "completed")[0]!.aborted).toBeUndefined();
-    expect(out.some((event) => event.type === "message" && event.final === true)).toBe(false);
   });
 
   it("never starts a continuation after Stop or adapter.cancel between processes", async () => {
@@ -336,17 +344,7 @@ describe("agy permission continuation (#818)", () => {
       speechKeys: true,
     });
     const out = await run.collect();
-    const cutKey = "agy-turn-ses-continuation-0";
-    const cutText = out.filter(
-      (event) => event.speech?.key === cutKey && event.speech.op === "fragment",
-    );
-    // Every streamed frame of the cut turn and its retained buffered response share the key.
-    expect(cutText.length).toBeGreaterThan(1);
-    expect(cutText.at(-1)!.payload).toMatchObject({ non_success_result: true, buffered: true });
-    expect(out.find((event) => event.speech?.op === "abandoned")).toMatchObject({
-      type: "status",
-      speech: { key: cutKey, op: "abandoned" },
-    });
+    expectCutSpeech(out, "agy-turn-ses-continuation-0");
     expect(
       out.filter((event) => event.speech?.key === "agy-turn-ses-continuation-1").length,
     ).toBeGreaterThan(0);
@@ -371,52 +369,32 @@ describe("agy permission continuation (#818)", () => {
     const differing = await harness([{ frames: frames(AFTER_TEXT) }, { frames: differingFrames }], {
       speechKeys: true,
     }).collect();
-    expect(
-      differing.find((event) => event.type === "message" && event.final === true)?.speech,
-    ).toBeUndefined();
+    const finals = differing.filter((event) => event.type === "message" && event.final === true);
+    expect(finals.map((e) => e.text)).toEqual(["DIFFERENT FINAL."]);
+    expect(finals[0]?.speech).toBeUndefined();
   });
 
-  it("never launches a continuation when Stop or adapter.cancel fires on the continuation notice yield", async () => {
-    for (const how of ["stop", "cancel"] as const) {
-      const stop = new AbortController();
-      const cancel = new AbortController();
-      const launched: AgyProcessLaunch[] = [];
-      const out: HarnessEvent[] = [];
-      const stream = runAgyWithPermissionContinuation({
-        spec: specOf(`ses-notice-${how}`, { abortSignal: stop.signal }),
+  it.each(["stop", "cancel"])(
+    "observes the %s signal while yielding the continuation notice",
+    async (how) => {
+      const controller = new AbortController();
+      const run = harness([{ frames: frames(AFTER_TEXT) }, { frames: frames(CONTINUED) }], {
+        spec: specOf("ses-notice-" + how, how === "stop" ? { abortSignal: controller.signal } : {}),
         args: ["--output-format", "stream-json"],
-        input: "first input",
-        cancelled: cancel.signal,
-        launch: (vendor) => {
-          launched.push(vendor);
-          return (async function* () {
-            for (const frame of frames(AFTER_TEXT))
-              yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
-            yield {
-              type: "completed" as const,
-              session_id: vendor.spec.session_id,
-              ts: new Date().toISOString(),
-              payload: { exit_code: 0 },
-            };
-          })();
-        },
+        cancelled: how === "cancel" ? controller.signal : undefined,
       });
-      for await (const raw of stream) {
-        const event = EventSchema.parse(raw);
-        out.push(event);
-        if (event.payload?.["code"] === "agy_permission_denial_continued") {
-          (how === "stop" ? stop : cancel).abort();
-        }
-      }
-      expect(launched).toHaveLength(1);
+      const out = await run.collect((event) => {
+        if (event.payload?.code === "agy_permission_denial_continued") controller.abort();
+      });
+      expect(run.launched).toHaveLength(1);
       expect(out.find((event) => event.permission_denial)?.payload).toMatchObject({
         continuations: 0,
         continuation_stopped: "stopped",
       });
       expect(ofType(out, "completed")).toHaveLength(1);
       expect(ofType(out, "completed")[0]!.aborted).toBe(true);
-    }
-  });
+    },
+  );
 
   it("preserves the saved permission_denial and spawn_failed diagnostic when continuation spawn fails", async () => {
     const launched: AgyProcessLaunch[] = [];
@@ -587,7 +565,12 @@ describe("agy permission continuation (#818)", () => {
       requested_session_id: "requested-conversation",
       native_session_id: CONVERSATION,
     });
-    expect(outResumed.at(-1)?.aborted).toBeUndefined();
+    for (const result of [outNoInit, outResumed]) {
+      expect(ofType(result, "completed")).toHaveLength(1);
+      expect(result.at(-1)?.type).toBe("completed");
+      expect(result.at(-1)?.aborted).toBeUndefined();
+      expect(result.at(-1)?.payload?.aborted).toBeUndefined();
+    }
   });
 
   it("rejects conflicting conversation ids on fresh Turn 0 and prevents late init from overriding premature continuation output", async () => {
@@ -671,15 +654,18 @@ describe("agy permission continuation (#818)", () => {
     });
     // Recorded pair as TWO separate adapter calls:
     // Call 1 (fresh Turn 0) -> 7530 input tokens (and records cumulative baseline).
+    const confirmed: string[] = [];
     let capturedBaseline: { input_tokens?: number; output_tokens?: number } | null = null;
     const call1 = harness([{ frames: frames(AFTER_TEXT) }], {
       spec: specOf("ses-sep-1", { singleNativeDispatch: true }),
-      onConfirmedUsage: (_id, usage) => {
+      onConfirmedUsage: (id, usage) => {
+        confirmed.push(id);
         capturedBaseline = usage;
       },
     });
     const out1 = await call1.collect();
     expect(ofType(out1, "usage").map((e) => e.usage?.input_tokens)).toEqual([7530]);
+    expect(confirmed).toEqual([CONVERSATION]);
     expect(capturedBaseline).toMatchObject({ input_tokens: 7530, output_tokens: 505 });
 
     // Call 2a (separate resume WITH confirmed baseline) -> 8758 - 7530 = 1228.
@@ -708,6 +694,15 @@ describe("agy permission continuation (#818)", () => {
       delete su["usage"];
       return { ...frame, step_update: su };
     });
+    // With no per-step counter, only the previous call's baseline can give this difference.
+    const delta = await harness([{ frames: structuredClone(noStepUsage) }], {
+      spec: resumedSpec,
+      args: ["--output-format", "stream-json", "--conversation", CONVERSATION],
+      initialUsageBaseline: capturedBaseline,
+    }).collect();
+    expect(ofType(delta, "usage").map((e) => e.usage)).toEqual([
+      { input_tokens: 1228, output_tokens: 430, cached_input_tokens: 32329 },
+    ]);
     const call2CumulativeOnly = harness([{ frames: noStepUsage }], {
       spec: resumedSpec,
       args: ["--output-format", "stream-json", "--conversation", CONVERSATION],
@@ -796,21 +791,26 @@ describe("agy permission continuation (#818)", () => {
     });
   });
 
-  it("abandons review speech on terminal denial (no_conversation / single_native_dispatch) while keeping transcript evidence", async () => {
-    const anonymous = frames(AFTER_TEXT).map((frame) =>
-      frame["event"] === "init" ? { ...frame, conversation_id: undefined } : frame,
-    );
-    const out = await harness([{ frames: anonymous }], { speechKeys: true }).collect();
-    const cutKey = "agy-turn-ses-continuation-0";
-    expect(out.find((event) => event.speech?.op === "abandoned")).toMatchObject({
-      type: "status",
-      speech: { key: cutKey, op: "abandoned" },
-    });
-    expect(out.filter((event) => event.payload?.["non_success_result"] === true)).toHaveLength(1);
-    expect(out.find((event) => event.permission_denial)?.payload).toMatchObject({
-      continuation_stopped: "no_conversation",
-    });
-  });
+  it.each(["no_conversation", "single_native_dispatch"])(
+    "abandons review speech on %s and keeps the transcript",
+    async (reason) => {
+      const one = reason === "single_native_dispatch";
+      const turn = frames(AFTER_TEXT).map((frame) =>
+        !one && frame.event === "init" ? { ...frame, conversation_id: undefined } : frame,
+      );
+      const run = harness([{ frames: turn }], {
+        speechKeys: true,
+        spec: specOf("ses-continuation", one ? { singleNativeDispatch: true } : {}),
+      });
+      const out = await run.collect();
+      expect(run.launched).toHaveLength(1);
+      expectCutSpeech(out, "agy-turn-ses-continuation-0");
+      expect(out.filter((event) => event.payload?.non_success_result === true)).toHaveLength(1);
+      expect(out.filter((e) => e.permission_denial)).toMatchObject([
+        { payload: { continuation_stopped: reason } },
+      ]);
+    },
+  );
 
   it("re-runs processingAdmission before each continuation and stops without spawning on refusal", async () => {
     let checks = 0;
@@ -1012,15 +1012,26 @@ describe("agy permission continuation (#818)", () => {
         ?.observed_model,
     ).toBe("gemini-4-carbon-high");
 
-    const mismatchedOut = await harness([
-      { frames: frames(AFTER_TEXT) },
-      { frames: inConversation(rotatedModel, "another-conversation") },
-    ]).collect();
-    expect(
-      mismatchedOut.find(
-        (event) => event.payload?.["code"] === "agy_permission_continuation_mismatch",
-      )?.observed_model,
-    ).toBeUndefined();
+    for (const turn of [frames(CONTINUED), rotatedModel]) {
+      const run = harness([
+        { frames: frames(AFTER_TEXT) },
+        { frames: inConversation(turn, "another-conversation") },
+      ]);
+      const rejected = await run.collect();
+      expect(run.launched).toHaveLength(2);
+      const failures = rejected.filter(
+        (e) => e.payload?.code === "agy_permission_continuation_mismatch",
+      );
+      expect(failures).toMatchObject([
+        { type: "status", payload: { native_session_id: "another-conversation", continuation: 1 } },
+      ]);
+      expect(failures[0]?.observed_model).toBeUndefined();
+      expect(rejected.filter((e) => e.permission_denial)).toHaveLength(1);
+      expect(ofType(rejected, "completed")).toHaveLength(1);
+      expect(rejected.at(-1)?.type).toBe("completed");
+      expect(rejected.at(-1)?.aborted).toBeUndefined();
+      expect(rejected.some((e) => e.type === "message" && e.final)).toBe(false);
+    }
   });
 
   it("does not emit saved permission_denial when an already-launched continuation is externally aborted", async () => {
@@ -1064,6 +1075,40 @@ describe("agy permission continuation (#818)", () => {
     expect(ofType(out, "completed")[0]!.aborted).toBe(true);
   });
 
+  // Only process output is scripted. The shared loop supplies the refusal
+  // flags and exit evidence from the channels it actually read.
+  async function failedContinuation(session: string, stderr: string, stdout: unknown[]) {
+    let launches = 0;
+    const out: HarnessEvent[] = [];
+    for await (const raw of runAgyWithPermissionContinuation({
+      spec: specOf(session),
+      args: ["--output-format", "stream-json"],
+      input: "first input",
+      launch: (vendor) =>
+        runCliHarness({
+          bin: process.execPath,
+          args: vendor.args,
+          input: vendor.input,
+          spec: vendor.spec,
+          label: "agy",
+          parseEvent: vendor.parseEvent,
+          observeStderr: vendor.observeStderr,
+          parseStderrFailure: vendor.parseStderrFailure,
+          ...(vendor.beforeSpawn ? { beforeSpawn: vendor.beforeSpawn } : {}),
+          spawn: async function* () {
+            const initial = ++launches === 1;
+            if (!initial) yield { type: "stderr", line: stderr };
+            for (const frame of initial ? frames(AFTER_TEXT) : stdout)
+              yield { type: "stdout", line: JSON.stringify(frame) };
+            yield { type: "exit", code: initial ? 0 : 3, signal: null };
+          },
+        }),
+    }))
+      out.push(EventSchema.parse(raw));
+    expect(launches).toBe(2);
+    return out;
+  }
+
   it("lets a confirmed continuation ending on a third-party quota limit emit rate_limit and the saved permission_denial without vendor_not_retryable", async () => {
     const quotaFrames = [
       { event: "init", conversation_id: CONVERSATION, init: { model: "claude-opus-5-5-high" } },
@@ -1084,41 +1129,7 @@ describe("agy permission continuation (#818)", () => {
       retryable: false,
       error_id: "fx-cont-429",
     })}`;
-    const launched: AgyProcessLaunch[] = [];
-    const out: HarnessEvent[] = [];
-    for await (const raw of runAgyWithPermissionContinuation({
-      spec: specOf("ses-cont-quota"),
-      args: ["--output-format", "stream-json"],
-      input: "first input",
-      launch: (vendor) => {
-        launched.push(vendor);
-        return (async function* () {
-          if (launched.length === 1) {
-            for (const frame of frames(AFTER_TEXT))
-              yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
-            yield {
-              type: "completed" as const,
-              session_id: vendor.spec.session_id,
-              ts: new Date().toISOString(),
-              payload: { exit_code: 0 },
-            };
-            return;
-          }
-          vendor.observeStderr(agyErrorQuota);
-          for (const frame of quotaFrames)
-            yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
-          yield {
-            type: "completed" as const,
-            session_id: vendor.spec.session_id,
-            ts: new Date().toISOString(),
-            payload: { exit_code: 3, harness_reported_error: true, stderr_tail: agyErrorQuota },
-          };
-        })();
-      },
-    })) {
-      out.push(EventSchema.parse(raw));
-    }
-    expect(launched).toHaveLength(2);
+    const out = await failedContinuation("ses-cont-quota", agyErrorQuota, quotaFrames);
     expect(out.filter((event) => event.permission_denial)).toHaveLength(1);
     expect(out.find((event) => event.permission_denial)?.payload).toMatchObject({
       code: "permission_denied",
@@ -1150,88 +1161,28 @@ describe("agy permission continuation (#818)", () => {
         retryable: false,
         error_id: "fx-noinit-429",
       })}`;
-      const launched: AgyProcessLaunch[] = [];
-      const out: HarnessEvent[] = [];
-      for await (const raw of runAgyWithPermissionContinuation({
-        spec: specOf(`ses-noinit-quota-${mode}`),
-        args: ["--output-format", "stream-json"],
-        input: "first input",
-        launch: (vendor) => {
-          launched.push(vendor);
-          return (async function* () {
-            if (launched.length === 1) {
-              for (const frame of frames(AFTER_TEXT))
-                yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
-              yield {
-                type: "completed" as const,
-                session_id: vendor.spec.session_id,
-                ts: new Date().toISOString(),
-                payload: { exit_code: 0 },
-              };
-              return;
-            }
-            vendor.observeStderr(agyErrorQuota);
-            if (mode === "stderr_only") {
-              const stderrErr = vendor.parseStderrFailure(agyErrorQuota, vendor.spec.session_id);
-              if (stderrErr) yield stderrErr;
-            } else {
-              if (mode === "text_then_quota_without_init") {
-                yield* (
-                  vendor.parseEvent(
-                    {
-                      event: "step_update",
-                      step_update: {
-                        step_type: "agent_response",
-                        text_delta: "UNCONFIRMED TEXT MUST NOT REACH CALLER OR REVIEW",
-                      },
-                    },
-                    vendor.spec.session_id,
-                  ) ?? []
-                );
-              }
-              yield* (
-                vendor.parseEvent(
-                  {
-                    event: "result",
-                    result: {
-                      status: "ERROR",
-                      response: "UNCONFIRMED TEXT MUST NOT REACH CALLER OR REVIEW",
-                      error: "Third-party quota reached. Resets in 3h32m4s.",
-                      usage: { input_tokens: 42, output_tokens: 1 },
-                    },
-                  },
-                  vendor.spec.session_id,
-                ) ?? []
-              );
-            }
-            const ownAborted =
-              (vendor.spec.extra["abortSignal"] as AbortSignal | undefined)?.aborted === true;
-            yield {
-              type: "completed" as const,
-              session_id: vendor.spec.session_id,
-              ts: new Date().toISOString(),
-              ...(ownAborted ? { aborted: true } : {}),
-              payload: {
-                exit_code: 3,
-                harness_reported_error: true,
-                stderr_tail: agyErrorQuota,
-                ...(ownAborted ? { aborted: true } : {}),
-              },
-            };
-          })();
-        },
-      })) {
-        out.push(EventSchema.parse(raw));
+      const withheld = "UNCONFIRMED TEXT MUST NOT REACH CALLER OR REVIEW";
+      const stdout: unknown[] = [];
+      if (mode === "text_then_quota_without_init") {
+        stdout.push({
+          event: "step_update",
+          step_update: { step_type: "agent_response", text_delta: withheld },
+        });
       }
-      expect(launched).toHaveLength(2);
+      if (mode !== "stderr_only") {
+        stdout.push({
+          event: "result",
+          result: {
+            status: "ERROR",
+            response: withheld,
+            error: "Third-party quota reached. Resets in 3h32m4s.",
+            usage: { input_tokens: 42, output_tokens: 1 },
+          },
+        });
+      }
+      const out = await failedContinuation("ses-noinit-quota-" + mode, agyErrorQuota, stdout);
       // Only the initial turn's non_success_result exists; the unconfirmed turn's text is never emitted.
-      expect(
-        out.some(
-          (event) =>
-            event.type === "message" &&
-            event.text?.includes("UNCONFIRMED TEXT MUST NOT REACH CALLER OR REVIEW"),
-        ),
-      ).toBe(false);
+      expect(out.some((e) => e.type === "message" && e.text?.includes(withheld))).toBe(false);
       expect(out.filter((event) => event.payload?.["non_success_result"] === true)).toHaveLength(1);
       expect(out.filter((event) => event.permission_denial)).toHaveLength(1);
       expect(out.find((event) => event.permission_denial)?.payload).toMatchObject({
@@ -1241,13 +1192,26 @@ describe("agy permission continuation (#818)", () => {
         continuation_stopped: "rate_limited",
       });
       expect(out.some((event) => event.request_refusal)).toBe(false);
-      if (mode !== "text_then_quota_without_init") {
-        expect(codes(out)).not.toContain("agy_permission_continuation_unconfirmed");
-      }
-      expect(out.filter((event) => event.rate_limit)).toHaveLength(1);
-      if (mode !== "stderr_only") {
-        expect(ofType(out, "usage").map((event) => event.usage?.input_tokens)).toEqual([7530, 42]);
-      }
+      const notes = codes(out).filter((code) => code === "agy_permission_continuation_unconfirmed");
+      expect(notes).toHaveLength(mode === "text_then_quota_without_init" ? 1 : 0);
+      const source = mode === "stderr_only" ? "agy_stderr" : "agy_result";
+      expect(out.filter((event) => event.rate_limit)).toMatchObject([
+        {
+          rate_limit: {
+            retry_delay_ms: 12_724_000,
+            applies_to_model_prefixes: ["claude-", "gpt-"],
+          },
+          payload: { vendor_failure: { source } },
+        },
+      ]);
+      expect(ofType(out, "usage").map((e) => e.usage?.input_tokens)).toEqual(
+        mode === "stderr_only" ? [7530] : [7530, 42],
+      );
+      if (mode === "stderr_only")
+        expect(out.at(-1)?.payload).toMatchObject({
+          harness_reported_error: true,
+          vendor_failure: { source },
+        });
       expect(ofType(out, "completed")).toHaveLength(1);
       expect(out.at(-1)!.type).toBe("completed");
       expect(ofType(out, "completed")[0]!.aborted).toBeUndefined();
@@ -1283,45 +1247,21 @@ describe("agy permission continuation (#818)", () => {
       retryable: false,
       error_id: "fx-noinit-invalid",
     })}`;
-    const launched: AgyProcessLaunch[] = [];
-    const out: HarnessEvent[] = [];
-    for await (const raw of runAgyWithPermissionContinuation({
-      spec: specOf("ses-noinit-not-retryable"),
-      args: ["--output-format", "stream-json"],
-      input: "first input",
-      launch: (vendor) => {
-        launched.push(vendor);
-        return (async function* () {
-          if (launched.length === 1) {
-            for (const frame of frames(AFTER_TEXT))
-              yield* vendor.parseEvent(frame, vendor.spec.session_id) ?? [];
-            yield {
-              type: "completed" as const,
-              session_id: vendor.spec.session_id,
-              ts: new Date().toISOString(),
-              payload: { exit_code: 0 },
-            };
-            return;
-          }
-          vendor.observeStderr(agyErrorRefusal);
-          yield {
-            type: "error" as const,
-            session_id: vendor.spec.session_id,
-            ts: new Date().toISOString(),
-            error: "agy exited with code 3",
-          };
-          yield {
-            type: "completed" as const,
-            session_id: vendor.spec.session_id,
-            ts: new Date().toISOString(),
-            payload: { exit_code: 3, harness_reported_error: true, stderr_tail: agyErrorRefusal },
-          };
-        })();
+    const out = await failedContinuation("ses-noinit-not-retryable", agyErrorRefusal, [
+      {
+        event: "result",
+        result: { status: "ERROR", response: "", error: "INVALID_ARGUMENT: bad tool schema" },
       },
-    })) {
-      out.push(EventSchema.parse(raw));
-    }
-    expect(launched).toHaveLength(2);
+    ]);
+    expect(out.at(-1)?.payload).toMatchObject({
+      exit_code: 3,
+      harness_reported_error: true,
+      vendor_failure: {
+        source: "agy_result",
+        code: "ERROR",
+        message: "INVALID_ARGUMENT: bad tool schema",
+      },
+    });
     expect(out.some((event) => event.permission_denial)).toBe(false);
     expect(out.filter((event) => event.request_refusal)).toHaveLength(1);
     expect(out.find((event) => event.request_refusal)?.request_refusal).toEqual({

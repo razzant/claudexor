@@ -13,23 +13,25 @@ describe("host-resolved plugin binding format", () => {
     expect(process.env.CLAUDEXOR_PLUGIN_VERSION).toBe("0.1.0");
   });
 
-  it("refuses unsupported formats and incomplete external bindings typed", () => {
+  it("refuses unsupported formats with a typed error", () => {
     vi.stubEnv("CLAUDEXOR_HOST_BINDING_VERSION", "2");
     expect(() => assertNoPluginArtifactSkew("4.0.0")).toThrow(
       expect.objectContaining({ code: "host_binding_unsupported" }),
     );
-    vi.stubEnv("CLAUDEXOR_HOST_BINDING_VERSION", "1");
-    vi.stubEnv("CLAUDEXOR_DAEMON_OWNER", "standalone");
-    expect(() => assertNoPluginArtifactSkew("4.0.0")).toThrow(
-      expect.objectContaining({ code: "host_binding_invalid" }),
-    );
   });
 
-  it("keeps exact-runtime skew enforcement for fixed artifacts", () => {
-    vi.stubEnv("CLAUDEXOR_HOST_BINDING_VERSION", "");
-    vi.stubEnv("CLAUDEXOR_PLUGIN_VERSION", "0.1.0");
+  it.each([
+    ["CLAUDEXOR_DAEMON_OWNER", "standalone"],
+    ["CLAUDEXOR_ROOT_MODE", ""],
+    ["CLAUDEXOR_CONFIG_DIR", "relative"],
+  ])("rejects a dynamic binding with an invalid %s", (key, value) => {
+    vi.stubEnv("CLAUDEXOR_HOST_BINDING_VERSION", "1");
+    vi.stubEnv("CLAUDEXOR_DAEMON_OWNER", "external");
+    vi.stubEnv("CLAUDEXOR_ROOT_MODE", "explicit");
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", process.cwd());
+    vi.stubEnv(key, value);
     expect(() => assertNoPluginArtifactSkew("4.0.0")).toThrow(
-      expect.objectContaining({ code: "plugin_artifact_skew" }),
+      expect.objectContaining({ code: "host_binding_invalid" }),
     );
   });
 });

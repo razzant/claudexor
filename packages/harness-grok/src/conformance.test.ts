@@ -32,7 +32,21 @@ describe("Grok recorded stream conformance", () => {
         expect(stats.errors).toBe(0);
         expect(events.find((event) => event.final)?.text).toBe("OK");
       }
+      const usage = events.find((event) => event.type === "usage")?.usage;
+      if (name === "errors/quota.jsonl") {
+        expect(stats.errors).toBe(1);
+        expect(events.find((event) => event.rate_limit)?.rate_limit?.retry_delay_ms).toBe(60_000);
+        expect(events.some((event) => event.final)).toBe(false);
+        expect(usage).toMatchObject({ input_tokens: 10, output_tokens: 0, cached_input_tokens: 0 });
+      }
       if (name === "write.jsonl") {
+        // Recorded 1.0.67 has disjoint uncached and cache-read input.
+        expect(usage).toMatchObject({ input_tokens: 6086, cached_input_tokens: 9856 });
+        expect(usage?.input_token_usage).toEqual({
+          total_tokens: 15942,
+          cache_read_tokens: 9856,
+          cache_write_tokens: 0,
+        });
         expect(stats.toolCalls).toBeGreaterThan(0);
         expect(stats.toolResults).toBe(stats.toolCalls);
         expect(stats.fileChanges).toBe(1);

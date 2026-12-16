@@ -21,6 +21,7 @@ type Scenario = {
   cleanup?: Cleanup;
   systemError?: boolean;
   malformed?: boolean;
+  barePeer?: boolean;
   stopFrames?: unknown[];
   cancelAt?: "before-terminal" | "during-stop" | "after-cleanup";
 };
@@ -44,14 +45,16 @@ async function collect(s: Scenario = {}): Promise<HarnessEvent[]> {
         if (request.method === "initialize") push({ id: request.id, result: {} });
         if (request.method === "thread/start") {
           push({ id: request.id, result: { thread: { id: "root" } } });
-          push({
-            method: "mcpServer/startupStatus/updated",
-            params: { threadId: "root", name: "required", status: "ready" },
-          });
+          if (!s.barePeer)
+            push({
+              method: "mcpServer/startupStatus/updated",
+              params: { threadId: "root", name: "required", status: "ready" },
+            });
         }
         if (request.method === "turn/start") {
           push({ id: request.id, result: { turn: { id: "turn" } } });
-          push({ method: "turn/started", params: { threadId: "root", turn: { id: "turn" } } });
+          const scope = s.barePeer ? {} : { threadId: "root" };
+          push({ method: "turn/started", params: { ...scope, turn: { id: "turn" } } });
           if (s.malformed) replies.push("not-json");
           if (s.text !== "")
             push({
@@ -66,7 +69,7 @@ async function collect(s: Scenario = {}): Promise<HarnessEvent[]> {
           push({
             method: "turn/completed",
             params: {
-              threadId: "root",
+              ...scope,
               turn: {
                 id: "turn",
                 ...(s.status === null ? {} : { status: s.status ?? "completed" }),
@@ -131,9 +134,9 @@ async function collect(s: Scenario = {}): Promise<HarnessEvent[]> {
         intent: "implement",
         prompt: "review",
         cwd: process.cwd(),
-        extra_mcp_servers: [
-          { name: "required", command: "unused-fixture", args: [], required: true },
-        ],
+        extra_mcp_servers: s.barePeer
+          ? []
+          : [{ name: "required", command: "unused-fixture", args: [], required: true }],
       }),
       extra: { abortSignal: externalAbort.signal },
     },
@@ -188,6 +191,12 @@ describe("Codex normal completion versus cleanup uncertainty", () => {
     },
   );
   it.each([
+    {
+      name: "survivor only",
+      text: "",
+      barePeer: true,
+      cleanup: { ...limitation, survivors: [43], unresolved: [] },
+    },
     { name: "survivor", cleanup: { ...limitation, survivors: [43] } },
     {
       name: "other reason",
@@ -208,17 +217,30 @@ describe("Codex normal completion versus cleanup uncertainty", () => {
     { name: "no answer", text: "" },
     { name: "system error", systemError: true },
   ])("keeps $name outside the exception", async (scenario) => {
-    const events = await collect(scenario);
+    const { survivors, unresolved } = scenario.cleanup ?? limitation;
+    const failure = {
+      code: "codex_control_loss",
+      termination_unconfirmed: { survivors, unresolved },
+    };
+    const events = await collect({
+      ...scenario,
+      cleanup: structuredClone(scenario.cleanup ?? limitation),
+    });
     expect(events.some((e) => e.final)).toBe(false);
-    expect(events.some((e) => e.type === "error")).toBe(true);
-    expect(events.at(-1)?.payload?.["termination_unconfirmed"]).toBeTruthy();
+    expect(events.filter((e) => e.type === "completed")).toHaveLength(1);
+    expect(events.find((e) => e.type === "error")?.payload).toEqual(failure);
+    expect(events.at(-1)).toMatchObject({ type: "completed", payload: failure });
   });
   it("preserves an independent protocol failure without inventing a cleanup event", async () => {
     const events = await collect({ malformed: true });
     expect(events.some((e) => e.final)).toBe(false);
-    expect(events.find((e) => e.type === "error")?.error).toContain(
-      "Invalid Codex app-server frame",
-    );
+    const error = events.find((e) => e.type === "error");
+    expect(error?.error).toContain("Invalid Codex app-server frame");
+    expect(events.at(-1)?.type).toBe("completed");
+    for (const event of [error, events.at(-1)]) {
+      expect(event?.payload?.code).toBe("codex_app_server_failure");
+      expect(event?.payload).not.toHaveProperty("termination_unconfirmed");
+    }
   });
   it.each(["before-terminal", "during-stop", "after-cleanup"] as const)(
     "does not promote cancellation %s",

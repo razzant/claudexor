@@ -66,12 +66,18 @@ beforeEach(() => {
 });
 afterEach(() => clearCodexEffortCache());
 
+// Wait for model/list itself. The first await inside read() observes the binary.
+async function inFlight(env = HOME_A) {
+  const { probe, running } = controlledProbe();
+  const late = read(probe, env);
+  await vi.waitFor(() => expect(running).toHaveLength(1), { interval: 1 });
+  return { late, running, probe };
+}
+
 describe("a clear voids a probe already in flight (#610)", () => {
   it("answers its own caller but stores nothing, so the next read probes again", async () => {
-    const { probe, running } = controlledProbe();
-    const late = read(probe);
+    const { late, running } = await inFlight();
     clearCodexEffortCache();
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(0));
     running[0]!(account("old-account"));
     // The caller asked before the change, so it keeps the answer it asked for...
     expect(await late).toEqual({ catalog: account("old-account"), live: true });
@@ -82,34 +88,36 @@ describe("a clear voids a probe already in flight (#610)", () => {
     expect(next.calls()).toBe(1);
   });
 
-  it("cannot overwrite the answer a probe after the clear stored", async () => {
-    const { probe, running } = controlledProbe();
-    const late = read(probe);
-    clearCodexEffortCache();
-    const fresh = answering(account("new-account"));
-    expect((await read(fresh.probe)).catalog.defaultModel).toBe("new-account");
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(0));
-    running[0]!(account("old-account"));
-    expect((await late).catalog.defaultModel).toBe("old-account");
-    const later = answering(account("unexpected"));
-    expect((await read(later.probe)).catalog.defaultModel).toBe("new-account");
-    expect(later.calls()).toBe(0);
-  });
+  it.each(["success", "failure"])(
+    "a late %s cannot overwrite the live answer stored after a clear",
+    async (result) => {
+      const { late, running } = await inFlight();
+      clearCodexEffortCache();
+      const fresh = answering(account("new-account"));
+      expect((await read(fresh.probe)).catalog.defaultModel).toBe("new-account");
+      const previous = result === "success" ? account("old-account") : null;
+      running[0]!(previous);
+      expect(await late).toEqual({
+        catalog: previous ?? CODEX_EFFORT_SNAPSHOT,
+        live: previous !== null,
+      });
+      const later = answering(account("unexpected"));
+      expect(await read(later.probe)).toEqual({ catalog: account("new-account"), live: true });
+      expect(later.calls()).toBe(0);
+    },
+  );
 
   it("leaves nothing to serve while the probe after the clear is still running", async () => {
-    const { probe, running } = controlledProbe();
-    const late = read(probe);
+    const { probe, running, late } = await inFlight();
     clearCodexEffortCache();
     const newer = read(probe);
-    await vi.waitFor(() => expect(running).toHaveLength(2));
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(running).toHaveLength(2), { interval: 1 });
     running[0]!(account("old-account"));
     await late;
     // A read in the gap asks for itself; it is not handed the earlier account.
     const gap = answering(account("gap-account"));
     expect((await read(gap.probe)).catalog.defaultModel).toBe("gap-account");
     expect(gap.calls()).toBe(1);
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(1));
     running[1]!(account("new-account"));
     await newer;
     const later = answering(account("unexpected"));
@@ -117,26 +125,10 @@ describe("a clear voids a probe already in flight (#610)", () => {
     expect(later.calls()).toBe(0);
   });
 
-  it("cannot replace a live answer stored after the clear with its own failure", async () => {
-    const { probe, running } = controlledProbe();
-    const late = read(probe);
-    clearCodexEffortCache();
-    await read(answering(account("new-account")).probe);
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(0));
-    running[0]!(null);
-    // Its own caller still degrades to the snapshot, as any failed probe does.
-    expect(await late).toEqual({ catalog: CODEX_EFFORT_SNAPSHOT, live: false });
-    const later = answering(account("unexpected"));
-    expect(await read(later.probe)).toEqual({ catalog: account("new-account"), live: true });
-    expect(later.calls()).toBe(0);
-  });
-
   it("cannot replace the fallback a failed probe after the clear stored", async () => {
-    const { probe, running } = controlledProbe();
-    const late = read(probe);
+    const { late, running } = await inFlight();
     clearCodexEffortCache();
     expect((await read(answering(null).probe)).live).toBe(false);
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(0));
     running[0]!(account("old-account"));
     await late;
     // The earlier account's catalog never stands in for the failed read: the
@@ -152,13 +144,18 @@ describe("a clear voids a probe already in flight (#610)", () => {
 
 describe("the clear has no scope, and each home pays one probe to recover (#610)", () => {
   it("drops every home and voids every home's flight, then each home caches again", async () => {
-    await read(answering(account("a-before")).probe, HOME_A);
-    await read(answering(account("b-before")).probe, HOME_B);
-    const { probe, running } = controlledProbe();
-    const late = read(probe, HOME_C);
+    for (const [env, name] of [
+      [HOME_A, "a-before"],
+      [HOME_B, "b-before"],
+    ] as const) {
+      const prior = answering(account(name));
+      expect((await read(prior.probe, env)).catalog.defaultModel).toBe(name);
+      expect((await read(prior.probe, env)).catalog.defaultModel).toBe(name);
+      expect(prior.calls()).toBe(1);
+    }
+    const { late, running } = await inFlight(HOME_C);
     clearCodexEffortCache();
     expect(codexEffortCacheSize()).toBe(0);
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(0));
     running[0]!(account("c-before"));
     await late;
     expect(codexEffortCacheSize()).toBe(0);
@@ -177,11 +174,9 @@ describe("the clear has no scope, and each home pays one probe to recover (#610)
   });
 
   it("a late answer for one home leaves what another home stored after the clear", async () => {
-    const { probe, running } = controlledProbe();
-    const late = read(probe, HOME_A);
+    const { late, running } = await inFlight(HOME_A);
     clearCodexEffortCache();
     await read(answering(account("b-after")).probe, HOME_B);
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(0));
     running[0]!(account("a-before"));
     await late;
 
@@ -195,26 +190,13 @@ describe("the clear has no scope, and each home pays one probe to recover (#610)
 });
 
 describe("with no clear in between, the cache keeps its ordinary behavior", () => {
-  it("serves a probe that finished before a clear until that clear, then probes once", async () => {
-    const first = answering(account("old-account"));
-    await read(first.probe);
-    await read(first.probe);
-    expect(first.calls()).toBe(1);
-    clearCodexEffortCache();
-    const second = answering(account("new-account"));
-    await read(second.probe);
-    expect((await read(second.probe)).catalog.defaultModel).toBe("new-account");
-    expect(second.calls()).toBe(1);
-  });
-
   it("keeps two probes that overlap with no clear between them: the last answer serves", async () => {
     const { probe, running } = controlledProbe();
     const first = read(probe);
     const second = read(probe);
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(1));
+    await vi.waitFor(() => expect(running).toHaveLength(2), { interval: 1 });
     running[1]!(account("second-answer"));
     await second;
-    await vi.waitFor(() => expect(running.length).toBeGreaterThan(0));
     running[0]!(account("first-answer"));
     await first;
     const later = answering(account("unexpected"));
@@ -246,26 +228,34 @@ describe("with no clear in between, the cache keeps its ordinary behavior", () =
 
 describe("a run's effort follows the catalog of the account now behind its home", () => {
   const spec = { session_id: "codex-610", model_hint: null, effort_hint: "ultra" } as const;
-  const resolve = (catalog: CodexEffortCatalog) =>
+  const resolve = (probeEfforts: CodexEffortProbe) =>
     codexRunEffortResolution(
       spec,
       {
-        probeEfforts: async () => catalog,
+        probeEfforts,
         nowMs: () => clock,
         detectVersion: async () => "codex-cli fixture",
       },
       HOME_A,
     );
 
-  it("sends the new account's level once the clear has dropped the earlier ladder", async () => {
-    const earlier = account("old-account", ["low", "ultra"]);
-    const later = account("new-account", ["low", "high"]);
-    expect((await resolve(earlier)).resolution.submitted).toBe("ultra");
-    // Same home, same binary: an ordinary cache hit keeps the earlier ladder...
-    expect((await resolve(later)).resolution.submitted).toBe("ultra");
+  it("prepares the new account's level after clearing a completed probe", async () => {
+    const earlier = answering(account("old-account", ["low", "ultra"]));
+    const later = answering(account("new-account", ["low", "high"]));
+    expect((await resolve(earlier.probe)).resolution.submitted).toBe("ultra");
+    expect((await resolve(later.probe)).resolution.submitted).toBe("ultra");
+    expect(earlier.calls()).toBe(1);
+    expect(later.calls()).toBe(0);
     clearCodexEffortCache();
-    // ...and after the clear the level is resolved against the new one.
-    expect((await resolve(later)).resolution.submitted).toBe("high");
+    const next = await resolve(later.probe);
+    expect(next.resolution.submitted).toBe("high");
+    expect(next.event?.effort_resolution).toMatchObject({
+      requested: "ultra",
+      submitted: "high",
+      source: "live_probe",
+    });
+    expect((await resolve(later.probe)).resolution.submitted).toBe("high");
+    expect(later.calls()).toBe(1);
   });
 });
 

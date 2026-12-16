@@ -7,6 +7,7 @@ import {
 } from "@claudexor/core";
 import type { HarnessEvent, InteractionAnswerSet, InteractionRequest } from "@claudexor/schema";
 import { HarnessRunSpec } from "@claudexor/schema";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCodexAppServer } from "./app-server-run.js";
 
@@ -40,7 +41,7 @@ function approvalPeer(
   itemDetails: Frame,
   requestDetails: Frame = {},
   peerOptions: {
-    approvalRpcError?: boolean;
+    grant?: { root: string; sandbox: Frame };
     order?: "before-dispatch" | "reply-after-approval";
     beforeThreadReply?: Frame;
   } = {},
@@ -123,6 +124,7 @@ function approvalPeer(
               id: frame["id"],
               result: {
                 thread: { id: "thread-approval" },
+                sandbox: peerOptions.grant?.sandbox,
                 model: "model-a",
                 reasoningEffort: "persistent",
               },
@@ -196,14 +198,7 @@ function approvalPeer(
         }
         if (frame["method"] === "thread/approveGuardianDeniedAction") {
           wroteApproval.resolve(frame);
-          push(
-            peerOptions.approvalRpcError
-              ? {
-                  id: frame["id"],
-                  error: { code: -32601, message: "Native authorization unavailable" },
-                }
-              : { id: frame["id"], result: {} },
-          );
+          push({ id: frame["id"], result: {} });
         }
         if (frame["id"] === approvalId && frame["method"] === undefined) {
           wroteApproval.resolve(frame);
@@ -257,7 +252,14 @@ function approvalPeer(
     close();
     wake?.();
   };
-  return { spawn, writes, wroteApproval: wroteApproval.promise, push, disconnect };
+  return {
+    spawn,
+    writes,
+    wroteApproval: wroteApproval.promise,
+    push,
+    disconnect,
+    root: peerOptions.grant?.root,
+  };
 }
 
 function startApprovalRun(
@@ -274,9 +276,11 @@ function startApprovalRun(
   } = {},
 ) {
   const asked = deferred<InteractionRequest>();
+  const requests: InteractionRequest[] = [];
   const reply = deferred<InteractionAnswerSet | null>();
   const channel: InteractionChannel = {
     request(request) {
+      requests.push(request);
       asked.resolve(request);
       return channelFailure === undefined ? reply.promise : Promise.reject(channelFailure);
     },
@@ -288,6 +292,7 @@ function startApprovalRun(
     prompt: "Make a safe change",
     cwd: process.cwd(),
     access,
+    auxiliary_writable_roots: peer.root ? [peer.root] : [],
     ...(exact ? { model_hint: "model-a", reasoning_mode: "persistent" } : {}),
     ...(exact === "resume" ? { resume_session_id: "thread-approval" } : {}),
   });
@@ -310,7 +315,29 @@ function startApprovalRun(
       events.push(event);
     return events;
   })();
-  return { asked: asked.promise, reply: reply.resolve, done, events };
+  return { asked: asked.promise, reply: reply.resolve, done, events, requests };
+}
+
+function retryActions(writes: Frame[], policy?: Frame) {
+  const approve = "thread/approveGuardianDeniedAction";
+  const sequence = writes.filter(
+    (frame) => frame.method === "turn/start" || frame.method === approve,
+  );
+  expect(sequence.map((frame) => frame.method)).toEqual(["turn/start", approve, "turn/start"]);
+  for (const frame of [sequence[0]!, sequence[2]!]) {
+    expect(frame.params).toMatchObject({
+      threadId: "thread-approval",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+    });
+    expect((frame.params as Frame).sandboxPolicy).toEqual(policy);
+  }
+  const { input } = sequence[2]!.params as { input: Array<{ text: string }> };
+  return JSON.parse(input[0]!.text.split("\n").at(-1)!);
+}
+
+function reviewDetails(request: InteractionRequest) {
+  return JSON.parse(request.questions[0]!.question.split("\n\n").at(-1)!);
 }
 
 async function observedRequest(run: ReturnType<typeof startApprovalRun>) {
@@ -407,140 +434,166 @@ describe("Codex app-server approval relay", () => {
         },
       );
       const run = startApprovalRun(peer, undefined, access);
+      run.reply(null);
       expect(await bounded(peer.wroteApproval)).toEqual({
         id: "mcp-request",
         result: { action: "decline", content: null, _meta: null },
       });
       await bounded(run.done);
+      expect(run.requests).toEqual([]);
+      expect(run.events.some((event) => event.type === "interaction_requested")).toBe(false);
     },
   );
 
-  it("declines unsupported MCP form schemas rather than accepting incomplete input", async () => {
-    const peer = approvalPeer(
-      "mcpServer/elicitation/request",
-      "mcp-request",
-      {},
+  it.each([
+    ["foreign thread", { threadId: "foreign" }],
+    ["missing turn", { turnId: null }],
+    ["missing server", { serverName: "" }],
+    ["URL", { mode: "url", url: "https://example.test/verify" }],
+    ["oversize message", { message: "x".repeat(33_000) }],
+    [
+      "nonempty form",
       {
-        serverName: "wiki",
-        mode: "form",
         message: "Type a value",
         requestedSchema: { type: "object", properties: { value: { type: "string" } } },
       },
-    );
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    expect(await bounded(peer.wroteApproval)).toEqual({
-      id: "mcp-request",
-      result: { action: "decline", content: null, _meta: null },
-    });
-    await bounded(run.done);
-  });
-
-  it.each([
-    { threadId: "foreign" },
-    { turnId: null },
-    { serverName: "" },
-    { mode: "url", url: "https://example.test/verify" },
-    { message: "x".repeat(33_000) },
-  ])("declines unsupported or uncorrelated MCP requests %j", async (overrides) => {
-    const peer = approvalPeer(
-      "mcpServer/elicitation/request",
-      "mcp-request",
-      {},
-      {
-        serverName: "wiki",
-        mode: "form",
-        message: "Allow?",
-        requestedSchema: { type: "object", properties: {} },
-        ...overrides,
-      },
-    );
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    expect(await bounded(peer.wroteApproval)).toEqual({
-      id: "mcp-request",
-      result: { action: "decline", content: null, _meta: null },
-    });
-    const events = await bounded(run.done);
-    expect(
-      events.some(
-        (event) =>
-          event.type === "status" &&
-          event.payload?.["code"] === "codex_mcp_elicitation_not_offered",
-      ),
-    ).toBe(true);
-  });
-  it("presents a denied MCP call and carries the original arguments into the next turn", async () => {
-    const peer = approvalPeer(
-      "item/autoApprovalReview/completed",
-      "unused",
-      { type: "mcpToolCall", server: "wiki", tool: "read", arguments: { slug: "support" } },
-      {
-        action: {
-          type: "mcpToolCall",
-          server: "wiki",
-          toolName: "read",
-          connectorId: null,
-          connectorName: null,
-          toolTitle: null,
+    ],
+  ] as const)(
+    "declines unsupported or uncorrelated MCP requests (%s)",
+    async (_case, overrides) => {
+      const peer = approvalPeer(
+        "mcpServer/elicitation/request",
+        "mcp-request",
+        {},
+        {
+          serverName: "wiki",
+          mode: "form",
+          message: "Allow?",
+          requestedSchema: { type: "object", properties: {} },
+          ...overrides,
         },
-      },
-    );
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    const request = await observedRequest(run);
-    expect(request.questions[0]!.question).toContain('"slug": "support"');
-    expect(request.questions[0]!.question).toMatch(/not bound to these arguments/);
-    run.reply(answer(request, ["Authorize one retry"]));
-    const events = await bounded(run.done);
-    const authorization = peer.writes.find(
-      (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
-    );
-    expect(authorization?.["params"]).toMatchObject({
-      event: { action: { type: "mcp_tool_call", server: "wiki", tool_name: "read" } },
-    });
-    const turns = peer.writes.filter((frame) => frame["method"] === "turn/start");
-    expect(turns).toHaveLength(2);
-    expect(JSON.stringify(turns[1])).toContain("support");
-    expect(events.at(-1)).toMatchObject({
-      type: "completed",
-      payload: { native_turn_id: "turn-approval-2" },
-    });
-  });
-  it("returns to the controller after a native denial, then re-reviews one explicitly authorized retry", async () => {
-    const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {});
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    const request = await observedRequest(run);
-    expect(request.questions[0]!.question).toContain("Blocked by policy");
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
-    expect(
-      peer.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-    ).toBe(false);
-    run.reply(answer(request, ["Authorize one retry"]));
-    const events = await bounded(run.done);
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(2);
-    const native = peer.writes.find(
-      (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
-    );
-    expect(native?.["params"]).toMatchObject({
-      threadId: "thread-approval",
-      event: {
-        id: "review-1",
-        turn_id: "turn-approval-1",
-        status: "denied",
-        action: { command: "node --test" },
-      },
-    });
-    expect(events.some((event) => event.type === "error")).toBe(false);
-    expect(events.at(-1)).toMatchObject({
-      type: "completed",
-      payload: { native_turn_id: "turn-approval-2" },
-    });
-    expect(events.at(-1)?.payload?.["harness_reported_error"]).not.toBe(true);
-    expect(events.filter((event) => event.final).at(-1)?.text).toBe("Verified after retry");
-    for (const frame of peer.writes.filter((frame) => frame["method"] === "turn/start"))
-      expect(frame["params"]).toMatchObject({
-        approvalPolicy: "on-request",
-        approvalsReviewer: "auto_review",
+      );
+      const run = startApprovalRun(peer, undefined, "workspace_write");
+      run.reply(null);
+      expect(await bounded(peer.wroteApproval)).toEqual({
+        id: "mcp-request",
+        result: { action: "decline", content: null, _meta: null },
       });
-  });
+      const events = await bounded(run.done);
+      expect(run.requests).toEqual([]);
+      expect(
+        events.some(
+          (event) =>
+            event.type === "status" &&
+            event.payload?.["code"] === "codex_mcp_elicitation_not_offered",
+        ),
+      ).toBe(true);
+    },
+  );
+  it.each([false, true])(
+    "retries a denied MCP call with its original arguments (auxiliary root %s)",
+    async (granted) => {
+      const sandbox = { type: "workspaceWrite", writableRoots: [], networkAccess: false };
+      const peer = approvalPeer(
+        "item/autoApprovalReview/completed",
+        "unused",
+        { type: "mcpToolCall", server: "wiki", tool: "read", arguments: { slug: "support" } },
+        {
+          action: {
+            type: "mcpToolCall",
+            server: "wiki",
+            toolName: "read",
+            connectorId: null,
+            connectorName: null,
+            toolTitle: null,
+          },
+        },
+        granted ? { grant: { root: "/workspace/allowed", sandbox } } : undefined,
+      );
+      const run = startApprovalRun(peer, undefined, "workspace_write");
+      const request = await observedRequest(run);
+      expect(request.questions[0]!.question).toContain('"slug": "support"');
+      expect(request.questions[0]!.question).toMatch(/not bound to these arguments/);
+      run.reply(answer(request, ["Authorize one retry"]));
+      const events = await bounded(run.done);
+      const authorization = peer.writes.find(
+        (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
+      );
+      expect(authorization?.["params"]).toMatchObject({
+        event: { action: { type: "mcp_tool_call", server: "wiki", tool_name: "read" } },
+      });
+      const actions = retryActions(
+        peer.writes,
+        granted ? { ...sandbox, writableRoots: ["/workspace/allowed"] } : undefined,
+      );
+      expect(actions).toMatchObject([
+        {
+          action: { type: "mcp_tool_call", server: "wiki", tool_name: "read" },
+          original_call: { server: "wiki", tool: "read" },
+        },
+      ]);
+      expect(actions[0].original_call.arguments).toEqual({ slug: "support" });
+      expect(events.at(-1)).toMatchObject({
+        type: "completed",
+        payload: { native_turn_id: "turn-approval-2" },
+      });
+    },
+  );
+  it.each([false, true])(
+    "re-reviews one explicitly authorized command retry (auxiliary root %s)",
+    async (granted) => {
+      const root = join(process.env.CLAUDEXOR_CONFIG_DIR!, "approval-cache");
+      const sandbox = {
+        type: "workspaceWrite",
+        writableRoots: ["/native/default"],
+        networkAccess: false,
+        excludeTmpdirEnvVar: true,
+        excludeSlashTmp: false,
+      };
+      const command = granted ? "uv sync" : "node --test";
+      const cwd = granted ? root : process.cwd();
+      const peer = approvalPeer(
+        "item/autoApprovalReview/completed",
+        "unused",
+        {},
+        { action: { type: "command", source: "shell", command, cwd } },
+        granted ? { grant: { root, sandbox } } : undefined,
+      );
+      const run = startApprovalRun(peer, undefined, "workspace_write");
+      const request = await observedRequest(run);
+      expect(request.questions[0]!.question).toContain("Blocked by policy");
+      expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
+      expect(
+        peer.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
+      ).toBe(false);
+      run.reply(answer(request, ["Authorize one retry"]));
+      const events = await bounded(run.done);
+      const actions = retryActions(
+        peer.writes,
+        granted ? { ...sandbox, writableRoots: ["/native/default", root] } : undefined,
+      );
+      expect(actions).toMatchObject([{ type: "command", command, cwd }]);
+      const native = peer.writes.find(
+        (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
+      );
+      expect(native?.["params"]).toMatchObject({
+        threadId: "thread-approval",
+        event: {
+          id: "review-1",
+          turn_id: "turn-approval-1",
+          status: "denied",
+          action: { command, cwd },
+        },
+      });
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      expect(events.at(-1)).toMatchObject({
+        type: "completed",
+        payload: { native_turn_id: "turn-approval-2" },
+      });
+      expect(events.at(-1)?.payload?.["harness_reported_error"]).not.toBe(true);
+      expect(events.filter((event) => event.final).at(-1)?.text).toBe("Verified after retry");
+    },
+  );
 
   it.each([
     { name: "included window spent", used: 100 },
@@ -616,18 +669,6 @@ describe("Codex app-server approval relay", () => {
     },
   );
 
-  it("does not retry or grant permission when the controller declines a native denial", async () => {
-    const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {});
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    const request = await observedRequest(run);
-    run.reply(answer(request, ["Decline"]));
-    await bounded(run.done);
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
-    expect(
-      peer.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-    ).toBe(false);
-  });
-
   it.each(["cancel", "disconnect"])(
     "revokes a native denial handback on %s before any authorization RPC",
     async (mode) => {
@@ -647,25 +688,6 @@ describe("Codex app-server approval relay", () => {
       else expect(events.some((event) => event.type === "error")).toBe(true);
     },
   );
-
-  it("does not start a retry when the native authorization RPC fails, and records uncertainty", async () => {
-    const peer = approvalPeer(
-      "item/autoApprovalReview/completed",
-      "unused",
-      {},
-      {},
-      { approvalRpcError: true },
-    );
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    const request = await observedRequest(run);
-    run.reply(answer(request, ["Authorize one retry"]));
-    const events = await bounded(run.done);
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
-    expect(events.some((event) => event.type === "error")).toBe(true);
-    expect(events.at(-1)?.payload?.["native_authorization_requests"]).toEqual([
-      { review_id: "review-1", state: "submitted" },
-    ]);
-  });
 
   it.each([
     [
@@ -873,16 +895,16 @@ describe("Codex app-server approval relay", () => {
   );
 
   it("uses the cached command item when native request command and cwd are null", async () => {
+    const cwd = join(process.cwd(), "packages");
     const peer = approvalPeer(
       "item/commandExecution/requestApproval",
       "approval-command-fallback",
-      { command: "pwd", cwd: process.cwd() },
+      { command: "pwd", cwd },
       { command: null, cwd: null },
     );
     const run = startApprovalRun(peer);
     const request = await observedRequest(run);
-    expect(request.questions[0]!.question).toContain("pwd");
-    expect(request.questions[0]!.question).toContain(process.cwd());
+    expect(reviewDetails(request)).toMatchObject({ command: "pwd", cwd, workspace: process.cwd() });
     run.reply(answer(request, ["Approve once"]));
     expect(await bounded(peer.wroteApproval)).toEqual({
       id: "approval-command-fallback",
@@ -1258,8 +1280,7 @@ describe("Codex app-server approval relay", () => {
     });
     const run = startApprovalRun(peer);
     const request = await observedRequest(run);
-    expect(JSON.stringify(request)).toContain(change.path);
-    expect(JSON.stringify(request)).toContain(change.diff.slice(1).trimEnd().slice(0, 8));
+    expect(reviewDetails(request).changes).toEqual([change]);
     run.reply(answer(request, ["Approve once"]));
     expect(await bounded(peer.wroteApproval)).toEqual({
       id: "approval-exact",

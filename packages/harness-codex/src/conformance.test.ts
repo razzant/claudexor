@@ -10,11 +10,7 @@ import {
   type spawnProcess,
 } from "@claudexor/core";
 import { HarnessRunSpec, type HarnessEvent, type InteractionRequest } from "@claudexor/schema";
-import {
-  CodexAppServerController,
-  codexAppServerEvents,
-  runCodexAppServer,
-} from "./app-server-run.js";
+import { CodexAppServerController, runCodexAppServer } from "./app-server-run.js";
 import { parseCodexEvent, type CodexParseState } from "./parse.js";
 import { parse as parseYaml } from "yaml";
 
@@ -60,51 +56,49 @@ function parseLines(raw: string): {
 }
 
 describe("codex adapter conformance fixtures", () => {
-  it("maps recorded app-server retry notices to schema-valid nonterminal activity", () => {
-    const events = readFileSync(join(FIXTURES, "app-server/retry-status-0.156.1.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .flatMap((line) => codexAppServerEvents(JSON.parse(line), "ses-fixture", {}) ?? []);
-    expect(events).toHaveLength(2);
-    expect(
-      events.every((event) => event.type === "status" && event.status?.kind === "api_retry"),
-    ).toBe(true);
-    const stats = validateTypedStream(events);
-    expect(stats.errors).toBe(0);
-    expect(stats.completed).toBe(0);
-  });
-
-  it("maps the recorded 0.156.1 app-server stream with lifecycle parity", () => {
+  it("maps the recorded 0.156.1 app-server stream with lifecycle parity", async () => {
     const name = "app-server/recorded-run-0.156.1.jsonl";
-    const state: CodexParseState = { startedEmitted: true };
-    const events: HarnessEvent[] = [
-      {
-        type: "started",
+    const lines = readFileSync(join(FIXTURES, name), "utf8").split("\n").filter(Boolean);
+    // This capture contains notifications only. Supply replies to the adapter's own RPCs.
+    const reply = (id: number, result: unknown) => JSON.stringify({ id, result });
+    const { spawn } = appServerReplay([
+      reply(1, {}),
+      reply(2, { thread: { id: "thread-fixture" } }),
+      reply(3, { turn: { id: "turn-fixture" } }),
+      ...lines,
+      reply(4, { thread: { status: { type: "idle" } } }),
+      reply(5, { goal: null }),
+      reply(6, { data: [] }),
+    ]);
+    const events: HarnessEvent[] = [];
+    for await (const event of runCodexAppServer({
+      bin: "codex",
+      args: [],
+      env: {},
+      spawn,
+      pollIntervalMs: 0,
+      spec: HarnessRunSpec.parse({
         session_id: "ses-fixture",
-        ts: "2026-09-25T00:00:00.000Z",
-        payload: { native_session_id: "thread-fixture", native_turn_id: "turn-fixture" },
-      },
-    ];
-    for (const line of readFileSync(join(FIXTURES, name), "utf8").split("\n").filter(Boolean)) {
-      const notification = JSON.parse(line) as Record<string, unknown>;
-      const mapped = codexAppServerEvents(notification, "ses-fixture", state);
-      if (mapped) events.push(...mapped);
-      if (notification["method"] === "turn/completed") {
-        const final = parseCodexEvent({ type: "turn.completed", usage: {} }, "ses-fixture", state);
-        if (final) events.push(...final.filter((event) => event.type !== "usage"));
-        events.push({
-          type: "completed",
-          session_id: "ses-fixture",
-          ts: "2026-09-25T00:00:00.000Z",
-        });
-      }
-    }
-
+        intent: "explain",
+        cwd: process.cwd(),
+        access: "readonly",
+        prompt: "Run `printf fixture-ok` in the shell, then reply with exactly: fixture complete",
+      }),
+    }))
+      events.push(event);
+    expect(events[0]).toMatchObject({
+      type: "started",
+      payload: { native_session_id: "thread-fixture", native_turn_id: "turn-fixture" },
+    });
+    expect(events.at(-1)?.type).toBe("completed");
+    expect(events.find((event) => event.final)?.text).toBe("fixture complete");
     const expectations = manifest.fixtures[name]?.expectations;
     expect(expectations).toBeTruthy();
     expect(streamExpectationViolations(events, expectations!)).toEqual([]);
     const stats = validateTypedStream(events);
     expect(stats.started).toBe(1);
+    expect(stats.completed).toBe(1);
+    expect(stats.errors).toBe(0);
     expect(stats.toolCalls).toBe(1);
     expect(stats.toolResults).toBe(1);
     expect(stats.statuslessToolResults).toBe(0);
@@ -307,8 +301,22 @@ describe("codex live-message fixture (turn/steer)", () => {
         native_context_window: { requested_tokens: null, observed_tokens: 258_400 },
       }),
     ]);
+    const frames = lines.filter((line) => JSON.parse(line).method === "account/rateLimits/updated");
+    expect(frames).toHaveLength(4);
     const quotaEvents = events.filter((event) => event.quota);
     expect(quotaEvents).toHaveLength(4);
+    // These sanitized zero and epoch values describe the recording, not live headroom.
+    for (const event of quotaEvents) {
+      expect(event.quota?.constraints).toMatchObject([
+        {
+          id: "codex:primary",
+          used_ratio: 0,
+          window_seconds: null,
+          resets_at: "1970-01-01T00:00:00.000Z",
+        },
+      ]);
+      expect(event.payload).toEqual({ codex_credits_depleted: true });
+    }
     expect(quotaEvents.every((event) => event.quota?.source === "codex_app_server_event")).toBe(
       true,
     );

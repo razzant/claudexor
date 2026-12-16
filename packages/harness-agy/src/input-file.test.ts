@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,7 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { promptWithInstructions } from "@claudexor/core";
 import {
   AGY_INLINE_INPUT_MAX_BYTES,
   AGY_INPUT_PART_MAX_BYTES,
@@ -56,12 +56,24 @@ const join_ = (paths: string[] = []) => Buffer.concat(paths.map((path) => readFi
 
 describe("agy input delivery (#653)", () => {
   it.each([
-    ["prompt only", "Review the change.", undefined, []],
-    ["instructions and note", "Review.", "  caller rules\n", ["ENGINE NOTE (read-only): x"]],
-    ["note only", "Review.", undefined, ["ENGINE NOTE: y"]],
+    ["prompt only", "Review the change.", undefined, [], "Review the change."],
+    [
+      "instructions and note",
+      "Review.",
+      "  caller rules\n",
+      ["ENGINE NOTE (read-only): x"],
+      "[SYSTEM INSTRUCTIONS]\ncaller rules\n\nENGINE NOTE (read-only): x\n[END SYSTEM INSTRUCTIONS]\n\nReview.",
+    ],
+    [
+      "note only",
+      "Review.",
+      undefined,
+      ["ENGINE NOTE: y"],
+      "[SYSTEM INSTRUCTIONS]\nENGINE NOTE: y\n[END SYSTEM INSTRUCTIONS]\n\nReview.",
+    ],
   ])(
     "keeps %s inline and byte-identical below the bound",
-    (_label, prompt, instructions, notes) => {
+    (_label, prompt, instructions, notes, expected) => {
       const dir = contextDir();
       const delivery = agyInputDelivery({
         prompt,
@@ -71,20 +83,14 @@ describe("agy input delivery (#653)", () => {
         unreadable: null,
         sessionId: "s",
       });
-      expect(delivery).toEqual({
-        kind: "inline",
-        input: promptWithInstructions({
-          prompt,
-          instructions: [instructions?.trim(), ...notes].filter(Boolean).join("\n\n"),
-        }),
-      });
-      expect(() => readdirSync(dir)).toThrow();
+      expect(delivery).toEqual({ kind: "inline", input: expected });
+      expect(existsSync(dir)).toBe(false);
     },
   );
 
   it("switches exactly at the bound and does not count short engine notes against the caller's inline allowance", () => {
     const dir = contextDir();
-    const at = "a".repeat(AGY_INLINE_INPUT_MAX_BYTES);
+    const at = "a".repeat(128 * 1024);
     expect(
       agyInputDelivery({
         prompt: at,
@@ -93,8 +99,8 @@ describe("agy input delivery (#653)", () => {
         dir,
         unreadable: null,
         sessionId: "s",
-      }).kind,
-    ).toBe("inline");
+      }),
+    ).toEqual({ kind: "inline", input: at });
     // A caller prompt right at the 128 KiB limit still fits inline even with a
     // workspace_write/readonly engine note and unreadable file delivery.
     const withNote = agyInputDelivery({
@@ -105,9 +111,12 @@ describe("agy input delivery (#653)", () => {
       unreadable: 'the profile\'s toolPermission "strict" asks before every read',
       sessionId: "s",
     });
-    expect(withNote.kind).toBe("inline");
-    if (withNote.kind === "inline")
-      expect(withNote.input).toContain("ENGINE NOTE (workspace_write)");
+    expect(withNote).toEqual({
+      kind: "inline",
+      input:
+        "[SYSTEM INSTRUCTIONS]\nENGINE NOTE (workspace_write): commands leaving the sandbox are refused.\n[END SYSTEM INSTRUCTIONS]\n\n" +
+        at,
+    });
     expect(
       agyInputDelivery({
         prompt: `${at}b`,
@@ -319,20 +328,25 @@ describe("agy input delivery (#653)", () => {
       sessionId: "s",
     };
     const first = agyInputDelivery(args);
-    const second = agyInputDelivery(args);
-    expect(second).toMatchObject({
-      kind: "files",
-      input: first.kind === "files" ? first.input : "",
-    });
-    expect(readdirSync(dir)).toEqual([expect.stringMatching(/^agy-input-[0-9a-f]{64}$/)]);
-    const part = listed(first.kind === "files" ? first.input : "").task![0]!;
+    expect(first.kind).toBe("files");
+    if (first.kind !== "files") return;
+    const entries = readdirSync(dir);
+    expect(entries).toEqual([expect.stringMatching(/^agy-input-[0-9a-f]{64}$/)]);
+    const part = join(dir, entries[0]!, "task-001.txt");
+    expect(listed(first.input).task?.[0]).toBe(part);
+    const before = lstatSync(part);
+    expect(before.isFile()).toBe(true);
+    expect(agyInputDelivery(args)).toMatchObject({ kind: "files", input: first.input });
+    expect(readdirSync(dir)).toEqual(entries);
+    expect(lstatSync(part)).toMatchObject({ dev: before.dev, ino: before.ino });
     writeFileSync(part, "tampered");
     const third = agyInputDelivery(args);
     expect(third).toMatchObject({
       kind: "refused",
       error: expect.stringContaining("nothing was sent"),
     });
-    expect(readdirSync(dir)).toHaveLength(1);
+    expect(readdirSync(dir)).toEqual(entries);
+    expect(readFileSync(part, "utf8")).toBe("tampered");
   });
 
   it("refuses rather than cutting when the files cannot be delivered", () => {
@@ -398,7 +412,7 @@ describe("splitParts", () => {
   });
 
   it("ends a part at its last line break when one fits", () => {
-    const parts = splitParts(Buffer.from("aaaa\nbbbbbbbbbb\ncc"), 8);
-    expect(parts.map((part) => part.toString())).toEqual(["aaaa\n", "bbbbbbbb", "bb\ncc"]);
+    const parts = splitParts(Buffer.from("aa\na\nbbbbbbbbbb\ncc"), 8);
+    expect(parts.map((part) => part.toString())).toEqual(["aa\na\n", "bbbbbbbb", "bb\ncc"]);
   });
 });

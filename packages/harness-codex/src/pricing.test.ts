@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { estimateCodexCostUsd, priceForModel } from "./pricing.js";
 
 const ENV_KEYS = [
@@ -8,19 +8,21 @@ const ENV_KEYS = [
 ] as const;
 
 describe("codex pricing", () => {
+  beforeEach(() => {
+    for (const key of ENV_KEYS) vi.stubEnv(key, undefined);
+  });
   afterEach(() => {
-    for (const k of ENV_KEYS) delete process.env[k];
+    vi.unstubAllEnvs();
   });
 
   it("estimates cost from token usage and explicitly configured rates", () => {
     process.env.CLAUDEXOR_CODEX_PRICE_INPUT = "1.25";
     process.env.CLAUDEXOR_CODEX_PRICE_OUTPUT = "10";
-    const usd = estimateCodexCostUsd("gpt-5-codex", {
-      input_tokens: 1_000_000,
-      output_tokens: 1_000_000,
-    });
-    // 1M input * $1.25/M + 1M output * $10/M = 11.25
-    expect(usd).toBeCloseTo(11.25, 5);
+    const usage = { input_tokens: 1_000_000, output_tokens: 1_000_000 };
+    expect(estimateCodexCostUsd("gpt-5-codex", usage)).toBeCloseTo(11.25, 5);
+    process.env.CLAUDEXOR_CODEX_PRICE_INPUT = "2";
+    process.env.CLAUDEXOR_CODEX_PRICE_OUTPUT = "20";
+    expect(estimateCodexCostUsd("gpt-5-codex", usage)).toBeCloseTo(22, 5);
   });
 
   it("returns undefined when there are no token counts (never fabricate cost)", () => {
@@ -40,8 +42,6 @@ describe("codex pricing", () => {
       cached_input_tokens: 400_000,
     });
     expect(usd).toBeCloseTo(0.8, 8);
-    // The buggy double-count would have charged 1M*1.25/M + 400k*0.125/M = 1.30.
-    expect(usd).not.toBeCloseTo(1.3, 5);
   });
 
   it("clamps cached tokens that exceed input", () => {
@@ -53,16 +53,6 @@ describe("codex pricing", () => {
     });
     // cached clamped to 100 -> non-cached 0; cost = 100 cached tokens * $0.125/M.
     expect(usd).toBeCloseTo((100 / 1e6) * 0.125, 10);
-  });
-
-  it("honors env price overrides", () => {
-    process.env.CLAUDEXOR_CODEX_PRICE_INPUT = "2";
-    process.env.CLAUDEXOR_CODEX_PRICE_OUTPUT = "20";
-    const usd = estimateCodexCostUsd("gpt-5-codex", {
-      input_tokens: 1_000_000,
-      output_tokens: 1_000_000,
-    });
-    expect(usd).toBeCloseTo(22, 5);
   });
 
   it.each(["gpt-6-astra", "gpt-5.6-sol", "gpt-5-codex", "future-mini"])(
@@ -81,7 +71,7 @@ describe("codex pricing", () => {
 
   it("requires a cached-input rate only when cached tokens were used", () => {
     process.env.CLAUDEXOR_CODEX_PRICE_INPUT = "2";
-    expect(estimateCodexCostUsd("gpt-6-astra", { input_tokens: 1000 })).toBeCloseTo(0.002);
+    expect(estimateCodexCostUsd("gpt-6-astra", { input_tokens: 1000 })).toBeCloseTo(0.002, 8);
     expect(
       estimateCodexCostUsd("gpt-6-astra", { input_tokens: 1000, cached_input_tokens: 100 }),
     ).toBeUndefined();

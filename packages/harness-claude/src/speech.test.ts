@@ -86,6 +86,7 @@ const abandoned = (id: unknown, from: unknown): Frame =>
 describe("claude speech identity: recorded 2.1.311 controlled-endpoint streams", () => {
   it("keys each response incarnation's text block once; fragments and its exact completion share it; the result stays unkeyed", () => {
     const events = parseAll(fixture("recorded-partial-messages.jsonl"));
+    expect(joinedRuns(events)).toEqual([]);
     expect(speech(events)).toEqual([
       ["message", "Checking", "K1", "fragment", false],
       ["message", " the file", "K1", "fragment", false],
@@ -113,6 +114,7 @@ describe("claude speech identity: recorded 2.1.311 controlled-endpoint streams",
     );
     expect(starts.map((f) => f["api_message_id"])).toEqual(["msg_mb_A", "msg_mb_B"]);
     const events = parseAll(frames);
+    expect(joinedRuns(events)).toEqual([]);
     expect(speech(events)).toEqual([
       ["message", "Two checks:", "K1", "fragment", false],
       ["message", " first.", "K1", "fragment", false],
@@ -125,9 +127,9 @@ describe("claude speech identity: recorded 2.1.311 controlled-endpoint streams",
       ["message", "Both files are missing.", "K3", "complete", false],
       ["message", "Both files are missing.", null, null, true],
     ]);
-    expect(events.filter((e) => e.type === "tool_call").every((e) => e.speech === undefined)).toBe(
-      true,
-    );
+    const calls = events.filter((e) => e.type === "tool_call");
+    expect(calls.map((e) => e.tool?.use_id)).toEqual(["toolu_mb_1", "toolu_mb_2"]);
+    expect(calls.every((e) => e.speech === undefined)).toBe(true);
   });
 
   it("never links a same-id replay to the abandoned incarnation; the abandon marker is the CLI's own and keeps the partial text", () => {
@@ -138,6 +140,7 @@ describe("claude speech identity: recorded 2.1.311 controlled-endpoint streams",
     // Native fact: the retried response reused the abandoned response's id.
     expect(starts.map((f) => f["api_message_id"])).toEqual(["msg_rp_X", "msg_rp_X", "msg_rp_Y"]);
     const events = parseAll(frames);
+    expect(joinedRuns(events)).toEqual([]);
     expect(speech(events)).toEqual([
       ["message", "Checking", "K1", "fragment", false],
       ["message", " the", "K1", "fragment", false],
@@ -153,7 +156,9 @@ describe("claude speech identity: recorded 2.1.311 controlled-endpoint streams",
     ]);
     const marker = events.find((e) => e.speech?.op === "abandoned")!;
     expect(marker.payload).toEqual({ code: "speech_abandoned", from_block_index: 0 });
-    expect(events.find((e) => e.status?.kind === "api_retry")?.speech).toBeUndefined();
+    const retry = events.find((e) => e.status?.kind === "api_retry");
+    expect(retry?.type).toBe("status");
+    expect(retry?.speech).toBeUndefined();
   });
 
   it("never emits a complete link in a text_runs_joined incarnation; each run's one frame names the keys it joins", () => {
@@ -178,15 +183,6 @@ describe("claude speech identity: recorded 2.1.311 controlled-endpoint streams",
       ["Part one. Part two.", ["K1", "K2"]],
       ["Done.", ["K3"]],
     ]);
-  });
-
-  it("names no run outside a text_runs_joined incarnation", () => {
-    for (const name of [
-      "recorded-partial-messages.jsonl",
-      "recorded-partial-multiblock.jsonl",
-      "recorded-partial-replay.jsonl",
-    ])
-      expect(joinedRuns(parseAll(fixture(name))), name).toEqual([]);
   });
 });
 
@@ -301,13 +297,19 @@ describe("claude speech identity: ambiguity stays unlinked", () => {
 
   it("keeps keys unique across repeated parsers for the same session (amendment 3)", () => {
     const frames = [start("m1"), blockStart(0), delta(0, "a"), assistant("m1", [text("a")])];
+    const responseKey = (events: HarnessEvent[]) => {
+      const key = events[0]?.speech?.key;
+      expect(key).toEqual(expect.any(String));
+      expect(key).not.toBe("");
+      expect(events.map((e) => e.speech)).toEqual([
+        { key, op: "fragment" },
+        { key, op: "complete" },
+      ]);
+      return key;
+    };
     const first = parseAll(frames);
     const second = parseAll(frames);
-    const keys = (events: HarnessEvent[]) => events.map((e) => e.speech?.key);
-    expect(new Set(keys(first)).size).toBe(1);
-    expect(new Set(keys(second)).size).toBe(1);
-    expect(keys(first)[0]).not.toBe(keys(second)[0]);
-    expect(keys(first)[0]).toMatch(/^claude:[0-9a-f]{12}:1:0$/);
+    expect(responseKey(first)).not.toBe(responseKey(second));
   });
 
   it("refuses identity on id disagreement, missing ids and unopened blocks", () => {
@@ -437,14 +439,21 @@ describe("claude speech identity: ambiguity stays unlinked", () => {
         delta(2, "partial"),
         blockStop(2),
         stopFrame,
-      ]).filter((e) => e.speech?.op === "abandoned");
-    const marked = run(abandoned("m1", 0));
-    expect(marked).toHaveLength(1);
-    expect(marked[0]?.payload).toEqual({ code: "speech_abandoned", from_block_index: 0 });
-    expect(run(abandoned("m2", 0))).toEqual([]);
-    expect(run(abandoned("m1", 3))).toEqual([]);
-    for (const bad of [-1, "0", 1.5, null]) expect(run(abandoned("m1", bad))).toEqual([]);
-    expect(run(stop())).toEqual([]);
+      ]);
+    for (const from of [0, 2]) {
+      const events = run(abandoned("m1", from));
+      const key = events.find((e) => e.text === "partial")?.speech?.key;
+      expect(key).toBeTruthy();
+      expect(key).not.toBe(events.find((e) => e.text === "done")?.speech?.key);
+      const marked = events.filter((e) => e.speech?.op === "abandoned");
+      expect(marked).toMatchObject([{ type: "status", speech: { key } }]);
+      expect(marked[0]?.payload).toEqual({ code: "speech_abandoned", from_block_index: from });
+    }
+    const marks = (stopFrame: Frame) => run(stopFrame).filter((e) => e.speech?.op === "abandoned");
+    expect(marks(abandoned("m2", 0))).toEqual([]);
+    expect(marks(abandoned("m1", 3))).toEqual([]);
+    for (const bad of [-1, "0", 1.5, null]) expect(marks(abandoned("m1", bad))).toEqual([]);
+    expect(marks(stop())).toEqual([]);
   });
 
   it("never keys thinking, the ExitPlanMode plan, tool events or anything a result emits", () => {
@@ -463,6 +472,15 @@ describe("claude speech identity: ambiguity stays unlinked", () => {
       { type: "result", subtype: "success", result: "x", structured_output: { answer: 1 } },
       { type: "result", subtype: "error_during_execution", result: "partial" },
     ]);
+    expect(events.slice(0, 3)).toMatchObject([
+      { type: "thinking", text: "Plan it." },
+      { type: "message", text: "# Plan" },
+      { type: "tool_call", tool: { name: "ExitPlanMode", use_id: "tu_p" } },
+    ]);
+    expect(events.find((e) => e.payload?.["non_success_result"])).toMatchObject({
+      type: "status",
+      text: "partial",
+    });
     expect(events.every((e) => e.speech === undefined)).toBe(true);
     expect(events.filter((e) => e.final === true).map((e) => e.payload?.["final_source"])).toEqual([
       "result",
@@ -472,9 +490,10 @@ describe("claude speech identity: ambiguity stays unlinked", () => {
 
   it("keeps the stateless helper unkeyed: it observes no lifecycle", () => {
     expect(parseClaudeEvent(start("m1"), "ses-1")).toEqual([]);
-    expect(parseClaudeEvent(delta(0, "t", { api_message_id: "m1" }), "ses-1")?.[0]?.speech).toBe(
-      undefined,
-    );
+    expect(parseClaudeEvent(blockStart(0), "ses-1")).toEqual([]);
+    const out = parseClaudeEvent(delta(0, "t", { api_message_id: "m1" }), "ses-1");
+    expect(out).toMatchObject([{ type: "message", text: "t", payload: { delta: true } }]);
+    expect(out?.[0]?.speech).toBeUndefined();
   });
 
   it("keeps a typed speech through the schema and refuses malformed ones", () => {

@@ -35,12 +35,12 @@ describe("node_repl suppression — config-aware (must never break scoped homes)
   });
 
   it("disables node_repl in BOTH exec branches when suppressNodeRepl is set", () => {
-    expect(codexExecArgs(spec, { suppressNodeRepl: true }).join(" ")).toContain(
-      "mcp_servers.node_repl.enabled=false",
-    );
-    expect(
-      codexExecArgs({ ...spec, resume_session_id: "s" }, { suppressNodeRepl: true }).join(" "),
-    ).toContain("mcp_servers.node_repl.enabled=false");
+    for (const input of [spec, { ...spec, resume_session_id: "s" }]) {
+      const args = codexExecArgs(input, { suppressNodeRepl: true });
+      const index = args.indexOf("mcp_servers.node_repl.enabled=false");
+      expect(index).toBeGreaterThan(0);
+      expect(args[index - 1]).toBe("-c");
+    }
   });
 
   it("codexConfigHasNodeRepl is true ONLY when the loaded config actually defines node_repl", () => {
@@ -56,49 +56,56 @@ describe("node_repl suppression — config-aware (must never break scoped homes)
 });
 
 describe("codexBrowserArgs", () => {
-  it("injects nothing when no browser this run", () => {
-    expect(codexBrowserArgs(null)).toEqual([]);
-  });
+  function overrides(args: string[]) {
+    expect(args.length % 2).toBe(0);
+    for (let i = 0; i < args.length; i += 2) expect(args[i]).toBe("-c");
+    return args.filter((_, index) => index % 2 === 1);
+  }
 
-  it("injects nothing under external_context_policy off (defense-in-depth, mirrors claude)", () => {
+  it("injects no overrides when the browser is absent or web access is off", () => {
+    expect(codexBrowserArgs(null)).toEqual([]);
     expect(codexBrowserArgs({ output_dir: null, headless: true }, "off")).toEqual([]);
   });
 
-  it("injects the Playwright MCP as `-c mcp_servers.browser.*` overrides (stateless)", () => {
-    const args = codexBrowserArgs({ output_dir: "/runs/r1/browser", headless: false });
-    // The override is paired `-c key=value` flags — no scoped config.toml write.
-    expect(args[0]).toBe("-c");
-    const joined = args.join(" ");
-    expect(joined).toContain("mcp_servers.browser.command=");
-    expect(joined).toContain("mcp_servers.browser.args=");
-    expect(joined).toContain("browser-mcp-launcher");
-    expect(joined).not.toContain("@latest");
-    expect(joined).not.toContain("npx");
-    // Headed by default (no --headless), and the output dir rides the args array.
-    expect(joined).not.toContain("--headless");
-    expect(joined).toContain("--output-dir=/runs/r1/browser");
-    expect(joined).toContain("startup_timeout_sec");
+  it.each([
+    { headless: false, output_dir: "/runs/r1/browser" },
+    { headless: true, output_dir: null },
+  ])("passes paired Browser MCP overrides (headless $headless)", (browser) => {
+    const args = codexBrowserArgs({ ...browser });
+    const flags = overrides(args);
+    expect(flags).toContain(`mcp_servers.browser.command=${JSON.stringify(process.execPath)}`);
+    expect(flags).toContain("mcp_servers.browser.startup_timeout_sec=90");
+    const prefix = "mcp_servers.browser.args=";
+    const values = flags.filter((flag) => flag.startsWith(prefix));
+    expect(values).toHaveLength(1);
+    const launch = JSON.parse(values[0]!.slice(prefix.length)) as string[];
+    expect(launch[0]).toContain("browser-mcp-launcher");
+    expect(launch.includes("--headless")).toBe(browser.headless);
+    expect(launch.filter((arg) => arg.startsWith("--output-dir="))).toEqual(
+      browser.output_dir ? [`--output-dir=${browser.output_dir}`] : [],
+    );
+    expect(args.join(" ")).not.toContain("@latest");
+    expect(args.join(" ")).not.toContain("npx");
   });
 
-  it("honors headless", () => {
-    const args = codexBrowserArgs({ output_dir: null, headless: true }).join(" ");
-    expect(args).toContain("--headless");
-  });
-
-  it("codexExecArgs appends browser overrides before the stdin prompt operand", () => {
-    const args = codexExecArgs({
-      access: "workspace_write",
-      model_hint: null,
-      effort_hint: null,
-      external_context_policy: "auto",
-      prompt: "do it",
-      attachments: [],
-      browser: { output_dir: "/runs/r1/browser", headless: false },
-    });
-    expect(args[args.length - 1]).toBe("-");
-    expect(args).not.toContain("do it");
-    expect(args.join(" ")).toContain("mcp_servers.browser.args=");
-  });
+  it.each([{ output_dir: "/runs/r1/browser", headless: false }, null])(
+    "places browser overrides before the stdin operand only when selected (%j)",
+    (browser) => {
+      const args = codexExecArgs({
+        access: "workspace_write",
+        model_hint: null,
+        effort_hint: null,
+        external_context_policy: "auto",
+        prompt: "do it",
+        attachments: [],
+        browser,
+      });
+      expect(args[args.length - 1]).toBe("-");
+      expect(args).not.toContain("do it");
+      if (browser) expect(args.join(" ")).toContain("mcp_servers.browser.args=");
+      else expect(args.join(" ")).not.toContain("mcp_servers.browser");
+    },
+  );
 
   it("injects an env-bearing extra MCP server (the belt) with PER-KEY env overrides, never a single JSON-object env string", () => {
     const args = codexBrowserArgs(null, "auto", [
@@ -113,13 +120,12 @@ describe("codexBrowserArgs", () => {
         required: true,
       },
     ]);
+    const flags = overrides(args);
     const joined = args.join(" ");
-    // command + args of the belt still ride.
-    expect(joined).toContain("mcp_servers.claudexor.command=");
-    expect(joined).toContain("mcp_servers.claudexor.args=");
-    // Each env entry is its own dotted `-c` override with a TOML-quoted value.
-    expect(joined).toContain('mcp_servers.claudexor.env.CLAUDEXOR_DELEGATION_DEPTH="0"');
-    expect(joined).toContain('mcp_servers.claudexor.env.CLAUDEXOR_DELEGATION_MAX_SUBRUNS="8"');
+    expect(flags).toContain('mcp_servers.claudexor.command="/node"');
+    expect(flags).toContain('mcp_servers.claudexor.args=["/cli.js","mcp","serve-belt"]');
+    expect(flags).toContain('mcp_servers.claudexor.env.CLAUDEXOR_DELEGATION_DEPTH="0"');
+    expect(flags).toContain('mcp_servers.claudexor.env.CLAUDEXOR_DELEGATION_MAX_SUBRUNS="8"');
     // The crash form — a single `env=<JSON object string>` — must NEVER appear:
     // codex's `-c` parser rejects a string where it expects a map and dies at startup.
     expect(joined).not.toContain("mcp_servers.claudexor.env=");
@@ -127,7 +133,7 @@ describe("codexBrowserArgs", () => {
     // One `-c` flag per env key (no merged object), asserted structurally.
     const envFlags = args.filter((a) => a.startsWith("mcp_servers.claudexor.env."));
     expect(envFlags).toHaveLength(2);
-    expect(joined).toContain("mcp_servers.claudexor.required=true");
+    expect(flags).toContain("mcp_servers.claudexor.required=true");
   });
 
   it("omits env and required overrides for an optional extra MCP server", () => {
@@ -140,21 +146,11 @@ describe("codexBrowserArgs", () => {
         required: false,
       },
     ]);
+    const flags = overrides(args);
+    expect(flags).toContain('mcp_servers.browserless.command="/node"');
+    expect(flags).toContain('mcp_servers.browserless.args=["/x.js"]');
     expect(args.join(" ")).not.toContain(".env");
     expect(args.join(" ")).not.toContain("mcp_servers.browserless.required");
-  });
-
-  it("codexExecArgs omits browser overrides when browser is null", () => {
-    const args = codexExecArgs({
-      access: "workspace_write",
-      model_hint: null,
-      effort_hint: null,
-      external_context_policy: "auto",
-      prompt: "do it",
-      attachments: [],
-      browser: null,
-    });
-    expect(args.join(" ")).not.toContain("mcp_servers.browser");
   });
 });
 

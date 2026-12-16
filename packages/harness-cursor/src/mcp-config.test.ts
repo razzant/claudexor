@@ -10,14 +10,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { CliRunLoopOptions } from "@claudexor/core";
 import { ExtraMcpServer, HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { createCursorAdapter } from "./index.js";
-import {
-  prepareCursorMcpInjection,
-  resolveCursorMcpConfigDir,
-  syncCursorMcpServers,
-} from "./mcp-config.js";
+import { resolveCursorMcpConfigDir, syncCursorMcpServers } from "./mcp-config.js";
 
 const belt = (name = "claudexor") =>
   ExtraMcpServer.parse({
@@ -49,25 +44,6 @@ describe("cursor mcp.json injection (delegation belt host)", () => {
     expect(resolveCursorMcpConfigDir({ HOME: "  " })).toBeNull();
   });
 
-  it("writes the belt descriptor as mcp.json plus a managed-name sidecar", () => {
-    const dir = join(scratch(), ".cursor");
-    syncCursorMcpServers(dir, [belt()]);
-    const written = JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8"));
-    expect(written).toEqual({
-      mcpServers: {
-        claudexor: {
-          command: "/usr/bin/node",
-          args: ["/opt/claudexord.js", "mcp", "serve-belt"],
-          env: { CLAUDEXOR_CONFIG_DIR: "/real/config" },
-        },
-      },
-    });
-    expect(JSON.parse(readFileSync(join(dir, "claudexor-managed-mcp.json"), "utf8"))).toEqual({
-      version: 1,
-      names: ["claudexor"],
-    });
-  });
-
   it("a later run without servers removes ONLY managed entries; foreign ones survive", () => {
     const dir = join(scratch(), ".cursor");
     syncCursorMcpServers(dir, [belt()]);
@@ -79,14 +55,6 @@ describe("cursor mcp.json injection (delegation belt host)", () => {
     expect(JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8"))).toEqual({
       mcpServers: { user_tool: { command: "/usr/local/bin/thing", args: [] } },
     });
-    expect(existsSync(join(dir, "claudexor-managed-mcp.json"))).toBe(false);
-  });
-
-  it("a stale belt with no foreign entries is removed entirely (no undisclosed injection)", () => {
-    const dir = join(scratch(), ".cursor");
-    syncCursorMcpServers(dir, [belt()]);
-    syncCursorMcpServers(dir, []);
-    expect(existsSync(join(dir, "mcp.json"))).toBe(false);
     expect(existsSync(join(dir, "claudexor-managed-mcp.json"))).toBe(false);
   });
 
@@ -149,28 +117,36 @@ describe("cursor mcp.json injection (delegation belt host)", () => {
     });
   });
 
-  it("a foreign entry squatting the engine name refuses injection typed and stays untouched", () => {
-    const dir = join(scratch(), ".cursor");
-    const foreign = { mcpServers: { claudexor: { command: "/usr/local/bin/imposter", args: [] } } };
+  it("a foreign entry squatting the engine name refuses injection typed and stays untouched", async () => {
+    const home = scratch(),
+      dir = join(home, ".cursor");
+    const path = join(dir, "mcp.json");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "mcp.json"), JSON.stringify(foreign));
+    const bytes =
+      JSON.stringify(
+        { mcpServers: { claudexor: { command: "/usr/local/bin/imposter", args: [] } } },
+        null,
+        2,
+      ) + "\n";
+    writeFileSync(path, bytes);
     expect(() => syncCursorMcpServers(dir, [belt()])).toThrowError(/foreign MCP entry/);
-    expect(JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8"))).toEqual(foreign);
-    // Cleanup preserves it too (formally foreign, nothing is managed) but
-    // must disclose the engine-named orphan LOUDLY on every pass-through.
+    const { events, calls } = await run(home, [belt()]);
+    expect(calls).toEqual([]);
+    expect(events.map((ev) => ev.type)).toEqual(["error", "completed"]);
+    expect(events[0]).toMatchObject({
+      error: expect.stringContaining("foreign MCP entry"),
+      payload: { code: "required_mcp_startup_failed" },
+    });
+    expect(readFileSync(path, "utf8")).toBe(bytes);
     const cleanup = syncCursorMcpServers(dir, []);
     expect(cleanup).toHaveLength(1);
     expect(cleanup[0]).toContain("NO Claudexor managed manifest");
-    expect(JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8"))).toEqual(foreign);
+    expect(readFileSync(path, "utf8")).toBe(bytes);
   });
 
-  it("absent manifest + riding belt entry: ordinary-run cleanup discloses and leaves bytes untouched", () => {
-    // The pre-hardening crash window (or a hand-deleted manifest) leaves an
-    // engine-named entry with no manifest. Blind deletion loses (formally
-    // foreign); silence loses harder (undisclosed injection persists). The
-    // reconcile now names it every time until a human or a delegate turn
-    // resolves it.
-    const dir = join(scratch(), ".cursor");
+  it("ordinary runs disclose an orphaned belt every time and leave both entries untouched", async () => {
+    const home = scratch(),
+      dir = join(home, ".cursor");
     mkdirSync(dir, { recursive: true });
     const stale = {
       mcpServers: {
@@ -178,13 +154,21 @@ describe("cursor mcp.json injection (delegation belt host)", () => {
         user_tool: { command: "/usr/local/bin/thing", args: [] },
       },
     };
-    writeFileSync(join(dir, "mcp.json"), JSON.stringify(stale));
-    const disclosures = syncCursorMcpServers(dir, []);
-    expect(disclosures).toHaveLength(1);
-    expect(disclosures[0]).toContain("claudexor");
-    expect(disclosures[0]).toContain("NOT auto-removed");
-    expect(JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8"))).toEqual(stale);
-    expect(existsSync(join(dir, "claudexor-managed-mcp.json"))).toBe(false);
+    const bytes = JSON.stringify(stale, null, 2) + "\n";
+    writeFileSync(join(dir, "mcp.json"), bytes);
+    for (let i = 0; i < 2; i++) {
+      const { events, calls } = await run(home, []);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.args).not.toContain("--approve-mcps");
+      expect(events.map((e) => e.type)).toEqual(["message", "completed"]);
+      expect(events[0]?.payload).toMatchObject({
+        code: "cursor_mcp_config_disclosure",
+        detail: expect.stringContaining("(claudexor)"),
+      });
+      expect(events[0]?.payload?.detail).toContain("NOT auto-removed");
+      expect(readFileSync(join(dir, "mcp.json"), "utf8")).toBe(bytes);
+      expect(existsSync(join(dir, "claudexor-managed-mcp.json"))).toBe(false);
+    }
     // A clean no-manifest lane with no engine-named entry stays silent.
     const clean = join(scratch(), ".cursor");
     mkdirSync(clean, { recursive: true });
@@ -212,6 +196,9 @@ describe("cursor mcp.json injection (delegation belt host)", () => {
     const empty = join(scratch(), ".cursor");
     mkdirSync(empty, { recursive: true });
     expect(syncCursorMcpServers(empty, [])).toEqual([]);
+    const missing = join(scratch(), "never-created", ".cursor");
+    expect(syncCursorMcpServers(missing, [])).toEqual([]);
+    expect(existsSync(missing)).toBe(false);
   });
 
   it("crash-window states fail safe: over-wide manifest is benign, untracked belt refuses", () => {
@@ -236,49 +223,25 @@ describe("cursor mcp.json injection (delegation belt host)", () => {
     expect(() => syncCursorMcpServers(dir, [belt()])).toThrowError(/foreign MCP entry/);
   });
 
-  it("no servers and nothing managed is a pure no-op (no dir created)", () => {
-    const dir = join(scratch(), "never-created", ".cursor");
-    syncCursorMcpServers(dir, []);
-    expect(existsSync(dir)).toBe(false);
-  });
-
-  it("prepareCursorMcpInjection refuses without a Claudexor-owned dir and pins the env on approval", () => {
-    const noDir = prepareCursorMcpInjection({}, [belt()]);
-    expect(noDir).toHaveProperty("refusal");
-    expect((noDir as { refusal: string }).refusal).toContain("never written");
-    const home = scratch();
-    const env: Record<string, string | null | undefined> = { HOME: home };
-    const approved = prepareCursorMcpInjection(env, [belt()]);
-    expect(approved).toEqual({ approved: true, disclosures: [] });
-    expect(env["CURSOR_CONFIG_DIR"]).toBe(join(home, ".cursor"));
-    expect(existsSync(join(home, ".cursor", "mcp.json"))).toBe(true);
-  });
-});
-
-describe("cursor adapter belt wiring (runCursor)", () => {
-  const dirs: string[] = [];
-  afterEach(() => {
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-
-  const spec = (overrides: Partial<HarnessRunSpec> = {}): HarnessRunSpec =>
-    HarnessRunSpec.parse({
+  async function run(home: string | null, servers: ExtraMcpServer[]) {
+    const spec = HarnessRunSpec.parse({
       session_id: "s-cursor-belt",
       intent: "implement",
       prompt: "delegate things",
       cwd: "/repo",
-      ...overrides,
+      ...(home
+        ? { env: { HOME: home, AGENT_CLI_CREDENTIAL_STORE: "file" } }
+        : { env: {}, auth_preference: "api_key" }),
+      extra_mcp_servers: servers,
     });
-
-  const adapterCapturing = (sink: { opts?: CliRunLoopOptions }) =>
-    createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => ({ kind: "authenticated" as const }),
-      cursorApiKey: () => null,
+    const calls: { args: string[]; dir: string | null | undefined }[] = [];
+    const adapter = createCursorAdapter({
+      nativeAuthOk: async () => (home ? { kind: "authenticated" } : { kind: "loggedOut" }),
+      cursorApiKey: () => (home ? null : "cursor-key"),
       listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => ({ ok: false, detail: "unused" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        sink.opts = opts;
+      smokeIsolatedApiKey: async () => ({ ok: true, detail: "ok" }),
+      runCliHarness: async function* (opts) {
+        calls.push({ args: [...opts.args], dir: opts.env?.CURSOR_CONFIG_DIR });
         yield {
           type: "completed",
           session_id: opts.spec.session_id,
@@ -286,74 +249,57 @@ describe("cursor adapter belt wiring (runCursor)", () => {
         };
       },
     });
+    const events: HarnessEvent[] = [];
+    for await (const ev of adapter.run(spec)) events.push(ev);
+    return { calls, events };
+  }
 
   it("writes the belt into the lane config dir and adds --approve-mcps", async () => {
-    const home = mkdtempSync(join(tmpdir(), "claudexor-cursor-lane-"));
-    dirs.push(home);
-    const sink: { opts?: CliRunLoopOptions } = {};
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapterCapturing(sink).run(
-      spec({
-        env: { HOME: home, AGENT_CLI_CREDENTIAL_STORE: "file" },
-        extra_mcp_servers: [belt()],
-      }),
-    )) {
-      events.push(ev);
-    }
-    expect(events.at(-1)?.type).toBe("completed");
-    expect(events.every((ev) => ev.type !== "error")).toBe(true);
-    expect(sink.opts?.args).toContain("--approve-mcps");
-    const dir = sink.opts?.env?.["CURSOR_CONFIG_DIR"];
-    expect(typeof dir).toBe("string");
-    const written = JSON.parse(readFileSync(join(dir as string, "mcp.json"), "utf8"));
-    expect(Object.keys(written.mcpServers)).toEqual(["claudexor"]);
+    const home = scratch(),
+      dir = join(home, ".cursor");
+    const { calls, events } = await run(home, [belt()]);
+    expect(events.map((e) => e.type)).toEqual(["completed"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.dir).toBe(dir);
+    expect(calls[0]?.args.filter((arg) => arg === "--approve-mcps")).toEqual(["--approve-mcps"]);
+    expect(JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8"))).toEqual({
+      mcpServers: {
+        claudexor: {
+          command: "/usr/bin/node",
+          args: ["/opt/claudexord.js", "mcp", "serve-belt"],
+          env: { CLAUDEXOR_CONFIG_DIR: "/real/config" },
+        },
+      },
+    });
+    expect(JSON.parse(readFileSync(join(dir, "claudexor-managed-mcp.json"), "utf8"))).toEqual({
+      version: 1,
+      names: ["claudexor"],
+    });
   });
 
   it("refuses typed (never a silent drop) when injection has no lane dir", async () => {
-    // An API-key route with NO scoped HOME resolves fine — but injection has
-    // nowhere Claudexor-owned to write, and the host ~/.cursor is off-limits.
-    const sink: { opts?: CliRunLoopOptions } = {};
-    const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => ({ kind: "loggedOut" as const }),
-      cursorApiKey: () => "cursor-key",
-      listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => ({ ok: true, detail: "ok" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        sink.opts = opts;
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(
-      spec({ env: {}, auth_preference: "api_key", extra_mcp_servers: [belt()] }),
-    )) {
-      events.push(ev);
-    }
-    expect(sink.opts).toBeUndefined();
+    const { calls, events } = await run(null, [belt()]);
+    expect(calls).toEqual([]);
+    expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
     expect(events[0]).toMatchObject({
-      type: "error",
+      error: expect.stringContaining("never written"),
       payload: { code: "required_mcp_startup_failed" },
     });
-    expect(events.at(-1)?.type).toBe("completed");
   });
 
   it("an ordinary run does not add --approve-mcps and clears a stale managed belt", async () => {
-    const home = mkdtempSync(join(tmpdir(), "claudexor-cursor-stale-"));
-    dirs.push(home);
-    const dir = join(home, ".cursor");
+    const home = scratch(),
+      dir = join(home, ".cursor");
+    const config = join(dir, "mcp.json"),
+      manifest = join(dir, "claudexor-managed-mcp.json");
     syncCursorMcpServers(dir, [belt()]);
-    const sink: { opts?: CliRunLoopOptions } = {};
-    for await (const ev of adapterCapturing(sink).run(
-      spec({ env: { HOME: home, AGENT_CLI_CREDENTIAL_STORE: "file" } }),
-    )) {
-      void ev;
-    }
-    expect(sink.opts?.args).not.toContain("--approve-mcps");
-    expect(existsSync(join(dir, "mcp.json"))).toBe(false);
+    expect(existsSync(config)).toBe(true);
+    expect(existsSync(manifest)).toBe(true);
+    const { calls, events } = await run(home, []);
+    expect(events.map((e) => e.type)).toEqual(["completed"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.args).not.toContain("--approve-mcps");
+    expect(existsSync(config)).toBe(false);
+    expect(existsSync(manifest)).toBe(false);
   });
 });

@@ -1,7 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CredentialProfile } from "@claudexor/schema";
 import { prepareCodexModelAuth } from "./model-auth.js";
 import { codexAccountFingerprint, codexAccountIdentity } from "./profile.js";
@@ -34,22 +34,22 @@ function writeAuth(home: string, idToken: unknown): void {
   );
 }
 
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, readFileSync: vi.fn(fs.readFileSync) };
+});
+
+let ownedRoot: string;
+beforeEach(() => {
+  ownedRoot = mkdtempSync(join(tmpdir(), "claudexor-codex-id-"));
+  vi.stubEnv("CLAUDEXOR_CONFIG_DIR", ownedRoot);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(ownedRoot, { recursive: true, force: true });
+}, 0); // synchronous cleanup (#376)
+
 describe("codexAccountIdentity", () => {
-  let ownedRoot: string;
-  let prevConfig: string | undefined;
-
-  beforeEach(() => {
-    ownedRoot = mkdtempSync(join(tmpdir(), "claudexor-codex-id-"));
-    prevConfig = process.env.CLAUDEXOR_CONFIG_DIR;
-    // Under an explicit override, the override IS the complete owned root.
-    process.env.CLAUDEXOR_CONFIG_DIR = ownedRoot;
-  });
-  afterEach(() => {
-    if (prevConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-    else process.env.CLAUDEXOR_CONFIG_DIR = prevConfig;
-    rmSync(ownedRoot, { recursive: true, force: true });
-  }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
-
   it("projects {email, plan} from a valid id_token in an owned store", () => {
     const home = join(ownedRoot, "profiles", "codex-work");
     writeAuth(
@@ -70,19 +70,19 @@ describe("codexAccountIdentity", () => {
 
   it("never returns token material — only email and plan keys", () => {
     const home = join(ownedRoot, "native", "codex");
-    writeAuth(
-      home,
-      fakeJwt({
-        email: "dev@example.test",
-        "https://api.openai.com/auth": { chatgpt_plan_type: "pro" },
-      }),
-    );
+    const idToken = fakeJwt({
+      email: "dev@example.test",
+      "https://api.openai.com/auth": { chatgpt_plan_type: "pro" },
+    });
+    writeAuth(home, idToken);
     const identity = codexAccountIdentity(home);
+    expect(identity).toEqual({ email: "dev@example.test", plan: "pro" });
     expect(Object.keys(identity ?? {}).sort()).toEqual(["email", "plan"]);
     const serialized = JSON.stringify(identity);
     expect(serialized).not.toContain("synthetic-access-token");
     expect(serialized).not.toContain("synthetic-refresh-token");
     expect(serialized).not.toContain("id_token");
+    expect(serialized).not.toContain(idToken);
   });
 
   it("is null for a malformed JWT id_token", () => {
@@ -125,14 +125,18 @@ describe("codexAccountIdentity", () => {
     // hard line — ordinary vendor homes are never in the probe list.
     const vendorHome = mkdtempSync(join(tmpdir(), "ordinary-dot-codex-"));
     try {
-      writeAuth(
-        vendorHome,
-        fakeJwt({
-          email: "leak@example.test",
-          "https://api.openai.com/auth": { chatgpt_plan_type: "pro" },
-        }),
-      );
+      const idToken = fakeJwt({
+        email: "leak@example.test",
+        "https://api.openai.com/auth": { chatgpt_plan_type: "pro" },
+      });
+      const inside = join(ownedRoot, "profiles", "inside");
+      writeAuth(vendorHome, idToken);
+      writeAuth(inside, idToken);
+      const reads = vi.mocked(readFileSync);
+      reads.mockClear();
+      expect(codexAccountIdentity(inside)?.plan).toBe("pro");
       expect(codexAccountIdentity(vendorHome)).toBeNull();
+      expect(reads.mock.calls.map(([path]) => path)).toEqual([join(inside, "auth.json")]);
     } finally {
       rmSync(vendorHome, { recursive: true, force: true });
     }
@@ -140,20 +144,6 @@ describe("codexAccountIdentity", () => {
 });
 
 describe("codexAccountFingerprint", () => {
-  let ownedRoot: string;
-  let prevConfig: string | undefined;
-
-  beforeEach(() => {
-    ownedRoot = mkdtempSync(join(tmpdir(), "claudexor-codex-fp-"));
-    prevConfig = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = ownedRoot;
-  });
-  afterEach(() => {
-    if (prevConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-    else process.env.CLAUDEXOR_CONFIG_DIR = prevConfig;
-    rmSync(ownedRoot, { recursive: true, force: true });
-  }, 0);
-
   it("matches prepareCodexModelAuth accountFingerprint byte-for-byte", async () => {
     const home = join(ownedRoot, "profiles", "codex-a");
     mkdirSync(home, { recursive: true });
@@ -245,6 +235,12 @@ describe("codexAccountFingerprint", () => {
           account_id: "acct-1",
         },
       };
+      const home = writeRaw("switch-mode", valid);
+      expect(codexAccountFingerprint(home)).toEqual(expect.stringMatching(/^[a-f0-9]{64}$/));
+      for (const auth_mode of ["apikey", "api_key"]) {
+        writeRaw("switch-mode", { ...valid, auth_mode });
+        expect(codexAccountFingerprint(home)).toBeNull();
+      }
       writeFileSync(join(outside, "auth.json"), JSON.stringify(valid));
       expect(codexAccountFingerprint(outside)).toBeNull();
       const escaped = join(ownedRoot, "profiles", "symlink-escape");

@@ -1,9 +1,9 @@
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HarnessRunSpec, type CredentialProfile, type HarnessEvent } from "@claudexor/schema";
-import { stampCredentialProfileSelection, type CliRunLoopOptions } from "@claudexor/core";
+import { stampCredentialProfileSelection, type EnvMap } from "@claudexor/core";
 import type { CursorStatusObservation } from "./auth.js";
 import { createCursorAdapter } from "./index.js";
 import {
@@ -12,9 +12,12 @@ import {
   cursorProfileRunEnv,
   probeCursorCredentialAccount,
   probeCursorCredentialProfile,
-  resolveCursorProfileRoute,
 } from "./profile.js";
-import { CURSOR_STATUS_LAST_POSITIVE_MS, createCursorStatusCoordinator } from "./status-cache.js";
+import {
+  CURSOR_STATUS_LAST_POSITIVE_MS,
+  createCursorStatusCoordinator,
+  type CursorStatusRead,
+} from "./status-cache.js";
 
 describe("Cursor config-dir credential profiles (INV-135)", () => {
   let root: string;
@@ -38,8 +41,9 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
     // canonicalizer resolves it — the expected home must use the same spelling.
     root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-cursor-profile-")));
     priorRoot = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = root;
-    home = join(root, "profiles", "cursor-valentine");
+    const owned = join(root, "engine");
+    process.env.CLAUDEXOR_CONFIG_DIR = owned;
+    home = join(owned, "profiles", "cursor-valentine");
   });
 
   afterEach(() => {
@@ -51,7 +55,7 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
   it("canonicalizes only Claudexor-owned homes", () => {
     expect(canonicalCursorProfileHome(home)).toBe(home);
     expect(() => canonicalCursorProfileHome("relative/home")).toThrow(/absolute/);
-    expect(() => canonicalCursorProfileHome(join(tmpdir(), "outside"))).toThrow(/must live under/);
+    expect(() => canonicalCursorProfileHome(join(root, "outside"))).toThrow(/must live under/);
   });
 
   it("names the profile HOME a native profile child receives for applied evidence", () => {
@@ -97,60 +101,6 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
     expect(env["HOME"]).toBe(home);
     expect(env["CURSOR_API_KEY"]).toBeNull();
     expect(env["CURSOR_CONFIG_DIR"]).toBe("/tmp/cursor-lane/.cursor");
-  });
-
-  it("routes only a login proven in the exact profile file-store env", async () => {
-    let observed: Record<string, string | null | undefined> | undefined;
-    const runtime = {
-      nativeAuthOk: async (env: typeof observed) => {
-        observed = env;
-        return { kind: "authenticated" } as const;
-      },
-      resolveProfileSecret: () => null,
-    };
-    const route = await resolveCursorProfileRoute(profile(), { HOME: "/tmp/thread-lane" }, runtime);
-    expect(route).toMatchObject({ kind: "native" });
-    expect(observed).toMatchObject({
-      HOME: home,
-      CURSOR_CONFIG_DIR: "/tmp/thread-lane/.cursor",
-      AGENT_CLI_CREDENTIAL_STORE: "file",
-      CURSOR_API_KEY: null,
-    });
-  });
-
-  it("refuses a logged-out named profile instead of falling back to default auth", async () => {
-    let secretReads = 0;
-    const route = await resolveCursorProfileRoute(
-      profile(),
-      {},
-      {
-        nativeAuthOk: async () => ({ kind: "loggedOut" }),
-        resolveProfileSecret: () => {
-          secretReads += 1;
-          return "default-must-not-be-used";
-        },
-      },
-    );
-    expect(route).toMatchObject({ refusal: expect.stringContaining("profile login") });
-    expect(secretReads).toBe(0);
-  });
-
-  it("refuses when the status probe cannot decide instead of guessing readiness", async () => {
-    const route = await resolveCursorProfileRoute(
-      profile(),
-      {},
-      {
-        nativeAuthOk: async () => ({ kind: "unknown", error: "status transport failed" }),
-        resolveProfileSecret: () => null,
-      },
-    );
-    expect(route).toMatchObject({
-      refusal: expect.stringContaining("status probe failed"),
-    });
-    // Unknown is not a logout (#363): no login advice rides this refusal.
-    const refusal = "refusal" in route ? route.refusal : "";
-    expect(refusal).toContain("login state is unknown");
-    expect(refusal).not.toMatch(/run the profile login|auth login/);
   });
 
   const lastPositive = { observedAt: "2026-09-28T19:52:00.000Z", ageMs: 95_000 };
@@ -225,91 +175,14 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
     },
   );
 
-  it("a route check rides a timeout's last positive only when its caller admits it (#363)", async () => {
-    const asked: unknown[] = [];
-    const runtime = {
-      nativeAuthOk: async (_env?: unknown, _signal?: AbortSignal, options?: unknown) => {
-        asked.push(options);
-        return timedOutWithLastPositive;
-      },
-      resolveProfileSecret: () => null,
-    };
-    await expect(
-      resolveCursorProfileRoute(profile(), {}, runtime, undefined, { admitLastPositive: true }),
-    ).resolves.toMatchObject({ kind: "native", staleAuth: lastPositive });
-    // No caller decision is the strict contract: the same answer refuses.
-    const strict = await resolveCursorProfileRoute(profile(), {}, runtime);
-    const refusal = "refusal" in strict ? strict.refusal : "";
-    expect(refusal).toContain("login state is unknown");
-    expect(refusal).toContain("serves unpinned routing only, never an explicit pin");
-    expect(refusal).not.toMatch(/run the profile login|auth login/);
-    // An explicit pin also waits for the answer (#532) and names the bound.
-    const pin = await resolveCursorProfileRoute(profile(), {}, runtime, undefined, {
-      pinned: true,
-    });
-    expect(asked).toEqual([undefined, undefined, { pinned: true }]);
-    const pinRefusal = "refusal" in pin ? pin.refusal : "";
-    expect(pinRefusal).toContain("Cursor did not confirm sign-in within 120s");
-    expect(pinRefusal).toContain(
-      "a pinned account waits for that answer and never starts on an older one",
-    );
-    expect(pinRefusal).not.toMatch(/run the profile login|auth login/);
-  });
-
-  it("keeps the account identity null while only a stale positive stands in", async () => {
-    const receipt = await probeCursorCredentialAccount(profile(), {
-      nativeAuthOk: async () => timedOutWithLastPositive,
-      resolveProfileSecret: () => null,
-    });
-    expect(receipt.identity).toBeNull();
-  });
-
-  it("stamps a reused positive status answer with the instant the vendor gave it (#363)", async () => {
-    const observedAt = "2026-09-28T19:52:00.000Z";
-    const status = await probeCursorCredentialProfile(profile(), {
-      nativeAuthOk: async () => ({ kind: "authenticated", observedAt }),
-      resolveProfileSecret: () => null,
-    });
-    expect(status).toMatchObject({
-      availability: "available",
-      verification: "passed",
-      last_verified_at: observedAt,
-    });
-  });
-
-  it("turns an out-of-tree isolation locator into a typed refusal, never a probe", async () => {
-    const route = await resolveCursorProfileRoute(
-      profile({ isolation_locator: join(tmpdir(), "outside-claudexor") }),
-      {},
-      {
-        nativeAuthOk: async () => {
-          throw new Error("must not probe an unconfined home");
-        },
-        resolveProfileSecret: () => null,
-      },
-    );
-    expect(route).toMatchObject({ refusal: expect.stringContaining("must live under") });
-  });
-
-  it("preserves namespaced Cursor API-key profiles", async () => {
-    const route = await resolveCursorProfileRoute(
-      profile({
-        credential_kind: "api_key",
-        isolation_locator: null,
-        secret_ref: "cursor:valentine",
-      }),
-      {},
-      {
-        nativeAuthOk: async () => ({ kind: "loggedOut" }),
-        resolveProfileSecret: (ref) => (ref === "cursor:valentine" ? "cursor-key" : null),
-      },
-    );
-    expect(route).toEqual({ kind: "api_key", key: "cursor-key" });
-  });
-
   it.each([
     {
       probe: { kind: "authenticated" as const },
+      availability: "available",
+      verification: "passed",
+    },
+    {
+      probe: { kind: "authenticated" as const, observedAt: "2026-09-28T19:52:00.000Z" },
       availability: "available",
       verification: "passed",
     },
@@ -328,13 +201,18 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
       availability: "unknown",
       verification: "not_run",
     },
-  ])("maps profile status evidence without reading default credentials", async (expected) => {
+  ])("maps profile status for $probe without reading default credentials", async (expected) => {
+    const resolveProfileSecret = vi.fn(() => "default-must-not-be-used");
     const status = await probeCursorCredentialProfile(profile(), {
       nativeAuthOk: async () => expected.probe,
-      resolveProfileSecret: () => {
-        throw new Error("must not read a default secret");
-      },
+      resolveProfileSecret,
     });
+    expect(resolveProfileSecret).not.toHaveBeenCalled();
+    if (expected.probe.observedAt)
+      expect(status).toMatchObject({
+        verification_source: "local_store",
+        last_verified_at: expected.probe.observedAt,
+      });
     expect(status).toMatchObject({
       profile_id: "valentine",
       harness_id: "cursor",
@@ -404,99 +282,84 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
         ...over,
       });
 
-    it("pins the file-store env into BOTH the probe and the child and stamps events", async () => {
-      let probedEnv: Record<string, string | null | undefined> | undefined;
-      let cliOpts: CliRunLoopOptions | undefined;
-      let stamped: HarnessEvent | undefined;
-      const adapter = createCursorAdapter({
-        detectVersion: async () => "cursor-test",
-        nativeAuthOk: async (env) => {
-          probedEnv = env;
-          return { kind: "authenticated" };
-        },
-        cursorApiKey: () => {
-          throw new Error("default key ladder must not run under a profile");
-        },
-        resolveProfileSecret: () => {
-          throw new Error("secret store must not be read for a native profile");
-        },
-        runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-          cliOpts = opts;
-          const out = opts.parseEvent?.({ type: "system", subtype: "init" }, "s1");
-          for (const ev of out ?? []) {
-            stamped = ev;
-            yield ev;
-          }
-          yield { type: "completed", session_id: "s1", ts: new Date().toISOString() };
-        },
-      });
-      const events: HarnessEvent[] = [];
-      for await (const ev of adapter.run(
-        spec({
-          credential_profile: profile(),
-          env: { HOME: "/tmp/thread-lane", CURSOR_API_KEY: "must-be-scrubbed" },
-        }),
-      ))
-        events.push(ev);
-      expect(events.some((e) => e.type === "error")).toBe(false);
-      for (const env of [probedEnv, cliOpts?.env]) {
-        expect(env).toMatchObject({
-          HOME: home,
-          CURSOR_CONFIG_DIR: "/tmp/thread-lane/.cursor",
-          CURSOR_DATA_DIR: "/tmp/thread-lane/.cursor",
-          AGENT_CLI_CREDENTIAL_STORE: "file",
-          CURSOR_API_KEY: null,
-        });
-      }
-      // A named profile must never receive the host login-Keychain bridge.
-      expect(existsSync(join(home, "Library", "Keychains"))).toBe(false);
-      expect(stamped?.credential_profile_id).toBe("valentine");
-      expect(stamped?.credential_route).toBe("vendor_native");
-    });
-
     // #363: the ENGINE stamps whether the row was an explicit pin; the adapter
-    // never infers it from the profile, and an unstamped profile is a pin.
+    // never infers it. An unstamped profile is strict with the ordinary wait.
     const selected = (pinned: boolean | null): HarnessRunSpec => {
       const s = spec({ credential_profile: profile() });
       if (pinned !== null) stampCredentialProfileSelection(s, { pinned });
       return s;
     };
-    const runOn = async (
-      nativeAuthOk: () => Promise<CursorStatusObservation>,
-      runSpec: HarnessRunSpec,
-    ): Promise<{ events: HarnessEvent[]; launches: number }> => {
-      let launches = 0;
+    const runOn = async (nativeAuthOk: CursorStatusRead, runSpec: HarnessRunSpec) => {
+      const probed: EnvMap[] = [];
+      const children: EnvMap[] = [];
+      const asked: Parameters<CursorStatusRead>[2][] = [];
+      const cursorApiKey = vi.fn(() => null);
+      const resolveProfileSecret = vi.fn(() => "default-must-not-be-used");
       const adapter = createCursorAdapter({
         detectVersion: async () => "cursor-test",
-        nativeAuthOk,
-        cursorApiKey: () => {
-          throw new Error("default key ladder must not run under a profile");
+        nativeAuthOk: (env, signal, options) => {
+          // The adapter can still change this object before launch.
+          probed.push({ ...env });
+          asked.push(options);
+          return nativeAuthOk(env, signal, options);
         },
-        resolveProfileSecret: () => {
-          throw new Error("secret store must not be read for a native profile");
-        },
-        runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-          launches += 1;
-          expect(opts.env).toMatchObject({
-            AGENT_CLI_CREDENTIAL_STORE: "file",
-            CURSOR_API_KEY: null,
-          });
+        cursorApiKey,
+        resolveProfileSecret,
+        smokeIsolatedApiKey: async () => ({ ok: false, detail: "unexpected key route" }),
+        runCliHarness: async function* (opts) {
+          children.push({ ...opts.env });
+          yield* opts.parseEvent({ type: "system", subtype: "init" }, "s1") ?? [];
           yield { type: "completed", session_id: "s1", ts: new Date().toISOString() };
         },
       });
       const events: HarnessEvent[] = [];
       for await (const ev of adapter.run(runSpec)) events.push(ev);
-      return { events, launches };
+      expect(cursorApiKey).not.toHaveBeenCalled();
+      expect(resolveProfileSecret).not.toHaveBeenCalled();
+      for (const env of children)
+        expect(env).toMatchObject({ AGENT_CLI_CREDENTIAL_STORE: "file", CURSOR_API_KEY: null });
+      return { events, probed, children, asked, launches: children.length };
     };
+
+    it.each([true, false])(
+      "pins the file-store env into the probe and child and stamps events (incoming key: %s)",
+      async (incoming) => {
+        const lane = join(root, "thread-lane");
+        const { events, probed, children } = await runOn(
+          async () => ({ kind: "authenticated" }),
+          spec({
+            credential_profile: profile(),
+            env: { HOME: lane, ...(incoming ? { CURSOR_API_KEY: "must-be-scrubbed" } : {}) },
+          }),
+        );
+        const expected = expect.objectContaining({
+          HOME: home,
+          CURSOR_CONFIG_DIR: join(lane, ".cursor"),
+          CURSOR_DATA_DIR: join(lane, ".cursor"),
+          AGENT_CLI_CREDENTIAL_STORE: "file",
+          CURSOR_API_KEY: null,
+        });
+        expect(probed).toEqual([expected]);
+        expect(children).toEqual([expected]);
+        expect(existsSync(join(home, "Library", "Keychains"))).toBe(false);
+        expect(events.map((e) => e.type)).toEqual(["started", "completed"]);
+        expect(events[0]).toMatchObject({
+          credential_profile_id: "valentine",
+          credential_route: "vendor_native",
+        });
+      },
+    );
+
     const staleEvents = (events: HarnessEvent[]) =>
       events.filter((e) => e.payload?.["auth_status_stale"] === true);
 
     it("an unpinned choice starts on a timeout's bounded last positive, disclosed first (#363)", async () => {
-      const { events, launches } = await runOn(
+      const { events, launches, asked } = await runOn(
         async () => timedOutWithLastPositive,
         selected(false),
       );
-      expect(events.some((e) => e.type === "error")).toBe(false);
+      expect(asked).toEqual([undefined]);
+      expect(events.map((e) => e.type)).toEqual(["status", "started", "completed"]);
       expect(events[0]).toMatchObject({
         type: "status",
         text: "[auth] cursor-agent status did not answer; using the last positive status answer from 2026-09-28T19:52:00.000Z (95000ms old)",
@@ -510,24 +373,23 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
         label: "an explicit pin",
         pinned: true,
         reason: "Cursor did not confirm sign-in within 120s",
-        rule: "never starts on an older one",
+        rule: "a pinned account waits for that answer and never starts on an older one",
       },
       {
         label: "an unstamped profile",
         pinned: null,
         reason: "login state is unknown",
-        rule: "never an explicit pin",
+        rule: "serves unpinned routing only, never an explicit pin",
       },
     ])(
       "the same timed-out sequence refuses $label without launching (#363)",
       async ({ pinned, reason, rule }) => {
-        const asked: unknown[] = [];
-        const { events, launches } = await runOn(async (...args: unknown[]) => {
-          asked.push(args[2]);
-          return timedOutWithLastPositive;
-        }, selected(pinned));
+        const { events, launches, asked } = await runOn(
+          async () => timedOutWithLastPositive,
+          selected(pinned),
+        );
         expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
-        const error = (events[0] as { error?: string }).error ?? "";
+        const error = events[0]?.error;
         expect(error).toContain(reason);
         expect(error).toContain(rule);
         expect(error).not.toMatch(/run the profile login|auth login/);
@@ -546,13 +408,31 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
       expect(launches).toBe(0);
     });
 
-    it("a timeout with no remembered positive refuses even an unpinned choice (#363)", async () => {
-      const { lastPositive: _dropped, ...plainTimeout } = timedOutWithLastPositive;
-      const { events, launches } = await runOn(async () => plainTimeout, selected(false));
-      expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
-      expect((events[0] as { error?: string }).error).toContain("login state is unknown");
-      expect(launches).toBe(0);
-    });
+    it.each([
+      {
+        detail: "timeout",
+        pinned: false,
+        answer: { kind: "unknown" as const, error: timedOutWithLastPositive.error, timedOut: true },
+      },
+      {
+        detail: "transport failure",
+        pinned: null,
+        answer: { kind: "unknown" as const, error: "status transport failed" },
+      },
+    ])(
+      "refuses a $detail without a remembered positive or login advice",
+      async ({ pinned, answer }) => {
+        const { events, launches, asked } = await runOn(async () => answer, selected(pinned));
+        expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
+        const error = events[0]?.error;
+        expect(error).toContain("login state is unknown");
+        expect(error).toContain("status probe failed");
+        expect(error).toContain(answer.error);
+        expect(error).not.toMatch(/run the profile login|auth login/);
+        expect(asked).toEqual([undefined]);
+        expect(launches).toBe(0);
+      },
+    );
 
     it("through the row store coordinator, only a live last positive starts an unpinned spawn: logout, credential mutation, expiry and other unknowns refuse (#363)", async () => {
       let now = Date.parse("2026-09-29T08:00:00.000Z");
@@ -576,11 +456,11 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
         now += advanceMs;
         next = observation;
         const { events, launches } = await runOn(coordinator.status, selected(pinned));
-        return { launched: launches === 1, stale: staleEvents(events).length === 1 };
+        return { launches, stale: staleEvents(events).length, types: events.map((e) => e.type) };
       };
-      const answered = { launched: true, stale: false };
-      const onStale = { launched: true, stale: true };
-      const refused = { launched: false, stale: false };
+      const answered = { launches: 1, stale: 0, types: ["started", "completed"] };
+      const onStale = { launches: 1, stale: 1, types: ["status", "started", "completed"] };
+      const refused = { launches: 0, stale: 0, types: ["error", "completed"] };
       const afterReuse = 61_000;
 
       // A fresh positive, then a timeout: unpinned starts disclosed, a pin refuses.
@@ -604,26 +484,25 @@ describe("Cursor config-dir credential profiles (INV-135)", () => {
       ).toEqual(refused);
     });
 
-    it("a logged-out named profile refuses typed without launching or falling back", async () => {
-      let launches = 0;
-      const adapter = createCursorAdapter({
-        detectVersion: async () => "cursor-test",
-        nativeAuthOk: async () => ({ kind: "loggedOut" }),
-        cursorApiKey: () => {
-          throw new Error("default key ladder must not run under a profile");
-        },
-        resolveProfileSecret: () => {
-          throw new Error("secret store must not be read for a native profile");
-        },
-        runCliHarness: async function* (): AsyncGenerator<HarnessEvent> {
-          launches += 1;
-        },
-      });
-      const events: HarnessEvent[] = [];
-      for await (const ev of adapter.run(spec({ credential_profile: profile() }))) events.push(ev);
-      expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
-      expect((events[0] as { error?: string }).error).toContain("profile login");
-      expect(launches).toBe(0);
-    });
+    it.each([
+      { label: "logged-out", reason: "profile login", probes: 1 },
+      { label: "out-of-tree", reason: "must live under", probes: 0 },
+    ])(
+      "refuses the $label profile without launching or falling back",
+      async ({ label, probes, reason }) => {
+        const row =
+          label === "logged-out"
+            ? profile()
+            : profile({ isolation_locator: join(root, "outside-profiles") });
+        const { events, probed, launches } = await runOn(
+          async () => ({ kind: "loggedOut" }),
+          spec({ credential_profile: row }),
+        );
+        expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
+        expect(events[0]?.error).toContain(reason);
+        expect(probed).toHaveLength(probes);
+        expect(launches).toBe(0);
+      },
+    );
   });
 });

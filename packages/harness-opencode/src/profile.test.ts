@@ -1,10 +1,15 @@
-import { describe, expect, it } from "vitest";
-import type { CredentialProfile } from "@claudexor/schema";
-import {
-  createOpenCodeAdapter,
-  opencodeProfileKeyOrRefusal,
-  probeOpencodeCredentialProfile,
-} from "./index.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { HarnessRunSpec, type CredentialProfile } from "@claudexor/schema";
+import { createOpenCodeAdapter, opencodeProfileKeyOrRefusal } from "./index.js";
+
+const resolveSecret = vi.hoisted(() => vi.fn<(ref: string) => string | null>(() => null));
+vi.mock("@claudexor/secrets", async (original) => ({
+  ...(await original<object>()),
+  resolveSecret,
+}));
+afterEach(() => {
+  resolveSecret.mockReset();
+});
 
 function profile(over: Partial<CredentialProfile> = {}): CredentialProfile {
   return {
@@ -52,26 +57,32 @@ describe("opencode strict profile resolution (INV-135)", () => {
 });
 
 describe("opencode credential-profile doctor probe (INV-135)", () => {
-  it("a stored namespaced slot is available; missing/mis-bound are unavailable", async () => {
-    expect(
-      probeOpencodeCredentialProfile(profile(), (ref) => (ref === "opencode:acc2" ? "sk" : null)),
-    ).toMatchObject({
+  it("reports stored, missing and mis-bound slots through the registered profile probe", async () => {
+    const probe = createOpenCodeAdapter().probeCredentialProfile!;
+    resolveSecret.mockImplementationOnce((ref) => (ref === "opencode:acc2" ? "sk" : null));
+    expect(await probe(profile())).toMatchObject({
       profile_id: "acc2",
       harness_id: "opencode",
       availability: "available",
       verification: "not_run",
     });
-    expect(probeOpencodeCredentialProfile(profile(), () => null)).toMatchObject({
+    expect(await probe(profile())).toMatchObject({
+      profile_id: "acc2",
+      harness_id: "opencode",
       availability: "unavailable",
       verification: "not_run",
     });
-    expect(
-      probeOpencodeCredentialProfile(profile({ secret_ref: "opencode" }), () => "x"),
-    ).toMatchObject({ availability: "unavailable", verification: "failed" });
-  });
-
-  it("the adapter registers the probe so the orchestrator's profile override can consult it", () => {
-    expect(typeof createOpenCodeAdapter().probeCredentialProfile).toBe("function");
+    resolveSecret.mockReturnValueOnce("x");
+    expect(await probe(profile({ secret_ref: "opencode" }))).toMatchObject({
+      profile_id: "acc2",
+      harness_id: "opencode",
+      availability: "unavailable",
+      verification: "failed",
+    });
+    expect(resolveSecret.mock.calls.map(([ref]) => ref)).toEqual([
+      "opencode:acc2",
+      "opencode:acc2",
+    ]);
   });
 });
 
@@ -79,26 +90,16 @@ describe("opencode credential-profile doctor probe (INV-135)", () => {
 // adapters — the typed stream shape (error then completed), never a throw.
 describe("opencode profile refusal rides the TYPED stream", () => {
   it("a mis-bound profile yields error+completed instead of throwing", async () => {
-    const spec = {
+    const spec = HarnessRunSpec.parse({
       session_id: "s1",
       intent: "implement",
       prompt: "do it",
       cwd: "/repo",
       access: "full",
-      external_context_policy: "auto",
-      tool_permission_policy: { web: "auto", allow: [], deny: [] },
-      model_hint: null,
-      effort_hint: null,
-      max_turns: null,
-      auth_preference: "auto",
-      resume_session_id: null,
-      env: {},
-      extra: {},
       credential_profile: profile({ credential_kind: "oauth_token" }),
-    } as never;
-    const events: Array<{ type: string; error?: string }> = [];
-    for await (const ev of createOpenCodeAdapter().run(spec))
-      events.push(ev as { type: string; error?: string });
+    });
+    const events = [];
+    for await (const event of createOpenCodeAdapter().run(spec)) events.push(event);
     expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
     expect(events[0]?.error).toContain("api_key transport");
   });

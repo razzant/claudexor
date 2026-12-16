@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
-import { runCliHarness, type CliRunLoopOptions } from "@claudexor/core";
-import { createCodexAdapter } from "./index.js";
+import { runCliHarness } from "@claudexor/core";
+import { createCodexAdapter, codexExecArgs } from "./index.js";
 import { codexAppServerEvents } from "./app-server-protocol.js";
 import { parseCodexEvent, parseCodexStderrFailure, type CodexParseState } from "./parse.js";
 
@@ -25,6 +25,11 @@ describe("parseCodexEvent", () => {
       "s-required",
       state,
     );
+    const fallback = parseCodexEvent({ type: "turn.started" }, "s-required", {
+      requiredMcpServers: ["claudexor"],
+    });
+    expect(fallback?.[0]?.type).toBe("started");
+    expect(fallback?.[0]?.payload?.["mcp_servers"]).toBeUndefined();
     expect(out?.[0]?.payload?.["mcp_servers"]).toEqual([
       { name: "claudexor", status: "connected" },
     ]);
@@ -42,76 +47,59 @@ describe("parseCodexEvent", () => {
     },
   );
 
-  it("captures the real stderr-only required MCP fatal as typed startup evidence", async () => {
-    const state: CodexParseState = { requiredMcpServers: ["claudexor"] };
-    const message = "required MCP servers failed to initialize: claudexor";
-    const spec = HarnessRunSpec.parse({
-      session_id: "s-stderr-required",
-      intent: "implement",
-      prompt: "delegate",
-      cwd: process.cwd(),
-    });
-    const events: HarnessEvent[] = [];
-    for await (const event of runCliHarness({
-      bin: process.execPath,
-      args: ["-e", `process.stderr.write(${JSON.stringify(message)}); process.exit(1)`],
-      spec,
-      label: "codex",
-      parseEvent: () => null,
-      parseStderrFailure: (stderr, sessionId) => parseCodexStderrFailure(stderr, sessionId, state),
-    })) {
-      events.push(event);
-    }
-    const failure = events.find((event) => event.type === "error");
-    expect(failure?.payload?.["mcp_servers"]).toEqual([{ name: "claudexor", status: "failed" }]);
-    expect(events.at(-1)?.type).toBe("completed");
-  });
-
-  it("wires stderr-only required MCP evidence through the Codex adapter route receipt", async () => {
-    let options: CliRunLoopOptions | undefined;
-    const adapter = createCodexAdapter({
-      detectVersion: async () => "codex-cli 0.144.1",
-      probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
-      hasApiKey: () => false,
-      probeEfforts: async () => null,
-      runCliHarness: async function* (input): AsyncGenerator<HarnessEvent> {
-        options = input;
-        yield {
-          type: "completed",
-          session_id: input.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-    const runSpec = HarnessRunSpec.parse({
-      session_id: "s-adapter-required",
-      intent: "implement",
-      prompt: "delegate",
-      cwd: process.cwd(),
-      extra_mcp_servers: [
+  it.each(["fatal", "warning then fatal"])(
+    "carries a required MCP %s from real stderr through the adapter",
+    async (kind) => {
+      const failure = "required MCP servers failed to initialize: claudexor";
+      const message = kind === "fatal" ? failure : `warning before fatal\n${failure}`;
+      const adapter = createCodexAdapter({
+        detectVersion: async () => "codex-cli 0.144.1",
+        probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
+        hasApiKey: () => false,
+        probeEfforts: async () => null,
+        runCliHarness: (options) =>
+          runCliHarness({
+            ...options,
+            program: undefined,
+            bin: process.execPath,
+            args: [
+              "-e",
+              `process.stderr.write(${JSON.stringify(message)},()=>{process.exitCode=1})`,
+            ],
+          }),
+      });
+      const spec = HarnessRunSpec.parse({
+        session_id: kind === "fatal" ? "s-stderr-required" : "s-adapter-required",
+        intent: "implement",
+        prompt: "delegate",
+        cwd: process.cwd(),
+        extra_mcp_servers: [
+          {
+            name: "claudexor",
+            command: process.execPath,
+            args: ["belt.js"],
+            env: {},
+            required: true,
+          },
+        ],
+      });
+      const events: HarnessEvent[] = [];
+      for await (const event of adapter.run(spec)) events.push(event);
+      const errors = events.filter((event) => event.type === "error");
+      expect(errors).toMatchObject([
         {
-          name: "claudexor",
-          command: process.execPath,
-          args: ["belt.js"],
-          env: {},
-          required: true,
+          error: message,
+          credential_route: "vendor_native",
+          credential_source: "native_session",
+          payload: {
+            code: "required_mcp_startup_failed",
+            mcp_servers: [{ name: "claudexor", status: "failed" }],
+          },
         },
-      ],
-    });
-    for await (const _event of adapter.run(runSpec)) {
-      // drain
-    }
-    const failure = options?.parseStderrFailure?.(
-      "warning before fatal\nrequired MCP servers failed to initialize: claudexor",
-      runSpec.session_id,
-    );
-    expect(failure).toMatchObject({
-      type: "error",
-      credential_route: "vendor_native",
-      credential_source: "native_session",
-      payload: { mcp_servers: [{ name: "claudexor", status: "failed" }] },
-    });
-  });
+      ]);
+      expect(events.at(-1)).toMatchObject({ type: "completed", payload: { exit_code: 1 } });
+    },
+  );
 
   it("classifies a stderr-shaped vendor rate limit into the typed rate_limit signal (A1 parity)", () => {
     // Before A1 parseCodexStderrFailure typed ONLY the MCP-startup fatal: a
@@ -135,39 +123,22 @@ describe("parseCodexEvent", () => {
     ).toBeNull();
   });
 
-  it("does not relabel unrelated Codex errors as required MCP failures", () => {
-    const state: CodexParseState = { requiredMcpServers: ["claudexor"] };
-    const out = parseCodexEvent(
-      { type: "error", message: "optional MCP server timed out" },
-      "s-required",
-      state,
-    );
-    expect(out?.[0]?.payload?.["mcp_servers"]).toBeUndefined();
-  });
-
-  it("does not mark the Delegate belt failed when Codex names a different required MCP server", () => {
-    const state: CodexParseState = {
-      requiredMcpServers: ["claudexor", "user_docs"],
-    };
-    const out = parseCodexEvent(
-      {
-        type: "error",
-        message: "required MCP servers failed to initialize: user_docs: connection refused",
-      },
-      "s-required",
-      state,
-    );
-    expect(out?.[0]?.payload?.["mcp_servers"]).toEqual([{ name: "user_docs", status: "failed" }]);
-
-    const prefixCollision = parseCodexEvent(
-      {
-        type: "error",
-        message: "required MCP servers failed to initialize: claudexor-other",
-      },
-      "s-required",
-      state,
-    );
-    expect(prefixCollision?.[0]?.payload?.["mcp_servers"]).toBeUndefined();
+  it("marks only the named required MCP server on errors", () => {
+    function failed(message: string, state: CodexParseState) {
+      const out = parseCodexEvent({ type: "error", message }, "s-required", state);
+      expect(out).toMatchObject([{ type: "error", error: message }]);
+      return out?.[0]?.payload?.["mcp_servers"];
+    }
+    expect(
+      failed("optional MCP server timed out", { requiredMcpServers: ["claudexor"] }),
+    ).toBeUndefined();
+    const state = { requiredMcpServers: ["claudexor", "user_docs"] };
+    expect(
+      failed("required MCP servers failed to initialize: user_docs: connection refused", state),
+    ).toEqual([{ name: "user_docs", status: "failed" }]);
+    expect(
+      failed("required MCP servers failed to initialize: claudexor-other", state),
+    ).toBeUndefined();
   });
 
   it("maps a realistic codex exec --json stream to normalized typed events", () => {
@@ -271,11 +242,14 @@ describe("parseCodexEvent", () => {
       '{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls","exit_code":0,"status":"completed"}}',
       '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}',
     ].flatMap((l) => parseCodexEvent(JSON.parse(l), "s1", state) ?? []);
+    expect(events.map((e) => e.type)).toEqual(["started", "tool_result", "usage"]);
     expect(events.some((e) => e.final === true)).toBe(false);
   });
 
   it("stateless parse (no state) never emits a final message", () => {
     const events = SAMPLE.flatMap((l) => parseCodexEvent(JSON.parse(l), "s1") ?? []);
+    expect(events.find((e) => e.type === "message")?.text).toBe("Done.");
+    expect(events.at(-1)?.type).toBe("usage");
     expect(events.some((e) => e.final === true)).toBe(false);
   });
 
@@ -289,6 +263,12 @@ describe("parseCodexEvent", () => {
       '{"type":"turn.started"}',
       '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}',
     ].flatMap((l) => parseCodexEvent(JSON.parse(l), "s1", state) ?? []);
+    expect(events).toMatchObject([
+      { type: "started" },
+      { type: "message", text: "turn one draft" },
+      { type: "error", error: "boom" },
+      { type: "usage" },
+    ]);
     expect(events.some((e) => e.final === true)).toBe(false);
   });
 
@@ -317,25 +297,28 @@ describe("parseCodexEvent", () => {
   });
 
   it("maps declined app-server commands to error tool_results", () => {
-    const out = parseCodexEvent(
-      {
-        type: "item.completed",
-        item: {
-          id: "i-declined",
-          type: "command_execution",
-          command: "printf fixture-ok",
-          exit_code: null,
-          status: "declined",
-        },
-      },
+    const command = { id: "i-declined", command: "printf fixture-ok", status: "declined" };
+    const exec = parseCodexEvent(
+      { type: "item.completed", item: { ...command, type: "command_execution", exit_code: null } },
       "s1",
     );
-    expect(out).toMatchObject([
+    const app = codexAppServerEvents(
       {
-        type: "tool_result",
-        tool: { status: "error", error_summary: "command execution failed" },
+        method: "item/completed",
+        params: { item: { ...command, type: "commandExecution", exitCode: null } },
       },
-    ]);
+      "s1",
+      {},
+    );
+    for (const result of [exec, app]) {
+      expect(result).toMatchObject([
+        {
+          type: "tool_result",
+          tool: { status: "error", error_summary: "command execution failed" },
+          payload: { exit_code: null },
+        },
+      ]);
+    }
   });
 
   it("preserves a failed MCP belt call as exact error evidence", () => {
@@ -359,7 +342,7 @@ describe("parseCodexEvent", () => {
       target: "claudexor:claudexor_run",
       status: "error",
     });
-    expect(out?.[0]?.tool?.error_summary).toContain("child-failed");
+    expect(out?.[0]?.tool?.error_summary).toBe("delegated sub-run child-failed ended failed");
   });
 
   describe("MCP tool results keep the server's evidence (claudexor#215)", () => {
@@ -417,12 +400,14 @@ describe("parseCodexEvent", () => {
     });
 
     it("uses structured content only when the server returned no text", () => {
-      const out = completed({
-        tool: "lookup",
-        status: "completed",
-        result: { content: [], structured_content: { title: "probe" } },
-      });
-      expect(out?.tool?.content_summary).toBe('{"title":"probe"}');
+      const summary = (content: unknown[]) =>
+        completed({
+          tool: "lookup",
+          status: "completed",
+          result: { content, structured_content: { title: "probe" } },
+        })?.tool?.content_summary;
+      expect(summary([])).toBe('{"title":"probe"}');
+      expect(summary([{ type: "text", text: "returned text" }])).toBe("returned text");
     });
 
     it("keeps the native error message of a call that returned no result", () => {
@@ -546,7 +531,7 @@ describe("parseCodexEvent", () => {
           id: "ws1",
           type: "web_search",
           query: "",
-          action: { type: "search", query: "node lts version", queries: ["node lts version"] },
+          action: { type: "search", query: "node lts version", queries: ["other query"] },
         },
       },
       "s1",
@@ -579,23 +564,24 @@ describe("parseCodexEvent", () => {
     expect(none?.text).toBe("web search");
   });
 
-  it("maps error and turn.failed to error events", () => {
-    expect(parseCodexEvent({ type: "error", message: "boom" }, "s1")?.[0]?.type).toBe("error");
-    expect(
-      parseCodexEvent({ type: "turn.failed", error: { message: "x" } }, "s1")?.[0]?.error,
-    ).toBe("x");
-  });
-
   it("sets the typed rate_limit signal from native error phrasing (conservatively)", () => {
-    const rl = (message: string) =>
-      parseCodexEvent({ type: "error", message }, "s1")?.[0]?.rate_limit;
-    // Real rate-limit/quota phrasing -> typed signal.
-    expect(rl("HTTP 429 Too Many Requests")).toBeTruthy();
-    expect(rl("UsageLimitExceeded")).toBeTruthy();
-    expect(rl("rate limited, retry later")).toBeTruthy();
-    // Unrelated mentions of 429/quota -> NO false signal.
-    expect(rl("received 429 items")).toBeUndefined();
-    expect(rl("the quota field is missing")).toBeUndefined();
+    for (const message of [
+      "HTTP 429 Too Many Requests",
+      "UsageLimitExceeded",
+      "rate limited, retry later",
+    ]) {
+      const event = parseCodexEvent({ type: "error", message }, "s1")?.[0];
+      expect(event).toMatchObject({
+        type: "error",
+        error: message,
+        rate_limit: { resets_at: null, retry_delay_ms: null, applies_to_request_kinds: ["text"] },
+      });
+    }
+    for (const message of ["boom", "received 429 items", "the quota field is missing"]) {
+      const event = parseCodexEvent({ type: "error", message }, "s1")?.[0];
+      expect(event).toMatchObject({ type: "error", error: message });
+      expect(event?.rate_limit).toBeUndefined();
+    }
     // A resets_at hint is carried through onto the typed signal.
     const withReset = parseCodexEvent(
       { type: "error", message: "rate limit", resets_at: "2026-06-12T09:00:00Z" },
@@ -617,12 +603,11 @@ describe("parseCodexEvent", () => {
     expect(failed?.rate_limit).toBeTruthy();
     expect(failed?.rate_limit?.resets_at).toBe("2026-06-12T10:00:00Z");
     // A non-rate-limit turn.failed carries NO false signal.
-    const benign = parseCodexEvent(
-      { type: "turn.failed", error: { message: "compile error" } },
-      "s1",
-    )?.[0];
-    expect(benign?.type).toBe("error");
-    expect(benign?.rate_limit).toBeUndefined();
+    for (const message of ["x", "compile error"]) {
+      const benign = parseCodexEvent({ type: "turn.failed", error: { message } }, "s1")?.[0];
+      expect(benign).toMatchObject({ type: "error", error: message });
+      expect(benign?.rate_limit).toBeUndefined();
+    }
   });
 
   it("sets the typed transient signal on native network/stream disconnect errors", () => {
@@ -648,6 +633,7 @@ describe("parseCodexEvent", () => {
       { type: "error", message: "TypeScript compile error" },
       "s1",
     )?.[0];
+    expect(compile).toMatchObject({ type: "error", error: "TypeScript compile error" });
     expect(compile?.transient).toBeUndefined();
   });
 
@@ -686,6 +672,12 @@ describe("parseCodexEvent", () => {
       expect(value.error).toBeUndefined();
       expect(() => HarnessEvent.parse(value)).not.toThrow();
     }
+    const exhausted = parseCodexEvent(
+      { type: "error", message: "request timed out" },
+      "s-reconnect",
+    )?.[0];
+    expect(exhausted?.type).toBe("error");
+    expect(exhausted?.transient?.kind).toBe("timeout");
   });
 
   it("keeps recorded SSE idle-timeout retries nonterminal until the stream fails", () => {
@@ -715,50 +707,36 @@ describe("parseCodexEvent", () => {
     expect(failed?.type).toBe("error");
     expect(failed?.transient?.kind).toBe("stream_disconnect");
   });
-
-  it("keeps a real post-reconnect exhaustion as an error", () => {
-    const exhausted = parseCodexEvent(
-      { type: "error", message: "request timed out" },
-      "s-reconnect",
-    )?.[0];
-    expect(exhausted?.type).toBe("error");
-    expect(exhausted?.transient?.kind).toBe("timeout");
-  });
-
-  it("maps a codex todo_list to a plan message (the relay plan signal)", () => {
-    // Verified live (codex 0.142): item.completed carries item.type=todo_list with items[].{text,completed}.
-    const line =
-      '{"type":"item.completed","item":{"id":"item_0","type":"todo_list","items":[{"text":"Step one","completed":true},{"text":"Step two","completed":false}]}}';
-    const events = parseCodexEvent(JSON.parse(line), "s1") ?? [];
-    for (const e of events) expect(() => HarnessEvent.parse(e)).not.toThrow();
-    const msg = events.find((e) => e.type === "message");
-    expect(msg?.text).toContain("Plan:");
-    expect(msg?.text).toContain("[x] Step one");
-    expect(msg?.text).toContain("[ ] Step two");
-  });
 });
 
 describe("plan progress", () => {
-  it("maps todo_list items to the TYPED plan_progress field (message kept for plan extraction)", () => {
-    const state: CodexParseState = {};
+  // The item_0 row is the stateless Codex 0.142 form. Stateful replays also deduplicate.
+  it.each([
+    ["step one", "step two", "Plan:\n[x] step one\n[ ] step two", undefined],
+    ["Step one", "Step two", "Plan:\n[x] Step one\n[ ] Step two", "item_0"],
+  ] as const)("keeps the typed plan and checkbox text for %s", (one, two, display, id) => {
+    const state: CodexParseState | undefined = id ? undefined : {};
     const raw = {
       type: "item.completed",
       item: {
         type: "todo_list",
+        ...(id ? { id } : {}),
         items: [
-          { text: "step one", completed: true },
-          { text: "step two", completed: false },
+          { text: one, completed: true },
+          { text: two, completed: false },
         ],
       },
     };
     const out = parseCodexEvent(raw, "s1", state);
-    const ev = out?.[0];
-    expect(ev?.type).toBe("message");
-    expect(ev?.plan_progress?.items).toEqual([
-      { id: "codex-0", title: "step one", status: "completed" },
-      { id: "codex-1", title: "step two", status: "pending" },
+    expect(out).toHaveLength(1);
+    const ev = HarnessEvent.parse(out?.[0]);
+    expect(ev.type).toBe("message");
+    expect(ev.text).toBe(display);
+    expect(ev.plan_progress?.items).toEqual([
+      { id: "codex-0", title: one, status: "completed" },
+      { id: "codex-1", title: two, status: "pending" },
     ]);
-    expect(parseCodexEvent(raw, "s1", state)).toEqual([]);
+    if (state) expect(parseCodexEvent(raw, "s1", state)).toEqual([]);
   });
 
   it("projects each distinct native todo-list lifecycle snapshot", () => {
@@ -788,81 +766,61 @@ describe("intermediate WorkReport envelope leak (D-16 / codex #19816)", () => {
   const ENVELOPE = (output: unknown) =>
     JSON.stringify({ work_report: { state: "completed", required_inputs: [] }, output });
 
-  it("unwraps an intermediate envelope to its output for the VISIBLE stream (never raw JSON)", () => {
-    const state: CodexParseState = { envelopeActive: true };
-    const out = parseCodexEvent(
-      {
-        type: "item.completed",
-        item: {
-          type: "agent_message",
-          text: ENVELOPE("Использую навык OpenAI Docs, чтобы сопоставить режимы."),
-        },
-      },
-      "s1",
-      state,
-    );
-    expect(out).toHaveLength(1);
-    expect(out?.[0]?.type).toBe("message");
-    // The visible text is the UNWRAPPED output — no `{work_report` prefix leaks.
-    expect(out?.[0]?.text).toBe("Использую навык OpenAI Docs, чтобы сопоставить режимы.");
-    expect(out?.[0]?.text).not.toContain("work_report");
-    // The RAW envelope is retained as the finality candidate so the orchestrator
-    // still un-nests the FINAL envelope downstream.
-    expect(state.lastAgentMessage).toContain("work_report");
-  });
-
-  it("suppresses an intermediate envelope whose output is non-string (never leaks the object)", () => {
-    const state: CodexParseState = { envelopeActive: true };
-    const out = parseCodexEvent(
-      {
-        type: "item.completed",
-        item: { type: "agent_message", text: ENVELOPE({ table: [1, 2] }) },
-      },
-      "s1",
-      state,
-    );
-    // Recognized-but-suppressed: no visible message carrying the raw envelope.
-    expect(out).toEqual([]);
-    // Raw text still captured for downstream finalization.
-    expect(state.lastAgentMessage).toContain("work_report");
-  });
-
   it("QA-009: the FINAL string-output envelope displays UNWRAPPED, carrying the raw envelope on a typed field", () => {
     const state: CodexParseState = { envelopeActive: true };
     const finalOutput = "Ask — read-only; Plan — planning; Agent — edits.";
-    const finalEnvelope = ENVELOPE(finalOutput);
-    const events = [
-      {
-        type: "item.completed",
-        item: { type: "agent_message", text: ENVELOPE("mid-run narration") },
-      },
-      { type: "item.completed", item: { type: "agent_message", text: finalEnvelope } },
+    for (const text of [
+      "Использую навык OpenAI Docs, чтобы сопоставить режимы.",
+      "mid-run narration",
+      finalOutput,
+    ]) {
+      const raw = ENVELOPE(text);
+      const visible = parseCodexEvent(
+        { type: "item.completed", item: { type: "agent_message", text: raw } },
+        "s1",
+        state,
+      );
+      expect(visible).toMatchObject([{ type: "message", text }]);
+      expect(visible?.[0]?.final).not.toBe(true);
+      expect(state.lastAgentMessage).toBe(raw);
+    }
+    const turn = parseCodexEvent(
       { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } },
-    ].flatMap((o) => parseCodexEvent(o, "s1", state) ?? []);
-    const final = events.find((e) => e.type === "message" && e.final === true);
-    // DISPLAY truth: the final's text is the UNWRAPPED output — identical to the
-    // intermediate visible copy, so the reducer's exact-identity twin-removal
-    // matches and Activity never duplicates the answer bubble (QA-009).
-    expect(final?.text).toBe(finalOutput);
-    expect(final?.text).not.toContain("work_report");
-    // MACHINE truth: the RAW envelope rides a typed payload field for the
-    // orchestrator's downstream unwrap (no raw JSON in the visible stream).
-    expect(final?.payload?.["work_report_envelope"]).toBe(finalEnvelope);
-    expect(final?.payload?.["final_source"]).toBe("last_agent_message");
-    // No VISIBLE intermediate message leaked the raw envelope.
-    const visible = events.filter((e) => e.type === "message" && e.final !== true);
-    for (const v of visible) expect(v.text).not.toContain("work_report");
-    expect(visible.map((v) => v.text)).toContain("mid-run narration");
+      "s1",
+      state,
+    );
+    // The reducer pairs the visible twin by its exact text. The raw report travels separately.
+    expect(turn?.filter((e) => e.type === "message")).toMatchObject([
+      {
+        final: true,
+        text: finalOutput,
+        payload: {
+          work_report_envelope: ENVELOPE(finalOutput),
+          final_source: "last_agent_message",
+        },
+      },
+    ]);
   });
 
   it("keeps the FINAL RAW when the envelope output is non-string (no visible twin; orchestrator unwraps answer text)", () => {
     const state: CodexParseState = { envelopeActive: true };
     const finalEnvelope = ENVELOPE({ table: [1, 2] });
-    const events = [
+    const visible = parseCodexEvent(
       { type: "item.completed", item: { type: "agent_message", text: finalEnvelope } },
+      "s1",
+      state,
+    );
+    expect(visible).toEqual([]);
+    expect(state.lastAgentMessage).toBe(finalEnvelope);
+    const turn = parseCodexEvent(
       { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } },
-    ].flatMap((o) => parseCodexEvent(o, "s1", state) ?? []);
-    const final = events.find((e) => e.type === "message" && e.final === true);
+      "s1",
+      state,
+    );
+    const messages = turn?.filter((e) => e.type === "message");
+    expect(messages).toHaveLength(1);
+    const final = messages?.[0];
+    expect(final?.final).toBe(true);
     // A structured output has no plain-string display and its intermediate copy
     // was SUPPRESSED (no visible twin), so the final keeps the raw envelope as its
     // text and the orchestrator un-nests `answer.text()` exactly as before — no
@@ -896,8 +854,7 @@ describe("intermediate WorkReport envelope leak (D-16 / codex #19816)", () => {
 });
 
 describe("structured output flag", () => {
-  it("codexExecArgs adds --output-schema <file> in both fresh and resume branches", async () => {
-    const { codexExecArgs } = await import("./index.js");
+  it("codexExecArgs adds --output-schema <file> in both fresh and resume branches", () => {
     const base = {
       access: "readonly" as const,
       model_hint: null,
@@ -907,16 +864,14 @@ describe("structured output flag", () => {
       attachments: [],
       browser: null,
     };
-    const fresh = codexExecArgs({ ...base, resume_session_id: null } as never, {
-      outputSchemaPath: "/tmp/s.json",
-    });
-    expect(fresh.join(" ")).toContain("--output-schema /tmp/s.json");
-    const resume = codexExecArgs({ ...base, resume_session_id: "ses-1" } as never, {
-      outputSchemaPath: "/tmp/s.json",
-    });
-    expect(resume.join(" ")).toContain("--output-schema /tmp/s.json");
-    const none = codexExecArgs({ ...base, resume_session_id: null } as never, {});
-    expect(none.join(" ")).not.toContain("--output-schema");
+    for (const resume_session_id of [null, "ses-1"]) {
+      const spec = { ...base, resume_session_id };
+      const args = codexExecArgs(spec, { outputSchemaPath: "/tmp/s.json" });
+      expect(args.flatMap((arg, i) => (arg === "--output-schema" ? [args[i + 1]] : []))).toEqual([
+        "/tmp/s.json",
+      ]);
+      expect(codexExecArgs(spec, {}).join(" ")).not.toContain("--output-schema");
+    }
   });
 });
 

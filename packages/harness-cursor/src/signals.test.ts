@@ -31,7 +31,12 @@ function replayFixture(name: string, requestedModel?: string): HarnessEvent[] {
 }
 
 describe("cursor vendor-limit signals (A1)", () => {
-  it("usage-limit-error.jsonl meets its manifest expectations (typed rate_limit + retry class)", () => {
+  it.each([
+    ["gemini-3.7-flash-high", "gemini-3.7-flash-high"],
+    // The requested id wins even when both init and the incident mention Gemini.
+    ["cursor-grok-4.6-high", "cursor-grok-4.6-high"],
+    [undefined, "Gemini 3.7 Flash High"],
+  ] as const)("limits only the requested model or its init fallback (%s)", (requested, scope) => {
     const manifest = parseYaml(readFileSync(join(FIXTURES, "manifest.yaml"), "utf8")) as {
       fixtures: Record<string, { expectations?: FixtureStreamExpectations }>;
     };
@@ -40,43 +45,21 @@ describe("cursor vendor-limit signals (A1)", () => {
       expectations,
       "manifest expectations missing for signals/usage-limit-error.jsonl",
     ).toBeTruthy();
-    const events = replayFixture("signals/usage-limit-error.jsonl", "gemini-3.7-flash-high");
-    for (const ev of events) expect(() => HarnessEvent.parse(ev)).not.toThrow();
+    const events = replayFixture("signals/usage-limit-error.jsonl", requested);
     expect(streamExpectationViolations(events, expectations!)).toEqual([]);
-  });
-
-  it("scopes the signal to the REQUESTED model (operational rejection scope), never account-wide", () => {
-    const events = replayFixture("signals/usage-limit-error.jsonl", "gemini-3.7-flash-high");
-    const limited = events.find((ev) => ev.rate_limit !== undefined);
-    expect(limited?.type).toBe("error");
-    expect(limited?.rate_limit?.applies_to_models).toEqual(["gemini-3.7-flash-high"]);
-    // Rotation-scope pin: the vendor prose names a billing pool ("…continue
-    // with Gemini"), NOT a per-model quota — a grok run on the same account
-    // must never be cooled by this gemini-scoped signal.
-    expect(limited?.rate_limit?.applies_to_models).not.toContain("cursor-grok-4.6-high");
-  });
-
-  it("a grok-requested run's limit is scoped to grok, symmetrically", () => {
-    const events = replayFixture("signals/usage-limit-error.jsonl", "cursor-grok-4.6-high");
-    const limited = events.find((ev) => ev.rate_limit !== undefined);
-    expect(limited?.rate_limit?.applies_to_models).toEqual(["cursor-grok-4.6-high"]);
-  });
-
-  it("does NOT fabricate a precise reset instant from the day-granular vendor date", () => {
-    const events = replayFixture("signals/usage-limit-error.jsonl", "gemini-3.7-flash-high");
-    const limited = events.find((ev) => ev.rate_limit !== undefined);
-    // "resets when your monthly cycle ends on 9/12/2026" carries no timezone
-    // or time of day: resets_at stays null (downstream cooldown TTL bounds
-    // apply) and the parsed DAY rides as explicit day-granular evidence.
-    expect(limited?.rate_limit?.resets_at).toBeNull();
-    expect(limited?.payload?.["vendor_reset_day"]).toBe("2026-09-12");
-    expect(limited?.payload?.["vendor_reset_granularity"]).toBe("day");
-  });
-
-  it("falls back to the init frame's model identity when no requested model was passed", () => {
-    const events = replayFixture("signals/usage-limit-error.jsonl");
-    const limited = events.find((ev) => ev.rate_limit !== undefined);
-    expect(limited?.rate_limit?.applies_to_models).toEqual(["Gemini 3.7 Flash High"]);
+    const limited = events.filter((ev) => ev.rate_limit !== undefined);
+    // A vendor-supplied day has neither a time of day nor a timezone.
+    expect(limited).toMatchObject([
+      {
+        type: "error",
+        rate_limit: { resets_at: null, applies_to_models: [scope] },
+        payload: {
+          cursor_vendor_limit: true,
+          vendor_reset_day: "2026-09-12",
+          vendor_reset_granularity: "day",
+        },
+      },
+    ]);
   });
 
   it("types the stderr-only fatal (the exact incident shape) with profile stamping", () => {
@@ -112,6 +95,7 @@ describe("cursor vendor-limit signals (A1)", () => {
     expect(
       parseCursorStderrFailure("ActionRequiredError: Please log in again", "ses-x"),
     ).toBeNull();
+    expect(parseCursorStderrFailure("segmentation fault", "ses-x")).toBeNull();
     // Word boundaries keep substrings honest: an unrelated numeric token
     // containing 429 is not an HTTP 429...
     expect(parseCursorStderrFailure("internal failure, code 4290 observed", "ses-x")).toBeNull();
@@ -126,6 +110,8 @@ describe("cursor vendor-limit signals (A1)", () => {
       "You are being rate limited, retry later",
       "rate limit exceeded",
       "HTTP 429 Too Many Requests",
+      "HTTP 429",
+      "Too Many Requests",
       "quota exceeded for this billing cycle",
     ]) {
       expect(parseCursorStderrFailure(prose, "ses-x")?.rate_limit, prose).toBeTruthy();
@@ -149,12 +135,15 @@ describe("cursor vendor-limit signals (A1)", () => {
     expect(status?.text).toBe(INCIDENT_STDERR);
   });
 
-  it("ignores implausible calendar days instead of emitting garbage evidence", () => {
-    const event = parseCursorStderrFailure(
-      "You've hit your usage limit. Your usage limits will reset when your monthly cycle ends on 13/40/2026.",
-      "ses-bad-date",
-    );
-    expect(event?.rate_limit).toBeTruthy();
-    expect(event?.payload?.["vendor_reset_day"]).toBeUndefined();
-  });
+  it.each(["13/40/2026", "13/12/2026", "9/40/2026"])(
+    "keeps the usage limit without the invalid reset date %s",
+    (date) => {
+      const event = parseCursorStderrFailure(
+        `You've hit your usage limit. Your usage limits will reset when your monthly cycle ends on ${date}.`,
+        "ses-bad-date",
+      );
+      expect(event?.rate_limit?.resets_at).toBeNull();
+      expect(event?.payload?.vendor_reset_day).toBeUndefined();
+    },
+  );
 });

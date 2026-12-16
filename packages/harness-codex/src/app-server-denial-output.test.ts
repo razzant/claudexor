@@ -25,7 +25,7 @@ const ENVELOPE = JSON.stringify({
 });
 
 /** A scripted app-server root thread: each turn/start plays the next turn. */
-function peer(turns: Turn[], options: { authorizationFails?: boolean } = {}) {
+function peer(turns: Turn[], authorizationError?: { code: number; message: string }) {
   const writes: Frame[] = [];
   let lifecycleError = false;
   const frames: string[] = [];
@@ -104,8 +104,8 @@ function peer(turns: Turn[], options: { authorizationFails?: boolean } = {}) {
         if (method === "turn/start") playTurn(frame["id"]);
         if (method === "thread/approveGuardianDeniedAction")
           push(
-            options.authorizationFails
-              ? { id: frame["id"], error: { code: -32603, message: "authorization unavailable" } }
+            authorizationError
+              ? { id: frame["id"], error: authorizationError }
               : { id: frame["id"], result: {} },
           );
         if (method === "thread/read")
@@ -216,6 +216,13 @@ function keptOutput(events: HarnessEvent[]): string {
   );
 }
 
+function expectNoRetry(scripted: ReturnType<typeof peer>) {
+  expect(scripted.turnStarts()).toBe(1);
+  expect(scripted.writes.map((frame) => frame.method)).not.toContain(
+    "thread/approveGuardianDeniedAction",
+  );
+}
+
 const finals = (events: HarnessEvent[]) =>
   events.filter((event) => event.type === "message" && event.final === true);
 const notOffered = (events: HarnessEvent[]) =>
@@ -235,7 +242,7 @@ describe("completed Codex output survives native-denial handback", () => {
       });
       const events = await run.done;
       expect(run.asked).toHaveLength(1);
-      expect(scripted.turnStarts()).toBe(1);
+      expectNoRetry(scripted);
       expect(events.some((event) => event.type === "error")).toBe(false);
       expect(keptOutput(events)).toBe(text);
       expect(events.at(-1)).toMatchObject({ type: "completed" });
@@ -258,9 +265,7 @@ describe("completed Codex output survives native-denial handback", () => {
       expect(notOffered(events)).toHaveLength(1);
       expect(events.some((event) => event.type === "error")).toBe(false);
       expect(keptOutput(events)).toBe(text);
-      expect(
-        scripted.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-      ).toBe(false);
+      expectNoRetry(scripted);
     },
   );
 
@@ -268,24 +273,31 @@ describe("completed Codex output survives native-denial handback", () => {
     const scripted = peer([{ text: "Finished without the denied command", denial: {} }]);
     const run = start(scripted, { channel: false });
     const events = await run.done;
-    expect(notOffered(events)).toHaveLength(1);
+    expect(notOffered(events)).toEqual([
+      expect.objectContaining({ text: expect.stringMatching(/controller interaction/) }),
+    ]);
+    expectNoRetry(scripted);
     expect(events.some((event) => event.type === "error")).toBe(false);
     expect(keptOutput(events)).toBe("Finished without the denied command");
   });
 
   it.each([
-    ["ordinary text", false, "Blocked by policy"],
-    ["structured envelope", true, ENVELOPE],
-  ])(
-    "fails honestly but keeps the %s when the native authorization RPC fails",
-    async (_label, outputSchema, text) => {
-      const scripted = peer([{ text, denial: {} }], { authorizationFails: true });
+    ["ordinary text", -32603, false, "Blocked by policy", "authorization unavailable"],
+    ["structured envelope", -32603, true, ENVELOPE, "authorization unavailable"],
+    ["ordinary text", -32601, false, "Blocked by policy", "Native authorization unavailable"],
+  ] as const)(
+    "reports failure and retains the %s on authorization error %i",
+    async (_label, code, outputSchema, text, message) => {
+      const scripted = peer([{ text, denial: {} }], { code, message });
       const run = start(scripted, {
         outputSchema,
         reply: (request) => choose(request, "Authorize one retry"),
       });
       const events = await run.done;
       expect(scripted.turnStarts()).toBe(1);
+      expect(
+        scripted.writes.filter((frame) => frame.method === "thread/approveGuardianDeniedAction"),
+      ).toHaveLength(1);
       expect(events.some((event) => event.type === "error")).toBe(true);
       expect(finals(events)).toHaveLength(1);
       expect(keptOutput(events)).toBe(text);
@@ -368,10 +380,7 @@ describe("completed Codex output survives native-denial handback", () => {
     scripted.failRoot();
     await vi.waitFor(() => expect(run.signals[0]?.aborted).toBe(true));
     const events = await run.done;
-    expect(scripted.turnStarts()).toBe(1);
-    expect(
-      scripted.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-    ).toBe(false);
+    expectNoRetry(scripted);
     expect(events.some((event) => event.type === "error")).toBe(true);
     expect(finals(events).map((event) => event.text)).toEqual(["Completed report before failure"]);
   });
@@ -385,10 +394,7 @@ describe("completed Codex output survives native-denial handback", () => {
       },
     });
     const events = await run.done;
-    expect(scripted.turnStarts()).toBe(1);
-    expect(
-      scripted.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-    ).toBe(false);
+    expectNoRetry(scripted);
     expect(events.some((event) => event.type === "error")).toBe(true);
     expect(keptOutput(events)).toBe("Report before lifecycle failure");
   });
@@ -400,10 +406,7 @@ describe("completed Codex output survives native-denial handback", () => {
     await run.firstAsk;
     abort.abort();
     const events = await run.done;
-    expect(scripted.turnStarts()).toBe(1);
-    expect(
-      scripted.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-    ).toBe(false);
+    expectNoRetry(scripted);
     expect(finals(events).map((event) => event.text)).toEqual(["Done except the denied check"]);
     expect(events.at(-1)?.aborted).toBe(true);
   });

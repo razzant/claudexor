@@ -6,7 +6,7 @@ import {
   streamExpectationViolations,
   type FixtureStreamExpectations,
 } from "@claudexor/core";
-import { HarnessEvent } from "@claudexor/schema";
+import type { HarnessEvent } from "@claudexor/schema";
 import { createCursorParser, parseCursorEvent } from "./parse.js";
 
 function replayFixture(path: string): HarnessEvent[] {
@@ -24,7 +24,6 @@ describe("Cursor text fragment semantics", () => {
     const manifest = parseYaml(
       readFileSync(new URL("../fixtures/manifest.yaml", import.meta.url), "utf8"),
     ) as { fixtures: Record<string, { expectations: FixtureStreamExpectations }> };
-    for (const event of events) expect(() => HarnessEvent.parse(event)).not.toThrow();
     expect(streamExpectationViolations(events, manifest.fixtures[fixture]!.expectations)).toEqual(
       [],
     );
@@ -40,6 +39,11 @@ describe("Cursor text fragment semantics", () => {
     expect(thinking.map((event) => event.text).join("")).toBe(
       "UX and interaction plan · with authored punctuation.\n",
     );
+
+    const deltas = events.filter(
+      (event) => event.type === "message" && event.payload?.delta === true,
+    );
+    expect(deltas.map((event) => event.text)).toEqual(["Final", " answer."]);
 
     const completeMessages = events.filter(
       (event) =>

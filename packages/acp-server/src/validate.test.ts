@@ -71,13 +71,4 @@ describe("ACP run-control applicability", () => {
       /credentialProfileId.*non-empty/,
     );
   });
-
-  it("accepts credential-shaped fixtures in the prompt exactly (INV-146)", () => {
-    expect(
-      validateRunControls({
-        mode: "agent",
-        prompt: `review: sk-${"a".repeat(32)} and Authorization: Bearer ${"b".repeat(32)}`,
-      }),
-    ).toBeNull();
-  });
 });

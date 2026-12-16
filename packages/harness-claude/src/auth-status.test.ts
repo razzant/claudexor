@@ -91,23 +91,32 @@ describe("Claude auth-status resilience", () => {
       probeError: null,
     });
     expect(calls).toBe(2);
-    expect(timeouts[0]).toBe(CLAUDE_AUTH_STATUS_TOTAL_TIMEOUT_MS);
-    expect(timeouts[1]).toBeGreaterThan(0);
-    expect(timeouts[1]).toBeLessThan(CLAUDE_AUTH_STATUS_TOTAL_TIMEOUT_MS);
+    expect(CLAUDE_AUTH_STATUS_TOTAL_TIMEOUT_MS).toBe(10_000);
+    expect(timeouts).toEqual([10_000, 9_900]);
   });
 
-  it("does not retry or mask a parseable vendor/config error", async () => {
-    let calls = 0;
-    const runCapture = async () => {
-      calls += 1;
-      return result("", { code: 1, stderr: "Error: authentication rejected (401)" });
-    };
-    const probe = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
-    expect(calls).toBe(1);
-    expect(probe.authed).toBe(false);
-    expect(probe.stale).toBeUndefined();
-    expect(probe.probeError).toContain("authentication rejected (401)");
-  });
+  it.each([false, true])(
+    "does not retry or hide a vendor error (prior success %s)",
+    async (warm) => {
+      if (warm) {
+        const first = await probeClaudeAuthStatus(
+          "/bin/claude",
+          options(async () => result('{"loggedIn":true,"authMethod":"claude.ai"}')),
+        );
+        expect(first.authed).toBe(true);
+      }
+      let calls = 0;
+      const runCapture = async () => {
+        calls += 1;
+        return result("", { code: 1, stderr: "Error: authentication rejected (401)" });
+      };
+      const probe = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
+      expect(calls).toBe(1);
+      expect(probe.authed).toBe(false);
+      expect(probe.stale).toBeUndefined();
+      expect(probe.probeError).toContain("authentication rejected (401)");
+    },
+  );
 
   it.each(["EFTYPE", "ENOEXEC"])(
     "treats a %s launch failure as structural: one attempt and no last-known-good",
@@ -178,24 +187,19 @@ describe("Claude auth-status resilience", () => {
     const stale = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
     expect(calls).toBe(3);
     expect(stale).toMatchObject({ loggedIn: true, authed: true, stale: true, probeError: null });
-    expect(stale.staleAgeMs).toEqual(expect.any(Number));
-  });
-
-  it("expires the last-known-good grace window", async () => {
-    let clock = 1_000;
-    vi.spyOn(Date, "now").mockImplementation(() => clock);
-    let calls = 0;
-    const runCapture = async () => {
-      calls += 1;
-      return calls === 1
-        ? result('{"loggedIn":true,"authMethod":"claude.ai"}')
-        : result("", { code: null, signal: "SIGKILL" });
-    };
-    await probeClaudeAuthStatus("/bin/claude", options(runCapture));
-    clock += CLAUDE_AUTH_STATUS_CACHE_TTL_MS + 1;
+    expect(stale.staleAgeMs).toBe(0);
+    // Stale observations must not extend the minute from the actual login.
+    expect(CLAUDE_AUTH_STATUS_CACHE_TTL_MS).toBe(60_000);
+    clock += 60_000;
+    const last = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
+    expect(last).toMatchObject({ stale: true, authed: true, staleAgeMs: 60_000 });
+    expect(calls).toBe(5);
+    clock++;
     const expired = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
     expect(expired.stale).toBeUndefined();
-    expect(expired.probeError).toBeTruthy();
+    expect(expired.authed).toBe(false);
+    expect(expired.probeError).toContain("SIGKILL");
+    expect(calls).toBe(7);
   });
 
   it("clears LKG on a clean logout, so a later transport error cannot resurrect it", async () => {
@@ -262,27 +266,31 @@ describe("Claude auth-status resilience", () => {
     await expect(second).resolves.toMatchObject({ authed: true, probeError: null });
   });
 
-  it("does not return stale LKG to a caller that aborts during transport failure", async () => {
-    let clock = 1_000;
-    vi.spyOn(Date, "now").mockImplementation(() => clock);
-    let calls = 0;
-    const runCapture = async () => {
-      calls += 1;
-      if (calls === 1) return result('{"loggedIn":true,"authMethod":"claude.ai"}');
-      await new Promise<void>((resolve) => setTimeout(resolve, 10));
-      return result("", { code: null, signal: "SIGKILL" });
-    };
-    await probeClaudeAuthStatus("/bin/claude", options(runCapture));
-    const controller = new AbortController();
-    const aborted = probeClaudeAuthStatus("/bin/claude", {
-      ...options(runCapture),
-      abortSignal: controller.signal,
-    });
-    controller.abort();
-    const probe = await aborted;
-    expect(probe.stale).toBeUndefined();
-    expect(probe.probeError).toBe("claude auth status probe aborted");
-  });
+  it.each(["immediately", "during the retry"])(
+    "withholds stale login from a caller cancelling %s",
+    async (when) => {
+      let calls = 0;
+      const controller = new AbortController();
+      const runCapture = async () => {
+        calls++;
+        if (calls === 1) return result('{"loggedIn":true,"authMethod":"claude.ai"}');
+        if (calls === 3 && when === "during the retry") controller.abort();
+        return result("", { code: null, signal: "SIGKILL" });
+      };
+      await probeClaudeAuthStatus("/bin/claude", options(runCapture));
+      const aborted = probeClaudeAuthStatus("/bin/claude", {
+        ...options(runCapture),
+        abortSignal: controller.signal,
+      });
+      const waiting = probeClaudeAuthStatus("/bin/claude", options(runCapture));
+      if (when === "immediately") controller.abort();
+      const [cancelled, other] = await Promise.all([aborted, waiting]);
+      expect(calls).toBe(3);
+      expect(cancelled.stale).toBeUndefined();
+      expect(cancelled.probeError).toBe("claude auth status probe aborted");
+      expect(other).toMatchObject({ stale: true, authed: true, probeError: null });
+    },
+  );
 
   it("does not resurrect LKG after an explicit cache invalidation", async () => {
     let calls = 0;
@@ -299,22 +307,35 @@ describe("Claude auth-status resilience", () => {
     expect(probe.probeError).toBeTruthy();
   });
 
-  it("does not let an invalidated in-flight probe repopulate the LKG", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const runCapture = async () => {
-      await gate;
-      return result('{"loggedIn":true,"authMethod":"claude.ai"}');
-    };
-    const pending = probeClaudeAuthStatus("/bin/claude", options(runCapture));
-    clearClaudeAuthStatusCache();
-    release();
-    const invalidated = await pending;
-    expect(invalidated.stale).toBeUndefined();
-    expect(invalidated.probeError).toBeTruthy();
-  });
+  it.each(["resolving", "capturing"])(
+    "cannot repopulate the last login after invalidation while %s",
+    async (phase) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const capture = vi.fn(async () => {
+        await gate;
+        return result('{"loggedIn":true,"authMethod":"claude.ai"}');
+      });
+      const pending = probeClaudeAuthStatus("/bin/claude", options(capture));
+      try {
+        if (phase === "capturing") await vi.waitFor(() => expect(capture).toHaveBeenCalledOnce());
+        clearClaudeAuthStatusCache();
+      } finally {
+        release();
+      }
+      const invalidated = await pending;
+      expect(invalidated.stale).toBeUndefined();
+      expect(invalidated.probeError).toBe("claude auth status probe aborted");
+      expect(capture).toHaveBeenCalledTimes(phase === "capturing" ? 1 : 0);
+      const failed = vi.fn(async () => result("", { code: null, signal: "SIGKILL" }));
+      const next = await probeClaudeAuthStatus("/bin/claude", options(failed));
+      expect(next.stale).toBeUndefined();
+      expect(next.probeError).toContain("SIGKILL");
+      expect(failed).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("neither seeds nor serves the LKG while a Claude login window is open (#363)", async () => {
     let open = false;

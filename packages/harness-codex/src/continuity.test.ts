@@ -13,7 +13,6 @@ import {
 import { join } from "node:path";
 import { CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
 import { codexContinuity, codexStoreHome } from "./continuity.js";
-import { codexRolloutParts } from "./rollout-file.js";
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((r) => rmSync(r, { recursive: true, force: true })), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
@@ -41,35 +40,23 @@ function seed(codexHome: string, parts: string[]): string[] {
 }
 
 describe("codex continuity", () => {
-  it("finds every rollout part by filename, .jsonl.zst included, with no DB row", () => {
-    const a = home("a");
-    const [main, zst] = seed(a, [
-      `rollout-2026-10-06T10-00-00-${TID}.jsonl`,
-      `rollout-2026-10-06T10-00-00-${TID}.jsonl.zst`,
-      "rollout-2026-10-06T09-00-00-ffffffff-0000-0000-0000-000000000000.jsonl",
-    ]);
-    expect(codexRolloutParts(a, TID)).toEqual(
-      [main, zst]
-        .sort()
-        .reverse()
-        .map((path) => ({ path, plain: true })),
-    );
-    expect(codexRolloutParts(join(a, "nope"), TID)).toEqual([]);
-    expect(codexStoreHome({ [CONTINUITY_PROFILE_LOCATOR_ENV]: a })).toBe(a);
-  });
-
   it("locates the thread (main .jsonl first, other parts as sidecars) and misses an unknown id", async () => {
     const a = home("a");
     const env = { [CONTINUITY_PROFILE_LOCATOR_ENV]: a };
     expect(await codexContinuity.locate({ nativeSessionId: TID, cwd: "/w" }, env)).toEqual({
       found: false,
     });
-    const [main, zst] = seed(a, [
+    expect(codexStoreHome(env)).toBe(a);
+    seed(a, ["rollout-2026-10-06T09-00-00-ffffffff-0000-0000-0000-000000000000.jsonl"]);
+    expect(await codexContinuity.locate({ nativeSessionId: TID, cwd: "/w" }, env)).toEqual({
+      found: false,
+    });
+    const [zst, plain] = seed(a, [
       `rollout-2026-10-06T10-00-00-${TID}.jsonl.zst`,
       `rollout-2026-10-06T10-00-00-${TID}.jsonl`,
     ]);
     const located = await codexContinuity.locate({ nativeSessionId: TID, cwd: "/w" }, env);
-    expect(located).toMatchObject({ found: true, file: zst, sidecars: [main] });
+    expect(located).toMatchObject({ found: true, file: plain, sidecars: [zst] });
   });
 
   it("moves every part to the same relative path under the target home, retires the sources, never auth.json", async () => {
@@ -82,23 +69,25 @@ describe("codex continuity", () => {
     ]);
     const envA = { [CONTINUITY_PROFILE_LOCATOR_ENV]: a };
     const envB = { [CONTINUITY_PROFILE_LOCATOR_ENV]: b };
+    const rel = join("sessions", "2026", "10", "06");
+    const plainCopy = join(b, rel, `rollout-2026-10-06T10-00-00-${TID}.jsonl`);
+    const compressedCopy = plainCopy + ".zst";
+    const snapshot = [readFileSync(main!), readFileSync(zst!)];
     const moved = await codexContinuity.move({ file: main!, sidecars: [zst!] }, envA, envB, "/w");
     expect(moved).toMatchObject({ ok: true, resumeRef: { nativeSessionId: TID } });
-    expect(existsSync(main!)).toBe(true);
-    expect(existsSync(zst!)).toBe(true);
+    expect([main!, zst!].map(existsSync)).toEqual([true, true]);
+    expect([readFileSync(main!), readFileSync(zst!)]).toEqual(snapshot);
+    expect([readFileSync(plainCopy), readFileSync(compressedCopy)]).toEqual(snapshot);
     if (!moved.ok) throw new Error(moved.reason);
     await moved.retire?.();
-    const rel = join("sessions", "2026", "10", "06");
-    expect(
-      readFileSync(join(b, rel, `rollout-2026-10-06T10-00-00-${TID}.jsonl`), "utf8"),
-    ).toContain("part ");
-    expect(existsSync(join(b, rel, `rollout-2026-10-06T10-00-00-${TID}.jsonl.zst`))).toBe(true);
+    expect([readFileSync(plainCopy), readFileSync(compressedCopy)]).toEqual(snapshot);
     expect(existsSync(main!)).toBe(false);
     expect(existsSync(zst!)).toBe(false);
     expect(existsSync(join(b, "auth.json"))).toBe(false);
     expect(await codexContinuity.locate({ nativeSessionId: TID, cwd: "/w" }, envB)).toMatchObject({
       found: true,
-      file: join(b, rel, `rollout-2026-10-06T10-00-00-${TID}.jsonl`),
+      file: plainCopy,
+      sidecars: [compressedCopy],
     });
     // A part outside the sessions dir is refused before anything is copied.
     const stray = join(a, "auth.json");
@@ -107,6 +96,8 @@ describe("codex continuity", () => {
     ).toMatchObject({
       ok: false,
     });
+    expect(readFileSync(stray, "utf8")).toBe('{"tokens":"never-copied"}');
+    expect(existsSync(join(b, "auth.json"))).toBe(false);
   });
 
   it("types the vendor's own rejection code for carried reasoning, from the rollout code or its error text", () => {

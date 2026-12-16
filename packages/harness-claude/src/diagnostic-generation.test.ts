@@ -44,16 +44,11 @@ describe("Claude diagnostic generation (forbidden at a $0 paid limit)", () => {
       });
       expect(report.status, authPreference).toBe("degraded");
       expect(report.enabled_intents).toEqual([]);
-      expect(report.auth_sources).toEqual(
-        expect.arrayContaining(
-          authPreference === "api_key"
-            ? [expect.objectContaining({ source: "api_key_env", verification: "not_run" })]
-            : [
-                expect.objectContaining({ source: "oauth_token_env", verification: "not_run" }),
-                expect.objectContaining({ source: "api_key_env", verification: "not_run" }),
-              ],
-        ),
-      );
+      for (const source of ["oauth_token_env", "api_key_env"]) {
+        expect(report.auth_sources).toContainEqual(
+          expect.objectContaining({ source, verification: "not_run" }),
+        );
+      }
       expect(report.reasons.join(" "), authPreference).toMatch(WITHHELD);
       expect(report.reasons.join(" "), authPreference).not.toMatch(
         /smoke failed|verification failed/,
@@ -77,20 +72,37 @@ describe("Claude diagnostic generation (forbidden at a $0 paid limit)", () => {
     expect(smokes).toEqual([]);
   });
 
-  it("the manual doctor and an allowed probe still verify (no mode, and allowed)", async () => {
-    for (const diagnosticGeneration of [undefined, "allowed" as const]) {
-      const { adapter, smokes } = fixture(loggedOut, true, true);
-      const report = await adapter.doctor({
-        cwd: "/repo",
-        authPreference: "auto",
-        fresh: true,
-        ...(diagnosticGeneration ? { diagnosticGeneration } : {}),
-      });
-      expect(smokes).toEqual(["setup_token", "api_key"].slice(0, smokes.length));
-      expect(smokes.length).toBeGreaterThan(0);
-      expect(report.status).toBe("ok");
-    }
-  });
+  it.each([true, false])(
+    "verifies just the setup-token with paid diagnostics enabled (key present: %s)",
+    async (key) => {
+      for (const diagnosticGeneration of [undefined, "allowed" as const]) {
+        const native = key ? loggedOut : { ...loggedOut, authMethod: "none" };
+        const { adapter, smokes } = fixture(native, key, true);
+        const report = await adapter.doctor({
+          cwd: "/repo",
+          authPreference: "auto",
+          fresh: true,
+          ...(diagnosticGeneration ? { diagnosticGeneration } : {}),
+        });
+        expect(smokes).toEqual(["setup_token"]);
+        expect(report.auth_sources).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              source: "native_session",
+              availability: "unavailable",
+              verification: "not_run",
+            }),
+            expect.objectContaining({
+              source: "oauth_token_env",
+              availability: "available",
+              verification: "passed",
+            }),
+          ]),
+        );
+        expect(report.status).toBe("ok");
+      }
+    },
+  );
 
   it("reports a lone setup-token as not run under Auto, never as a missing login", async () => {
     const { adapter, smokes } = fixture(loggedOut, false, true);
@@ -118,7 +130,12 @@ describe("Claude diagnostic generation (forbidden at a $0 paid limit)", () => {
     });
     const reasons = report.reasons.join(" ");
     expect(reasons).toMatch(/last-known-good/);
-    expect(reasons).toMatch(WITHHELD);
+    for (const source of ["Claude API-key", "Claude setup-token"]) {
+      expect(
+        report.reasons.find((reason) => reason.startsWith(source)),
+        source,
+      ).toEqual(expect.stringMatching(WITHHELD));
+    }
     expect(smokes).toEqual([]);
   });
 });

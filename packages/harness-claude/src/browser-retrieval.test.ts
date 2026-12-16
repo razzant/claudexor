@@ -111,8 +111,9 @@ describe("Claude Browser MCP retrieval stamp (#118)", () => {
 
   it("leaves a failed Browser reply and other MCP servers unstamped", () => {
     const refused = recorded("navigate-refused");
-    expect(browserResult(refused.tool, refused).tool?.status).toBe("error");
-    expect(browserResult(refused.tool, refused).tool?.web_retrieval).toBeUndefined();
+    const failed = browserResult(refused.tool, refused);
+    expect(failed.tool?.status).toBe("error");
+    expect(failed.tool?.web_retrieval).toBeUndefined();
     const page = recorded("navigate-200");
     expect(browserResult(page.tool, page, "notes").tool?.web_retrieval).toBeUndefined();
   });

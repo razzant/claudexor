@@ -1,6 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CredentialProfile, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import type { CliRunLoopOptions } from "@claudexor/core";
 import { createCodexAdapter } from "./index.js";
@@ -48,7 +57,12 @@ const ownedTmp = join(process.env.CLAUDEXOR_CONFIG_DIR as string, "test-tmp");
 mkdirSync(ownedTmp, { recursive: true });
 
 const dirs: string[] = [];
+beforeEach(() => {
+  vi.stubEnv("CLAUDEXOR_CODEX_NATIVE_HOME", undefined);
+  vi.stubEnv("CLAUDEXOR_CODEX_BIN", join(ownedTmp, "not-installed"));
+});
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
@@ -72,45 +86,49 @@ describe("canonicalCodexProfileHome (INV-135, unified account model)", () => {
     // locator now. The owned-storage rule is unchanged: the operator's
     // ordinary ~/.codex stays refused (out-of-tree case above).
     const home = defaultNativeCodexHome();
-    expect(canonicalCodexProfileHome(home)).toBe(canonicalCodexProfileHome(`${home}/`));
+    const expected = join(realpathSync(process.env.CLAUDEXOR_CONFIG_DIR!), "native", "codex");
+    expect(canonicalCodexProfileHome(home)).toBe(expected);
+    expect(canonicalCodexProfileHome(`${home}/`)).toBe(expected);
   });
 });
 
-describe("the REAL login probe inspects the profile's own store (round-17 BLOCK)", () => {
-  // Integration through the PRODUCTION probeLogin (runCapture seam): the
-  // probe re-normalizes its env, so only the CHILD env proves which CODEX_HOME
-  // was actually inspected — a stubbed probe cannot.
-  const childEnvs: Array<Record<string, string | null | undefined>> = [];
-  const realProbe: typeof probeLogin = (bin, options) =>
-    probeLogin(bin, {
+// Compare the profile chosen by the caller with the home the actual login command sees.
+function observedLogin() {
+  const requested: unknown[] = [];
+  const child: unknown[] = [];
+  const probe: typeof probeLogin = (bin, options) => {
+    requested.push(options?.env?.CODEX_HOME);
+    return probeLogin(bin, {
       ...options,
       runCapture: async (_cmd, _args, opts) => {
-        childEnvs.push((opts?.env ?? {}) as Record<string, string | null | undefined>);
+        child.push(opts?.env?.CODEX_HOME);
         return { code: 0, signal: null, stdout: "Logged in using ChatGPT\n", stderr: "" };
       },
     });
+  };
+  return { probe, requested, child };
+}
 
+describe("the REAL login probe inspects the profile's own store (round-17 BLOCK)", () => {
   it("a config_dir_login profile probe reaches the child with the PROFILE home, not the default", async () => {
     const home = mkdtempSync(join(ownedTmp, "claudexor-codex-profile-"));
     dirs.push(home);
-    childEnvs.length = 0;
+    const { probe, child } = observedLogin();
     const adapter = createCodexAdapter({
       detectVersion: async () => "codex 0.1-test",
       ...NO_EFFORT_PROBE,
-      probeLogin: realProbe,
+      probeLogin: probe,
       resolveProfileSecret: () => null,
     });
     const status = await adapter.probeCredentialProfile!(profile({ isolation_locator: home }));
     expect(status).toMatchObject({ availability: "available", verification: "passed" });
-    expect(childEnvs).toHaveLength(1);
-    expect(childEnvs[0]?.CODEX_HOME).toBe(canonicalCodexProfileHome(home));
+    expect(child).toEqual([realpathSync(home)]);
   });
 
   it("without an explicit codexHome the probe still normalizes to the DEFAULT native home", async () => {
-    childEnvs.length = 0;
-    await realProbe("codex-test-bin", { env: { SOME_VAR: "x" } });
-    expect(childEnvs).toHaveLength(1);
-    expect(childEnvs[0]?.CODEX_HOME).toBe(defaultNativeCodexHome());
+    const { probe, child } = observedLogin();
+    await probe("codex-test-bin", { env: { SOME_VAR: "x" } });
+    expect(child).toEqual([defaultNativeCodexHome()]);
   });
 });
 
@@ -118,16 +136,13 @@ describe("Codex strict profile routing (INV-135)", () => {
   it("config_dir_login runs with CODEX_HOME = the profile home and stamps the profile on events", async () => {
     const home = mkdtempSync(join(ownedTmp, "claudexor-codex-profile-"));
     dirs.push(home);
-    let probedEnv: Record<string, string | null | undefined> | undefined;
+    const { probe, requested, child } = observedLogin();
     let runEnv: Record<string, string | null | undefined> | undefined;
     let stamped: HarnessEvent | undefined;
     const adapter = createCodexAdapter({
       detectVersion: async () => "codex 0.1-test",
       ...NO_EFFORT_PROBE,
-      probeLogin: async (_bin, options) => {
-        probedEnv = options?.env;
-        return { authed: true, method: "chatgpt", probeError: null };
-      },
+      probeLogin: probe,
       codexApiKey: () => {
         throw new Error("default key ladder must not run under a profile");
       },
@@ -148,8 +163,10 @@ describe("Codex strict profile routing (INV-135)", () => {
     ))
       events.push(ev);
     expect(events.some((e) => e.type === "error")).toBe(false);
-    expect(probedEnv?.CODEX_HOME).toBe(canonicalCodexProfileHome(home));
-    expect(runEnv?.CODEX_HOME).toBe(canonicalCodexProfileHome(home));
+    const expected = realpathSync(home);
+    expect(requested).toEqual([expected]);
+    expect(child).toEqual([expected]);
+    expect(runEnv?.CODEX_HOME).toBe(expected);
     expect(stamped?.credential_profile_id).toBe("acc2");
     expect(stamped?.credential_route).toBe("vendor_native");
   });
@@ -279,7 +296,22 @@ describe("Codex strict profile routing (INV-135)", () => {
   it.each([false, true])(
     "api_key profile seeds a scoped auth.json from its own secret (app-server=%s)",
     async (appServer) => {
-      let runEnv: Record<string, string | null | undefined> | undefined;
+      const launches: { transport: string; home: string; auth: unknown }[] = [];
+      function observe(transport: string, home: string | null | undefined) {
+        // Only open a scratch home on the orphan sweep allowlist (round-21 #3).
+        if (
+          !home ||
+          dirname(home) !== tmpdir() ||
+          !basename(home).startsWith("claudexor-ro-codex-auth-")
+        )
+          throw new Error("expected a disposable profile home");
+        dirs.push(home);
+        launches.push({
+          transport,
+          home,
+          auth: JSON.parse(readFileSync(join(home, "auth.json"), "utf8")),
+        });
+      }
       const reads: string[] = [];
       const adapter = createCodexAdapter({
         detectVersion: async () => "codex 0.1-test",
@@ -298,13 +330,13 @@ describe("Codex strict profile routing (INV-135)", () => {
           ? {
               async *runAppServer(input: CodexAppServerRunInput): AsyncGenerator<HarnessEvent> {
                 expect(input.managedSubscription).toBe(false);
-                runEnv = input.env;
+                observe("app-server", input.env.CODEX_HOME);
                 yield { type: "completed", session_id: "s1", ts: new Date().toISOString() };
               },
             }
           : {}),
         runCliHarness: async function* (options: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-          runEnv = options.env;
+          observe("exec", options.env?.CODEX_HOME);
           yield { type: "completed", session_id: "s1", ts: new Date().toISOString() };
         },
       });
@@ -321,16 +353,16 @@ describe("Codex strict profile routing (INV-135)", () => {
         events.push(ev);
       expect(events.some((e) => e.type === "error")).toBe(false);
       expect(reads).toEqual(["openai:acc2"]);
-      const home = runEnv?.CODEX_HOME;
-      expect(typeof home).toBe("string");
-      if (typeof home === "string") {
-        expect(home).not.toBe(defaultNativeCodexHome());
-        // The scoped auth home rides the daemon's orphan-temp sweep allowlist
-        // (claudexor-ro-*), so a leak on crash is eventually reclaimed
-        // (round-21 #3).
-        expect(home).toContain("claudexor-ro-codex-auth-");
-        dirs.push(home);
-      }
+      expect(launches).toEqual([
+        {
+          home: expect.any(String),
+          transport: appServer ? "app-server" : "exec",
+          auth: { auth_mode: "apikey", OPENAI_API_KEY: "sk-profile-key" },
+        },
+      ]);
+      const { home } = launches[0]!;
+      expect(home).not.toBe(defaultNativeCodexHome());
+      expect(existsSync(home)).toBe(false);
     },
   );
 });

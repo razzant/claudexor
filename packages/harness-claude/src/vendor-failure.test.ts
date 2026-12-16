@@ -21,6 +21,43 @@ function parseRecording(version: string) {
   return recording(version).flatMap((frame) => parse(frame, "fixture") ?? []);
 }
 
+async function replayFailure(records: Record<string, unknown>[]) {
+  const adapter = createClaudeAdapter({
+    probeAuthStatus: async () => ({
+      loggedIn: true,
+      authed: true,
+      authMethod: "claude.ai",
+      probeError: null,
+    }),
+    anthropicApiKey: () => null,
+    claudeOAuthToken: () => null,
+    probeEffortLevels: async () => ({ levels: [], live: true }),
+    runCliHarness: (options) =>
+      runCliHarness({
+        ...options,
+        bin: process.execPath,
+        args: [
+          "-e",
+          `process.stdout.write(${JSON.stringify(records.map((row) => JSON.stringify(row)).join("\n") + "\n")},()=>{process.exitCode=1})`,
+        ],
+      }),
+  });
+  const events: HarnessEvent[] = [];
+  for await (const event of adapter.run(
+    HarnessRunSpec.parse({
+      session_id: "replay",
+      intent: "implement",
+      prompt: "fixture",
+      cwd: process.cwd(),
+      access: "full",
+      auth_preference: "subscription",
+    }),
+  ))
+    events.push(event);
+  expect(events.at(-1)?.type).toBe("completed");
+  return events;
+}
+
 describe("Claude native API failure evidence", () => {
   it.each(["2.1.288", "2.1.165"])(
     "retains %s stdout failure without inventing a machine cause",
@@ -202,38 +239,7 @@ describe("Claude native API failure evidence", () => {
 
   it("the real adapter/run loop retains the native sentence and terminal vendor evidence", async () => {
     const records = recording("2.1.165");
-    const adapter = createClaudeAdapter({
-      probeAuthStatus: async () => ({
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-      }),
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-      probeEffortLevels: async () => ({ levels: [], live: true }),
-      runCliHarness: (options) =>
-        runCliHarness({
-          ...options,
-          bin: process.execPath,
-          args: [
-            "-e",
-            `process.stdout.write(${JSON.stringify(records.map((row) => JSON.stringify(row)).join("\n") + "\n")},()=>{process.exitCode=1})`,
-          ],
-        }),
-    });
-    const events = [];
-    for await (const event of adapter.run(
-      HarnessRunSpec.parse({
-        session_id: "replay",
-        intent: "implement",
-        prompt: "fixture",
-        cwd: process.cwd(),
-        access: "full",
-        auth_preference: "subscription",
-      }),
-    ))
-      events.push(event);
+    const events = await replayFailure(records);
     expect(events.filter((event) => event.type === "error").map((event) => event.error)).toEqual([
       records.at(-1)!.result,
     ]);
@@ -270,7 +276,22 @@ describe("Claude native API failure evidence", () => {
       }
       const out = [];
       for await (const event of withClaudeVendorFailure(events())) out.push(event);
-      expect(out.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+      expect(out[0]).toMatchObject({
+        type: "error",
+        payload: {
+          vendor_failure: { code: "claude_code_version_too_old", source: "claude_stdout" },
+        },
+      });
+      if (ending === "later-error")
+        expect(out[1]).toMatchObject({ type: "error", error: "unrelated failure" });
+      const completed = out.at(-1);
+      expect(completed).toMatchObject({
+        type: "completed",
+        payload: { exit_code: 1, harness_reported_error: true },
+      });
+      expect(completed?.aborted).toBe(ending === "cancel" ? true : undefined);
+      expect(completed?.payload?.["exit_signal"]).toBe(ending === "signal" ? "SIGKILL" : undefined);
+      expect(completed?.payload?.["vendor_failure"]).toBeUndefined();
     },
   );
 });
@@ -318,18 +339,6 @@ describe("Claude's exact subscription-denied API code (#318)", () => {
     expect(events.some((event) => event.final || event.transient || event.rate_limit)).toBe(false);
   });
 
-  it.each([
-    ["the same words with no code", { api_error_code: undefined }],
-    ["the same words under another code", { api_error_code: "permission_error" }],
-    ["the code on an ordinary answer", { is_error: false }],
-  ])("%s is no denial: the words are never read for a cause", (_name, extra) => {
-    const events = withClaudeApiFailureParser(createClaudeParser(), binaryPath)(
-      denied(extra),
-      "fixture",
-    )!;
-    expect(typedDenials(events)).toEqual([]);
-  });
-
   it("with the org-disabled words as well, is still one denial", () => {
     const words =
       "Your organization has disabled Claude subscription access for Claude Code · fixture remedy";
@@ -360,38 +369,7 @@ describe("Claude's exact subscription-denied API code (#318)", () => {
     const turn = structuredClone(synthetic!);
     turn.message.content[0].text = DENIED_WORDS;
     const records = [init!, turn, denied()];
-    const adapter = createClaudeAdapter({
-      probeAuthStatus: async () => ({
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-      }),
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-      probeEffortLevels: async () => ({ levels: [], live: true }),
-      runCliHarness: (options) =>
-        runCliHarness({
-          ...options,
-          bin: process.execPath,
-          args: [
-            "-e",
-            `process.stdout.write(${JSON.stringify(records.map((row) => JSON.stringify(row)).join("\n") + "\n")},()=>{process.exitCode=1})`,
-          ],
-        }),
-    });
-    const events: HarnessEvent[] = [];
-    for await (const event of adapter.run(
-      HarnessRunSpec.parse({
-        session_id: "replay",
-        intent: "implement",
-        prompt: "fixture",
-        cwd: process.cwd(),
-        access: "full",
-        auth_preference: "subscription",
-      }),
-    ))
-      events.push(event);
+    const events = await replayFailure(records);
     expect(typedDenials(events)).toMatchObject([{ payload: { entitlement_denied: true } }]);
     expect(events.at(-1)?.payload).toMatchObject({
       exit_code: 1,
@@ -443,19 +421,6 @@ describe("Claude's exact verification-required API code", () => {
     expect(events.some((event) => event.final || event.transient || event.rate_limit)).toBe(false);
   });
 
-  it.each([
-    ["the same words with no code", { api_error_code: undefined }],
-    ["the same words under another code", { api_error_code: "permission_error" }],
-    ["the code on an ordinary answer", { is_error: false }],
-  ])("%s is no denial: the words are never read for a cause", (_name, extra) => {
-    const events = withClaudeApiFailureParser(createClaudeParser(), binaryPath)(
-      held(extra),
-      "fixture",
-    )!;
-    expect(typedHolds(events)).toEqual([]);
-    expect(events.some((event) => event.payload?.["entitlement_denied"] === true)).toBe(false);
-  });
-
   it("a retry frame naming the code, which the CLI may recover from, is no denial", () => {
     const events = withClaudeApiFailureParser(createClaudeParser(), binaryPath)(
       { type: "system", subtype: "api_retry", attempt: 1, max_retries: 10, error: HELD_CODE },
@@ -469,43 +434,52 @@ describe("Claude's exact verification-required API code", () => {
   it("the real adapter/run loop carries the denial and the terminal vendor evidence", async () => {
     const [init] = recording("2.1.288");
     const records = [init!, held()];
-    const adapter = createClaudeAdapter({
-      probeAuthStatus: async () => ({
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-      }),
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-      probeEffortLevels: async () => ({ levels: [], live: true }),
-      runCliHarness: (options) =>
-        runCliHarness({
-          ...options,
-          bin: process.execPath,
-          args: [
-            "-e",
-            `process.stdout.write(${JSON.stringify(records.map((row) => JSON.stringify(row)).join("\n") + "\n")},()=>{process.exitCode=1})`,
-          ],
-        }),
-    });
-    const events: HarnessEvent[] = [];
-    for await (const event of adapter.run(
-      HarnessRunSpec.parse({
-        session_id: "replay",
-        intent: "implement",
-        prompt: "fixture",
-        cwd: process.cwd(),
-        access: "full",
-        auth_preference: "subscription",
-      }),
-    ))
-      events.push(event);
+    const events = await replayFailure(records);
     expect(typedHolds(events)).toMatchObject([{ payload: { entitlement_denied: true } }]);
     expect(events.at(-1)?.payload).toMatchObject({
       exit_code: 1,
       harness_reported_error: true,
       vendor_failure: { code: HELD_CODE, message: HELD_WORDS, source: "claude_stdout" },
     });
+  });
+});
+
+describe.each([
+  { reason: "subscription denial", frame: denied, words: DENIED_WORDS },
+  { reason: "verification hold", frame: held, words: HELD_WORDS },
+])("Claude requires a typed failure for a $reason", ({ frame, words }) => {
+  it.each([
+    { name: "no code", extra: { api_error_code: undefined }, code: null },
+    {
+      name: "another code",
+      extra: { api_error_code: "permission_error" },
+      code: "permission_error",
+    },
+    { name: "the code on an ordinary answer", extra: { is_error: false }, code: undefined },
+  ])("ignores the same words with $name", ({ extra, code }) => {
+    const events = withClaudeApiFailureParser(createClaudeParser(), binaryPath)(
+      frame(extra),
+      "fixture",
+    )!;
+    expect(typedHolds(events)).toEqual([]);
+    expect(typedDenials(events)).toEqual([]);
+    expect(events.some((event) => event.payload?.["entitlement_denied"] === true)).toBe(false);
+    const errors = events.filter((event) => event.type === "error");
+    const finals = events.filter((event) => event.final);
+    if (code === undefined) {
+      expect(errors).toEqual([]);
+      expect(finals).toMatchObject([{ type: "message", text: words }]);
+    } else {
+      expect(finals).toEqual([]);
+      expect(errors).toMatchObject([
+        {
+          error: words,
+          payload: {
+            api_error_status: 403,
+            vendor_failure: { code, message: words, source: "claude_stdout" },
+          },
+        },
+      ]);
+    }
   });
 });

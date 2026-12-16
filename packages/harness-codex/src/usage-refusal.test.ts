@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import type { spawnProcess } from "@claudexor/core";
+import { vendor, THREAD, TURN } from "./test-support/app-server-failure.js";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { runCodexAppServer } from "./app-server-run.js";
 import { withCodexVendorFailure } from "./vendor-failure.js";
@@ -20,7 +20,7 @@ const CREDITS =
   "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
 const WINDOW_WORDS =
   "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 4th, 2026 9:38 AM.";
-const USAGE_REFUSAL = {
+const USAGE_REFUSAL: NonNullable<HarnessEvent["rate_limit"]> = {
   applies_to_request_kinds: ["text"],
   resets_at: null,
   retry_delay_ms: null,
@@ -28,16 +28,18 @@ const USAGE_REFUSAL = {
 };
 
 type Frame = Record<string, unknown>;
-const THREAD = "thread-usage";
-const TURN = "turn-usage";
 const turnError = (message: string, codexErrorInfo?: unknown): Frame => ({
   message,
   ...(codexErrorInfo === undefined ? {} : { codexErrorInfo }),
   additionalDetails: null,
 });
-const failedTurn = (error: Frame): Frame => ({
+const nextTurn: Frame = {
+  method: "turn/started",
+  params: { threadId: THREAD, turn: { id: "turn-next" } },
+};
+const failedTurn = (error: Frame, id = TURN): Frame => ({
   method: "turn/completed",
-  params: { threadId: THREAD, turn: { id: TURN, status: "failed", error, items: [] } },
+  params: { threadId: THREAD, turn: { id, status: "failed", error, items: [] } },
 });
 const errorFrame = (error: Frame): Frame => ({
   method: "error",
@@ -55,68 +57,6 @@ const commandStarted: Frame = {
     item: { type: "commandExecution", id: "cmd-bg", command: "sleep 30", status: "inProgress" },
   },
 };
-
-/**
- * The vendor process is the only fake. It answers the adapter's own requests;
- * `afterTurn` follows `turn/start`, `duringWait` arrives with the first
- * background read, and `closing` arrives only after the adapter closed stdin.
- */
-function vendor(opts: {
-  afterTurn: Frame[];
-  status: "idle" | "systemError";
-  closing?: Frame[];
-  /** Owned background reads that still report the command before it is gone. */
-  backgroundReads?: number;
-  duringWait?: Frame[];
-}) {
-  const replies: string[] = [];
-  let wake: (() => void) | undefined;
-  let stop = false;
-  let reads = 0;
-  const push = (...frames: Frame[]): void => {
-    for (const frame of frames) replies.push(JSON.stringify(frame));
-    wake?.();
-    wake = undefined;
-  };
-  // The adapter stops a settled run by abort, then stdin close: whichever comes
-  // first is the shutdown, and what the process writes then still reaches it.
-  const shutdown = (): void => {
-    if (!stop) push(...(opts.closing ?? []));
-    stop = true;
-    wake?.();
-  };
-  const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-    options.onSpawn?.({
-      write(data) {
-        const request = JSON.parse(data) as { id?: number; method: string };
-        const reply = (result: Frame) => push({ id: request.id, result });
-        if (request.method === "initialize") reply({});
-        if (request.method === "thread/start") reply({ thread: { id: THREAD } });
-        if (request.method === "turn/start") {
-          reply({ turn: { id: TURN } });
-          push({ method: "turn/started", params: { threadId: THREAD, turn: { id: TURN } } });
-          push(...opts.afterTurn);
-        }
-        if (request.method === "thread/read") reply({ thread: { status: { type: opts.status } } });
-        if (request.method === "thread/goal/get") reply({ goal: null });
-        if (request.method === "thread/backgroundTerminals/list") {
-          const holding = reads < (opts.backgroundReads ?? 0);
-          if (reads === 0 && opts.duringWait) push(...opts.duringWait);
-          reads += 1;
-          reply({ data: holding ? [{ itemId: "cmd-bg", processId: "process-bg" }] : [] });
-        }
-      },
-      end: shutdown,
-      closed: Promise.resolve(),
-    });
-    options.abortSignal?.addEventListener("abort", shutdown, { once: true });
-    while (!stop || replies.length) {
-      if (replies.length) yield { type: "stdout", line: replies.shift()! };
-      else await new Promise<void>((resolve) => (wake = resolve));
-    }
-  };
-  return { spawn, reads: () => reads };
-}
 
 const spec = HarnessRunSpec.parse({
   session_id: "session-usage",
@@ -167,17 +107,6 @@ describe("Codex usage refusal on the app-server wire (#558)", () => {
       retry_delay_ms: null,
     });
     expect(signal).not.toHaveProperty("reopening");
-  });
-
-  it("leaves another typed code alone (no limit for an overloaded model)", async () => {
-    const events = await wire(
-      vendor({
-        afterTurn: [failedTurn(turnError("Selected model is at capacity.", "serverOverloaded"))],
-        status: "idle",
-      }),
-    );
-    expect(errors(events)).toHaveLength(1);
-    expect(limits(events)).toEqual([]);
   });
 
   it("reads the typed reason a systemError raced ahead of (recorded order: systemError, error, failed turn)", async () => {
@@ -314,20 +243,28 @@ describe("Codex usage refusal on the app-server wire (#558)", () => {
     expect(answered.some((event) => event.final && event.text === "done")).toBe(true);
   });
 
-  it("a new root turn clears the earlier turn's refusal", async () => {
-    const events = await wire(
-      vendor({
-        afterTurn: [
-          errorFrame(turnError(CREDITS, "usageLimitExceeded")),
-          { method: "turn/started", params: { threadId: THREAD, turn: { id: "turn-next" } } },
-          failedTurn(turnError("Selected model is at capacity.")),
-        ],
-        status: "idle",
-      }),
-    );
-    expect(errors(events)).toHaveLength(1);
-    expect(limits(events)).toEqual([]);
-  });
+  it.each([TURN, "turn-next"])(
+    "a new root turn clears the earlier turn's refusal (completion %s)",
+    async (id) => {
+      const events = await wire(
+        vendor({
+          afterTurn: [
+            errorFrame(turnError(CREDITS, "usageLimitExceeded")),
+            nextTurn,
+            failedTurn(turnError("Selected model is at capacity."), id),
+          ],
+          status: "idle",
+        }),
+      );
+      expect(errors(events)).toMatchObject([{ error: "Selected model is at capacity." }]);
+      expect(limits(events)).toEqual([]);
+      if (id === "turn-next")
+        expect(events.at(-1)).toMatchObject({
+          type: "completed",
+          payload: { native_turn_id: id, harness_reported_error: true },
+        });
+    },
+  );
 
   it("a cancelled root turn keeps its cancel: the refusal it read adds no error and no limit", async () => {
     const events = await wire(
@@ -353,6 +290,7 @@ describe("Codex usage refusal on the app-server wire (#558)", () => {
       expect.objectContaining({ error: "Codex app-server thread settled in systemError" }),
     ]);
     expect(limits(events)).toEqual([]);
+    expect(events.at(-1)?.payload).not.toHaveProperty("vendor_failure");
     expect(events.at(-1)).toMatchObject({
       type: "completed",
       payload: { harness_reported_error: true },
@@ -392,24 +330,28 @@ describe("the root turn's own failure record on the app-server wire", () => {
     source: "codex_app_server",
   });
   const recorded = (events: HarnessEvent[]) => events.at(-1)?.payload?.["vendor_failure"];
-  const nextTurn: Frame = {
-    method: "turn/started",
-    params: { threadId: THREAD, turn: { id: "turn-next" } },
-  };
 
+  const short = "Selected model is at capacity.";
   it.each([
     [
       "systemError, error, failed turn (recorded order)",
       [systemError, errorFrame(overloaded), failedTurn(overloaded)],
       "systemError",
+      OVERLOADED,
     ],
-    ["the error before the systemError", [errorFrame(overloaded), systemError], "systemError"],
-    ["a failed turn alone", [failedTurn(overloaded)], "idle"],
+    [
+      "the error before the systemError",
+      [errorFrame(overloaded), systemError],
+      "systemError",
+      OVERLOADED,
+    ],
+    ["a failed turn alone", [failedTurn(overloaded)], "idle", OVERLOADED],
+    ["a short failed turn", [failedTurn(turnError(short, "serverOverloaded"))], "idle", short],
   ] as const)(
     "keeps it on the terminal whatever the arrival order: %s",
-    async (_order, afterTurn, status) => {
+    async (_order, afterTurn, status, message) => {
       const events = await wire(vendor({ afterTurn: [...afterTurn], status }));
-      expect(recorded(events)).toEqual(wireRecord("serverOverloaded", OVERLOADED));
+      expect(recorded(events)).toEqual(wireRecord("serverOverloaded", message));
       expect(events.at(-1)).toMatchObject({
         type: "completed",
         payload: { harness_reported_error: true },
@@ -437,8 +379,6 @@ describe("the root turn's own failure record on the app-server wire", () => {
     const delayed = await wire(server);
     expect(server.reads()).toBe(4);
     expect(recorded(delayed)).toEqual(wireRecord("serverOverloaded", OVERLOADED));
-    const silent = await wire(vendor({ afterTurn: [systemError], status: "systemError" }));
-    expect(silent.at(-1)?.payload).not.toHaveProperty("vendor_failure");
   });
 
   it("a typed record outranks a later words-only one; between typed records the later speaks", async () => {
@@ -465,15 +405,22 @@ describe("the root turn's own failure record on the app-server wire", () => {
     const bare = await wire(
       vendor({ afterTurn: [errorFrame(overloaded), nextTurn, systemError], status: "systemError" }),
     );
-    expect(bare.at(-1)).toMatchObject({ payload: { harness_reported_error: true } });
+    expect(bare.at(-1)).toMatchObject({
+      type: "completed",
+      payload: { harness_reported_error: true, native_turn_id: "turn-next" },
+    });
     expect(bare.at(-1)?.payload).not.toHaveProperty("vendor_failure");
-    const words = await wire(
-      vendor({
-        afterTurn: [errorFrame(overloaded), nextTurn, failedTurn(turnError("later words"))],
-        status: "idle",
-      }),
-    );
-    expect(recorded(words)).toEqual(wireRecord(null, "later words"));
+    for (const id of [TURN, "turn-next"]) {
+      const words = await wire(
+        vendor({
+          afterTurn: [errorFrame(overloaded), nextTurn, failedTurn(turnError("later words"), id)],
+          status: "idle",
+        }),
+      );
+      expect(recorded(words)).toEqual(wireRecord(null, "later words"));
+      if (id === "turn-next")
+        expect(words.at(-1)).toMatchObject({ type: "completed", payload: { native_turn_id: id } });
+    }
   });
 
   it("a retrying frame followed by an answer leaves no failure behind", async () => {
@@ -597,9 +544,13 @@ describe("Codex usage refusal from the rollout record (#558, #414)", () => {
       type: "completed",
       payload: {
         harness_reported_error: true,
-        vendor_failure: { code: "usage_limit_exceeded", message: CREDITS, source: "codex_rollout" },
       },
       rate_limit: USAGE_REFUSAL,
+    });
+    expect(out.at(-1)?.payload?.vendor_failure).toEqual({
+      code: "usage_limit_exceeded",
+      message: CREDITS,
+      source: "codex_rollout",
     });
   });
 
@@ -613,14 +564,20 @@ describe("Codex usage refusal from the rollout record (#558, #414)", () => {
     const wireLimit = ev({
       type: "error",
       error: CREDITS,
-      rate_limit: { ...USAGE_REFUSAL } as never,
+      rate_limit: structuredClone(USAGE_REFUSAL),
     });
     const out = await rollout(
       [wireLimit, appServerCompletion],
       "recorded-usage-limit-exceeded-0.153.3.jsonl",
     );
-    expect(limits(out)).toHaveLength(1);
-    expect(out.at(-1)?.payload?.["vendor_failure"]).toMatchObject({ code: "usage_limit_exceeded" });
+    expect(limits(out)).toMatchObject([
+      { type: "error", error: CREDITS, rate_limit: USAGE_REFUSAL },
+    ]);
+    expect(out.at(-1)).toMatchObject({
+      type: "completed",
+      payload: { vendor_failure: { code: "usage_limit_exceeded", source: "codex_rollout" } },
+    });
+    expect(out.at(-1)?.rate_limit).toBeUndefined();
   });
 
   it("adds the typed limit after a plain prose-matched one, so the unknown reopening is not lost", async () => {

@@ -1,11 +1,10 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { codexAppServerEvents } from "./app-server-protocol.js";
 import { decorateCodexEvent } from "./event-decoration.js";
 import { parseCodexRateLimitsResponse } from "./quota.js";
 
-// Synthetic numeric values; the recorded fixture below proves the wire envelope.
+// Synthetic numeric values; conformance.test.ts replays the recorded wire envelope.
 const measured = {
   rateLimits: {
     limitId: "codex",
@@ -22,6 +21,22 @@ describe("Codex native quota notifications", () => {
     const full = parseCodexRateLimitsResponse(measured, new Date(), "account-a")[0]!;
     const events = parse(measured)!;
     expect(events).toHaveLength(2);
+    expect(full.constraints).toMatchObject([
+      {
+        id: "codex:primary",
+        applies_to_request_kinds: ["text"],
+        used_ratio: 0.17,
+        window_seconds: 18000,
+        resets_at: "2026-10-04T22:00:00.000Z",
+      },
+      {
+        id: "codex:secondary",
+        applies_to_request_kinds: ["text"],
+        used_ratio: 0.43,
+        window_seconds: 604800,
+        resets_at: "2026-10-11T20:40:00.000Z",
+      },
+    ]);
     expect(events.flatMap((event) => event.quota!.constraints)).toEqual(full.constraints);
     expect(full.source).toBe("codex_app_server");
     for (const event of events) {
@@ -32,28 +47,6 @@ describe("Codex native quota notifications", () => {
       expect(event.usage).toBeUndefined();
       expect(event.rate_limit).toBeUndefined();
       expect(HarnessEvent.safeParse(event).success).toBe(true);
-    }
-  });
-
-  it("recognizes the recorded notification without claiming sanitized zero/reset values are fresh headroom", () => {
-    const frames = readFileSync(
-      new URL("../fixtures/app-server/recorded-steer-0.156.1.jsonl", import.meta.url),
-      "utf8",
-    )
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as Record<string, unknown>)
-      .filter((frame) => frame["method"] === "account/rateLimits/updated");
-    expect(frames.length).toBeGreaterThan(0);
-    for (const frame of frames) {
-      const [event] = codexAppServerEvents(frame, "recorded-session", {})!;
-      expect(event?.quota?.constraints[0]).toMatchObject({
-        id: "codex:primary",
-        used_ratio: 0,
-        window_seconds: null,
-        resets_at: "1970-01-01T00:00:00.000Z",
-      });
-      expect(event?.payload).toEqual({ codex_credits_depleted: true });
     }
   });
 

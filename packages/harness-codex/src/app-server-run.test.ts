@@ -1,4 +1,4 @@
-import type { SpawnOptions, spawnProcess } from "@claudexor/core";
+import { validateTypedStream, type SpawnOptions, type spawnProcess } from "@claudexor/core";
 import { HarnessRunSpec, HarnessEvent } from "@claudexor/schema";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -23,24 +23,86 @@ const retryNotifications = readFileSync(
   .split("\n")
   .map((line) => JSON.parse(line) as Record<string, unknown>);
 
+type Request = { id?: number; method: string; params?: Record<string, unknown> };
+type Push = (message: unknown) => void;
+
+/** The transport is shared. Each script controls its replies and when the peer closes. */
+function rpcPeer(
+  script: (request: Request, push: Push, close: () => void) => void,
+  afterFrame?: (frame: Record<string, unknown>) => void,
+) {
+  const writes: Request[] = [];
+  const replies: string[] = [];
+  let wake: (() => void) | undefined;
+  let stop = false;
+  const push: Push = (message) => {
+    replies.push(JSON.stringify(message));
+    wake?.();
+    wake = undefined;
+  };
+  const close = () => {
+    stop = true;
+    wake?.();
+  };
+  const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
+    options.onSpawn?.({
+      write(data) {
+        const request = JSON.parse(data) as Request;
+        writes.push(request);
+        if (request.method === "initialize") push({ id: request.id, result: {} });
+        else script(request, push, close);
+      },
+      end: close,
+      closed: Promise.resolve(),
+    });
+    options.abortSignal?.addEventListener("abort", close, { once: true });
+    while (!stop || replies.length) {
+      if (replies.length) {
+        const line = replies.shift()!;
+        yield { type: "stdout", line };
+        afterFrame?.(JSON.parse(line));
+      } else
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+    }
+  };
+  return { spawn, writes, push };
+}
+
 describe("Codex app-server transport", () => {
   it.each([
-    ["workspace_write", "workspace-write", "on-request"],
-    ["readonly", "read-only", "never"],
-    ["full", "danger-full-access", "never"],
-    ["inherit_native", undefined, "never"],
+    [
+      "workspace_write",
+      "workspace-write",
+      "on-request",
+      "sandbox=workspace-write approvalPolicy=on-request approvalsReviewer=auto_review",
+    ],
+    [
+      "readonly",
+      "read-only",
+      "never",
+      "sandbox=read-only approvalPolicy=never approvalsReviewer=auto_review",
+    ],
+    [
+      "full",
+      "danger-full-access",
+      "never",
+      "sandbox=danger-full-access approvalPolicy=never approvalsReviewer=auto_review",
+    ],
+    ["inherit_native", undefined, "never", "approvalPolicy=never approvalsReviewer=auto_review"],
   ])(
-    "preserves the %s boundary while enabling native automatic review",
-    (access, sandbox, policy) => {
-      const params = codexAppServerThreadParams(
-        HarnessRunSpec.parse({
-          session_id: "review-policy",
-          intent: "implement",
-          prompt: "work",
-          cwd: process.cwd(),
-          access,
-        }),
-      );
+    "preserves and discloses the %s boundary with native automatic review",
+    (access, sandbox, policy, disclosure) => {
+      const spec = HarnessRunSpec.parse({
+        session_id: "review-policy",
+        intent: "implement",
+        prompt: "work",
+        cwd: process.cwd(),
+        access,
+      });
+      expect(createCodexAdapter().nativeAccess?.(spec)).toBe(disclosure);
+      const params = codexAppServerThreadParams(spec);
       expect(params["sandbox"]).toBe(sandbox);
       expect(params["approvalPolicy"]).toBe(policy);
       expect(params["approvalsReviewer"]).toBe("auto_review");
@@ -156,7 +218,8 @@ describe("Codex app-server transport", () => {
     },
   );
   it("preserves recorded native retries without inventing policy signals or counters", () => {
-    for (const notification of retryNotifications) {
+    expect(retryNotifications).toHaveLength(2);
+    const stream = retryNotifications.flatMap((notification) => {
       const params = notification["params"] as Record<string, unknown>;
       const events = codexAppServerEvents(notification, "session-retry", {});
       expect(events).toHaveLength(1);
@@ -169,7 +232,9 @@ describe("Codex app-server transport", () => {
         payload: params,
       });
       expect(HarnessEvent.safeParse(events![0]).success).toBe(true);
-    }
+      return events!;
+    });
+    expect(validateTypedStream(stream)).toMatchObject({ total: 2, errors: 0, completed: 0 });
   });
 
   it.each([false, undefined, "true", 1, null])(
@@ -322,100 +387,6 @@ describe("Codex app-server transport", () => {
       },
     });
     expect(quota?.usage).toBeUndefined();
-  });
-
-  it("types a required MCP startup failure notification before starting the turn", async () => {
-    const methods: string[] = [];
-    const replies: string[] = [];
-    let wake: (() => void) | undefined;
-    let stop = false;
-    const push = (message: unknown): void => {
-      replies.push(JSON.stringify(message));
-      wake?.();
-      wake = undefined;
-    };
-    const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-      options.onSpawn?.({
-        write(data) {
-          const request = JSON.parse(data) as { id?: number; method: string };
-          methods.push(request.method);
-          if (request.method === "initialize") push({ id: request.id, result: {} });
-          if (request.method === "thread/start") {
-            push({ id: request.id, result: { thread: { id: "thread-mcp-failure" } } });
-            push({
-              method: "mcpServer/startupStatus/updated",
-              params: {
-                threadId: "thread-mcp-failure",
-                name: "required_one",
-                status: "starting",
-              },
-            });
-            push({
-              method: "mcpServer/startupStatus/updated",
-              params: {
-                threadId: "thread-mcp-failure",
-                name: "required_one",
-                status: "failed",
-                error: "unavailable",
-              },
-            });
-          }
-        },
-        end() {
-          stop = true;
-          wake?.();
-        },
-        closed: Promise.resolve(),
-      });
-      options.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          stop = true;
-          wake?.();
-        },
-        { once: true },
-      );
-      while (!stop || replies.length) {
-        if (replies.length) yield { type: "stdout", line: replies.shift()! };
-        else
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-      }
-    };
-    const events: HarnessEvent[] = [];
-    for await (const event of runCodexAppServer({
-      bin: "/fixture/codex",
-      args: [],
-      spec: HarnessRunSpec.parse({
-        session_id: "session-mcp-failure",
-        intent: "implement",
-        prompt: "work",
-        cwd: process.cwd(),
-        extra_mcp_servers: [
-          { name: "required_one", command: "/bin/echo", args: [], env: {}, required: true },
-        ],
-      }),
-      env: {},
-      spawn,
-    }))
-      events.push(event);
-
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "error",
-        payload: {
-          code: "required_mcp_startup_failed",
-          mcp_servers: [{ name: "required_one", status: "failed" }],
-        },
-      }),
-    );
-    expect(events.at(-1)).toMatchObject({
-      type: "completed",
-      payload: { harness_reported_error: true },
-    });
-    expect(events.at(-1)?.aborted).toBeUndefined();
-    expect(methods).not.toContain("turn/start");
   });
 
   it("preserves run settings and verified image input", () => {
@@ -583,260 +554,223 @@ describe("Codex app-server transport", () => {
     ]);
   });
 
-  it("keeps one run active across a goal continuation and owned background terminal", async () => {
-    const replies: string[] = [];
-    let wake: (() => void) | undefined;
-    let stop = false;
-    let snapshot = 0;
-    const push = (message: unknown): void => {
-      replies.push(JSON.stringify(message));
-      wake?.();
-      wake = undefined;
-    };
-    const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-      options.onSpawn?.({
-        write(data) {
-          const request = JSON.parse(data) as { id?: number; method: string };
-          if (request.method === "initialize") push({ id: request.id, result: {} });
-          if (request.method === "thread/start")
-            push({ id: request.id, result: { thread: { id: "thread-bg" } } });
-          if (request.method === "turn/start") {
-            push({ id: request.id, result: { turn: { id: "turn-1" } } });
+  it.each(["together", "active goal", "owned terminal"])(
+    "keeps one run active across a continuation (%s)",
+    async (hold) => {
+      const releaseAfter = hold === "together" ? 1 : 2;
+      let threadReads = 0,
+        goalReads = 0,
+        snapshot = 0;
+      const { spawn } = rpcPeer((request, push, close) => {
+        if (request.method === "thread/start")
+          push({ id: request.id, result: { thread: { id: "thread-bg" } } });
+        if (request.method === "turn/start") {
+          push({ id: request.id, result: { turn: { id: "turn-1" } } });
+          push({
+            method: "turn/started",
+            params: { threadId: "thread-bg", turn: { id: "turn-1" } },
+          });
+          push({
+            method: "item/completed",
+            params: {
+              item: { type: "agentMessage", id: "msg-1", text: "intermediate" },
+            },
+          });
+          push({
+            method: "item/started",
+            params: {
+              item: {
+                type: "commandExecution",
+                id: "cmd-owned",
+                command: "sleep 10",
+                status: "inProgress",
+              },
+            },
+          });
+          push({
+            method: "turn/completed",
+            params: {
+              threadId: "thread-bg",
+              turn: { id: "turn-1", status: "completed", items: [] },
+            },
+          });
+        }
+        if (request.method === "thread/goal/get") {
+          push({
+            id: request.id,
+            result: {
+              goal: {
+                status: goalReads++ === 0 && hold !== "owned terminal" ? "active" : "complete",
+              },
+            },
+          });
+        }
+        if (request.method === "thread/read") {
+          push({
+            id: request.id,
+            result: {
+              thread: {
+                status: { type: threadReads++ === 0 && hold === "together" ? "active" : "idle" },
+              },
+            },
+          });
+        }
+        if (request.method === "thread/backgroundTerminals/list") {
+          push({
+            id: request.id,
+            result: {
+              data:
+                snapshot === 0 && hold !== "active goal"
+                  ? [{ itemId: "cmd-owned", processId: "process-1" }]
+                  : [],
+            },
+          });
+          if (++snapshot === releaseAfter) {
             push({
               method: "turn/started",
-              params: { threadId: "thread-bg", turn: { id: "turn-1" } },
+              params: { threadId: "thread-bg", turn: { id: "turn-2" } },
             });
             push({
               method: "item/completed",
-              params: {
-                item: { type: "agentMessage", id: "msg-1", text: "intermediate" },
-              },
-            });
-            push({
-              method: "item/started",
-              params: {
-                item: {
-                  type: "commandExecution",
-                  id: "cmd-owned",
-                  command: "sleep 10",
-                  status: "inProgress",
-                },
-              },
+              params: { item: { type: "agentMessage", id: "msg-2", text: "final" } },
             });
             push({
               method: "turn/completed",
               params: {
                 threadId: "thread-bg",
-                turn: { id: "turn-1", status: "completed", items: [] },
+                turn: { id: "turn-2", status: "completed", items: [] },
               },
             });
+          } else if (snapshot > releaseAfter) {
+            close();
           }
-          if (request.method === "thread/goal/get") {
-            push({
-              id: request.id,
-              result: { goal: { status: snapshot === 0 ? "active" : "complete" } },
-            });
-          }
-          if (request.method === "thread/read") {
-            push({
-              id: request.id,
-              result: {
-                thread: { status: { type: snapshot === 0 ? "active" : "idle" } },
-              },
-            });
-          }
-          if (request.method === "thread/backgroundTerminals/list") {
-            push({
-              id: request.id,
-              result: {
-                data: snapshot++ === 0 ? [{ itemId: "cmd-owned", processId: "process-1" }] : [],
-              },
-            });
-            if (snapshot === 1) {
-              push({
-                method: "turn/started",
-                params: { threadId: "thread-bg", turn: { id: "turn-2" } },
-              });
-              push({
-                method: "item/completed",
-                params: { item: { type: "agentMessage", id: "msg-2", text: "final" } },
-              });
-              push({
-                method: "turn/completed",
-                params: {
-                  threadId: "thread-bg",
-                  turn: { id: "turn-2", status: "completed", items: [] },
-                },
-              });
-            } else {
-              stop = true;
-              wake?.();
-            }
-          }
-        },
-        end() {
-          stop = true;
-          wake?.();
-        },
-        closed: Promise.resolve(),
-      });
-      while (!stop || replies.length) {
-        if (replies.length === 0) {
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-        } else {
-          yield { type: "stdout", line: replies.shift()! };
         }
-      }
-    };
-    const spec = HarnessRunSpec.parse({
-      session_id: "session-bg",
-      intent: "implement",
-      prompt: "work",
-      cwd: process.cwd(),
-    });
-    const events: HarnessEvent[] = [];
-    for await (const event of runCodexAppServer({
-      bin: "/fixture/codex",
-      args: [],
-      spec,
-      env: {},
-      spawn,
-      pollIntervalMs: 0,
-    }))
-      events.push(event);
-
-    expect(events.filter((event) => event.type === "started")).toHaveLength(1);
-    expect(events).toContainEqual(
-      expect.objectContaining({ type: "message", text: "intermediate" }),
-    );
-    expect(events.find((event) => event.text === "intermediate")?.final).toBeUndefined();
-    expect(events.filter((event) => event.final)).toEqual([
-      expect.objectContaining({ type: "message", text: "final", final: true }),
-    ]);
-    expect(events.at(-1)?.type).toBe("completed");
-    expect(events.at(-1)?.aborted).toBeUndefined();
-  });
-
-  it("waits for owned background before terminalizing a native system error", async () => {
-    const replies: string[] = [];
-    let wake: (() => void) | undefined;
-    let stop = false;
-    let snapshots = 0;
-    const push = (message: unknown): void => {
-      replies.push(JSON.stringify(message));
-      wake?.();
-      wake = undefined;
-    };
-    const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-      options.onSpawn?.({
-        write(data) {
-          const request = JSON.parse(data) as { id?: number; method: string };
-          if (request.method === "initialize") push({ id: request.id, result: {} });
-          if (request.method === "thread/start")
-            push({ id: request.id, result: { thread: { id: "thread-wait" } } });
-          if (request.method === "turn/start") {
-            push({ id: request.id, result: { turn: { id: "turn-wait" } } });
-            push({
-              method: "turn/started",
-              params: { turn: { id: "turn-wait" } },
-            });
-            push({
-              method: "item/started",
-              params: {
-                item: {
-                  type: "commandExecution",
-                  id: "cmd-wait",
-                  command: "sleep 10",
-                  status: "inProgress",
-                },
-              },
-            });
-            push({
-              method: "item/completed",
-              params: { item: { type: "agentMessage", id: "msg-wait", text: "done" } },
-            });
-            push({
-              method: "turn/completed",
-              params: {
-                turn: {
-                  id: "turn-wait",
-                  status: "failed",
-                  error: { message: "native failed" },
-                  items: [],
-                },
-              },
-            });
-          }
-          if (request.method === "thread/read")
-            push({
-              id: request.id,
-              result: { thread: { status: { type: snapshots ? "systemError" : "active" } } },
-            });
-          if (request.method === "thread/goal/get")
-            push({ id: request.id, result: { goal: { status: "complete" } } });
-          if (request.method === "thread/backgroundTerminals/list") {
-            push({
-              id: request.id,
-              result: {
-                data: snapshots++
-                  ? [{ itemId: "unrelated", processId: "process-unrelated" }]
-                  : [
-                      { itemId: "cmd-wait", processId: "process-wait" },
-                      { itemId: "unrelated", processId: "process-unrelated" },
-                    ],
-              },
-            });
-            if (snapshots === 2) {
-              stop = true;
-              wake?.();
-            }
-          }
-        },
-        end() {
-          stop = true;
-          wake?.();
-        },
-        closed: Promise.resolve(),
       });
-      while (!stop || replies.length) {
-        if (replies.length) yield { type: "stdout", line: replies.shift()! };
-        else
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-      }
-    };
-    const spec = HarnessRunSpec.parse({
-      session_id: "session-wait",
-      intent: "implement",
-      prompt: "work",
-      cwd: process.cwd(),
-    });
-    const events: HarnessEvent[] = [];
-    for await (const event of runCodexAppServer({
-      bin: "/fixture/codex",
-      args: [],
-      spec,
-      env: {},
-      spawn,
-      pollIntervalMs: 0,
-    }))
-      events.push(event);
+      const spec = HarnessRunSpec.parse({
+        session_id: "session-bg",
+        intent: "implement",
+        prompt: "work",
+        cwd: process.cwd(),
+      });
+      const events: HarnessEvent[] = [];
+      for await (const event of runCodexAppServer({
+        bin: "/fixture/codex",
+        args: [],
+        spec,
+        env: {},
+        spawn,
+        pollIntervalMs: 0,
+      }))
+        events.push(event);
 
-    expect(snapshots).toBe(2);
-    expect(events).toContainEqual(
-      expect.objectContaining({ type: "error", error: "native failed" }),
-    );
-    expect(events.at(-1)?.type).toBe("completed");
-  });
+      expect(snapshot).toBeGreaterThanOrEqual(releaseAfter + 1);
+      expect(events.filter((event) => event.type === "started")).toHaveLength(1);
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "message", text: "intermediate" }),
+      );
+      expect(events.find((event) => event.text === "intermediate")?.final).toBeUndefined();
+      expect(events.filter((event) => event.final)).toEqual([
+        expect.objectContaining({ type: "message", text: "final", final: true }),
+      ]);
+      expect(events.at(-1)).toMatchObject({
+        type: "completed",
+        payload: { native_turn_id: "turn-2" },
+      });
+      expect(events.at(-1)?.aborted).toBeUndefined();
+    },
+  );
+
+  it.each(["active", "systemError"])(
+    "waits for owned background before terminalizing a native system error (initially %s)",
+    async (initial) => {
+      let threadReads = 0,
+        snapshots = 0;
+      const { spawn } = rpcPeer((request, push, close) => {
+        if (request.method === "thread/start")
+          push({ id: request.id, result: { thread: { id: "thread-wait" } } });
+        if (request.method === "turn/start") {
+          push({ id: request.id, result: { turn: { id: "turn-wait" } } });
+          push({
+            method: "turn/started",
+            params: { turn: { id: "turn-wait" } },
+          });
+          push({
+            method: "item/started",
+            params: {
+              item: {
+                type: "commandExecution",
+                id: "cmd-wait",
+                command: "sleep 10",
+                status: "inProgress",
+              },
+            },
+          });
+          push({
+            method: "item/completed",
+            params: { item: { type: "agentMessage", id: "msg-wait", text: "done" } },
+          });
+          push({
+            method: "turn/completed",
+            params: {
+              turn: {
+                id: "turn-wait",
+                status: "failed",
+                error: { message: "native failed" },
+                items: [],
+              },
+            },
+          });
+        }
+        if (request.method === "thread/read")
+          push({
+            id: request.id,
+            result: { thread: { status: { type: threadReads++ === 0 ? initial : "systemError" } } },
+          });
+        if (request.method === "thread/goal/get")
+          push({ id: request.id, result: { goal: { status: "complete" } } });
+        if (request.method === "thread/backgroundTerminals/list") {
+          push({
+            id: request.id,
+            result: {
+              data: snapshots++
+                ? [{ itemId: "unrelated", processId: "process-unrelated" }]
+                : [
+                    { itemId: "cmd-wait", processId: "process-wait" },
+                    { itemId: "unrelated", processId: "process-unrelated" },
+                  ],
+            },
+          });
+          if (snapshots === 2) {
+            close();
+          }
+        }
+      });
+      const spec = HarnessRunSpec.parse({
+        session_id: "session-wait",
+        intent: "implement",
+        prompt: "work",
+        cwd: process.cwd(),
+      });
+      const events: HarnessEvent[] = [];
+      for await (const event of runCodexAppServer({
+        bin: "/fixture/codex",
+        args: [],
+        spec,
+        env: {},
+        spawn,
+        pollIntervalMs: 0,
+      }))
+        events.push(event);
+
+      expect(snapshots).toBe(2);
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "error", error: "native failed" }),
+      );
+      expect(events.at(-1)?.type).toBe("completed");
+    },
+  );
 
   it("Stop pauses the goal, interrupts the exact turn, and terminates only owned terminals", async () => {
-    const writes: Array<{ id?: number; method: string; params?: Record<string, unknown> }> = [];
-    const replies: string[] = [];
-    let wake: (() => void) | undefined;
-    let stop = false;
     let paused = false;
     let interrupted = false;
     const terminated = new Set<string>();
@@ -844,130 +778,100 @@ describe("Codex app-server transport", () => {
     const queued = new Promise<void>((resolve) => {
       resolveQueued = resolve;
     });
-    const push = (message: unknown): void => {
-      replies.push(JSON.stringify(message));
-      wake?.();
-      wake = undefined;
-    };
-    const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-      options.onSpawn?.({
-        write(data) {
-          const request = JSON.parse(data) as (typeof writes)[number];
-          writes.push(request);
-          if (request.method === "initialize") push({ id: request.id, result: {} });
-          if (request.method === "thread/start")
-            push({ id: request.id, result: { thread: { id: "thread-stop" } } });
-          if (request.method === "turn/start") {
-            push({ id: request.id, result: { turn: { id: "turn-stop" } } });
-            push({
-              method: "turn/started",
-              params: { turn: { id: "turn-stop" } },
-            });
-            push({
-              method: "item/completed",
-              params: { item: { type: "agentMessage", id: "msg-stop", text: "waiting" } },
-            });
-            push({
-              method: "turn/completed",
-              params: { turn: { id: "turn-stop", status: "completed", items: [] } },
-            });
-            push({ method: "turn/started", params: { turn: { id: "turn-next" } } });
-            push({
-              method: "item/started",
-              params: {
-                item: {
-                  type: "commandExecution",
-                  id: "cmd-stop",
-                  command: "sleep 60",
-                  status: "inProgress",
-                },
-              },
-            });
-            push({
-              method: "item/started",
-              params: {
-                item: {
-                  type: "commandExecution",
-                  id: "cmd-stop-late",
-                  command: "sleep 60",
-                  status: "inProgress",
-                },
-              },
-            });
-          }
-          if (request.method === "thread/goal/get")
-            push({ id: request.id, result: { goal: { status: paused ? "paused" : "active" } } });
-          if (request.method === "thread/goal/set") {
-            paused = true;
-            push({ id: request.id, result: { goal: { status: "paused" } } });
-          }
-          if (request.method === "turn/interrupt") {
-            interrupted = true;
-            push({ id: request.id, result: {} });
-            push({
-              method: "turn/completed",
-              params: { turn: { id: "turn-next", status: "interrupted", items: [] } },
-            });
-          }
-          if (request.method === "thread/backgroundTerminals/list")
-            push({
-              id: request.id,
-              result: {
-                data:
-                  request.params?.["cursor"] === "owned-page"
-                    ? !terminated.has("process-owned")
-                      ? [{ itemId: "cmd-stop", processId: "process-owned" }]
-                      : !terminated.has("process-late")
-                        ? [{ itemId: "cmd-stop-late", processId: "process-late" }]
-                        : []
-                    : [{ itemId: "other", processId: "process-unrelated" }],
-                nextCursor: request.params?.["cursor"] === "owned-page" ? null : "owned-page",
-              },
-            });
-          if (request.method === "thread/backgroundTerminals/terminate") {
-            terminated.add(String(request.params?.["processId"]));
-            push({ id: request.id, result: {} });
-          }
-          if (request.method === "thread/read")
-            push({
-              id: request.id,
-              result: {
-                thread: {
-                  status: { type: interrupted && terminated.size === 2 ? "idle" : "active" },
-                },
-              },
-            });
-        },
-        end() {
-          stop = true;
-          wake?.();
-        },
-        closed: Promise.resolve(),
-      });
-      options.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          stop = true;
-          wake?.();
-        },
-        { once: true },
-      );
-      while (!stop || replies.length) {
-        if (replies.length) {
-          const line = replies.shift()!;
-          yield { type: "stdout", line };
-          const delivered = JSON.parse(line) as {
-            method?: string;
-            params?: { item?: { id?: string } };
-          };
-          if (delivered.method === "item/started" && delivered.params?.item?.id === "cmd-stop-late")
-            resolveQueued();
-        } else
-          await new Promise<void>((resolve) => {
-            wake = resolve;
+    const { spawn, writes } = rpcPeer(
+      (request, push) => {
+        if (request.method === "thread/start")
+          push({ id: request.id, result: { thread: { id: "thread-stop" } } });
+        if (request.method === "turn/start") {
+          push({ id: request.id, result: { turn: { id: "turn-stop" } } });
+          push({
+            method: "turn/started",
+            params: { turn: { id: "turn-stop" } },
           });
-      }
-    };
+          push({
+            method: "item/completed",
+            params: { item: { type: "agentMessage", id: "msg-stop", text: "waiting" } },
+          });
+          push({
+            method: "turn/completed",
+            params: { turn: { id: "turn-stop", status: "completed", items: [] } },
+          });
+          push({ method: "turn/started", params: { turn: { id: "turn-next" } } });
+          push({
+            method: "item/started",
+            params: {
+              item: {
+                type: "commandExecution",
+                id: "cmd-stop",
+                command: "sleep 60",
+                status: "inProgress",
+              },
+            },
+          });
+          push({
+            method: "item/started",
+            params: {
+              item: {
+                type: "commandExecution",
+                id: "cmd-stop-late",
+                command: "sleep 60",
+                status: "inProgress",
+              },
+            },
+          });
+        }
+        if (request.method === "thread/goal/get")
+          push({ id: request.id, result: { goal: { status: paused ? "paused" : "active" } } });
+        if (request.method === "thread/goal/set") {
+          paused = true;
+          push({ id: request.id, result: { goal: { status: "paused" } } });
+        }
+        if (request.method === "turn/interrupt") {
+          interrupted = true;
+          push({ id: request.id, result: {} });
+          push({
+            method: "turn/completed",
+            params: { turn: { id: "turn-next", status: "interrupted", items: [] } },
+          });
+        }
+        if (request.method === "thread/backgroundTerminals/list")
+          push({
+            id: request.id,
+            result: {
+              data:
+                request.params?.["cursor"] === "owned-page"
+                  ? !terminated.has("process-owned")
+                    ? [{ itemId: "cmd-stop", processId: "process-owned" }]
+                    : !terminated.has("process-late")
+                      ? [{ itemId: "cmd-stop-late", processId: "process-late" }]
+                      : []
+                  : [{ itemId: "other", processId: "process-unrelated" }],
+              nextCursor: request.params?.["cursor"] === "owned-page" ? null : "owned-page",
+            },
+          });
+        if (request.method === "thread/backgroundTerminals/terminate") {
+          terminated.add(String(request.params?.["processId"]));
+          push({ id: request.id, result: {} });
+        }
+        if (request.method === "thread/read")
+          push({
+            id: request.id,
+            result: {
+              thread: {
+                status: { type: interrupted && terminated.size === 2 ? "idle" : "active" },
+              },
+            },
+          });
+      },
+      (frame) => {
+        const delivered = frame as {
+          method?: string;
+          params?: { item?: { id?: string } };
+        };
+        if (delivered.method === "item/started" && delivered.params?.item?.id === "cmd-stop-late")
+          resolveQueued();
+      },
+    );
     const spec = HarnessRunSpec.parse({
       session_id: "session-stop",
       intent: "implement",
@@ -993,7 +897,13 @@ describe("Codex app-server transport", () => {
       }
     }
 
-    expect(writes.filter((request) => request.method === "thread/goal/set")).toHaveLength(1);
+    expect(
+      writes
+        .filter((request) => request.method === "thread/goal/set")
+        .map((request) => request.params),
+    ).toEqual([{ threadId: "thread-stop", status: "paused" }]);
+    expect(events.filter((e) => e.type === "error")).toEqual([]);
+    expect(events.at(-1)?.payload?.code).not.toBe("codex_control_loss");
     expect(writes.filter((request) => request.method === "turn/interrupt")).toEqual([
       expect.objectContaining({ params: { threadId: "thread-stop", turnId: "turn-next" } }),
     ]);
@@ -1011,74 +921,38 @@ describe("Codex app-server transport", () => {
   });
 
   it("Stop pauses a goal between continuation turns without guessing a turn id", async () => {
-    const methods: string[] = [];
-    const replies: string[] = [];
-    let wake: (() => void) | undefined;
-    let stop = false;
     let paused = false;
     let resolveGap!: () => void;
     const gap = new Promise<void>((resolve) => {
       resolveGap = resolve;
     });
-    const push = (message: unknown): void => {
-      replies.push(JSON.stringify(message));
-      wake?.();
-      wake = undefined;
-    };
-    const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-      options.onSpawn?.({
-        write(data) {
-          const request = JSON.parse(data) as { id?: number; method: string };
-          methods.push(request.method);
-          if (request.method === "initialize") push({ id: request.id, result: {} });
-          if (request.method === "thread/start")
-            push({ id: request.id, result: { thread: { id: "thread-gap" } } });
-          if (request.method === "turn/start") {
-            push({ id: request.id, result: { turn: { id: "turn-gap" } } });
-            push({ method: "turn/started", params: { turn: { id: "turn-gap" } } });
-            push({
-              method: "turn/completed",
-              params: { turn: { id: "turn-gap", status: "completed", items: [] } },
-            });
-          }
-          if (request.method === "thread/read")
-            push({
-              id: request.id,
-              result: { thread: { status: { type: paused ? "idle" : "active" } } },
-            });
-          if (request.method === "thread/goal/get")
-            push({ id: request.id, result: { goal: { status: paused ? "paused" : "active" } } });
-          if (request.method === "thread/goal/set") {
-            paused = true;
-            push({ id: request.id, result: { goal: { status: "paused" } } });
-          }
-          if (request.method === "thread/backgroundTerminals/list") {
-            push({ id: request.id, result: { data: [] } });
-            if (!paused) resolveGap();
-          }
-        },
-        end() {
-          stop = true;
-          wake?.();
-        },
-        closed: Promise.resolve(),
-      });
-      options.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          stop = true;
-          wake?.();
-        },
-        { once: true },
-      );
-      while (!stop || replies.length) {
-        if (replies.length) yield { type: "stdout", line: replies.shift()! };
-        else
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
+    const { spawn, writes } = rpcPeer((request, push) => {
+      if (request.method === "thread/start")
+        push({ id: request.id, result: { thread: { id: "thread-gap" } } });
+      if (request.method === "turn/start") {
+        push({ id: request.id, result: { turn: { id: "turn-gap" } } });
+        push({ method: "turn/started", params: { turn: { id: "turn-gap" } } });
+        push({
+          method: "turn/completed",
+          params: { turn: { id: "turn-gap", status: "completed", items: [] } },
+        });
       }
-    };
+      if (request.method === "thread/read")
+        push({
+          id: request.id,
+          result: { thread: { status: { type: paused ? "idle" : "active" } } },
+        });
+      if (request.method === "thread/goal/get")
+        push({ id: request.id, result: { goal: { status: paused ? "paused" : "active" } } });
+      if (request.method === "thread/goal/set") {
+        paused = true;
+        push({ id: request.id, result: { goal: { status: "paused" } } });
+      }
+      if (request.method === "thread/backgroundTerminals/list") {
+        push({ id: request.id, result: { data: [] } });
+        if (!paused) resolveGap();
+      }
+    });
     const controller = new CodexAppServerController();
     const spec = HarnessRunSpec.parse({
       session_id: "session-gap",
@@ -1104,8 +978,14 @@ describe("Codex app-server transport", () => {
     await controller.cancel();
     await collect;
 
-    expect(methods.filter((method) => method === "thread/goal/set")).toHaveLength(1);
-    expect(methods).not.toContain("turn/interrupt");
+    expect(
+      writes
+        .filter((request) => request.method === "thread/goal/set")
+        .map((request) => request.params),
+    ).toEqual([{ threadId: "thread-gap", status: "paused" }]);
+    expect(events.filter((e) => e.type === "error")).toEqual([]);
+    expect(events.at(-1)?.payload?.code).not.toBe("codex_control_loss");
+    expect(writes.map((r) => r.method)).not.toContain("turn/interrupt");
     expect(events.at(-1)).toMatchObject({ type: "completed", aborted: true });
   });
 
@@ -1202,143 +1082,23 @@ describe("Codex app-server transport", () => {
     },
   );
 
-  it("does not publish success before app-server process death is confirmed", async () => {
-    const replies: string[] = [];
-    let wake: (() => void) | undefined;
-    let aborted = false;
-    const push = (message: unknown): void => {
-      replies.push(JSON.stringify(message));
-      wake?.();
-      wake = undefined;
-    };
-    const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-      options.onSpawn?.({
-        write(data) {
-          const request = JSON.parse(data) as { id?: number; method: string };
-          if (request.method === "initialize") push({ id: request.id, result: {} });
-          if (request.method === "thread/start")
-            push({ id: request.id, result: { thread: { id: "thread-survivor" } } });
-          if (request.method === "turn/start") {
-            push({ id: request.id, result: { turn: { id: "turn-survivor" } } });
-            push({ method: "turn/started", params: { turn: { id: "turn-survivor" } } });
-            push({
-              method: "turn/completed",
-              params: { turn: { id: "turn-survivor", status: "completed", items: [] } },
-            });
-          }
-          if (request.method === "thread/read")
-            push({ id: request.id, result: { thread: { status: { type: "idle" } } } });
-          if (request.method === "thread/goal/get")
-            push({ id: request.id, result: { goal: null } });
-          if (request.method === "thread/backgroundTerminals/list")
-            push({ id: request.id, result: { data: [] } });
-        },
-        end() {
-          aborted = true;
-          wake?.();
-        },
-        closed: Promise.resolve(),
-      });
-      options.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          aborted = true;
-          wake?.();
-        },
-        { once: true },
-      );
-      while (!aborted || replies.length) {
-        if (replies.length) yield { type: "stdout", line: replies.shift()! };
-        else
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-      }
-      yield { type: "exit", code: null, signal: "SIGINT" };
-      yield {
-        type: "termination_unconfirmed",
-        rootPid: 42,
-        survivors: [43],
-        unresolved: [],
-      };
-    };
-    const events: HarnessEvent[] = [];
-    for await (const event of runCodexAppServer({
-      bin: "/fixture/codex",
-      args: [],
-      spec: HarnessRunSpec.parse({
-        session_id: "session-survivor",
-        intent: "implement",
-        prompt: "work",
-        cwd: process.cwd(),
-      }),
-      env: {},
-      spawn,
-      pollIntervalMs: 0,
-    }))
-      events.push(event);
-
-    expect(events.filter((event) => event.type === "completed")).toHaveLength(1);
-    expect(events.some((event) => event.final)).toBe(false);
-    expect(events.find((event) => event.type === "error")?.payload).toEqual({
-      code: "codex_control_loss",
-      termination_unconfirmed: { survivors: [43], unresolved: [] },
-    });
-    expect(events.at(-1)).toMatchObject({
-      type: "completed",
-      payload: {
-        code: "codex_control_loss",
-        termination_unconfirmed: { survivors: [43], unresolved: [] },
-      },
-    });
-  });
-
   it("fails closed when native interrupt acknowledgement misses the deadline", async () => {
-    const replies: string[] = [];
-    let wake: (() => void) | undefined;
-    let stop = false;
-    const push = (message: unknown): void => {
-      replies.push(JSON.stringify(message));
-      wake?.();
-      wake = undefined;
-    };
-    const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-      options.onSpawn?.({
-        write(data) {
-          const request = JSON.parse(data) as { id?: number; method: string };
-          if (request.method === "initialize") push({ id: request.id, result: {} });
-          if (request.method === "thread/start")
-            push({ id: request.id, result: { thread: { id: "thread-timeout" } } });
-          if (request.method === "turn/start") {
-            push({ id: request.id, result: { turn: { id: "turn-timeout" } } });
-            push({ method: "turn/started", params: { turn: { id: "turn-timeout" } } });
-          }
-          if (request.method === "thread/goal/get")
-            push({ id: request.id, result: { goal: null } });
-          // Deliberately never answer turn/interrupt.
-        },
-        end() {
-          stop = true;
-          wake?.();
-        },
-        closed: Promise.resolve(),
-      });
-      options.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          stop = true;
-          wake?.();
-        },
-        { once: true },
-      );
-      while (!stop || replies.length) {
-        if (replies.length) yield { type: "stdout", line: replies.shift()! };
-        else
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
+    const interrupts: unknown[] = [];
+    const { spawn } = rpcPeer((request, push) => {
+      if (request.method === "thread/start")
+        push({ id: request.id, result: { thread: { id: "thread-timeout" } } });
+      if (request.method === "turn/start") {
+        push({ id: request.id, result: { turn: { id: "turn-timeout" } } });
+        push({ method: "turn/started", params: { turn: { id: "turn-timeout" } } });
       }
-    };
+      if (request.method === "thread/goal/get") push({ id: request.id, result: { goal: null } });
+      if (request.method === "thread/read")
+        push({ id: request.id, result: { thread: { status: { type: "idle" } } } });
+      if (request.method === "thread/backgroundTerminals/list")
+        push({ id: request.id, result: { data: [] } });
+      // Only the interrupt acknowledgement is missing.
+      if (request.method === "turn/interrupt") interrupts.push(request.params);
+    });
     const controller = new CodexAppServerController();
     const spec = HarnessRunSpec.parse({
       session_id: "session-timeout",
@@ -1360,9 +1120,11 @@ describe("Codex app-server transport", () => {
       if (event.type === "started") await controller.cancel();
     }
 
-    expect(events.find((event) => event.type === "error")?.payload?.["code"]).toBe(
-      "codex_control_loss",
-    );
+    expect(interrupts).toEqual([{ threadId: "thread-timeout", turnId: "turn-timeout" }]);
+    expect(events.find((e) => e.type === "error")).toMatchObject({
+      error: "Codex cooperative cancellation was not acknowledged",
+      payload: { code: "codex_control_loss" },
+    });
     expect(events.at(-1)).toMatchObject({
       type: "completed",
       aborted: true,
@@ -1431,8 +1193,6 @@ describe("Codex app-server transport", () => {
 });
 
 describe("Codex live app-server events and messages", () => {
-  type Request = { id?: number; method: string; params?: Record<string, unknown> };
-  type Push = (message: unknown) => void;
   const STEER_TEXT = "Change of plan: stop and answer MANGO.";
 
   /** A scripted app-server whose first turn stays open until `finishTurn()`;
@@ -1780,7 +1540,11 @@ describe("Codex live app-server events and messages", () => {
     server.completeTurn("turn-2", "completed");
     await run.done;
     expect(steerWrites(server)).toEqual([]);
-    expect(run.events.at(-1)).toMatchObject({ type: "completed" });
+    expect(run.events.filter((e) => e.type === "error")).toEqual([]);
+    expect(run.events.at(-1)).toMatchObject({
+      type: "completed",
+      payload: { native_turn_id: "turn-2" },
+    });
     expect(run.events.at(-1)?.aborted).toBeUndefined();
   });
 
@@ -1969,8 +1733,6 @@ describe("Codex live app-server events and messages", () => {
 });
 
 describe("Codex app-server root-thread ownership (native sub-agents)", () => {
-  type Request = { id?: number; method: string; params?: Record<string, unknown> };
-  type Push = (message: unknown) => void;
   const ROOT = "thread-root";
   const CHILD = "thread-child";
 
@@ -1981,58 +1743,18 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
     lifecycle: (method: string) => { status: string; goal?: unknown; background?: unknown[] },
     afterFrame?: (frame: Record<string, unknown>) => void,
   ) {
-    const writes: Request[] = [];
-    const replies: string[] = [];
-    let wake: (() => void) | undefined;
-    let stop = false;
-    const push: Push = (message) => {
-      replies.push(JSON.stringify(message));
-      wake?.();
-      wake = undefined;
-    };
-    const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
-      options.onSpawn?.({
-        write(data) {
-          const request = JSON.parse(data) as Request;
-          writes.push(request);
-          if (request.method === "initialize") push({ id: request.id, result: {} });
-          else if (request.method === "thread/read")
-            push({
-              id: request.id,
-              result: { thread: { status: { type: lifecycle(request.method).status } } },
-            });
-          else if (request.method === "thread/goal/get")
-            push({ id: request.id, result: { goal: lifecycle(request.method).goal ?? null } });
-          else if (request.method === "thread/backgroundTerminals/list")
-            push({ id: request.id, result: { data: lifecycle(request.method).background ?? [] } });
-          else script(request, push);
-        },
-        end() {
-          stop = true;
-          wake?.();
-        },
-        closed: Promise.resolve(),
-      });
-      options.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          stop = true;
-          wake?.();
-        },
-        { once: true },
-      );
-      while (!stop || replies.length) {
-        if (replies.length) {
-          const line = replies.shift()!;
-          yield { type: "stdout", line };
-          afterFrame?.(JSON.parse(line));
-        } else
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-      }
-    };
-    return { spawn, writes, push };
+    return rpcPeer((request, push) => {
+      if (request.method === "thread/read")
+        push({
+          id: request.id,
+          result: { thread: { status: { type: lifecycle(request.method).status } } },
+        });
+      else if (request.method === "thread/goal/get")
+        push({ id: request.id, result: { goal: lifecycle(request.method).goal ?? null } });
+      else if (request.method === "thread/backgroundTerminals/list")
+        push({ id: request.id, result: { data: lifecycle(request.method).background ?? [] } });
+      else script(request, push);
+    }, afterFrame);
   }
   const agentMessage = (threadId: string, turnId: string, id: string, text: string): unknown => ({
     method: "item/completed",
@@ -2130,10 +1852,13 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
                 },
               },
             });
-            for (const threadId of [CHILD, ROOT])
+            for (const [threadId, inputTokens, outputTokens] of [
+              [CHILD, 17, 3],
+              [ROOT, 23, 7],
+            ] as const)
               push({
                 method: "thread/tokenUsage/updated",
-                params: { threadId, tokenUsage: { last: { inputTokens: 17, outputTokens: 3 } } },
+                params: { threadId, tokenUsage: { last: { inputTokens, outputTokens } } },
               });
             push(turnCompleted(CHILD, "turn-child", "failed"));
             push(agentMessage(ROOT, "turn-root", "msg-root", "root answer"));
@@ -2186,9 +1911,15 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
           payload: expect.objectContaining({ subagent: true }),
         }),
       ]);
-      expect(
-        events.filter((event) => event.type === "usage").map((event) => event.usage?.input_tokens),
-      ).toEqual([17, 17]);
+      const usage = events.filter((event) => event.type === "usage");
+      expect(usage).toMatchObject([
+        {
+          usage: { input_tokens: 17, output_tokens: 3 },
+          payload: { native_thread_id: CHILD, subagent: true },
+        },
+        { usage: { input_tokens: 23, output_tokens: 7 } },
+      ]);
+      expect(usage[1]?.payload?.subagent).toBeUndefined();
       expect(events[0]).toMatchObject({
         type: "started",
         payload: { native_session_id: ROOT, native_turn_id: "turn-root" },
@@ -2419,10 +2150,11 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
       "root verdict: PASS",
       "root verdict: PASS",
     ]);
-    expect(events).toContainEqual(
+    const childMessages = events.filter((event) => event.text === "[]\nNO_FINDINGS");
+    expect(childMessages).toEqual([
       expect.objectContaining({
         type: "status",
-        text: "[]\nNO_FINDINGS",
+        session_id: "session-subagents",
         payload: {
           code: "subagent_message",
           native_thread_id: CHILD,
@@ -2430,7 +2162,9 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
           subagent: true,
         },
       }),
-    );
+    ]);
+    expect(childMessages[0]).not.toHaveProperty("final");
+    expect(HarnessEvent.safeParse(childMessages[0]).success).toBe(true);
     expect(events.filter((event) => event.type === "usage")).toEqual([
       expect.objectContaining({
         usage: expect.objectContaining({ input_tokens: 500, output_tokens: 20 }),
@@ -2481,6 +2215,27 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
               turnId: "turn-child",
             },
           });
+          const child = { threadId: CHILD, turnId: "turn-child" };
+          push({
+            method: "thread/tokenUsage/updated",
+            params: { ...child, tokenUsage: { last: { inputTokens: 11, outputTokens: 5 } } },
+          });
+          push({
+            method: "item/completed",
+            params: {
+              ...child,
+              item: {
+                type: "reasoning",
+                id: "reason",
+                summary: ["child summary"],
+                content: ["detail"],
+              },
+            },
+          });
+          push({
+            method: "turn/plan/updated",
+            params: { ...child, plan: [{ step: "child step", status: "inProgress" }] },
+          });
           push({
             method: "thread/status/changed",
             params: { threadId: CHILD, status: { type: "systemError" } },
@@ -2523,13 +2278,24 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
     expect(events.filter((event) => event.final)).toEqual([
       expect.objectContaining({ text: "ok", final: true }),
     ]);
-    expect(events).toContainEqual(
-      expect.objectContaining({
+    const childEvents = events.filter((event) => event.payload?.subagent);
+    const tag = { native_thread_id: CHILD, native_turn_id: "turn-child", subagent: true };
+    expect(childEvents).toMatchObject([
+      {
+        type: "tool_call",
+        tool: { use_id: "cmd-child" },
+        payload: { ...tag, status: "inProgress" },
+      },
+      {
         type: "tool_result",
-        tool: expect.objectContaining({ use_id: "cmd-child", status: "error", exit_code: 1 }),
-        payload: expect.objectContaining({ native_thread_id: CHILD, subagent: true }),
-      }),
-    );
+        tool: { use_id: "cmd-child", status: "error", exit_code: 1 },
+        payload: tag,
+      },
+      { type: "usage", usage: { input_tokens: 11, output_tokens: 5 }, payload: tag },
+      { type: "thinking", text: "child summary\ndetail", payload: tag },
+      { type: "status", text: expect.stringContaining("child step"), payload: tag },
+    ]);
+    for (const event of events) expect(event).not.toHaveProperty("plan_progress");
     expect(events.at(-1)).toMatchObject({
       type: "completed",
       payload: { native_turn_id: "turn-root", subagent_threads: 1 },
@@ -2596,7 +2362,7 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
           // then idle, and only the poll re-check can observe it.
         }
       },
-      () => ({ status: reads++ === 0 ? "active" : "idle" }),
+      (method) => ({ status: method === "thread/read" && reads++ === 0 ? "active" : "idle" }),
     );
     const events = await collect(server.spawn);
 

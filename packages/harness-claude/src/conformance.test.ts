@@ -58,7 +58,9 @@ describe("claude adapter conformance fixtures", () => {
         // api_retry rate limit becomes the TYPED rate_limit signal.
         const started = events.find((e) => (e as { type?: string }).type === "started") as
           { payload?: Record<string, unknown> } | undefined;
-        expect(started?.payload?.["native_session_id"]).toBeTruthy();
+        expect(started?.payload?.["native_session_id"]).toBe(
+          "f3a1c2d4-5678-49ab-8cde-0123456789ab",
+        );
         const limited = events.find(
           (e) => (e as { rate_limit?: unknown }).rate_limit !== undefined,
         );
@@ -86,7 +88,7 @@ describe("claude adapter conformance fixtures", () => {
       // Only what the CLI emits reaches the parser; client->cli frames are ours.
       if (record.direction !== "cli->client") continue;
       const type = record.frame["type"];
-      const produced = parse(record.frame, "ses-fixture") ?? [];
+      const produced = parse(record.frame, "ses-fixture");
       if (type === "control_response" || type === "control_cancel_request") {
         controlFrames += 1;
         // The pinned claim itself: EACH control frame is consumed plumbing.
@@ -95,7 +97,7 @@ describe("claude adapter conformance fixtures", () => {
         // through them (final sol review #6).
         expect(produced, `${String(type)} frame must produce zero events`).toEqual([]);
       }
-      events.push(...produced);
+      events.push(...(produced ?? []));
     }
     // The recording really does carry the plumbing this pins (guards against a
     // future re-record silently dropping the frames and passing vacuously).
