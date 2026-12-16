@@ -165,7 +165,9 @@ export class CodexAutoReview {
       input.readLifecycle,
       input.sandboxPolicy,
     );
-    const lateFailure = this.failure ?? input.failure();
+    // After the admitted turn/start reply, its own lifecycle settles the run.
+    // A systemError while its reply was in flight must not short-circuit that evidence.
+    const lateFailure = input.failure() ?? (retried ? null : this.failure);
     if (lateFailure) throw lateFailure;
     if (retried) return true;
     if (input.cancelled()) {

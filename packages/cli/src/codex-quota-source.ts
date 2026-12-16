@@ -130,46 +130,52 @@ export async function refreshCodexQuota(
       if (candidate.subjectId !== null) {
         const root = result as Record<string, unknown>;
         const evidence = codexPollAccountEvidence(root);
+        const { accountId } = root;
+        const namedWorkspace = typeof accountId === "string" && accountId.trim() ? accountId : null;
+        const legacyDisplay =
+          !("ordinaryUsageAllowed" in root) &&
+          (!("accountId" in root) || accountId === null || namedWorkspace !== null) &&
+          codexPollBucketsAgree(root);
+        // Before Codex added accountId, numerical windows were scoped to the
+        // queried profile. Preserve that contract only across an unchanged file.
+        // An explicit null in a later reply is not the pre-ID wire shape.
+        const preId = legacyDisplay && !("accountId" in root);
         const after =
-          before && evidence ? codexCreditPollIdentity(candidate.home, evidence.accountId) : null;
-        const confirmed =
-          before &&
-          evidence &&
-          after?.payerId === before.payerId &&
-          after.version === before.version;
-        // Some older Codex versions report accountId without the user-bound
-        // permission flag. Preserve their display unless the workspace differs
-        // from a known, unchanged local credential. Never bless it for admission.
-        const modern = "ordinaryUsageAllowed" in root;
-        const legacyAccountId =
-          !modern && typeof root.accountId === "string" && root.accountId.trim()
-            ? root.accountId
+          before && (evidence || legacyDisplay)
+            ? codexCreditPollIdentity(candidate.home, namedWorkspace ?? undefined)
             : null;
-        const legacyMismatch =
-          before &&
-          legacyAccountId &&
-          !codexCreditPollIdentity(candidate.home, legacyAccountId) &&
-          codexCreditPollIdentity(candidate.home)?.version === before.version;
-        resources.push(
-          codexResources(
-            root,
-            candidate.subjectId,
-            at,
-            confirmed ? evidence : null,
-            Boolean((modern && !confirmed) || legacyMismatch),
-          ),
-        );
-        if (confirmed && evidence && before)
+        const unchanged =
+          before !== null &&
+          after !== null &&
+          (preId || before.payerId !== null) &&
+          after.payerId === before.payerId &&
+          after.version === before.version;
+        const confirmed = unchanged ? evidence : null;
+        resources.push(codexResources(root, candidate.subjectId, at, confirmed, !unchanged));
+        if (confirmed && before?.payerId)
           codexCreditPayers.push({
             profileId: candidate.subjectId,
             payerId: before.payerId,
             observedAt: at.toISOString(),
-            ordinaryUsageAllowed: evidence.ordinaryUsageAllowed,
+            ordinaryUsageAllowed: confirmed.ordinaryUsageAllowed,
           });
-        // A modern response can still give counters without confirming the
-        // account. Keep those figures but don't let them retire live refusals.
-        else if (evidence !== undefined)
-          for (const snapshot of windows) snapshot.freshness = "unknown";
+        // A legacy same-workspace measurement is numerical evidence only.
+        // Without an attributable measurement, even an "unknown" full snapshot
+        // would overwrite the slot holding a previous spent window or reserve.
+        const legacyMeasurement =
+          legacyDisplay &&
+          unchanged &&
+          (preId || namedWorkspace !== null) &&
+          windows.some((snapshot) => snapshot.constraints.some((c) => c.used_ratio !== null));
+        if (!confirmed && !legacyMeasurement) {
+          absences.push({
+            ...subjectOfAbsence(candidate.subjectId),
+            reason: "refresh_failed",
+            detail: "Codex quota reply did not confirm an attributable measurement",
+            observed_at: at.toISOString(),
+          });
+          continue;
+        }
       }
       snapshots.push(...windows);
     } catch (error) {
@@ -238,22 +244,24 @@ function codexResources(
  * active workspace and user before emitting a Boolean; accountId by itself is
  * still returned on mismatch and cannot establish identity. */
 function codexPollAccountEvidence(root: Record<string, unknown>) {
-  if (!("accountId" in root || "ordinaryUsageAllowed" in root)) return undefined;
-  const { accountId, ordinaryUsageAllowed, rateLimits, rateLimitsByLimitId } = root;
+  const { accountId, ordinaryUsageAllowed, rateLimits } = root;
   if (
     typeof accountId !== "string" ||
     !accountId.trim() ||
     typeof ordinaryUsageAllowed !== "boolean" ||
     !rateLimits ||
     typeof rateLimits !== "object" ||
-    Array.isArray(rateLimits)
+    Array.isArray(rateLimits) ||
+    !codexPollBucketsAgree(root)
   )
     return null;
-  // Do not attest to balances whose map key and native bucket id disagree.
-  const buckets = (rateLimitsByLimitId ?? {}) as Record<string, { limitId?: unknown }>;
-  return Object.entries(buckets).some(([id, { limitId }]) => limitId != null && limitId !== id)
-    ? null
-    : { accountId, ordinaryUsageAllowed };
+  return { accountId, ordinaryUsageAllowed };
+}
+
+/** The full quota parser already validated the map and its buckets. */
+function codexPollBucketsAgree(root: Record<string, unknown>): boolean {
+  const buckets = (root.rateLimitsByLimitId ?? {}) as Record<string, { limitId?: unknown }>;
+  return Object.entries(buckets).every(([id, { limitId }]) => limitId == null || limitId === id);
 }
 
 /** Pair the observed payer with the same physical auth version across the RPC.
@@ -262,10 +270,10 @@ function codexCreditPollIdentity(home: string, expectedAccountId?: string) {
   try {
     const path = canonicalIsolationLocator(join(home, "auth.json"), "credential profile auth.json");
     const file = statSync(path, { bigint: true });
-    const fingerprint = file.isFile() ? codexAccountFingerprint(home, expectedAccountId) : null;
-    if (!fingerprint) return null;
+    if (!file.isFile()) return null;
+    const fingerprint = codexAccountFingerprint(home, expectedAccountId);
     return {
-      payerId: codexCreditPayerId(fingerprint),
+      payerId: fingerprint ? codexCreditPayerId(fingerprint) : null,
       version: [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":"),
     };
   } catch {

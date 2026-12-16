@@ -14,6 +14,12 @@ import {
 } from "@claudexor/schema";
 import { limit, run, tempStoreRoot } from "./inrun-continuity.test-support.js";
 import type { RunInput } from "./orchestrator.js";
+import {
+  THREAD,
+  TURN,
+  vendor,
+  wire,
+} from "../../harness-codex/src/test-support/usage-refusal-wire.js";
 
 function spent(profileId: string, usedRatio = 1): QuotaAdmissionSnapshot {
   return {
@@ -731,4 +737,104 @@ describe("native continuation onto the last same-model paid tier", () => {
     );
     expect(telemetry.attempts[0].credit_admissions).toHaveLength(1);
   });
+
+  const controls = [
+    { first: "a", typed: false, expected: ["a"], sends: [] },
+    { first: "c", typed: false, expected: ["c"], sends: ["c"] },
+    { first: "c", typed: true, expected: ["c", "d"], sends: ["c", "d"] },
+  ];
+  async function checkWire(test: (typeof controls)[number], earlierTurn?: string) {
+    const turn = {
+      id: TURN,
+      status: "failed",
+      error: {
+        message: earlierTurn
+          ? "network failure"
+          : "network failure reading account/rateLimits/read",
+        codexErrorInfo: test.typed ? "usageLimitExceeded" : "httpConnectionFailed",
+      },
+    };
+    // The actual app-server parser supplies the events. The continuity fixture
+    // only substitutes the process and credit admission, never the limit signal.
+    const events = await wire(
+      vendor({
+        afterTurn: [
+          ...(earlierTurn
+            ? [
+                {
+                  method: "error",
+                  params: {
+                    threadId: THREAD,
+                    turnId: earlierTurn,
+                    willRetry: false,
+                    error: {
+                      message: "earlier fixture refusal",
+                      codexErrorInfo: "usageLimitExceeded",
+                    },
+                  },
+                },
+              ]
+            : []),
+          { method: "turn/completed", params: { threadId: THREAD, turn } },
+        ],
+        status: "idle",
+      }),
+    );
+    const paidSends: string[] = [];
+    const output = await run({
+      mode: "ask",
+      profiles: [test.first, "d"],
+      snapshots: test.first === "c" ? [spent("c"), spent("d")] : [spent("d")],
+      maxRetries: 0,
+      deps: {
+        accountCredits: (profile, model, _config, fingerprint) =>
+          ["c", "d"].includes(profile.profile_id) &&
+          model === "m1" &&
+          (fingerprint === undefined || fingerprint === "exact-owned-store")
+            ? {
+                client: "fixture",
+                harnessId: "fake",
+                profileId: profile.profile_id,
+                payerId: `payer-${profile.profile_id}`,
+              }
+            : undefined,
+      },
+      input: { paidBudget: { kind: "unlimited" } },
+      *script({ profile, spec, emit }) {
+        const send = spec.extra["beforeAccountCreditSend"] as
+          ((fingerprint: string) => void) | undefined;
+        if (send) {
+          send("exact-owned-store");
+          paidSends.push(profile);
+        }
+        if (profile === "d") {
+          yield emit({ type: "message", text: "finished", final: true });
+          yield emit({ type: "completed" });
+          return;
+        }
+        for (const event of events) yield emit({ ...event, session_id: spec.session_id });
+      },
+    });
+    expect(paidSends.join(","), "credit dispatch sequence").toBe(test.sends.join(","));
+    expect(
+      output.spawns.map(({ profile }) => profile),
+      output.result.summary,
+    ).toEqual(test.expected);
+    expect(paidSends).toEqual(test.sends);
+    expect(output.rotated.map(({ reason }) => reason)).toEqual(
+      test.typed ? ["vendor_limit_rejected"] : [],
+    );
+  }
+
+  it.each(controls)(
+    "first=$first: only a typed native denial ($typed) can hop to credits",
+    (test) => checkWire(test),
+  );
+
+  it.each([
+    ["already superseded turn", "previous"],
+    ["contradicted current turn", TURN],
+  ])("D1 paid: %s cannot authorize a second paid send", (_case, earlierTurn) =>
+    checkWire(controls[1]!, earlierTurn),
+  );
 });

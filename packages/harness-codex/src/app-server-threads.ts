@@ -47,7 +47,7 @@ export type CodexCleanupEvidence = Omit<
 >;
 
 /** This producer reason limits observation; it never proves whole-tree death. */
-export function codexCleanupIsProofLimitation(event: CodexCleanupEvidence): boolean {
+function codexCleanupIsProofLimitation(event: CodexCleanupEvidence): boolean {
   return (
     event.survivors.length === 0 &&
     event.unresolved.length > 0 &&
@@ -84,6 +84,25 @@ export class CodexRunCleanup {
 
   get unconfirmed(): boolean {
     return !!(this.server || this.catalog);
+  }
+
+  /** Only the Windows limitation, not an independent failure unwinding the reader. */
+  get proofLimited(): boolean {
+    const server = this.server;
+    if (server && (!server.yielded || !codexCleanupIsProofLimitation(server.evidence)))
+      return false;
+    return this.catalog ? codexCleanupIsProofLimitation(this.catalog) : !!server;
+  }
+
+  /** The refusal is thrown to the caller, so no completion can carry this evidence. */
+  unsentDisclosure(sessionId: string): HarnessEvent {
+    return {
+      type: "status",
+      session_id: sessionId,
+      ts: nowIso(),
+      text: "No turn was sent. Windows could not confirm termination of the whole process tree.",
+      payload: this.payload(),
+    };
   }
 
   payload(): JsonObject {
@@ -253,6 +272,13 @@ export class CodexSubagentThreads {
   }
 }
 
+export function codexSystemError(frame: JsonObject): boolean {
+  return (
+    frame["method"] === "thread/status/changed" &&
+    asObject(asObject(frame["params"])?.["status"])?.["type"] === "systemError"
+  );
+}
+
 /**
  * The terminal events for the root thread once it settled: a failed turn, a
  * durable systemError, or the completed turn whose last agent message is the
@@ -265,9 +291,12 @@ export function codexTerminalEvents(input: {
   sessionId: string;
   parseState: CodexParseState;
   exact?: boolean;
+  requireAnswer?: boolean;
 }): { events: HarnessEvent[]; reportedError: boolean | null } {
   const status = input.pendingTerminal?.["status"];
-  if (status === "failed") {
+  // Ordinary runs keep the durable thread diagnostic. Exact mode keeps its
+  // explicit negative terminal's detail; actionable evidence is separate.
+  if (status === "failed" && (!input.systemError || input.exact)) {
     const error = asObject(input.pendingTerminal?.["error"]);
     const failed = parseCodexEvent(
       { type: "turn.failed", error: { message: error?.["message"] ?? "turn failed" } },
@@ -277,7 +306,13 @@ export function codexTerminalEvents(input: {
     if (!failed) return { events: [], reportedError: null };
     return { events: failed, reportedError: failed.some((event) => event.type === "error") };
   }
-  if (input.systemError || (input.exact && status === "interrupted")) {
+  // Do not let the consumer's narration fallback supply a prior turn's answer.
+  const noAnswer =
+    (input.exact || input.requireAnswer) &&
+    status === "completed" &&
+    !input.parseState.lastAgentMessage;
+  const noCompletion = input.requireAnswer && !input.pendingTerminal;
+  if (input.systemError || (input.exact && status === "interrupted") || noAnswer || noCompletion) {
     return {
       events: [
         {
@@ -286,7 +321,11 @@ export function codexTerminalEvents(input: {
           ts: nowIso(),
           error: input.systemError
             ? "Codex app-server thread settled in systemError"
-            : "Codex app-server interrupted the root turn",
+            : noAnswer
+              ? "Codex app-server completed without an attributable answer"
+              : noCompletion
+                ? "Codex app-server settled without an attributable retry completion"
+                : "Codex app-server interrupted the root turn",
           payload: { code: "codex_app_server_failure" },
         },
       ],
@@ -308,36 +347,35 @@ export function codexTerminalEvents(input: {
 }
 
 /**
- * Keeps Codex's typed usage refusal (#558) for the root turn it belongs to, on
- * arrival: the run loop drops a non-retrying `error` frame, and a durable
- * systemError can settle the run before or after the failed turn is read
- * (recorded order: systemError, `error`, failed turn). A new root turn clears
- * it. The loop calls this for root frames only, so a sub-agent's refusal never
- * limits the root, and only the typed code is read, never the words.
- * The same frames' own record (`codexErrorInfo` and its words) is kept
- * as `rootFailure`, opaque evidence for the terminal: a typed record outranks
- * words alone, otherwise the later record speaks.
+ * Keeps a failure the arrival-order tracker attributed to its latest root turn.
+ * `systemError` can appear before the matching error frame, including during
+ * shutdown. A typed record outranks words alone. Between incompatible quota
+ * and non-quota records, keep the non-quota record: the refusal is unproven.
+ * There is no separate quota latch to outlive a superseding typed record.
  */
 export function observeCodexRootError(
   state: CodexParseState,
   method: unknown,
   params: JsonObject | null,
-  exact = false,
 ): void {
-  if (method === "turn/started") state.usageRefusal = state.rootFailure = undefined;
+  const turn = asObject(params?.["turn"]);
   const error =
-    method === "error" && params?.["willRetry"] !== true
+    method === "error" && params?.["willRetry"] === false
       ? asObject(params?.["error"])
-      : method === "turn/completed"
-        ? asObject(asObject(params?.["turn"])?.["error"])
+      : method === "turn/completed" && turn?.["status"] === "failed"
+        ? asObject(turn["error"])
         : null;
   const code = codexErrorCode(error?.["codexErrorInfo"])?.slice(0, 128) ?? null;
-  const refusal = codexUsageRefusal(error?.["codexErrorInfo"]);
-  if (refusal || (exact && code)) state.usageRefusal = refusal ?? undefined;
   const words = error?.["message"];
   // A vendor diagnostic, masked where it is created (INV-146).
   const message =
     typeof words === "string" && words.trim() ? redactSecrets(words).slice(0, 4000) : null;
+  if (
+    codexUsageRefusal(code) &&
+    state.rootFailure?.code &&
+    !codexUsageRefusal(state.rootFailure.code)
+  )
+    return;
   if ((code || message) && (code || !state.rootFailure?.code))
     state.rootFailure = { code, message, source: "codex_app_server" };
 }
@@ -345,17 +383,19 @@ export function observeCodexRootError(
 /**
  * The settled terminal's events as yielded once the process stopped, so every
  * frame it wrote has been observed and nothing waits for one that may never
- * come: the root turn's typed usage refusal joins the terminal error, replacing
- * a plain prose-matched limit. A completed turn has no error event to carry it.
+ * come: only the root turn's typed usage refusal joins the terminal error.
+ * A completed turn has no error event to carry it.
  */
 export function codexSettledTerminal(
   events: HarnessEvent[],
-  state: CodexParseState,
+  failure: CodexParseState["rootFailure"],
 ): HarnessEvent[] {
-  const refusal = state.usageRefusal;
+  const refusal = codexUsageRefusal(failure?.code);
   if (!refusal) return events;
   return events.map((event) =>
-    event.type === "error" ? { ...event, rate_limit: { ...refusal } } : event,
+    event.type === "error" && event.payload?.["code"] !== "required_mcp_startup_failed"
+      ? { ...event, rate_limit: { ...refusal } }
+      : event,
   );
 }
 
@@ -369,7 +409,7 @@ export function codexFailedTerminal(input: {
   cleanup: JsonObject;
   effort?: EffortResolution;
   exact?: boolean;
-}): { event: HarnessEvent; code: string; reportedError: boolean } {
+}): { event: HarnessEvent; code: string; reportedError: boolean; ownsFailure: boolean } {
   const { failure, sessionId } = input;
   const serverRefusal = failure instanceof CodexServerRequestRefusal ? failure : null;
   const requestRefusal = codexRequestRefusal(failure);
@@ -385,10 +425,8 @@ export function codexFailedTerminal(input: {
   // Do not turn a request refusal or a lost process into a retryable quota outcome.
   const owned =
     input.exact && !input.controlLost && !invalidRequest && !serverRefusal && !requestRefusal;
-  const refusal =
-    owned && nativeError?.payload?.["code"] !== "required_mcp_startup_failed"
-      ? input.parseState.usageRefusal
-      : undefined;
+  const ownsFailure = !!(owned && !nativeError && input.parseState.rootFailure);
+  const refusal = ownsFailure ? codexUsageRefusal(input.parseState.rootFailure?.code) : null;
   const event: HarnessEvent = nativeError ?? {
     type: "error",
     session_id: sessionId,
@@ -403,7 +441,8 @@ export function codexFailedTerminal(input: {
   };
   return {
     code,
-    reportedError: !!(serverRefusal || nativeError || (owned && input.parseState.rootFailure)),
+    reportedError: !!(serverRefusal || nativeError || ownsFailure),
+    ownsFailure,
     event: refusal ? { ...event, rate_limit: refusal } : event,
   };
 }

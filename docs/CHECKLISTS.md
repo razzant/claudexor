@@ -445,9 +445,11 @@ pnpm test
   round. For separate Council, Best-of and Deep Scan synthesis, exercise recovered
   included usage and verify a refused synthesis leaves the prior inputs available.
   Exercise CLI and macOS readback (including a CLI change reflected on Send), and
-  separate budget and admission from any debit. Check unchanged global YAML and
-  restart the previous strict engine on the same synthetic root after grant and
-  revoke; verify ordinary reads, the new receipt limit and lookup without resend.
+  separate budget and admission from any debit. After grant and revoke, check
+  unchanged global YAML and ordinary reads by a previous strict client against
+  the new engine. Verify the new receipt limit and lookup without resend. On a
+  stopped synthetic root, verify that 6.7.0 cannot serve the upgraded store and
+  that it serves again after a [full restore](ARCHITECTURE.md#upgrade-backup-and-restore).
   Include provider-managed UI; synthetic sends do not prove provider billing.
 - Reviewers must inspect the complete Git-visible candidate and read file-backed
   evidence (`DIFF.patch`, user dialogue, decided tradeoffs, tests, gate receipt)

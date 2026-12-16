@@ -58,6 +58,7 @@ export async function startCodexTurn(input: {
   const turnId = requestedTurnId ?? asObject(asObject(started["params"])?.["turn"])?.["id"];
   if (typeof turnId !== "string") throw new Error("Codex app-server omitted active turn id");
   const mode = spec.reasoning_mode;
+  const proven = !!turnId && (requestedTurnId !== null || !spec.resume_session_id);
   const event: HarnessEvent = {
     type: "started",
     session_id: spec.session_id,
@@ -65,7 +66,8 @@ export async function startCodexTurn(input: {
     ...(mode ? { effort_resolution: codexReasoningModeReceipt(mode) } : {}),
     payload: {
       native_session_id: threadId,
-      native_turn_id: turnId,
+      // The fallback preserves startup; on exact resume it does not prove ownership.
+      native_turn_id: mode && !proven ? null : turnId,
       ...(input.requiredMcpServers.length
         ? {
             mcp_servers: input.requiredMcpServers.map((name) => ({ name, status: "connected" })),
@@ -73,7 +75,7 @@ export async function startCodexTurn(input: {
         : {}),
     },
   };
-  return { event, proven: !!turnId && (requestedTurnId !== null || !spec.resume_session_id) };
+  return { event, proven };
 }
 
 /** Initialize the server and record its own version before starting or resuming a thread;

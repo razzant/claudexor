@@ -85,14 +85,15 @@ export const codexContinuity: HarnessContinuityCapability = {
     };
   },
 
-  /** The vendor's own rejection of carried reasoning: the typed rollout code
-   * when the adapter attached one, else the same code token the CLI itself
-   * reports in its error text. Only the code is read, never its `source`; the
-   * app-server wire spells codes in camelCase, so its record matches no token. */
+  /** The vendor's own rejection of carried reasoning: a turn-bound typed
+   * code, or the rejection token the CLI itself reported on this stream.
+   * A legacy rollout without a bound turn is only diagnostic. */
   rejectsCarriedState(ev) {
     if (ev.type !== "error" && ev.type !== "completed") return false;
     const vendor = ev.payload?.["vendor_failure"] as { code?: unknown } | undefined;
-    const code = typeof vendor?.code === "string" ? vendor.code : "";
+    const turn = ev.payload?.["native_turn_id"];
+    const code =
+      typeof turn === "string" && turn && typeof vendor?.code === "string" ? vendor.code : "";
     const text = typeof ev.error === "string" ? ev.error : "";
     return CARRIED_STATE_REJECTIONS.some((token) => code === token || text.includes(token));
   },

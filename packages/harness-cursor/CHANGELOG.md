@@ -1,5 +1,32 @@
 # @claudexor/harness-cursor
 
+## 6.8.0
+
+### Patch Changes
+
+- d0609aa: Let account catalog clients request Cursor context options with
+  `view=accounts&includeModelContexts=true`. Use the returned `context/` selector
+  with `strictModel: true` to request that window and effort together. Cursor
+  checks the pair at launch. Larger windows may cost more. The selector keeps
+  Max Mode changes local to the run. Short model IDs keep their behavior. The
+  exact same native argument entered manually is also treated as unpriced.
+- 598ec41: Cursor CLI installed by Cursor's own Windows installer is found and started (#667). The engine finds it in `%LOCALAPPDATA%\cursor-agent`, reading `LOCALAPPDATA`, the search path, `CLAUDEXOR_CURSOR_BIN`, and the scoped `HOME` and Cursor folders named below under any capitalization, from a supplied environment too; on the harness PATH that folder comes after the engine-managed folders, `~/.local/bin` and the folders of adapters whose ids sort before `cursor`. The engine never runs its `.cmd` or `.ps1` launcher and starts the build in `versions` with the newest date in its name (a one- or two-digit month and day, with or without a time of day, which orders nothing), as those scripts choose it, through that build's own `node.exe` and `index.js`. It sets `CURSOR_INVOKED_AS` as the scripts do, and `NODE_COMPILE_CACHE` only when the caller has none. Runs, version probes, inventory, login, status, model lists, the API-key smoke and doctor reach the same build without a restart. Two builds of the newest date are refused with both choices for `CLAUDEXOR_CURSOR_BIN`, which may name a build's `cursor-agent.cmd` or `index.js` and keeps that build selected until it is cleared. A root launcher that is not a regular file or cannot be read (a missing one gives no answer), or a newest build that is a link (even one whose target is gone), cannot be read or is incomplete, is refused rather than replaced by an older one, even one a later PATH entry names: the launch stops with that reason (`ENOEXEC`, or `EFTYPE` for a `node.exe` that is not a Windows executable image), and another program later on the PATH is still found. A plain file with a build's name is ignored; staged builds stay staged until Cursor's own launcher promotes them, and the `agent` aliases are never decoded. Claudexor does not run Cursor's Windows installer, which replaces `%LOCALAPPDATA%\cursor-agent` and edits the user's PATH: Install and Update are unavailable with that reason whether or not a program is selected, never pointing to each other; the newest-version check reads the build that installer names. For every program, Update without a selected program points to Install only where the platform has an installer, so OpenCode on Windows gives its own install reason there. Discovery and doctor add the resolver's reason, masked as diagnostics are, when no version answers, and a login that cannot start gives the same reason. On Windows every program's override variable also matches in another capitalization when its exact name is absent. On Windows a scoped HOME gives runs, model lists and the API-key smoke Cursor's `USERPROFILE`, `APPDATA`, `CURSOR_CONFIG_DIR` and `CURSOR_DATA_DIR` under it unless the caller set them; `LOCALAPPDATA` keeps the installed program. Version comparison reads the same build names, and two builds of one date compare as unknown. A program declares such a launcher with the optional `packageLauncher` platform field.
+- Updated dependencies [44f57cf]
+- Updated dependencies [c03da54]
+- Updated dependencies [3018581]
+- Updated dependencies [d0609aa]
+- Updated dependencies [598ec41]
+- Updated dependencies [598ec41]
+- Updated dependencies [04a4ad7]
+- Updated dependencies
+- Updated dependencies [c761f44]
+- Updated dependencies [4aec497]
+- Updated dependencies [598ec41]
+  - @claudexor/schema@6.8.0
+  - @claudexor/core@6.8.0
+  - @claudexor/secrets@6.8.0
+  - @claudexor/util@6.8.0
+
 ## 6.7.0
 
 ### Patch Changes

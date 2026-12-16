@@ -6,6 +6,7 @@ import { CredentialProfile, type HarnessEvent, type HarnessRunSpec } from "@clau
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { clearCodexEffortCache, createCodexAdapter } from "../../harness-codex/src/index.js";
 import { readModelListEfforts } from "../../harness-codex/src/effort-probe.js";
+import { codexUsageRefusal } from "../../harness-codex/src/retry-signals.js";
 import { Orchestrator } from "./orchestrator.js";
 
 const roots: string[] = [];
@@ -15,7 +16,6 @@ afterEach(() => {
   roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true }));
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-const reset = () => new Date(Date.now() + 3_600_000).toISOString();
 let cases = 0;
 
 /** A rotation keeps the first account's speed; the next account's own native
@@ -79,7 +79,7 @@ describe("Codex account rotation retains the initially chosen speed", () => {
                 { type: "thread.started", thread_id: "native-first" },
                 {
                   type: "turn.failed",
-                  error: { message: "usage limit reached", resets_at: reset() },
+                  error: { message: "usage limit reached" },
                 },
               ]
             : [
@@ -101,6 +101,7 @@ describe("Codex account rotation retains the initially chosen speed", () => {
             type: "completed",
             session_id: options.spec.session_id,
             ts: new Date().toISOString(),
+            ...(first ? { rate_limit: codexUsageRefusal("usage_limit_exceeded")! } : {}),
           };
         },
       });

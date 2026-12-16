@@ -1,5 +1,43 @@
 # @claudexor/daemon
 
+## 6.8.0
+
+### Minor Changes
+
+- Allow eligible Codex text requests to continue on purchased credits after included usage runs out. The grant is off by default and tied to the requesting app, login profile and verified payer. It covers that app's background work until revoked. Auto tries suitable subscriptions for the same model first, then approved credits for that model, then the configured model fallback. A pinned login never rotates, and credit approval neither buys credits nor authorizes an API key. Claude Code shows where to manage extra usage without enabling it from Claudexor. A recorded credit admission does not establish how much the provider charged.
+
+  If a raw model create response is lost, use the read-only `POST /v2/model-operations/lookup` with the original request identity to recover a retained operation without starting another generation. A missing receipt is not permission to resend.
+
+  A run's dollar limit does not cap provider credits. If Plan or Council fails because the charge cannot be verified, its text remains readable, with no option to implement that result as a plan.
+
+  When a run fails or is stopped, Apply now points to its diagnostics and any retained output.
+
+### Patch Changes
+
+- 598ec41: `claudexor daemon floor [--json]` reads the data root's recorded serving floor without a daemon, token or writer lease, also when an external application owns the daemon lifecycle. It reads the barrier record at the root's canonical default writer address (never a `CLAUDEXOR_DAEMON_SOCK` spelling) and answers `recorded` with the floor and writer epoch, `none_recorded` (`data_root_absent`, `marker_absent` or `vacant`) or `unreadable` (`unsafe_path`, `invalid_marker`, `unsupported_epoch`, `served_without_floor`, `vacant_with_floor`). The schema package defines these answers once (`RootAuthorityFloor`), and the JSON output is the generated `DaemonFloorResponse` schema; the CLI checks every answer against it before printing. A missing root counts as absent only when its nearest existing parent resolves to a directory; a dangling or unreadable parent is `unsafe_path`. The query creates, migrates and advances nothing, prints no path and exits 0 for every typed answer. Older runtimes reject the subcommand as a usage error (exit 2), which is unknown, never "no floor".
+- 598ec41: `GET /v2/projects/:id/registration` accepts the explicit opt-in `folderState=include`. A present registration then also answers `rootFolder`, and `candidateFolder` when a candidate is named: `directory`, `missing`, `not_directory` or `unknown`. `missing` needs affirmative evidence (the path is absent and its nearest existing parent resolves to a directory); a dangling or looping link, a permission or I/O error is `unknown`, also when the path spells its separators twice: each parent is read without its final separators, so a link is never followed through one. `missing` is not proof of deletion: a folder on a volume or mount that is absent now reads `missing` while the remaining parent is a directory. The facts describe the disk now: they never change `candidateMatch`, never answer an unbound or absent request and are never read by release. Requests without the parameter keep their exact answer and service call. The route now checks every service answer against its request and refuses a mismatch as `500 invalid_service_response`. Older runtimes reject the parameter with `400`; `GET /v2/operations` lists it where it is supported.
+- 2922c1d: Keep anchors only in the namespace whose registration changed or whose delivery
+  is unsettled, so the other namespaces' unnamed due anchors retire in the same
+  pass; claim a reused Git-pair anchor before its I/O, and publish it again once its
+  objects are kept if a prune removed it meanwhile; and let running work whose run directory is not bound yet stop vetoing
+  native-home cleanup; an unrecognized command state still holds it.
+- Updated dependencies [44f57cf]
+- Updated dependencies [c03da54]
+- Updated dependencies [3018581]
+- Updated dependencies [d0609aa]
+- Updated dependencies [598ec41]
+- Updated dependencies [598ec41]
+- Updated dependencies [04a4ad7]
+- Updated dependencies
+- Updated dependencies [c761f44]
+- Updated dependencies [4aec497]
+- Updated dependencies [598ec41]
+- Updated dependencies [2922c1d]
+  - @claudexor/schema@6.8.0
+  - @claudexor/core@6.8.0
+  - @claudexor/workspace@6.8.0
+  - @claudexor/util@6.8.0
+
 ## 6.7.0
 
 ### Patch Changes

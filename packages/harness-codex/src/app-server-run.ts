@@ -6,7 +6,7 @@ import {
 } from "@claudexor/core";
 import { CODEX_PROGRAM } from "./program.js";
 import { verifyCodexAttachments } from "./attachments.js";
-import type { HarnessEvent } from "@claudexor/schema";
+import type { HarnessEvent, VendorFailureEvidence } from "@claudexor/schema";
 import { measureWork, redactSecrets } from "@claudexor/util";
 import {
   asObject,
@@ -18,7 +18,6 @@ import {
   errorText,
   readCodexLifecycle,
   rpcProvenance,
-  type CodexThreadLifecycle,
   type CodexAppServerRunInput,
   type JsonObject,
 } from "./app-server-protocol.js";
@@ -42,13 +41,11 @@ import {
   CodexRunCleanup,
   CodexSubagentThreads,
   codexCompletedEvent,
-  codexCleanupIsProofLimitation,
   codexFailedTerminal,
   codexHasCompletedAnswer,
   codexLaunchAdvisory,
   codexSettledTerminal,
-  codexTeardownFailed,
-  codexTerminalEvents,
+  codexSystemError,
   ownsNotification,
 } from "./app-server-threads.js";
 import { CodexRpcRequests } from "./app-server-rpc.js";
@@ -82,9 +79,10 @@ export async function* runCodexAppServer(
   let processFailure: Error | null = null;
   let processStopped = false;
   let completedAnswer = false;
+  let turnAdmitted = false;
+  let firstTurnRefused = false;
   let nativeThreadId: string | null = input.spec.resume_session_id ?? null;
   let threadModel: string | null = null;
-  // Ownership binds a resumed root up front; cancellation RPCs wait for the reply.
   let threadConfirmed = false;
   let threadDispatched = false;
   let legacyTurn: string | null = null;
@@ -108,7 +106,7 @@ export async function* runCodexAppServer(
   const stderrRing: string[] = [];
   let launchAdvisory: string | null = null;
   let launchAdvisoryShown = false;
-  let droppedUnrecognizedEvents = 0;
+  let unmappedCount = 0;
   let harnessReportedError = false;
   const cleanup = new CodexRunCleanup();
   let outputDrainTruncated = false;
@@ -121,11 +119,10 @@ export async function* runCodexAppServer(
     notificationWaiter.wake?.();
     notificationWaiter.wake = undefined;
   };
+  const root = { spec: input.spec, threadId: () => nativeThreadId, turnId: activeTurnId };
   const owned = {
-    spec: input.spec,
+    ...root,
     io: () => io!,
-    threadId: () => nativeThreadId,
-    turnId: activeTurnId,
     live: () =>
       !cancellation.requested && !processStopped && !abort.signal.aborted && !cleanup.blocksStart,
     enqueue,
@@ -141,9 +138,7 @@ export async function* runCodexAppServer(
   });
   const asyncQuestions = new CodexAsyncQuestions(owned, (message) => steer.send(message));
   const autoReview = new CodexAutoReview({
-    spec: input.spec,
-    threadId: () => nativeThreadId,
-    turnId: activeTurnId,
+    ...root,
     live: () => !cancellation.requested && !processStopped && !abort.signal.aborted,
   });
   const closeOwners = (): void => {
@@ -151,12 +146,10 @@ export async function* runCodexAppServer(
     autoReview.close();
     asyncQuestions.close();
   };
-  // Only root frames advance or settle the run; subagent frames add timeline and usage.
-  const observeOwnNotification = (notification: JsonObject): void => {
+  const observeOwnFrame = (notification: JsonObject): void => {
     const method = notification["method"];
     const params = asObject(notification["params"]);
-    if (!compaction.arrived(notification, nativeThreadId)) return;
-    if (!compaction.acceptsBoundary(notification)) return;
+    if (compaction.handedBack) autoReview.observe(notification);
     asyncQuestions.observe(method, params);
     if (method === "turn/started") {
       const id = asObject(params?.["turn"])?.["id"];
@@ -171,23 +164,29 @@ export async function* runCodexAppServer(
       contextWindow.recordUsage(notification, params, nativeThreadId);
     } else if (method === "item/started") {
       const item = asObject(params?.["item"]);
-      if (item?.["type"] === "commandExecution" && typeof item["id"] === "string")
+      if (
+        item?.["type"] === "commandExecution" &&
+        typeof item["id"] === "string" &&
+        (!compaction.handedBack || compaction.acceptsAnswer(notification))
+      )
         ownedCommandItemIds.add(item["id"]);
-    } else if (method === "thread/status/changed") {
-      if (asObject(params?.["status"])?.["type"] === "systemError") {
-        nativeSystemError = true;
-        approvals.close();
-        autoReview.close(new Error("Codex root thread failed during native authorization"));
-      }
+    } else if (codexSystemError(notification)) {
+      nativeSystemError = true;
+      approvals.close();
+      autoReview.close(new Error("Codex root thread failed during native authorization"));
     } else if (method === "mcpServer/startupStatus/updated") {
       if (observeCodexMcpStartup(params, requiredMcpStatuses, browserStartup))
         harnessReportedError = true;
     }
   };
+  const observeOwnNotification = (frame: JsonObject): void => {
+    if (!compaction.arrived(frame, nativeThreadId)) return;
+    if (compaction.acceptsBoundary(frame) || codexSystemError(frame)) observeOwnFrame(frame);
+  };
   const onMessage = (message: unknown): void => {
     const object = asObject(message);
     if (!object) throw new Error("Codex app-server sent a non-object JSON-RPC frame");
-    autoReview.observe(object);
+    if (!compaction.handedBack) autoReview.observe(object);
     if (approvals.observe(object)) return;
     if (typeof object["id"] === "number") {
       if (rpc.receive(object["id"], object)) harnessReportedError = true;
@@ -231,7 +230,8 @@ export async function* runCodexAppServer(
           if (stderrRing.length > 40) stderrRing.shift();
         } else if (event.type === "termination_unconfirmed") {
           cleanup.recordServer(event);
-          if (!completedAnswer || cancellation.requested || !codexCleanupIsProofLimitation(event))
+          const settled = completedAnswer || firstTurnRefused;
+          if (!settled || cancellation.requested || !cleanup.proofLimited)
             throw new Error("Codex app-server process termination could not be confirmed");
         } else if (event.type === "exit") {
           outputDrainTruncated = event.drain === "truncated";
@@ -266,14 +266,25 @@ export async function* runCodexAppServer(
     const threadRequest = method === "thread/start" || method === "thread/resume";
     const needsLive = threadRequest || ["config/read", "model/list", "turn/start"].includes(method);
     if (needsLive && !owned.live()) throw new Error("Codex app-server stopped before dispatch");
+    const handback = method === "turn/start" && turnAdmitted;
     if (method === "turn/start") {
       admitCodexPhysicalSend(input, threadModel);
-      if (!input.spec.resume_session_id) compaction.admitFreshApproval();
+      if (handback) compaction.admitHandback(() => contextWindow.turnStarted({}, null));
+      else if (!input.spec.resume_session_id) compaction.admitFreshApproval();
+      turnAdmitted = true;
     }
     const sent = threadRequest ? contextWindow.requestSentHandler(params) : undefined;
     if (threadRequest) threadDispatched = true;
-    return rpc.request(io!, method, params, taint, sent);
+    const reply = rpc.request(io!, method, params, taint, sent);
+    return handback ? reply.then(observeHandbackReply) : reply;
   };
+  const observeHandbackReply = (result: JsonObject) =>
+    compaction.confirmHandback(
+      result,
+      (id) => contextWindow.turnStarted({}, id),
+      observeOwnFrame,
+      (frame) => approvals.observe(frame),
+    );
   const notify = async (method: string, params: JsonObject | null): Promise<void> => {
     await spawned;
     io!.write(`${JSON.stringify({ method, params })}\n`);
@@ -309,7 +320,7 @@ export async function* runCodexAppServer(
     yield* asyncQuestions.takeEvents(notifications);
     yield* compaction.takeQueued(notifications, nativeThreadId);
   }
-  const terminalPayload = (extra: JsonObject = {}): JsonObject => {
+  const terminalPayload = (extra: JsonObject, failure?: VendorFailureEvidence): JsonObject => {
     const stderrTail = redactSecrets(stderrRing.join("\n")).slice(-1_000).trim();
     return {
       ...extra,
@@ -320,14 +331,9 @@ export async function* runCodexAppServer(
         ? { launch_advisory: redactSecrets(launchAdvisory) }
         : {}),
       ...(harnessReportedError ? { harness_reported_error: true } : {}),
-      // The root turn's own wire record; a readable rollout record replaces it.
-      ...(harnessReportedError && parseState.rootFailure && !(exact && cancellation.requested)
-        ? { vendor_failure: parseState.rootFailure }
-        : {}),
+      ...(failure ? { vendor_failure: failure } : {}),
       ...(stderrTail ? { stderr_tail: stderrTail } : {}),
-      ...(droppedUnrecognizedEvents
-        ? { dropped_unrecognized_events: droppedUnrecognizedEvents }
-        : {}),
+      ...(unmappedCount ? { dropped_unrecognized_events: unmappedCount } : {}),
       ...cleanup.payload(),
       ...(outputDrainTruncated ? { output_drain: "truncated" } : {}),
     };
@@ -338,11 +344,7 @@ export async function* runCodexAppServer(
   });
   const completed = (payload: JsonObject, interrupted = false) =>
     program.event(withWindow(codexCompletedEvent(sessionId, payload, interrupted)));
-  const exactTurn = () => (exact ? { native_turn_id: compaction.terminalTurn(activeTurnId) } : {});
-  const terminalFor = (pendingTerminal: JsonObject | null, systemError: boolean) =>
-    codexTerminalEvents({ pendingTerminal, systemError, sessionId, parseState, exact });
-  const readLifecycle = (): Promise<CodexThreadLifecycle> =>
-    readCodexLifecycle(request, nativeThreadId, ownedCommandItemIds);
+  const readLifecycle = () => readCodexLifecycle(request, nativeThreadId, ownedCommandItemIds);
   const cancel = () => {
     closeOwners();
     return cancellation.cancel();
@@ -417,15 +419,16 @@ export async function* runCodexAppServer(
         if (!ownsNotification(params, nativeThreadId)) {
           const mapped = subagents.events(notification, input.spec.session_id);
           if (mapped) for (const event of mapped) yield event;
-          else droppedUnrecognizedEvents += 1;
+          else unmappedCount += 1;
           if (!pendingTerminal) continue;
         } else if (!compaction.acceptsBoundary(notification)) {
-          continue;
+          if (!compaction.handedBack || method !== "turn/completed") continue;
         } else if (method === "turn/started") {
           pendingTerminal = null;
           parseState.lastAgentMessage = undefined;
           continue;
         } else {
+          const acceptsAnswer = compaction.acceptsAnswer(notification);
           const mapped =
             approvals.events(notification) ??
             asyncQuestions.events(notification) ??
@@ -433,7 +436,7 @@ export async function* runCodexAppServer(
             steer.deliveredEvents(notification) ??
             compaction.events(notification) ??
             quota.events(notification) ??
-            codexAppServerEvents(notification, input.spec.session_id, parseState);
+            codexAppServerEvents(notification, sessionId, parseState, acceptsAnswer);
           if (mapped) {
             for (const event of mapped) {
               if (event.type === "error") harnessReportedError = true;
@@ -444,33 +447,19 @@ export async function* runCodexAppServer(
             method !== "thread/status/changed" &&
             method !== "mcpServer/startupStatus/updated"
           ) {
-            droppedUnrecognizedEvents += 1;
+            unmappedCount += 1;
           }
           if (method === "turn/completed") {
             pendingTerminal = asObject(params?.["turn"]);
-          } else if (method === "thread/status/changed" && nativeSystemError && !pendingTerminal) {
-            pendingTerminal = {
-              id: compaction.terminalTurn(activeTurnId),
-              status: "failed",
-              error: { message: "Codex app-server thread settled in systemError" },
-            };
-          } else if (!pendingTerminal) {
+          } else if (!pendingTerminal && !compaction.probesSettlement(notification, threadId)) {
             continue;
           }
         }
       }
-
       for (;;) {
-        const current =
-          cancellation.requested && cancellation.quiescent
-            ? {
-                threadStatus: "idle",
-                threadSettled: true,
-                goalActive: false,
-                ownedBackground: [],
-              }
-            : await readLifecycle();
-        if (!nativeSystemError && compaction.queuedStart(notifications, nativeThreadId)) break;
+        const current = cancellation.stoppedLifecycle ?? (await readLifecycle());
+        const defer = compaction.deferSettlement(notifications, nativeThreadId, pendingTerminal);
+        if (!nativeSystemError && defer) break;
         const systemError = nativeSystemError || current.threadStatus === "systemError";
         if (!current.threadSettled || current.goalActive || current.ownedBackground.length) {
           if (current.ownedBackground.length && (systemError || !current.goalActive)) {
@@ -481,8 +470,8 @@ export async function* runCodexAppServer(
         }
         pendingTerminal = compaction.failure() ?? pendingTerminal;
         const status = pendingTerminal?.["status"];
-        const finalAnswer = parseState.lastAgentMessage ?? "";
-        const terminal = terminalFor(pendingTerminal, systemError);
+        const finalAnswer = parseState.lastAgentMessage ?? ""; // terminal parsing consumes it
+        const terminal = compaction.terminalEvents(pendingTerminal, systemError);
         // Hand denials back only after this turn's answer, never from a failed thread.
         const handback =
           status === "completed" &&
@@ -513,43 +502,44 @@ export async function* runCodexAppServer(
         await stopProcess();
         if (processFailure || (cancellation.requested && (exact || cleanup.unconfirmed)))
           throw processFailure ?? new Error("Codex process termination could not be confirmed");
-        const late = compaction.failure();
-        const invalidated = harnessReportedError || cancellation.requested || nativeSystemError;
-        // A known exact-mode terminal replaces the candidate below; a new turn invalidates it.
+        const fatal = nativeSystemError || systemError;
+        const late = compaction.failure(fatal);
         if (
-          (exact && compaction.queuedStart(notifications, nativeThreadId)) ||
-          (completedAnswer &&
-            !late &&
-            !(exact && nativeSystemError) &&
-            codexTeardownFailed(notifications, nativeThreadId, invalidated, (frame) =>
-              compaction.acceptsBoundary(frame),
-            ))
+          !fatal &&
+          compaction.invalidated(
+            notifications,
+            threadId,
+            completedAnswer && !late,
+            cancellation.requested,
+          )
         )
           throw new Error("Codex completion was invalidated during process teardown");
+        const settledTurn = late ?? pendingTerminal;
         const settled =
-          (late && late !== pendingTerminal) || (exact && nativeSystemError && !systemError)
-            ? terminalFor(late ?? pendingTerminal, nativeSystemError || systemError)
+          (late && late !== pendingTerminal) || (nativeSystemError && !systemError)
+            ? compaction.terminalEvents(settledTurn, fatal)
             : terminal;
         harnessReportedError = settled.reportedError ?? harnessReportedError;
+        const aborted =
+          cancellation.requested || (!exact && settledTurn?.["status"] === "interrupted");
+        const failedTurn = compaction.attributeFailure(settledTurn, aborted, fatal);
+        const failure = harnessReportedError && failedTurn ? parseState.rootFailure : undefined;
         yield* drainLate();
-        if (!handback || settled !== terminal)
-          yield* codexSettledTerminal(settled.events, parseState);
-        yield completed(
-          terminalPayload({
-            native_session_id: threadId,
-            native_turn_id: pendingTerminal?.["id"] ?? activeTurnId(),
-            ...exactTurn(),
-            ...(subagents.count ? { subagent_threads: subagents.count } : {}),
-          }),
-          !exact && status === "interrupted",
-        );
+        if (!handback || settled !== terminal) yield* codexSettledTerminal(settled.events, failure);
+        const ids = compaction.identity(settledTurn, harnessReportedError, failedTurn, legacyTurn);
+        const payload = {
+          native_session_id: threadId,
+          ...ids,
+          ...(subagents.count ? { subagent_threads: subagents.count } : {}),
+        };
+        yield completed(terminalPayload(payload, failure), aborted);
         return;
       }
     }
   } catch (error) {
+    firstTurnRefused = !turnAdmitted && error instanceof CodexDispatchRefusal;
     const modeRefusal = error instanceof CodexReasoningModeRefusal ? error : null;
     const stopping = cancellation.requested ? cancel() : stopProcess();
-    // The mode was refused before dispatch, regardless of how cleanup settles.
     if (modeRefusal)
       yield program.event(
         codexReasoningModeRefusalEvent(sessionId, modeRefusal.receipt, modeRefusal.code),
@@ -557,6 +547,11 @@ export async function* runCodexAppServer(
     await stopping;
     if (cancellation.requested) await cancel();
     yield* drainLate();
+    if (firstTurnRefused && !cancellation.requested && !processFailure && cleanup.proofLimited) {
+      yield program.event(cleanup.unsentDisclosure(sessionId));
+      if (!cancellation.requested && error instanceof CodexDispatchRefusal) throw error.cause;
+      await cancel();
+    }
     if (processFailure && cancellation.requested) cancellation.failure ??= processFailure;
     if (
       cancellation.requested &&
@@ -576,7 +571,8 @@ export async function* runCodexAppServer(
       throw error.cause;
     const refusal = aborted ? null : modeRefusal;
     const failure = refusal ?? processFailure ?? cancellation.failure ?? error;
-    const { event, code, reportedError } = codexFailedTerminal({
+    const failedTurn = compaction.failureTurn(nativeSystemError);
+    const { event, code, reportedError, ownsFailure } = codexFailedTerminal({
       failure,
       sessionId,
       parseState,
@@ -584,12 +580,13 @@ export async function* runCodexAppServer(
       mayReadNativeError: failure !== processFailure && !cancellation.failure,
       cleanup: cleanup.payload(),
       effort: refusal?.receipt,
-      exact: exact && !aborted,
+      exact: (exact || compaction.handedBack) && !aborted && !!failedTurn,
     });
     harnessReportedError ||= reportedError;
     yield program.event(event);
-    const failed = { code, native_session_id: nativeThreadId, ...exactTurn() };
-    yield completed(terminalPayload(failed), aborted);
+    const turn = ownsFailure ? failedTurn : null;
+    const failed = { code, native_session_id: nativeThreadId, native_turn_id: turn };
+    yield completed(terminalPayload(failed, turn ? parseState.rootFailure : undefined), aborted);
   } finally {
     if (externalAbort instanceof AbortSignal) externalAbort.removeEventListener("abort", onAbort);
     input.controller?.clear(cancel);

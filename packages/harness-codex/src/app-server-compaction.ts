@@ -2,7 +2,12 @@ import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { asObject, type JsonObject } from "./app-server-protocol.js";
 import { CodexExactTurns } from "./app-server-native-wait.js";
-import { observeCodexRootError, ownsNotification } from "./app-server-threads.js";
+import {
+  codexSystemError,
+  codexTeardownFailed,
+  codexTerminalEvents,
+  ownsNotification,
+} from "./app-server-threads.js";
 import type { CodexParseState } from "./parse.js";
 
 /** Status code of the observed Codex compaction (a disclosure, never a control). */
@@ -81,28 +86,40 @@ export class CodexCompactionObserver {
   private readonly started: string[] = [];
   private anchorTurn: string | null = null;
   private readonly sessionId: string;
+  private readonly turns: CodexExactTurns;
   private readonly exact: CodexExactTurns | null;
 
   constructor(
     spec: Pick<HarnessRunSpec, "session_id" | "reasoning_mode">,
-    ownTurn?: (turnId: string | null) => void,
-    private readonly parseState?: CodexParseState,
+    ownTurn: ((turnId: string | null) => void) | undefined,
+    private readonly parseState: CodexParseState,
   ) {
     this.sessionId = spec.session_id;
-    this.exact = spec.reasoning_mode
-      ? new CodexExactTurns(spec.session_id, ownTurn, parseState)
-      : null;
+    this.turns = new CodexExactTurns(
+      spec.session_id,
+      spec.reasoning_mode ? ownTurn : undefined,
+      parseState,
+    );
+    this.exact = spec.reasoning_mode ? this.turns : null;
   }
 
   /** Records a root notification on arrival. */
   arrived(notification: JsonObject, rootThreadId: string | null): boolean {
     const params = asObject(notification["params"]);
     if (!ownsNotification(params, rootThreadId)) return false;
-    if (this.exact && !this.exact.arrive(notification, params?.["threadId"] === rootThreadId))
-      return false;
-    if (!this.exact && this.parseState)
-      observeCodexRootError(this.parseState, notification["method"], params);
-    if (notification["method"] !== "turn/started") return true;
+    const method = notification["method"];
+    if (
+      this.exact ||
+      this.handedBack ||
+      method === "turn/started" ||
+      method === "turn/completed" ||
+      method === "error" ||
+      method === "thread/status/changed"
+    ) {
+      const accepted = this.turns.arrive(notification, params?.["threadId"] === rootThreadId);
+      if ((this.exact || this.handedBack) && !accepted) return false;
+    }
+    if (method !== "turn/started") return true;
     const turnId = nonEmpty(asObject(params?.["turn"])?.["id"]);
     if (turnId) this.started.push(turnId);
     return true;
@@ -113,7 +130,7 @@ export class CodexCompactionObserver {
   anchor(started: HarnessEvent, confirmed: boolean): HarnessEvent {
     this.anchorTurn =
       !this.exact || confirmed ? nonEmpty(started.payload?.["native_turn_id"]) : null;
-    this.exact?.bind(this.anchorTurn);
+    this.turns.bind(confirmed ? this.anchorTurn : null);
     return started;
   }
 
@@ -131,8 +148,7 @@ export class CodexCompactionObserver {
 
   /** Native control reaches the exact run's running own turn, else the legacy target. */
   controlTurn(activeTurnId: () => string | null): () => string | null {
-    const exact = this.exact;
-    return exact ? () => exact.current() : activeTurnId;
+    return () => (this.exact || this.handedBack ? this.turns.current() : activeTurnId());
   }
 
   admitFreshApproval(): void {
@@ -140,19 +156,124 @@ export class CodexCompactionObserver {
   }
 
   approvalTurn(activeTurnId: () => string | null): string | null {
-    return this.exact ? this.exact.approvalTurn() : activeTurnId();
+    return this.exact || this.handedBack ? this.turns.approvalTurn() : activeTurnId();
   }
 
-  failure(): JsonObject | null {
-    return this.exact?.failure() ?? null;
+  get handedBack(): boolean {
+    return this.turns.strictBoundaries;
   }
 
-  terminalTurn(activeTurnId: () => string | null): string | null {
-    return this.exact ? this.exact.latest() : activeTurnId();
+  admitHandback(contextReset: () => void): void {
+    this.turns.admitHandback();
+    contextReset();
+  }
+
+  confirmHandback(
+    result: JsonObject,
+    started: (id: string) => void,
+    visit: (notification: JsonObject) => void,
+    rememberItem: (item: JsonObject) => void,
+  ): JsonObject {
+    const id = nonEmpty(asObject(result["turn"])?.["id"]);
+    if (!id) throw new Error("Codex did not confirm its native authorization retry turn");
+    this.turns.confirmHandback(
+      id,
+      (frame) => {
+        if (frame["method"] === "item/started") rememberItem(frame);
+        visit(frame);
+      },
+      () => started(id),
+    );
+    return result;
+  }
+
+  terminalEvents(pendingTerminal: JsonObject | null, systemError: boolean) {
+    return codexTerminalEvents({
+      pendingTerminal,
+      systemError,
+      sessionId: this.sessionId,
+      parseState: this.parseState,
+      exact: this.exact !== null,
+      requireAnswer: this.handedBack,
+    });
+  }
+
+  failure(systemError = false): JsonObject | null {
+    return this.exact || systemError || this.handedBack ? this.turns.failure() : null;
+  }
+
+  attributeFailure(
+    terminal: JsonObject | null,
+    aborted: boolean,
+    systemError: boolean,
+  ): string | null {
+    if (aborted) return null;
+    const id = this.turns.failureTurn();
+    const status = terminal?.["status"];
+    if (id && terminal?.["id"] === id && (status === "failed" || status === "interrupted"))
+      return id;
+    return systemError ? this.turns.failureTurn(true) : null;
+  }
+
+  /** Identity for failure evidence only, never the ordinary steer/approval target. */
+  failureTurn(requireTerminal: boolean): string | null {
+    return this.turns.failureTurn(requireTerminal);
+  }
+
+  probesSettlement(notification: JsonObject, root: string): boolean {
+    if (codexSystemError(notification)) return true;
+    // The authorized retry can settle without a completion frame. An idle
+    // notification asks for a fresh lifecycle read; it does not prove finality.
+    if (!this.handedBack || notification["method"] !== "thread/status/changed") return false;
+    const params = asObject(notification["params"]);
+    return params?.["threadId"] === root && asObject(params["status"])?.["type"] === "idle";
+  }
+
+  /** A missing answer is a local failure on a known turn, not a vendor refusal. */
+  identity(
+    terminal: JsonObject | null,
+    failed: boolean,
+    failureTurn: string | null,
+    legacy: string | null,
+  ): JsonObject {
+    const id = terminal?.["id"];
+    if (!failed)
+      return {
+        native_turn_id: this.exact || this.handedBack ? this.turns.latest() : (id ?? legacy),
+      };
+    if (
+      !failureTurn &&
+      terminal?.["status"] === "completed" &&
+      id &&
+      id === this.turns.failureTurn()
+    )
+      return { native_turn_id: id, native_failure_unproven: true };
+    return { native_turn_id: failureTurn };
+  }
+
+  invalidated(
+    queue: JsonObject[],
+    root: string,
+    checkAnswer: boolean,
+    cancelled: boolean,
+  ): boolean {
+    if ((this.exact || this.handedBack) && this.queuedStart(queue, root)) return true;
+    return (
+      checkAnswer &&
+      codexTeardownFailed(queue, root, cancelled, (frame) => this.acceptsBoundary(frame))
+    );
   }
 
   acceptsBoundary(notification: JsonObject): boolean {
-    return this.exact?.acceptsBoundary(notification) ?? true;
+    return (!this.exact && !this.handedBack) || this.turns.acceptsBoundary(notification);
+  }
+
+  acceptsAnswer(notification: JsonObject): boolean {
+    return (!this.exact && !this.handedBack) || this.turns.acceptsAnswer(notification);
+  }
+
+  deferSettlement(queue: JsonObject[], root: string | null, pending: JsonObject | null): boolean {
+    return (this.handedBack && !pending && queue.length > 0) || this.queuedStart(queue, root);
   }
 
   queuedStart(queue: JsonObject[], rootThreadId: string | null): boolean {
@@ -170,7 +291,7 @@ export class CodexCompactionObserver {
 
   private compactions(notification: JsonObject): HarnessEvent[] | null {
     return codexCompactionEvents(notification, this.sessionId, this.seen, (turnId) =>
-      this.ownTurn(turnId),
+      this.handedBack ? this.turns.acceptsAnswer(notification) : this.ownTurn(turnId),
     );
   }
 
