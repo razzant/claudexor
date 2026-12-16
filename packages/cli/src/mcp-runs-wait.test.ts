@@ -413,14 +413,19 @@ describe("runsWaitQuery: one bounded read of existing durable handles", () => {
         connect = resolve;
       }),
     );
-    const pending = runsWaitQuery({ targets: [{ runId: "r" }] });
+    let settled = false;
+    const pending = runsWaitQuery({ targets: [{ runId: "r" }] }).finally(() => {
+      settled = true;
+    });
     const rejected = expect(pending).rejects.toMatchObject({
       code: "run_observation_timeout",
       retryable: true,
     });
     await vi.advanceTimersByTimeAsync(4_999);
+    expect(settled).toBe(false);
     expect(fetch).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBe(true);
     await rejected;
     connect({ addr });
     await Promise.resolve();

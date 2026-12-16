@@ -6,7 +6,6 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
-  statSync,
   writeFileSync,
   type Mode,
   type OpenMode,
@@ -207,9 +206,10 @@ describe("thread export consumer", () => {
     }));
     const { receipt } = await exportThreadBundle(d.address, THREAD, d.out);
     expect(readdirSync(d.out).sort()).toEqual(["lanes", "manifest.json", "receipt.json", "runs"]);
-    expect(statSync(join(d.out, "runs/r/a.txt")).size).toBe(1);
-    // A link is a manifest record; its target is neither read nor written.
-    expect(existsSync(join(d.out, "lanes/t/l"))).toBe(false);
+    expect(readFileSync(join(d.out, run.path), "utf8")).toBe("a");
+    expect(readFileSync(join(d.out, lane.path), "utf8")).toBe("b");
+    // A link is a manifest record. Even a dangling link would have a directory entry.
+    expect(readdirSync(join(d.out, "lanes/t"))).toEqual(["b.txt"]);
     const laneEntries = [
       { itemId: lane.itemId, sha256: digest("b"), sizeBytes: 1 },
       { itemId: symlink.itemId, ...link },
@@ -249,42 +249,6 @@ describe("thread export consumer", () => {
 });
 
 describe("thread export names that collide in the destination", () => {
-  it("never replaces a payload already placed at the same name", async () => {
-    const zst = fileItem("native", "native/s/x.jsonl.zst", 1);
-    const projection: ThreadExportItem = {
-      ...fileItem("projection", "native/s/x.jsonl.zst.decoded.jsonl", 1),
-      projectionOf: zst.itemId,
-    };
-    const real = fileItem("native", "native/s/x.jsonl.zst.decoded.jsonl", 1);
-    const d = await daemon([zst, projection, real], (item) => ({
-      bytes: item === projection ? "p" : item === real ? "q" : "z",
-    }));
-    await expect(exportThreadBundle(d.address, THREAD, d.out)).rejects.toMatchObject({
-      code: "thread_export_path_collision",
-    });
-    expect(readFileSync(join(d.out, real.path), "utf8")).toBe("p");
-    expect(existsSync(join(d.out, "receipt.json"))).toBe(false);
-  });
-
-  it("keeps one copy when both names hold the same bytes", async () => {
-    const zst = fileItem("native", "native/s/x.jsonl.zst", 1);
-    const projection: ThreadExportItem = {
-      ...fileItem("projection", "native/s/x.jsonl.zst.decoded.jsonl", 1),
-      projectionOf: zst.itemId,
-    };
-    const real = fileItem("native", "native/s/x.jsonl.zst.decoded.jsonl", 1);
-    const d = await daemon([zst, projection, real], (item) => ({
-      bytes: item === zst ? "z" : "p",
-    }));
-    const { receipt } = await exportThreadBundle(d.address, THREAD, d.out);
-    expect(receipt.transferred.map((entry) => entry.path)).toEqual([
-      zst.path,
-      projection.path,
-      real.path,
-    ]);
-    expect(readFileSync(join(d.out, real.path), "utf8")).toBe("p");
-  });
-
   it("treats names a case-insensitive destination cannot tell apart as one", async () => {
     const upper = fileItem("run", "runs/r/A.txt", 1);
     const lower = fileItem("run", "runs/r/a.txt", 1);
@@ -519,6 +483,15 @@ describe("thread-retire: one operation per export until it is settled", () => {
     discovered.addr = null;
   }, 0); // synchronous restore: no deadline (#376, see vitest.setup.ts)
 
+  function retireIds(e: Awaited<ReturnType<typeof engine>>, count: number) {
+    const ids = e.posts
+      .filter((post) => post.path === `/v2/threads/${THREAD}/retire`)
+      .map((post) => post.body["operationId"] as unknown);
+    expect(ids).toHaveLength(count);
+    for (const id of ids) expect(id).toEqual(expect.stringMatching(/\S/));
+    return ids;
+  }
+
   it("names its operation on every uncertain answer and repeats that same operation", async () => {
     const e = await engine();
     const out = await e.exported();
@@ -551,7 +524,7 @@ describe("thread-retire: one operation per export until it is settled", () => {
       code: "thread_retirement_conflict",
       context: { settled: true },
     });
-    const sent = e.posts.map((post) => post.body["operationId"]);
+    const sent = retireIds(e, 6);
     expect(sent.slice(0, 5)).toEqual([op, op, op, op, op]);
     expect(sent[5]).not.toBe(op);
     for (const post of e.posts.slice(0, 5))
@@ -571,9 +544,13 @@ describe("thread-retire: one operation per export until it is settled", () => {
     const refused = await retire("--export", out);
     expect(refused.code).toBe(1);
     expect(refused.json).toMatchObject({ code: "thread_export_stale", context: { settled: true } });
-    expect((await retire("--export", out)).code).toBe(0);
-    const [first, second] = e.posts.map((post) => post.body["operationId"]);
+    const accepted = await retire("--export", out);
+    const [first, second] = retireIds(e, 2);
     expect(second).not.toBe(first);
+    expect(accepted).toMatchObject({
+      code: 0,
+      json: { operation: { operationId: second, outcome: "accepted" } },
+    });
   });
 
   it("keeps an explicit operation until it is settled, then releases it", async () => {
@@ -592,12 +569,14 @@ describe("thread-retire: one operation per export until it is settled", () => {
       context: { settled: true },
     });
     // Released: the next command is a new operation from the same verified bundle.
-    expect((await retire("--export", explicit)).code).toBe(0);
-    const sent = e.posts
-      .filter((post) => post.path.endsWith("/retire"))
-      .map((post) => post.body["operationId"]);
+    const accepted = await retire("--export", explicit);
+    const sent = retireIds(e, 3);
     expect(sent.slice(0, 2)).toEqual(["op-explicit", "op-explicit"]);
     expect(sent[2]).not.toBe("op-explicit");
+    expect(accepted).toMatchObject({
+      code: 0,
+      json: { operation: { operationId: sent[2], outcome: "accepted" } },
+    });
   });
 
   it.each([false, true])(
@@ -673,12 +652,19 @@ describe("thread-retire: one operation per export until it is settled", () => {
     await expect(exportThreadBundle(refused.address, THREAD, refused.out)).rejects.toMatchObject({
       code: "thread_export_path_collision",
     });
+    expect(readFileSync(join(refused.out, real.path), "utf8")).toBe("p");
+    expect(existsSync(join(refused.out, "receipt.json"))).toBe(false);
     const e = await engine([
       { item: zst, bytes: "z" },
       { item: projection, bytes: "p" },
       { item: real, bytes: "p" },
     ]);
-    const out = await e.exported();
+    const out = join(dirname(refused.out), "same-content");
+    const { receipt } = await exportThreadBundle(e.address, THREAD, out);
+    expect(receipt.transferred.map(({ itemId, path }) => [itemId, path])).toEqual(
+      [e.run, e.lane, zst, projection, real].map(({ itemId, path }) => [itemId, path]),
+    );
+    expect(readFileSync(join(out, real.path), "utf8")).toBe("p");
     const retired = await retire("--export", out);
     expect(retired.code).toBe(0);
     const op = e.posts[0]!.body["operationId"] as string;
@@ -773,6 +759,7 @@ describe("thread-retire: one operation per export until it is settled", () => {
     const changed = await retire("--export", out);
     expect(changed.code).toBe(1);
     expect(changed.json).toMatchObject({ code: "thread_export_bundle_changed" });
+    writeFileSync(join(out, e.lane.path), "b");
     rmSync(join(out, e.run.path));
     expect((await retire("--export", out)).json).toMatchObject({
       code: "thread_export_bundle_changed",
@@ -979,29 +966,34 @@ describe("thread-retire: what a new operation stands on is durable before it is 
     ],
   });
 
+  /** The export's own recursive create makes both new parents. */
+  const nested = async (e: Awaited<ReturnType<typeof engine>>) => {
+    const out = await e.exported("new-parent", "new-child");
+    const newChild = dirname(out);
+    const newParent = dirname(newChild);
+    return { out, newChild, newParent, existing: dirname(newParent) };
+  };
+
   it("syncs each byte it hashes, in that one read, and every directory they need", async () => {
     const e = await engine();
-    const out = await e.exported();
+    const { out, newParent, existing } = await nested(e);
     const paths = bundlePaths(out);
+    expect(fsHooks.synced).toEqual([]);
     expect(await retire("--export", out)).toMatchObject({ code: 0 });
     const synced = e.posts[0]!.synced;
     expect(synced).toEqual(
       expect.arrayContaining([
         ...paths.payloads,
         ...paths.records,
-        ...(process.platform === "win32" ? [] : paths.directories),
+        ...(process.platform === "win32"
+          ? []
+          : [...paths.directories, newParent, existing, dirname(existing)]),
         join(out, "retire-request.json"),
       ]),
     );
     // One read of each payload: the barrier adds a sync, never a second pass.
     for (const payload of paths.payloads)
       expect(fsHooks.hashed.filter((path) => path === payload)).toHaveLength(1);
-  });
-
-  it("does not sync on export: only a retirement needs the barrier", async () => {
-    const e = await engine();
-    await e.exported();
-    expect(fsHooks.synced).toEqual([]);
   });
 
   const syncable: [string, (out: string) => string][] = [
@@ -1042,29 +1034,37 @@ describe("thread-retire: what a new operation stands on is durable before it is 
     expect(e.posts).toEqual([]);
   });
 
-  it("holds an unbound operation it cannot sync for, and still joins a bound one", async () => {
-    const e = await engine();
-    const out = await e.exported();
-    e.answer("unavailable");
-    await retire("--export", out);
-    const op = e.posts[0]!.body["operationId"] as string;
-    fsHooks.failSync = (path) => path.endsWith("receipt.json");
-    const held = await retire("--export", out);
-    expect(held.code).toBe(1);
-    expect(held.json).toMatchObject({
-      code: "thread_export_bundle_unsynced",
-      details: { operationId: op },
-    });
-    expect(e.posts).toHaveLength(1);
-    expect(JSON.parse(readFileSync(join(out, "retire-request.json"), "utf8")).operationId).toBe(op);
-    // The engine bound it meanwhile: repeating evaluates nothing, so it needs no barrier.
-    e.bound.set(op, { outcome: "accepted", code: null });
-    const joined = await retire("--export", out);
-    expect(joined.code).toBe(0);
-    expect(joined.json).toMatchObject({ operation: { operationId: op, outcome: "accepted" } });
-    expect(e.posts.map((post) => post.body["operationId"])).toEqual([op, op]);
-    expect(existsSync(join(out, "retire-request.json"))).toBe(false);
-  });
+  const barriers = ["receipt"];
+  if (process.platform !== "win32") barriers.push("ancestor");
+  it.each(barriers)(
+    "holds an unbound operation at an unsynced %s and still joins a bound one",
+    async (barrier) => {
+      const e = await engine();
+      const { out, newParent } = await nested(e);
+      e.answer("unavailable");
+      await retire("--export", out);
+      const op = e.posts[0]!.body["operationId"] as string;
+      const blocked = barrier === "receipt" ? join(out, "receipt.json") : newParent;
+      fsHooks.failSync = (path) => path === blocked;
+      const held = await retire("--export", out);
+      expect(held.code).toBe(1);
+      expect(held.json).toMatchObject({
+        code: "thread_export_bundle_unsynced",
+        details: { operationId: op },
+      });
+      expect(e.posts).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(out, "retire-request.json"), "utf8")).operationId).toBe(
+        op,
+      );
+      // The engine bound it meanwhile: repeating evaluates nothing, so it needs no barrier.
+      e.bound.set(op, { outcome: "accepted", code: null });
+      const joined = await retire("--export", out);
+      expect(joined.code).toBe(0);
+      expect(joined.json).toMatchObject({ operation: { operationId: op, outcome: "accepted" } });
+      expect(e.posts.map((post) => post.body["operationId"])).toEqual([op, op]);
+      expect(existsSync(join(out, "retire-request.json"))).toBe(false);
+    },
+  );
 
   describe("the request the bundle kept", () => {
     const keptFile = (out: string) => join(out, "retire-request.json");
@@ -1191,8 +1191,10 @@ describe("thread-retire: what a new operation stands on is durable before it is 
         const out = await e.exported();
         const bytes = damaged(requestOf(out, "retire-other").trim());
         writeFileSync(keptFile(out), bytes);
-        fsHooks.failSync = (synced) => synced === keptFile(out);
+        const failSync = vi.fn((synced: string) => synced === keptFile(out));
+        fsHooks.failSync = failSync;
         const refused = await retire("--export", out);
+        expect(failSync).not.toHaveBeenCalledWith(keptFile(out));
         expect(refused.json).toMatchObject({ code });
         expect(e.posts).toEqual([]);
         expect(readFileSync(keptFile(out), "utf8")).toBe(bytes);
@@ -1232,23 +1234,6 @@ describe("thread-retire: what a new operation stands on is durable before it is 
 
   // Windows cannot open a directory to sync it, so it asks for none of these.
   describe.skipIf(process.platform === "win32")("an --out whose parents it created", () => {
-    /** The export's own recursive create makes both new parents. */
-    const nested = async (e: Awaited<ReturnType<typeof engine>>) => {
-      const out = await e.exported("new-parent", "new-child");
-      const newChild = dirname(out);
-      const newParent = dirname(newChild);
-      return { out, newChild, newParent, existing: dirname(newParent) };
-    };
-
-    it("syncs every directory holding an entry it made, and those above them", async () => {
-      const e = await engine();
-      const { out, newChild, newParent, existing } = await nested(e);
-      expect(await retire("--export", out)).toMatchObject({ code: 0 });
-      expect(e.posts[0]!.synced).toEqual(
-        expect.arrayContaining([out, newChild, newParent, existing, dirname(existing)]),
-      );
-    });
-
     it.each([
       ["the directory holding the bundle", "newChild", "EIO"],
       ["a new directory holding a new one", "newParent", "EIO"],
@@ -1273,26 +1258,6 @@ describe("thread-retire: what a new operation stands on is durable before it is 
       // Nothing was spent: once the volume can sync, the same bundle retires.
       fsHooks.failSync = null;
       expect((await retire("--export", paths.out)).code).toBe(0);
-    });
-
-    it("holds an unbound operation over a failed ancestor, and joins a bound one", async () => {
-      const e = await engine();
-      const { out, newParent } = await nested(e);
-      e.answer("unavailable");
-      await retire("--export", out);
-      const op = e.posts[0]!.body["operationId"] as string;
-      fsHooks.failSync = (path) => path === newParent;
-      const held = await retire("--export", out);
-      expect(e.posts).toHaveLength(1);
-      expect(held.json).toMatchObject({
-        code: "thread_export_bundle_unsynced",
-        details: { operationId: op },
-      });
-      e.bound.set(op, { outcome: "accepted", code: null });
-      const joined = await retire("--export", out);
-      expect(joined.code).toBe(0);
-      expect(joined.json).toMatchObject({ operation: { operationId: op, outcome: "accepted" } });
-      expect(e.posts.map((post) => post.body["operationId"])).toEqual([op, op]);
     });
 
     it("stops at the top of its volume: nothing it needs is above a mount point", async () => {

@@ -25,7 +25,7 @@ export const CAPS = {
   max_council_members: 2,
 };
 
-const deadlineOptions = (dir: string, time: Clock, io: RecordIo = fileRecordIo) => ({
+export const deadlineOptions = (dir: string, time: Clock, io: RecordIo = fileRecordIo) => ({
   dir: join(dir, "deadlines"),
   clock: time.clock,
   io,

@@ -15,6 +15,7 @@ import { createSqlDaemonRuntime } from "./sql-daemon-runtime.js";
 import { SqlSetupLifecycleSlot } from "./sql-setup-lifecycle.js";
 import { SetupLifecycleBinding } from "./setup-lifecycle-binding.js";
 import { sqlControlReadSources } from "./sql-daemon-queries.js";
+import { queuedSetupJob } from "./test-support/queued-setup-job.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -133,19 +134,26 @@ describe("SQL state through real control HTTP and SSE", () => {
     const oldQuota = f.graph.quota;
     const slot = new SqlSetupLifecycleSlot(f.root, f.graph);
     const oldSetup = slot.current();
-    const stopped = vi.fn();
-    const started = vi.fn();
-    const binding = new SetupLifecycleBinding(slot, (store) => ({
-      async start() {
-        store.validateProjection();
-        started();
-      },
-      list: () => [],
-      beginDrain: () => {},
-      shutdown: async () => {
-        stopped();
-      },
-    }));
+    const key = { key: "request", client: "fixture", request: {} };
+    oldSetup.create(queuedSetupJob("setup-old"), key);
+    const calls: string[] = [];
+    const binding = new SetupLifecycleBinding(slot, (store) => {
+      const bound = slot.generation();
+      return {
+        async start() {
+          store.validateProjection();
+          calls.push(`start-${bound}`);
+        },
+        list: (filter: { active: boolean }) => store.list(filter),
+        beginDrain: () => {
+          calls.push(`drain-${bound}`);
+        },
+        shutdown: async () => {
+          calls.push(`stop-${bound}`);
+        },
+      };
+    });
+    await binding.start();
     await binding.start();
     await binding.replaceAfter(() =>
       f.store.transaction(() => {
@@ -164,11 +172,24 @@ describe("SQL state through real control HTTP and SSE", () => {
     expect(() => oldSetup.list()).toThrow(
       expect.objectContaining({ code: "journal_recovery_required" }),
     );
-    expect(started).toHaveBeenCalledTimes(2);
-    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(["start-1", "drain-1", "stop-1", "start-2"]);
     await binding.start();
-    expect(started).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(4);
+    const current = slot.current();
+    expect(current.resolveCreate(key)).toBeNull();
+    expect(() => oldSetup.resolveCreate(key)).toThrow(/requires recovery/);
+    current.create(queuedSetupJob("setup-new"), key);
+    expect(current.resolveCreate(key)?.jobId).toBe("setup-new");
+    expect(
+      f.store
+        .prepare("SELECT pid, target_id FROM idempotency WHERE owner='setup' ORDER BY pid")
+        .all(),
+    ).toEqual([
+      { pid: 1, target_id: "setup-old" },
+      { pid: 2, target_id: "setup-new" },
+    ]);
     await binding.shutdown();
+    expect(calls.slice(4)).toEqual(["drain-2", "stop-2"]);
   });
   it("exposes store facts without turning unmeasured integrity into success", async () => {
     const f = await fixture();

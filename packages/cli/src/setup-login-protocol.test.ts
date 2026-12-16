@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -283,47 +284,17 @@ else fs.writeFileSync('observed.json', JSON.stringify({ args: process.argv.slice
     }
   });
 
-  it("runs only after a matching permit and persists hash-bound state/result from a space-containing path", async () => {
-    const { manifestPath, spec } = prepare("#!/bin/sh\nsleep 0.01\nexit 0\n");
-    const issuedAt = new Date().toISOString();
-    issuePermit(spec, issuedAt);
-
-    expect(
-      await runSetupLoginWorker(manifestPath, {
-        processGroupService: processGroups(),
-        selfPid: 4242,
-      }),
-    ).toBe(0);
-
-    expect(readRunnerState(spec.statePath)).toMatchObject({
-      version: 2,
-      jobId: spec.jobId,
-      executionId: spec.executionId,
-      stage: "running",
-      commandDigest: spec.commandDigest,
-      manifestDigest: spec.manifestDigest,
-    });
-    expect(readRunnerResult(spec.resultPath)).toMatchObject({
-      version: 2,
-      commandStarted: true,
-      permitIssuedAt: issuedAt,
-      commandDigest: spec.commandDigest,
-      manifestDigest: spec.manifestDigest,
-      exitCode: 0,
-      signal: null,
-    });
-  });
-
   it("spawns the exact absolute argv with provider credentials scrubbed", async () => {
     const script = [
       "#!/bin/sh",
-      "printf '%s' \"$1\" > argv.txt",
+      'printf \'%s\\n\' "$0" "$#" "$@" > argv.txt',
       'printf \'%s|%s|%s|%s\' "$OPENAI_API_KEY" "$ANTHROPIC_API_KEY" "$OPENAI_BASE_URL" "$CODEX_HOME" > env.txt',
       "exit 0",
       "",
     ].join("\n");
     const { jobDir, manifestPath, spec } = prepare(script);
-    issuePermit(spec);
+    const issuedAt = new Date().toISOString();
+    issuePermit(spec, issuedAt);
     const old = [
       process.env.OPENAI_API_KEY,
       process.env.ANTHROPIC_API_KEY,
@@ -339,7 +310,26 @@ else fs.writeFileSync('observed.json', JSON.stringify({ args: process.argv.slice
           selfPid: 4242,
         }),
       ).toBe(0);
-      expect(readFileSync(join(jobDir, "argv.txt"), "utf8")).toBe("login");
+      expect(readFileSync(join(jobDir, "argv.txt"), "utf8")).toBe(`${spec.binary}\n1\nlogin\n`);
+      expect(readRunnerState(spec.statePath)).toMatchObject({
+        version: 2,
+        jobId: spec.jobId,
+        executionId: spec.executionId,
+        stage: "running",
+        commandDigest: spec.commandDigest,
+        manifestDigest: spec.manifestDigest,
+      });
+      expect(readRunnerResult(spec.resultPath)).toMatchObject({
+        version: 2,
+        jobId: spec.jobId,
+        executionId: spec.executionId,
+        commandStarted: true,
+        permitIssuedAt: issuedAt,
+        commandDigest: spec.commandDigest,
+        manifestDigest: spec.manifestDigest,
+        exitCode: 0,
+        signal: null,
+      });
       expect(readFileSync(join(jobDir, "env.txt"), "utf8")).toBe("|||" + defaultNativeCodexHome());
     } finally {
       ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL"].forEach((key, index) => {
@@ -369,30 +359,45 @@ else fs.writeFileSync('observed.json', JSON.stringify({ args: process.argv.slice
     });
   });
 
-  it("never spawns vendor code without a matching durable permit", async () => {
-    let spawned = 0;
-    const expired = new Date(Date.now() - 1).toISOString();
-    const { manifestPath, spec } = prepare("#!/bin/sh\nexit 0\n", { permitDeadlineAt: expired });
-    expect(
-      await runSetupLoginWorker(manifestPath, {
-        processGroupService: processGroups(),
-        selfPid: 4242,
-        now: () => new Date(Date.parse(expired) + 1),
-        spawnProcess: (() => {
-          spawned += 1;
-          throw new Error("must not spawn");
-        }) as never,
-      }),
-    ).toBe(1);
-    expect(spawned).toBe(0);
-    expect(readRunnerResult(spec.resultPath)).toMatchObject({
-      commandStarted: false,
-      permitIssuedAt: null,
-      errorCode: "permit_timeout",
-      exitCode: null,
-      signal: null,
-    });
-  });
+  it.each(["expired", "foreign execution", "different command"] as const)(
+    "never starts without a matching durable permit (%s)",
+    async (reason) => {
+      let spawned = 0;
+      let now = Date.now();
+      const { manifestPath, spec } = prepare("#!/bin/sh\nexit 0\n", {
+        permitDeadlineAt: new Date(now + (reason === "expired" ? -1 : 50)).toISOString(),
+      });
+      if (reason !== "expired")
+        issuePermit(
+          reason === "foreign execution"
+            ? { ...spec, executionId: "foreign" }
+            : { ...spec, commandDigest: "f".repeat(64) },
+          new Date(now).toISOString(),
+        );
+      expect(
+        await runSetupLoginWorker(manifestPath, {
+          processGroupService: processGroups(),
+          selfPid: 4242,
+          now: () => new Date(now),
+          sleep: async (delay) => {
+            now += delay;
+          },
+          spawnProcess: (() => {
+            spawned += 1;
+            throw new Error("must not spawn");
+          }) as never,
+        }),
+      ).toBe(1);
+      expect(spawned).toBe(0);
+      expect(readRunnerResult(spec.resultPath)).toMatchObject({
+        commandStarted: false,
+        permitIssuedAt: null,
+        errorCode: "permit_timeout",
+        exitCode: null,
+        signal: null,
+      });
+    },
+  );
 
   it("starts a deferred runner within its sealed relative permit window", async () => {
     const legacyDeadline = new Date(Date.now() - 10_000).toISOString();
@@ -489,44 +494,63 @@ else fs.writeFileSync('observed.json', JSON.stringify({ args: process.argv.slice
   it("rejects sidecar and cwd escapes after schema validation", () => {
     const outside = join(root, "outside");
     mkdirSync(outside, { mode: 0o700 });
-    const escapedState = prepare(
-      "#!/bin/sh\nexit 0\n",
-      { statePath: join(outside, "state.json") },
-      "escape-state",
-    );
-    expect(() => readLoginManifest(escapedState.manifestPath)).toThrow(/sidecar path escapes/);
+    for (const [name, statePath] of [
+      ["outside", join(outside, "runner-state.json")],
+      ["renamed", join(root, "escape-renamed", "state.json")],
+    ] as const) {
+      const escapedState = prepare("#!/bin/sh\nexit 0\n", { statePath }, `escape-${name}`);
+      expect(() => readLoginManifest(escapedState.manifestPath)).toThrow(/sidecar path escapes/);
+    }
 
     const escapedCwd = prepare("#!/bin/sh\nexit 0\n", { cwd: outside }, "escape-cwd");
     expect(() => readLoginManifest(escapedCwd.manifestPath)).toThrow(/cwd escapes/);
   });
 
   it("rejects malformed process identities and result shapes", () => {
-    const statePath = join(root, "bad-state.json");
-    const resultPath = join(root, "bad-result.json");
-    atomicPrivateJson(statePath, {
+    const statePath = join(root, "runner-state.json");
+    const resultPath = join(root, "runner-result.json");
+    const stamp = "2026-01-01T00:00:00.000Z";
+    const shared = {
       version: 2,
       jobId: "setup-protocol",
       executionId: "execution-1",
-      processGroup: { schemaVersion: 1, pgid: 2, leader: { status: "known", pid: -1 } },
-      stage: "running",
-      observedAt: "now",
-      commandDigest: "x",
-      manifestDigest: "y",
-    });
-    atomicPrivateJson(resultPath, {
-      version: 2,
-      jobId: "setup-protocol",
-      executionId: "execution-1",
-      commandDigest: "x",
-      manifestDigest: "y",
-      permitIssuedAt: null,
+      commandDigest: "a".repeat(64),
+      manifestDigest: "b".repeat(64),
+    };
+    const processGroup = { schemaVersion: 1, pgid: 42, leader: knownLeader(42) };
+    const state = { ...shared, processGroup, stage: "running", observedAt: stamp };
+    const result = {
+      ...shared,
+      permitIssuedAt: stamp,
       commandStarted: true,
-      exitCode: -1,
+      exitCode: 0,
       signal: null,
-      finishedAt: "now",
-    });
-    expect(readRunnerState(statePath)).toBeNull();
-    expect(readRunnerResult(resultPath)).toBeNull();
+      finishedAt: stamp,
+    };
+    atomicPrivateJson(statePath, state);
+    atomicPrivateJson(resultPath, result);
+    expect(readRunnerState(statePath)).toEqual(state);
+    expect(readRunnerResult(resultPath)).toEqual(result);
+    for (const change of [
+      { processGroup: { ...processGroup, pgid: 2 } },
+      { processGroup: { ...processGroup, leader: knownLeader(-1) } },
+      { observedAt: "now" },
+      { commandDigest: "x" },
+      { manifestDigest: "y" },
+    ]) {
+      atomicPrivateJson(statePath, { ...state, ...change });
+      expect(readRunnerState(statePath)).toBeNull();
+    }
+    for (const change of [
+      { exitCode: -1 },
+      { permitIssuedAt: null },
+      { finishedAt: "now" },
+      { commandDigest: "x" },
+      { manifestDigest: "y" },
+    ]) {
+      atomicPrivateJson(resultPath, { ...result, ...change });
+      expect(readRunnerResult(resultPath)).toBeNull();
+    }
   });
 
   it("never follows manifest or runner-sidecar symlinks", () => {
@@ -607,6 +631,7 @@ describe("setup-login executable evidence — hard-link tolerance (W2)", () => {
     expect(evidence.inode).toBe(primaryEvidence.inode);
     expect(evidence.device).toBe(primaryEvidence.device);
     expect(evidence.sha256).toBe(primaryEvidence.sha256);
+    expect(evidence.sha256).toBe(createHash("sha256").update(readFileSync(primary)).digest("hex"));
   });
 
   it("resolveHarnessBinary and evidence agree on the same hard-linked binary (parity)", () => {
@@ -744,62 +769,63 @@ describe("device-auth capability probe + output tee (v3.0.3 S6)", () => {
     },
   );
 
-  it("fails OPEN when the probe produces no output (broken probe falls through to the real spawn)", async () => {
-    const { manifestPath, spec, jobDir } = prepare(
-      `#!/bin/sh\nif [ "$1" = "login" ] && [ "$2" = "--help" ]; then exit 7; fi\ntouch real-run.txt\nexit 0\n`,
-      { args: ["login", "--device-auth"] },
-      "probe-broken",
-    );
-    issuePermit(spec);
-    expect(
-      await runSetupLoginWorker(manifestPath, {
-        processGroupService: processGroups(),
-        selfPid: 4242,
-      }),
-    ).toBe(0);
-    expect(existsSync(join(jobDir, "real-run.txt"))).toBe(true);
-  });
+  it.each([0, 7])(
+    "falls through to the real command when help is empty (exit %i)",
+    async (code) => {
+      const { manifestPath, spec, jobDir } = prepare(
+        `#!/bin/sh\nif [ "$1" = "login" ] && [ "$2" = "--help" ]; then exit ${code}; fi\ntouch real-run.txt\nexit 0\n`,
+        { args: ["login", "--device-auth"] },
+        "probe-broken",
+      );
+      issuePermit(spec);
+      expect(
+        await runSetupLoginWorker(manifestPath, {
+          processGroupService: processGroups(),
+          selfPid: 4242,
+        }),
+      ).toBe(0);
+      expect(existsSync(join(jobDir, "real-run.txt"))).toBe(true);
+    },
+  );
 
-  it("persists a bounded ANSI-stripped output tail on failure only", async () => {
-    const { manifestPath, spec } = prepare(
-      `#!/bin/sh\nprintf '\\033[94mdevice code rejected\\033[0m by server\\n' >&2\nexit 3\n`,
-      { args: ["login"] },
-      "tee-tail",
-    );
-    issuePermit(spec);
-    expect(
-      await runSetupLoginWorker(manifestPath, {
-        processGroupService: processGroups(),
-        selfPid: 4242,
-      }),
-    ).toBe(1);
-    const result = readRunnerResult(spec.resultPath) as { outputTail?: string; exitCode?: number };
-    expect(result.exitCode).toBe(3);
-    expect(result.outputTail).toContain("device code rejected");
-    expect(result.outputTail).not.toContain("[94m");
-    expect((result.outputTail ?? "").length).toBeLessThanOrEqual(4000);
-  });
-
-  it("the tail keeps the final bytes intact across a split multibyte UTF-8 boundary", async () => {
-    // A script that prints a multibyte string (cyrillic) then fails: the
-    // persisted tail must decode cleanly (no U+FFFD) and stay within the cap.
-    const { manifestPath, spec } = prepare(
-      `#!/bin/sh\nprintf 'начало ЛОГ вывод конец'\nexit 4\n`,
-      { args: ["login"] },
-      "tail-multibyte",
-    );
-    issuePermit(spec);
-    expect(
-      await runSetupLoginWorker(manifestPath, {
-        processGroupService: processGroups(),
-        selfPid: 4242,
-      }),
-    ).toBe(1);
-    const tail = (readRunnerResult(spec.resultPath) as { outputTail?: string }).outputTail ?? "";
-    expect(tail).toContain("конец");
-    expect(tail).not.toContain("�");
-    expect(Buffer.byteLength(tail, "utf8")).toBeLessThanOrEqual(4096);
-  });
+  it.each([
+    [
+      "stderr",
+      3,
+      "я".repeat(2200),
+      "\\033[94mdevice code rejected\\033[0m by server\\n",
+      "device code rejected by server",
+    ],
+    ["stdout", 4, "ж".repeat(2048), "начало ЛОГ вывод конец", "начало ЛОГ вывод конец"],
+  ] as const)(
+    "keeps the clean UTF-8 diagnostic after a real %s overflow",
+    async (stream, code, padding, body, ending) => {
+      const { manifestPath, spec } = prepare(
+        `#!/bin/sh\nprintf '${padding} ${body}'${stream === "stderr" ? " >&2" : ""}\nexit ${code}\n`,
+      );
+      issuePermit(spec);
+      let bytes = 0;
+      const output = vi.spyOn(process[stream], "write").mockImplementation((chunk) => {
+        bytes += Buffer.byteLength(chunk);
+        return true;
+      });
+      try {
+        expect(
+          await runSetupLoginWorker(manifestPath, {
+            processGroupService: processGroups(),
+            selfPid: 4242,
+          }),
+        ).toBe(1);
+      } finally {
+        output.mockRestore();
+      }
+      expect(bytes).toBeGreaterThan(4096);
+      expect(readRunnerResult(spec.resultPath)).toMatchObject({
+        exitCode: code,
+        outputTail: ending,
+      });
+    },
+  );
 
   it("omits the output tail on success", async () => {
     const { manifestPath, spec } = prepare(
@@ -1002,9 +1028,14 @@ describe("D-17 device-code runner worker", () => {
     const result = readRunnerResult(spec.resultPath);
     expect(result?.commandStarted).toBe(true);
     expect(result?.exitCode).toBe(0);
-    expect(JSON.stringify(result)).not.toContain("SECR-ET99");
-    // Neither does the runner state.
-    expect(JSON.stringify(readRunnerState(spec.statePath))).not.toContain("SECR-ET99");
+    expect(readRunnerState(spec.statePath)).toMatchObject({
+      stage: "running",
+      executionId: spec.executionId,
+    });
+    for (const path of [spec.resultPath, spec.statePath]) {
+      const raw = readFileSync(path, "utf8");
+      for (const field of Object.values(disclosure)) expect(raw).not.toContain(field);
+    }
   });
 
   it.each([

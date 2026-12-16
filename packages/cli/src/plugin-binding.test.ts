@@ -69,9 +69,7 @@ if (process.argv[2] === 'mcp') {
   const server = serveClaudexorMcp({ version: ${JSON.stringify(version)}, tools: defaultClaudexorTools(async () => ({ summary: 'fixture' })), transport: { read: process.stdin, write: process.stdout } });
   process.stdin.once('close', () => void server.close());
 } else if (process.argv[2] === 'quota') {
-  const { runClaudeStatuslineCollector } = await import(${JSON.stringify(pathToFileURL(resolve("packages/cli/dist/claude-statusline.js")).href)});
-  let input = ''; for await (const chunk of process.stdin) input += chunk;
-  await runClaudeStatuslineCollector(input, process.argv[5]);
+  await import(${JSON.stringify(pathToFileURL(resolve("packages/cli/dist/cli.js")).href)});
 } else process.stdout.write(JSON.stringify(observation));
 `,
     );
@@ -175,7 +173,8 @@ if (process.argv[2] === 'mcp') {
         : spawnSync("/bin/sh", ["-c", fallback!], { encoding: "utf8" });
     expect(run.status, run.stderr).toBe(0);
     expect(JSON.parse(run.stdout)).toMatchObject({ version: "B", root, owner: "external" });
-    const input = JSON.stringify({ rate_limits: { five_hour: { used_percentage: 14 } } });
+    // Whitespace distinguishes forwarding the original input from serializing it again.
+    const input = ' { "rate_limits": { "five_hour": { "used_percentage": 14 } } }\n';
     const status =
       process.platform === "win32"
         ? spawnSync("cmd.exe", ["/d", "/s", "/c", json(settings).statusLine.command], {

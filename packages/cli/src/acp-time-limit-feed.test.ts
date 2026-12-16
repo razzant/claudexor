@@ -16,8 +16,15 @@ describe("ACP live time-limit feed", () => {
     const feed = new AcpTimeLimitFeed(addr, (event) => events.push(event));
     feed.start("run-slow");
     await new Promise<void>((resolve) => setImmediate(resolve));
-    const closing = feed.close(true);
-    await vi.advanceTimersByTimeAsync(2_001);
+    let done = false;
+    const closing = feed.close(true).then(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(done).toBe(false);
+    expect(events).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events).toHaveLength(1);
     await closing;
     expect(events).toEqual([
       {
@@ -25,28 +32,6 @@ describe("ACP live time-limit feed", () => {
         payload: { message: expect.stringContaining("updates unavailable") },
       },
     ]);
-  });
-
-  it("replays timer events, skips an unreadable row and starts only one stream", async () => {
-    const event = {
-      type: "control.applied",
-      payload: { control: { kind: "time_limit", action: "reached" }, timeLimit: { mode: "soft" } },
-    };
-    const fetch = vi
-      .fn()
-      .mockResolvedValue(
-        new Response(
-          `: connected\n\nevent: harness.event\ndata: not-json\n\nevent: control.applied\ndata: ${JSON.stringify(event)}\n\nevent: end\ndata: {}\n\n`,
-        ),
-      );
-    vi.stubGlobal("fetch", fetch);
-    const emit = vi.fn(),
-      feed = new AcpTimeLimitFeed(addr, emit);
-    feed.start("run-1");
-    feed.start("run-1");
-    await feed.close(true);
-    expect(emit).toHaveBeenCalledExactlyOnceWith(event);
-    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   // X1: `acp serve` has no other source of tool activity. The rows are the ones
@@ -83,7 +68,9 @@ describe("ACP live time-limit feed", () => {
     const emit = vi.fn(),
       feed = new AcpTimeLimitFeed(addr, emit);
     feed.start("run-1");
+    feed.start("run-1");
     await feed.close(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
     const forwarded = emit.mock.calls.map(([event]) => event);
     expect(forwarded.map((event) => event.seq ?? event.type)).toEqual([
       3,
@@ -117,20 +104,39 @@ describe("ACP live time-limit feed", () => {
     expect(emit).not.toHaveBeenCalled();
   });
 
+  const end = "event: end\ndata: {}\n\n";
+  const timer = {
+    type: "control.applied",
+    payload: { control: { kind: "time_limit", action: "reached" } },
+  };
+  // The parser adds one newline to the data field.
+  const frame = (size: number) =>
+    `event: control.applied\ndata: ${JSON.stringify(timer).padEnd(size - 1)}\n\n${end}`;
   it.each([
-    new Response("unavailable", { status: 503 }),
-    new Response("event: control.applied\ndata: not-json\n\n"),
-    new Response("event: control.applied\ndata: " + "x".repeat(32_001) + "\n\n"),
-    new Response(""),
-  ])("discloses a failed event stream without stopping the worker", async (response) => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
-    const emit = vi.fn(),
-      feed = new AcpTimeLimitFeed(addr, emit);
-    feed.start("run-1");
-    await feed.close(true);
-    expect(emit).toHaveBeenCalledExactlyOnceWith({
-      type: "surface.warning",
-      payload: { message: expect.stringContaining("updates unavailable") },
-    });
-  });
+    ["HTTP error", new Response(end, { status: 503 })],
+    ["invalid timer", new Response("event: control.applied\ndata: not-json\n\n" + end)],
+    ["oversize timer", new Response(frame(32001))],
+    ["early EOF", new Response("")],
+  ] as const)(
+    "discloses a failed event stream without stopping the worker (%s)",
+    async (label, response) => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+      const emit = vi.fn(),
+        feed = new AcpTimeLimitFeed(addr, emit);
+      feed.start("run-1");
+      await feed.close(true);
+      expect(emit).toHaveBeenCalledExactlyOnceWith({
+        type: "surface.warning",
+        payload: { message: expect.stringContaining("updates unavailable") },
+      });
+      if (label === "oversize timer") {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(frame(32000))));
+        const accepted = vi.fn();
+        const withinLimit = new AcpTimeLimitFeed(addr, accepted);
+        withinLimit.start("run-1");
+        await withinLimit.close(true);
+        expect(accepted).toHaveBeenCalledExactlyOnceWith(timer);
+      }
+    },
+  );
 });

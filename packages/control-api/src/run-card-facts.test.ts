@@ -64,9 +64,10 @@ describe("readFailure without run artifacts", () => {
       reason: "run_deadline_expired",
     });
     const legacy = { id: "job-3", state: "cancelled", error: "stopped" };
-    expect(legacyRunOutcomeFacts(legacy, null, readFailure(legacy))?.reason).not.toBe(
-      "run_deadline_expired",
-    );
+    expect(legacyRunOutcomeFacts(legacy, null, readFailure(legacy))).toMatchObject({
+      lifecycle: "cancelled",
+      reason: null,
+    });
   });
 });
 
@@ -81,20 +82,6 @@ describe("run-deadline/1 facts for this answer's reader", () => {
     errorRetryable: false,
   };
 
-  it("keeps every fact as recorded for a reader that opted in", () => {
-    const row = { outcomeFacts: legacyRunOutcomeFacts(expired, null, readFailure(expired)) };
-    expect(runFactsForReader(row, true)).toBe(row);
-    expect(row.outcomeFacts?.reason).toBe("run_deadline_expired");
-  });
-
-  it("reads a deadline stop as the engine's for an earlier reader, never Stop or maxSeconds", () => {
-    const row = { outcomeFacts: legacyRunOutcomeFacts(expired, null, readFailure(expired)) };
-    expect(runFactsForReader(row, false).outcomeFacts).toMatchObject({
-      lifecycle: "cancelled",
-      reason: "host_cancelled",
-    });
-  });
-
   it("leaves Stop, maxSeconds and ordinary outcomes as they are", () => {
     for (const facts of [
       makeOutcomeFacts("cancelled", { reason: "user_cancelled" }),
@@ -102,7 +89,9 @@ describe("run-deadline/1 facts for this answer's reader", () => {
       makeOutcomeFacts("succeeded"),
     ]) {
       const row = { outcomeFacts: facts };
-      expect(runFactsForReader(row, false)).toEqual(row);
+      const before = structuredClone(row);
+      expect(runFactsForReader(row, false)).toEqual(before);
+      expect(row).toEqual(before);
     }
   });
 
@@ -111,6 +100,13 @@ describe("run-deadline/1 facts for this answer's reader", () => {
     expect(detail.summary.outcomeFacts?.reason).toBe("run_deadline_expired");
     expect(detail.outcomeBanner).toBe("Deadline reached");
     expect(detailForReader(detail, true)).toBe(detail);
+    const row = { outcomeFacts: detail.summary.outcomeFacts };
+    expect(runFactsForReader(row, true)).toBe(row);
+    expect(runFactsForReader(row, false).outcomeFacts).toMatchObject({
+      lifecycle: "cancelled",
+      reason: "host_cancelled",
+    });
+    expect(row.outcomeFacts?.reason).toBe("run_deadline_expired");
     const earlier = detailForReader(detail, false);
     expect(releasedRunReader("ControlRunDetail")(JSON.parse(JSON.stringify(earlier)))).toBe(true);
     expect(earlier.summary).toMatchObject({
@@ -167,14 +163,17 @@ describe.each([
   const detail = { ...base, summary: { ...base.summary, failure } };
 
   it("keeps the code and refusal for a reader that opted in", () => {
+    const expected = structuredClone(failure);
     expect(detailForReader(detail, true, true, true)).toBe(detail);
+    expect(detail.summary.failure).toMatchObject({ code, requestRefusal });
     const page = { header: {}, turns: [{ id: "t", run: { mode: "ask", failure } }] };
     const history = threadHistoryForReader(page as unknown as ThreadHistoryPage, {
       routeReceipt: true,
       readsDeadline: true,
       readsFailureCodes: true,
     });
-    expect(history.turns[0]!.run?.failure).toEqual(failure);
+    expect(history.turns[0]!.run?.failure).toEqual(expected);
+    expect(failure).toEqual(expected);
   });
 
   it("answers a released reader its category, message and next actions without them", () => {

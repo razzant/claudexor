@@ -20,14 +20,10 @@ async function open(path = root()) {
   fixtures.push(f);
   return f;
 }
-async function close(f: ResourceFixture) {
-  // The fixture stays listed: teardown awaits the same close, whose outcome a second call
-  // shares, so a close that failed or settled late keeps this test's root (#376).
-  await f.close();
-}
 afterEachClosed(async () => {
   // This test's entries, taken before its closes: a later test never removes them.
   const ownedRoots = roots.splice(0);
+  // Keep reopened fixtures listed so teardown observes the same close outcome (#376).
   vi.restoreAllMocks();
   for (const f of fixtures.splice(0)) await f.close();
   return () => {
@@ -72,6 +68,10 @@ describe("keyed upload import over the upload owner", () => {
     expect(begun).toMatchObject({ storeId: f.store.storeId, state: "open", content });
     expect(f.resources.importUpload(body(f), "k1")).toEqual(begun);
     await f.resources.write(begun.uploadId, chunks(bytes));
+    expect(() => f.resources.finalize(begun.uploadId, content.sha256, "user-key")).toThrow(
+      expect.objectContaining({ code: "upload_import_owned", status: 409 }),
+    );
+    expect(effects(f)).toEqual([1, 1, 0, 0]);
     const ready = f.resources.importUpload(body(f), "k1");
     expect(ready).toMatchObject({ state: "ready", uploadId: begun.uploadId, content });
     expect(ready.resource).toMatchObject({ ...content, kind: "file", name: "brief.txt" });
@@ -88,18 +88,20 @@ describe("keyed upload import over the upload owner", () => {
       "idempotency_conflict",
     );
     const edition = { sizeBytes: 3, sha256: `sha256:${"a".repeat(64)}` };
-    let conflict: unknown;
-    try {
-      f.resources.importUpload(body(f, { content: edition }), "k1");
-    } catch (error) {
-      conflict = error;
+    for (const other of [
+      edition,
+      { ...content, sizeBytes: edition.sizeBytes },
+      { ...content, sha256: edition.sha256 },
+    ]) {
+      expect(() => f.resources.importUpload(body(f, { content: other }), "k1")).toThrow(
+        expect.objectContaining({
+          code: "upload_import_content_conflict",
+          status: 409,
+          context: { uploadId: begun.uploadId, content },
+        }),
+      );
+      expect(effects(f)).toEqual(settled);
     }
-    expect(conflict).toMatchObject({
-      code: "upload_import_content_conflict",
-      status: 409,
-      context: { uploadId: begun.uploadId, content },
-    });
-    expect(effects(f)).toEqual(settled);
     // The ordinary finalize stage cannot complete or re-key an import upload.
     expect(code(() => f.resources.finalize(begun.uploadId, content.sha256, "other"))).toBe(
       "upload_not_found",
@@ -109,16 +111,28 @@ describe("keyed upload import over the upload owner", () => {
   it("refuses another store before any lookup or effect", async () => {
     const f = await open();
     const wrong = "00000000-0000-4000-8000-000000000000";
-    expect(
-      code(() => f.resources.importUpload(body(f, { content, expectedStoreId: wrong }), "k")),
-    ).toBe("store_mismatch");
+    const prepare = vi.spyOn(f.store, "prepare");
+    function mismatch(extra: Record<string, unknown>) {
+      prepare.mockClear();
+      expect(() =>
+        f.resources.importUpload(body(f, { ...extra, expectedStoreId: wrong }), "k"),
+      ).toThrow(expect.objectContaining({ code: "store_mismatch", status: 409 }));
+      expect(prepare.mock.calls.map(([sql]) => sql).join("\n")).not.toMatch(
+        /\b(?:FROM|JOIN)\s+(?:upload|idempotency)\b/i,
+      );
+    }
+    mismatch({ content });
     expect(effects(f)).toEqual([0, 0, 0, 0]);
     const begun = f.resources.importUpload(body(f, { content }), "k");
-    expect(code(() => f.resources.importUpload(body(f, { expectedStoreId: wrong }), "k"))).toBe(
-      "store_mismatch",
-    );
+    mismatch({});
+    mismatch({ name: "other.txt" });
+    expect(effects(f)).toEqual([1, 1, 0, 0]);
     expect(f.resources.importUpload(body(f), "k")).toEqual(begun);
-    expect(() => f.resources.importUpload({ ...semantic, content }, "k")).toThrow();
+    expect(() => f.resources.importUpload({ ...semantic, content }, "k")).toThrow(
+      expect.objectContaining({
+        issues: expect.arrayContaining([expect.objectContaining({ path: ["expectedStoreId"] })]),
+      }),
+    );
   });
 
   it("returns an unverified or interrupted transfer to open, unlike an ordinary upload", async () => {
@@ -188,17 +202,6 @@ describe("keyed upload import over the upload owner", () => {
     expect(count(f, "resource")).toBe(0);
   });
 
-  it("refuses the ordinary finalize stage on an import upload and publishes only by replay", async () => {
-    const f = await open();
-    const begun = f.resources.importUpload(body(f, { content }), "k");
-    await f.resources.write(begun.uploadId, chunks(bytes));
-    expect(code(() => f.resources.finalize(begun.uploadId, content.sha256, "user-key"))).toBe(
-      "upload_import_owned",
-    );
-    expect(count(f, "resource")).toBe(0);
-    expect(f.resources.importUpload(body(f), "k").state).toBe("ready");
-  });
-
   it("survives restart after the byte receipt, after publication, and during a transfer", async () => {
     const path = root();
     const first = await open(path);
@@ -217,7 +220,7 @@ describe("keyed upload import over the upload owner", () => {
         status: { ...row.status, state: "uploading", receivedBytes: 4 },
       }),
     );
-    await close(first);
+    await first.close();
 
     const second = await open(path);
     expect(second.store.storeId).toBe(storeId);
@@ -229,7 +232,7 @@ describe("keyed upload import over the upload owner", () => {
       state: "open",
       receivedBytes: 0,
     });
-    await close(second);
+    await second.close();
     const third = await open(path);
     expect(third.resources.importUpload(body(third), "receipt")).toEqual(recovered);
     expect(count(third, "resource")).toBe(2);
@@ -246,9 +249,14 @@ describe("keyed upload import over the upload owner", () => {
     expect(() => first.resources.importUpload(body(first), "k")).toThrow(/EIO/);
     const pending = readUploadRow(first.store, begun.uploadId)!;
     expect(pending.state).toBe("finalizing");
-    await close(first);
+    await first.close();
     const second = await open(path);
-    expect((await second.obligations.completeOpen()).failed).toEqual([]);
+    expect(await second.obligations.completeOpen()).toEqual({
+      completed: [{ kind: "publish_blob", key: begun.uploadId }],
+      failed: [],
+      unhandled: [],
+    });
+    expect(readUploadRow(second.store, begun.uploadId)?.state).toBe("published");
     const ready = second.resources.importUpload(body(second), "k");
     expect(ready).toMatchObject({ state: "ready", resource: pending.finalization!.result });
     expect(count(second, "resource")).toBe(1);
@@ -267,7 +275,12 @@ describe("keyed upload import over the upload owner", () => {
     const begun = f.resources.importUpload(body(f, { content: secretContent, name: ".env" }), "s");
     await f.resources.write(begun.uploadId, chunks(secret));
     const finished = f.resources.importUpload(body(f, { name: ".env" }), "s");
-    expect(finished.state).not.toBe("cancelled");
+    expect(finished).toMatchObject({
+      state: "ready",
+      resource: { ...secretContent, name: ".env" },
+    });
+    const [attachment] = f.resources.resolve([{ resourceId: finished.resource!.resourceId }]);
+    expect(readFileSync(attachment!.path)).toEqual(secret);
     expect(count(f, "resource")).toBe(1);
   });
 });

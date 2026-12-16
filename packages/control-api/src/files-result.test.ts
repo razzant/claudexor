@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { stringify, parse } from "yaml";
 import {
   DecisionRecord,
+  type ControlRunDetail,
   makeOutcomeFacts,
   TaskContract,
   SCHEMA_VERSION,
@@ -19,23 +20,7 @@ import {
   retainedSourcesOfRun,
 } from "@claudexor/workspace";
 import { DaemonControlApiServer } from "./daemon-server.js";
-
-/** A test's stand-in for one files delivery at its boundary; null: the real one. */
-const delivery = vi.hoisted(() => ({
-  stub: null as null | ((targetRoot: string) => Promise<unknown>),
-  calls: 0,
-}));
-vi.mock("@claudexor/delivery", async (original) => {
-  const actual = await original<typeof import("@claudexor/delivery")>();
-  return {
-    ...actual,
-    verifyAndDeliverFiles: (async (...args: Parameters<typeof actual.verifyAndDeliverFiles>) => {
-      if (!delivery.stub) return actual.verifyAndDeliverFiles(...args);
-      delivery.calls++;
-      return delivery.stub(args[0]);
-    }) as typeof actual.verifyAndDeliverFiles,
-  };
-});
+import * as delivery from "@claudexor/delivery";
 import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
 
 const stops: Array<() => Promise<unknown>> = [];
@@ -200,13 +185,16 @@ async function fixture(
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-  const read = (path = "") =>
-    fetch(`http://${host}:${port}/v2/runs/run-files${path}`, {
+  const detail = async () => {
+    const res = await fetch(`http://${host}:${port}/v2/runs/run-files`, {
       headers: { Authorization: "Bearer fixture-token", "X-Claudexor-Protocol-Major": "3" },
     });
+    expect(res.status).toBe(200);
+    return (await res.json()) as ControlRunDetail;
+  };
   /** The journaled result of one command, as a replay reads it back. */
   const journaled = (key: string) => commands.get(`run.apply${key}`)?.result;
-  return { source, run, manifest, manifestSha256, output, request, read, faults, journaled };
+  return { source, run, manifest, manifestSha256, output, request, detail, faults, journaled };
 }
 
 /** The operator decision the fixture's journal answers (null: none recorded). */
@@ -247,10 +235,14 @@ describe("complete files result through the ordinary control API", () => {
       applyState: "not_applied",
       appliedPaths: ["new.txt"],
     });
+    expect(await readFile(join(f.source, "new.txt"), "utf8")).toBe("new");
     expect(await readFile(join(f.source, "document.bin"), "utf8")).toBe("baseline\n");
     expect(await (await f.request("apply", body)).json()).toEqual(receipt);
     const rest = await f.request("apply", { mode: "apply", paths: ["document.bin"] }, "second");
-    expect(await rest.json()).toMatchObject({ applied: true });
+    expect(rest.status).toBe(200);
+    expect(await rest.json()).toMatchObject({ applied: true, appliedPaths: ["document.bin"] });
+    expect(await readFile(join(f.source, "document.bin"))).toEqual(f.output);
+    expect(await readFile(join(f.source, "new.txt"), "utf8")).toBe("new");
     expect(parse(await readFile(join(f.run, "final/delivery_state.yaml"), "utf8"))).toMatchObject({
       applyState: "applied",
     });
@@ -376,21 +368,19 @@ describe("complete files result through the ordinary control API", () => {
         const check = await (await f.request("apply/check", { target: undefined })).json();
         expect(check).toMatchObject({ ok: false, refusal: { code: "space_insufficient" } });
         expect(await readFile(join(f.source, "document.bin"), "utf8")).toBe("baseline\n");
-      } finally {
-        vi.restoreAllMocks();
-      }
-    });
-
-    it("rejects accept_clean_patch out of room with the cause, not a request error", async () => {
-      const f = await fixture(true);
-      withholdRoom(verifyCopy);
-      try {
-        const res = await f.request("decision", { action: "accept_clean_patch" }, "accept-full");
-        expect(res.status).toBe(200);
-        const answer = (await res.json()) as { message?: string };
-        expect(answer).toMatchObject({ accepted: false, status: "rejected" });
-        expect(answer.message).toContain("full length");
+        const decision = await f.request(
+          "decision",
+          { action: "accept_clean_patch" },
+          "accept-full",
+        );
+        expect(decision.status).toBe(200);
+        expect(await decision.json()).toMatchObject({
+          accepted: false,
+          status: "rejected",
+          message: expect.stringContaining("full length"),
+        });
         expect(await readFile(join(f.source, "document.bin"), "utf8")).toBe("baseline\n");
+        await expect(stat(join(f.source, "new.txt"))).rejects.toMatchObject({ code: "ENOENT" });
       } finally {
         vi.restoreAllMocks();
       }
@@ -436,35 +426,10 @@ describe("complete files result through the ordinary control API", () => {
     });
 
     it("states a partial delivery's own facts beside a state it could not record, and the same key keeps them", async () => {
-      const f = await fixture();
+      const f = await fixture(true, "envelope", true);
       await mkdir(join(f.run, "final/delivery_state.yaml"));
-      // The delivery writes the tiny new.txt and stops at document.bin for want of room.
-      delivery.calls = 0;
-      delivery.stub = async (target) => {
-        await writeFile(join(target, "new.txt"), "new");
-        return {
-          mode: "apply",
-          applied: false,
-          alreadyApplied: false,
-          treeMutated: true,
-          appliedPaths: ["new.txt"],
-          refused: true,
-          detail: "file apply ran out of space",
-          finalVerify: {
-            attempted: true,
-            duration_ms: 0,
-            applied_cleanly: true,
-            gates_passed: null,
-          },
-          targetPreimageSha: "fixture-preimage",
-          refusal: {
-            code: "space_insufficient",
-            message: "no room for document.bin",
-            paths: ["document.bin"],
-            pathCount: 1,
-          },
-        };
-      };
+      const verify = vi.spyOn(delivery, "verifyAndDeliverFiles");
+      withholdRoom((dir) => dir.startsWith(f.source));
       const problem = async () => {
         const res = await f.request("apply", { mode: "apply" }, "partial-state");
         expect(res.status).toBe(500);
@@ -474,10 +439,9 @@ describe("complete files result through the ordinary control API", () => {
           context: Record<string, unknown>;
         };
       };
-      let first: Awaited<ReturnType<typeof problem>>;
       try {
-        first = await problem();
-        expect(delivery.calls).toBe(1);
+        const first = await problem();
+        expect(verify).toHaveBeenCalledOnce();
         // First, apart from the state failure: what it wrote, where and why it stopped.
         expect(first.code).toBe("delivery_state_unavailable");
         expect(first.message).toMatch(/^Files delivery: Not applied\. /);
@@ -492,9 +456,12 @@ describe("complete files result through the ordinary control API", () => {
           refusal: { code: "space_insufficient", paths: ["document.bin"], pathCount: 1 },
           appliedPaths: ["new.txt"],
         });
-        expect(first.context["detail"]).toBe("file apply ran out of space");
+        expect(first.context["detail"]).toContain(`full length of ${f.output.byteLength} bytes`);
+        expect(first.context["detail"]).toContain("0 bytes are free");
+        expect(await readFile(join(f.source, "new.txt"), "utf8")).toBe("new");
         // The journal holds the whole receipt and its coverage of this manifest.
         expect(f.journaled("partial-state")).toMatchObject({
+          detail: first.context["detail"],
           applied: false,
           refused: true,
           appliedPaths: ["new.txt"],
@@ -505,6 +472,14 @@ describe("complete files result through the ordinary control API", () => {
         const written = (await stat(join(f.source, "new.txt"))).mtimeMs;
         // While the state still cannot be recorded, the same key answers the same facts.
         expect(await problem()).toEqual(first);
+        // The delivery's detail and the refusal's own explanation are separate journal facts.
+        const saved = f.journaled("partial-state") as { refusal: { message: string } };
+        const message = saved.refusal.message;
+        saved.refusal.message = "no room for document.bin";
+        const distinct = await problem();
+        expect(distinct.context["detail"]).toBe(first.context["detail"]);
+        expect(distinct.context["refusal"]).toMatchObject({ message: "no room for document.bin" });
+        saved.refusal.message = message;
         await rm(join(f.run, "final/delivery_state.yaml"), { recursive: true });
         // Then it answers the journaled receipt and records the partial coverage.
         const replay = await f.request("apply", { mode: "apply" }, "partial-state");
@@ -528,10 +503,10 @@ describe("complete files result through the ordinary control API", () => {
         expect((await stat(join(f.source, "new.txt"))).mtimeMs).toBe(written);
         expect(await readFile(join(f.source, "document.bin"), "utf8")).toBe("baseline\n");
         expect(await audits(f.run)).toBe(1);
-        // Neither replay delivered again.
-        expect(delivery.calls).toBe(1);
+        // Replays never deliver again.
+        expect(verify).toHaveBeenCalledOnce();
       } finally {
-        delivery.stub = null;
+        vi.restoreAllMocks();
       }
     });
 
@@ -704,8 +679,7 @@ describe("one fact about a files delivery's effects", () => {
             : { manifestCoverage: { manifestSha256: f.manifestSha256, complete } }),
         }),
       );
-    const applyState = async () =>
-      /"applyState":"([a-z_]+)"/.exec(JSON.stringify(await (await f.read()).json()))?.[1];
+    const applyState = async () => (await f.detail()).summary.result.applyState;
     await saved(true);
     expect(await applyState()).toBe("applied");
     // Applied, but a change with an unknown preimage stayed in custody: not the whole result.
@@ -726,11 +700,9 @@ describe("one fact about a files delivery's effects", () => {
       decidedAt: "2026-11-28T00:00:00Z",
     };
     try {
-      const detail = (await (await f.read()).json()) as Record<string, unknown>;
-      expect(detail["operatorDecision"]).toMatchObject({ action: "accept_risk" });
+      expect((await f.detail()).operatorDecision).toMatchObject({ action: "accept_risk" });
       fixtureOperator.current = { ...fixtureOperator.current, patchSha256: "sha256:other" };
-      const other = (await (await f.read()).json()) as Record<string, unknown>;
-      expect(other["operatorDecision"] ?? null).toBeNull();
+      expect((await f.detail()).operatorDecision).toBeNull();
     } finally {
       fixtureOperator.current = null;
     }
@@ -775,9 +747,7 @@ describe("a files result blocked by its final check", () => {
       reason: "final verification ran out of space: ENOSPC",
     });
     // Room is back. The block stands: an ordinary check and Apply refuse, and say how.
-    const detail = (await (await f.read()).json()) as {
-      applyEligibility?: { requiredAction?: string | null };
-    };
+    const detail = await f.detail();
     expect(detail.applyEligibility?.requiredAction).toContain(
       "Remove the final check's cause first",
     );
@@ -795,9 +765,7 @@ describe("a files result blocked by its final check", () => {
     fixtureOperator.current = accepted(f);
     try {
       // The saved check proved nothing: with the risk accepted, a fresh one is still due.
-      const pending = (await (await f.read()).json()) as {
-        applyEligibility?: { eligible?: boolean; state?: string };
-      };
+      const pending = await f.detail();
       expect(pending.applyEligibility).toMatchObject({ eligible: true, state: "verify_pending" });
       // Accepted while the copy still cannot be made: the same typed refusal, nothing written.
       vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
@@ -826,9 +794,7 @@ describe("a files result blocked by its final check", () => {
   it("after checks that really failed: an accepted risk stays the remedy, nothing applies without it", async () => {
     const f = await fixture();
     await blocked(f, { applied_cleanly: true, gates_passed: false });
-    const detail = (await (await f.read()).json()) as {
-      applyEligibility?: { requiredAction?: string | null };
-    };
+    const detail = await f.detail();
     expect(detail.applyEligibility?.requiredAction).toContain("Accept the risk");
     expect(
       await (await f.request("apply", { mode: "apply" }, "failed-gates")).json(),

@@ -114,8 +114,9 @@ function fixture(afterTerminal: { type: string; payload: Record<string, unknown>
 }
 
 describe("live-message receipts after a run's terminal (CONTRACT A1/A23)", () => {
-  it("terminal recovery accepts a message.delivered row that landed after the terminal and keeps it", () => {
-    const fx = fixture({
+  const refusal = { message_id: "msg-2", outcome: "not_active", reason: "run_terminal" };
+  it.each([
+    {
       type: "message.delivered",
       payload: {
         message_id: "msg-1",
@@ -127,21 +128,15 @@ describe("live-message receipts after a run's terminal (CONTRACT A1/A23)", () =>
         text: "use MANGO",
         title: "Live message delivered (9 bytes)",
       },
-    });
+    },
+    { type: "message.accepted", payload: refusal },
+    { type: "message.refused", payload: refusal },
+  ])("terminal recovery preserves a late $type receipt", (row) => {
+    const fx = fixture(row);
     expect(fx.reopen()).toMatchObject({ state: "failed" });
     const lines = readFileSync(fx.eventsPath, "utf8").trim().split("\n");
     expect(lines).toHaveLength(3);
     expect(JSON.parse(lines[2] as string)).toEqual(fx.late);
-  });
-
-  it("terminal recovery accepts message.accepted and message.refused after the terminal too", () => {
-    for (const type of ["message.accepted", "message.refused"]) {
-      const fx = fixture({
-        type,
-        payload: { message_id: "msg-2", outcome: "not_active", reason: "run_terminal" },
-      });
-      expect(fx.reopen()).toMatchObject({ state: "failed" });
-    }
   });
 
   it("still refuses a non-audit row after the terminal (the allowlist is exact)", () => {

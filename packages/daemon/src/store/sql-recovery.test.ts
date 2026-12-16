@@ -13,7 +13,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ControlJournalInspection,
@@ -375,15 +375,21 @@ describe("SQL logical partition recovery", () => {
 
   it("retains committed custody when a parent's rebind notification fails", () => {
     damaged();
-    const api = recovery("global", {
-      onQuarantined: () => {
-        throw new Error("rebind fault");
-      },
+    const onQuarantined = vi.fn((_receipt: ControlJournalQuarantineReceipt) => {
+      throw new Error("rebind fault");
     });
+    const api = recovery("global", { onQuarantined });
     const input = request(api);
     expect(() => api.quarantineAndStartFresh(input)).toThrow(/rebind fault/);
-    const receipt = recovery().quarantineAndStartFresh(input);
+    const [receipt] = onQuarantined.mock.calls[0]!;
     expect(globalGeneration(store)!.epoch).toBe(receipt.newEpoch);
+    expect(api.events().events[0]).toMatchObject({
+      type: "journal.partition_quarantined",
+      payload: receipt,
+    });
+    expect(api.quarantineAndStartFresh(input)).toEqual(receipt);
+    expect(onQuarantined).toHaveBeenCalledOnce();
+    expect(recovery().quarantineAndStartFresh(input)).toEqual(receipt);
     expect(store.prepare("SELECT count(*) AS n FROM partition").get()).toEqual({ n: 2 });
     expect(existsSync(join(root, "daemon/recovery-operations"))).toBe(false);
   });
@@ -397,15 +403,27 @@ describe("SQL recovery export", () => {
     };
     const before = readFileSync(blobs.filePath(required.sha256));
     const open = promises.open;
-    vi.spyOn(promises, "open").mockImplementationOnce(async (...args) => {
+    const exportsRoot = join(root, "daemon", "recovery-exports");
+    const failSync = vi.fn(async () => {
+      throw new Error("body sync failed");
+    });
+    const fault = vi.spyOn(promises, "open").mockImplementation(async (...args) => {
       const fd = await open(...args);
-      vi.spyOn(fd, "sync").mockRejectedValueOnce(new Error("body sync failed"));
+      const path = String(args[0]);
+      const bundle = dirname(dirname(path));
+      if (dirname(bundle) === exportsRoot && path === join(bundle, "blobs", required.sha256))
+        vi.spyOn(fd, "sync").mockImplementationOnce(failSync);
       return fd;
     });
-    await expect(recovery().exportRecovery()).rejects.toMatchObject({
-      code: "recovery_export_incomplete",
-      message: expect.stringContaining("body sync failed"),
-    });
+    try {
+      await expect(recovery().exportRecovery()).rejects.toMatchObject({
+        code: "recovery_export_incomplete",
+        message: expect.stringContaining("body sync failed"),
+      });
+      expect(failSync).toHaveBeenCalledOnce();
+    } finally {
+      fault.mockRestore();
+    }
     expect(readdirSync(join(root, "daemon/recovery-exports"))).toEqual([]);
     expect(readFileSync(blobs.filePath(required.sha256))).toEqual(before);
     const receipt = await recovery().exportRecovery();
@@ -498,7 +516,7 @@ describe("SQL recovery export", () => {
     }
   });
 
-  it.each(["missing", "changed"] as const)(
+  it.each(["missing", "shortened", "modified at the same size"] as const)(
     "refuses an incomplete snapshot when a required body is %s before copy",
     async (failure) => {
       ledger().append("large.evidence", { text: "x".repeat(80_000) });
@@ -508,12 +526,21 @@ describe("SQL recovery export", () => {
       const originalExport = maintenance.exportTo.bind(maintenance);
       vi.spyOn(maintenance, "exportTo").mockImplementation(async (target) => {
         const report = await originalExport(target);
-        if (failure === "missing") rmSync(blobs.filePath(required.sha256));
-        else writeFileSync(blobs.filePath(required.sha256), "changed body");
+        const path = blobs.filePath(required.sha256);
+        if (failure === "missing") rmSync(path);
+        else if (failure === "shortened") writeFileSync(path, "changed body");
+        else {
+          const bytes = readFileSync(path);
+          bytes[0] ^= 1;
+          writeFileSync(path, bytes);
+        }
         return report;
       });
       await expect(recovery().exportRecovery()).rejects.toMatchObject({
         code: "recovery_export_incomplete",
+        message: expect.stringContaining(
+          failure === "missing" ? "ENOENT" : `SQL body ${required.sha256} does not match`,
+        ),
       });
       expect(readdirSync(join(root, "daemon/recovery-exports"))).toEqual([]);
     },

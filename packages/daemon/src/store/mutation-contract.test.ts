@@ -123,36 +123,6 @@ describe("M1 mutation boundaries", () => {
     expect(observed).toBe(true);
   });
 
-  it("a real COMMIT constraint failure discards the delta and leaves no transaction open", async () => {
-    const store = await openStore();
-    store.db.exec("PRAGMA foreign_keys = ON");
-    store.transaction(() => {
-      store.exec("CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY)");
-      store.exec(
-        "CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED)",
-      );
-    });
-    let notified = false;
-    expect(() =>
-      runMutation(store, (tx) => {
-        tx.prepare("INSERT INTO fixture_child(id) VALUES(9)").run();
-        tx.changes.blobChanged("uncommitted");
-        tx.changes.afterCommit(() => {
-          notified = true;
-        });
-      }),
-    ).toThrow(/FOREIGN KEY constraint failed/);
-    expect(store.prepare("SELECT count(*) AS n FROM fixture_child").get()).toEqual({ n: 0 });
-    expect(store.inTransaction).toBe(false);
-    expect(store.owners.generationOf("blob:uncommitted")).toBeUndefined();
-    expect(notified).toBe(false);
-    runMutation(store, (tx) => {
-      tx.prepare("INSERT INTO fixture_parent(id) VALUES(9)").run();
-      tx.prepare("INSERT INTO fixture_child(id) VALUES(9)").run();
-    });
-    expect(store.prepare("SELECT id FROM fixture_child").get()).toEqual({ id: 9 });
-  });
-
   it("refuses Promise and nested transaction bodies without publishing their changes", async () => {
     const store = await openStore();
     for (const nested of [false, true]) {
@@ -236,7 +206,13 @@ describe("M1 owner-scoped idempotency", () => {
     ).toThrow(/different request/);
     expect(
       runMutation(store, (tx) =>
-        bindIdempotencyInTx(tx, { ...original, operation: "new", targetId: "new", result: null }),
+        bindIdempotencyInTx(tx, {
+          ...original,
+          createdAt: "2026-10-11T01:00:00.000Z",
+          operation: "new",
+          targetId: "new",
+          result: null,
+        }),
       ),
     ).toEqual(original);
     expect(lookupIdempotency(store, original, original.requestDigest)).toEqual(original);

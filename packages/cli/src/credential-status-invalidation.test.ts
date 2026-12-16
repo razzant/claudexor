@@ -16,7 +16,7 @@ import type { CredentialProfile } from "@claudexor/schema";
 import { CLAUDE_INIT_REQUEST_ID } from "../../harness-claude/src/interactive.js";
 import {
   bustCredentialStatusCaches,
-  bustGlobalCredentialStatusCaches,
+  setupLoginObserver,
   bustLoginCredentialState,
 } from "./credential-status-invalidation.js";
 import { observedUpdate } from "./setup-credential-window.js";
@@ -98,17 +98,10 @@ const readiness = { invalidate() {} };
 describe("a credential change the daemon observes voids the cached Claude picker (#572)", () => {
   beforeAll(() => mkdirSync(work.isolation_locator as string, { recursive: true }));
 
+  const login = setupLoginObserver({ quota: failingQuota(), accounts }, readiness, () => {});
   it.each([
-    [
-      "a setup-job login window opening or closing, a re-login into the same profile included",
-      work,
-      () => bustLoginCredentialState(failingQuota, accounts, readiness, "claude"),
-    ],
-    [
-      "a daemon-observed login lifecycle",
-      work,
-      () => bustGlobalCredentialStatusCaches(failingQuota, accounts),
-    ],
+    ["a re-login into the same profile", work, () => login("claude", work.profile_id, true)],
+    ["a login into the default store", work, () => login("claude", null, true)],
     [
       "the profile's removal before its id is reused",
       work,

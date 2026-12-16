@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ControlThreadTurnRequest,
@@ -68,22 +68,28 @@ describe("delegated thread turns record their effective execution before accepta
     ["agent", "live"],
     ["ask", "envelope"],
     ["plan", "envelope"],
+    [undefined, "live"],
   ] as const)(
-    "%s turn carries the bound root under delegated authority",
+    "%s turn carries the bound root, even when a missing copy is deferred to the job",
     async (mode, isolation) => {
       const project = tempDir();
-      const copy = tempDir();
-      const { ctx, enqueue } = turnCtx(delegatedThread(project, copy));
+      const copy = mode ? tempDir() : join(tempDir(), "not-yet-there");
+      const body = mode ? { prompt: "round 1", mode } : { prompt: "round 2" };
+      const { ctx, enqueue, createThreadTurn, setTurnEnqueueError } = turnCtx(
+        delegatedThread(project, copy),
+      );
       await handleThreadTurnCreate(
         ctx,
         {} as ServerResponse,
         "th-del",
-        ControlThreadTurnRequest.parse({ prompt: "round 1", mode }),
-        "key-1",
+        ControlThreadTurnRequest.parse(structuredClone(body)),
+        mode ? "key-1" : "key-2",
       );
+      expect(createThreadTurn).toHaveBeenCalledOnce();
+      expect(setTurnEnqueueError).not.toHaveBeenCalled();
       expect(enqueue).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
-          mode,
+          mode: mode ?? "agent",
           threadId: "th-del",
           turnId: "turn-1",
           scope: expect.objectContaining({ kind: "project", root: project }),
@@ -93,29 +99,12 @@ describe("delegated thread turns record their effective execution before accepta
         expect.objectContaining({
           idempotencyRequest: {
             threadId: "th-del",
-            body: expect.not.objectContaining({ execution: expect.anything() }),
+            body,
           },
         }),
       );
     },
   );
-
-  it("defers root availability to the durable job: a missing copy still yields a durable turn", async () => {
-    const project = tempDir();
-    const { ctx, enqueue, createThreadTurn, setTurnEnqueueError } = turnCtx(
-      delegatedThread(project, join(tempDir(), "not-yet-there")),
-    );
-    await handleThreadTurnCreate(
-      ctx,
-      {} as ServerResponse,
-      "th-del",
-      ControlThreadTurnRequest.parse({ prompt: "round 2" }),
-      "key-2",
-    );
-    expect(createThreadTurn).toHaveBeenCalledOnce();
-    expect(enqueue).toHaveBeenCalledOnce();
-    expect(setTurnEnqueueError).not.toHaveBeenCalled();
-  });
 
   it("refuses a per-turn envelope that contradicts the live binding", async () => {
     const { ctx, enqueue, json } = turnCtx(delegatedThread(tempDir(), tempDir()));
@@ -134,27 +123,56 @@ describe("delegated thread turns record their effective execution before accepta
     );
   });
 
-  it("leaves ordinary thread turns undelegated and rootless", async () => {
-    const project = tempDir();
-    const thread = Thread.parse({
-      schema_version: SCHEMA_VERSION,
-      id: "th-ord",
-      created_at: "2026-10-08T00:00:00Z",
-      updated_at: "2026-10-08T00:00:00Z",
-      repo: { root: project, base_ref: "HEAD" },
-    });
-    const { ctx, enqueue } = turnCtx(thread);
-    await handleThreadTurnCreate(
-      ctx,
-      {} as ServerResponse,
-      "th-ord",
-      ControlThreadTurnRequest.parse({ prompt: "x" }),
-      "key-4",
-    );
-    const params = enqueue.mock.calls[0]?.[0] as ControlRunStartRequest;
-    expect(params.execution.delegated).toBe(false);
-    expect(params.execution.workspaceRoot).toBeUndefined();
-  });
+  it.each([
+    [undefined, undefined, "agent"],
+    ["ask", undefined, "ask"],
+    ["plan", undefined, "plan"],
+    ["agent", undefined, "agent"],
+    ["agent", "ask", "ask"],
+    ["ask", "plan", "plan"],
+    ["plan", "agent", "agent"],
+  ] as const)(
+    "runs an ordinary thread with stored %s and turn override %s as %s",
+    async (stored, override, expected) => {
+      const project = tempDir();
+      const thread = Thread.parse({
+        schema_version: SCHEMA_VERSION,
+        id: "th-ord",
+        created_at: "2026-10-08T00:00:00Z",
+        updated_at: "2026-10-08T00:00:00Z",
+        repo: { root: project, base_ref: "HEAD" },
+        ...(stored ? { mode: stored } : {}),
+      });
+      const { ctx, enqueue, json } = turnCtx(thread);
+      const body = ControlThreadTurnRequest.parse({
+        prompt: stored ? "Continue" : "x",
+        ...(override ? { mode: override } : {}),
+      });
+      const key = stored ? "mode-key" : "key-4";
+      await handleThreadTurnCreate(ctx, {} as ServerResponse, thread.id, body, key);
+      expect(enqueue).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          mode: expected,
+          threadId: thread.id,
+          turnId: "turn-1",
+          execution: expect.objectContaining({
+            delegated: false,
+            isolation: expected === "agent" ? "live" : "envelope",
+          }),
+        }),
+        expect.objectContaining({ idempotencyKey: key }),
+      );
+      expect(
+        (enqueue.mock.calls[0]![0] as ControlRunStartRequest).execution.workspaceRoot,
+      ).toBeUndefined();
+      expect(json).toHaveBeenCalledWith(
+        expect.anything(),
+        202,
+        expect.objectContaining({ turnId: "turn-1" }),
+      );
+      expect(thread.mode).toBe(stored ?? "agent");
+    },
+  );
 });
 
 describe("per-turn auxiliary writable roots on a delegated thread", () => {
@@ -286,49 +304,47 @@ function createCtx(services: ThreadCreateRouteCtx["services"], body: unknown) {
 
 describe("POST /v2/threads delegated creation", () => {
   it.each([
-    [{ workspace: "delegated" }, "required"],
-    [{ workspaceRoot: "/x" }, "only with workspace='delegated'"],
-  ])("refuses the incoherent shape %o", async (extra, message) => {
+    ["required", () => ({ scope: { kind: "project", root: tempDir() }, workspace: "delegated" })],
+    [
+      "only with workspace='delegated'",
+      () => ({ scope: { kind: "project", root: tempDir() }, workspaceRoot: "/x" }),
+    ],
+    ["requires a project scope", () => ({ workspace: "delegated", workspaceRoot: tempDir() })],
+    [
+      "must be absolute",
+      () => ({
+        scope: { kind: "project", root: tempDir() },
+        workspace: "delegated",
+        workspaceRoot: "rel",
+      }),
+    ],
+    [
+      "does not exist",
+      () => ({
+        scope: { kind: "project", root: tempDir() },
+        workspace: "delegated",
+        workspaceRoot: join(tempDir(), "missing"),
+      }),
+    ],
+  ] as const)("refuses an invalid thread workspace (%s)", async (message, request) => {
     const createThread = vi.fn();
-    const { ctx, req, requestError } = createCtx(
-      { createThread },
-      { scope: { kind: "project", root: tempDir() }, ...extra },
-    );
+    const { ctx, req, requestError } = createCtx({ createThread }, request());
     await handleThreadCreate(ctx, req, {} as ServerResponse);
     expect(createThread).not.toHaveBeenCalled();
     expect(requestError).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
         code: "thread_workspace_invalid",
+        status: 400,
         message: expect.stringContaining(message),
       }),
     );
   });
 
-  it("refuses a no-project delegated thread and a missing or relative root", async () => {
-    for (const body of [
-      { workspace: "delegated", workspaceRoot: tempDir() },
-      { scope: { kind: "project", root: tempDir() }, workspace: "delegated", workspaceRoot: "rel" },
-      {
-        scope: { kind: "project", root: tempDir() },
-        workspace: "delegated",
-        workspaceRoot: join(tempDir(), "missing"),
-      },
-    ]) {
-      const createThread = vi.fn();
-      const { ctx, req, requestError } = createCtx({ createThread }, body);
-      await handleThreadCreate(ctx, req, {} as ServerResponse);
-      expect(createThread).not.toHaveBeenCalled();
-      expect(requestError).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ code: "thread_workspace_invalid", status: 400 }),
-      );
-    }
-  });
-
   it("creates with the exact spelling and returns the accepted thread on replay before path checks", async () => {
     const project = tempDir();
-    const copy = tempDir();
+    const directory = tempDir();
+    const copy = directory + sep + ".";
     const body = {
       scope: { kind: "project", root: project },
       workspace: "delegated",
@@ -349,7 +365,7 @@ describe("POST /v2/threads delegated creation", () => {
     );
     // Both paths disappear; the exact replay still recovers the original
     // thread (no filesystem admission runs before the durable lookup).
-    rmSync(copy, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true });
     rmSync(project, { recursive: true, force: true });
     const createAgain = vi.fn();
     const findThreadCreation = vi.fn(async () => stored);
@@ -358,7 +374,10 @@ describe("POST /v2/threads delegated creation", () => {
     expect(findThreadCreation).toHaveBeenCalledWith(
       expect.objectContaining({
         repoRoot: project,
-        idempotency: expect.objectContaining({ key: "seat-thread" }),
+        idempotency: expect.objectContaining({
+          key: "seat-thread",
+          request: expect.objectContaining({ workspaceRoot: copy }),
+        }),
       }),
     );
     expect(createAgain).not.toHaveBeenCalled();

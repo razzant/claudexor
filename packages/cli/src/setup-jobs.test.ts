@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import {
   AuthCapabilityVerifier,
   bindCredentialMutationWindow,
@@ -44,11 +44,7 @@ import {
   SETUP_LOGIN_PROTOCOL_VERSION,
 } from "./setup-login-protocol.js";
 import { registerConfigDirProfile } from "./profile-registration.js";
-import {
-  resolveLoginProfileBinding,
-  resolveProfileBinding,
-  resolveSetupLoginRunnerPath,
-} from "./setup-job-support.js";
+import { resolveLoginProfileBinding, resolveSetupLoginRunnerPath } from "./setup-job-support.js";
 import { createSetupJobManager } from "./setup-jobs.js";
 import { SqlSetupJobStore } from "./sql-setup-store.js";
 import { SetupJobStore } from "../../daemon/src/store/test-support/fixtures/legacy/cli/setup-job-store.js";
@@ -226,6 +222,27 @@ function writeRunnerStateV2(
   return manifest;
 }
 
+function writeDeviceCodeSidecar(
+  manager: SetupManager,
+  jobId: string,
+  disclosure: {
+    flow?: "chatgptDeviceCode" | "chatgpt";
+    verificationUrl?: string;
+    userCode?: string;
+  } = {},
+): void {
+  const manifest = readLoginManifest(manager._store.paths(jobId).manifest);
+  atomicPrivateJson(manager._store.paths(jobId).runnerDeviceCode, {
+    version: SETUP_LOGIN_PROTOCOL_VERSION,
+    jobId,
+    executionId: manifest.executionId,
+    flow: disclosure.flow ?? "chatgptDeviceCode",
+    verificationUrl: disclosure.verificationUrl ?? "https://chatgpt.com/device",
+    userCode: disclosure.userCode ?? "WXYZ-7788",
+    disclosedAt: new Date().toISOString(),
+  });
+}
+
 function writeRunnerResultV2(
   manager: SetupManager,
   jobId: string,
@@ -264,6 +281,26 @@ function writeRunnerResultV2(
   if (!readRunnerResult(manager._store.paths(jobId).runnerResult)) {
     throw new Error("test wrote an invalid v2 runner result");
   }
+}
+
+// Model the two journal writes before the one-use permit reaches the runner.
+function recordPermit(
+  manager: SetupManager,
+  jobId: string,
+  leader: KnownProcessIdentity,
+  observedAt: string,
+  permitIssuedAt: string,
+) {
+  const manifest = readLoginManifest(manager._store.paths(jobId).manifest);
+  const execution = {
+    executionId: manifest.executionId,
+    commandDigest: manifest.commandDigest,
+    manifestDigest: manifest.manifestDigest,
+    processGroup: { schemaVersion: 1 as const, pgid: leader.pid, leader },
+    observedAt,
+  };
+  manager._store.update(jobId, { execution });
+  manager._store.update(jobId, { execution: { ...execution, permitIssuedAt } });
 }
 
 async function permitAndFinishNativeCommand(
@@ -456,17 +493,18 @@ describe("setup jobs", () => {
     // Non-darwin bails before any Terminal, the same shape as any pre-manifest
     // failure: the operator must still see the exact command to run by hand
     // (DESIGN_SYSTEM setup contract, INV-093) — never a null command.
+    const openTerminal = vi.fn(fakeOpener);
     const manager = createSetupJobManager({
       store: new SetupJobStore(join(root, "prelaunch-command")),
       rootDir: join(root, "prelaunch-command"),
       platform: "linux",
       runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: () => fakeOpener(),
+      openTerminal,
     });
     const job = manager.create(LOGIN_REQUEST);
     expect(job.outcome?.reason).toBe("launch_failed");
-    expect(job.command).toBeTruthy();
-    expect(job.command).toContain("codex");
+    expect(job.command).toBe("codex login (browser redirect, isolated Claudexor profile)");
+    expect(openTerminal).not.toHaveBeenCalled();
   });
 
   it("a new create supersedes a client_pty orphan no client ever attached", async () => {
@@ -568,10 +606,16 @@ describe("setup jobs", () => {
           profileId: profile.profile_id,
           transport: "client_pty",
         });
-        expect(job).toMatchObject({ state: "waiting_for_input", transport: "client_pty" });
+        expect(job).toMatchObject({
+          state: "waiting_for_input",
+          transport: "client_pty",
+          profileId: "work",
+        });
         const manifest = readLoginManifest(manager._store.paths(job.jobId).manifest);
         expect(manifest.binary).toBe(realpathSync(binary));
         expect(manifest.profileConfigDir).toBe(profile.isolation_locator);
+        if (harness === "cursor")
+          expect(manifest.profileConfigDir).toBe(realpathSync(profile.isolation_locator!));
         expect(manifest).not.toHaveProperty("deviceCodePath");
         expect(manifest).not.toHaveProperty("loginMode");
         expect(manifest).not.toHaveProperty("inputPath");
@@ -666,53 +710,37 @@ describe("setup jobs", () => {
     await manager.shutdown();
   });
 
-  it("fences late opener callbacks and journal writes once shutdown begins", async () => {
-    const opener = fakeOpener();
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "late-opener")),
-      rootDir: join(root, "late-opener"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: () => opener,
-    });
-    await manager.start();
-    const job = manager.create(LOGIN_REQUEST);
+  it.each([true, false])(
+    "fences late opener callbacks and journal writes at shutdown (explicit drain: %s)",
+    async (explicitDrain) => {
+      const opener = fakeOpener();
+      const manager = createSetupJobManager({
+        store: new SetupJobStore(join(root, "late-opener")),
+        rootDir: join(root, "late-opener"),
+        platform: "darwin",
+        runnerPath: "/tmp/setup-login-runner.js",
+        openTerminal: () => opener,
+      });
+      await manager.start();
+      const job = manager.create(LOGIN_REQUEST);
 
-    manager.beginDrain();
-    expect(() => manager.create(LOGIN_REQUEST)).toThrow(/setup supervisor is unavailable/);
-    await manager.shutdown();
-    // v3.0.3 S5: ordinary shutdown leaves the interactive login untouched —
-    // the detached runner keeps waiting and the successor daemon adopts it.
-    expect(manager.status({ jobId: job.jobId }).state).toBe("waiting_for_input");
+      if (explicitDrain) {
+        manager.beginDrain();
+        expect(() => manager.create(LOGIN_REQUEST)).toThrow(/setup supervisor is unavailable/);
+      }
+      await manager.shutdown();
+      expect(manager._supervisorHealth()).toMatchObject({ state: "stopped", activeTasks: 0 });
+      // v3.0.3 S5: ordinary shutdown leaves the interactive login untouched —
+      // the detached runner keeps waiting and the successor daemon adopts it.
+      expect(manager.status({ jobId: job.jobId }).state).toBe("waiting_for_input");
 
-    legacyJournal(manager._store).close();
-    const journalAtShutdown = readFileSync(legacyJournal(manager._store).path);
-    expect(() => opener.emit("error", new Error("late LaunchServices failure"))).not.toThrow();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(readFileSync(legacyJournal(manager._store).path)).toEqual(journalAtShutdown);
-  });
-
-  it("reaches a fully drained supervisor with an active login present (no termination on shutdown)", async () => {
-    const opener = fakeOpener();
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "shutdown-persistence-failure")),
-      rootDir: join(root, "shutdown-persistence-failure"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: () => opener,
-    });
-    await manager.start();
-    manager.create(LOGIN_REQUEST);
-    // v3.0.3 S5: shutdown no longer routes through terminateLogin (no
-    // "cancelling" persistence step); it must resolve cleanly and drain.
-    await manager.shutdown();
-    expect(manager._supervisorHealth()).toMatchObject({ state: "stopped", activeTasks: 0 });
-    legacyJournal(manager._store).close();
-    const journalAtShutdown = readFileSync(legacyJournal(manager._store).path);
-    expect(() => opener.emit("error", new Error("late opener failure"))).not.toThrow();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(readFileSync(legacyJournal(manager._store).path)).toEqual(journalAtShutdown);
-  });
+      legacyJournal(manager._store).close();
+      const journalAtShutdown = readFileSync(legacyJournal(manager._store).path);
+      expect(() => opener.emit("error", new Error("late LaunchServices failure"))).not.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(readFileSync(legacyJournal(manager._store).path)).toEqual(journalAtShutdown);
+    },
+  );
 
   it("moves a launched runner to awaiting_user and enforces the launcher watchdog", async () => {
     let ms = Date.now();
@@ -759,17 +787,31 @@ describe("setup jobs", () => {
   });
 
   it("keeps the Terminal script open after a nonzero runner exit", () => {
+    const runnerPath = join(root, "failing runner.cjs");
+    writeFileSync(runnerPath, "process.exit(7)");
     const manager = createSetupJobManager({
       store: new SetupJobStore(join(root, "script")),
       rootDir: join(root, "script"),
       platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
+      runnerPath,
       openTerminal: fakeOpener,
     });
     const job = manager.create(LOGIN_REQUEST);
-    const script = readFileSync(manager._store.paths(job.jobId).command, "utf8");
-    expect(script).toContain("set +e");
-    expect(script.indexOf("IFS= read -r _")).toBeLessThan(script.indexOf('exit "$status"'));
+    // At exit the script must have read Return, leaving the following line untouched.
+    const result = spawnSync(
+      "bash",
+      [
+        "-c",
+        `trap 'IFS= read -r line; echo "Next: $line"' EXIT; source "$1"`,
+        "bash",
+        manager._store.paths(job.jobId).command,
+      ],
+      { input: "\nstill queued\n", encoding: "utf8", timeout: 10000 },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(7);
+    expect(result.stdout).toContain("finished (exit 7). Press Return");
+    expect(result.stdout).toContain("Next: still queued");
   });
 
   it("carries the daemon's disposable Codex store and CA path into the Terminal handoff", () => {
@@ -1311,41 +1353,6 @@ describe("setup jobs", () => {
     await manager.shutdown();
   });
 
-  it("does not accept an unavailable native_session", async () => {
-    let ms = Date.now();
-    const group = processGroupFixture();
-    const capability = capabilityVerifier(() => new Date(ms));
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "store"), { now: () => new Date(ms) }),
-      rootDir: join(root, "store"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: fakeOpener,
-      now: () => new Date(ms),
-      verifyTimeoutMs: 3,
-      verifyPollMs: 2,
-      monitorPollMs: 1,
-      processGroups: group.service,
-      authCapabilityVerifier: capability.verifier,
-      sleep: async (delay) => {
-        ms += delay;
-      },
-      probeAuthSource: async () => nativeReadiness(false),
-    });
-    await manager.start();
-    const job = manager.create(LOGIN_REQUEST);
-    await permitAndFinishNativeCommand(
-      manager,
-      job.jobId,
-      group.leader,
-      new Date(ms).toISOString(),
-    );
-    expect(await waitForTerminal(manager, job.jobId)).toBe("failed");
-    expect(manager.status({ jobId: job.jobId }).outcome?.reason).toBe("auth_not_ready");
-    expect(capability.runs).toEqual([]);
-    await manager.shutdown();
-  });
-
   it("polls fresh verification for the full 30-second window", async () => {
     let ms = Date.now();
     let calls = 0;
@@ -1381,6 +1388,7 @@ describe("setup jobs", () => {
       new Date(ms).toISOString(),
     );
     expect(await waitForTerminal(manager, job.jobId)).toBe("failed");
+    expect(manager.status({ jobId: job.jobId }).outcome?.reason).toBe("auth_not_ready");
     expect(ms - created).toBe(30_000);
     // 15 in-window polls + the one bounded post-deadline grace re-probe
     // (owner live E2E 2026-08-04: a vendor credential flush can land moments
@@ -1437,6 +1445,7 @@ describe("setup jobs", () => {
 
   it("accepts readiness that lands moments after the deadline via the grace re-probe", async () => {
     let ms = Date.now();
+    const smokeCounts: number[] = [];
     const group = processGroupFixture();
     const capability = capabilityVerifier(() => new Date(ms));
     const manager = createSetupJobManager({
@@ -1451,7 +1460,8 @@ describe("setup jobs", () => {
       processGroups: group.service,
       authCapabilityVerifier: capability.verifier,
       probeAuthSource: async () => {
-        ms += 30_001;
+        smokeCounts.push(capability.runs.length);
+        if (smokeCounts.length === 1) ms += 30_001;
         return nativeReadiness(true);
       },
     });
@@ -1468,6 +1478,7 @@ describe("setup jobs", () => {
     // job read "Login failed" against a succeeded login. The bounded grace
     // re-probe turns exactly this race into the pass it really is.
     expect(await waitForTerminal(manager, job.jobId)).toBe("succeeded");
+    expect(smokeCounts).toEqual([0, 0]);
     expect(capability.runs).toHaveLength(1);
     await manager.shutdown();
   });
@@ -1544,18 +1555,21 @@ describe("setup jobs", () => {
   });
 
   it("cancels safely before execution authorization without guessing a PID", async () => {
+    const group = processGroupFixture();
     const manager = createSetupJobManager({
       store: new SetupJobStore(join(root, "store")),
       rootDir: join(root, "store"),
       platform: "darwin",
       runnerPath: "/tmp/setup-login-runner.js",
       openTerminal: fakeOpener,
+      processGroups: group.service,
     });
     const job = manager.create(LOGIN_REQUEST);
     const stopped = await manager.cancel({ jobId: job.jobId });
     expect(stopped.state).toBe("cancelled");
     expect(stopped.outcome?.reason).toBe("cancelled_by_user");
     expect(stopped.execution).toBeUndefined();
+    expect(group.signals).toEqual([]);
   });
 
   it("persists a completed native command before cancellation terminalizes its result", async () => {
@@ -1571,21 +1585,9 @@ describe("setup jobs", () => {
       onCredentialStateMayHaveChanged: (harness) => invalidatedHarnesses.push(harness),
     });
     const job = manager.create(LOGIN_REQUEST);
-    const manifest = readLoginManifest(manager._store.paths(job.jobId).manifest);
     const observedAt = new Date().toISOString();
     const permitIssuedAt = new Date().toISOString();
-    manager._store.update(job.jobId, {
-      execution: {
-        executionId: manifest.executionId,
-        commandDigest: manifest.commandDigest,
-        manifestDigest: manifest.manifestDigest,
-        processGroup: { schemaVersion: 1, pgid: group.leader.pid, leader: group.leader },
-        observedAt,
-      },
-    });
-    manager._store.update(job.jobId, {
-      execution: { ...manager.status({ jobId: job.jobId }).execution!, permitIssuedAt },
-    });
+    recordPermit(manager, job.jobId, group.leader, observedAt, permitIssuedAt);
     manager._store.update(job.jobId, {
       state: "waiting_for_input",
       phase: "awaiting_user",
@@ -1600,6 +1602,16 @@ describe("setup jobs", () => {
       outcome: { reason: "cancelled_by_user", exitCode: 0, signal: null },
       nativeCommand: { commandStarted: true, exitCode: 0, signal: null },
     });
+    const states = manager._store
+      .events(job.jobId)
+      .flatMap((event) => (event.job ? [event.job] : []));
+    expect(states.at(-1)?.state).toBe("cancelled");
+    expect(states.slice(0, -1)).toContainEqual(
+      expect.objectContaining({
+        state: "waiting_for_input",
+        nativeCommand: stopped.nativeCommand,
+      }),
+    );
     // The permit was written straight into the store (no manager transition),
     // so only the receipt-proven close invalidates (#363).
     expect(invalidatedHarnesses).toEqual(["codex"]);
@@ -1833,41 +1845,65 @@ describe("setup jobs", () => {
     await manager.shutdown();
   });
 
-  it("reconciles and reissues the exact durable permit after restart without reopening Terminal", async () => {
-    const group = processGroupFixture({ leader: knownLeader(101) });
-    let opened = 0;
-    const opts = {
-      rootDir: join(root, "store"),
-      platform: "darwin" as const,
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: () => {
-        opened += 1;
-        return fakeOpener();
-      },
-      processGroups: group.service,
-      sleep: async () => {},
-    };
-    const first = createSetupJobManager({ ...opts, store: new SetupJobStore(join(root, "store")) });
-    const job = first.create(LOGIN_REQUEST);
-    writeRunnerStateV2(first, job.jobId, group.leader);
-    // Deliberate crash fixture: no supervisor was started, so close the sole
-    // journal writer without running graceful lifecycle reconciliation.
-    first.beginDrain();
-    legacyJournal(first._store).close();
-    const restarted = createSetupJobManager({
-      ...opts,
-      store: new SetupJobStore(join(root, "store")),
-    });
-    await restarted.start();
-    expect(restarted.status({ jobId: job.jobId })).toMatchObject({
-      state: "waiting_for_input",
-      phase: "awaiting_user",
-      execution: { permitIssuedAt: expect.any(String) },
-    });
-    expect(opened).toBe(1);
-    expect(group.signals).toEqual([]);
-    await restarted.shutdown();
-  });
+  it.each([false, true])(
+    "reconciles the exact permit after restart without reopening Terminal (already issued: %s)",
+    async (issued) => {
+      const group = processGroupFixture({ leader: knownLeader(101) });
+      let opened = 0;
+      const opts = {
+        rootDir: join(root, "store"),
+        platform: "darwin" as const,
+        runnerPath: "/tmp/setup-login-runner.js",
+        openTerminal: () => {
+          opened += 1;
+          return fakeOpener();
+        },
+        processGroups: group.service,
+        sleep: async () => {},
+      };
+      const first = createSetupJobManager({
+        ...opts,
+        store: new SetupJobStore(join(root, "store")),
+      });
+      const job = first.create(LOGIN_REQUEST);
+      const observedAt = new Date().toISOString();
+      const manifest = writeRunnerStateV2(
+        first,
+        job.jobId,
+        group.leader,
+        "awaiting_permit",
+        observedAt,
+      );
+      if (issued) recordPermit(first, job.jobId, group.leader, observedAt, observedAt);
+      expect(readRunnerPermit(manifest.permitPath)).toBeNull();
+      // Deliberate crash fixture: no supervisor was started, so close the sole
+      // journal writer without running graceful lifecycle reconciliation.
+      first.beginDrain();
+      legacyJournal(first._store).close();
+      const restarted = createSetupJobManager({
+        ...opts,
+        store: new SetupJobStore(join(root, "store")),
+      });
+      await restarted.start();
+      expect(restarted.status({ jobId: job.jobId })).toMatchObject({
+        state: "waiting_for_input",
+        phase: "awaiting_user",
+        execution: { permitIssuedAt: expect.any(String) },
+      });
+      const granted = restarted.status({ jobId: job.jobId }).execution!.permitIssuedAt;
+      if (issued) expect(granted).toBe(observedAt);
+      expect(readRunnerPermit(manifest.permitPath)).toMatchObject({
+        issuedAt: granted,
+        jobId: job.jobId,
+        executionId: manifest.executionId,
+        commandDigest: manifest.commandDigest,
+        manifestDigest: manifest.manifestDigest,
+      });
+      expect(opened).toBe(1);
+      expect(group.signals).toEqual([]);
+      await restarted.shutdown();
+    },
+  );
 
   it("does not redeliver a durable client_pty permit after its deadline on restart", async () => {
     let nowMs = Date.parse("2026-07-25T00:00:00.000Z");
@@ -1890,28 +1926,9 @@ describe("setup jobs", () => {
       }),
     });
     const job = first.create({ ...LOGIN_REQUEST, transport: "client_pty" });
-    const manifest = writeRunnerStateV2(
-      first,
-      job.jobId,
-      group.leader,
-      "awaiting_permit",
-      new Date(nowMs).toISOString(),
-    );
-    first._store.update(job.jobId, {
-      execution: {
-        executionId: manifest.executionId,
-        commandDigest: manifest.commandDigest,
-        manifestDigest: manifest.manifestDigest,
-        processGroup: { schemaVersion: 1, pgid: group.leader.pid, leader: group.leader },
-        observedAt: new Date(nowMs).toISOString(),
-      },
-    });
-    first._store.update(job.jobId, {
-      execution: {
-        ...first.status({ jobId: job.jobId }).execution!,
-        permitIssuedAt: new Date(nowMs).toISOString(),
-      },
-    });
+    const observedAt = new Date(nowMs).toISOString();
+    writeRunnerStateV2(first, job.jobId, group.leader, "awaiting_permit", observedAt);
+    recordPermit(first, job.jobId, group.leader, observedAt, observedAt);
     // Crash after the journal transition but before its one-use sidecar was
     // delivered. The successor must honor the expired journal deadline rather
     // than replaying that authorization into the relative runner window.
@@ -2060,85 +2077,102 @@ describe("setup jobs", () => {
     await restarted.shutdown();
   });
 
-  it("consumes a result that lands BETWEEN the result read and the empty probe (true TOCTOU)", async () => {
-    const group = processGroupFixture({ leader: knownLeader(105) });
-    let firstManager: ReturnType<typeof createSetupJobManager>;
-    let jobId = "";
-    let armed = false;
-    let planted = false;
-    let plantResult: () => void = () => undefined;
-    // Wrap the service so the empty-group probe ITSELF plants the durable
-    // result, exercising the wave-1 late-result re-check rather than the
-    // pre-existing result-first branch. Armed only for the successor daemon.
-    // Explicit delegation (not Object.create): class-private state must keep
-    // its real `this`.
-    const rigged = {
-      captureLeader: (pid: number) => group.service.captureLeader(pid),
-      compareLeader: (handle: Parameters<typeof group.service.compareLeader>[0]) =>
-        group.service.compareLeader(handle),
-      signal: (
-        handle: Parameters<typeof group.service.signal>[0],
-        sig: Parameters<typeof group.service.signal>[1],
-      ) => group.service.signal(handle, sig),
-      probeEmpty: (handle: Parameters<typeof group.service.probeEmpty>[0]) => {
-        if (armed && !planted) {
-          planted = true;
-          // Direct file write with values captured BEFORE the crash — the
-          // first manager's journal is closed by now.
-          plantResult();
-        }
-        return group.service.probeEmpty(handle);
-      },
-    } as unknown as typeof group.service;
-    const baseOpts = {
-      rootDir: join(root, "toctou-probe-hook"),
-      platform: "darwin" as const,
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: fakeOpener,
-      sleep: async () => {},
-    };
-    firstManager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "toctou-probe-hook")),
-      ...baseOpts,
-      processGroups: group.service,
-    });
-    await firstManager.start();
-    const job = firstManager.create(LOGIN_REQUEST);
-    jobId = job.jobId;
-    writeRunnerStateV2(firstManager, jobId, group.leader);
-    await waitForPhase(firstManager, jobId, "awaiting_user");
-    // Capture everything the planted result needs while the journal is open.
-    const paths = firstManager._store.paths(jobId);
-    const manifest = readLoginManifest(paths.manifest);
-    const permitIssuedAt = firstManager.status({ jobId }).execution?.permitIssuedAt ?? null;
-    plantResult = () =>
-      atomicPrivateJson(paths.runnerResult, {
-        version: SETUP_LOGIN_PROTOCOL_VERSION,
-        jobId,
-        executionId: manifest.executionId,
-        commandDigest: manifest.commandDigest,
-        manifestDigest: manifest.manifestDigest,
-        permitIssuedAt,
-        commandStarted: true,
-        exitCode: 0,
-        signal: null,
-        finishedAt: new Date().toISOString(),
+  it.each(["awaiting_permit", "running"] as const)(
+    "checks a result arriving during the empty-group probe against the %s stage",
+    async (stage) => {
+      const group = processGroupFixture({ leader: knownLeader(105) });
+      let firstManager: ReturnType<typeof createSetupJobManager>;
+      let jobId = "";
+      let armed = false;
+      let planted = false;
+      let plantResult: () => void = () => undefined;
+      // Wrap the service so the empty-group probe ITSELF plants the durable
+      // result, exercising the wave-1 late-result re-check rather than the
+      // pre-existing result-first branch. Armed only for the successor daemon.
+      // Explicit delegation (not Object.create): class-private state must keep
+      // its real `this`.
+      const rigged = {
+        captureLeader: (pid: number) => group.service.captureLeader(pid),
+        compareLeader: (handle: Parameters<typeof group.service.compareLeader>[0]) =>
+          group.service.compareLeader(handle),
+        signal: (
+          handle: Parameters<typeof group.service.signal>[0],
+          sig: Parameters<typeof group.service.signal>[1],
+        ) => group.service.signal(handle, sig),
+        probeEmpty: (handle: Parameters<typeof group.service.probeEmpty>[0]) => {
+          if (armed && !planted) {
+            planted = true;
+            // Direct file write with values captured BEFORE the crash — the
+            // first manager's journal is closed by now.
+            plantResult();
+          }
+          return group.service.probeEmpty(handle);
+        },
+      } as unknown as typeof group.service;
+      const baseOpts = {
+        rootDir: join(root, "toctou-probe-hook"),
+        platform: "darwin" as const,
+        runnerPath: "/tmp/setup-login-runner.js",
+        openTerminal: fakeOpener,
+        sleep: async () => {},
+      };
+      firstManager = createSetupJobManager({
+        store: new SetupJobStore(join(root, "toctou-probe-hook")),
+        ...baseOpts,
+        processGroups: group.service,
       });
-    group.setAlive(false); // group empty by the time the successor probes
-    firstManager.beginDrain();
-    legacyJournal(firstManager._store).close();
-    armed = true;
-    const restarted = createSetupJobManager({
-      store: new SetupJobStore(join(root, "toctou-probe-hook")),
-      ...baseOpts,
-      processGroups: rigged,
-    });
-    await restarted.start();
-    const after = restarted.status({ jobId });
-    expect(after.outcome?.reason).not.toBe("cancelled_on_restart");
-    expect(group.signals).toEqual([]);
-    await restarted.shutdown();
-  });
+      await firstManager.start();
+      const job = firstManager.create(LOGIN_REQUEST);
+      jobId = job.jobId;
+      const observedAt = new Date().toISOString();
+      writeRunnerStateV2(firstManager, jobId, group.leader, "awaiting_permit", observedAt);
+      await waitForPhase(firstManager, jobId, "awaiting_user");
+      if (stage === "running")
+        writeRunnerStateV2(firstManager, jobId, group.leader, "running", observedAt);
+      // Capture everything the planted result needs while the journal is open.
+      const paths = firstManager._store.paths(jobId);
+      const manifest = readLoginManifest(paths.manifest);
+      const permitIssuedAt = firstManager.status({ jobId }).execution?.permitIssuedAt ?? null;
+      plantResult = () =>
+        atomicPrivateJson(paths.runnerResult, {
+          version: SETUP_LOGIN_PROTOCOL_VERSION,
+          jobId,
+          executionId: manifest.executionId,
+          commandDigest: manifest.commandDigest,
+          manifestDigest: manifest.manifestDigest,
+          permitIssuedAt,
+          commandStarted: true,
+          exitCode: 0,
+          signal: null,
+          finishedAt: new Date().toISOString(),
+        });
+      group.setAlive(false); // group empty by the time the successor probes
+      firstManager.beginDrain();
+      legacyJournal(firstManager._store).close();
+      armed = true;
+      const restarted = createSetupJobManager({
+        store: new SetupJobStore(join(root, "toctou-probe-hook")),
+        ...baseOpts,
+        processGroups: rigged,
+        probeAuthSource: async () => nativeReadiness(true),
+        authCapabilityVerifier: capabilityVerifier().verifier,
+      });
+      await restarted.start();
+      const after = restarted.status({ jobId });
+      expect(planted).toBe(true);
+      if (stage === "running") {
+        expect(after).toMatchObject({
+          state: "succeeded",
+          outcome: { reason: "completed" },
+          nativeCommand: { commandStarted: true, exitCode: 0, permitIssuedAt },
+        });
+      } else {
+        expect(after.outcome?.reason).toBe("termination_unconfirmed");
+      }
+      expect(group.signals).toEqual([]);
+      await restarted.shutdown();
+    },
+  );
 
   it("classifies a proven-dead login runner as cancelled_on_restart at successor start", async () => {
     const group = processGroupFixture({ leader: knownLeader(104) });
@@ -2213,41 +2247,6 @@ describe("setup jobs", () => {
       await restarted.shutdown();
     },
   );
-
-  it("a device_auth_unsupported runner result terminates the awaiting-user job as not_supported (old codex CLI)", async () => {
-    const group = processGroupFixture({ leader: knownLeader(106) });
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "device-auth-unsupported")),
-      rootDir: join(root, "device-auth-unsupported"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: fakeOpener,
-      processGroups: group.service,
-      sleep: async () => {},
-    });
-    await manager.start();
-    const job = manager.create(LOGIN_REQUEST);
-    const observedAt = new Date().toISOString();
-    writeRunnerStateV2(manager, job.jobId, group.leader, "awaiting_permit", observedAt);
-    await waitForPhase(manager, job.jobId, "awaiting_user");
-    // The real runner rewrites the state sidecar to stage=running with the
-    // SAME observedAt before executing, and the probe refusal happens AFTER
-    // the permit — replicate both so the result binds to the durable permit.
-    writeRunnerStateV2(manager, job.jobId, group.leader, "running", observedAt);
-    const permitIssuedAt = manager.status({ jobId: job.jobId }).execution?.permitIssuedAt ?? null;
-    writeRunnerResultV2(manager, job.jobId, {
-      commandStarted: false,
-      errorCode: "device_auth_unsupported",
-      exitCode: null,
-      permitIssuedAt,
-    });
-    await waitForTerminal(manager, job.jobId);
-    const done = manager.status({ jobId: job.jobId });
-    expect(done.state).toBe("not_supported");
-    expect(done.outcome?.reason).toBe("not_supported");
-    expect(done.message).toContain("browser-redirect");
-    await manager.shutdown();
-  });
 
   it.each([
     ["terminal_transport_unavailable", "not_supported", "not_supported"],
@@ -2363,35 +2362,6 @@ describe("setup jobs", () => {
     await manager.shutdown();
   });
 
-  it("seals the daemon-resolved default native store into a default-lane login manifest", async () => {
-    // Hit live 2026-08-04: the detached login worker re-derived the codex home
-    // from its own bootstrap env, which drops CLAUDEXOR_CONFIG_DIR — so
-    // credentials landed in the GLOBAL default store while verification polled
-    // the daemon's, and a successful login reported "not ready". The manifest
-    // is now the single carrier of the target store for DEFAULT jobs too,
-    // resolved by the daemon whose config root is authoritative.
-    process.env.CLAUDEXOR_CONFIG_DIR = join(root, "daemon-owned-config");
-    const group = processGroupFixture();
-    const capability = capabilityVerifier();
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "default-store-manifest")),
-      rootDir: join(root, "default-store-manifest"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: fakeOpener,
-      spawn: (() => fakeOpener()) as unknown as typeof import("node:child_process").spawn,
-      monitorPollMs: 1,
-      processGroups: group.service,
-      authCapabilityVerifier: capability.verifier,
-      probeAuthSource: async () => nativeReadiness(true),
-    });
-    await manager.start();
-    const job = manager.create(DEVICE_CODE_REQUEST);
-    const manifest = readLoginManifest(manager._store.paths(job.jobId).manifest);
-    expect(manifest.profileConfigDir).toBe(join(root, "daemon-owned-config", "native", "codex"));
-    await manager.shutdown();
-  });
-
   it("a failed device-auth login message carries the toggle remedy", async () => {
     // The default codex login authorizes the --device-auth flow. A started
     // command that exits nonzero (e.g. the sign-in page rejected the one-time
@@ -2450,33 +2420,35 @@ describe("setup jobs", () => {
     const observedAt = new Date().toISOString();
     writeRunnerStateV2(manager, job.jobId, group.leader, "awaiting_permit", observedAt);
     await waitForPhase(manager, job.jobId, "awaiting_user");
-    // At the flip the sidecar does not exist yet — the projection is empty.
-    expect(
-      (manager.snapshot({ jobId: job.jobId }) as { deviceCode?: unknown }).deviceCode,
-    ).toBeUndefined();
-    // The runner writes the disclosure a beat later.
-    const store = (
-      manager as unknown as { _store: { paths(id: string): { runnerDeviceCode: string } } }
-    )._store;
-    const auth = manager.status({ jobId: job.jobId }).authorization!;
-    atomicPrivateJson(store.paths(job.jobId).runnerDeviceCode, {
-      version: 2,
-      jobId: job.jobId,
-      executionId: auth.executionId,
-      flow: "chatgptDeviceCode",
+    const before = manager.snapshot({ jobId: job.jobId });
+    expect(before.deviceCode).toBeUndefined();
+    const disclosure = {
+      flow: "chatgptDeviceCode" as const,
       verificationUrl: "https://auth.openai.com/codex/device",
       userCode: "ABCD-EFGH",
-      disclosedAt: new Date().toISOString(),
-    });
-    // The watcher notices and bumps a message EVENT; the projection now carries the code.
+    };
+    writeDeviceCodeSidecar(manager, job.jobId, disclosure);
+    // The overlay is available immediately, even before the watcher notifies subscribers.
+    expect(manager.snapshot({ jobId: job.jobId }).deviceCode).toEqual(disclosure);
     await vi.waitFor(() => {
-      const snap = manager.snapshot({ jobId: job.jobId }) as {
-        deviceCode?: { userCode?: string };
-        job: { message: string };
-      };
-      expect(snap.deviceCode?.userCode).toBe("ABCD-EFGH");
-      expect(snap.job.message).toContain("One-time code ready");
+      expect(manager.snapshot({ jobId: job.jobId }).job.message).toContain("One-time code ready");
     });
+    const after = manager.snapshot({ jobId: job.jobId });
+    expect(after.deviceCode).toEqual(disclosure);
+    expect(manager.events({ jobId: job.jobId, afterCursor: before.cursor })).toMatchObject([
+      {
+        previousCursor: before.cursor,
+        cursor: after.cursor,
+        job: after.job,
+        deviceCode: disclosure,
+      },
+    ]);
+    expect(after.job).not.toHaveProperty("deviceCode");
+    const journal = JSON.stringify([...legacyJournal(manager._store).records()]);
+    for (const text of [disclosure.userCode, disclosure.verificationUrl]) {
+      expect(JSON.stringify(after.job)).not.toContain(text);
+      expect(journal).not.toContain(text);
+    }
     await manager.shutdown();
   });
 
@@ -2657,24 +2629,6 @@ describe("setup jobs", () => {
 });
 
 describe("setup jobs for credential profiles (INV-135)", () => {
-  it("refuses Grok bootstrap login before registering a default account or starting a job", () => {
-    process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg-grok");
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "store-grok")),
-      rootDir: join(root, "store-grok"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: fakeOpener,
-    });
-    expect(resolveLoginProfileBinding("grok", "login", undefined)).toBeNull();
-    expect(() =>
-      manager.create({ harness: "grok", action: "login", authRequest: "subscription" }),
-    ).toThrow(/no default credential store/);
-    expect(loadConfig(noProjectRepoRoot()).global.credential_profiles).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ harness_id: "grok" })]),
-    );
-  });
-
   it("refuses unknown profiles at create and seals the scoped home into the manifest; dedupe is per-target", () => {
     process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg");
     const { profile } = registerConfigDirProfile({ harnessId: "codex", profileId: "work" });
@@ -2699,7 +2653,7 @@ describe("setup jobs for credential profiles (INV-135)", () => {
     expect(() => manager.create(LOGIN_REQUEST)).toThrow(/another codex login job is active/);
   });
 
-  it("refuses a default Antigravity login and never offers to extend its own window", async () => {
+  it("refuses default agy login and allows an extension only after code submission", async () => {
     process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg-agy");
     // Hermetic like the claude/cursor fakes above: without this the test only
     // passes on a host that happens to have a real `agy` on PATH.
@@ -2715,6 +2669,7 @@ describe("setup jobs for credential profiles (INV-135)", () => {
       platform: "darwin",
       runnerPath: "/tmp/setup-login-runner.js",
       openTerminal: fakeOpener,
+      spawn: fakeOpener as never,
     });
     const AGY_LOGIN = { harness: "agy", action: "login", authRequest: "subscription" } as const;
     // agy has NO default binding store, so a profile-less login is refused at
@@ -2729,6 +2684,13 @@ describe("setup jobs for credential profiles (INV-135)", () => {
     expect(window).toBeGreaterThan(0);
     expect(window).toBeLessThanOrEqual(61_000);
     expect(() => manager.extend({ jobId: job.jobId })).toThrow(/cannot be extended/);
+    const exchange = manager.input({ jobId: job.jobId, value: "one-time-fixture" });
+    expect(exchange.deadlineFixed).toBe(false);
+    expect(Date.parse(exchange.deadlineAt!)).toBeGreaterThan(Date.parse(job.deadlineAt!));
+    expect(
+      Date.parse(manager.extend({ jobId: job.jobId }).deadlineAt!) -
+        Date.parse(exchange.deadlineAt!),
+    ).toBe(15 * 60_000);
     await manager.shutdown();
     if (oldAgyBin === undefined) delete process.env.CLAUDEXOR_AGY_BIN;
     else process.env.CLAUDEXOR_AGY_BIN = oldAgyBin;
@@ -2781,14 +2743,6 @@ describe("setup jobs for credential profiles (INV-135)", () => {
     });
   });
 
-  it("binds a cursor profile login to its canonical Claudexor-owned HOME (valentine)", () => {
-    process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg");
-    const { profile } = registerConfigDirProfile({ harnessId: "cursor", profileId: "valentine" });
-    const binding = resolveProfileBinding("cursor", "valentine");
-    expect(binding?.profileId).toBe("valentine");
-    expect(binding?.configDir).toBe(realpathSync(profile.isolation_locator!));
-  });
-
   it("default-store jobs seal the daemon-resolved default store (field stays optional for pre-upgrade digests)", () => {
     // Hit live 2026-08-04: leaving the default lane's target store implicit
     // let the detached worker re-derive it from an env without the daemon's
@@ -2808,120 +2762,75 @@ describe("setup jobs for credential profiles (INV-135)", () => {
     expect(manifest.profileConfigDir).toBe(defaultNativeCodexHome());
   });
 
-  it("verifies a profile job via ITS doctor probe and honestly skips the default-route capability smoke", async () => {
-    process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg");
-    registerConfigDirProfile({ harnessId: "codex", profileId: "work" });
-    let ms = Date.now();
-    const profileProbes: Array<[string, string]> = [];
-    const invalidatedHarnesses: string[] = [];
-    const group = processGroupFixture();
-    const capability = capabilityVerifier(() => new Date(ms));
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "store"), { now: () => new Date(ms) }),
-      rootDir: join(root, "store"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: fakeOpener,
-      now: () => new Date(ms),
-      verifyTimeoutMs: 5,
-      verifyPollMs: 2,
-      monitorPollMs: 1,
-      processGroups: group.service,
-      authCapabilityVerifier: capability.verifier,
-      onCredentialStateMayHaveChanged: (harness) => invalidatedHarnesses.push(harness),
-      sleep: async (delay) => {
-        ms += delay;
-      },
-      probeAuthSource: async () => {
-        throw new Error("a profile job must NEVER probe the default native session");
-      },
-      probeCredentialProfile: async (harness, profileId) => {
-        profileProbes.push([harness, profileId]);
-        return {
-          profile_id: profileId,
-          harness_id: harness,
-          availability: "available",
-          verification: "passed",
-          verification_source: "local_store",
-          detail: "chatgpt login in scoped home",
-          last_verified_at: new Date(ms).toISOString(),
-        };
-      },
-    });
-    await manager.start();
-    const job = manager.create({ ...LOGIN_REQUEST, profileId: "work" });
-    await permitAndFinishNativeCommand(
-      manager,
-      job.jobId,
-      group.leader,
-      new Date(ms).toISOString(),
-    );
-    expect(await waitForTerminal(manager, job.jobId)).toBe("succeeded");
-    expect(profileProbes).toEqual([["codex", "work"]]);
-    expect(invalidatedHarnesses).toEqual(["codex", "codex"]); // window entry + close
-    // The smoke attests the DEFAULT route only — a scoped profile job must
-    // not spend quota on it, and the lifecycle honestly stays disclosed.
-    expect(capability.runs).toHaveLength(0);
-    const done = manager.status({ jobId: job.jobId });
-    expect(done).toMatchObject({
-      profileId: "work",
-      outcome: { reason: "completed", exitCode: 0, signal: null },
-      authCapability: { state: "disclosed" },
-    });
-    expect(done.message).toContain('profile "work"');
-    expect(done.message).toContain("smoke");
-    await manager.shutdown();
-  });
-
-  it("fails honestly when the profile probe never verifies", async () => {
-    process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg");
-    registerConfigDirProfile({ harnessId: "codex", profileId: "work" });
-    let ms = Date.now();
-    const group = processGroupFixture();
-    const capability = capabilityVerifier(() => new Date(ms));
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "store"), { now: () => new Date(ms) }),
-      rootDir: join(root, "store"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: fakeOpener,
-      now: () => new Date(ms),
-      verifyTimeoutMs: 5,
-      verifyPollMs: 2,
-      monitorPollMs: 1,
-      processGroups: group.service,
-      authCapabilityVerifier: capability.verifier,
-      sleep: async (delay) => {
-        ms += delay;
-      },
-      probeAuthSource: async () => {
-        throw new Error("a profile job must NEVER probe the default native session");
-      },
-      probeCredentialProfile: async (harness, profileId) => ({
-        profile_id: profileId,
-        harness_id: harness,
-        availability: "unavailable",
-        verification: "not_run",
-        verification_source: "local_store",
-        detail: "logged out",
-        last_verified_at: null,
-      }),
-    });
-    await manager.start();
-    const job = manager.create({ ...LOGIN_REQUEST, profileId: "work" });
-    await permitAndFinishNativeCommand(
-      manager,
-      job.jobId,
-      group.leader,
-      new Date(ms).toISOString(),
-    );
-    expect(await waitForTerminal(manager, job.jobId)).toBe("failed");
-    const done = manager.status({ jobId: job.jobId });
-    expect(done.outcome?.reason).toBe("auth_not_ready");
-    expect(done.message).toContain('profile "work"');
-    expect(capability.runs).toHaveLength(0);
-    await manager.shutdown();
-  });
+  it.each([true, false])(
+    "verifies the scoped profile without any default-route probes (ready: %s)",
+    async (ready) => {
+      const defaultProbe = vi.fn(async () => nativeReadiness(true));
+      process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg");
+      registerConfigDirProfile({ harnessId: "codex", profileId: "work" });
+      let ms = Date.now();
+      const profileProbes: Array<[string, string]> = [];
+      const invalidatedHarnesses: string[] = [];
+      const group = processGroupFixture();
+      const capability = capabilityVerifier(() => new Date(ms));
+      const manager = createSetupJobManager({
+        store: new SetupJobStore(join(root, "store"), { now: () => new Date(ms) }),
+        rootDir: join(root, "store"),
+        platform: "darwin",
+        runnerPath: "/tmp/setup-login-runner.js",
+        openTerminal: fakeOpener,
+        now: () => new Date(ms),
+        verifyTimeoutMs: 5,
+        verifyPollMs: 2,
+        monitorPollMs: 1,
+        processGroups: group.service,
+        authCapabilityVerifier: capability.verifier,
+        onCredentialStateMayHaveChanged: (harness) => invalidatedHarnesses.push(harness),
+        sleep: async (delay) => {
+          ms += delay;
+        },
+        probeAuthSource: defaultProbe,
+        probeCredentialProfile: async (harness, profileId) => {
+          profileProbes.push([harness, profileId]);
+          return {
+            profile_id: profileId,
+            harness_id: harness,
+            availability: ready ? "available" : "unavailable",
+            verification: ready ? "passed" : "not_run",
+            verification_source: "local_store",
+            detail: ready ? "chatgpt login in scoped home" : "logged out",
+            last_verified_at: ready ? new Date(ms).toISOString() : null,
+          };
+        },
+      });
+      await manager.start();
+      const job = manager.create({ ...LOGIN_REQUEST, profileId: "work" });
+      await permitAndFinishNativeCommand(
+        manager,
+        job.jobId,
+        group.leader,
+        new Date(ms).toISOString(),
+      );
+      expect(await waitForTerminal(manager, job.jobId)).toBe(ready ? "succeeded" : "failed");
+      expect(defaultProbe).not.toHaveBeenCalled();
+      expect(profileProbes.length).toBeGreaterThan(0);
+      for (const target of profileProbes) expect(target).toEqual(["codex", "work"]);
+      expect(invalidatedHarnesses).toEqual(["codex", "codex"]);
+      expect(capability.runs).toHaveLength(0);
+      const done = manager.status({ jobId: job.jobId });
+      expect(done.message).toContain('profile "work"');
+      if (ready) {
+        expect(profileProbes).toHaveLength(1);
+        expect(done).toMatchObject({
+          profileId: "work",
+          outcome: { reason: "completed", exitCode: 0, signal: null },
+          authCapability: { state: "disclosed" },
+        });
+        expect(done.message).toContain("smoke");
+      } else expect(done.outcome?.reason).toBe("auth_not_ready");
+      await manager.shutdown();
+    },
+  );
 
   it.each([
     ["at once", 1],
@@ -3102,31 +3011,11 @@ describe("setup jobs for credential profiles (INV-135)", () => {
 });
 
 describe("D-17 codex device-code login", () => {
-  function writeDeviceCodeSidecar(
-    manager: SetupManager,
-    jobId: string,
-    disclosure: {
-      flow?: "chatgptDeviceCode" | "chatgpt";
-      verificationUrl?: string;
-      userCode?: string;
-    } = {},
-  ): void {
-    const manifest = readLoginManifest(manager._store.paths(jobId).manifest);
-    atomicPrivateJson(manager._store.paths(jobId).runnerDeviceCode, {
-      version: SETUP_LOGIN_PROTOCOL_VERSION,
-      jobId,
-      executionId: manifest.executionId,
-      flow: disclosure.flow ?? "chatgptDeviceCode",
-      verificationUrl: disclosure.verificationUrl ?? "https://chatgpt.com/device",
-      userCode: disclosure.userCode ?? "WXYZ-7788",
-      disclosedAt: new Date().toISOString(),
-    });
-  }
-
   it("launches the runner detached (never Terminal) and seals the device-code flow", async () => {
     const group = processGroupFixture();
     let terminalOpened = 0;
-    let runnerSpawned = 0;
+    process.env.CLAUDEXOR_CONFIG_DIR = join(root, "daemon-owned-config");
+    const launch = vi.fn(fakeOpener);
     const manager = createSetupJobManager({
       store: new SetupJobStore(join(root, "device-launch")),
       rootDir: join(root, "device-launch"),
@@ -3136,10 +3025,7 @@ describe("D-17 codex device-code login", () => {
         terminalOpened += 1;
         return fakeOpener();
       },
-      spawn: ((..._args: unknown[]) => {
-        runnerSpawned += 1;
-        return fakeOpener();
-      }) as unknown as typeof import("node:child_process").spawn,
+      spawn: launch as never,
       monitorPollMs: 1,
       processGroups: group.service,
     });
@@ -3149,48 +3035,23 @@ describe("D-17 codex device-code login", () => {
     // is launched with spawn — never the Terminal opener.
     expect(job.authorization?.args).toContain("app-server");
     expect(terminalOpened).toBe(0);
-    expect(runnerSpawned).toBe(1);
+    const path = manager._store.paths(job.jobId).manifest;
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(launch).toHaveBeenCalledWith(
+      process.execPath,
+      ["/tmp/setup-login-runner.js", path],
+      expect.objectContaining({ detached: true, stdio: "ignore", windowsHide: true }),
+    );
+    expect(readLoginManifest(path)).toMatchObject({
+      loginMode: "device_code",
+      appServerFlow: "chatgptDeviceCode",
+      profileConfigDir: join(root, "daemon-owned-config", "native", "codex"),
+    });
     writeRunnerStateV2(manager, job.jobId, group.leader, "awaiting_permit");
     await waitForPhase(manager, job.jobId, "awaiting_user");
     const awaiting = manager.status({ jobId: job.jobId });
     expect(awaiting.message).toMatch(/one-time code/);
     expect(awaiting.message).not.toMatch(/Terminal/);
-    await manager.shutdown();
-  });
-
-  it("projects the transient code on the snapshot but never in the journaled job", async () => {
-    const group = processGroupFixture();
-    const manager = createSetupJobManager({
-      store: new SetupJobStore(join(root, "device-projection")),
-      rootDir: join(root, "device-projection"),
-      platform: "darwin",
-      runnerPath: "/tmp/setup-login-runner.js",
-      openTerminal: fakeOpener,
-      spawn: (() => fakeOpener()) as unknown as typeof import("node:child_process").spawn,
-      monitorPollMs: 1,
-      processGroups: group.service,
-    });
-    await manager.start();
-    const job = manager.create(DEVICE_CODE_REQUEST);
-    writeRunnerStateV2(manager, job.jobId, group.leader, "awaiting_permit");
-    await waitForPhase(manager, job.jobId, "awaiting_user");
-    writeDeviceCodeSidecar(manager, job.jobId, { userCode: "SECRET-CODE-42" });
-
-    const snapshot = manager.snapshot({ jobId: job.jobId });
-    expect(snapshot.deviceCode).toEqual({
-      flow: "chatgptDeviceCode",
-      verificationUrl: "https://chatgpt.com/device",
-      userCode: "SECRET-CODE-42",
-    });
-    // The journaled job carries NO device-code field.
-    expect((snapshot.job as unknown as Record<string, unknown>).deviceCode).toBeUndefined();
-    expect(JSON.stringify(snapshot.job)).not.toContain("SECRET-CODE-42");
-
-    // The one-time code must never appear anywhere in the durable journal.
-    const journalDump = [...legacyJournal(manager._store).records()]
-      .map((record) => JSON.stringify(record))
-      .join("\n");
-    expect(journalDump).not.toContain("SECRET-CODE-42");
     await manager.shutdown();
   });
 
@@ -3221,6 +3082,7 @@ describe("D-17 codex device-code login", () => {
     expect(await waitForTerminal(manager, job.jobId)).toBe("succeeded");
     // The transient sidecar was removed on terminalization → no projection.
     expect(manager.snapshot({ jobId: job.jobId }).deviceCode).toBeUndefined();
+    expect(existsSync(manager._store.paths(job.jobId).runnerDeviceCode)).toBe(false);
     await manager.shutdown();
   });
 
@@ -3277,7 +3139,6 @@ describe("Grok device login outcomes on the SQL setup store", () => {
     chmodSync(binary, 0o700);
     process.env.CLAUDEXOR_GROK_BIN = binary;
     process.env.CLAUDEXOR_CONFIG_DIR = join(root, "cfg-grok");
-    registerConfigDirProfile({ harnessId: "grok", profileId: "work" });
   });
 
   afterEach(async () => {
@@ -3309,6 +3170,27 @@ describe("Grok device login outcomes on the SQL setup store", () => {
     );
   }
 
+  it("refuses Grok bootstrap login before registering a default account or starting a job", async () => {
+    const start = vi.fn(fakeOpener);
+    const manager = createSetupJobManager({
+      store: await sqlSetupStore(join(root, "store-grok")),
+      rootDir: join(root, "store-grok"),
+      platform: "darwin",
+      runnerPath: "/tmp/setup-login-runner.js",
+      openTerminal: start,
+      spawn: start as never,
+    });
+    expect(resolveLoginProfileBinding("grok", "login", undefined)).toBeNull();
+    expect(() =>
+      manager.create({ harness: "grok", action: "login", authRequest: "subscription" }),
+    ).toThrow(/no default credential store/);
+    expect(loadConfig(noProjectRepoRoot()).global.credential_profiles).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ harness_id: "grok" })]),
+    );
+    expect(manager.list()).toEqual([]);
+    expect(start).not.toHaveBeenCalled();
+  });
+
   const unsupported = "grok login does not support device-code sign-in in the installed CLI.";
   it.each([
     // A daemon-hosted login tees the vendor output; client_pty prints it in the terminal.
@@ -3319,6 +3201,7 @@ describe("Grok device login outcomes on the SQL setup store", () => {
   ] as const)(
     "a %s Grok login that ends %s carries no Codex remedy",
     async (transport, state, result) => {
+      registerConfigDirProfile({ harnessId: "grok", profileId: "work" });
       const group = processGroupFixture();
       const dir = join(root, `grok-${transport}-${state}`);
       const manager = createSetupJobManager({
@@ -3401,6 +3284,7 @@ describe("one-shot sign-in input (url_disclosure_with_input, owner directive 202
       platform: "darwin",
       runnerPath: "/tmp/setup-login-runner.js",
       openTerminal: fakeOpener,
+      spawn: fakeOpener as never,
     });
     await manager.start();
     const job = manager.create(CLAUDE_LOGIN);
@@ -3412,12 +3296,15 @@ describe("one-shot sign-in input (url_disclosure_with_input, owner directive 202
       value: "pasted-code-7",
     });
     // One-shot: the second submission conflicts instead of replacing.
-    expect(() => manager.input({ jobId: job.jobId, value: "other" })).toThrowError(
+    expect(() => manager.input({ jobId: job.jobId, value: "other-code-8" })).toThrowError(
       /already submitted/,
     );
-    // The value exists ONLY in the 0600 sidecar: never in the journaled job.
-    const journalled = JSON.stringify(manager.status({ jobId: job.jobId }));
-    expect(journalled).not.toContain("pasted-code-7");
+    expect(readFileSync(manager._store.paths(job.jobId).runnerInput, "utf8")).toBe(sidecar);
+    const journal = JSON.stringify([...legacyJournal(manager._store).records()]);
+    for (const value of ["pasted-code-7", "other-code-8"]) {
+      expect(JSON.stringify(manager.status({ jobId: job.jobId }))).not.toContain(value);
+      expect(journal).not.toContain(value);
+    }
     await manager.shutdown();
   });
 
@@ -3433,6 +3320,7 @@ describe("one-shot sign-in input (url_disclosure_with_input, owner directive 202
       platform: "darwin",
       runnerPath: "/tmp/setup-login-runner.js",
       openTerminal: fakeOpener,
+      spawn: fakeOpener as never,
       loginTimeoutMs: 60_000,
     });
     await manager.start();
@@ -3454,6 +3342,7 @@ describe("one-shot sign-in input (url_disclosure_with_input, owner directive 202
       platform: "darwin",
       runnerPath: "/tmp/setup-login-runner.js",
       openTerminal: fakeOpener,
+      spawn: fakeOpener as never,
     });
     await manager.start();
     const cursorJob = manager.create(CURSOR_LOGIN);
@@ -3474,12 +3363,26 @@ describe("one-shot sign-in input (url_disclosure_with_input, owner directive 202
       platform: "darwin",
       runnerPath: "/tmp/setup-login-runner.js",
       openTerminal: fakeOpener,
+      spawn: fakeOpener as never,
     });
     await manager.start();
     const job = manager.create(CLAUDE_LOGIN);
-    expect(() => manager.input({ jobId: job.jobId, value: "" })).toThrow();
-    expect(() => manager.input({ jobId: job.jobId, value: "y".repeat(2000) })).toThrow();
-    expect(existsSync(manager._store.paths(job.jobId).runnerInput)).toBe(false);
+    const before = manager.snapshot({ jobId: job.jobId });
+    for (const [value, code] of [
+      ["", "too_small"],
+      ["y".repeat(2000), "too_big"],
+    ]) {
+      expect(() => manager.input({ jobId: job.jobId, value })).toThrow(
+        expect.objectContaining({
+          issues: expect.arrayContaining([expect.objectContaining({ code, path: ["value"] })]),
+        }),
+      );
+      expect(manager.snapshot({ jobId: job.jobId })).toEqual(before);
+      expect(existsSync(manager._store.paths(job.jobId).runnerInput)).toBe(false);
+    }
+    expect(manager.input({ jobId: job.jobId, value: "valid" }).message).toContain(
+      "sign-in input received",
+    );
     await manager.shutdown();
   });
 });

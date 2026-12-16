@@ -7,14 +7,20 @@ import { boundedTail, createTailBuffer } from "./setup-login-io.js";
 describe("device-login output tail redaction (X224 ring path)", () => {
   it("a secret split by the 4096-byte ring boundary does not survive as a prefix-less fragment", () => {
     const buf = createTailBuffer();
-    // Fill the ring, then push a secret whose head is cut by the boundary.
+    // The boundary cuts the leading text attached to the token.
     buf.push(Buffer.from("A".repeat(4090)));
     const secret = ["sk", "ant", "DEADBEEFCAFEBABE0123456789"].join("-"); // runtime-assembled: never a literal token at rest
     buf.push(Buffer.from(secret + " trailing\n"));
     const out = buf.text();
     // The full token is redacted; the boundary fragment must not leak either.
-    expect(out).not.toContain("DEADBEEFCAFEBABE0123456789");
+    expect.soft(out).not.toContain("DEADBEEFCAFEBABE0123456789");
     expect(out).toContain("trailing");
+    // Now the ring itself cuts precisely the seven-byte prefix.
+    const cut = createTailBuffer();
+    const raw = (secret + " trailing").padEnd(4096 + 7);
+    expect(raw.slice(-4096).startsWith("DEADBEEF")).toBe(true);
+    cut.push(Buffer.from(raw));
+    expect(cut.text()).toBe("trailing");
   });
 
   it("untruncated short output keeps its first token whole", () => {
@@ -29,16 +35,23 @@ describe("device-login output tail redaction (X224 ring path)", () => {
 
   it("redacts before selecting a direct-string tail boundary", () => {
     const secret = ["sk", "or", "v1", "BOUNDARYSECRETVALUE1234567890"].join("-");
-    const output = boundedTail(`${"x".repeat(4090)} ${secret} trailing`);
-    expect(output).not.toContain("BOUNDARYSECRETVALUE1234567890");
-    expect(output).toContain("trailing");
+    const raw = (secret + " trailing").padEnd(4096 + 9);
+    expect(raw.slice(-4096).startsWith("BOUNDARY")).toBe(true);
+    expect(boundedTail(raw)).toBe("[redacted] trailing");
   });
 
   it.each([4096, 4097])("clamps %i-byte multibyte input on a UTF-8 boundary", (size) => {
-    const text = `${"a".repeat(size - 3)}€`;
-    const output = boundedTail(text);
-    expect(Buffer.byteLength(output, "utf8")).toBeLessThanOrEqual(4096);
-    expect(output).not.toContain("�");
+    const suffix = "a".repeat(size - 4);
+    const text = `€ ${suffix}`;
+    expect(Buffer.byteLength(text)).toBe(size);
+    const expected = size === 4096 ? text : suffix;
+    expect(boundedTail(text)).toBe(expected);
+    // Split inside the euro sign without relying on child writes to stay separate.
+    const bytes = Buffer.from(text);
+    const tail = createTailBuffer();
+    tail.push(bytes.subarray(0, 1));
+    tail.push(bytes.subarray(1));
+    expect(tail.text()).toBe(expected);
   });
 
   it("an OAuth authorization URL's query never enters a durable tail (transient-only contract)", () => {
@@ -67,12 +80,22 @@ describe("device-login output tail redaction (X224 ring path)", () => {
 });
 
 describe("device-login app-server termination", () => {
-  function childThatClosesOn(signalToClose: NodeJS.Signals, delayMs: number) {
+  function childThatClosesOn(
+    signalToClose: NodeJS.Signals,
+    delayMs: number,
+    failTerm: "none" | "sync" | "late" = "none",
+  ) {
     const child = new EventEmitter() as ChildProcess;
+    child.on("error", () => {});
     Object.assign(child, {
       exitCode: null,
       signalCode: null,
       kill: vi.fn((signal: NodeJS.Signals) => {
+        if (signal === "SIGTERM" && failTerm !== "none") {
+          const fail = () => child.emit("error", new Error("TERM delivery failed"));
+          if (failTerm === "sync") fail();
+          else queueMicrotask(fail);
+        }
         if (signal === signalToClose) {
           setTimeout(() => {
             Object.assign(child, { signalCode: signal });
@@ -92,35 +115,23 @@ describe("device-login app-server termination", () => {
     expect(close).toHaveBeenCalledOnce();
     expect(child.kill).toHaveBeenCalledTimes(1);
     expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(child.signalCode).toBe("SIGTERM");
   });
 
-  it("escalates a TERM-ignoring child and waits for confirmed SIGKILL close", async () => {
-    const child = childThatClosesOn("SIGKILL", 5);
-    await terminateAppServerChild(child, { close: vi.fn() }, { termGraceMs: 1, killGraceMs: 100 });
-    expect(child.kill).toHaveBeenNthCalledWith(1, "SIGTERM");
-    expect(child.kill).toHaveBeenNthCalledWith(2, "SIGKILL");
-  });
-
-  it("does not mistake a kill error event for process death", async () => {
-    const child = childThatClosesOn("SIGKILL", 5);
-    child.on("error", () => undefined);
-    const kill = child.kill as ReturnType<typeof vi.fn>;
-    kill.mockImplementation((signal: NodeJS.Signals) => {
-      if (signal === "SIGTERM") child.emit("error", new Error("TERM delivery failed"));
-      if (signal === "SIGKILL") {
-        setTimeout(() => {
-          Object.assign(child, { signalCode: signal });
-          child.emit("close", null, signal);
-        }, 5);
-      }
-      return true;
-    });
-
-    await terminateAppServerChild(child, { close: vi.fn() }, { termGraceMs: 1, killGraceMs: 100 });
-
-    expect(child.kill).toHaveBeenNthCalledWith(1, "SIGTERM");
-    expect(child.kill).toHaveBeenNthCalledWith(2, "SIGKILL");
-  });
+  it.each(["none", "sync", "late"] as const)(
+    "waits for confirmed SIGKILL close after an ignored TERM (delivery error: %s)",
+    async (failTerm) => {
+      const child = childThatClosesOn("SIGKILL", 5, failTerm);
+      await terminateAppServerChild(
+        child,
+        { close: vi.fn() },
+        { termGraceMs: 1, killGraceMs: 100 },
+      );
+      expect(child.kill).toHaveBeenNthCalledWith(1, "SIGTERM");
+      expect(child.kill).toHaveBeenNthCalledWith(2, "SIGKILL");
+      expect(child.signalCode).toBe("SIGKILL");
+    },
+  );
 });
 
 /**
@@ -142,16 +153,20 @@ describe("createTailBuffer().forget (tty echo of a delivered sign-in code)", () 
   };
 
   it("forgets a short code, a padded one, and one a terminal split across lines", () => {
-    for (const code of ["x", "a9x", "  spaced-code  ", "abcd1234\refgh5678", "AB\r\nCD"]) {
+    for (const code of [
+      "code-123456",
+      "x",
+      "a9x",
+      "  spaced-code  ",
+      "abcd1234\refgh5678",
+      "AB\r\nCD",
+    ]) {
       const out = echoed(code);
+      expect(out).toContain("rejected");
       for (const part of code.split(/[\r\n]+/)) {
         if (part.trim()) expect(out).not.toContain(part.trim());
       }
     }
-  });
-
-  it("keeps the surrounding diagnostic that makes a failure readable", () => {
-    expect(echoed("code-123456")).toContain("rejected");
   });
 
   it("forgets a code the vendor re-prints IN COLOUR", () => {

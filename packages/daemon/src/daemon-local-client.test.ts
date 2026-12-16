@@ -69,25 +69,26 @@ describe("DaemonLocalClient", () => {
     const { socket, local } = await daemon();
     const request = { mode: "agent", prompt: "equivalence" };
     const accepted = await local.enqueue(request, { idempotencyKey: "k-1", clientId: "test" });
-    await settled(local, accepted.id);
+    const id = accepted.id;
+    expect((await settled(local, id)).state).toBe("succeeded");
 
     // Success: the same durable command reads identically through both transports.
     const replay = { idempotencyKey: "k-1", clientId: "test" };
-    expect(await outcome(local.enqueue(request, replay))).toStrictEqual(
-      await outcome(socket.enqueue(request, replay)),
-    );
-    expect(await outcome(local.status(accepted.id))).toStrictEqual(
-      await outcome(socket.status(accepted.id)),
-    );
-    expect(await outcome(local.list({ id: accepted.id }))).toStrictEqual(
-      await outcome(socket.list({ id: accepted.id })),
-    );
-    expect(await outcome(local.findAccepted(request, replay))).toStrictEqual(
-      await outcome(socket.findAccepted(request, replay)),
-    );
-    expect(await outcome(local.cancel(accepted.id))).toStrictEqual(
-      await outcome(socket.cancel(accepted.id)),
-    );
+    const again = await local.enqueue(request, replay);
+    expect(again).toMatchObject({ id, reused: true });
+    expect(again).toStrictEqual(await socket.enqueue(request, replay));
+    const status = await local.status(id);
+    expect(status).toMatchObject({ id, state: "succeeded" });
+    expect(status).toStrictEqual(await socket.status(id));
+    const rows = await local.list({ id });
+    expect(rows).toMatchObject([{ id, state: "succeeded" }]);
+    expect(rows).toStrictEqual(await socket.list({ id }));
+    const found = await local.findAccepted(request, replay);
+    expect(found).toMatchObject({ id, state: "succeeded" });
+    expect(found).toStrictEqual(await socket.findAccepted(request, replay));
+    const cancelled = await local.cancel(id);
+    expect(cancelled).toMatchObject({ id, cancelled: true });
+    expect(cancelled).toStrictEqual(await socket.cancel(id));
 
     const cases: Array<[string, (client: DaemonClient | DaemonLocalClient) => Promise<unknown>]> = [
       // Typed daemon refusal with code/status/retryable/requiredActions.
@@ -132,16 +133,20 @@ describe("DaemonLocalClient", () => {
       const viaLocal = await outcome(local.status("job-any"));
       const viaSocket = await outcome(socket.status("job-any"));
       expect(viaLocal).toStrictEqual(viaSocket);
+      expect(viaLocal.error?.message).toBe(value instanceof Error ? value.message : value);
+      if (value === thrown[0]) {
+        expect(viaLocal.error).toMatchObject({
+          code: "example_refused",
+          status: 409,
+          retryable: false,
+          context: { head: "run-head", nested: { attempt: 2 } },
+          requiredActions: ["Continue the head run instead."],
+        });
+      } else {
+        expect(viaLocal.error).not.toHaveProperty("status");
+        expect(viaLocal.error).not.toHaveProperty("retryable");
+      }
     }
-    dispatch.mockRejectedValueOnce(thrown[0]);
-    const typed = await outcome(local.status("job-any"));
-    expect(typed.error).toMatchObject({
-      code: "example_refused",
-      status: 409,
-      retryable: false,
-      context: { head: "run-head", nested: { attempt: 2 } },
-      requiredActions: ["Continue the head run instead."],
-    });
     // A result the wire cannot carry is the same typed transport failure.
     dispatch.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
     const missing = await outcome(local.status("job-any"));
@@ -180,13 +185,17 @@ describe("DaemonLocalClient", () => {
     const { server } = await daemon({ listen: false });
     target = server;
     await expect(local.health()).resolves.toMatchObject({ ok: true, servingMode: "normal" });
+    target = undefined;
+    await expect(local.health()).rejects.toThrow("server is not composed yet");
   });
 
   it("keeps caller-owned and server-owned objects apart, as the wire does", async () => {
     const { socket, local } = await daemon();
     const request = { prompt: "apart", nested: { kept: 1, dropped: undefined }, absent: undefined };
-    const { id } = await local.enqueue(request, { clientId: "test" });
+    const pending = local.enqueue(request, { clientId: "test" });
     request.nested.kept = 2;
+    const { id } = await pending;
+    request.nested.kept = 3;
     const first = await local.status(id);
     expect(first.params).toStrictEqual({ prompt: "apart", nested: { kept: 1 } });
     // Undefined fields are absent exactly as on the socket.

@@ -35,14 +35,10 @@ import {
   type RunEvent,
 } from "@claudexor/schema";
 import { readArtifact } from "./artifact-read.js";
-import { projectBulkJob } from "./bulk-worker.js";
 import { streamFilesArtifact } from "./files-artifact-stream.js";
-import {
-  addFinalMessagesEvent,
-  emptyFinalMessagesFold,
-  projectedFinalMessages,
-} from "./final-messages-projection.js";
+import { addFinalMessagesEvent, emptyFinalMessagesFold } from "./final-messages-projection.js";
 import { detailFor } from "./run-projection.js";
+import { eventsParseCountForTests } from "./run-timeline.js";
 import type { DaemonRunRecord } from "./run-record.js";
 import { DaemonControlApiServer } from "./daemon-server.js";
 import { releasedRunReader } from "../../schema/fixtures/run-results-6.2.0.js";
@@ -405,6 +401,9 @@ describe("final-messages discovery and bytes over HTTP", () => {
         expect(res.status).toBe(200);
         const plain = (await res.json()) as { timeline: Record<string, unknown>[] };
         expect(readAs620(plain), JSON.stringify(readAs620.errors)).toBe(true);
+        expect(
+          plain.timeline.filter((row) => row.type === "harness.event").map((row) => row.detail),
+        ).toEqual(["tool_result: ok", "tool_result: error", "context compaction completed", ACK]);
         for (const row of plain.timeline)
           for (const key of keys) expect(row).not.toHaveProperty(key);
       }
@@ -428,30 +427,6 @@ describe("final-messages discovery and bytes over HTTP", () => {
 });
 
 describe("final-messages outcome on run detail", () => {
-  it("serves the recorded pointer beside the unchanged primary output", async () => {
-    const r = finishedRun("# Review\n\nA substantive generated report.", "document");
-    r.append(event(5, "control.requested", { kind: "cancel" }));
-    const detail = ControlRunDetail.parse(requestedDetail(r.record));
-    expect(detail.finalMessages).toEqual(r.pointer);
-    expect(detail.primaryOutput).toMatchObject({ kind: "answer", path: "final/answer.md" });
-    expect(detail.primaryOutput?.text).toBe(`# Answer\n\n${ACK}\n`);
-    const kept = (await projectBulkJob(
-      {
-        kind: "detail",
-        input: {
-          record: r.record,
-          cursor: 5,
-          pending: [],
-          operator: null,
-          children: [],
-          includeFinalMessages: true,
-        },
-      },
-      async () => null,
-    )) as string;
-    expect(ControlRunDetail.parse(JSON.parse(kept)).finalMessages).toEqual(r.pointer);
-  });
-
   it.each([["source_unreadable"], ["publication_failed"]] as const)(
     "serves a %s gap its terminal settled, with no address",
     (reason) => {
@@ -470,7 +445,6 @@ describe("final-messages outcome on run detail", () => {
     const resized = finishedRun("Report.", "document");
     appendFileSync(join(resized.runDir, FINAL_MESSAGES_PATH), "\n");
     expect(requestedDetail(resized.record).finalMessages).toEqual(GONE);
-    expect(projectedFinalMessages(resized.runDir, resized.pointer)).toEqual(GONE);
 
     const missing = finishedRun("Report.", "document");
     rmSync(join(missing.runDir, FINAL_MESSAGES_PATH));
@@ -506,7 +480,6 @@ describe("final-messages outcome on run detail", () => {
       status: 404,
       body: { code: "final_messages_unknown" },
     });
-    expect(projectedFinalMessages(active.runDir, null)).toBeNull();
   });
 
   it("refuses an incomplete declaration while the file still exists", () => {
@@ -527,6 +500,14 @@ describe("final-messages document through the run artifact route", () => {
 
   it("serves the full JSONL over loopback HTTP above 4 MiB and keeps the ordinary primary answer", async () => {
     const r = finishedRun(large, "document");
+    r.append(event(5, "control.requested", { kind: "cancel" }));
+    const direct = ControlRunDetail.parse(requestedDetail(r.record));
+    expect(direct.finalMessages).toEqual(r.pointer);
+    expect(direct.primaryOutput).toMatchObject({
+      kind: "answer",
+      path: "final/answer.md",
+      text: `# Answer\n\n${ACK}\n`,
+    });
     const header = {
       schemaVersion: 1,
       runId: "run-fm",
@@ -552,6 +533,7 @@ describe("final-messages document through the run artifact route", () => {
       expect(enriched.status).toBe(200);
       const { primaryOutput, finalMessages } = ControlRunDetail.parse(await enriched.json());
       expect(primaryOutput).toEqual(ordinary.primaryOutput);
+      expect(finalMessages).toEqual(r.pointer);
       if (!finalMessages || finalMessages.state === "unavailable")
         throw new Error("Expected a document");
       expect(finalMessages).toMatchObject({
@@ -560,6 +542,7 @@ describe("final-messages document through the run artifact route", () => {
         count: 2,
         bytes: expected.byteLength,
         sha256: sha256(expected),
+        throughEventSeq: 3,
       });
       const response = await get(`/runs/run-fm/artifacts/${finalMessages.path}`);
       expect(response.status).toBe(200);
@@ -629,15 +612,23 @@ describe("final-messages document through the run artifact route", () => {
       ETag: `"${r.pointer.sha256}"`,
     });
 
-    // Same size, other bytes: refused before any header is sent.
-    writeFileSync(join(r.runDir, FINAL_MESSAGES_PATH), Buffer.alloc(bytes.byteLength, 0x78));
-    const changed = response();
-    await expect(
-      streamFilesArtifact(result.transfer, changed.stream as unknown as ServerResponse),
-    ).rejects.toThrow("Final messages artifact digest mismatch");
-    expect(changed.stream.writeHead).not.toHaveBeenCalled();
-    expect(changed.chunks).toEqual([]);
-    changed.stream.destroy();
+    // Reuse the descriptor after lookup. Both failures must precede the first byte.
+    for (const [length, reason] of [
+      [bytes.byteLength, "digest"],
+      [bytes.byteLength - 1, "size"],
+    ] as const) {
+      writeFileSync(join(r.runDir, FINAL_MESSAGES_PATH), Buffer.alloc(length, 0x78));
+      const changed = response();
+      try {
+        await expect(
+          streamFilesArtifact(result.transfer, changed.stream as unknown as ServerResponse),
+        ).rejects.toThrow(`Final messages artifact ${reason} mismatch`);
+        expect(changed.stream.writeHead).not.toHaveBeenCalled();
+        expect(changed.chunks).toEqual([]);
+      } finally {
+        changed.stream.destroy();
+      }
+    }
   });
 
   it("keeps every other cap: other large text, an unrecorded document and non-run roots", () => {
@@ -666,6 +657,7 @@ describe("final-messages document through the run artifact route", () => {
       join(r.runDir, "tombstone.yaml"),
       stringify({ run_id: "run-fm", deleted_at: "2026-11-17T01:00:00.000Z", reason: "retention" }),
     );
+    const reads = eventsParseCountForTests();
     expect(
       readArtifact({
         kind: "fetch",
@@ -674,5 +666,6 @@ describe("final-messages document through the run artifact route", () => {
         runArtifact: true,
       }),
     ).toMatchObject({ kind: "error", status: 410, body: { code: "run_expired_by_retention" } });
+    expect(eventsParseCountForTests()).toBe(reads);
   });
 });

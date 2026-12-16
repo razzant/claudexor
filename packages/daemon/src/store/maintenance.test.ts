@@ -13,7 +13,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { Worker } from "node:worker_threads";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BlobFiles, sha256Hex } from "./blob-files.js";
 import { MaintenanceController } from "./maintenance.js";
 import { Obligations } from "./obligations.js";
@@ -65,6 +66,19 @@ async function openStore(
   });
   controllers.push(maintenance);
   return { store, maintenance, blobs };
+}
+async function waitForBarrier(store: EngineStore, sweep: Promise<unknown>) {
+  let settled = false;
+  const finish = () => {
+    settled = true;
+  };
+  void sweep.then(finish, finish);
+  await vi.waitUntil(() => settled || store.facts().flusher.pending_waiters > 0, {
+    timeout: 5000,
+    interval: 5,
+  });
+  if (settled) await sweep;
+  expect(store.facts().flusher.pending_waiters).toBe(1);
 }
 let nextSeq = 1;
 function seedRows(store: EngineStore, n: number): void {
@@ -247,11 +261,9 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
     age(ref.file!);
     const listed = await maintenance.sweepCandidates();
     expect(listed.candidates).toEqual([{ kind: "blob", path: ref.file!, sha: ref.sha256 }]);
-    // Main adopts the file and references it in one tick, then the GC's barrier runs.
-    const sweeping = (async () => {
-      const outcome = await blobs.gc(ref.sha256);
-      return outcome;
-    })();
+    const sweeping = maintenance.sweepOrphans();
+    await waitForBarrier(store, sweeping);
+    // Adopt the candidate after enumeration but before the flusher's acknowledgement.
     store.transaction(() => {
       blobs.insertRow(blobs.prepareBody(Buffer.alloc(70_000, 8)));
       store
@@ -261,7 +273,7 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
         .run(ref.sha256);
     });
     store.flusherControl.tick();
-    expect(await sweeping).toBe("owned");
+    expect(await sweeping).toMatchObject({ keptBlobs: [ref.sha256], removedBlobs: [] });
     expect(existsSync(ref.file!)).toBe(true);
   });
 
@@ -270,20 +282,11 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
     mkdirSync(store.paths.uploads, { recursive: true });
     const gone = join(store.paths.uploads, "gone.part");
     const back = join(store.paths.uploads, "back.part");
-    writeFileSync(gone, "x");
+    // Keep one unowned candidate per pass, independent of directory enumeration order.
     writeFileSync(back, "y");
-    age(gone);
     age(back);
-    const sweeping = maintenance.sweepOrphans();
-    const untilWaiter = () =>
-      new Promise<void>((resolve) => {
-        const poll = () =>
-          store.facts().flusher.pending_waiters >= 1 ? resolve() : setTimeout(poll, 5);
-        poll();
-      });
-    // `back.part` is decided first: no row → parked on the barrier; nothing removed yet.
-    await untilWaiter();
-    expect(existsSync(gone)).toBe(true);
+    const restore = maintenance.sweepOrphans();
+    await waitForBarrier(store, restore);
     expect(existsSync(back)).toBe(true);
     // Before the barrier completes, its upload row (re)appears.
     store.transaction(() =>
@@ -293,30 +296,18 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
         )
         .run(),
     );
-    const firstGeneration = store.facts().flusher.generation;
     store.flusherControl.tick();
-    await new Promise<void>((resolve) => {
-      const poll = () =>
-        store.facts().flusher.acknowledged_generation >= firstGeneration
-          ? resolve()
-          : setTimeout(poll, 5);
-      poll();
-    });
-    // Directory order is not defined: `gone.part` may already have been decided
-    // in that same barrier, or it parks next (a newer generation) and needs one more.
-    const done = sweeping.then(() => "done" as const);
-    const parkedAgain = new Promise<"waiter">((resolve) => {
-      const poll = () =>
-        store.facts().flusher.generation > firstGeneration &&
-        store.facts().flusher.pending_waiters >= 1
-          ? resolve("waiter")
-          : setTimeout(poll, 5);
-      poll();
-    });
-    if ((await Promise.race([done, parkedAgain])) === "waiter") store.flusherControl.tick();
-    const report = await sweeping;
-    expect(report.removedParts).toEqual([gone]);
-    expect(report.keptParts).toEqual([back]);
+    expect(await restore).toMatchObject({ keptParts: [back], removedParts: [] });
+    expect(existsSync(back)).toBe(true);
+
+    writeFileSync(gone, "x");
+    age(gone);
+    const sweep = maintenance.sweepOrphans();
+    await waitForBarrier(store, sweep);
+    expect(existsSync(gone)).toBe(true);
+    store.flusherControl.tick();
+    expect(await sweep).toMatchObject({ removedParts: [gone], keptParts: [back] });
+    expect(existsSync(gone)).toBe(false);
     expect(existsSync(back)).toBe(true);
   });
 
@@ -328,13 +319,7 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
     age(part);
     const key = "upload:flap" as const;
     const sweeping = maintenance.sweepOrphans();
-    const untilWaiter = () =>
-      new Promise<void>((resolve) => {
-        const poll = () =>
-          store.facts().flusher.pending_waiters >= 1 ? resolve() : setTimeout(poll, 5);
-        poll();
-      });
-    await untilWaiter();
+    await waitForBarrier(store, sweeping);
     const g1 = store.facts().flusher.generation;
     // The row appears (INSERT + owner change) and its barrier completes; in that
     // barrier's synchronous acknowledgement the row vanishes again (DELETE +
@@ -359,7 +344,7 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
     });
     store.flusherControl.tick();
     await flapped;
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForBarrier(store, sweeping);
     // No durable prefix may show `uploaded` without its part: the unlink waits for g3.
     expect(g3).toBeGreaterThan(g2);
     expect(g2).toBeGreaterThan(g1);
@@ -375,9 +360,26 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
   it("serializes requests on one worker and refuses after stop", async () => {
     const { store, maintenance } = await openStore();
     seedRows(store, 50);
-    const [a, b] = await Promise.all([maintenance.integrityCheck(), maintenance.integrityCheck()]);
-    expect(a.ok && b.ok).toBe(true);
-    await maintenance.stop();
+    const post = vi.spyOn(Worker.prototype, "postMessage");
+    const sent = () =>
+      post.mock.calls.flatMap(([request], i) =>
+        request.kind === "integrity_check" ? [post.mock.contexts[i]] : [],
+      );
+    try {
+      const both = Promise.allSettled([maintenance.integrityCheck(), maintenance.integrityCheck()]);
+      const first = sent();
+      expect(first).toHaveLength(1);
+      expect(await both).toMatchObject([
+        { status: "fulfilled", value: { ok: true } },
+        { status: "fulfilled", value: { ok: true } },
+      ]);
+      const workers = sent();
+      expect(workers).toHaveLength(2);
+      expect(workers[1]).toBe(first[0]);
+    } finally {
+      post.mockRestore();
+      await maintenance.stop();
+    }
     await expect(maintenance.integrityCheck()).rejects.toMatchObject({ code: "store_closed" });
     expect(statSync(store.paths.database).size).toBeGreaterThan(0);
   });

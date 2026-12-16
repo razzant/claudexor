@@ -223,17 +223,24 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
     // Version 6 moves task-group membership into a column and rebuilds both group
     // indexes on it. Version 8 adds the question-delivery column and its covering
     // pending index. Version 9 adds the start-claim table and indexes for its reads and pruning.
-    expect([...ENGINE_TABLES].sort()).toEqual(
-      [
-        ...V1_TABLES,
-        "account_last_service",
-        "deferred_message",
-        "resource_use",
-        "start_claim",
-      ].sort(),
-    );
+    const tables = [
+      ...V1_TABLES,
+      "account_last_service",
+      "deferred_message",
+      "resource_use",
+      "start_claim",
+    ].sort();
+    expect([...ENGINE_TABLES].sort()).toEqual(tables);
 
     const upgraded = await openGraph(root);
+    expect(
+      upgraded.store
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
+        )
+        .all()
+        .map((row) => row["name"]),
+    ).toEqual(tables);
     expect(readSchemaIdentity(upgraded.store.db)).toMatchObject({
       applicationId: ENGINE_APPLICATION_ID,
       userVersion: ENGINE_SCHEMA_VERSION,
@@ -319,8 +326,11 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
     const second = await openGraph(root);
     expect(second.graph.accounts).not.toBe(first.graph.accounts);
     const services = second.graph.accounts.services!;
-    expect(order(services, "M", [a, b])).toEqual({ b: 1, a: 2 });
-    expect(services.latest([a, b])).toEqual([
+    const changes = second.store.prepare("SELECT total_changes() AS n");
+    const before = changes.get();
+    const profiles = [a, b, profile("c")];
+    expect(order(services, "M", profiles)).toEqual({ b: 1, a: 2 });
+    expect(services.latest(profiles)).toEqual([
       {
         harness_id: "fake",
         profile_id: "a",
@@ -334,6 +344,7 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
         observed_at: "2026-10-13T10:00:00.000Z",
       },
     ]);
+    expect(changes.get()).toEqual(before);
     // Refusal marks are bounded process memory: a restart forgets them, the order survives.
     expect(second.graph.accounts.observations.liveRefusals()).toEqual([]);
     services.serve(b, "M", producer("run-3"));
@@ -424,18 +435,6 @@ describeStore("durable last-served facts (engine store schema v2)", () => {
     expect(order(evidence.services!, "M", [a])).toEqual({ a: 1 });
     evidence.observations.clearSubject("fake", "a");
     expect(order(evidence.services!, "M", [a])).toEqual({});
-  });
-
-  it("reads write nothing", async () => {
-    const f = await openGraph(tempRoot());
-    const services = f.graph.accounts.services!;
-    const [a, b] = [profile("a"), profile("b")];
-    services.serve(a, "M", producer("run-1"));
-    const changes = () => (f.store.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
-    const before = changes();
-    services.orders("fake", "M", [a, b]);
-    services.latest([a, b]);
-    expect(changes()).toBe(before);
   });
 
   it("lives as long as its store: global recovery keeps it, closing the store retires it", async () => {

@@ -1,3 +1,4 @@
+import type { ResourceStorePort } from "@claudexor/daemon";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("@claudexor/schema", () => import("../../schema/src/index.js"));
 vi.mock("@claudexor/control-api", () => import("../../control-api/src/index.js"));
@@ -55,7 +56,7 @@ const config = () =>
   });
 function fixture() {
   vi.mocked(loadConfig).mockReturnValue(config());
-  const resources = { resolve: vi.fn(() => []) };
+  const resources = { resolve: vi.fn<ResourceStorePort["resolve"]>(() => []) };
   const prep = createDeferredStartPreparation({
     resources,
     accounts: {},
@@ -99,6 +100,13 @@ describe("canonical production deferred-start preparation", () => {
     expect(requirements).toHaveBeenCalledTimes(1);
     expect(route).not.toHaveBeenCalled();
     expect(ControlRunStartRequest.safeParse(captured).success).toBe(false);
+    expect(captured.effort).toBeUndefined();
+    const resolved = resolveRunInputDefaults(oneShotRunInput(captured), {
+      config: executionRunConfig(process.cwd(), captured.deferredDefaults),
+      registryIds: ["codex", "claude"],
+    });
+    expect(resolved.reviewerEffort).toBeUndefined();
+    expect(resolved.efforts).toEqual({ codex: "high" });
   });
   it("never inherits the predecessor's per-request credit approval (#842)", async () => {
     const f = fixture();
@@ -171,17 +179,6 @@ describe("canonical production deferred-start preparation", () => {
     expect(resolved.efforts).toEqual({ codex: "low" });
     expect(resolved.reviewerEffort).toBe("low");
   });
-  it("freezes a Settings level per lane only: no run-wide scalar is invented", async () => {
-    const f = fixture();
-    const captured = await f.prep.capture(f.predecessor, f.request);
-    expect(captured.effort).toBeUndefined();
-    const resolved = resolveRunInputDefaults(oneShotRunInput(captured), {
-      config: executionRunConfig(process.cwd(), captured.deferredDefaults),
-      registryIds: ["codex", "claude"],
-    });
-    expect(resolved.reviewerEffort).toBeUndefined();
-    expect(resolved.efforts).toEqual({ codex: "high" });
-  });
   it("records which efforts an inherited family lane supplied: an explicit equal level stays the draft's", async () => {
     const f = fixture();
     const predecessor = {
@@ -241,13 +238,31 @@ describe("canonical production deferred-start preparation", () => {
   });
   it("rechecks resources and requirements plus the actual orchestrator route owner at dispatch", async () => {
     const f = fixture();
-    const captured = await f.prep.capture(f.predecessor, f.request);
-    await f.prep.validate(captured);
-    expect(f.resources.resolve).toHaveBeenCalledTimes(3);
+    const refs = [{ resourceId: "file-1" }];
+    const heldBy = { owner: "deferred_message", id: "draft-1" } as const;
+    const file = {
+      resource_id: "file-1",
+      kind: "file",
+      mime: "text/plain",
+      name: "notes.txt",
+      sha256: "sha256:" + "a".repeat(64),
+      size_bytes: 5,
+      path: "/fixture/notes.txt",
+    } as const;
+    f.resources.resolve.mockReturnValue([file]);
+    const captured = await f.prep.capture(f.predecessor, { ...f.request, attachments: refs });
+    expect(f.resources.resolve.mock.calls).toEqual([[refs]]);
+    expect(captured.attachments).toEqual(refs);
+    await f.prep.validate(captured, heldBy);
+    expect(f.resources.resolve.mock.calls.slice(1)).toEqual([
+      [refs, heldBy],
+      [refs, heldBy],
+    ]);
     expect(requirements).toHaveBeenCalledTimes(2);
     expect(buildRunOrchestrator).toHaveBeenCalledWith(expect.objectContaining({ p: captured }));
     expect(route).toHaveBeenCalledWith(
       expect.objectContaining({
+        attachments: [file],
         continuation: { retain: true, from: { runId: "run-p" } },
         models: { codex: "model-a" },
         credentialProfileId: null,
@@ -256,7 +271,7 @@ describe("canonical production deferred-start preparation", () => {
     requirements.mockRejectedValueOnce(
       Object.assign(new Error("MIME revoked"), { code: "attachment_unsupported" }),
     );
-    await expect(f.prep.validate(captured)).rejects.toMatchObject({
+    await expect(f.prep.validate(captured, heldBy)).rejects.toMatchObject({
       code: "attachment_unsupported",
     });
     expect(route).toHaveBeenCalledTimes(1);

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import type { Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ControlModelOperationDetail,
+  ControlModelSourcesAccountsResponse,
   ControlOperationCatalog,
   ControlProblem,
   ModelUsage,
@@ -62,155 +64,66 @@ async function fixture(services: DaemonControlApiOptions["services"], recovery =
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-  return { request, daemon };
+  return { request, daemon, server };
 }
 
 describe("raw model operation HTTP surface", () => {
-  it("discovers the typed refusal projection before creating a text operation", async () => {
-    const createModelOperation = vi.fn(async () => detail());
-    const f = await fixture({ createModelOperation });
-    const catalog = ControlOperationCatalog.parse(await (await f.request("/operations")).json());
-    const post = catalog.operations.find(
-      (op) => op.method === "POST" && op.path === "/v2/model-operations",
-    );
-    expect(post?.parameters).toContainEqual(
-      expect.objectContaining({
-        name: "typedRefusals",
-        location: "query",
-        enum: ["true", "false"],
-      }),
-    );
-    const send = (query: string) =>
-      f.request(`/model-operations${query}`, { request: ref }, { "Idempotency-Key": "display" });
-    for (const query of ["", "?typedRefusals=false"]) {
-      expect((await send(query)).status).toBe(202);
-      expect(createModelOperation).toHaveBeenLastCalledWith(ref, "display");
-    }
-    expect((await send("?typedRefusals=true")).status).toBe(202);
-    expect(createModelOperation).toHaveBeenLastCalledWith(
-      ref,
-      "display",
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      true,
-    );
-    const all = "?typedRefusals=true&captureFailureEvidence=true&captureRoutingEvidence=true";
-    expect((await send(all)).status).toBe(202);
-    expect(createModelOperation).toHaveBeenLastCalledWith(
-      ref,
-      "display",
-      true,
-      undefined,
-      undefined,
-      true,
-      true,
-    );
-    for (const value of ["", "1", "TRUE", "false&typedRefusals=true"])
-      expect((await send(`?typedRefusals=${value}`)).status).toBe(400);
-    expect(createModelOperation).toHaveBeenCalledTimes(4);
-  });
-
-  it("negotiates exact failure capture without changing the body or unrelated query compatibility", async () => {
-    const createModelOperation = vi.fn(async () => detail());
-    const f = await fixture({ createModelOperation });
-    const headers = { "Idempotency-Key": "capture" };
-    for (const suffix of ["", "?captureFailureEvidence=false", "?unrelated=ignored"]) {
-      expect(
-        (await f.request(`/model-operations${suffix}`, { request: ref }, headers)).status,
-      ).toBe(202);
-      expect(createModelOperation).toHaveBeenLastCalledWith(ref, "capture");
-    }
-    expect(
-      (
-        await f.request(
-          "/model-operations?captureFailureEvidence=true&unrelated=ignored",
-          { request: ref },
-          headers,
-        )
-      ).status,
-    ).toBe(202);
-    expect(createModelOperation).toHaveBeenLastCalledWith(ref, "capture", true);
-    for (const value of ["", "1", "TRUE", "true&captureFailureEvidence=false"]) {
-      expect(
-        (
-          await f.request(
-            `/model-operations?captureFailureEvidence=${value}`,
-            { request: ref },
-            headers,
-          )
-        ).status,
-      ).toBe(400);
-    }
-    expect(createModelOperation).toHaveBeenCalledTimes(4);
-    expect(
-      OPERATION_CATALOG.operations.find(
+  it.each([
+    {
+      name: "typedRefusals",
+      key: "display",
+      cases: [
+        ["?typedRefusals=true", [undefined, undefined, undefined, undefined, true]],
+        [
+          "?typedRefusals=true&captureFailureEvidence=true&captureRoutingEvidence=true",
+          [true, undefined, undefined, true, true],
+        ],
+      ],
+      repeated: "false&typedRefusals=true",
+    },
+    {
+      name: "captureFailureEvidence",
+      key: "capture",
+      cases: [
+        ["?unrelated=ignored", []],
+        ["?captureFailureEvidence=true&unrelated=ignored", [true]],
+      ],
+      repeated: "true&captureFailureEvidence=false",
+    },
+    {
+      name: "captureEffortEvidence",
+      key: "effort",
+      cases: [
+        ["?captureEffortEvidence=true&unrelated=ignored", [undefined, true]],
+        ["?captureEffortEvidence=true&captureFailureEvidence=true", [true, true]],
+      ],
+      repeated: "true&captureEffortEvidence=false",
+    },
+  ] as const)(
+    "negotiates $name on text operations and preserves legacy calls",
+    async ({ name, key, cases, repeated }) => {
+      const createModelOperation = vi.fn(async () => detail());
+      const f = await fixture({ createModelOperation });
+      const catalog = ControlOperationCatalog.parse(await (await f.request("/operations")).json());
+      const post = catalog.operations.find(
         (op) => op.method === "POST" && op.path === "/v2/model-operations",
-      )?.parameters,
-    ).toContainEqual(
-      expect.objectContaining({
-        name: "captureFailureEvidence",
-        location: "query",
-        enum: ["true", "false"],
-      }),
-    );
-  });
-  it("negotiates effort capture independently while preserving omitted/false calls", async () => {
-    const createModelOperation = vi.fn(async () => detail());
-    const f = await fixture({ createModelOperation });
-    const headers = { "Idempotency-Key": "effort" };
-    for (const query of ["", "?captureEffortEvidence=false"]) {
-      expect((await f.request(`/model-operations${query}`, { request: ref }, headers)).status).toBe(
-        202,
       );
-      expect(createModelOperation).toHaveBeenLastCalledWith(ref, "effort");
-    }
-    expect(
-      (
-        await f.request(
-          "/model-operations?captureEffortEvidence=true&unrelated=ignored",
-          { request: ref },
-          headers,
-        )
-      ).status,
-    ).toBe(202);
-    expect(createModelOperation).toHaveBeenLastCalledWith(ref, "effort", undefined, true);
-    expect(
-      (
-        await f.request(
-          "/model-operations?captureEffortEvidence=true&captureFailureEvidence=true",
-          { request: ref },
-          headers,
-        )
-      ).status,
-    ).toBe(202);
-    expect(createModelOperation).toHaveBeenLastCalledWith(ref, "effort", true, true);
-    for (const value of ["", "1", "TRUE", "true&captureEffortEvidence=false"]) {
-      expect(
-        (
-          await f.request(
-            `/model-operations?captureEffortEvidence=${value}`,
-            { request: ref },
-            headers,
-          )
-        ).status,
-      ).toBe(400);
-    }
-    expect(createModelOperation).toHaveBeenCalledTimes(4);
-    expect(
-      OPERATION_CATALOG.operations.find(
-        (op) => op.method === "POST" && op.path === "/v2/model-operations",
-      )?.parameters,
-    ).toContainEqual(
-      expect.objectContaining({
-        name: "captureEffortEvidence",
-        location: "query",
-        enum: ["true", "false"],
-      }),
-    );
-  });
-
+      expect(post?.parameters).toContainEqual(
+        expect.objectContaining({ name, location: "query", enum: ["true", "false"] }),
+      );
+      const send = (query: string) =>
+        f.request(`/model-operations${query}`, { request: ref }, { "Idempotency-Key": key });
+      for (const [query, args] of [["", []], [`?${name}=false`, []], ...cases] as const) {
+        createModelOperation.mockClear();
+        expect((await send(query)).status).toBe(202);
+        expect(createModelOperation.mock.calls).toStrictEqual([[ref, key, ...args]]);
+      }
+      createModelOperation.mockClear();
+      for (const value of ["", "1", "TRUE", repeated])
+        expect((await send(`?${name}=${value}`)).status).toBe(400);
+      expect(createModelOperation).not.toHaveBeenCalled();
+    },
+  );
   it.each([
     { levels: [], declared: undefined, modalities: [] },
     { levels: ["high", "ultra"], declared: ["text", "image"], modalities: ["text", "image"] },
@@ -467,7 +380,13 @@ describe("raw model operation HTTP surface", () => {
         status: 410,
       });
     });
-    const f = await fixture({ getModelOperation, cancelModelOperation, readModelResult });
+    const createModelOperation = vi.fn(async () => detail());
+    const f = await fixture({
+      getModelOperation,
+      cancelModelOperation,
+      readModelResult,
+      createModelOperation,
+    });
     expect((await f.request("/model-operations/job-model")).status).toBe(200);
     const gone = await f.request("/model-operations/job-model/result");
     expect(gone.status).toBe(410);
@@ -480,6 +399,7 @@ describe("raw model operation HTTP surface", () => {
     expect(await cancelled.json()).toMatchObject({ state: "cancelled" });
     expect(cancelModelOperation).toHaveBeenCalledWith("job-model", "user_cancelled");
     expect(f.daemon.enqueue).not.toHaveBeenCalled();
+    expect(createModelOperation).not.toHaveBeenCalled();
   });
 
   it.each([true, false])(
@@ -637,6 +557,14 @@ describe("raw model operation HTTP surface", () => {
     const modelCatalog = vi.fn(async () => catalog);
     const modelAccountCatalog = vi.fn(async () => accountView);
     const source = { id: "codex", label: "Codex", credentialHarness: "codex" };
+    const imageGeneration = {
+      models: ["gpt-image-2"],
+      modelsProvenance: "fixture",
+      inputMimes: ["image/png", "image/jpeg", "image/webp"],
+      maxInputImages: 5,
+      maxInputImagesProvenance: "fixture",
+      supportedOptions: ["size", "quality", "background", "n"],
+    };
     const modelSources = vi.fn(async (view?: "accounts") => ({
       sources: [
         view
@@ -644,15 +572,24 @@ describe("raw model operation HTTP surface", () => {
               ...source,
               processingPreferences: ["standard", "fast", "economy"],
               accountCatalog: true,
+              imageGeneration: structuredClone(imageGeneration),
             }
           : source,
       ],
     }));
     const f = await fixture({ modelCatalog, modelAccountCatalog, modelSources });
     expect(await (await f.request("/model-sources")).json()).toEqual({ sources: [source] });
-    expect(await (await f.request("/model-sources?view=accounts")).json()).toMatchObject({
-      sources: [{ accountCatalog: true, processingPreferences: ["standard", "fast", "economy"] }],
-    });
+    const accounts = ControlModelSourcesAccountsResponse.parse(
+      await (await f.request("/model-sources?view=accounts")).json(),
+    );
+    expect(accounts.sources).toEqual([
+      {
+        ...source,
+        accountCatalog: true,
+        processingPreferences: ["standard", "fast", "economy"],
+        imageGeneration,
+      },
+    ]);
     const legacy = (await (await f.request("/model-sources/codex/models")).json()) as {
       models: Array<Record<string, unknown>>;
     };
@@ -712,11 +649,19 @@ describe("raw model operation HTTP surface", () => {
     const f = await fixture({ modelCatalog });
     const path =
       "/model-sources/codex/models?credentialProfileId=a&requestedModel=unlisted%2Fmodel";
-    const legacy = await (await f.request(path)).json();
-    const explicitFalse = await (await f.request(path + "&includeAdmission=false")).json();
-    expect(legacy).toEqual(explicitFalse);
-    expect(legacy).not.toHaveProperty("admission");
-    expect(legacy).not.toHaveProperty("clientVersion");
+    for (const suffix of ["", "&includeAdmission=false"]) {
+      const legacy = await f.request(path + suffix);
+      expect(legacy.status).toBe(200);
+      expect(await legacy.json()).toEqual({
+        source: "codex",
+        credentialProfileId: "a",
+        sourceProgram: null,
+        accountFingerprint: "a",
+        observedAt: "2026-10-09T00:00:00.000Z",
+        provenance: "provider_http",
+        models: [],
+      });
+    }
     const modern = await f.request(path + "&includeAdmission=true");
     expect(modern.status).toBe(200);
     expect(await modern.json()).toEqual(catalog);
@@ -755,28 +700,41 @@ describe("raw model operation HTTP surface", () => {
     const response = await invalid.request("/model-operations/job-model");
     expect(response.status).toBe(500);
     expect(await response.json()).toMatchObject({ code: "invalid_service_response" });
-    const createModelOperation = vi.fn(async () => detail());
-    const lookupModelOperation = vi.fn(async () => detail());
-    const recovery = await fixture({ createModelOperation, lookupModelOperation }, true);
-    expect(
-      (
-        await recovery.request(
-          "/model-operations",
-          { request: ref },
-          { "Idempotency-Key": "recovery" },
-        )
-      ).status,
-    ).toBe(503);
-    const lookup = await recovery.request(
-      "/model-operations/lookup",
-      { request: ref },
-      { "Idempotency-Key": "recovery" },
+    const service = vi.fn(async (): Promise<never> => {
+      throw new Error("unexpected model service during recovery");
+    });
+    const recovery = await fixture(
+      {
+        createModelOperation: service,
+        lookupModelOperation: service,
+        modelSources: service,
+        modelCatalog: service,
+        getModelOperation: service,
+        readModelResult: service,
+        acknowledgeModelResult: service,
+        cancelModelOperation: service,
+      },
+      true,
     );
-    expect(lookup.status).toBe(503);
-    expect(await lookup.json()).toMatchObject({ code: "daemon_recovery_only" });
-    expect((await recovery.request("/model-sources")).status).toBe(503);
-    expect(createModelOperation).not.toHaveBeenCalled();
-    expect(lookupModelOperation).not.toHaveBeenCalled();
+    const job = "/model-operations/job-model";
+    for (const [path, body] of [
+      ["/model-sources", undefined],
+      ["/model-sources/codex/models", undefined],
+      ["/model-operations", { request: ref }],
+      ["/model-operations/lookup", { request: ref }],
+      [job, undefined],
+      [job + "/result", undefined],
+      [job + "/ack", { sha256: ref.sha256 }],
+      [job + "/control", { action: "cancel", reasonCode: "user_cancelled" }],
+    ] as const) {
+      const denied = await recovery.request(path, body, { "Idempotency-Key": "recovery" });
+      expect(denied.status, path).toBe(503);
+      expect(ControlProblem.parse(await denied.json()), path).toMatchObject({
+        code: "daemon_recovery_only",
+        retryable: true,
+      });
+    }
+    expect(service).not.toHaveBeenCalled();
     const advertised = OPERATION_CATALOG.operations.filter((op) =>
       op.path.startsWith("/v2/model-"),
     );
@@ -844,14 +802,17 @@ describe("catalog HTTP read lifetime", () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    let completed = false;
     const createModelOperation = vi.fn(async () => {
       entered();
       await gate;
-      completed = true;
       return detail();
     });
-    const f = await fixture({ createModelOperation });
+    const cancelModelOperation = vi.fn();
+    const f = await fixture({ createModelOperation, cancelModelOperation });
+    const closed = vi.fn();
+    (Reflect.get(f.server, "server") as Server).once("request", (_req, res) =>
+      res.once("close", closed),
+    );
     const controller = new AbortController();
     const pending = f
       .request(
@@ -861,11 +822,17 @@ describe("catalog HTTP read lifetime", () => {
         controller.signal,
       )
       .catch((e) => e);
-    await active;
-    controller.abort();
-    await pending;
-    release();
-    await vi.waitFor(() => expect(completed).toBe(true));
+    try {
+      await active;
+      controller.abort();
+      expect(await pending).toMatchObject({ name: "AbortError" });
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    } finally {
+      release();
+    }
+    // Drain the actual handler, including any reaction to the lost response.
+    await f.server.stop();
+    expect(cancelModelOperation).not.toHaveBeenCalled();
     expect(createModelOperation).toHaveBeenCalledExactlyOnceWith(ref, "detached");
   });
 });
@@ -884,25 +851,29 @@ it("exposes preparation timings only on a negotiated operation GET, including ol
     getModelOperation,
     createModelOperation: async () => ({ ...detail(), preparation }),
   });
-  for (const query of ["", "?includePreparation=false"])
-    expect(
-      await (await f.request("/model-operations/job-model" + query)).json(),
-    ).not.toHaveProperty("preparation");
-  expect(getModelOperation).toHaveBeenLastCalledWith("job-model");
-  expect(
-    await (await f.request("/model-operations/job-model?includePreparation=true")).json(),
-  ).toMatchObject({ preparation });
-  expect(getModelOperation).toHaveBeenLastCalledWith("job-model", true);
-  expect(
-    await (
-      await f.request("/model-operations", { request: ref }, { "Idempotency-Key": "replay-timing" })
-    ).json(),
-  ).not.toHaveProperty("preparation");
-  expect((await f.request("/model-operations/job-model?includePreparation=invalid")).status).toBe(
-    400,
+  const get = (query: string) => f.request("/model-operations/job-model" + query);
+  for (const query of ["", "?includePreparation=false"]) {
+    getModelOperation.mockClear();
+    const legacy = await get(query);
+    expect(legacy.status).toBe(200);
+    expect(await legacy.json()).toEqual(detail());
+    expect(getModelOperation).toHaveBeenCalledExactlyOnceWith("job-model");
+  }
+  getModelOperation.mockClear();
+  const modern = await get("?includePreparation=true");
+  expect(modern.status).toBe(200);
+  expect(await modern.json()).toEqual({ ...detail(), preparation });
+  expect(getModelOperation).toHaveBeenCalledExactlyOnceWith("job-model", true);
+  const post = await f.request(
+    "/model-operations",
+    { request: ref },
+    { "Idempotency-Key": "replay-timing" },
   );
+  expect(post.status).toBe(202);
+  expect(await post.json()).toEqual(detail());
+  expect((await get("?includePreparation=invalid")).status).toBe(400);
   getModelOperation.mockResolvedValueOnce(detail());
-  expect(
-    await (await f.request("/model-operations/job-model?includePreparation=true")).json(),
-  ).not.toHaveProperty("preparation");
+  const old = await get("?includePreparation=true");
+  expect(old.status).toBe(200);
+  expect(await old.json()).toEqual(detail());
 });

@@ -2,10 +2,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { ModelCallRequest, type ModelPayloadRef } from "@claudexor/schema";
+import { ModelCallRequest } from "@claudexor/schema";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 import { readModelPayload } from "../model-operation-execution.js";
-import type { ModelPayloadStore } from "../model-operations.js";
 import { resourceFixture, type ResourceFixture } from "./test-support/resource-fixture.js";
 
 const hold = vi.hoisted(() => ({
@@ -72,46 +71,42 @@ describe("model request bytes leave the request thread", () => {
     ]);
     expect(outcome).toBe("entered");
     expect(settled).toBe(false);
+    expect(f.resources.readModel(ref)).toEqual(body);
     hold.release?.();
     expect(await reading).toEqual(body);
-    expect(f.resources.readModel(ref)).toEqual(body);
+    const path = hold.path;
     hold.path = "";
-    writeFileSync(f.blobs.filePath(ref.sha256.slice(7)), Buffer.from("tampered"));
-    await expect(f.resources.readModelAsync(ref)).rejects.toMatchObject({
-      code: "resource_digest_mismatch",
-    });
-    expect(() => f.resources.readModel(ref)).toThrow(
-      expect.objectContaining({ code: "resource_digest_mismatch" }),
-    );
-    rmSync(f.blobs.filePath(ref.sha256.slice(7)));
+    for (const changed of [Buffer.from("tampered"), Buffer.alloc(body.length, 1)]) {
+      writeFileSync(path, changed);
+      await expect(f.resources.readModelAsync(ref)).rejects.toMatchObject({
+        code: "resource_digest_mismatch",
+      });
+      expect(() => f.resources.readModel(ref)).toThrow(
+        expect.objectContaining({ code: "resource_digest_mismatch" }),
+      );
+    }
+    rmSync(path);
     await expect(f.resources.readModelAsync(ref)).rejects.toMatchObject({
       code: "resource_unavailable",
     });
   });
 
-  it("keeps the synchronous payload parser on readModel", () => {
-    const body = ModelCallRequest.parse({
+  it("keeps the synchronous payload parser on readModel", async () => {
+    const f = await open();
+    const body = {
       source: "codex",
       model: "test-model",
       account: { mode: "pin", profileId: "fixture" },
       messages: [{ role: "system", content: "own conversation" }],
+    };
+    const ref = f.resources.publishModel(Buffer.from(JSON.stringify(body)));
+    const asyncRead = vi.spyOn(f.resources, "readModelAsync");
+    expect(readModelPayload(f.resources, ref, ModelCallRequest, "ModelCallRequest")).toEqual({
+      ...body,
+      tools: [],
+      toolChoice: "auto",
+      options: {},
     });
-    const ref = {
-      resourceId: "res_sync",
-      sha256: "sha256:" + "ab".repeat(32),
-      sizeBytes: 1,
-    } satisfies ModelPayloadRef;
-    const unused = (): never => {
-      throw new Error("the result parser only reads");
-    };
-    const store: ModelPayloadStore = {
-      readModel: () => Buffer.from(JSON.stringify(body)),
-      readModelAsync: () => Promise.reject(new Error("result parse must stay synchronous")),
-      publishModel: unused,
-      releaseModel: unused,
-      expireModel: unused,
-      listModelResources: unused,
-    };
-    expect(readModelPayload(store, ref, ModelCallRequest, "ModelCallRequest")).toEqual(body);
+    expect(asyncRead).not.toHaveBeenCalled();
   });
 });

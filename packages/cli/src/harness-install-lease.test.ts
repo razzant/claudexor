@@ -1,26 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { acquireHarnessInstallLease } from "./harness-install-lease.js";
-
-describe("harness install lease", () => {
-  it("gives a safe manual remedy when a live-looking lock stays busy", () => {
-    const home = mkdtempSync(join(tmpdir(), "claudexor-install-lease-remedy-"));
-    const first = acquireHarnessInstallLease(home, 0);
-    try {
-      expect(() => acquireHarnessInstallLease(home, 0)).toThrow(
-        /if this persists after that installer exits, verify no installer is running, remove that exact directory, and retry/,
-      );
-    } finally {
-      first.release();
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-});
-
-import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 
 it("reclaims a lease after its recorded owner exited, then excludes a second owner", () => {
   const home = mkdtempSync(join(tmpdir(), "claudexor-dead-install-lease-"));
@@ -39,6 +22,9 @@ it("reclaims a lease after its recorded owner exited, then excludes a second own
     expect(() => acquireHarnessInstallLease(home, 0)).toThrow(/another claudexor harness install/);
     lease.release();
     lease = acquireHarnessInstallLease(home, 0);
+    expect(() => acquireHarnessInstallLease(home, 0)).toThrow(
+      /if this persists after that installer exits, verify no installer is running, remove that exact directory, and retry/,
+    );
   } finally {
     lease?.release();
     rmSync(home, { recursive: true, force: true });

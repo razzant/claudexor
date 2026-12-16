@@ -131,7 +131,7 @@ describe("setup login terminal transport resolver", () => {
       const helper = join(root, "fake-conpty-helper");
       writeFileSync(
         helper,
-        `#!/bin/sh\n[ "$1" = "--probe" ] || exit 2\nprintf '${CONPTY_HELPER_PROTOCOL}\\t${CONPTY_HELPER_ARCHITECTURE}\\n'\n`,
+        `#!/bin/sh\n[ "$1" = "--probe" ] || exit 2\nprintf 'claudexor-conpty-helper-v1\\tx64\\n'\n`,
         { mode: 0o700 },
       );
       chmodSync(helper, 0o700);
@@ -178,17 +178,21 @@ describe("setup login terminal transport resolver", () => {
         });
       }
 
-      writeFileSync(helper, "#!/bin/sh\nprintf 'wrong-version\\n'\n", { mode: 0o700 });
-      expect(
-        await resolvePtyWrappedCommand("/vendor", [], {
-          platform: "win32",
-          helperPath: helper,
-        }),
-      ).toMatchObject({
-        status: "probe_failed",
-        errorCode: "terminal_transport_probe_failed",
-      });
-
+      for (const banner of [
+        `wrong-version\\t${CONPTY_HELPER_ARCHITECTURE}`,
+        "claudexor-conpty-helper-v1\\tunknown",
+      ]) {
+        writeFileSync(helper, `#!/bin/sh\nprintf '${banner}\\n'\n`, { mode: 0o700 });
+        expect(
+          await resolvePtyWrappedCommand("/vendor", [], {
+            platform: "win32",
+            helperPath: helper,
+          }),
+        ).toMatchObject({
+          status: "probe_failed",
+          errorCode: "terminal_transport_probe_failed",
+        });
+      }
       const irregular = join(root, "helper-directory");
       mkdirSync(irregular);
       expect(
@@ -215,8 +219,14 @@ describe("ConPTY helper control parser", () => {
     expect(parser.finish()).not.toHaveProperty("raw");
   });
 
+  const started = Buffer.from("claudexor-conpty-helper-v1\tstarted\t5432\n");
+  it("accepts a complete control record at the byte limit", () => {
+    const parser = createConptyControlParser(started.length);
+    parser.push(started);
+    expect(parser.finish()).toMatchObject({ started: true, childPid: 5432, malformed: false });
+  });
   it.each([
-    [Buffer.alloc(17, 0x41), 16],
+    [started, started.length - 1],
     [Buffer.from("not-the-protocol\n"), 4096],
     [Buffer.from(`${CONPTY_HELPER_PROTOCOL}\terror\t0\t1\n`), 4096],
     [
@@ -224,7 +234,7 @@ describe("ConPTY helper control parser", () => {
       4096,
     ],
     [Buffer.alloc(0), 4096],
-  ])("fails closed on bounded or malformed control input", (input, limit) => {
+  ])("fails closed on bounded or malformed control input %#", (input, limit) => {
     const parser = createConptyControlParser(limit);
     parser.push(input);
     expect(parser.finish().malformed).toBe(true);

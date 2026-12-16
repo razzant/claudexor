@@ -21,8 +21,7 @@ import { runCliHarness, type CliRunLoopOptions } from "@claudexor/core";
 import { EngineStore } from "@claudexor/daemon";
 import { HarnessRunSpec, type Attachment, type HarnessEvent } from "@claudexor/schema";
 import { createClaudeAdapter } from "../../harness-claude/src/index.js";
-import { DECLINE_MESSAGE } from "../../harness-claude/src/interactive.js";
-import { unavailableDenyMessage } from "../../harness-claude/src/question-outcome.js";
+import { DECLINED, CHANNEL_FAILURE } from "./test-support/claude-question-replies.js";
 import {
   createAttemptTelemetry,
   observeAttemptTelemetry,
@@ -320,6 +319,8 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     ]);
     const path = `/runs/${run.runId}/interactions/${interaction!.interactionId}/answer`;
     const longLabel = native[0]!.options[1].label as string;
+    expect(native[0]!.question.length).toBeGreaterThan(2000);
+    expect(longLabel.length).toBeGreaterThan(500);
     for (const answers of [
       [{ questionId: "q9", selectedLabels: [longLabel] }],
       [
@@ -371,13 +372,6 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
         },
       },
     });
-    // Old-mapping replay: the bounded display prefixes never stand in.
-    const sent = frames[0]!["response"]["response"]["updatedInput"]["answers"] as Record<
-      string,
-      string
-    >;
-    expect(Object.keys(sent)).not.toContain(native[0]!.question.slice(0, 2000));
-    expect(Object.values(sent)).not.toContain(longLabel.slice(0, 500));
     expect(interactionEvents(run.runDir).map((event) => event["type"])).toEqual([
       "interaction.requested",
       "interaction.answered",
@@ -443,7 +437,7 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     ).toMatchObject({ status: 200, body: { accepted: true, status: "delivered" } });
     expect((await f.terminal(run.id)).state).toBe("succeeded");
     expect(nativeAnswers(run.runDir).map((frame) => frame["response"]["response"])).toEqual([
-      { behavior: "deny", message: DECLINE_MESSAGE, interrupt: false },
+      { behavior: "deny", message: DECLINED, interrupt: false },
     ]);
     // A decline is not an answer: the run records no interaction.answered.
     expect(interactionEvents(run.runDir).map((event) => event["type"])).toEqual([
@@ -453,7 +447,7 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     const events = f.harnessEvents.get(run.runId)!;
     expect(unavailableRecords(events)).toEqual([]);
     expect(questionRecord(events)).toMatchObject({
-      text: `AskUserQuestion returned an error instead of answers: ${DECLINE_MESSAGE}`,
+      text: `AskUserQuestion returned an error instead of answers: ${DECLINED}`,
       payload: { tool: "AskUserQuestion", tool_use_id: "toolu-ask", session_input: "open" },
     });
   }, 30_000);
@@ -503,7 +497,12 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
       answers: [{ questionId: "q3", selectedLabels: [interaction.questions[0].options[0].label] }],
     });
     expect(refused.result.isError).toBe(true);
-    expect(JSON.stringify(refused.result)).toContain("rejected");
+    expect(refused.result.structuredContent).toMatchObject({
+      failure: {
+        code: "rejected",
+        context: { runId: run.runId, interactionId: interaction.interactionId, status: "rejected" },
+      },
+    });
     await f.pending(run.runId, 1);
     const answered = await mcp.tool("claudexor_answer_interaction", {
       runId: run.runId,
@@ -599,7 +598,7 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     for (const frame of nativeAnswers(run.runDir))
       expect(frame["response"]["response"]).toEqual({
         behavior: "deny",
-        message: DECLINE_MESSAGE,
+        message: DECLINED,
         interrupt: false,
       });
     expect(interactionEvents(run.runDir).map((event) => event["type"])).toEqual([
@@ -617,7 +616,7 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     const interactionId = interactionEvents(run.runDir)[0]?.["payload"]?.["interaction_id"];
     expect(interactionId).toBe("ask-1");
     expect(nativeAnswers(run.runDir).map((frame) => frame["response"]["response"])).toEqual([
-      { behavior: "deny", message: DECLINE_MESSAGE, interrupt: false },
+      { behavior: "deny", message: DECLINED, interrupt: false },
     ]);
     expect(interactionEvents(run.runDir).map((event) => event["type"])).toEqual([
       "interaction.requested",
@@ -628,7 +627,7 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     const events = f.harnessEvents.get(run.runId)!;
     expect(unavailableRecords(events)).toEqual([]);
     expect(questionRecord(events)?.text).toBe(
-      `AskUserQuestion returned an error instead of answers: ${DECLINE_MESSAGE}`,
+      `AskUserQuestion returned an error instead of answers: ${DECLINED}`,
     );
     const late = await f.http("POST", `/runs/${run.runId}/interactions/${interactionId}/answer`, {
       answers: [{ questionId: "q1", selectedLabels: [native[0]!.options[0].label] }],
@@ -736,7 +735,7 @@ describe("a Claude question Claudexor could not answer is never a human decline 
     const native = longQuestions();
     const run = await f.started(native, { scenario: "channel_fails" });
     expect((await f.terminal(run.id)).state).toBe("succeeded");
-    const message = unavailableDenyMessage("answer_channel_failed");
+    const message = CHANNEL_FAILURE;
     expect(nativeAnswers(run.runDir).map((frame) => frame["response"]["response"])).toEqual([
       { behavior: "deny", message, interrupt: false },
     ]);
@@ -777,7 +776,8 @@ describe("a Claude question Claudexor could not answer is never a human decline 
     const f = await fixture();
     const run = await f.started(fixtureQuestion, { scenario: "no_channel" });
     expect((await f.terminal(run.id)).state).toBe("succeeded");
-    const message = unavailableDenyMessage("no_answer_channel");
+    const message =
+      "Claudexor could not obtain an answer to these questions (this run has no answer channel); this is not the user's decision. Continue with your best assumptions and state them explicitly.";
     expect(nativeAnswers(run.runDir).map((frame) => frame["response"]["response"])).toEqual([
       { behavior: "deny", message, interrupt: false },
     ]);

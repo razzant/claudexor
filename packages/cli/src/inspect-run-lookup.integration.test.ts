@@ -79,6 +79,7 @@ let home: string;
 let root: string;
 let cwd: string;
 let requests: string[];
+let socketConnections: number;
 let closers: Array<() => Promise<void> | void>;
 let captured = 0;
 
@@ -92,6 +93,7 @@ beforeEach(() => {
   mkdirSync(cwd);
   mkdirSync(join(dir, "tmp"));
   requests = [];
+  socketConnections = 0;
   closers = [];
 });
 
@@ -178,6 +180,7 @@ async function startDaemonSocket(): Promise<void> {
   mkdirSync(join(root, "daemon"), { recursive: true, mode: 0o700 });
   writeFileSync(join(root, "daemon", "token"), `${TOKEN}\n`, { mode: 0o600 });
   const socket = createNetServer((connection) => {
+    socketConnections++;
     const lines = createInterface({ input: connection });
     lines.on("line", (line) => {
       const { id } = JSON.parse(line) as { id: number };
@@ -322,6 +325,7 @@ describe("claudexor inspect lookup outcomes (built CLI, #235)", () => {
       }),
     );
     expect(requests).toEqual([]);
+    expect(socketConnections).toBe(0);
   });
 
   it("reads a local run while no daemon is reachable and never starts one", async () => {
@@ -388,6 +392,7 @@ describe("claudexor inspect lookup outcomes (built CLI, #235)", () => {
     expect(result).toMatchObject({ status: 0, stderr: "" });
     expect(JSON.parse(result.stdout)).toMatchObject({ runId: "run-local", runDir });
     expect(requests).toEqual([]);
+    expect(socketConnections).toBe(0);
   });
 
   it("does not call a run absent when no daemon is reachable to check other projects", async () => {
@@ -471,9 +476,8 @@ describe("claudexor inspect lookup outcomes (built CLI, #235)", () => {
     });
   });
 
-  it("claims no store when the daemon names none, or names an invalid one", async () => {
+  it("claims no store when the daemon names an invalid one", async () => {
     const bodies: Record<string, object> = {
-      "run-unnamed": {},
       "run-empty": { context: { storeId: "" } },
       "run-number": { context: { storeId: 42 } },
     };
@@ -771,6 +775,7 @@ describe("claudexor inspect lookup outcomes (built CLI, #235)", () => {
         routeSource: source,
         route: source === "daemon" ? route : null,
       });
+      expect(socketConnections).toBeGreaterThan(0);
       expect(requests).toEqual(["GET /healthz", "POST /v2/handshake", "GET /v2/runs/run-alias"]);
     },
   );

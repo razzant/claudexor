@@ -8,6 +8,7 @@ import { ControlRunStartRequest, RunProcessScopeOutcome } from "@claudexor/schem
 import { processTiming } from "@claudexor/util";
 import { settleDeferredPredecessor } from "./test-support/deferred-terminal.js";
 import { sqlFixture } from "./test-support/sql-fixture.js";
+import { threadTurnServices } from "../../../cli/src/thread-turn-services.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -74,16 +75,17 @@ describe("large bodies are written off the request thread before their synchrono
     expect((record.result as { output: string }).output).toBe(output);
     // Params, the accepted event, the result and the updated event: all staged.
     expect(f.bodies().length).toBeGreaterThanOrEqual(4);
-    expect(f.bodies().filter((write) => write.written)).toEqual([]);
+    expect(f.bodies().every((write) => write.written === false)).toBe(true);
   });
 
   it("stages a large turn prompt before the turn commits", async () => {
     const f = await fixture();
     const thread = f.graph.threads.createThread({});
     const prompt = "t".repeat(80_000);
-    await f.graph.threads.stageTurnPrompt(thread.id, prompt);
-    const turn = f.graph.threads.createTurn(thread.id, prompt);
-    expect(f.graph.threads.turnsFor(thread.id).map((row) => row.id)).toContain(turn.id);
+    const services = threadTurnServices(f.graph.threads, f.graph.resources);
+    const turn = await services.createThreadTurn(thread.id, prompt, {});
+    expect(turn).toMatchObject({ thread_id: thread.id, prompt });
+    expect(f.graph.threads.turnsFor(thread.id)).toMatchObject([{ id: turn.id, prompt }]);
     expect(f.bodies()).toEqual([expect.objectContaining({ bytes: 80_000, written: false })]);
   });
 
@@ -108,7 +110,7 @@ describe("large bodies are written off the request thread before their synchrono
     });
     const draft = f.bodies().slice(before);
     expect(draft.length).toBeGreaterThan(0);
-    expect(draft.filter((write) => write.written)).toEqual([]);
+    expect(draft.every((write) => write.written === false)).toBe(true);
   });
 
   it("stages a promoted draft's acceptance before the promotion commits", async () => {
@@ -154,7 +156,7 @@ describe("large bodies are written off the request thread before their synchrono
     // The draft, then the successor's parameters and its acceptance record.
     const writes = f.bodies().slice(before);
     expect(writes.length).toBeGreaterThanOrEqual(3);
-    expect(writes.filter((write) => write.written)).toEqual([]);
+    expect(writes.every((write) => write.written === false)).toBe(true);
   });
 
   it("lets the blob GC take a staged body only while nothing owns it; its owner then writes it", async () => {

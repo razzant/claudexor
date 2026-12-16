@@ -475,7 +475,7 @@ describe("the includeBlocking opt-in over real SQLite (#628)", () => {
       "delivered",
     );
     const done = (await f.readBlocking(["job-mixed"]))[0]!;
-    expect(done).toEqual({ status: "running", pending: false, token: done.token, problem: null });
+    expect(known(done, "running", false)).not.toBe(after.token);
     await release();
   });
 
@@ -486,12 +486,17 @@ describe("the includeBlocking opt-in over real SQLite (#628)", () => {
     const blobs = vi.spyOn(f.blobs, "read");
     await f.readBlocking([...targets, ...targets]);
     expect(batch).toHaveBeenCalledOnce();
-    expect(f.pending.pendingIdentityDigest).toHaveBeenCalledTimes(6);
+    expect(
+      vi
+        .mocked(f.pending.pendingIdentityDigest)
+        .mock.calls.map(([run]) => run)
+        .sort(),
+    ).toEqual(["run-async", "run-bad", "run-blocking", "run-legacy", "run-mixed", "run-none"]);
     for (const reader of [...bodies, blobs]) expect(reader).not.toHaveBeenCalled();
     await release();
   });
 
-  it("reads a port that cannot tell the kinds apart as blocking, and trusts a stated false", async () => {
+  it("keeps the compact token stable and defaults unknown pending delivery to blocking", async () => {
     const record = {
       jobId: "job-a",
       runId: "run-a",
@@ -500,16 +505,20 @@ describe("the includeBlocking opt-in over real SQLite (#628)", () => {
       state: "running" as const,
       createdAt: TIME,
     };
-    const observe = (digest: ReturnType<typeof digestPendingIdentities>) =>
+    const observe = (digest: ReturnType<typeof digestPendingIdentities>, compact = false) =>
       readRunObservations(
-        { observationRecords: () => [record] },
+        { observationRecords: () => [compact ? { ...record, epoch: "e".repeat(32) } : record] },
         { snapshotPendingIdentities: async (ids) => new Map(ids.map((id) => [id, digest])) },
         STORE,
         ["job-a"],
         undefined,
-        { includeBlocking: true },
+        compact ? undefined : { includeBlocking: true },
       );
     const unknownKind = digestPendingIdentities(["question-a"]);
+    // SHA-256/base64url for the original compact facts, including the question identity digest.
+    const expectedDigest = "ycBFUK9QznRPRPKrI6Xw8Zi3ubmfNowNqfQHRtBRljY";
+    expect((await observe(unknownKind, true))[0]?.token).toBe(expectedDigest);
+    expect((await observe(unknownKind, true))[0]?.token).toBe(expectedDigest);
     expect((await observe(unknownKind))[0]).toMatchObject({ pending: true, blocking: true });
     expect((await observe({ ...unknownKind, blocking: false }))[0]).toMatchObject({
       blocking: false,
@@ -521,10 +530,12 @@ describe("the includeBlocking opt-in over real SQLite (#628)", () => {
 describe("post-commit observation notices", () => {
   function listen(f: Awaited<ReturnType<typeof fixture>>) {
     const notices: Array<string[] | undefined> = [];
-    const unsubscribe = f.store.observations.subscribe((changed) =>
-      notices.push(changed && [...changed].sort()),
-    );
-    return { notices, unsubscribe };
+    const transactions: boolean[] = [];
+    const unsubscribe = f.store.observations.subscribe((changed) => {
+      transactions.push(f.store.inTransaction);
+      notices.push(changed && [...changed].sort());
+    });
+    return { notices, unsubscribe, transactions };
   }
   function row(f: Awaited<ReturnType<typeof fixture>>, id: string) {
     return prepareCommandRow(
@@ -536,18 +547,19 @@ describe("post-commit observation notices", () => {
 
   it("names a committed command's job and run after COMMIT, and nothing for a rollback", async () => {
     const f = await fixture();
-    const { notices, unsubscribe } = listen(f);
+    const { notices, unsubscribe, transactions } = listen(f);
     runMutation(f.store, (tx) => {
       applyCommandInTx(tx, row(f, "job-a"), "accept");
       expect(notices).toEqual([]);
     });
     expect(notices).toEqual([["job-a", "run-job-a"]]);
+    expect(transactions).toEqual([false]);
     expect(() =>
       runMutation(f.store, (tx) => {
         applyCommandInTx(tx, row(f, "job-b"), "accept");
         throw new Error("injected rollback");
       }),
-    ).toThrow();
+    ).toThrow("injected rollback");
     expect(f.queries.observationRecords(["job-b"])).toEqual([]);
     expect(notices).toHaveLength(1);
     unsubscribe();
@@ -558,23 +570,26 @@ describe("post-commit observation notices", () => {
   it("names the run and every job bound to it when its question is asked or answered", async () => {
     const f = await fixture();
     f.seed("job-a", { runId: "run-a" });
-    const { notices } = listen(f);
+    f.seed("job-b", { runId: "run-a" });
+    f.seed("job-c", { runId: "unrelated" });
+    const { notices, transactions } = listen(f);
+    const addresses = ["job-a", "job-b", "run-a"];
     f.pending.request(question("run-a", "question-a"));
-    expect(notices).toEqual([["job-a", "run-a"]]);
+    expect(notices).toEqual([addresses]);
     expect(f.pending.resolve("run-a", "question-a", "answered")).toBe("resolved");
-    expect(notices).toEqual([
-      ["job-a", "run-a"],
-      ["job-a", "run-a"],
-    ]);
+    expect(transactions).toEqual([false, false]);
+    expect(notices).toEqual([addresses, addresses]);
   });
 
   it("keeps a throwing observer from failing the commit or starving other observers", async () => {
     const f = await fixture();
-    f.store.observations.subscribe(() => {
+    const faulty = vi.fn(() => {
       throw new Error("observer defect");
     });
+    f.store.observations.subscribe(faulty);
     const { notices } = listen(f);
     runMutation(f.store, (tx) => applyCommandInTx(tx, row(f, "job-a"), "accept"));
+    expect(faulty).toHaveBeenCalledOnce();
     expect(notices).toEqual([["job-a", "run-job-a"]]);
     expect(f.queries.observationRecords(["job-a"])).toHaveLength(1);
   });

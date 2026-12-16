@@ -1,18 +1,22 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { constants, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
-import { EXTERNAL_WRITE_BLOCK_BYTES } from "./external-files.js";
 import {
   resourceFixture,
   uploadRequest,
   type ResourceFixture,
 } from "./test-support/resource-fixture.js";
 
+const blockBytes = 1024 * 1024;
 /** Every positioned write of an upload part, as the pool received it. */
-const parts = vi.hoisted(() => ({ writes: [] as number[], capacities: new Set<number>() }));
+const parts = vi.hoisted(() => ({
+  flags: [] as number[],
+  writes: [] as number[],
+  capacities: new Set<number>(),
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -20,6 +24,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     open: async (...args: Parameters<typeof actual.open>) => {
       const handle = await actual.open(...args);
       if (!String(args[0]).endsWith(".part")) return handle;
+      parts.flags.push(Number(args[1]));
       const write = handle.write.bind(handle);
       handle.write = (async (...writeArgs: Parameters<typeof write>) => {
         const [bytes] = writeArgs;
@@ -42,10 +47,11 @@ const describeStore = sqliteAvailable ? describe : describe.skip;
 const roots: string[] = [];
 const fixtures: ResourceFixture[] = [];
 afterEachClosed(async () => {
+  const owned = roots.splice(0);
+  parts.flags.length = 0;
   parts.writes.length = 0;
   parts.capacities.clear();
   for (const opened of fixtures.splice(0)) await opened.close();
-  const owned = roots.splice(0);
   return () => {
     for (const root of owned) rmSync(root, { recursive: true, force: true });
   };
@@ -65,21 +71,21 @@ async function* network(body: Buffer, size: number): AsyncIterable<Uint8Array> {
 describeStore("an upload is accepted in large blocks", () => {
   it("writes a body sent in 64 KiB chunks as 1 MiB O_DSYNC blocks, byte-exact", async () => {
     const f = await fixture();
-    const body = randomBytes(3 * EXTERNAL_WRITE_BLOCK_BYTES + 768 * 1024);
+    const body = randomBytes(3 * blockBytes + 768 * 1024);
     const sha256 = `sha256:${createHash("sha256").update(body).digest("hex")}`;
     const status = f.resources.create({ ...uploadRequest, sizeBytes: body.length }, "blocks");
     expect(await f.resources.write(status.uploadId, network(body, 64 * 1024))).toMatchObject({
       state: "uploaded",
       receivedBytes: body.length,
     });
-    expect([...parts.capacities]).toEqual([EXTERNAL_WRITE_BLOCK_BYTES]);
-    expect(parts.writes).toEqual([
-      EXTERNAL_WRITE_BLOCK_BYTES,
-      EXTERNAL_WRITE_BLOCK_BYTES,
-      EXTERNAL_WRITE_BLOCK_BYTES,
-      768 * 1024,
-    ]);
-    expect(readFileSync(join(f.store.paths.uploads, `${status.uploadId}.part`))).toEqual(body);
+    const sync = process.platform === "win32" ? 0x04000000 : constants.O_DSYNC;
+    expect(parts.flags.length).toBeGreaterThan(0);
+    for (const flags of parts.flags) expect(flags & sync).toBe(sync);
+    expect([...parts.capacities]).toEqual([blockBytes]);
+    expect(parts.writes).toEqual([blockBytes, blockBytes, blockBytes, 768 * 1024]);
+    expect(readFileSync(join(f.store.paths.uploads, `${status.uploadId}.part`)).equals(body)).toBe(
+      true,
+    );
     const finalized = await f.resources.finalize(status.uploadId, sha256, "blocks-final");
     expect(finalized).toMatchObject({ sha256 });
   });
@@ -98,7 +104,9 @@ describeStore("an upload is accepted in large blocks", () => {
     const sha256 = `sha256:${createHash("sha256").update(supplied).digest("hex")}`;
     const status = f.resources.create({ ...uploadRequest, sizeBytes: supplied.length }, "reused");
     await f.resources.write(status.uploadId, producer());
-    expect(readFileSync(join(f.store.paths.uploads, `${status.uploadId}.part`))).toEqual(supplied);
+    expect(
+      readFileSync(join(f.store.paths.uploads, `${status.uploadId}.part`)).equals(supplied),
+    ).toBe(true);
     expect(parts.writes).toEqual([supplied.length]);
     expect([...parts.capacities]).toEqual([supplied.length]);
     expect(await f.resources.finalize(status.uploadId, sha256, "reused-final")).toMatchObject({
@@ -124,7 +132,7 @@ describeStore("an upload is accepted in large blocks", () => {
 
   it("refuses the chunk that exceeds the declared size before writing it, and a wrong total", async () => {
     const f = await fixture();
-    const body = randomBytes(EXTERNAL_WRITE_BLOCK_BYTES / 2);
+    const body = randomBytes(blockBytes / 2);
     const over = f.resources.create({ ...uploadRequest, sizeBytes: body.length - 1 }, "over");
     await expect(f.resources.write(over.uploadId, network(body, 4096))).rejects.toMatchObject({
       code: "upload_size_exceeded",

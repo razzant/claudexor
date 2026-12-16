@@ -9,6 +9,7 @@ import {
 import { quotaControlServices } from "./quota-services.js";
 
 const at = "2099-10-15T12:00:00Z";
+const resetObservedAt = "2099-10-15T11:45:00Z";
 function registry() {
   const snapshot = {
     subject: {
@@ -55,7 +56,7 @@ function registry() {
         ...emptyResourceFacet(),
         value: [],
         source: "fixture",
-        observed_at: at,
+        observed_at: resetObservedAt,
         freshness: "stale",
       },
       diagnostics: emptyResourceFacet(),
@@ -90,8 +91,11 @@ describe("complete passive resources/freshness negotiation", () => {
       "fresh",
       "unknown",
     ]);
-    expect(response.snapshots[0]!.freshness).toBe("stale");
-    expect(response.resources[0]!.resets.freshness).toBe("stale");
+    expect(response.snapshots[0]).toMatchObject({ freshness: "stale", observed_at: at });
+    expect(response.resources[0]!.resets).toMatchObject({
+      freshness: "stale",
+      observed_at: resetObservedAt,
+    });
     expect(response.resources[0]!.balances.value).toBeNull();
     expect(r.refreshWithCursor).not.toHaveBeenCalled();
     expect(r.read).not.toHaveBeenCalled();

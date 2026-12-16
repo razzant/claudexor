@@ -45,6 +45,9 @@ afterAll(async () => {
   await provider.stop();
 });
 beforeEach(() => {
+  vi.stubEnv(MODEL_ENV, undefined);
+  vi.stubEnv("CLAUDEXOR_OPENROUTER_MODEL", undefined);
+  vi.stubEnv("CLAUDEXOR_RAWAPI_MODEL", undefined);
   provider.reset();
   process.env[KEY_ENV] = "sk-contract";
 });
@@ -52,7 +55,7 @@ afterEach(() => {
   delete process.env[KEY_ENV];
   vi.unstubAllEnvs();
   removeOwnedDirs();
-});
+}, 0); // Synchronous cleanup has no elapsed-time verdict (#376).
 
 const openrouter = (extra: Record<string, unknown> = {}) =>
   createRawApiAdapter({
@@ -105,6 +108,7 @@ describe("a request without a chosen model is never sent (#395)", () => {
     ["Ask", () => runAsk()],
   ])("%s without any choice refuses before spending, naming the remedy once", async (_m, run) => {
     const result = await run();
+    expect(provider.gets).toEqual([]);
     expect(provider.posts).toEqual([]);
     expect(result.lifecycle).toBe("failed");
     const failure = failureRecord(result.runDir);
@@ -114,9 +118,9 @@ describe("a request without a chosen model is never sent (#395)", () => {
     expect(failure.safeMessage).toContain("openrouter needs a model and none is selected");
     expect(failure.safeMessage).toContain("nothing was sent");
     expect(failure.safeMessage).toContain("claudexor models --harness openrouter");
-    expect(failure.safeMessage).toContain(
-      "claudexor settings set harness.openrouter.default_model",
-    );
+    expect(
+      failure.safeMessage.split("claudexor settings set harness.openrouter.default_model"),
+    ).toHaveLength(2);
     expect(failure.safeMessage).toContain(MODEL_ENV);
     expect(failure.nextActions.join("\n")).toContain("default_model");
   });
@@ -140,6 +144,7 @@ describe("a request without a chosen model is never sent (#395)", () => {
     ],
   ])("a %s is no model", async (_name, run) => {
     const result = await run();
+    expect(provider.gets).toEqual([]);
     expect(provider.posts).toEqual([]);
     expect(failureRecord(result.runDir).code).toBe("model_selection_required");
   });
@@ -166,6 +171,7 @@ describe("a request without a chosen model is never sent (#395)", () => {
       contextMode: "off",
       credentialProfileId: "work",
     });
+    expect(provider.gets).toEqual([]);
     expect(provider.posts).toEqual([]);
     expect(failureRecord(result.runDir).code).toBe("model_selection_required");
   });
@@ -182,11 +188,16 @@ describe("a request without a chosen model is never sent (#395)", () => {
       reviewers: [],
     }).run({ repoRoot: noProject(), prompt: "2+2?", mode: "ask", contextMode: "off" });
     expect(result.lifecycle, result.summary).toBe("succeeded");
+    expect(provider.gets).toEqual([]);
     expect(provider.posts).toEqual([]);
     expect(local).toHaveLength(1);
     const degraded = runEvents(result.runDir).find((e) => e.type === "route.pool.degraded");
     expect(degraded?.payload["dropped_lanes"]).toEqual([
-      expect.objectContaining({ harness_id: "proved-route", stage: "model" }),
+      expect.objectContaining({
+        harness_id: "proved-route",
+        stage: "model",
+        detail: expect.stringContaining("proved-route needs a model and none is selected"),
+      }),
     ]);
   });
 
@@ -207,8 +218,13 @@ describe("a request without a chosen model is never sent (#395)", () => {
       harnesses: ["openrouter", "reader"],
     });
     expect(result.lifecycle).toBe("failed");
+    expect(provider.gets).toEqual([]);
     expect(provider.posts).toEqual([]);
     expect(local).toEqual([]);
+    expect(failureRecord(result.runDir)).toMatchObject({
+      code: "model_selection_required",
+      safeMessage: expect.stringContaining("openrouter needs a model and none is selected"),
+    });
   });
 
   it("the adapter itself refuses a model-less direct dispatch before any POST (a continuity summary)", async () => {
@@ -230,39 +246,28 @@ describe("a request without a chosen model is never sent (#395)", () => {
 });
 
 describe("the chosen model reaches admission, sizing, the POST and the receipt (#395)", () => {
-  it("a run override is admitted, sizes the packet, is sent and is the receipt, byte-identical", async () => {
-    provider.answers = [{ patch: PATCH }];
-    const result = await runAgent(openrouter(), { models: { openrouter: "vendor/big" } });
-    expect(result.lifecycle, result.summary).toBe("succeeded");
-    expect(provider.posts[0]!.body.model).toBe("vendor/big");
-    expect(sentPacket(provider.posts[0]).budget?.model).toBe("vendor/big");
-    expect(requestedModel(result.runDir)).toBe("vendor/big");
-    expect(provider.gets.length).toBeGreaterThan(0); // the catalog was read to admit it
-  });
-
-  it("a saved harness default needs no run choice, once saved", async () => {
-    useConfig({ harnesses: { openrouter: { default_model: "vendor/big" } } });
-    provider.answers = [{ patch: PATCH }];
-    const result = await runAgent();
-    expect(result.lifecycle, result.summary).toBe("succeeded");
-    expect(provider.posts[0]!.body.model).toBe("vendor/big");
-    expect(sentPacket(provider.posts[0]).budget?.model).toBe("vendor/big");
-    expect(requestedModel(result.runDir)).toBe("vendor/big");
-  });
-
-  it("an environment choice is admitted like any other and discloses where it came from", async () => {
-    vi.stubEnv(MODEL_ENV, "vendor/big");
-    provider.answers = [{ patch: PATCH }];
-    const result = await runAgent();
-    expect(result.lifecycle, result.summary).toBe("succeeded");
-    expect(provider.posts[0]!.body.model).toBe("vendor/big");
-    expect(sentPacket(provider.posts[0]).budget?.model).toBe("vendor/big");
-    expect(requestedModel(result.runDir)).toBe("vendor/big");
-    expect(provider.gets.length).toBeGreaterThan(0);
-    expect(attemptRecord(result.runDir)).not.toContain("process_crash");
-    const titles = JSON.stringify(runEvents(result.runDir));
-    expect(titles).toContain(MODEL_ENV);
-  });
+  it.each(["run", "saved", "environment"])(
+    "uses the %s choice for admission, sizing, dispatch and receipt",
+    async (source) => {
+      if (source === "saved")
+        useConfig({ harnesses: { openrouter: { default_model: "vendor/big" } } });
+      if (source === "environment") vi.stubEnv(MODEL_ENV, "vendor/big");
+      provider.answers = [{ patch: PATCH }];
+      const result = await runAgent(
+        openrouter(),
+        source === "run" ? { models: { openrouter: "vendor/big" } } : {},
+      );
+      expect(result.lifecycle, result.summary).toBe("succeeded");
+      expect(provider.posts.map((p) => p.body.model)).toEqual(["vendor/big"]);
+      expect(sentPacket(provider.posts[0]).budget?.model).toBe("vendor/big");
+      expect(requestedModel(result.runDir)).toBe("vendor/big");
+      expect(provider.gets.length).toBeGreaterThan(0);
+      if (source === "environment") {
+        expect(attemptRecord(result.runDir)).not.toContain("process_crash");
+        expect(JSON.stringify(runEvents(result.runDir))).toContain(MODEL_ENV);
+      }
+    },
+  );
 
   it("the precedence is run over saved over environment", async () => {
     provider.catalog = ["vendor/run", "vendor/saved", "vendor/env"];
@@ -310,23 +315,26 @@ describe("a chosen model keeps the catalog's verdict (#395 x INV-104)", () => {
   });
 
   it.each([
-    ["run", () => runAsk(openrouter(), { models: { openrouter: "vendor/unlisted" } })],
-    [
-      "environment",
-      () => {
-        vi.stubEnv(MODEL_ENV, "vendor/unlisted");
-        return runAsk();
-      },
-    ],
-  ])("a %s model on an unavailable catalog is forwarded unchanged and says so", async (_n, run) => {
-    provider.catalog = 503;
-    const result = await run();
-    expect(result.lifecycle, result.summary).toBe("succeeded");
-    expect(provider.posts.map((post) => post.body.model)).toEqual(["vendor/unlisted"]);
-    expect(JSON.stringify(runEvents(result.runDir))).toContain(
-      'model \\"vendor/unlisted\\" could not be verified',
-    );
-  });
+    ["run", "vendor/unlisted"],
+    ["environment", "vendor/unlisted"],
+    ["run", "vendor/big"],
+  ])(
+    "forwards the %s choice %s unchanged on the same key when the catalog is unavailable",
+    async (source, model) => {
+      provider.catalog = 503;
+      if (source === "environment") vi.stubEnv(MODEL_ENV, model);
+      const result = await runAsk(
+        openrouter(),
+        source === "run" ? { models: { openrouter: model } } : {},
+      );
+      expect(result.lifecycle, result.summary).toBe("succeeded");
+      expect(provider.gets).toEqual(["Bearer sk-contract", "Bearer sk-contract"]);
+      expect(provider.posts).toMatchObject([{ auth: "Bearer sk-contract", body: { model } }]);
+      expect(JSON.stringify(runEvents(result.runDir))).toContain(
+        `so model \\"${model}\\" could not be verified; it is sent unchanged on the same key`,
+      );
+    },
+  );
 
   it("a rejected key still refuses a chosen model, sending nothing", async () => {
     provider.catalog = 401;
@@ -355,6 +363,7 @@ describe("the real registry's two instances (#395)", () => {
 
   it.each(["openrouter", "raw-api"])("%s has no hidden model: nothing is sent", async (id) => {
     const result = await askOn(useRegistry(), id);
+    expect(provider.gets).toEqual([]);
     expect(provider.posts).toEqual([]);
     expect(failureRecord(result.runDir).code).toBe("model_selection_required");
   });
@@ -366,14 +375,26 @@ describe("the real registry's two instances (#395)", () => {
     expect(generic.lifecycle, generic.summary).toBe("succeeded");
     expect(provider.posts.map((post) => post.body.model)).toEqual(["vendor/raw"]);
     // The generic instance's choice does not reach OpenRouter.
-    provider.posts.length = 0;
-    const leaked = await askOn(useRegistry(), "openrouter");
-    expect(provider.posts).toEqual([]);
-    expect(failureRecord(leaked.runDir).code).toBe("model_selection_required");
-    // Its own variable does, and the other instance keeps its own.
+    const expectUnset = async (id: string) => {
+      provider.posts.length = 0;
+      provider.gets.length = 0;
+      const result = await askOn(useRegistry(), id);
+      expect(provider.gets).toEqual([]);
+      expect(provider.posts).toEqual([]);
+      expect(failureRecord(result.runDir).code).toBe("model_selection_required");
+    };
+    await expectUnset("openrouter");
     vi.stubEnv("CLAUDEXOR_OPENROUTER_MODEL", "vendor/or");
-    const own = await askOn(useRegistry(), "openrouter");
-    expect(own.lifecycle, own.summary).toBe("succeeded");
-    expect(provider.posts.map((post) => post.body.model)).toEqual(["vendor/or"]);
+    for (const [id, model] of [
+      ["openrouter", "vendor/or"],
+      ["raw-api", "vendor/raw"],
+    ] as const) {
+      provider.posts.length = 0;
+      const own = await askOn(useRegistry(), id);
+      expect(own.lifecycle, own.summary).toBe("succeeded");
+      expect(provider.posts.map((post) => post.body.model)).toEqual([model]);
+    }
+    vi.stubEnv("CLAUDEXOR_RAWAPI_MODEL", undefined);
+    await expectUnset("raw-api");
   });
 });

@@ -87,9 +87,13 @@ describe("SQL recovery and the existing queue", () => {
       await vi.waitFor(async () => expect(await client.health()).toMatchObject({ active: 0 }));
       // The rejection microtask has recorded the terminal failure before stop.
       await Promise.resolve();
+      expect(
+        prune.mock.results.some((result) => result.type === "throw" && result.value === problem),
+      ).toBe(true);
       if (code === "runner_termination_unconfirmed")
         await expect(server.stopForStoreRecovery()).rejects.toMatchObject({
           code: "daemon_shutdown_unconfirmed",
+          cause: problem,
         });
       else await expect(server.stopForStoreRecovery()).resolves.toBeUndefined();
       prune.mockRestore();

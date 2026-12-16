@@ -332,8 +332,30 @@ describe("single-connection legacy import", () => {
     expect(receipt.unclassified).toBe(3);
     const db = new DatabaseSync(f.options.databasePath);
     try {
-      expect(db.prepare("SELECT state,error FROM command").get()).toMatchObject({
+      const unclassified = db
+        .prepare(
+          "SELECT seq, type, reason, CAST(payload AS TEXT) AS payload FROM unclassified ORDER BY seq",
+        )
+        .all();
+      expect(
+        unclassified.map(({ payload, ...row }) => ({
+          ...row,
+          payload: JSON.parse(String(payload)),
+        })),
+      ).toEqual([
+        { seq: 3, type: "run.event", reason: "duplicate_terminal", payload: event },
+        { seq: 4, type: "run.event", reason: "duplicate_terminal", payload: { ...event, seq: 2 } },
+        { seq: 5, type: "future.record", reason: "unknown_type", payload: { exact: "unknown" } },
+      ]);
+      expect(
+        db
+          .prepare(
+            "SELECT state, json_extract(CAST(error AS TEXT),'$.errorCode') AS code FROM command",
+          )
+          .get(),
+      ).toEqual({
         state: "interrupted",
+        code: "duplicate_terminal",
       });
       expect(db.prepare("SELECT count(*) AS n FROM run_terminal").get()).toEqual({ n: 0 });
       expect(db.prepare("SELECT max(seq) AS n FROM event").get()).toEqual({ n: 5 });
@@ -378,6 +400,7 @@ describe("single-connection legacy import", () => {
     const receipt = await runLegacyImport(f.options);
     const db = new DatabaseSync(f.options.databasePath);
     try {
+      expect(db.prepare("SELECT value FROM meta WHERE key='migration'").get()).toBeDefined();
       const sql = new ImportContext(db, join(f.options.resourceStoreDir, "blobs"));
       db.prepare("UPDATE event SET payload=?").run(Buffer.from('{"wrong":true}'));
       expect(() =>
@@ -399,6 +422,12 @@ describe("single-connection legacy import", () => {
         },
       }),
     ).rejects.toThrow(expect.objectContaining({ code: "store_import_source_changed" }));
+    const after = new DatabaseSync(f.options.databasePath, { readOnly: true });
+    try {
+      expect(after.prepare("SELECT value FROM meta WHERE key='migration'").get()).toBeUndefined();
+    } finally {
+      after.close();
+    }
   });
   it("imports one partition of many command updates with every update holding its own slot (#446)", async () => {
     // Retained accept/update pairs with ordinary inline payloads in ONE partition: each update's

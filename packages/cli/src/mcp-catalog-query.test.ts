@@ -19,11 +19,6 @@ const { catalogQuery } = await import("./mcp-catalog-query.js");
 describe("catalogQuery __accounts routing (MCP accounts default is cached)", () => {
   beforeEach(() => controlApiFetch.mockClear());
 
-  it("defaults to the cached credential-profiles listing (no snapshot fan-out)", async () => {
-    await catalogQuery("__accounts");
-    expect(controlApiFetch).toHaveBeenCalledWith(expect.anything(), "/credential-profiles");
-  });
-
   it("fresh:true opts into the atomic snapshot form", async () => {
     await catalogQuery("__accounts", false, { fresh: true });
     expect(controlApiFetch).toHaveBeenCalledWith(
@@ -33,14 +28,17 @@ describe("catalogQuery __accounts routing (MCP accounts default is cached)", () 
   });
 
   it("anything but fresh:true stays cached", async () => {
+    await catalogQuery("__accounts");
     await catalogQuery("__accounts", false, {});
     await catalogQuery("__accounts", false, { fresh: false });
-    // Each listing joins the additive routing-evidence read; neither refreshes.
+    const cached = [
+      "/credential-profiles",
+      "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true",
+    ];
     expect(controlApiFetch.mock.calls.map(([, path]) => path)).toEqual([
-      "/credential-profiles",
-      "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true",
-      "/credential-profiles",
-      "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true",
+      ...cached,
+      ...cached,
+      ...cached,
     ]);
   });
 });

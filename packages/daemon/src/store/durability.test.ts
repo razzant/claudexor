@@ -12,7 +12,8 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
+import { beforeEach, describe, expect, it } from "vitest";
 
 /** The store runs only where `node:sqlite` exists; elsewhere these cases are skipped, not failed. */
 const sqliteAvailable = await import("node:sqlite").then(
@@ -35,16 +36,31 @@ import { BlobFiles } from ${JSON.stringify(pathToFileURL(join(distStore, "blob-f
 import { writeExternalFile } from ${JSON.stringify(pathToFileURL(join(distStore, "external-files.js")).href)};
 
 const [daemonDir, mode] = process.argv.slice(2);
+const gate=mode==="mid-pass" ? new Int32Array(new SharedArrayBuffer(4)):null;
 const store = await EngineStore.open({
   daemonDir,
-  workerEntry: ${JSON.stringify(join(distStore, "flusher-worker.js"))},
-  flusherHooks: mode === "slow-pass" ? { passDelayMs: 400 } : {},
+  workerEntry: gate ? ${JSON.stringify(resolve(import.meta.dirname, "test-support/flusher-worker-probe.mjs"))} : ${JSON.stringify(join(distStore, "flusher-worker.js"))},
+  flusherHooks: gate ? {probe:{gate}} : {},
 });
 const blobs = new BlobFiles(store);
-store.onSynced((g, report) => { if (report.barrier) process.stdout.write("BARRIER " + g + "\\n"); });
+let synced=false;
+store.onSynced((g, report) => {
+  if(report.barrier) {
+    synced=true;
+    process.stdout.write("BARRIER " + g + "\\n");
+  }
+});
 const insert = store.prepare("INSERT INTO command(id, pid, operation, state, created_at, summary, params_sha, kind) VALUES(?, 1, 'run.create', 'succeeded', ?, x'00', ?, 'product')");
 let n = 0;
 const tick = () => {
+  if(gate && synced && n>=20){
+    // Arm only after a completed barrier. Stop issuing writes while the next sync is held.
+    if(Atomics.compareExchange(gate,0,0,1)===2){
+      process.stdout.write("IN_PASS " + n + "\\n");
+      setTimeout(()=>process.exit(19),15000);
+      return;
+    }
+  }
   n += 1;
   const id = "cmd-" + String(n).padStart(6, "0");
   const body = Buffer.alloc(70_000, n & 0xff);
@@ -61,34 +77,37 @@ tick();
 `;
 
 let root: string;
-const children: ChildProcess[] = [];
+const children: Driven[] = [];
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-durability-")));
   if (!existsSync(join(distStore, "store.js")))
     throw new Error("run pnpm build before the durability tests");
 });
-afterEach(() => {
-  for (const child of children.splice(0)) {
+afterEachClosed(async () => {
+  const ownedRoot = root;
+  const owned = children.splice(0);
+  for (const { child } of owned)
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-  }
-  rmSync(root, { recursive: true, force: true });
-}, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
+  await Promise.all(owned.map((item) => item.closed));
+  return () => rmSync(ownedRoot, { recursive: true, force: true });
+});
 
 interface Driven {
   child: ChildProcess;
   acks: number[];
   barriers: number[];
-  killed: Promise<void>;
+  closed: Promise<void>;
+  inPass?: number;
+  kill(): Promise<void>;
 }
 
-function drive(daemonDir: string, mode: "normal" | "slow-pass"): Driven {
+function drive(daemonDir: string, mode: "normal" | "mid-pass"): Driven {
   const script = join(root, "child.mjs");
   writeFileSync(script, childSource);
   mkdirSync(daemonDir, { recursive: true });
   const child = spawn(process.execPath, [script, daemonDir, mode], {
     stdio: ["ignore", "pipe", "pipe"],
   });
-  children.push(child);
   const acks: number[] = [];
   const barriers: number[] = [];
   let buffered = "";
@@ -101,6 +120,7 @@ function drive(daemonDir: string, mode: "normal" | "slow-pass"): Driven {
       const [kind, value] = line.split(" ");
       if (kind === "ACK") acks.push(Number(value));
       if (kind === "BARRIER") barriers.push(Number(value));
+      if (kind === "IN_PASS") driven.inPass = Number(value);
     }
   });
   let stderr = "";
@@ -108,13 +128,22 @@ function drive(daemonDir: string, mode: "normal" | "slow-pass"): Driven {
   child.stderr!.on("data", (chunk: string) => {
     stderr += chunk;
   });
-  const killed = new Promise<void>((resolve, reject) => {
-    child.once("exit", (code, signal) => {
-      if (signal === "SIGKILL") resolve();
-      else reject(new Error(`child exited early (code ${code}, signal ${signal}): ${stderr}`));
-    });
-  });
-  return { child, acks, barriers, killed };
+  // The close event also drains the output pipe. Include every ACK the child managed to write.
+  const closed = new Promise<void>((done) => child.once("close", () => done()));
+  const driven: Driven = {
+    child,
+    acks,
+    barriers,
+    closed,
+    async kill() {
+      child.kill("SIGKILL");
+      await closed;
+      expect(child.signalCode, stderr).toBe("SIGKILL");
+      expect(acks).toEqual(acks.map((_, index) => index + 1));
+    },
+  };
+  children.push(driven);
+  return driven;
 }
 
 async function until(predicate: () => boolean, label: string, timeoutMs = 15_000): Promise<void> {
@@ -140,7 +169,7 @@ async function verify(
     }>;
     // Every ACKed commit is present, in order, and the prefix is dense.
     expect(rows.length).toBeGreaterThanOrEqual(acked);
-    for (let i = 0; i < acked; i += 1) {
+    for (let i = 0; i < rows.length; i += 1) {
       expect(rows[i]!.id).toBe(`cmd-${String(i + 1).padStart(6, "0")}`);
     }
     // A row's body file and its terminal file exist: files precede rows.
@@ -161,30 +190,24 @@ describeStore("durability class (SYNTHESIS_R5 §13.2)", () => {
     const daemonDir = join(root, "after-ack");
     const driven = drive(daemonDir, "normal");
     await until(() => driven.acks.length >= 40, "40 acks");
-    driven.child.kill("SIGKILL");
-    await driven.killed;
+    await driven.kill();
     const acked = driven.acks.length;
     expect(acked).toBeGreaterThanOrEqual(40);
     const result = await verify(daemonDir, acked);
     expect(result.integrity).toBe("ok");
-    expect(result.rows).toBeGreaterThanOrEqual(acked);
   });
 
   it("kill -9 during a flusher pass: the barrier in flight loses nothing already acknowledged", async () => {
     const daemonDir = join(root, "mid-pass");
-    const driven = drive(daemonDir, "slow-pass");
-    // A pass takes >= 400 ms here; kill ~100 ms after a barrier report, i.e. inside the next pass.
-    await until(
-      () => driven.barriers.length >= 1 && driven.acks.length >= 20,
-      "a barrier and 20 acks",
-    );
-    await new Promise((r) => setTimeout(r, 300));
-    driven.child.kill("SIGKILL");
-    await driven.killed;
+    const driven = drive(daemonDir, "mid-pass");
+    await until(() => driven.inPass !== undefined, "WAL sync after the first barrier");
+    await driven.kill();
     const acked = driven.acks.length;
+    expect(driven.barriers.length).toBeGreaterThanOrEqual(1);
+    expect(acked).toBeGreaterThanOrEqual(20);
+    expect(driven.inPass).toBe(acked);
     const result = await verify(daemonDir, acked);
     expect(result.integrity).toBe("ok");
-    expect(result.rows).toBeGreaterThanOrEqual(acked);
   });
 
   it("power-loss snapshot: a copy of engine.sqlite, its WAL and the external files is a consistent prefix", async () => {
@@ -211,30 +234,12 @@ describeStore("durability class (SYNTHESIS_R5 §13.2)", () => {
     copyPublished(join("resource-store", "blobs"));
     copyPublished("final");
     driven.child.kill("SIGCONT");
-    driven.child.kill("SIGKILL");
-    await driven.killed;
+    await driven.kill();
     // The copy opened on its own is a consistent prefix of the history: every
     // commit acknowledged before the freeze, at most one commit whose ACK had
     // not reached the pipe yet, never a torn row.
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(join(snapshot, "engine.sqlite"));
-    let rows: Array<{ id: string; params_sha: string }>;
-    try {
-      expect(
-        (db.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check,
-      ).toBe("ok");
-      rows = db.prepare("SELECT id, params_sha FROM command ORDER BY id").all() as never;
-    } finally {
-      db.close();
-    }
-    expect(rows.length).toBeGreaterThanOrEqual(ackedAtSnapshot);
-    expect(rows.length).toBeLessThanOrEqual(ackedAtSnapshot + 1);
-    rows.forEach((row, index) => expect(row.id).toBe(`cmd-${String(index + 1).padStart(6, "0")}`));
-    const blobs = new Set(readdirSync(join(snapshot, "resource-store", "blobs")));
-    const finals = new Set(readdirSync(join(snapshot, "final")));
-    for (const row of rows) {
-      expect(blobs.has(row.params_sha)).toBe(true);
-      expect(finals.has(`${row.id}.yaml`)).toBe(true);
-    }
+    const copied = await verify(snapshot, ackedAtSnapshot);
+    expect(copied.integrity).toBe("ok");
+    expect(copied.rows).toBeLessThanOrEqual(ackedAtSnapshot + 1);
   });
 });

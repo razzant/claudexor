@@ -115,23 +115,25 @@ const record = (b: string) => ({
   params: { mode: "ask", continueFrom: "A" },
 });
 
+const recordedHead = () => [
+  event(1, "run.created", { prompt: "Investigate further" }),
+  event(2, "harness.event", {
+    attempt_id: "a01",
+    session_id: "raw-process",
+    type: "started",
+    payload: { requested_model: "example" },
+  }),
+  event(3, "harness.event", {
+    attempt_id: "a01",
+    session_id: "raw-process",
+    type: "message",
+    text: "B_NEW_FINDING before host crash",
+  }),
+];
+
 describe("the status projection and the planner name one continuation source", () => {
   it("a capsuleless head that recorded its own output is its own source (raw API, host crash)", async () => {
-    const events = [
-      event(1, "run.created", { prompt: "Investigate further" }),
-      event(2, "harness.event", {
-        attempt_id: "a01",
-        session_id: "raw-process",
-        type: "started",
-        payload: { requested_model: "example" },
-      }),
-      event(3, "harness.event", {
-        attempt_id: "a01",
-        session_id: "raw-process",
-        type: "message",
-        text: "B_NEW_FINDING before host crash",
-      }),
-    ];
+    const events = recordedHead();
     const paths = chain(events);
     const spec = await planned(paths);
     expect(spec.resume_session_id).toBeNull();
@@ -148,21 +150,7 @@ describe("the status projection and the planner name one continuation source", (
   });
 
   it("run detail's bounded event fold (#316) carries the head's own source without reading its log again", async () => {
-    const paths = chain([
-      event(1, "run.created", { prompt: "Investigate further" }),
-      event(2, "harness.event", {
-        attempt_id: "a01",
-        session_id: "raw-process",
-        type: "started",
-        payload: { requested_model: "example" },
-      }),
-      event(3, "harness.event", {
-        attempt_id: "a01",
-        session_id: "raw-process",
-        type: "message",
-        text: "B_NEW_FINDING before host crash",
-      }),
-    ]);
+    const paths = chain(recordedHead());
     const facts = readRunEventFacts(record(paths.b));
     // Once folded, the log is not needed: projecting without it gives the same
     // planner-agreed answer, so detail reads no extra log for its source.

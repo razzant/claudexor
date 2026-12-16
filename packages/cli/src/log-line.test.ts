@@ -48,9 +48,16 @@ describe("logLine (#688)", () => {
     const exercise = (label: string) => {
       const writer = openDaemonStartupDiagnosticsAfterAuthority(context, options);
       try {
+        if (label === "second-life") {
+          for (const file of [path, `${path}.1`]) {
+            expect(readFileSync(file, "utf8")).not.toContain("diagnostic_legacy_log_discarded");
+          }
+        }
         for (let i = 0; i < 40; i += 1) {
           // The interleaving that once let a plain append push a generation past its cap.
           logLine(path, `${label} quota.observation ${"q".repeat(i * 7)}`);
+          if (i === 0 || i === 39)
+            expect(readFileSync(path, "utf8")).toContain(`${label} quota.observation`);
           for (const size of sizes()) expect(size).toBeLessThanOrEqual(cap);
           expect(writer.record({ stage: "sql_runtime", message: `${label} ${i}` })).toBe(true);
           for (const size of sizes()) expect(size).toBeLessThanOrEqual(cap);

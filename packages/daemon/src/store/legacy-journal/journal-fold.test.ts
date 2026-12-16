@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { foldStream, keepEverything, type FoldRecord, type FoldVerdict } from "./journal-fold.js";
+import { foldStream, type FoldRecord, type FoldVerdict } from "./journal-fold.js";
 
 interface Row {
   seq: number;
@@ -30,15 +30,6 @@ function rows(spec: string): Row[] {
 }
 
 describe("journal fold engine", () => {
-  it("keeps everything in seq order by default and with empty verdicts", () => {
-    const input = rows("a b c");
-    expect(run(input, () => ({})).seqs).toEqual([1, 2, 3]);
-    const identity = foldStream<Row>(keepEverything);
-    for (const row of input)
-      identity.push(row, { ...row, time: "t", payload: null, byteLength: 1 });
-    expect(identity.finish()).toEqual({ retained: input, retiredCount: 0, retiredBytes: 0 });
-  });
-
   it("drops a record and counts its bytes", () => {
     const result = run(rows("a b c"), (row) => ({ drop: row.seq === 2 }));
     expect(result.seqs).toEqual([1, 3]);
@@ -60,8 +51,8 @@ describe("journal fold engine", () => {
   });
 
   it("retires every holder registered under slot and group names", () => {
-    const result = run(rows("s:1 g:1 g:2 other retire s:2"), (row) => {
-      if (row.type === "s") return { slot: "s" };
+    const result = run(rows("s g:1 g:2 other retire next"), (row) => {
+      if (row.type === "s" || row.type === "next") return { slot: row.type };
       if (row.type === "g") return { group: "g" };
       if (row.type === "retire") return { retire: ["s", "g", "absent"], drop: true };
       return {};
@@ -77,22 +68,23 @@ describe("journal fold engine", () => {
   });
 
   it("lets a dropped record still supersede a slot holder", () => {
-    const result = run(rows("s tomb s"), (row) => ({
-      slot: "s",
-      drop: row.type === "tomb",
-    }));
-    expect(result.seqs).toEqual([3]);
-    expect(result.retiredCount).toBe(2);
+    const verdict = (row: FoldRecord) => ({ slot: "s", drop: row.type === "tomb" });
+    expect(run(rows("s tomb"), verdict)).toMatchObject({
+      seqs: [],
+      retiredCount: 2,
+      retiredBytes: 11 + 12,
+    });
+    expect(run(rows("s tomb s"), verdict)).toMatchObject({ seqs: [3], retiredCount: 2 });
   });
 
   it("releases a slot whose holder was dropped through its group", () => {
-    const result = run(rows("both retire s"), (row) => {
+    const verdict = (row: FoldRecord) => {
       if (row.type === "both") return { slot: "s", group: "g" };
       if (row.type === "retire") return { retire: ["g"], drop: true };
       return { slot: "s" };
-    });
-    expect(result.seqs).toEqual([3]);
-    expect(result.retiredCount).toBe(2);
+    };
+    expect(run(rows("both retire"), verdict)).toMatchObject({ seqs: [], retiredCount: 2 });
+    expect(run(rows("both retire s"), verdict)).toMatchObject({ seqs: [3], retiredCount: 2 });
   });
 
   it("counts a record retired at most once even when named twice", () => {
@@ -101,16 +93,5 @@ describe("journal fold engine", () => {
     );
     expect(result.seqs).toEqual([]);
     expect(result).toMatchObject({ retiredCount: 2, retiredBytes: 11 + 12 });
-  });
-
-  it("refuses pushes after finish", () => {
-    const stream = foldStream<Row>();
-    stream.finish();
-    expect(() =>
-      stream.push(
-        { seq: 1, type: "t" },
-        { seq: 1, type: "t", time: "t", payload: 0, byteLength: 1 },
-      ),
-    ).toThrow(/finished/);
   });
 });

@@ -287,6 +287,12 @@ describe("SQL terminal transaction and real EventLog", () => {
       expect(f.writes.filter((value) => value === name)).toHaveLength(2);
       expect(f.commands.get("job")?.state).toBe("failed");
       expect(f.obligations.get("terminal_files", "run")?.state).toBe("pending");
+      await pass(f.store);
+      expect(f.obligations.get("terminal_files", "run")).toMatchObject({
+        state: "pending",
+        materializedGeneration: null,
+      });
+      expect(f.store.facts().obligations_open).toBe(1);
       expect(f.rollback).not.toHaveBeenCalled();
       expect(f.legacyCommit).not.toHaveBeenCalled();
       f.commands.update("job", { state: "cancelled", finishedAt: "2099-01-01" });
@@ -304,6 +310,8 @@ describe("SQL terminal transaction and real EventLog", () => {
       ]);
       expect(f.store.prepare("SELECT count(*) AS n FROM run_terminal").get()).toEqual({ n: 1 });
       expect(f.obligations.get("terminal_files", "run")?.state).toBe("materialized");
+      await pass(f.store);
+      expect(f.store.facts().obligations_open).toBe(0);
     },
   );
 
@@ -317,7 +325,12 @@ describe("SQL terminal transaction and real EventLog", () => {
     "a terminal %s fault rolls every row and generation back before files",
     async (table, operation, condition) => {
       const f = await fixture();
-      const before = f.store.prepare("SELECT next_seq FROM partition").get();
+      const snapshot = () => ({
+        next: f.store.prepare("SELECT next_seq FROM partition").get(),
+        blobs: f.store.prepare("SELECT sha256 FROM blob ORDER BY sha256").all(),
+        events: f.store.prepare("SELECT * FROM event ORDER BY pid,seq").all(),
+      });
+      const before = snapshot();
       const original = f.commands.get("job");
       const generation = f.store.facts().flusher.generation;
       f.store.transaction(() =>
@@ -330,7 +343,7 @@ describe("SQL terminal transaction and real EventLog", () => {
       expect(f.commands.get("job")).toEqual(original);
       expect(storedTerminal(f.store, "run")).toBeUndefined();
       expect(f.obligations.open()).toEqual([]);
-      expect(f.store.prepare("SELECT next_seq FROM partition").get()).toEqual(before);
+      expect(snapshot()).toEqual(before);
       expect(f.writes).toEqual([]);
       expect(f.store.facts().flusher.generation).toBe(generation);
       f.store.transaction(() => f.store.exec("DROP TRIGGER fail_terminal_event"));

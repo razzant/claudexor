@@ -8,7 +8,6 @@ import {
   type EventReplayCursor,
   type EventReplayFrame,
 } from "./event-replay-batch.js";
-import { sseDataLine, streamLineIdentity } from "./sse-shared.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -37,23 +36,6 @@ function collect(path: string, lastEventId: number, initial?: EventReplayCursor)
     if (batches > 10_000) throw new Error("replay did not finish");
   }
 }
-function oldReplay(text: string, lastEventId: number): EventReplayFrame[] {
-  return text
-    .slice(0, text.lastIndexOf("\n"))
-    .split("\n")
-    .filter(Boolean)
-    .map((raw, index) => {
-      const { seq, type } = streamLineIdentity(raw, index + 1);
-      return {
-        seq,
-        type,
-        data: sseDataLine(raw),
-        terminal: ["run.completed", "run.failed", "run.blocked"].includes(type),
-      };
-    })
-    .filter((frame) => frame.seq > lastEventId);
-}
-
 describe("finite event replay", () => {
   it("replays a one MiB event byte-for-byte with logarithmically many carry batches", () => {
     const text = JSON.stringify({ type: "text", seq: 1, text: "x".repeat(1024 * 1024) });
@@ -69,17 +51,18 @@ describe("finite event replay", () => {
   ])(
     "resumes before a $label newest event with exact frames and growing seek batches",
     ({ bytes, maxSeekBatches }) => {
-      const text =
-        [
-          { type: "text", seq: 1, text: "already seen" },
-          { type: "text", seq: 2, text: "replay before newest" },
-          { type: "text", seq: 3, text: "x".repeat(bytes) },
-        ]
-          .map((event) => JSON.stringify(event))
-          .join("\n") + "\n";
-      const actual = collect(log(text), 1);
-      expect(actual.frames).toEqual(oldReplay(text, 1));
-      expect(actual.seekBatches).toBeGreaterThan(0);
+      const earlier = JSON.stringify({ type: "text", seq: 2, text: "replay before newest" });
+      const newest = JSON.stringify({ type: "text", seq: 3, text: "x".repeat(bytes) });
+      const path = log(
+        [JSON.stringify({ type: "text", seq: 1, text: "already seen" }), earlier, newest, ""].join(
+          "\n",
+        ),
+      );
+      const actual = collect(path, 1);
+      expect(actual.frames).toEqual([
+        { seq: 2, type: "text", data: earlier, terminal: false },
+        { seq: 3, type: "text", data: newest, terminal: false },
+      ]);
       // Incomplete lines grow the next read with the carry instead of adding 64 KiB each time.
       expect(actual.seekBatches).toBeLessThanOrEqual(maxSeekBatches);
     },
@@ -116,23 +99,28 @@ describe("finite event replay", () => {
     expect(actual.frames.map((frame) => frame.seq)).toEqual([1_996, 1_997, 1_998, 1_999, 2_000]);
   });
 
-  it.each([0, 1, 2, 5, 6, 7, 10])(
-    "matches the original replay for mixed legacy rows at cursor %i",
-    (last) => {
-      const text = [
-        JSON.stringify({ type: "run.started" }),
-        "",
-        "malformed",
-        " ",
-        JSON.stringify({ type: "text", seq: 5, text: "hello" }),
-        JSON.stringify({ type: "text", seq: 6, text: "world" }),
-        JSON.stringify({ type: "run.completed", seq: 7 }),
-        "",
-        "torn",
-      ].join("\n");
-      expect(collect(log(text), last).frames).toEqual(oldReplay(text, last));
-    },
-  );
+  it.each([
+    [0, 0],
+    [1, 1],
+    [2, 2],
+    [5, 4],
+    [6, 5],
+    [7, 6],
+    [10, 6],
+  ])("resumes mixed legacy rows after cursor %i", (last, first) => {
+    const frames: EventReplayFrame[] = [
+      { seq: 1, type: "run.started", data: '{"type":"run.started"}', terminal: false },
+      { seq: 2, type: "malformed", data: "malformed", terminal: false },
+      { seq: 3, type: "malformed", data: " ", terminal: false },
+      { seq: 5, type: "text", data: '{"type":"text","seq":5,"text":"hello"}', terminal: false },
+      { seq: 6, type: "text", data: '{"type":"text","seq":6,"text":"world"}', terminal: false },
+      { seq: 7, type: "run.completed", data: '{"type":"run.completed","seq":7}', terminal: true },
+    ];
+    const text = [frames[0]!.data, "", ...frames.slice(1).map((row) => row.data), "", "torn"].join(
+      "\n",
+    );
+    expect(collect(log(text), last).frames).toEqual(frames.slice(first));
+  });
 
   it("uses absolute legacy identity when a no-seq row is appended after a durable resume", () => {
     const text =
@@ -145,15 +133,15 @@ describe("finite event replay", () => {
     expect(next.frames.map((frame) => frame.seq)).toEqual([3]);
   });
 
-  it("does not let a low legacy fallback hide an earlier durable seq after a gap", () => {
-    const text = '{"type":"text","seq":100}\nmalformed\n';
-    expect(collect(log(text), 50).frames).toEqual(oldReplay(text, 50));
-  });
-
-  it("recognizes escaped seq keys in mixed legacy logs", () => {
-    const text = '{"type":"text","\\u0073eq":100}\nmalformed\n';
-    expect(collect(log(text), 50).frames).toEqual(oldReplay(text, 50));
-  });
+  it.each(["seq", "\\u0073eq"])(
+    "retains a durable %s above the cursor before a malformed legacy gap",
+    (key) => {
+      const text = `{"type":"text","${key}":100}\nmalformed\n`;
+      expect(collect(log(text), 50).frames).toEqual([
+        { seq: 100, type: "text", data: '{"type":"text","seq":100}', terminal: false },
+      ]);
+    },
+  );
 
   it("preserves UTF-8 carry and delivers a complete event exactly across byte batches", () => {
     const secret = "sk-proj-" + "a".repeat(48);
@@ -162,9 +150,9 @@ describe("finite event replay", () => {
       prefix + "x".repeat(EVENT_REPLAY_BYTES - Buffer.byteLength(prefix) - 1) + `😀 ${secret}"}\n`;
     const path = log(text);
     const actual = collect(path, 0);
-    expect(actual.frames).toEqual(oldReplay(text, 0));
-    expect(actual.frames[0]!.data).toContain("😀");
-    expect(actual.frames[0]!.data).toContain(secret);
+    expect(actual.frames).toEqual([
+      { seq: 1, type: "text", terminal: false, data: text.slice(0, -1) },
+    ]);
     expect(actual.batches).toBeGreaterThan(2);
   });
 

@@ -7,7 +7,6 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -18,23 +17,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { prepareRetirement, RETIRING } from "./retention-removal.js";
 import { readRunTombstone, runRetentionPass } from "./retention.js";
 
-/** What an n-byte file reclaims. POSIX `st_blocks` is its allocation in 512-byte
- * units. Windows libuv reports `AllocationSize >> 9`, zero for small data resident
- * in the MFT: there a zero for a non-empty file measures nothing and its length
- * counts, as it does with no block count at all. */
-const held = (size: number): number => {
-  const dir = mkdtempSync(join(tmpdir(), "retention-held-"));
-  try {
-    writeFileSync(join(dir, "f"), "x".repeat(size));
-    const info = statSync(join(dir, "f"));
-    const unmeasured =
-      info.blocks === undefined ||
-      (process.platform === "win32" && info.blocks === 0 && info.size > 0);
-    return unmeasured ? info.size : info.blocks * 512;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-};
+import { fileAllocation } from "../test-support/file-allocation.js";
+const payloadBytes = (dir: string) => fileAllocation(join(dir, "final", "failure.yaml"));
 
 const deletion = vi.hoisted(() => ({ before: async (_path: string) => {} }));
 vi.mock("node:fs/promises", async (original) => {
@@ -85,23 +69,21 @@ function pass(dryRun = false, cap = 500) {
 
 it("admits callbacks with a tombstone already visible while recursive removal is pending", async () => {
   const path = seed();
-  let observed = false;
-  deletion.before = async (pathToRemove) => {
-    if (basename(pathToRemove) !== "final") return;
-    await new Promise<void>((resolve) =>
-      setImmediate(() => {
-        expect(readRunTombstone(path)?.run_id).toBe("old");
-        expect(existsSync(join(path, "final"))).toBe(true);
-        expect(existsSync(join(pathToRemove, "failure.yaml"))).toBe(true);
-        observed = true;
-        resolve();
-      }),
-    );
+  const bytes = payloadBytes(path);
+  const observed: unknown[] = [];
+  deletion.before = async (target) => {
+    if (basename(target) !== "final") return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    observed.push([
+      readRunTombstone(path)?.run_id,
+      existsSync(join(path, "final")),
+      existsSync(join(target, "failure.yaml")),
+    ]);
   };
   const receipt = await pass();
-  expect(observed).toBe(true);
+  expect(observed).toEqual([["old", true, true]]);
   expect(receipt.deleted_runs.map((row) => row.run_id)).toEqual(["old"]);
-  expect(receipt.freed_bytes).toBe(held(8));
+  expect(receipt.freed_bytes).toBe(bytes);
   expect(receipt.errors).toEqual([]);
 });
 
@@ -110,6 +92,8 @@ it.each(["after publish", "during cleanup"])(
   async (point) => {
     const source = seed();
     writeFileSync(join(source, "leftover"), "leftover");
+    const remaining = fileAllocation(join(source, "leftover"));
+    const bytes = remaining + payloadBytes(source);
     const claim = await prepareRetirement(runs, "old", marker("old"));
     claim.commit();
     if (point === "during cleanup") rmSync(join(source, "final"), { recursive: true });
@@ -119,7 +103,7 @@ it.each(["after publish", "during cleanup"])(
     expect(existsSync(claim.tree)).toBe(true);
     const first = await pass(false, 1);
     expect(first.deleted_runs.map((row) => row.run_id)).toEqual(["old"]);
-    expect(first.freed_bytes).toBe(point === "after publish" ? 2 * held(8) : held(8));
+    expect(first.freed_bytes).toBe(point === "after publish" ? bytes : remaining);
     expect(first.errors.join()).toContain("truncated");
     expect(readRunTombstone(source)?.run_id).toBe("old");
     expect(existsSync(claim.claim)).toBe(false);
@@ -139,14 +123,17 @@ it("discards an uncommitted preparation without expiring a still-protected sourc
   seed("neighbor");
   expect((await pass(true)).deleted_runs.map((row) => row.run_id)).toEqual(["neighbor"]);
   expect(existsSync(claim.claim)).toBe(true);
+  expect(existsSync(join(source, "tombstone.yaml"))).toBe(false);
   const receipt = await pass();
   expect(receipt.deleted_runs.map((row) => row.run_id)).toEqual(["neighbor"]);
   expect(existsSync(join(source, "final"))).toBe(true);
+  expect(existsSync(join(source, "tombstone.yaml"))).toBe(false);
   expect(existsSync(claim.claim)).toBe(false);
 });
 
 it("reports failed physical removal and finishes it on the next pass", async () => {
   const source = seed();
+  const bytes = payloadBytes(source);
   deletion.before = async (path) => {
     if (basename(path) === "final") throw new Error("fixture removal refused");
   };
@@ -158,19 +145,19 @@ it("reports failed physical removal and finishes it on the next pass", async () 
   deletion.before = async () => {};
   const recovered = await pass();
   expect(recovered.deleted_runs.map((row) => row.run_id)).toEqual(["old"]);
-  expect(recovered.freed_bytes).toBe(held(8));
+  expect(recovered.freed_bytes).toBe(bytes);
   expect(recovered.errors).toEqual([]);
 });
 
 it("keeps completed deletion facts when only claim bookkeeping fails", async () => {
-  seed();
+  const bytes = payloadBytes(seed());
   deletion.before = async (path) => {
     if (path.includes("claim-") && basename(path) !== "tree")
       throw new Error("fixture bookkeeping refused");
   };
   const receipt = await pass();
   expect(receipt.deleted_runs).toHaveLength(1);
-  expect(receipt.freed_bytes).toBe(held(8));
+  expect(receipt.freed_bytes).toBe(bytes);
   expect(receipt.errors.join()).toContain("bookkeeping");
   deletion.before = async () => {};
   const next = await pass();
@@ -181,12 +168,12 @@ it("keeps completed deletion facts when only claim bookkeeping fails", async () 
 });
 
 it("recovers expired standalone reviews without creating a run tombstone", async () => {
-  seed("diff-old", reviews);
+  const bytes = payloadBytes(seed("diff-old", reviews));
   const claim = await prepareRetirement(reviews, "diff-old", null);
   claim.commit();
   const receipt = await pass();
   expect(receipt.deleted_reviews).toEqual([
-    { path: join(reviews, "diff-old"), freed_bytes: held(8) },
+    { path: join(reviews, "diff-old"), freed_bytes: bytes },
   ]);
   expect(existsSync(join(reviews, "diff-old"))).toBe(false);
   expect(existsSync(claim.claim)).toBe(false);

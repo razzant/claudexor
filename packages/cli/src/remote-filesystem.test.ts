@@ -66,13 +66,6 @@ describe("remote filesystem containment", () => {
     expect(listing.entries.map((entry) => entry.name)).toEqual(["visible"]);
   });
 
-  it("refuses to list INTO a hidden directory", () => {
-    mkdirSync(join(root, ".ssh"));
-    expect(() => listRemoteDirectory(join(root, ".ssh"), root)).toThrow(
-      "directory is not listable",
-    );
-  });
-
   it("collapses absent/outside/file/hidden refusals into one constant answer (no oracle)", () => {
     mkdirSync(join(root, ".ssh"));
     writeFileSync(join(root, "server.key"), "PRIVATE");
@@ -108,23 +101,22 @@ describe("remote filesystem containment", () => {
     expect(listing.truncated).toBe(true);
   });
 
-  it("refuses directory traversal outside home", () => {
-    expect(() => listRemoteDirectory("/tmp", root)).toThrow("directory is not listable");
-  });
-
   it("serves each allowed raster image type, content-typed by magic bytes", () => {
     const project = join(root, "project");
     mkdirSync(project);
-    writeFileSync(join(project, "shot.png"), PNG);
-    writeFileSync(join(project, "photo.jpg"), JPEG);
-    writeFileSync(join(project, "anim.gif"), GIF);
-    writeFileSync(join(project, "modern.webp"), WEBP);
     const store = projectStore(project);
-    expect(readScopedProjectFile(store, "prj-1", "shot.png").contentType).toBe("image/png");
-    expect(readScopedProjectFile(store, "prj-1", "photo.jpg").contentType).toBe("image/jpeg");
-    expect(readScopedProjectFile(store, "prj-1", "anim.gif").contentType).toBe("image/gif");
-    expect(readScopedProjectFile(store, "prj-1", "modern.webp").contentType).toBe("image/webp");
-    expect(readScopedProjectFile(store, "prj-1", "shot.png").data.equals(PNG)).toBe(true);
+    for (const [name, bytes, type] of [
+      ["shot.png", PNG, "image/png"],
+      ["photo.jpg", JPEG, "image/jpeg"],
+      ["photo.png", JPEG, "image/jpeg"],
+      ["anim.gif", GIF, "image/gif"],
+      ["modern.webp", WEBP, "image/webp"],
+    ] as const) {
+      writeFileSync(join(project, name), bytes);
+      const file = readScopedProjectFile(store, "prj-1", name);
+      expect(file.contentType, name).toBe(type);
+      expect(file.data.equals(bytes), name).toBe(true);
+    }
     expect(() => readScopedProjectFile(store, "prj-1", "../outside")).toThrow(/contained relative/);
   });
 
@@ -152,6 +144,10 @@ describe("remote filesystem containment", () => {
       expect((refusal as { code?: string }).code, path).toBe("project_file_not_raster_image");
       expect((refusal as { status?: number }).status, path).toBe(415);
       expect((refusal as { message: string }).message, path).not.toMatch(/sk-secret|tok_123/);
+      // Even the short prefix read to identify an image must stay out of the error.
+      expect((refusal as Error).message, path).not.toMatch(
+        /OPENROUTER|\[remote\]|-----BEGIN|the deploy/,
+      );
       expect(refusal, path).not.toHaveProperty("data");
     }
   });

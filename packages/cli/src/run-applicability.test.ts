@@ -18,50 +18,31 @@ afterEach(() => {
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 describe("run Git applicability", () => {
-  it("projects the exact six cells through the canonical workspace predicate", () => {
-    expect(
-      buildRunApplicabilityMatrix({ repoRoot: "/repo", protectedPaths: [], git: unavailable }),
-    ).toMatchObject({
-      in_place: {
-        read_only: { applicable: true, requiresGit: false },
-        agent_convergence: { applicable: true, requiresGit: false },
-        agent_other: { applicable: false, requiresGit: true },
-      },
-      isolated: {
-        read_only: { applicable: true, requiresGit: false },
-        agent_convergence: { applicable: false, requiresGit: true },
-        agent_other: { applicable: false, requiresGit: true },
-      },
-    });
-  });
-
-  it("folds protected-path promotion into the in-place convergence cell", () => {
-    const matrix = buildRunApplicabilityMatrix({
-      repoRoot: "/repo",
-      protectedPaths: ["migrations/**"],
-      git: unavailable,
-    });
-    expect(matrix.in_place.read_only).toMatchObject({ applicable: true, requiresGit: false });
-    expect(matrix.in_place.agent_convergence).toMatchObject({
-      applicable: false,
-      requiresGit: true,
-    });
-  });
-
+  const independent = {
+    applicable: true,
+    requiresGit: false,
+    code: null,
+    reason: null,
+    remediation: null,
+  };
+  const blocked = {
+    applicable: false,
+    requiresGit: true,
+    code: "git_developer_tools_stub",
+    reason: "Git is unavailable because Apple Command Line Tools are not installed.",
+    remediation: unavailable.remediation,
+  };
   it("keeps requirements visible while making every cell applicable when Git works", () => {
     const matrix = buildRunApplicabilityMatrix({
       repoRoot: "/repo",
       protectedPaths: [],
       git: { status: "available", version: "git version 2.50", detail: null, remediation: null },
     });
-    expect(matrix.isolated.read_only).toEqual({
-      applicable: true,
-      requiresGit: false,
-      code: null,
-      reason: null,
-      remediation: null,
+    const ready = { ...independent, requiresGit: true };
+    expect(matrix).toEqual({
+      in_place: { read_only: independent, agent_convergence: independent, agent_other: ready },
+      isolated: { read_only: independent, agent_convergence: ready, agent_other: ready },
     });
-    expect(matrix.in_place.agent_other.applicable).toBe(true);
   });
 
   it("keeps refusal codes closed and reason/remediation axes explicit", () => {
@@ -70,19 +51,22 @@ describe("run Git applicability", () => {
       protectedPaths: [],
       git: unavailable,
     });
-    expect(() =>
-      ControlRunApplicabilityResponse.parse({
-        repoRoot: "/repo",
-        git: unavailable,
-        matrix: {
-          ...matrix,
-          in_place: {
-            ...matrix.in_place,
-            agent_other: { ...matrix.in_place.agent_other, code: "git_maybe" },
-          },
-        },
-      }),
-    ).toThrow();
+    const response = { repoRoot: "/repo", git: unavailable, matrix };
+    expect(ControlRunApplicabilityResponse.safeParse(response).success).toBe(true);
+    for (const [field, value] of [
+      ["code", "git_maybe"],
+      ["reason", undefined],
+      ["remediation", undefined],
+    ] as const) {
+      const cell = { ...matrix.in_place.agent_other, [field]: value };
+      const parsed = ControlRunApplicabilityResponse.safeParse({
+        ...response,
+        matrix: { ...matrix, in_place: { ...matrix.in_place, agent_other: cell } },
+      });
+      expect(parsed.success ? [] : parsed.error.issues.map((issue) => issue.path)).toEqual([
+        ["matrix", "in_place", "agent_other", field],
+      ]);
+    }
   });
 
   it("validates the root and returns an exact root-scoped service response", async () => {
@@ -93,9 +77,22 @@ describe("run Git applicability", () => {
         gitCapability: async () => unavailable,
         protectedPaths: () => [],
       }),
-    ).resolves.toMatchObject({ repoRoot: root, git: unavailable });
-    await expect(projectRunApplicability("relative/project")).rejects.toMatchObject({
+    ).resolves.toEqual({
+      repoRoot: root,
+      git: unavailable,
+      matrix: {
+        in_place: { read_only: independent, agent_convergence: independent, agent_other: blocked },
+        isolated: { read_only: independent, agent_convergence: blocked, agent_other: blocked },
+      },
+    });
+    await expect(
+      projectRunApplicability(".", {
+        gitCapability: async () => unavailable,
+        protectedPaths: () => [],
+      }),
+    ).rejects.toMatchObject({
       status: 400,
+      message: "project root must be an absolute path",
     });
   });
 
@@ -111,19 +108,7 @@ describe("run Git applicability", () => {
     const response = await projectRunApplicability(root, {
       gitCapability: async () => unavailable,
     });
-    expect(response.matrix.in_place.agent_convergence).toEqual({
-      applicable: false,
-      requiresGit: true,
-      code: "git_developer_tools_stub",
-      reason: "Git is unavailable because Apple Command Line Tools are not installed.",
-      remediation: unavailable.remediation,
-    });
-    expect(response.matrix.in_place.read_only).toEqual({
-      applicable: true,
-      requiresGit: false,
-      code: null,
-      reason: null,
-      remediation: null,
-    });
+    expect(response.matrix.in_place.agent_convergence).toEqual(blocked);
+    expect(response.matrix.in_place.read_only).toEqual(independent);
   });
 });

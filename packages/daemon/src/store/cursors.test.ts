@@ -202,6 +202,13 @@ describeStore("bounded journal pages for global/project replay (#312)", () => {
     );
     const oversized = { text: "y".repeat(3 * JOURNAL_PAGE_BYTES) };
     ledger.append("oversized", oversized);
+    // The oversized row forces a new page. Two JSON strings fit exactly, one more byte does not.
+    const half = "z".repeat(512 * 1024 - 2);
+    ledger.appendBatch([
+      { type: "half", payload: half },
+      { type: "half", payload: half },
+      { type: "one-byte", payload: 0 },
+    ]);
     ledger.appendBatch([1, 2, 3].map((tail) => ({ type: "history", payload: { tail } })));
 
     const pages = walk(store, blobs);
@@ -219,7 +226,9 @@ describeStore("bounded journal pages for global/project replay (#312)", () => {
     expect(retained.length).toBeLessThan(nextSeq - 1);
     expect(replayed.map((event) => seqOf(event.cursor))).toEqual(retained);
     expect(replayed).toEqual(readJournalEvents(store, "project:p", undefined, blobs));
-    expect(pages[0]!.events).toHaveLength(JOURNAL_PAGE_ROWS);
+    expect(pages[0]!.events).toHaveLength(256);
+    const full = pages.find((page) => page.events[0]?.type === "half");
+    expect(full?.events.map((event) => event.type)).toEqual(["half", "half"]);
     for (const [index, page] of pages.entries()) {
       const bytes = page.events.reduce((sum, event) => sum + storedBytes(event), 0);
       expect(page.events.length).toBeLessThanOrEqual(JOURNAL_PAGE_ROWS);

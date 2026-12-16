@@ -102,7 +102,7 @@ describe("remote setup attach", () => {
       runnerPath: "/runtime/setup-login-runner.js",
       manifestPath: "/state/runner-manifest.json",
       cwd: "/state",
-      env,
+      env: { ...env },
     });
 
     expect(invocation).toEqual({
@@ -120,16 +120,12 @@ describe("remote runtime lifecycle", () => {
     expect(
       assertRemoteEngineIdentity({ engineVersion: "3.4.0", engineBuildSha: sha }, "3.4.0", sha),
     ).toEqual({ version: "3.4.0", buildSha: sha });
-    expect(() =>
-      assertRemoteEngineIdentity(
-        { engineVersion: "3.4.0", engineBuildSha: "b".repeat(40) },
-        "3.4.0",
-        sha,
-      ),
-    ).toThrow(/identity mismatch/);
-    expect(() =>
-      assertRemoteEngineIdentity({ engineVersion: null, engineBuildSha: null }, "3.4.0", sha),
-    ).toThrow(/identity mismatch/);
+    for (const observed of [
+      { engineVersion: "3.4.0", engineBuildSha: "b".repeat(40) },
+      { engineVersion: "3.4.1", engineBuildSha: sha },
+      { engineVersion: null, engineBuildSha: null },
+    ])
+      expect(() => assertRemoteEngineIdentity(observed, "3.4.0", sha)).toThrow(/identity mismatch/);
   });
 
   it("wires the shared no-Control policy for an unreachable proven-stale lease", async () => {

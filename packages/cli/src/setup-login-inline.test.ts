@@ -53,23 +53,6 @@ function receipt(
 }
 
 describe("D-17 audit 8: CLI terminal login report", () => {
-  it("renders device_auth_unsupported as an ACTIONABLE next step, not a dead end", () => {
-    const job: TerminalJob = {
-      state: "not_supported",
-      harness: "codex",
-      message: "codex does not expose typed device-code auth over its app-server",
-      nativeCommand: receipt("device_auth_unsupported"),
-      execution: engineExecution("darwin"),
-      profileId: null,
-    };
-    const report = terminalLoginReport(job, "codex");
-    expect(report.exitCode).toBe(1);
-    // The consistent typed code is surfaced verbatim…
-    expect(report.lines.join("\n")).toContain("device_auth_unsupported");
-    // …with the exact actionable next step (start the Terminal sign-in).
-    expect(report.lines.join("\n")).toContain("claudexor auth login codex --browser-redirect");
-  });
-
   it("keeps ordinary terminal states on the plain status line", () => {
     expect(
       terminalLoginReport(
@@ -111,39 +94,12 @@ describe("D-17 audit 8: CLI terminal login report", () => {
     // The default-store one-liner would log into the WRONG store for a profile.
     expect(report.lines.join("\n")).not.toContain("claudexor auth login codex --browser-redirect");
     expect(report.lines.join("\n")).toContain("this profile");
+    expect(report.lines.join("\n")).toContain("codex/work");
+    expect(report.lines.join("\n")).not.toContain("wrong-observer");
   });
 });
 
 describe("D-17 audit 8: typed nextAction", () => {
-  it("maps the device_auth_unsupported terminal to a typed browser_redirect pivot", () => {
-    expect(
-      terminalLoginFallback({
-        state: "not_supported",
-        harness: "codex",
-        nativeCommand: receipt("device_auth_unsupported"),
-        execution: engineExecution("darwin"),
-        profileId: null,
-      }),
-    ).toEqual({
-      kind: "terminal_login_fallback",
-      reason: "device_auth_unsupported",
-      loginFlow: "browser_redirect",
-      profileId: null,
-    });
-  });
-
-  it("projects the exact server-owned profile target", () => {
-    expect(
-      terminalLoginFallback({
-        state: "not_supported",
-        harness: "codex",
-        nativeCommand: receipt("device_auth_unsupported"),
-        execution: engineExecution("darwin"),
-        profileId: "work",
-      }),
-    ).toMatchObject({ profileId: "work" });
-  });
-
   it.each(["linux", "win32", undefined] as const)(
     "does not offer a Terminal on engine platform %s",
     (platform) => {
@@ -161,39 +117,25 @@ describe("D-17 audit 8: typed nextAction", () => {
   );
 
   it("has no next action for an ordinary terminal or a plain not_supported", () => {
-    expect(
-      terminalLoginFallback({
-        harness: "codex",
-        state: "succeeded",
-        nativeCommand: undefined,
-        profileId: null,
-      }),
-    ).toBeNull();
-    expect(
-      terminalLoginFallback({
-        harness: "codex",
-        state: "not_supported",
-        nativeCommand: undefined,
-        profileId: null,
-      }),
-    ).toBeNull();
-    expect(
-      terminalLoginFallback({
-        state: "failed",
-        harness: "codex",
-        nativeCommand: receipt("spawn_failed"),
-        profileId: null,
-      }),
-    ).toBeNull();
-    expect(
-      terminalLoginFallback({
-        harness: "claude",
-        state: "not_supported",
-        nativeCommand: receipt("device_auth_unsupported"),
-        execution: engineExecution("darwin"),
-        profileId: "work",
-      }),
-    ).toBeNull();
+    const darwin = engineExecution("darwin");
+    for (const [harness, state, nativeCommand, execution] of [
+      ["codex", "succeeded", undefined, undefined],
+      ["codex", "not_supported", undefined, undefined],
+      ["codex", "failed", receipt("spawn_failed"), undefined],
+      ["codex", "not_supported", undefined, darwin],
+      ["codex", "failed", receipt("device_auth_unsupported"), darwin],
+      ["claude", "not_supported", receipt("device_auth_unsupported"), darwin],
+    ] as const) {
+      expect(
+        terminalLoginFallback({
+          harness,
+          state,
+          nativeCommand,
+          execution,
+          profileId: harness === "claude" ? "work" : null,
+        }),
+      ).toBeNull();
+    }
   });
 });
 
@@ -398,7 +340,7 @@ describe("D-17 audit 8: streamDurableLogin one-action fallback", () => {
   it("--json keeps a profile miss scoped to the server-owned profile", async () => {
     const { fetchImpl, posts } = makeTransport([snapshot(unsupportedJob("work"))]);
     const code = await streamDurableLogin(ADDR, "setup-inline-1", {
-      label: "codex/work",
+      label: "codex/wrong-observer",
       json: true,
       fallback: { harness: "codex" },
       sleep: async () => {},
@@ -407,8 +349,9 @@ describe("D-17 audit 8: streamDurableLogin one-action fallback", () => {
     expect(code).toBe(1);
     expect(posts).toHaveLength(0);
     const obj = JSON.parse(out.join(""));
-    expect(obj.nextAction).toMatchObject({
+    expect(obj.nextAction).toEqual({
       kind: "terminal_login_fallback",
+      reason: "device_auth_unsupported",
       loginFlow: "browser_redirect",
       profileId: "work",
     });
@@ -440,15 +383,20 @@ describe("D-17 audit 8: streamDurableLogin one-action fallback", () => {
       snapshot(activeJob("running", "launching")),
       snapshot(unsupportedJob()),
     ]);
+    const offers: number[] = [];
     const code = await streamDurableLogin(ADDR, "setup-inline-1", {
       label: "codex",
       fallback: { harness: "codex" },
-      promptYesNo: async () => false,
+      promptYesNo: async () => {
+        offers.push(transport.calls());
+        return false;
+      },
       sleep: async () => {},
       fetchImpl: transport.fetchImpl,
     });
     expect(code).toBe(1);
     expect(transport.calls()).toBe(2);
+    expect(offers).toEqual([2]);
     expect(transport.posts).toHaveLength(0);
   });
 
@@ -477,6 +425,7 @@ describe("D-17 audit 8: streamDurableLogin one-action fallback", () => {
     });
     expect(code).toBe(1);
     expect(posts).toHaveLength(0);
-    expect(out.join(" ")).toContain("device_auth_unsupported");
+    expect(out.join("")).toContain("device_auth_unsupported");
+    expect(out.join("")).toContain("claudexor auth login codex --browser-redirect");
   });
 });

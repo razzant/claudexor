@@ -2,9 +2,8 @@ import { legacyCommandFixture } from "./store/test-support/legacy-command-fixtur
 /**
  * Addressed daemon command reads (`claudexor.list` with a query).
  *
- * The unqualified list projects EVERY retained product command through
- * `publicJobRecord`, which recursively walks and redacts each record's params —
- * so a status poll used to serialize every retained prompt in the partition.
+ * A point lookup should only project its selected command. Traversing the
+ * retained roster would expose it to the cost of every unselected prompt.
  * These tests pin the addressed read over the REAL socket: the selection rules,
  * and two oracles that the unselected records are not merely absent from the
  * answer but never touched at all (byte identity against a production-shaped
@@ -145,16 +144,13 @@ describe("addressed claudexor.list over the real socket", () => {
 
       const byJobId = await client.list({ id: "job-a" });
       const byRunId = await client.list({ id: "run-a" });
-      // Producer-vs-producer: the addressed record is the SAME projection the
-      // whole-list read produces, not a separately synthesized expectation.
       expect(byJobId[0]).toMatchObject({ id: "job-a", params: { prompt: "alpha" } });
       expect(whole[0]).not.toHaveProperty("params.prompt");
       expect(byRunId).toEqual(byJobId);
 
-      expect(await client.list({ id: "job-queued" })).toEqual([
-        expect.objectContaining({ id: "job-queued", state: "queued" }),
-      ]);
-      expect((await client.list({ id: "job-queued" }))[0]).not.toHaveProperty("runId");
+      const queued = await client.list({ id: "job-queued" });
+      expect(queued).toEqual([expect.objectContaining({ id: "job-queued", state: "queued" })]);
+      expect(queued[0]).not.toHaveProperty("runId");
 
       expect(await client.list({ id: "run-missing" })).toEqual([]);
       // Selection happens on the PRODUCT set: an addressed delivery command or
@@ -215,7 +211,7 @@ describe("addressed claudexor.list over the real socket", () => {
 
   it("breaks a createdAt tie deterministically by run identity, then by job id", async () => {
     const tied = [
-      { ...child("run-z", "run-parent", 0), id: "job-z" },
+      { ...child("run-z", "run-parent", 0), id: "job-0" },
       { ...child("run-a", "run-parent", 0), id: "job-a2" },
       { ...child("run-a", "run-parent", 0), id: "job-a1" },
     ];
@@ -223,14 +219,14 @@ describe("addressed claudexor.list over the real socket", () => {
       const forward = await client.list({ delegatedFromRunId: "run-parent" });
       expect(forward.map((entry) => `${entry.runId}:${entry.id}`)).toEqual([
         "run-a:job-a1",
-        "run-z:job-z",
+        "run-z:job-0",
       ]);
     });
     await withDaemon("ties-permuted", staticAuthority([...tied].reverse()), async ({ client }) => {
       const reversed = await client.list({ delegatedFromRunId: "run-parent" });
       expect(reversed.map((entry) => `${entry.runId}:${entry.id}`)).toEqual([
         "run-a:job-a1",
-        "run-z:job-z",
+        "run-z:job-0",
       ]);
     });
   });
@@ -293,8 +289,15 @@ describe("addressed reads do no work for unrelated commands", () => {
     });
 
     expect(crowdedAddressed).toBe(alone);
-    // Negative control: the same daemon really is holding that payload, so the
-    // byte identity above is a property of the read, not of an empty roster.
+    expect(JSON.parse(crowdedAddressed)).toMatchObject({
+      id: 1,
+      result: [{ id: "job-target", runId: "run-target", params: { prompt: "the addressed run" } }],
+    });
+    // Five visible rows and the cursor lookahead, newest first.
+    expect(JSON.parse(crowdedWholeList)).toMatchObject({
+      id: 1,
+      result: Array.from({ length: 6 }, (_, i) => ({ id: `job-heavy-${1599 - i}` })),
+    });
     expect(Buffer.byteLength(crowdedWholeList)).toBeLessThanOrEqual(64 * 1024);
     expect(Buffer.byteLength(JSON.stringify([...heavy, target]))).toBeGreaterThan(1_600_000);
   });

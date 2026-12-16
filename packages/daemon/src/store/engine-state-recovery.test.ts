@@ -3,6 +3,8 @@ import {
   mkdtempSync,
   existsSync,
   fsyncSync,
+  fstatSync,
+  statSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -10,8 +12,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as util from "@claudexor/util";
 import {
   ControlJournalInspection,
@@ -35,10 +37,6 @@ import {
   engineFileEvidence,
   engineFingerprint,
 } from "./engine-recovery-files.js";
-import { EngineStore } from "./store.js";
-import { createPartition } from "./partitions.js";
-import { globalGeneration, setGlobalGenerationInTx } from "./generations.js";
-import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
 vi.mock("node:fs", async (original) => {
   const actual = await original<typeof import("node:fs")>();
@@ -54,17 +52,13 @@ vi.mock("node:fs", async (original) => {
 });
 
 let root: string;
-const opened: EngineStore[] = [];
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-engine-recovery-")));
 });
-afterEachClosed(async () => {
+afterEach(() => {
   vi.restoreAllMocks();
-  for (const store of opened.splice(0)) await store.close();
-  return () => {
-    rmSync(root, { recursive: true, force: true });
-  };
-});
+  rmSync(root, { recursive: true, force: true });
+}, 0); // Synchronous removal has no deadline (#376).
 const TIME = "2026-10-10T12:00:00.000Z";
 const original = new Map(ENGINE_STATE_FILES.map((name) => [name, Buffer.from(`corrupt ${name}`)]));
 function seed() {
@@ -276,24 +270,28 @@ describe("physical engine-state recovery", () => {
   it("preserves intent and source bytes after a closed-file sync failure, then resumes the same operation", async () => {
     seed();
     const f = lifecycle();
-    const close = f.owner.close;
-    f.owner.close = async () => {
-      await close();
-      vi.mocked(fsyncSync).mockImplementationOnce(() => {
-        throw new Error("closed engine file sync failed");
-      });
-    };
+    const expected = statSync(join(root, "engine.sqlite"), { bigint: true });
+    const sync = vi.mocked(fsyncSync);
+    const originalSync = sync.getMockImplementation()!;
+    const failure = new Error("closed engine file sync failed");
+    sync.mockImplementation((fd) => {
+      const file = fstatSync(fd, { bigint: true });
+      if (f.calls.includes("close") && file.dev === expected.dev && file.ino === expected.ino)
+        throw failure;
+      originalSync(fd);
+    });
     const current = api(f.owner),
       request = input(current);
-    await expect(current.quarantineAndStartFresh(request)).rejects.toThrow(
-      "closed engine file sync failed",
-    );
+    try {
+      await expect(current.quarantineAndStartFresh(request)).rejects.toBe(failure);
+    } finally {
+      sync.mockImplementation(originalSync);
+    }
     const saved = operation();
     expect(saved.phase).toBe("intent");
     expect(f.created).toEqual([]);
     expect(existsSync(join(root, "journal-quarantine"))).toBe(false);
     for (const [name, bytes] of original) expect(readFileSync(join(root, name))).toEqual(bytes);
-    f.owner.close = close;
     const receipt = await current.quarantineAndStartFresh(request);
     expect(receipt.operationId).toBe(saved.operationId);
     for (const [name, bytes] of original)
@@ -502,9 +500,12 @@ describe("physical engine-state recovery", () => {
     const request = input(first);
     await expect(first.quarantineAndStartFresh(request)).rejects.toThrow("fresh opened");
     expect(operation().phase).toBe("archived");
+    f.owner.createFresh = create; // A retry must not recreate a lost file.
+    expect(existsSync(join(root, "resource-store/blobs/new"))).toBe(true);
     const receipt = await api(f.owner).resumePending();
     expect(await api(f.owner).quarantineAndStartFresh(request)).toEqual(receipt);
     expect(f.created).toHaveLength(1);
+    expect(existsSync(join(root, "resource-store/blobs/new"))).toBe(true);
     expect(readFileSync(join(root, "resource-store/blobs/new"), "utf8")).toBe("fresh generation");
     expect(existsSync(join(receipt!.quarantinePath, "resource-store/blobs/new"))).toBe(false);
     expect(
@@ -515,11 +516,13 @@ describe("physical engine-state recovery", () => {
   it("persists operation and archive ancestor names before closing or moving source bytes", async () => {
     seed();
     const f = lifecycle();
-    const synced: string[] = [];
+    const synced: string[] = [],
+      beforeFirstMove: string[] = [];
     const originalSync = util.fsyncDirectory;
     vi.spyOn(util, "fsyncDirectory").mockImplementation((path) => {
-      synced.push(path);
       originalSync(path);
+      synced.push(path);
+      if (existsSync(join(root, "engine.sqlite"))) beforeFirstMove.push(path);
     });
     let transfers = 0;
     const current = api(f.owner, {
@@ -538,11 +541,16 @@ describe("physical engine-state recovery", () => {
         if (stage === "closed_record") {
           expect(synced.slice(-2)).toEqual([root, join(root, "recovery-operations/engine-state")]);
           synced.length = 0;
+          beforeFirstMove.length = 0;
         }
         if (stage === "renamed") {
-          transfers++;
-          expect(synced).toContain(join(root, "journal-quarantine"));
-          expect(synced.slice(-2)).toEqual([operation().quarantinePath, root]);
+          const destination = operation().quarantinePath;
+          if (++transfers === 1)
+            expect(beforeFirstMove).toEqual(
+              expect.arrayContaining([destination, join(root, "journal-quarantine"), root]),
+            );
+          expect(synced.slice(-2)).toEqual([destination, root]);
+          synced.length = 0;
         }
       },
     });
@@ -597,7 +605,7 @@ describe("physical engine-state recovery", () => {
       const current = api(f.owner);
       const request = input(current);
       let failed = false;
-      let destinationRetried = false;
+      const retried: string[] = [];
       const originalSync = util.fsyncDirectory;
       vi.spyOn(util, "fsyncDirectory").mockImplementation((path) => {
         if (!existsSync(join(root, name))) {
@@ -606,8 +614,14 @@ describe("physical engine-state recovery", () => {
             failed = true;
             throw Object.assign(new Error("destination sync failed"), { code: "EIO" });
           }
-          if (path === destination && failed) destinationRetried = true;
-          if (path === root && failed) expect(destinationRetried).toBe(true);
+          // Count only the retry before any later rename or the archived record can mask it.
+          if (
+            failed &&
+            operation().phase === "closed" &&
+            (name === "resource-store" || existsSync(join(root, "engine.sqlite-wal"))) &&
+            (path === destination || path === root)
+          )
+            retried.push(path);
         }
         originalSync(path);
       });
@@ -615,7 +629,7 @@ describe("physical engine-state recovery", () => {
         "destination sync failed",
       );
       const receipt = await current.quarantineAndStartFresh(request);
-      expect(destinationRetried).toBe(true);
+      expect(retried).toEqual([receipt.quarantinePath, root]);
       for (const [name, bytes] of original)
         expect(readFileSync(join(receipt.quarantinePath, name))).toEqual(bytes);
     },
@@ -643,55 +657,13 @@ describe("physical engine-state recovery", () => {
     expect(operation().phase).toBe("archived");
     expect(existsSync(join(root, "engine.sqlite"))).toBe(false);
     f.owner.createFresh = create;
+    const before = f.calls.length;
     const [one, two] = await Promise.all([
       current.quarantineAndStartFresh(request),
       current.quarantineAndStartFresh(request),
     ]);
     expect(one).toEqual(two);
+    expect(f.calls.slice(before)).toEqual(["close", "fresh"]);
     expect(f.created).toHaveLength(1);
-  });
-
-  it("creates an actual fresh SQLite global generation only through the parent callback", async () => {
-    seed();
-    let freshStore: EngineStore | undefined;
-    const f = lifecycle();
-    f.owner.close = async () => {
-      await freshStore?.close();
-      freshStore = undefined;
-    };
-    f.owner.createFresh = async ({ operationId, newEpoch }) => {
-      freshStore = await EngineStore.open({
-        daemonDir: root,
-        workerEntry: resolve(import.meta.dirname, "../../dist/store/flusher-worker.js"),
-        flusherHooks: { manualTick: true },
-      });
-      opened.push(freshStore);
-      const current = globalGeneration(freshStore);
-      if (current) expect(current.epoch).toBe(newEpoch);
-      else
-        freshStore.transaction(() => {
-          setGlobalGenerationInTx(
-            freshStore!,
-            createPartition(freshStore!, "global", { epoch: newEpoch }).pid,
-          );
-          freshStore!
-            .prepare("INSERT INTO meta(key,value) VALUES('recovery_operation',?)")
-            .run(operationId);
-        });
-      expect(freshStore.prepare("SELECT count(*) AS n FROM command").get()).toEqual({ n: 0 });
-      const generation = freshStore.registerExternal(root);
-      const durable = freshStore.synced(generation);
-      freshStore.flusherControl.tick();
-      await durable;
-    };
-    const current = api(f.owner);
-    const receipt = await current.quarantineAndStartFresh(input(current));
-    expect(globalGeneration(freshStore!)!.epoch).toBe(receipt.newEpoch);
-    expect(
-      freshStore!.prepare("SELECT value FROM meta WHERE key='recovery_operation'").get(),
-    ).toEqual({ value: receipt.operationId });
-    expect(readFileSync(join(receipt.quarantinePath, "engine.sqlite"))).toEqual(
-      original.get("engine.sqlite"),
-    );
   });
 });

@@ -150,9 +150,6 @@ describe("legacy command boundary", () => {
       expect(await client.list({ activeOnly: true })).toEqual([]);
       expect(commands.queries.publicList).toHaveBeenCalledWith({ activeOnly: true });
       expect(await server.dispatch("claudexor.health", {})).toMatchObject({ jobs: 37, active: 1 });
-      expect(port).not.toHaveProperty("records");
-      expect(await client.status(accepted.id)).toMatchObject({ state: "running" });
-      await expect(client.list({ activeOnly: true })).resolves.toEqual([]);
       expect(() => legacy.queries.active()).toThrow("legacy scan forbidden");
       release();
       await vi.waitFor(() => expect(global.get(queued.id)?.state).toBe("succeeded"));

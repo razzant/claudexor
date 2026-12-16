@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { normalizeRunStartRequest } from "@claudexor/control-api";
 import { ControlRunStartRequest, runStartStrategyViolations } from "@claudexor/schema";
@@ -53,17 +54,22 @@ describe("one-shot MCP launch idempotency transport", () => {
   it("refuses a keyed launch without an explicit project before any daemon contact", async () => {
     const ensure = vi.spyOn(daemonRun, "ensureDaemon");
     const enqueue = vi.spyOn(daemonRun, "enqueueAndAwait");
+    const runner = mcpSurfaceRunner();
+    const keyed = { prompt: "inspect", deferred: true, idempotencyKey: "caller-key" };
+    const refusal = { category: "usage", code: "idempotency_repo_path_required", retryable: false };
     for (const repoPath of [undefined, "", "  "]) {
       await expect(
-        mcpSurfaceRunner()({
-          mode: "agent",
-          prompt: "inspect",
-          deferred: true,
-          idempotencyKey: "caller-key",
-          ...(repoPath === undefined ? {} : { repoPath }),
-        }),
-      ).rejects.toMatchObject({ code: "idempotency_repo_path_required", retryable: false });
+        runner({ ...keyed, mode: "agent", ...(repoPath === undefined ? {} : { repoPath }) }),
+      ).rejects.toMatchObject({
+        ...refusal,
+        message: expect.not.stringContaining("noProject"),
+      });
     }
+    await expect(runner({ ...keyed, mode: "ask" })).rejects.toMatchObject({
+      ...refusal,
+      message: expect.stringContaining("noProject: true"),
+      requiredActions: [expect.stringContaining("noProject: true")],
+    });
     expect(ensure).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });
@@ -193,6 +199,7 @@ describe("one-shot MCP launch idempotency transport", () => {
       status: "running",
     });
     const runner = mcpSurfaceRunner();
+    vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue(null);
     await runner({ mode: "ask", prompt: "inspect", deferred: true });
     await runner({ mode: "ask", prompt: "inspect", noProject: false, repoPath: "/fixture" });
     await runner({
@@ -270,6 +277,26 @@ describe("one-shot MCP launch idempotency transport", () => {
       execution: { workspaceRoot: "/fixture" },
     });
     expect(() => normalizeRunStartRequest(rooted)).toThrow(
+      expect.objectContaining({ code: "execution_workspace_invalid" }),
+    );
+    // Both paths exist. Only the project scope changes admission.
+    const workspaceRoot = tmpdir();
+    const ask = {
+      mode: "ask",
+      prompt: "Explain.",
+      deferred: true,
+      execution: { delegated: true, workspaceRoot },
+    };
+    await runner({ ...ask, repoPath: process.cwd() });
+    const project = enqueue.mock.calls[2]![2];
+    expect(normalizeRunStartRequest(project)).toMatchObject({
+      scope: { kind: "project", root: process.cwd() },
+      execution: { delegated: true, workspaceRoot },
+    });
+    await runner({ ...ask, noProject: true });
+    const withoutProject = enqueue.mock.calls[3]![2];
+    expect(withoutProject).toEqual({ ...project, scope: { kind: "none" } });
+    expect(() => normalizeRunStartRequest(withoutProject)).toThrow(
       expect.objectContaining({ code: "execution_workspace_invalid" }),
     );
   });

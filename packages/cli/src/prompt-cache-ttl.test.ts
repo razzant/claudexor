@@ -4,9 +4,11 @@ import {
   ControlThreadTurnRequest,
   HarnessCapabilityProfile,
   HarnessManifest,
+  MODE_MUTABILITY,
   PlanQuestion,
   RUN_START_CLIENT_REJECTED_KEYS,
 } from "@claudexor/schema";
+import { CLI_COMMANDS } from "./command-registry.js";
 import { CLAUDE_CAPABILITY_PROFILE } from "../../harness-claude/src/capability-profile.js";
 import { CODEX_CAPABILITY_PROFILE } from "../../harness-codex/src/capability-profile.js";
 
@@ -128,7 +130,7 @@ async function cli(argv: string[]): Promise<number | undefined> {
 }
 
 describe("CLI --prompt-cache-ttl", () => {
-  it("sends the exact value on the run request", async () => {
+  it.each(["1h", "Default"])("sends the plan request with cache lifetime %s", async (ttl) => {
     let body: Record<string, unknown> | null = null;
     refuseOtherRequests();
     mocks.ensureDaemon.mockResolvedValue({ client: {}, addr });
@@ -137,23 +139,14 @@ describe("CLI --prompt-cache-ttl", () => {
       body = request as Record<string, unknown>;
       return accepted;
     });
-    expect(await cli(["plan", "what is cached", "--json", "--prompt-cache-ttl", "1h"])).toBe(0);
-    expect(body).toMatchObject({ mode: "plan", promptCacheTtl: "1h" });
-    expect(ControlRunStartRequest.parse(body).promptCacheTtl).toBe("1h");
-  });
-
-  it("omits the key for Default", async () => {
-    let body: Record<string, unknown> | null = null;
-    refuseOtherRequests();
-    mocks.ensureDaemon.mockResolvedValue({ client: {}, addr });
-    mocks.fetchRunDetail.mockResolvedValue(null);
-    mocks.enqueueAndAwait.mockImplementation(async (_client, _addr, request) => {
-      body = request as Record<string, unknown>;
-      return accepted;
-    });
-    expect(await cli(["plan", "what is cached", "--json"])).toBe(0);
-    expect(body).not.toBeNull();
-    expect(body).not.toHaveProperty("promptCacheTtl");
+    const flags = ttl === "Default" ? [] : ["--prompt-cache-ttl", ttl];
+    expect(await cli(["plan", "what is cached", "--json", ...flags])).toBe(0);
+    expect(body).toMatchObject({ mode: "plan" });
+    if (ttl === "Default") expect(body).not.toHaveProperty("promptCacheTtl");
+    else {
+      expect(body).toMatchObject({ promptCacheTtl: "1h" });
+      expect(ControlRunStartRequest.parse(body).promptCacheTtl).toBe("1h");
+    }
   });
 
   it("refuses an unknown value as usage before any daemon contact", async () => {
@@ -289,7 +282,7 @@ describe("agent-capabilities advertises the exact translated values", () => {
     authSources: [],
   });
 
-  it("claude lists 5m and 1h, an undeclared harness lists none, runControlKeys lists the key", async () => {
+  it("publishes the supported cache lifetimes, client controls, modes and tools", async () => {
     mocks.statusAll.mockResolvedValue([
       status("claude", CLAUDE_CAPABILITY_PROFILE),
       status("codex", HarnessCapabilityProfile.parse({})),
@@ -301,6 +294,29 @@ describe("agent-capabilities advertises the exact translated values", () => {
     expect(rows["codex"]?.promptCacheTtls).toEqual([]);
     expect(catalog.runControlKeys).toContain("promptCacheTtl");
     expect(RUN_START_CLIENT_REJECTED_KEYS).not.toContain("promptCacheTtl");
+
+    for (const key of RUN_START_CLIENT_REJECTED_KEYS)
+      expect(catalog.runControlKeys).not.toContain(key);
+    expect(catalog.runControlKeys).toEqual(
+      expect.arrayContaining(["prompt", "continueFrom", "strictModel"]),
+    );
+    expect(MODE_MUTABILITY).toEqual({ ask: "read", plan: "read", agent: "write" });
+    expect([...catalog.mutability.readOnlyModes].sort()).toEqual(["ask", "plan"]);
+    expect(catalog.mutability.writeModes).toEqual(["agent"]);
+    expect(catalog.cliCommands).toHaveLength(CLI_COMMANDS.length);
+    for (const command of CLI_COMMANDS) {
+      const row = catalog.cliCommands.find((item) => item.id === command.id);
+      expect(row).toMatchObject({
+        mutability: command.mutability,
+        stability: command.stability,
+        recovery: command.recovery ?? false,
+      });
+      expect(["read", "write", "delivery", "ops"]).toContain(row?.mutability);
+      expect(["stable", "experimental"]).toContain(row?.stability);
+    }
+    expect(catalog.mcpTools).toContain("claudexor_capabilities");
+    expect(catalog.mcpTools).toContain("claudexor_status");
+    expect(catalog.mcpTools.length).toBeGreaterThanOrEqual(9);
   });
 
   it("projects Codex's exact mode and both controls required to request it", async () => {

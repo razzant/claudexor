@@ -179,7 +179,10 @@ describe("real Cursor producer to SQL registry and passive HTTP", () => {
     });
     expect(body.snapshots).toHaveLength(1);
     expect(body.snapshots[0]!.constraints).toHaveLength(1);
-    expect(body.snapshots[0]!.availability?.state).not.toBe("available");
+    expect(body.snapshots[0]!.availability).toMatchObject({
+      state: "cooldown",
+      blocking_constraints: ["cooldown:reactive_limit"],
+    });
     expect(body.resources[0]!.balances).toMatchObject({
       value: original.balances.value,
       observed_at: original.balances.observed_at,
@@ -193,8 +196,23 @@ describe("real Cursor producer to SQL registry and passive HTTP", () => {
   it("coalesces a selected Cursor refresh joining a full resource-only refresh", async () => {
     const f = await fixture();
     const { registry } = await f.open();
-    await Promise.all([registry.refresh(), registry.refreshResources(f.target)]);
+    const [, selected] = await Promise.all([
+      registry.refresh(),
+      registry.refreshResources(f.target),
+    ]);
     expect(f.source).toHaveBeenCalledTimes(1);
+    expect(selected.resources).toMatchObject([
+      {
+        target: f.target,
+        balances: {
+          freshness: "fresh",
+          observed_at: f.now().toISOString(),
+          value: expect.arrayContaining([
+            expect.objectContaining({ scope: "team", amount: "65433" }),
+          ]),
+        },
+      },
+    ]);
   });
   it("a successful Cursor refresh resets the no-header 429 ladder", async () => {
     const f = await fixture();

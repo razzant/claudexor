@@ -97,10 +97,22 @@ async function isolatedThread(projectRoot: string) {
   return { thread, tree, branch: `claudexor/thread-${thread.id}` };
 }
 
-const branchExists = async (repo: string, branch: string): Promise<boolean> =>
-  (await git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0;
-const registrations = async (repo: string): Promise<string> =>
-  (await git(repo, ["worktree", "list", "--porcelain"])).stdout;
+async function branchExists(repo: string, branch: string): Promise<boolean> {
+  const { code, stderr } = await git(repo, [
+    "show-ref",
+    "--verify",
+    "--quiet",
+    `refs/heads/${branch}`,
+  ]);
+  expect([0, 1], stderr).toContain(code);
+  if (code === 1) expect(stderr).toBe("");
+  return code === 0;
+}
+async function registrations(repo: string): Promise<string> {
+  const { code, stderr, stdout } = await git(repo, ["worktree", "list", "--porcelain"]);
+  expect(code, stderr).toBe(0);
+  return stdout;
+}
 const sentinel = (dir: string): string => readFileSync(join(dir, "USER-SENTINEL"), "utf8");
 const openPurges = () =>
   graph.obligations.open().map((row) => ({ kind: row.kind, key: row.key, state: row.state }));
@@ -222,6 +234,13 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
     );
     expect((await git(project.root, ["branch", "-D", gone.branch])).code).toBe(0);
     const asked = graph.threads.createThread({ repoRoot: project.root });
+    const owner = threadPurgeOwner(graph.threads, join(root, "no-project"), graph.purgeFiles);
+    const tree = join(projectRuntimeDir(project.root), "threads", asked.id, "tree");
+    mkdirSync(tree, { recursive: true });
+    const other = join(tree, "keep");
+    writeFileSync(other, "not owned");
+    expect(owner.hasPurgeLeftovers(ordinary.thread)).toBe(true);
+    expect(owner.hasPurgeLeftovers(asked)).toBe(false);
     mkdirSync(join(projectRuntimeDir(project.root), "lanes", asked.id, "fake-default", "home"), {
       recursive: true,
     });
@@ -240,6 +259,8 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
       expect(await registrations(project.root)).not.toContain(thread.id);
     }
     expect(existsSync(join(projectRuntimeDir(project.root), "lanes", asked.id))).toBe(false);
+    expect(readFileSync(other, "utf8")).toBe("not owned");
+    expect(owner.hasPurgeLeftovers(asked)).toBe(false);
     await store.flushed();
     expect(openPurges()).toEqual([]);
     expect(sentinel(project.root)).toBe("user data must remain");

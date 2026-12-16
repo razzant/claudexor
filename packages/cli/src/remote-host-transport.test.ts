@@ -4,6 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  identify,
+  endIdentified,
+  publishedPid,
+  type Identity,
+} from "../../core/src/test-support/process-fixtures.js";
+import {
   CANCELLED,
   PINNED_HOST_ALIAS,
   SSH_OPTIONS,
@@ -46,13 +52,21 @@ function local(program: string) {
   return transport;
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+function expectHostPolicy(argv: readonly string[]) {
+  const options = argv.filter((_, index) => argv[index - 1] === "-o");
+  expect(options).toEqual(
+    expect.arrayContaining([
+      "BatchMode=yes",
+      "StrictHostKeyChecking=yes",
+      "NoHostAuthenticationForLocalhost=no",
+      "UpdateHostKeys=no",
+      "CheckHostIP=no",
+      "VerifyHostKeyDNS=no",
+      "KnownHostsCommand=none",
+      "ControlMaster=no",
+      "ControlPath=none",
+    ]),
+  );
 }
 
 describe.skipIf(process.platform === "win32")("system ssh transport", () => {
@@ -93,16 +107,34 @@ describe.skipIf(process.platform === "win32")("system ssh transport", () => {
   it("stops ssh and its process group at the timeout and reports the call as lost", async () => {
     const { dir, program } = fakeSsh();
     const started = Date.now();
-    const result = await local(program).run("sleep 30 & echo $! > child.pid; wait", {
+    const pending = local(program).run("sleep 30 & echo $! > child.pid; : > ready; wait", {
       timeoutMs: 500,
     });
-    expect(Date.now() - started).toBeLessThan(20_000);
-    expect(result.localFailure).toMatch(/did not finish within/);
-    expect(transportLost(result)).toBe(true);
-    const sshPid = Number(readFileSync(join(dir, "ssh.pid"), "utf8"));
-    const childPid = Number(readFileSync(join(dir, "child.pid"), "utf8"));
-    expect(alive(sshPid)).toBe(false);
-    expect(alive(childPid)).toBe(false);
+    const owned: Identity[] = [];
+    try {
+      // The timeout is real. Give the local shell a bounded chance to publish
+      // both PIDs before this worker can deliver it, even on a busy host.
+      const ready = join(dir, "ready");
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      while (!existsSync(ready) && Date.now() - started < 5000) Atomics.wait(pause, 0, 0, 5);
+      expect(existsSync(ready)).toBe(true);
+      const pids = ["ssh.pid", "child.pid"].map((name) =>
+        publishedPid(readFileSync(join(dir, name), "utf8").trim(), name),
+      );
+      expect(pids[0]).not.toBe(pids[1]);
+      owned.push(...(await identify(pids)));
+      const result = await pending;
+      expect(Date.now() - started).toBeLessThan(20_000);
+      expect(result.localFailure).toMatch(/did not finish within/);
+      expect(transportLost(result)).toBe(true);
+      expect(result.localFailure).not.toContain("exit was not confirmed");
+      for (const pid of pids) {
+        expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      }
+    } finally {
+      await pending;
+      await endIdentified(owned);
+    }
   });
 
   it("stops ssh when the local file cannot be read, never reporting a clean end", async () => {
@@ -135,7 +167,7 @@ describe.skipIf(process.platform === "win32")("system ssh transport", () => {
     expect(() => systemSshTransport("-oProxyCommand=x")).toThrow(/must not start with '-'/);
   });
 
-  it("gives a pinned call only the confirmed host keys, and removes them on close", async () => {
+  it("applies the host policy on both transports and removes the private pin on close", async () => {
     const dir = mkdtempSync(join(tmpdir(), "claudexor-ssh-pinned-"));
     roots.push(dir);
     const program = join(dir, "ssh");
@@ -154,19 +186,27 @@ describe.skipIf(process.platform === "win32")("system ssh transport", () => {
       ].join("\n") + "\n",
       { mode: 0o755 },
     );
+    const transport = local(program);
+    const readArgs = () => readFileSync(join(dir, "argv"), "utf8").trim().split("\n");
+    expect((await transport.run("true", { timeoutMs: 60_000 })).status).toBe(0);
+    expectHostPolicy(readArgs());
     const keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==", "ssh-rsa AAAAB3NzaC1yc2E="];
-    const pinned = local(program).pinned(keys);
-    const result = await pinned.run("true", { timeoutMs: 60_000 });
-    expect(result.status).toBe(0);
-    const argv = readFileSync(join(dir, "argv"), "utf8").trim().split("\n");
-    expect(argv).toEqual(expect.arrayContaining(["BatchMode=yes", "StrictHostKeyChecking=yes"]));
-    expect(argv).toContain(`HostKeyAlias=${PINNED_HOST_ALIAS}`);
-    expect(argv).toContain("GlobalKnownHostsFile=/dev/null");
-    const file = argv.find((arg) => arg.startsWith("UserKnownHostsFile="))!.slice(19);
-    expect(readFileSync(join(dir, "known"), "utf8")).toBe(
-      keys.map((key) => `${PINNED_HOST_ALIAS} ${key}\n`).join(""),
-    );
-    pinned.close();
+    const pinned = transport.pinned(keys);
+    let file: string;
+    try {
+      const result = await pinned.run("true", { timeoutMs: 60_000 });
+      expect(result.status).toBe(0);
+      const argv = readArgs();
+      expectHostPolicy(argv);
+      expect(argv).toContain(`HostKeyAlias=${PINNED_HOST_ALIAS}`);
+      expect(argv).toContain("GlobalKnownHostsFile=/dev/null");
+      file = argv.find((arg) => arg.startsWith("UserKnownHostsFile="))!.slice(19);
+      expect(readFileSync(join(dir, "known"), "utf8")).toBe(
+        keys.map((key) => `${PINNED_HOST_ALIAS} ${key}\n`).join(""),
+      );
+    } finally {
+      pinned.close();
+    }
     expect(existsSync(file)).toBe(false);
     expect(() => local(program).pinned([])).toThrow();
     expect(() => local(program).pinned(["ssh-ed25519 not base64!"])).toThrow();
@@ -175,19 +215,7 @@ describe.skipIf(process.platform === "win32")("system ssh transport", () => {
 
 describe("ssh options", () => {
   it("authenticate every call from known-hosts files only, with no shared or lasting session", () => {
-    const pairs = SSH_OPTIONS.slice(1).filter((_, index) => index % 2 === 1);
-    expect(pairs).toEqual(
-      expect.arrayContaining([
-        "StrictHostKeyChecking=yes",
-        "NoHostAuthenticationForLocalhost=no",
-        "UpdateHostKeys=no",
-        "CheckHostIP=no",
-        "VerifyHostKeyDNS=no",
-        "KnownHostsCommand=none",
-        "ControlMaster=no",
-        "ControlPath=none",
-      ]),
-    );
+    expectHostPolicy(SSH_OPTIONS);
   });
 
   it("bind the host key check to one file under a fixed alias", () => {

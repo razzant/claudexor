@@ -497,9 +497,15 @@ it.each(cases)(
       }
       if (large) {
         expect(bytes.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+        expect(earlier.text).toContain(report);
         expect(earlier.text).not.toContain("�");
         expect(text.startsWith(earlier.text)).toBe(true);
+        expect(summary).toContain(report);
         expect(summary).toContain(path);
+        expect(summary.indexOf(path)).toBeGreaterThan(summary.indexOf(report));
+        expect(summary.endsWith(`## Accepted final answer\n\n${answer.trim()}`)).toBe(true);
+        expect(summary.indexOf(answer.trim())).toBeGreaterThan(summary.indexOf(path));
+        expect((await fetch(addr.baseUrl + route + `/artifacts/${path}`)).status).toBe(401);
         writeFileSync(join(produced.runDir, "final/ordinary-long-note.md"), bytes);
         expect((await get("/artifacts/final/ordinary-long-note.md")).status).toBe(413);
         rmSync(join(produced.runDir, path));

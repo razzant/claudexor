@@ -27,6 +27,7 @@ function baseEnv(): NodeJS.ProcessEnv {
     "CANDIDATE_RUN_ID_INPUT",
     "GITHUB_SHA",
     "GITHUB_REF",
+    "GITHUB_OUTPUT",
   ]) {
     delete env[key];
   }
@@ -43,7 +44,11 @@ type PublishFixture = {
   tag: string;
 };
 
-function withPublishFixture(version: string, run: (fixture: PublishFixture) => void): void {
+function withPublishFixture(
+  version: string,
+  run: (fixture: PublishFixture) => void,
+  file: "package.json" | "README.md" = "package.json",
+): void {
   const fixture = mkdtempSync(resolve(tmpdir(), "claudexor-release-input-"));
   const git = (...args: string[]) =>
     execFileSync("git", args, {
@@ -59,8 +64,11 @@ function withPublishFixture(version: string, run: (fixture: PublishFixture) => v
   const tag = `v${version}`;
   try {
     git("init", "-q");
-    writeFileSync(resolve(fixture, "package.json"), `${JSON.stringify({ version })}\n`);
-    git("add", "package.json");
+    writeFileSync(
+      resolve(fixture, file),
+      file === "package.json" ? `${JSON.stringify({ version })}\n` : "fixture\n",
+    );
+    git("add", file);
     git("commit", "-qm", "fixture");
     git("tag", "-a", tag, "-m", "fixture");
     git("update-ref", "refs/remotes/origin/main", "HEAD");
@@ -74,42 +82,37 @@ function withPublishFixture(version: string, run: (fixture: PublishFixture) => v
   }
 }
 
-function verifyPublish(
-  fixture: PublishFixture,
-  overrides: NodeJS.ProcessEnv = {},
-): ReturnType<typeof spawnSync> {
+function verify(cwd: string, inputs: NodeJS.ProcessEnv) {
   return spawnSync(process.execPath, [verifier], {
-    cwd: fixture.fixture,
+    cwd,
     encoding: "utf8",
-    env: {
-      ...baseEnv(),
-      GITHUB_SHA: fixture.candidateSha,
-      GITHUB_REF: `refs/tags/${fixture.tag}`,
-      RELEASE_MODE_INPUT: "publish",
-      RELEASE_REF_INPUT: fixture.tag,
-      REVIEW_URL_INPUT: "https://github.com/example/project/pull/42#issuecomment-99",
-      REVIEW_CONFIRMED_INPUT: "true",
-      WAIVE_CURSOR_REVIEW_INPUT: "false",
-      RUNTIME_MANIFEST_B64_INPUT: "e30=",
-      REMOTE_RUNTIME_MANIFEST_B64_INPUT: "e30=",
-      SKIP_CUSTOM_ED25519_INPUT: "false",
-      ...overrides,
-    },
+    env: { ...baseEnv(), ...inputs },
+  });
+}
+
+function verifyPublish(fixture: PublishFixture, overrides: NodeJS.ProcessEnv = {}) {
+  return verify(fixture.fixture, {
+    GITHUB_SHA: fixture.candidateSha,
+    GITHUB_REF: `refs/tags/${fixture.tag}`,
+    RELEASE_MODE_INPUT: "publish",
+    RELEASE_REF_INPUT: fixture.tag,
+    REVIEW_URL_INPUT: "https://github.com/example/project/pull/42#issuecomment-99",
+    REVIEW_CONFIRMED_INPUT: "true",
+    WAIVE_CURSOR_REVIEW_INPUT: "false",
+    RUNTIME_MANIFEST_B64_INPUT: "e30=",
+    REMOTE_RUNTIME_MANIFEST_B64_INPUT: "e30=",
+    SKIP_CUSTOM_ED25519_INPUT: "false",
+    ...overrides,
   });
 }
 
 describe("candidate release input", () => {
   it("accepts only the exact workflow-dispatch SHA", () => {
     const candidateSha = head();
-    const result = spawnSync(process.execPath, [verifier], {
-      cwd: repo,
-      encoding: "utf8",
-      env: {
-        ...baseEnv(),
-        GITHUB_SHA: candidateSha,
-        RELEASE_MODE_INPUT: "candidate",
-        RELEASE_REF_INPUT: candidateSha,
-      },
+    const result = verify(repo, {
+      GITHUB_SHA: candidateSha,
+      RELEASE_MODE_INPUT: "candidate",
+      RELEASE_REF_INPUT: candidateSha,
     });
 
     expect(result.status).toBe(0);
@@ -118,15 +121,10 @@ describe("candidate release input", () => {
 
   it("rejects a resolvable candidate that differs from the workflow-dispatch SHA", () => {
     const candidateSha = head();
-    const result = spawnSync(process.execPath, [verifier], {
-      cwd: repo,
-      encoding: "utf8",
-      env: {
-        ...baseEnv(),
-        GITHUB_SHA: "0".repeat(40),
-        RELEASE_MODE_INPUT: "candidate",
-        RELEASE_REF_INPUT: candidateSha,
-      },
+    const result = verify(repo, {
+      GITHUB_SHA: "0".repeat(40),
+      RELEASE_MODE_INPUT: "candidate",
+      RELEASE_REF_INPUT: candidateSha,
     });
 
     expect(result.status).toBe(1);
@@ -136,91 +134,41 @@ describe("candidate release input", () => {
   });
 
   it("rejects a publish tag when its commit differs from the workflow-dispatch SHA", () => {
-    const fixture = mkdtempSync(resolve(tmpdir(), "claudexor-release-input-"));
-    const git = (...args: string[]) =>
-      execFileSync("git", args, {
-        cwd: fixture,
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: "fixture",
-          GIT_AUTHOR_EMAIL: "fixture@example.invalid",
-          GIT_COMMITTER_NAME: "fixture",
-          GIT_COMMITTER_EMAIL: "fixture@example.invalid",
-        },
-      });
-    try {
-      git("init", "-q");
-      writeFileSync(resolve(fixture, "README.md"), "fixture\n");
-      git("add", "README.md");
-      git("commit", "-qm", "fixture");
-      git("tag", "-a", "v2.0.0", "-m", "fixture");
-      git("update-ref", "refs/remotes/origin/main", "HEAD");
-
-      const result = spawnSync(process.execPath, [verifier], {
-        cwd: fixture,
-        encoding: "utf8",
-        env: {
-          ...baseEnv(),
+    withPublishFixture(
+      "2.0.0",
+      ({ fixture, tag }) => {
+        const result = verify(fixture, {
           GITHUB_SHA: "0".repeat(40),
-          GITHUB_REF: "refs/tags/v2.0.0",
+          GITHUB_REF: `refs/tags/${tag}`,
           RELEASE_MODE_INPUT: "publish",
-          RELEASE_REF_INPUT: "v2.0.0",
-        },
-      });
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain(
-        "release input rejected: publish SHA does not match the workflow-dispatch GITHUB_SHA",
-      );
-    } finally {
-      rmSync(fixture, { recursive: true, force: true });
-    }
+          RELEASE_REF_INPUT: tag,
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(
+          "release input rejected: publish SHA does not match the workflow-dispatch GITHUB_SHA",
+        );
+      },
+      "README.md",
+    );
   });
 
   it("rejects publish from a branch ref before release work can start", () => {
-    const fixture = mkdtempSync(resolve(tmpdir(), "claudexor-release-input-"));
-    const git = (...args: string[]) =>
-      execFileSync("git", args, {
-        cwd: fixture,
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: "fixture",
-          GIT_AUTHOR_EMAIL: "fixture@example.invalid",
-          GIT_COMMITTER_NAME: "fixture",
-          GIT_COMMITTER_EMAIL: "fixture@example.invalid",
-        },
-      });
-    try {
-      git("init", "-q");
-      writeFileSync(resolve(fixture, "README.md"), "fixture\n");
-      git("add", "README.md");
-      git("commit", "-qm", "fixture");
-      git("tag", "-a", "v2.0.0", "-m", "fixture");
-      git("update-ref", "refs/remotes/origin/main", "HEAD");
-      const candidateSha = execFileSync("git", ["rev-parse", "HEAD"], {
-        cwd: fixture,
-        encoding: "utf8",
-      }).trim();
-
-      const result = spawnSync(process.execPath, [verifier], {
-        cwd: fixture,
-        encoding: "utf8",
-        env: {
-          ...baseEnv(),
+    withPublishFixture(
+      "2.0.0",
+      ({ fixture, tag, candidateSha }) => {
+        const result = verify(fixture, {
           GITHUB_SHA: candidateSha,
           GITHUB_REF: "refs/heads/main",
           RELEASE_MODE_INPUT: "publish",
-          RELEASE_REF_INPUT: "v2.0.0",
-        },
-      });
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain(
-        "release input rejected: publish workflow must be dispatched from the exact release tag ref",
-      );
-    } finally {
-      rmSync(fixture, { recursive: true, force: true });
-    }
+          RELEASE_REF_INPUT: tag,
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(
+          "release input rejected: publish workflow must be dispatched from the exact release tag ref",
+        );
+      },
+      "README.md",
+    );
   });
 });
 
@@ -268,13 +216,19 @@ describe("maintainer-confirmed independent review", () => {
       });
     },
   );
-  it("does not accept an old signed review instead of confirmation", () => {
-    withPublishFixture("3.9.8", (fixture) => {
-      const result = verifyPublish(fixture, { REVIEW_ATTESTATION_B64_INPUT: "e30=" });
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("historical evidence");
-    });
-  });
+  it.each(["true", ""])(
+    "rejects historical attestation input with confirmation set to '%s'",
+    (confirmation) => {
+      withPublishFixture("3.9.8", (fixture) => {
+        const result = verifyPublish(fixture, {
+          REVIEW_CONFIRMED_INPUT: confirmation,
+          REVIEW_ATTESTATION_B64_INPUT: "e30=",
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("historical evidence");
+      });
+    },
+  );
   it.each(["RUNTIME_MANIFEST_B64_INPUT", "REMOTE_RUNTIME_MANIFEST_B64_INPUT"])(
     "keeps %s mandatory independently of review",
     (name) => {
@@ -282,7 +236,7 @@ describe("maintainer-confirmed independent review", () => {
         for (const value of ["", "not base64"]) {
           const result = verifyPublish(fixture, { [name]: value });
           expect(result.status).toBe(1);
-          expect(result.stderr).toContain(name);
+          expect(result.stderr).toContain(`base64-encoded ${name}`);
         }
       });
     },

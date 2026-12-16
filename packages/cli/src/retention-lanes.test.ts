@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, expect, it, vi } from "vitest";
+import { Thread } from "@claudexor/schema";
 import { noProjectRepoRoot, projectRuntimeDir } from "@claudexor/util";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { createRetentionRunner } from "./retention-service.js";
@@ -47,7 +48,6 @@ it("sweeps an orphan in the first pass while unrelated thread writes continue", 
   const timer = setInterval(() => {
     sql.graph.threads.updateThread(busy.id, { title: `busy ${++writes}` });
   }, 1);
-  const outcomes: Array<{ pass: number; laneExists: boolean; errors: string[] }> = [];
   try {
     const gc = createRetentionRunner({
       projects: () => sql.graph.projects,
@@ -56,15 +56,12 @@ it("sweeps an orphan in the first pass while unrelated thread writes continue", 
       purgeThread: async () => {},
       hasPurgeLeftovers: () => false,
     });
-    for (let pass = 1; pass <= 1; pass++) {
-      const receipt = await gc({ dry_run: false });
-      outcomes.push({ pass, laneExists: existsSync(lane), errors: receipt.errors });
-    }
+    const receipt = await gc({ dry_run: false });
+    expect(receipt.errors).toEqual([]);
   } finally {
     clearInterval(timer);
   }
   expect(writes).toBeGreaterThan(0);
-  expect(outcomes).toEqual([{ pass: 1, laneExists: false, errors: [] }]);
   expect(existsSync(held)).toBe(true);
   expect(existsSync(lane)).toBe(false);
 });
@@ -156,13 +153,14 @@ const laneLines = (errors: readonly string[]) =>
 it.each(["before-loop", "during-loop"])(
   "a late registration %s stops no other namespace: orphan lanes retire in that pass",
   async (when) => {
+    const late = join(root, "late");
     const { gc, lanes, held } = topologyFixture(when, () => {
-      const late = join(root, "late");
       mkdirSync(late);
       sql.graph.projects.register({ root: late, idempotencyKey: "late", clientId: "fixture" });
     });
     const receipt = await gc({ dry_run: false });
-    // Registered before the sweep, the new root is among its roots and holds itself alone.
+    expect(sql.graph.projects.list().map((project) => project.root)).toContain(late);
+    // Only a registration already visible in the initial listing defers its own sweep.
     expect(laneLines(receipt.errors)).toEqual(
       when === "before-loop" ? [expect.stringContaining("lane sweep deferred")] : [],
     );
@@ -193,3 +191,43 @@ it.each(["before-loop", "during-loop"])(
     expect(existsSync(held)).toBe(true);
   },
 );
+
+it("reads thousands of global thread bodies once and absorbs late lane owners before sweeping", async () => {
+  for (let i = 0; i < 3000; i++)
+    sql.graph.threads.createThread({ title: `global ${i}`, workspace: "in_place" });
+  for (let i = 0; i < 150; i++) {
+    const repo = join(root, `repo-${i}`);
+    mkdirSync(repo);
+    sql.graph.projects.register({ root: repo, idempotencyKey: `repo-${i}`, clientId: "fixture" });
+  }
+  const parse = vi.spyOn(Thread, "parse");
+  const inventory = await sql.graph.threads.retentionReferences();
+  try {
+    // Cold inventory does not parse bodies on the main thread.
+    expect(parse.mock.calls.length).toBe(0);
+    for (let i = 0; i < 150; i++)
+      expect(inventory.laneThreadIds!(join(root, `repo-${i}`)).size).toBe(3000);
+    expect(parse.mock.calls.length).toBe(0);
+    parse.mockClear();
+    const receipt = await createRetentionRunner({
+      projects: () => sql.graph.projects,
+      threads: sql.graph.threads,
+      daemonJobs: () => [],
+      purgeThread: async () => {},
+      hasPurgeLeftovers: () => false,
+    })({ dry_run: false });
+    expect(receipt.errors).toEqual([]);
+    // Only retentionThreads parses on the main thread, once per record across all roots.
+    expect(parse.mock.calls.length).toBe(3000);
+    const late = sql.graph.threads.createThread({ title: "late owner", workspace: "in_place" });
+    const afterInsert = parse.mock.calls.length;
+    expect(inventory.laneThreadIds!(noProjectRepoRoot()).has(late.id)).toBe(true);
+    expect(parse.mock.calls.length - afterInsert).toBe(1);
+    // Unreadable newly inserted ownership fails closed at the same boundary.
+    sql.store.prepare("UPDATE thread SET body=? WHERE id=?").run(Buffer.from("invalid"), late.id);
+    expect(() => inventory.laneThreadIds!(noProjectRepoRoot())).toThrow(late.id);
+  } finally {
+    inventory.close?.();
+    parse.mockRestore();
+  }
+}, 600_000);

@@ -84,7 +84,7 @@ interface Scenario {
   /** Successive answers, or an answer chosen by the virtual time the view starts at. */
   views: Record<string, unknown[] | ((startedAt: number) => unknown)>;
   attestations: Record<string, unknown[]>;
-  install?: number;
+  failAt?: "install" | "audit";
   /** How long each `npm view` process takes (1 s unless set). */
   viewMs?: number;
 }
@@ -144,12 +144,15 @@ function fakeRegistry(scenario: Scenario) {
         if (has(view, "stdout")) return { status: 0, stdout: view.stdout, stderr: "" };
         return { status: 0, stdout: JSON.stringify(view), stderr: "" };
       }
-      if (args[0] === "install") {
-        call.manifest = JSON.parse(readFileSync(join(String(options.cwd), "package.json"), "utf8"));
-        const status = scenario.install ?? 0;
-        return { status, stdout: "", stderr: status ? "npm error code E500\n" : "" };
+      if (args[0] === "install" || (args[0] === "audit" && args[1] === "signatures")) {
+        if (args[0] === "install")
+          call.manifest = JSON.parse(
+            readFileSync(join(String(options.cwd), "package.json"), "utf8"),
+          );
+        return scenario.failAt === args[0]
+          ? { status: 1, stdout: "", stderr: "npm error code E500\n" }
+          : { status: 0, stdout: "" };
       }
-      if (args[0] === "audit" && args[1] === "signatures") return { status: 0, stdout: "" };
       return { status: 1, stdout: "", stderr: "npm error the fake registry refuses this\n" };
     },
     async fetch(url, init) {
@@ -323,26 +326,33 @@ describe("npm release reconciliation (--reconcile)", () => {
     expect(existsSync(String(install.options.cwd))).toBe(false);
   });
 
-  it("reports a failed signature audit as incomplete", async () => {
-    const cli = publication("@claudexor/cli");
-    const registry = fakeRegistry({
-      views: { "@claudexor/cli@4.4.0": [cli.metadata] },
-      attestations: { [cli.url]: [attestationDocument(cli.statement)] },
-      install: 1,
-    });
-    const code = await reconcileNpmPublications(
-      selectionArgs(selection([{ name: "@claudexor/cli", prior: "accepted" }])),
-      registry.io,
-    );
-    expect(code).toBe(1);
-    expect(registry.out).toContain(
-      "npm reconcile: signature audit failed: npm install: npm error code E500",
-    );
-    expect(registry.err).toEqual([
-      "npm reconcile incomplete: 1 of 1 selected version(s) verified; nothing was published and no dist-tag was moved",
-    ]);
-    expectOnlyReads(registry.calls);
-  });
+  it.each(["install", "audit"] as const)(
+    "reports a signature check failure during npm %s as incomplete",
+    async (failAt) => {
+      const cli = publication("@claudexor/cli");
+      const registry = fakeRegistry({
+        views: { "@claudexor/cli@4.4.0": [cli.metadata] },
+        attestations: { [cli.url]: [attestationDocument(cli.statement)] },
+        failAt,
+      });
+      const code = await reconcileNpmPublications(
+        selectionArgs(selection([{ name: "@claudexor/cli", prior: "accepted" }])),
+        registry.io,
+      );
+      expect(code).toBe(1);
+      expect(registry.out).toContain(
+        `npm reconcile: signature audit failed: npm ${failAt}: npm error code E500`,
+      );
+      expect(registry.err).toEqual([
+        "npm reconcile incomplete: 1 of 1 selected version(s) verified; nothing was published and no dist-tag was moved",
+      ]);
+      expectOnlyReads(registry.calls);
+      expect(registry.calls.map(({ args }) => args[0])).toEqual(
+        failAt === "install" ? ["view", "install"] : ["view", "install", "audit"],
+      );
+      expect(existsSync(String(registry.calls[1].options.cwd))).toBe(false);
+    },
+  );
 
   const mismatches: Array<
     [string, (cli: ReturnType<typeof publication>) => void, Record<string, unknown>, string]
@@ -439,6 +449,7 @@ describe("npm release reconciliation (--reconcile)", () => {
       "npm reconcile: signature audit not run while a selected version is unverified",
     );
     expectOnlyReads(registry.calls);
+    expect(registry.calls.map(({ args }) => args[0])).toEqual(["view"]);
     for (const { url } of registry.fetches) expect(url).toBe(cli.url);
   });
 

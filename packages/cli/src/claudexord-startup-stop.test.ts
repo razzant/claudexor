@@ -489,13 +489,17 @@ function runStop(daemon: RetentionDaemon, target: { version: string; buildSha: s
     env: daemon.env,
   });
   let stdout = "";
-  child.stdout!.on("data", (part) => (stdout += String(part)));
+  let leaseAtReply: ReturnType<typeof inspectDaemonWriterLease>["status"] | undefined;
+  child.stdout!.on("data", (part) => {
+    leaseAtReply ??= inspectDaemonWriterLease(daemon.socket).status;
+    stdout += String(part);
+  });
   const entry = own("claudexord --stop", mkdtempSync(join(daemon.env.TMPDIR, "stop-")), child, []);
   const done = new Promise<number | null>((finish) => child.once("exit", finish));
   return {
     async result() {
       const code = await exitedAndClosed(done, entry, 25_000);
-      return { code, answer: JSON.parse(stdout) as Record<string, unknown> };
+      return { code, leaseAtReply, answer: JSON.parse(stdout) as Record<string, unknown> };
     },
   };
 }
@@ -625,10 +629,12 @@ describe.skipIf(process.platform === "win32" || !sqlite)(
         await pause(25);
       }
       expect(live(daemon.child)).toBe(true);
+      expect(inspectDaemonWriterLease(daemon.socket).status).toBe("owned");
       daemon.release("retention");
       const stopped = await stop.result();
       record("real-stop", stopped);
       expect(stopped.code).toBe(0);
+      expect(stopped.leaseAtReply).toBe("absent");
       expect(stopped.answer).toMatchObject({ stopped: true, outcome: "exited" });
       expect(await daemon.exit()).toEqual({ code: 0, signal: null });
     }, 120_000);
@@ -715,10 +721,15 @@ setInterval(() => {}, 1000);
   it("joins the child and its server before the root is removed", async () => {
     const witness = await witnessChild();
     const port = await foreignRuntime();
+    let rootAtClose: boolean | undefined;
+    servers.at(-1)!.once("close", () => {
+      rootAtClose = existsSync(witness.root);
+    });
     try {
       await teardown(owned.splice(0), servers.splice(0), false);
       expect(readFileSync(witness.marker, "utf8")).toBe("root present at exit");
       expect(witness.entry.child.exitCode).toBe(0);
+      expect(rootAtClose).toBe(true);
       expect(existsSync(witness.root)).toBe(false);
       await expect(fetch(`http://127.0.0.1:${port}/`)).rejects.toThrow();
     } finally {

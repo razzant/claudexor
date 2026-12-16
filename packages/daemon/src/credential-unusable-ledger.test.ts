@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CredentialUnusableObservation, HarnessEvent } from "@claudexor/schema";
 import { CredentialUnusableLedger } from "./credential-unusable-ledger.js";
+import { createCredentialExecutionObserver } from "../../orchestrator/src/credential-execution.js";
 
 const T0 = Date.parse("2026-08-18T10:00:00.000Z");
 const subject = {
@@ -29,43 +30,24 @@ function obs(over: Partial<CredentialUnusableObservation>): CredentialUnusableOb
   };
 }
 
-function usage(over: Partial<HarnessEvent> = {}): HarnessEvent {
-  return {
+function reportUsage(
+  ledger: CredentialUnusableLedger,
+  captured = subject,
+  over: Partial<HarnessEvent> = {},
+) {
+  const observer = createCredentialExecutionObserver(ledger, ledger.bind(captured));
+  observer.observe({
     type: "usage",
     session_id: "se-1",
     ts: new Date(T0).toISOString(),
     usage: { input_tokens: 10, output_tokens: 5 },
-    credential_profile_id: "work",
+    credential_profile_id: captured.profileId,
     ...over,
-  } as HarnessEvent;
-}
-
-function honorUsage(
-  ledger: CredentialUnusableLedger,
-  harnessId: string,
-  event: HarnessEvent,
-): void {
-  const binding = ledger.bind({
-    harnessId,
-    profileId: event.credential_profile_id ?? null,
-    route: event.credential_route ?? null,
-    requestedModel: event.observed_model ?? null,
-  });
-  if (
-    event.type === "usage" &&
-    ((event.usage?.input_tokens ?? 0) > 0 || (event.usage?.output_tokens ?? 0) > 0)
-  )
-    ledger.honorBound(binding, event.observed_model ?? null);
+  } as HarnessEvent);
+  observer.finish();
 }
 
 describe("CredentialUnusableLedger (A7 bounded typed evidence)", () => {
-  it("records a typed observation and serves it while live", () => {
-    const { ledger } = ledgerAt();
-    ledger.record(obs({}));
-    expect(ledger.live()).toHaveLength(1);
-    expect(ledger.live()[0]).toMatchObject({ code: "auth_revoked", profile_id: "work" });
-  });
-
   it("keeps independent refusals but never stores a duplicate poller verdict", () => {
     const { ledger } = ledgerAt();
     ledger.record(obs({ source: "vendor_poller" }));
@@ -93,6 +75,8 @@ describe("CredentialUnusableLedger (A7 bounded typed evidence)", () => {
   it("an EXPIRED observation is never served (clearing contract: self-expiry)", () => {
     const { ledger, clock } = ledgerAt();
     ledger.record(obs({}));
+    expect(ledger.live()).toHaveLength(1);
+    expect(ledger.live()[0]).toMatchObject({ code: "auth_revoked", profile_id: "work" });
     clock.now = T0 + 2 * 60 * 60_000;
     expect(ledger.live()).toHaveLength(0);
   });
@@ -104,36 +88,31 @@ describe("CredentialUnusableLedger (A7 bounded typed evidence)", () => {
     expect(Date.parse(row.expires_at) - T0).toBeLessThanOrEqual(24 * 60 * 60_000);
   });
 
-  it("a served model response for the SAME subject clears its credential-wide rows (clearing contract: success)", () => {
+  it("clears a credential-wide refusal only on positive usage from the same subject", () => {
     const { ledger } = ledgerAt();
     ledger.record(obs({}));
+    reportUsage(ledger, subject, { usage: { input_tokens: 0, output_tokens: 0 } });
+    expect(ledger.live()).toMatchObject([{ profile_id: "work" }]);
+    expect(ledger.honored()).toEqual([]);
+    reportUsage(ledger, { ...subject, profileId: "other" });
+    reportUsage(ledger, { ...subject, harnessId: "codex" });
+    expect(ledger.honored()).toMatchObject([
+      { harness_id: "claude", profile_id: "other" },
+      { harness_id: "codex", profile_id: "work" },
+    ]);
+    expect(ledger.live()).toMatchObject([{ harness_id: "claude", profile_id: "work" }]);
     ledger.record(obs({ profile_id: "other" }));
-    honorUsage(ledger, "claude", usage());
+    reportUsage(ledger);
     expect(ledger.live().map((o) => o.profile_id)).toEqual(["other"]);
-  });
-
-  it("a ZERO-token usage event proves nothing and clears nothing", () => {
-    const { ledger } = ledgerAt();
-    ledger.record(obs({}));
-    honorUsage(ledger, "claude", usage({ usage: { input_tokens: 0, output_tokens: 0 } }));
-    expect(ledger.live()).toHaveLength(1);
   });
 
   it("a MODEL-SCOPED row clears only on an exactly-matching observed model", () => {
     const { ledger } = ledgerAt();
     ledger.record(obs({ code: "capability_refused", model: "opus" }));
-    honorUsage(ledger, "claude", usage({ observed_model: "sonnet" }));
+    reportUsage(ledger, subject, { observed_model: "sonnet" });
     expect(ledger.live()).toHaveLength(1);
-    honorUsage(ledger, "claude", usage({ observed_model: "opus" }));
+    reportUsage(ledger, subject, { observed_model: "opus" });
     expect(ledger.live()).toHaveLength(0);
-  });
-
-  it("success on ANOTHER subject never clears this one", () => {
-    const { ledger } = ledgerAt();
-    ledger.record(obs({}));
-    honorUsage(ledger, "claude", usage({ credential_profile_id: "other" }));
-    honorUsage(ledger, "codex", usage());
-    expect(ledger.live()).toHaveLength(1);
   });
 
   it("a credential-generation change voids every verdict (clearing contract: re-login)", () => {
@@ -150,7 +129,7 @@ describe("CredentialUnusableLedger (A7 bounded typed evidence)", () => {
       ledger.record(
         obs({
           profile_id: `p${i}`,
-          expires_at: new Date(T0 + (i + 1) * 60_000).toISOString(),
+          expires_at: new Date(T0 + (i === 1 ? 1 : i + 2) * 60_000).toISOString(),
         }),
       );
     }
@@ -160,7 +139,8 @@ describe("CredentialUnusableLedger (A7 bounded typed evidence)", () => {
     const ids = ledger.live().map((o) => o.profile_id);
     expect(ids).toHaveLength(64);
     expect(ids).toContain("newest");
-    expect(ids).not.toContain("p0");
+    expect(ids).toContain("p0");
+    expect(ids).not.toContain("p1");
   });
 
   it("newest-wins per (subject, model): re-recording replaces, never duplicates", () => {
@@ -212,6 +192,8 @@ describe("CredentialUnusableLedger (A7 bounded typed evidence)", () => {
   it("positive contacts self-expire without extending their original contact time", () => {
     const { ledger, clock } = ledgerAt();
     ledger.honorBound(ledger.bind(subject), null);
+    expect(ledger.honored()).toMatchObject([{ observed_at: new Date(T0).toISOString() }]);
+    clock.now = T0 + 12 * 60 * 60_000;
     expect(ledger.honored()).toMatchObject([{ observed_at: new Date(T0).toISOString() }]);
     clock.now = T0 + 24 * 60 * 60_000;
     expect(ledger.honored()).toEqual([]);

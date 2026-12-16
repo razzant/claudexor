@@ -5,43 +5,36 @@ import {
   rmSync,
   utimesSync,
   writeFileSync,
-  statSync,
+  realpathSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { runRetentionPass, type RetentionRunRecord } from "./retention.js";
+import { fileAllocation } from "../test-support/file-allocation.js";
+import type { Retirement } from "./retention-removal.js";
 
-let beforeCommit: (path: string) => void = () => {};
+let beforeCommit: (path: string, retirement: Retirement) => void = () => {};
 vi.mock("./retention-removal.js", async (original) => {
   const actual = await original<typeof import("./retention-removal.js")>();
   return {
     ...actual,
     prepareRetirement: async (...args: Parameters<typeof actual.prepareRetirement>) => {
       const retirement = await actual.prepareRetirement(...args);
-      beforeCommit(join(args[0], args[1]));
+      beforeCommit(join(args[0], args[1]), retirement);
       return retirement;
     },
   };
 });
 
-/** What an n-byte file reclaims. POSIX `st_blocks` is its allocation in 512-byte
- * units. Windows libuv reports `AllocationSize >> 9`, zero for small data resident
- * in the MFT: there a zero for a non-empty file measures nothing and its length
- * counts, as it does with no block count at all. */
-const held = (size: number): number => {
-  const dir = mkdtempSync(join(tmpdir(), "retention-held-"));
-  try {
-    writeFileSync(join(dir, "f"), "x".repeat(size));
-    const info = statSync(join(dir, "f"));
-    const unmeasured =
-      info.blocks === undefined ||
-      (process.platform === "win32" && info.blocks === 0 && info.size > 0);
-    return unmeasured ? info.size : info.blocks * 512;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-};
+function oldRun(runsDir: string, id: string, text = "terminal evidence"): string {
+  const path = join(runsDir, id);
+  mkdirSync(join(path, "final"), { recursive: true });
+  writeFileSync(join(path, "final", "failure.yaml"), text);
+  const old = new Date("2020-01-01");
+  utimesSync(path, old, old);
+  return path;
+}
 
 const roots: string[] = [];
 afterEach(() => {
@@ -55,14 +48,8 @@ it.each(["reference", "active record", "work product", "custody", "age", "termin
     const root = mkdtempSync(join(tmpdir(), "retention-recheck-"));
     roots.push(root);
     const runsDir = join(root, "runs");
-    const held = join(runsDir, "held");
-    const neighbor = join(runsDir, "neighbor");
-    const old = new Date("2020-01-01");
-    for (const path of [held, neighbor]) {
-      mkdirSync(join(path, "final"), { recursive: true });
-      writeFileSync(join(path, "final", "failure.yaml"), "terminal evidence");
-      utimesSync(path, old, old);
-    }
+    const held = oldRun(runsDir, "held");
+    const neighbor = oldRun(runsDir, "neighbor");
     const referenced = new Set<string>();
     const records: RetentionRunRecord[] = [];
     let changed = false;
@@ -87,7 +74,7 @@ it.each(["reference", "active record", "work product", "custody", "age", "termin
       {
         projects: () => [{ root, runsDir, reviewsDir: null }],
         records: () => records,
-        referencedRunIds: () => referenced,
+        referencedRunIds: () => new Set(referenced),
       },
     );
     expect(changed).toBe(true);
@@ -110,12 +97,10 @@ it("keeps an honest partial run receipt when SQL ownership changes during the ne
   const root = mkdtempSync(join(tmpdir(), "retention-partial-"));
   roots.push(root);
   const runsDir = join(root, "runs");
-  const paths = ["first", "second"].map((id) => join(runsDir, id));
-  for (const path of paths) {
-    mkdirSync(join(path, "final"), { recursive: true });
-    writeFileSync(join(path, "final", "failure.yaml"), "terminal");
-    utimesSync(path, new Date("2020-01-01"), new Date("2020-01-01"));
-  }
+  const paths = ["first", "second"].map((id) => oldRun(runsDir, id, "terminal"));
+  const bytes = new Map(
+    paths.map((path) => [path, fileAllocation(join(path, "final", "failure.yaml"))]),
+  );
   let current = true;
   let retry = false;
   beforeCommit = () => {
@@ -135,8 +120,129 @@ it("keeps an honest partial run receipt when SQL ownership changes during the ne
     },
   );
   expect(receipt.deleted_runs).toHaveLength(1);
-  expect(receipt.freed_bytes).toBe(held(8));
+  const removed = join(runsDir, receipt.deleted_runs[0]!.run_id);
+  expect(existsSync(join(removed, "final"))).toBe(false);
+  expect(receipt.freed_bytes).toBe(bytes.get(removed));
   expect(receipt.errors.join()).toContain("references changed");
   expect(retry).toBe(true);
   expect(paths.filter((path) => existsSync(join(path, "final")))).toHaveLength(1);
+});
+
+it("holds a namespace whose registration changed mid-pass while an independent one retires (#503)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "retention-deferral-"));
+  roots.push(root);
+  const changing = join(root, "changing");
+  const independent = join(root, "independent");
+  const held = oldRun(join(changing, "runs"), "held");
+  const other = oldRun(join(independent, "runs"), "other");
+  // Not a registered owner at inventory: no keep-last would protect its history.
+  const deferred = new Set<string>();
+  beforeCommit = (path) => {
+    if (path === held) deferred.add(changing);
+  };
+  const receipt = await runRetentionPass(
+    { runsMaxAgeDays: 30, reviewsMaxAgeDays: 14, keepLastRunsPerProject: 5 },
+    { dry_run: false },
+    {
+      projects: () => [
+        { root: changing, runsDir: join(changing, "runs"), reviewsDir: null, keepLastRuns: false },
+        {
+          root: independent,
+          runsDir: join(independent, "runs"),
+          reviewsDir: null,
+          keepLastRuns: false,
+        },
+      ],
+      records: () => [],
+      referencedRunIds: () => new Set(),
+      referencesCurrent: () => true,
+      deferredRuntimes: () => deferred,
+    },
+  );
+  expect(receipt.deleted_runs.map((run) => run.run_id)).toEqual(["other"]);
+  expect(existsSync(join(held, "final"))).toBe(true);
+  expect(existsSync(join(held, "tombstone.yaml"))).toBe(false);
+  expect(existsSync(join(other, "tombstone.yaml"))).toBe(true);
+  expect(receipt.holds).toContainEqual(
+    expect.objectContaining({ class: "references_changed", count: 1 }),
+  );
+  expect(receipt.truncated).toBe(false);
+  expect(receipt.effects).toBeUndefined();
+});
+
+it("keeps a changed namespace's review debris while an independent one retires (#503)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "retention-reviews-")));
+  roots.push(root);
+  const review = (project: string) => {
+    const path = join(project, ".claudexor", "reviews", "diff-1");
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "review.md"), "debris");
+    const old = new Date("2020-01-01");
+    utimesSync(path, old, old);
+    return path;
+  };
+  const changing = join(root, "changing");
+  const independent = join(root, "independent");
+  const kept = review(changing);
+  const gone = review(independent);
+  const receipt = await runRetentionPass(
+    { runsMaxAgeDays: 30, reviewsMaxAgeDays: 14, keepLastRunsPerProject: 5 },
+    { dry_run: false },
+    {
+      projects: () =>
+        [changing, independent].map((project) => ({
+          root: project,
+          runsDir: join(project, "runs"),
+          reviewsDir: join(project, ".claudexor", "reviews"),
+          keepLastRuns: false,
+        })),
+      records: () => [],
+      referencedRunIds: () => new Set(),
+      referencesCurrent: () => true,
+      deferredRuntimes: () => new Set([changing]),
+    },
+  );
+  expect(existsSync(kept)).toBe(true);
+  expect(existsSync(gone)).toBe(false);
+  expect(receipt.deleted_reviews.map((tree) => tree.path)).toEqual([gone]);
+  expect(receipt.holds).toContainEqual(
+    expect.objectContaining({ class: "references_changed", count: 1 }),
+  );
+});
+
+it("reports a lower bound when a committed retirement stops partway (#503)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "retention-partial-"));
+  roots.push(root);
+  const project = join(root, "project");
+  const partial = oldRun(join(project, "runs"), "partial");
+  writeFileSync(join(partial, "events.jsonl"), "{}\n");
+  // Its age is the run directory's mtime, which that write just refreshed.
+  utimesSync(partial, new Date("2020-01-01"), new Date("2020-01-01"));
+  beforeCommit = (path, retirement) => {
+    if (path !== partial) return;
+    // The first child goes, the next one is refused: bytes left the disk uncounted.
+    retirement.finish = async () => {
+      rmSync(join(partial, "events.jsonl"));
+      throw Object.assign(new Error("EACCES: permission denied, rm 'final'"), { code: "EACCES" });
+    };
+  };
+  const receipt = await runRetentionPass(
+    { runsMaxAgeDays: 30, reviewsMaxAgeDays: 14, keepLastRunsPerProject: 5 },
+    { dry_run: false },
+    {
+      projects: () => [
+        { root: project, runsDir: join(project, "runs"), reviewsDir: null, keepLastRuns: false },
+      ],
+      records: () => [],
+      referencedRunIds: () => new Set(),
+      referencesCurrent: () => true,
+    },
+  );
+  expect(existsSync(join(partial, "events.jsonl"))).toBe(false);
+  expect(receipt.deleted_runs).toEqual([]);
+  expect(receipt.effects).toBe("unknown");
+  expect(receipt.errors).toContainEqual(expect.stringContaining("runs/partial: EACCES"));
+  // The committed marker and the rest stay: the next pass finishes the tree.
+  expect(existsSync(join(partial, "tombstone.yaml"))).toBe(true);
+  expect(existsSync(join(partial, "final"))).toBe(true);
 });

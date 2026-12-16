@@ -112,7 +112,7 @@ export function configure(
   };
 }
 
-export async function openDaemon() {
+export async function openDaemon(models?: Parameters<typeof createSqlDaemonRuntime>[1]["models"]) {
   const root = temp("cx-b0-root-");
   const store = await EngineStore.open({
     daemonDir: join(root, "daemon"),
@@ -122,6 +122,7 @@ export async function openDaemon() {
     store.transaction(() => setGlobalGenerationInTx(store, createPartition(store, "global").pid));
   const graph = createSqlDaemonServices(store, { purgeFiles: async () => [root] });
   const runtime = createSqlDaemonRuntime(graph, {
+    models,
     server: { socketPath: join(root, "unused.sock"), token: "fixture" },
     authReadiness: () => ({ invalidate: () => {} }),
   });
@@ -180,7 +181,12 @@ export async function openDaemon() {
     await graph.close();
     await store.close();
   });
-  return { graph, base: `http://${host}:${port}`, client: runtime.client };
+  return {
+    graph,
+    modelCatalog: runtime.models.routes.modelCatalog,
+    base: `http://${host}:${port}`,
+    client: runtime.client,
+  };
 }
 type Daemon = Awaited<ReturnType<typeof openDaemon>>;
 

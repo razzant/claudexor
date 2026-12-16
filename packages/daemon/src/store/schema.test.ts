@@ -402,8 +402,21 @@ PRAGMA user_version=3;`);
     return db;
   }
 
-  it("migrates the populated v3 owner to the current version atomically without changing existing rows", async () => {
+  it("backfills canonical v3 membership without changing live or archived rows", async () => {
     const db = await populatedV3();
+    const insert = db.prepare(
+      "INSERT INTO command(id,pid,operation,state,created_at,summary,params_sha,kind,live) VALUES(?,1,'run.create','succeeded','2026-10-02',?,'params',?,?)",
+    );
+    // Letters make the spellings differ; the fixture's GROUP is all digits.
+    const lettered = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    for (const [id, kind, live, group] of [
+      ["upper-live", "product", 1, lettered.toUpperCase()],
+      ["upper-archived", "product", 0, lettered.toUpperCase()],
+      ["mixed-live", "product", 1, "AaAaAaAa-BbBb-4CcC-8dDd-EeEeEeEeEeEe"],
+      ["tagged-model", "model", 1, lettered],
+    ] as const)
+      insert.run(id, Buffer.from(JSON.stringify({ params: { taskGroupId: group } })), kind, live);
+    insert.run("raw-bytes", Buffer.from([0xff, 0x00]), "product", 1);
     const before = tableSnapshot(db);
     ensureSchema(db);
     expect(readSchemaIdentity(db).userVersion).toBe(ENGINE_SCHEMA_VERSION);
@@ -418,10 +431,24 @@ PRAGMA user_version=3;`);
     });
     expect(membership(db)).toEqual([
       { id: "archived", taskGroupId: null },
+      { id: "mixed-live", taskGroupId: lettered },
       { id: "model", taskGroupId: null },
+      { id: "raw-bytes", taskGroupId: null },
       { id: "tagged", taskGroupId: GROUP },
+      { id: "tagged-model", taskGroupId: null },
       { id: "untagged", taskGroupId: null },
+      { id: "upper-archived", taskGroupId: lettered },
+      { id: "upper-live", taskGroupId: lettered },
     ]);
+    // Archived members return when their generation is restored; live ones are listed now.
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM command WHERE live=1 AND kind='product' AND task_group_id=? ORDER BY created_at DESC,id DESC",
+        )
+        .all(lettered),
+    ).toEqual([{ id: "upper-live" }, { id: "mixed-live" }]);
+    expect(db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
     const fresh = await connect("fresh.sqlite");
     ensureSchema(fresh);
     expect(masterRows(db)).toEqual(masterRows(fresh));
@@ -514,53 +541,6 @@ PRAGMA user_version=3;`);
     expect(membership(db)).toContainEqual({ id: "tagged", taskGroupId: GROUP });
   });
 
-  it("backfills canonical lower-case membership for live and archived tagged rows without touching their summaries", async () => {
-    const db = await populatedV3();
-    const insert = db.prepare(
-      "INSERT INTO command(id,pid,operation,state,created_at,summary,params_sha,kind,live) VALUES(?,1,'run.create','succeeded','2026-10-02',?,'params',?,?)",
-    );
-    // Letters make the spellings differ; the fixture's GROUP is all digits.
-    const lettered = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    for (const [id, kind, live, group] of [
-      ["upper-live", "product", 1, lettered.toUpperCase()],
-      ["upper-archived", "product", 0, lettered.toUpperCase()],
-      ["mixed-live", "product", 1, "AaAaAaAa-BbBb-4CcC-8dDd-EeEeEeEeEeEe"],
-      ["tagged-model", "model", 1, lettered],
-    ] as const)
-      insert.run(id, Buffer.from(JSON.stringify({ params: { taskGroupId: group } })), kind, live);
-    insert.run("raw-bytes", Buffer.from([0xff, 0x00]), "product", 1);
-    const before = tableSnapshot(db);
-    ensureSchema(db);
-    expect({ ...tableSnapshot(db), meta: [], deferred_message: [] }).toEqual({
-      ...before,
-      meta: [],
-      deferred_message: [],
-      resource_use: [],
-      // Version 9 adds the empty start-claim table (razzant/ouroboros#5147).
-      start_claim: [],
-    });
-    expect(membership(db)).toEqual([
-      { id: "archived", taskGroupId: null },
-      { id: "mixed-live", taskGroupId: lettered },
-      { id: "model", taskGroupId: null },
-      { id: "raw-bytes", taskGroupId: null },
-      { id: "tagged", taskGroupId: GROUP },
-      { id: "tagged-model", taskGroupId: null },
-      { id: "untagged", taskGroupId: null },
-      { id: "upper-archived", taskGroupId: lettered },
-      { id: "upper-live", taskGroupId: lettered },
-    ]);
-    // Archived members return when their generation is restored; live ones are listed now.
-    expect(
-      db
-        .prepare(
-          "SELECT id FROM command WHERE live=1 AND kind='product' AND task_group_id=? ORDER BY created_at DESC,id DESC",
-        )
-        .all(lettered),
-    ).toEqual([{ id: "upper-live" }, { id: "mixed-live" }]);
-    expect(db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
-  });
-
   it("migrates a version-3 store whose group indexes have broader predicates", async () => {
     const db = await populatedOldStore(2);
     // The predicates of PR498 at 5b9d6d75: same version, broader membership.
@@ -584,20 +564,15 @@ PRAGMA user_version=3;`);
     expect(masterRows(db)).toEqual(masterRows(fresh));
   });
 
-  it("fresh DDL indexes membership by the canonical column at the current version", async () => {
-    const db = await connect();
-    ensureSchema(db);
-    expect(ENGINE_SCHEMA_VERSION).toBe(9);
-    expect(readSchemaIdentity(db).userVersion).toBe(9);
-    assertGroupIndexes(db);
-  });
-
   it.each(["fresh", "v2"] as const)(
     "%s group indexes preserve legal raw product summaries alongside tagged JSON",
     async (source) => {
       const db = source === "v2" ? await populatedOldStore(2) : await connect();
       if (source === "fresh") {
         ensureSchema(db);
+        expect(ENGINE_SCHEMA_VERSION).toBe(9);
+        expect(readSchemaIdentity(db).userVersion).toBe(9);
+        assertGroupIndexes(db);
         db.exec("INSERT INTO partition VALUES(1,'global','epoch','ready',1,NULL,'2026-10-22')");
       }
       const insert = db.prepare(
@@ -958,7 +933,13 @@ describeStore("engine schema (SYNTHESIS_R5 §5)", () => {
     expect(meta["store_id"]).toMatch(/^[0-9a-f-]{36}$/);
   });
 
-  it("treats a header-only WAL file (journal mode set, no objects) as fresh", async () => {
+  // PRAGMA data_version reports commits made by *other* connections.
+  async function observeDataVersion() {
+    const statement = (await connect()).prepare("PRAGMA data_version");
+    return () => statement.get()!["data_version"];
+  }
+
+  it("initializes a header-only WAL file and does not rewrite the current schema on a second check", async () => {
     const db = await connect();
     applyPragmas(db, MAIN_CONNECTION_PRAGMAS);
     const identity = readSchemaIdentity(db);
@@ -966,6 +947,11 @@ describeStore("engine schema (SYNTHESIS_R5 §5)", () => {
     expect(assertSchemaServable(identity)).toBe("fresh");
     ensureSchema(db);
     expect(assertSchemaServable(readSchemaIdentity(db))).toBe("current");
+
+    const version = await observeDataVersion();
+    const before = version();
+    ensureSchema(db);
+    expect(version()).toBe(before);
   });
 
   it("keeps stable session entities when profile migration makes their lanes equal", async () => {
@@ -1009,30 +995,12 @@ describeStore("engine schema (SYNTHESIS_R5 §5)", () => {
     }
   });
 
-  it("reopening a current schema writes nothing", async () => {
-    const writer = await connect();
-    applyPragmas(writer, MAIN_CONNECTION_PRAGMAS);
-    ensureSchema(writer);
-    const observer = await connect();
-    const version = () =>
-      Number(
-        (observer.prepare("PRAGMA data_version").get() as { data_version: number }).data_version,
-      );
-    const before = version();
-    ensureSchema(writer);
-    expect(version()).toBe(before);
-  });
-
   it("refuses a foreign database before any write", async () => {
     const foreign = await connect();
     foreign.exec(
       "CREATE TABLE theirs(x INTEGER) STRICT; PRAGMA application_id=7; PRAGMA user_version=3",
     );
-    const observer = await connect();
-    const version = () =>
-      Number(
-        (observer.prepare("PRAGMA data_version").get() as { data_version: number }).data_version,
-      );
+    const version = await observeDataVersion();
     const before = version();
     expect(() => ensureSchema(foreign)).toThrow(StoreSchemaUnsupportedError);
     try {
@@ -1054,12 +1022,19 @@ describeStore("engine schema (SYNTHESIS_R5 §5)", () => {
     const db = await connect();
     applyPragmas(db, MAIN_CONNECTION_PRAGMAS);
     ensureSchema(db);
-    db.exec(`PRAGMA user_version=${ENGINE_SCHEMA_VERSION + 1}`);
-    expect(() => ensureSchema(db)).toThrow(/newer engine/);
-    db.exec("PRAGMA user_version=0");
-    expect(() => ensureSchema(db)).toThrow(/no migration path/);
-    expect(
-      assertSchemaServable({ ...readSchemaIdentity(db), userVersion: ENGINE_SCHEMA_VERSION }),
-    ).toBe("current");
+    const version = await observeDataVersion();
+    for (const [unsupported, reason] of [
+      [ENGINE_SCHEMA_VERSION + 1, /newer engine/],
+      [0, /no migration path/],
+    ] as const) {
+      db.exec(`PRAGMA user_version=${unsupported}`);
+      const identity = readSchemaIdentity(db);
+      const before = version();
+      expect(() => ensureSchema(db)).toThrow(reason);
+      expect(readSchemaIdentity(db)).toEqual(identity);
+      expect(version()).toBe(before);
+    }
+    db.exec(`PRAGMA user_version=${ENGINE_SCHEMA_VERSION}`);
+    expect(assertSchemaServable(readSchemaIdentity(db))).toBe("current");
   });
 });

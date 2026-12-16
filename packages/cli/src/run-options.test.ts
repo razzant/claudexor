@@ -57,10 +57,21 @@ describe("run option parsing", () => {
   it("fails loudly on implicit shell syntax", () => {
     expect(() => parseTestCommandFlags(["pnpm test"])).toThrow(/implicit shell syntax/);
     expect(() => parseTestCommandFlags(["pnpm test;;pnpm build"])).toThrow(/implicit shell syntax/);
+    expect(() => parseTestCommandFlags(["true;;false"])).toThrow(/implicit shell syntax/);
     expect(() => parseTestCommandFlags(["[]"])).toThrow(/non-empty JSON/);
   });
 
   it("aggregates repeated reviewer-panel flags in order", () => {
+    expect(
+      parseReviewerPanelFlags([
+        "claude=claude-opus-4-8:max,cursor=gemini-3.1-pro,cursor=gemini-3.5-flash,cursor=gpt-5.5-extra-high",
+      ]),
+    ).toEqual([
+      { harness: "claude", model: "claude-opus-4-8", effort: "max" },
+      { harness: "cursor", model: "gemini-3.1-pro" },
+      { harness: "cursor", model: "gemini-3.5-flash" },
+      { harness: "cursor", model: "gpt-5.5-extra-high" },
+    ]);
     expect(
       parseReviewerPanelFlags([
         "claude=claude-opus-4-8:max",
@@ -84,6 +95,19 @@ describe("run option parsing", () => {
         ['[{"harness":"claude","model":"opus","credentialProfileId":"review-a"}]'],
       ),
     ).toEqual([{ harness: "claude", model: "opus", credentialProfileId: "review-a" }]);
+    expect(
+      parseReviewerPanelFlags(
+        [],
+        [
+          '[{"harness":"cursor","model":"grok-4.6","credentialProfileId":"review-cursor"},{"harness":"claude","effort":"high"}]',
+        ],
+      ),
+    ).toEqual([
+      { harness: "cursor", model: "grok-4.6", credentialProfileId: "review-cursor" },
+      { harness: "claude", effort: "high" },
+    ]);
+    expect(() => parseReviewerPanelFlags([], ["not-json"])).toThrow(/expected a JSON array/);
+    expect(() => parseReviewerPanelFlags([], ["[]"])).toThrow(/at least one reviewer/);
     expect(() => parseReviewerPanelFlags(["claude"], ['[{"harness":"cursor"}]'])).toThrow(
       /cannot be used together/,
     );
@@ -92,7 +116,16 @@ describe("run option parsing", () => {
     );
   });
 
-  it("aggregates repeated reviewer model and effort flags", () => {
+  it("parses omitted, comma-separated and repeated reviewer overrides", () => {
+    expect(parseReviewerModelFlags([])).toBeUndefined();
+    expect(parseReviewerModelFlags(["openai=gpt-4o-mini,anthropic=claude-haiku"])).toEqual({
+      openai: "gpt-4o-mini",
+      anthropic: "claude-haiku",
+    });
+    expect(parseReviewerEffortFlags(["openai=xhigh,anthropic=high"])).toEqual({
+      openai: "xhigh",
+      anthropic: "high",
+    });
     expect(parseReviewerModelFlags(["openai=gpt-4o", "anthropic=claude-haiku"])).toEqual({
       openai: "gpt-4o",
       anthropic: "claude-haiku",

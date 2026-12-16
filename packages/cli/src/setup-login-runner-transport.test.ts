@@ -308,6 +308,7 @@ describe("setup-login runner ConPTY integration", () => {
     expect(result).toMatchObject({ commandStarted: true, exitCode: 7, signal: null });
     expect(result).not.toHaveProperty("errorCode");
     expect(result?.outputTail).toContain("?[redacted]");
+    expect(result?.outputTail).toContain("CODE:[redacted]");
     const durable = readFileSync(prepared.resultPath, "utf8");
     expect(durable).not.toContain("one-shot-conpty-code-77");
     expect(durable).not.toContain("state=conpty-secret");
@@ -431,7 +432,7 @@ function fakeInteractiveConpty(): TerminalTransportResolution {
     `    .map(match => String.fromCharCode(Number(match[1])))`,
     `    .join("");`,
     `  process.stdout.write("\\u001b[31mCODE:" + code + "\\u001b[0m\\r\\n");`,
-    `  setTimeout(() => process.exit(7), 10);`,
+    `  setTimeout(() => process.exit(code === "one-shot-conpty-code-77" ? 7 : 9),10);`,
     `});`,
     `setTimeout(() => process.exit(3), 5000);`,
   ].join("\n");

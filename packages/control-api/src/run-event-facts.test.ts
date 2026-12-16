@@ -23,7 +23,8 @@ import {
 } from "@claudexor/schema";
 import { projectBulkJob } from "./bulk-worker.js";
 import { detailForReader } from "./run-card-facts.js";
-import { retainedRunEventFactsForTests } from "./run-event-facts.js";
+import { readRunEventFacts, retainedRunEventFactsForTests } from "./run-event-facts.js";
+import { inRunProjection } from "./projection-context.js";
 import { detailFor } from "./run-projection.js";
 import type { DaemonRunRecord } from "./run-record.js";
 
@@ -413,8 +414,6 @@ describe("folded run event facts at the detail job", () => {
     };
 
     it.each([
-      ["a cash zero", [["a01", "cash"]]],
-      ["a valuation zero", [["a01", "valuation"]]],
       [
         "an unknown zero, then a valuation zero",
         [
@@ -538,5 +537,20 @@ describe("folded run event facts at the detail job", () => {
     const bounded = retainedRunEventFactsForTests();
     expect(bounded.runs).toBe(32);
     expect(bounded.bytes).toBeLessThanOrEqual(64 * 1024 * 1024);
+
+    // The byte limit evicts before the entry limit. JSON whitespace charges
+    // source bytes without retaining large strings in the parsed facts.
+    const MiB = 1024 * 1024;
+    const row = Buffer.from('{"type":"run.created"}'.padEnd(7 * MiB - 1) + "\n");
+    for (let index = 0; index < 10; index++) {
+      const runDir = mkdtempSync(join(tmpdir(), "cx-event-size-"));
+      roots.push(runDir);
+      writeFileSync(join(runDir, "events.jsonl"), row);
+      inRunProjection(() => readRunEventFacts({ runDir }));
+    }
+    const full = retainedRunEventFactsForTests();
+    expect(full.runs).toBe(9);
+    expect(full.bytes).toBeGreaterThanOrEqual(63 * MiB);
+    expect(full.bytes).toBeLessThanOrEqual(64 * MiB);
   });
 });

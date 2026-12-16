@@ -240,8 +240,10 @@ describe("held preparation maintenance (#694 r17)", () => {
       )!;
       const confirmable = ["new generation", "new hold", "unknown basis"].includes(change);
       expect(item.release).toBe(confirmable ? "operator_confirmation" : "refused");
-      if (confirmable || change === "unknown read" || change === "measured member")
+      const measured = change === "unknown read" || change === "measured member";
+      if (confirmable || measured)
         expect(item.on_release).not.toContain("saved handover cleanup basis");
+      if (measured) expect(item.read).toMatchObject({ status: "held", reasons: [change] });
       if (change === "current child") expect(item.refusal).toContain("current child");
       if (change === "active turn") expect(item.refusal).toContain("queued or running");
       // Active turns are a serializer gate, not a workspace-layer process fact.
@@ -263,6 +265,7 @@ describe("held preparation maintenance (#694 r17)", () => {
         });
       } else {
         expect(result).toMatchObject({ outcome: "refused", basis: null, confirmed_at: null });
+        if (measured) expect(result.reasons).toEqual([change]);
         expect(readFileSync(threadPreparationRecordPath(w.tree), "utf8")).toBe(bytes);
       }
     } finally {
@@ -424,7 +427,10 @@ describe("held preparation maintenance (#694 r17)", () => {
       holdThreadPreparation(w.tree, cause);
       await holdEnvelopePreparation(w.base, cause);
       holdPreparationChild(w.staging, directExit);
-      for (const item of (await w.service.heldPreparations()).preparations) {
+      const expected = [w.tree, w.base, w.staging].sort();
+      const held = (await w.service.heldPreparations()).preparations;
+      expect(held.map((item) => item.path).sort()).toEqual(expected);
+      for (const item of held) {
         expect(item.release).toBe("refused");
         expect(item.refusal).toMatch(/current child|still under way/);
         expect(
@@ -444,13 +450,11 @@ describe("held preparation maintenance (#694 r17)", () => {
             .direct_exit_observed_at,
         ).toEqual(expect.any(Number)),
       );
-      await vi.waitFor(async () =>
-        expect(
-          (await w.service.heldPreparations()).preparations.every(
-            (item) => item.release === "operator_confirmation",
-          ),
-        ).toBe(true),
-      );
+      await vi.waitFor(async () => {
+        const afterExit = (await w.service.heldPreparations()).preparations;
+        expect(afterExit.map((item) => item.path).sort()).toEqual(expected);
+        for (const item of afterExit) expect(item.release).toBe("operator_confirmation");
+      });
     } finally {
       child.stdin.end();
       await directExit;
@@ -477,9 +481,11 @@ describe("held preparation maintenance (#694 r17)", () => {
         writer: null,
         creator: { pid: creator.pid! },
       });
-      for (const item of (await w.service.heldPreparations()).preparations.filter(
+      const owned = (await w.service.heldPreparations()).preparations.filter(
         (item) => item.kind !== "thread",
-      )) {
+      );
+      expect(owned.map((item) => item.path).sort()).toEqual([w.base, w.staging].sort());
+      for (const item of owned) {
         expect(item.release).toBe("refused");
         expect(item.refusal).toMatch(/creator/);
         expect(
@@ -751,38 +757,35 @@ describe("held preparation maintenance (#694 r17)", () => {
     },
   );
 
-  it("resolves only selectors it issued, within the roots it knows now: anything else is refused before any file is read", async () => {
+  it("rejects malformed selectors and unknown roots before serializing a release", async () => {
     const w = await world();
     const encode = (value: unknown) =>
       `prep1.${Buffer.from(JSON.stringify(value)).toString("base64url")}`;
     const release = (selector: string) =>
-      w.service
-        .releasePreparation(
-          { selector, digest: "0".repeat(64), confirm_processes_ended: true },
-          w.serialize,
-        )
-        .catch((error: { status?: number; code?: string }) => error);
-    expect(await release("thread:/etc")).toMatchObject({ status: 400 });
-    for (const id of [".", ".."])
-      expect(await release(encode({ k: "thread", root: w.project, id }))).toMatchObject({
+      w.service.releasePreparation(
+        { selector, digest: "0".repeat(64), confirm_processes_ended: true },
+        w.serialize,
+      );
+    for (const selector of [
+      "thread:/etc",
+      ...[".", "..", "../../x"].map((id) => encode({ k: "thread", root: w.project, id })),
+      encode({ k: "envelope", root: w.project, task: "..", attempt: "a1" }),
+      encode({ k: "staging", root: w.project, name: "pack" }),
+    ]) {
+      await expect(release(selector)).rejects.toMatchObject({
         status: 400,
+        code: "preparation_selector_invalid",
       });
-    expect(
-      await release(encode({ k: "envelope", root: w.project, task: "..", attempt: "a1" })),
-    ).toMatchObject({ status: 400 });
-    expect(await release(encode({ k: "thread", root: w.project, id: "../../x" }))).toMatchObject({
-      status: 400,
-    });
-    expect(await release(encode({ k: "staging", root: w.project, name: "pack" }))).toMatchObject({
-      status: 400,
-    });
-    expect(await release(encode({ k: "thread", root: "/", id: "purged-1" }))).toMatchObject({
-      status: 404,
-      code: "preparation_root_unknown",
-    });
-    expect(
-      await release(encode({ k: "envelope", root: "/tmp", task: "t", attempt: "a" })),
-    ).toMatchObject({ status: 404 });
+    }
+    for (const selector of [
+      encode({ k: "thread", root: "/", id: "purged-1" }),
+      encode({ k: "envelope", root: "/tmp", task: "t", attempt: "a" }),
+    ]) {
+      await expect(release(selector)).rejects.toMatchObject({
+        status: 404,
+        code: "preparation_root_unknown",
+      });
+    }
     expect(w.calls).toEqual([]);
   });
 

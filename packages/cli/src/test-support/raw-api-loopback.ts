@@ -5,6 +5,7 @@
  * pool. No provider, credential or real project is reached: every key is
  * synthetic and every root is owned by the test that made it.
  */
+import { expect } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -164,8 +165,12 @@ export function ownedDir(prefix: string): string {
   return dir;
 }
 
-export function removeOwnedDirs(): void {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+export function takeOwnedDirs(): string[] {
+  return roots.splice(0);
+}
+
+export function removeOwnedDirs(owned = takeOwnedDirs()): void {
+  for (const root of owned) rmSync(root, { recursive: true, force: true });
 }
 
 export function git(cwd: string, ...args: string[]): string {
@@ -190,6 +195,21 @@ export function committed(files: Record<string, string> = {}, config?: string): 
   git(root, "add", ".");
   git(root, "commit", "-q", "-m", "base");
   return root;
+}
+
+/** The final patch must apply to the run's base and reproduce `expected`. */
+export function deliverFromBase(
+  repo: string,
+  base: string,
+  runDir: string,
+  expected: Record<string, string>,
+) {
+  const delivered = ownedDir("cx-raw-delivered-");
+  execFileSync("git", ["clone", "-q", "--no-checkout", repo, delivered], { stdio: "pipe" });
+  git(delivered, "checkout", "-q", base);
+  git(delivered, "apply", "--whitespace=nowarn", join(runDir, "final", "patch.diff"));
+  for (const [path, content] of Object.entries(expected))
+    expect(readFileSync(join(delivered, path), "utf8"), path).toBe(content);
 }
 
 /** Point the engine at a scratch config root holding `config` (the vitest setup

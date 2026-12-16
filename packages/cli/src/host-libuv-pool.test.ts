@@ -1,76 +1,64 @@
-import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { promisify } from "node:util";
 import os from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { composeSpawnEnv } from "@claudexor/core";
-import { applyHostLibuvPool, hostLibuvPoolSize, LIBUV_POOL_MAX } from "./host-libuv-pool.js";
+import { applyHostLibuvPool, hostLibuvPoolSize } from "./host-libuv-pool.js";
 
 const repoRoot = join(import.meta.dirname, "../../..");
 const APPLIED_POOL = Symbol.for("claudexor.libuvPoolSize");
 
 /** The npm bin and the built entry (`dist/claudexord.js`, the bundle) each carry a copy. */
 const twins = [
-  { name: "npm bin", path: join(repoRoot, "packages/claudexor/bin/libuv-pool.js") },
-  { name: "built entry", path: join(import.meta.dirname, "../dist/host-libuv-pool.js") },
+  {
+    name: "npm bin",
+    path: join(repoRoot, "packages/claudexor/bin/libuv-pool.js"),
+    entry: join(repoRoot, "packages/claudexor/bin/claudexord.js"),
+  },
+  {
+    name: "built entry",
+    path: join(import.meta.dirname, "../dist/host-libuv-pool.js"),
+    entry: join(import.meta.dirname, "../dist/claudexord.js"),
+  },
 ];
 function moduleUrl(path: string): string {
   if (!existsSync(path)) throw new Error(`build @claudexor/cli before this test: ${path}`);
   return pathToFileURL(path).href;
 }
 
-interface Applied {
-  env: string | null;
-  applied: number | null;
-  host: number;
+const execute = promisify(execFile);
+async function probe<T>(code: string, env: NodeJS.ProcessEnv): Promise<T> {
+  const { stdout } = await execute(process.execPath, ["--input-type=module", "-e", code], {
+    env,
+    timeout: 15_000,
+    killSignal: "SIGKILL",
+  });
+  return JSON.parse(stdout) as T;
 }
 
-function runApply(poolModule: string, env: NodeJS.ProcessEnv): Promise<Applied> {
-  const childEnv = { ...env };
+function runApply(poolModule: string, env: NodeJS.ProcessEnv) {
   const code = `
 import { applyHostLibuvPool, hostLibuvPoolSize } from ${JSON.stringify(poolModule)};
+import os from "node:os";
 applyHostLibuvPool();
+const host=hostLibuvPoolSize();
+const limits=[1,12,1023].map(cores=>{
+  os.availableParallelism=()=>cores;
+  return hostLibuvPoolSize();
+});
 process.stdout.write(JSON.stringify({
   env: process.env.UV_THREADPOOL_SIZE ?? null,
   applied: globalThis[Symbol.for("claudexor.libuvPoolSize")] ?? null,
-  host: hostLibuvPoolSize(),
+  host, limits,
 }));
 `;
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--input-type=module", "-e", code], {
-      env: childEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    let err = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      out += chunk;
-    });
-    child.stderr.on("data", (chunk: string) => {
-      err += chunk;
-    });
-    child.once("error", reject);
-    child.once("exit", (status) => {
-      if (status !== 0) {
-        reject(new Error(`pool apply exited ${status}: ${err}`));
-        return;
-      }
-      resolve(JSON.parse(out) as Applied);
-    });
-  });
+  return probe(code, env);
 }
 
 describe("host libuv pool", () => {
-  it("derives the same size as the daemon bin, inside libuv's maximum", () => {
-    const expected = Math.min(LIBUV_POOL_MAX, Math.max(8, os.availableParallelism() + 4));
-    expect(hostLibuvPoolSize()).toBe(expected);
-    expect(expected).toBeGreaterThanOrEqual(8);
-    expect(expected).toBeLessThanOrEqual(1024);
-  });
-
   it.each(twins)(
     "sizes the pool only when the operator has not, and removes its own assignment ($name)",
     async (twin) => {
@@ -78,10 +66,13 @@ describe("host libuv pool", () => {
       const unset = { ...process.env };
       delete unset.UV_THREADPOOL_SIZE;
       const assigned = await runApply(poolModule, unset);
+      const expected = Math.min(1024, Math.max(8, os.availableParallelism() + 4));
+      expect(hostLibuvPoolSize()).toBe(expected);
       expect(assigned).toEqual({
         env: null,
-        applied: hostLibuvPoolSize(),
-        host: hostLibuvPoolSize(),
+        applied: expected,
+        host: expected,
+        limits: [8, 16, 1024],
       });
       const kept = await runApply(poolModule, { ...unset, UV_THREADPOOL_SIZE: "3" });
       expect(kept).toMatchObject({ env: "3", applied: null });
@@ -118,20 +109,56 @@ describe("host libuv pool", () => {
     }
   });
 
-  it("assigns the pool before either daemon entry imports the graph", () => {
-    const bin = readFileSync(join(repoRoot, "packages/claudexor/bin/claudexord.js"), "utf8");
-    const applyAt = bin.indexOf("applyHostLibuvPool()");
-    const graphAt = bin.indexOf('import("@claudexor/cli/claudexord")');
-    expect(applyAt).toBeGreaterThan(-1);
-    expect(graphAt).toBeGreaterThan(applyAt);
-    expect(bin).not.toMatch(/^import\s+\{[^}]*\}\s+from\s+"@claudexor\/cli\/claudexord"/m);
-    const entry = readFileSync(join(import.meta.dirname, "claudexord.ts"), "utf8");
-    const imports = [...entry.matchAll(/^import .+$/gm)].map((match) => match[0]);
-    expect(imports[0]).toContain("./host-libuv-pool-boot.js");
-    const boot = readFileSync(join(import.meta.dirname, "host-libuv-pool-boot.ts"), "utf8");
-    expect(boot).toContain("applyHostLibuvPool()");
-    expect(boot).not.toContain("node:fs");
-  });
+  it.each(twins)(
+    "applies the pool before evaluating the first daemon dependency ($name)",
+    async (twin) => {
+      // Sample on evaluation, after static linking but before the dependency's own imports.
+      // In particular, the built entry must not be able to mask a missing npm bootstrap.
+      const code = String.raw`
+import {registerHooks} from "node:module";
+const entry=${JSON.stringify(moduleUrl(twin.entry))};
+const marker="data:text/javascript,"+encodeURIComponent('throw Symbol.for("graph-entry")');
+let first, graph, bootFs=false;
+registerHooks({
+  resolve(specifier,context,next) {
+    const resolved=next(specifier,context);
+    if(context.parentURL===entry) {
+      first??=specifier;
+      if(specifier.startsWith("@claudexor/")) graph??=resolved.url;
+    }
+    if(context.parentURL?.endsWith("/host-libuv-pool-boot.js") && resolved.url.startsWith("node:fs"))bootFs=true;
+    return resolved;
+  },
+  load(url,context,next){
+    const loaded=next(url,context);
+    if(url!==graph)return loaded;
+    const source=Buffer.from(loaded.source).toString().replace(/^#![^\n]*\n/,"");
+    return {...loaded,source:"import "+JSON.stringify(marker)+";\n"+source};
+  }
+});
+process.argv=[process.execPath,entry,"--probe"];
+try {
+  await import(entry);
+  throw new Error("daemon graph was never reached");
+} catch (error) {
+  if(error!==Symbol.for("graph-entry"))throw error;
+  process.stdout.write(JSON.stringify({
+    size:globalThis[Symbol.for("claudexor.libuvPoolSize")]??null,
+    env:process.env.UV_THREADPOOL_SIZE??null,
+    bootFs,first,
+  }));
+}
+`;
+      const env = { ...process.env };
+      delete env.UV_THREADPOOL_SIZE;
+      expect(await probe(code, env)).toEqual({
+        size: hostLibuvPoolSize(),
+        env: null,
+        bootFs: false,
+        first: twin.name === "npm bin" ? "./libuv-pool.js" : "./host-libuv-pool-boot.js",
+      });
+    },
+  );
 
   it.each(twins)(
     "enlarges the pool before filesystem work, so six blocked reads still leave dns.lookup a thread ($name)",
@@ -172,10 +199,11 @@ try {
   const started = Date.now();
   while (ready < count && Date.now() - started < 4_000) await new Promise((resolve) => setTimeout(resolve, 20));
   const dnsStarted = Date.now();
+  let timeout;
   const dnsOutcome = await Promise.race([
     dns.lookup("localhost").then(() => "ok", () => "error"),
-    new Promise((resolve) => setTimeout(() => resolve("timeout"), 2_000)),
-  ]);
+    new Promise((resolve) => {timeout=setTimeout(() => resolve("timeout"), 2_000);}),
+  ]).finally(()=>clearTimeout(timeout));
   process.stdout.write(JSON.stringify({ host: hostLibuvPoolSize(), env, ready, dnsOutcome, dnsMs: Date.now() - dnsStarted }) + "\\n");
   for (const holder of holders) { try { holder.stdin.write("\\n"); } catch { /* already gone */ } }
   await Promise.allSettled(reads);
@@ -184,49 +212,13 @@ try {
   rmSync(dir, { recursive: true, force: true });
 }
 `;
-      const result = await new Promise<{
+      const result = await probe<{
         host: number;
         env: string | null;
         ready: number;
         dnsOutcome: string;
         dnsMs: number;
-      }>((resolve, reject) => {
-        const child = spawn(process.execPath, ["--input-type=module", "-e", code], {
-          env: unset,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
-        let out = "";
-        let err = "";
-        child.stdout.setEncoding("utf8");
-        child.stderr.setEncoding("utf8");
-        child.stdout.on("data", (chunk: string) => {
-          out += chunk;
-        });
-        child.stderr.on("data", (chunk: string) => {
-          err += chunk;
-        });
-        child.once("error", (error) => {
-          clearTimeout(timer);
-          reject(error);
-        });
-        child.once("exit", (status) => {
-          clearTimeout(timer);
-          if (status !== 0) {
-            reject(new Error(`host pool probe exited ${status}: ${err || out}`));
-            return;
-          }
-          resolve(
-            JSON.parse(out) as {
-              host: number;
-              env: string | null;
-              ready: number;
-              dnsOutcome: string;
-              dnsMs: number;
-            },
-          );
-        });
-      });
+      }>(code, unset);
       process.stdout.write(`HOST_POOL_PROBE ${JSON.stringify({ twin: twin.name, ...result })}\n`);
       expect(result.host).toBe(hostLibuvPoolSize());
       expect(result.host).toBeGreaterThan(6);

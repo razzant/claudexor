@@ -29,9 +29,14 @@ describe("DeadlineHolds", () => {
     const { h, calls, cancelled } = holds(2);
     h.cancelExpired("job", {}, cancelled);
     expect(h.held.has("job"), "held: it never starts while the cancel is retried").toBe(true);
-    vi.advanceTimersByTime(50);
+    vi.advanceTimersByTime(49);
+    expect(calls).toEqual(["cancel job"]);
+    vi.advanceTimersByTime(1);
     expect(calls).toEqual(["cancel job", "cancel job"]);
-    vi.advanceTimersByTime(100);
+    vi.advanceTimersByTime(99);
+    expect(calls).toEqual(["cancel job", "cancel job"]);
+    expect(h.held.has("job")).toBe(true);
+    vi.advanceTimersByTime(1);
     expect(calls).toEqual(["cancel job", "cancel job", "cancel job", "cancelled", "redrain"]);
     expect(h.held.has("job")).toBe(false);
   });

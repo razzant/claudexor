@@ -20,7 +20,7 @@ import {
   capturedCandidates,
   type KnownProcessIdentity,
   type LiveChildProcess,
-  type ProcessGroupHandle,
+  parseProcessGroupHandle,
   type ProcessIdentity,
   type ProcessTableReader,
   type ProcessTableRow,
@@ -55,11 +55,7 @@ const registration = (pid: number, marker: string, token = String(pid)): LiveChi
   pid,
   cmd: "git",
   scopeMarker: marker,
-  processGroup: {
-    schemaVersion: 1,
-    pgid: pid,
-    leader: known(pid, token),
-  } as unknown as ProcessGroupHandle,
+  processGroup: parseProcessGroupHandle({ schemaVersion: 1, pgid: pid, leader: known(pid, token) }),
 });
 
 /** The real index over a temp file, with a process table and live roots the test drives. */
@@ -74,6 +70,7 @@ function world() {
     gate: null as Promise<void> | null,
     /** False: only snapshots wait for `gate`; single-row reads answer at once. */
     gateRows: true,
+    onRow: undefined as ((pid: number) => void) | undefined,
   };
   const table: ProcessTableReader = {
     async snapshot() {
@@ -83,6 +80,7 @@ function world() {
     },
     async row(pid) {
       const row = state.rows.find((r) => r.pid === pid) ?? null;
+      state.onRow?.(pid);
       if (state.gateRows) await state.gate;
       return row;
     },
@@ -294,13 +292,20 @@ describe("a root group proven empty leaves the index file (#694 r13)", () => {
 
   it("only the exact registration's row goes: another identity under the same numbers is not removed, nor removes", async () => {
     const w = await seeded();
-    const stranger = registration(500, w.marker, "another-birth");
-    await w.index.retireRootGroup(stranger); // not this row's registration
-    expect(JSON.parse(w.bytes()).entries[0].root_groups).toHaveLength(1);
+    const before = JSON.parse(w.bytes()).entries[0];
+    expect(before.root_groups).toEqual([
+      { pgid: 500, leader_pid: 500, leader_birth: T1, leader_identity: known(500, "500") },
+    ]);
+    expect(before.captured).toEqual([
+      { pid: 500, pgid: 500, birth: T1 },
+      { pid: 600, pgid: 500, birth: T1 },
+    ]);
+    const stranger = registration(500, w.marker, "501");
+    await w.index.retireRootGroup(stranger);
+    expect(JSON.parse(w.bytes()).entries[0]).toEqual(before);
     expect(oldHostTargets(w.bytes()).groups.map((group) => group.pgid)).toEqual([500]);
-    // A registration of another scope, or one without a marker, changes nothing either.
     await w.index.retireRootGroup({ ...w.root, scopeMarker: undefined });
-    expect(JSON.parse(w.bytes()).entries[0].root_groups).toHaveLength(1);
+    expect(JSON.parse(w.bytes()).entries[0]).toEqual(before);
   });
 
   it("a seed still reading when the group was proven empty records nothing more, and a late seed brings nothing back", async () => {
@@ -312,8 +317,12 @@ describe("a root group proven empty leaves the index file (#694 r13)", () => {
     w.state.rows = [{ pid: 500, ppid: 1, pgid: 500, birth: T1 }];
     let release = (): void => {};
     w.state.gate = new Promise<void>((resolve) => (release = resolve));
-    const seeding = index.seedRoot(root); // its row is recorded; its `ps -p` read waits
-    await expect.poll(() => index.list()[0]!.root_groups.length).toBe(1);
+    const reading = new Promise<number>((resolve) => {
+      w.state.onRow = resolve;
+    });
+    const seeding = index.seedRoot(root);
+    await expect(Promise.race([reading, seeding.then(() => null)])).resolves.toBe(500);
+    expect(index.list()[0]!.root_groups).toHaveLength(1);
     await index.retireRootGroup(root);
     release();
     w.state.gate = null;
@@ -378,7 +387,7 @@ describe("a root group proven empty leaves the index file (#694 r13)", () => {
     w.state.roots = [];
     await w.index.retireRootGroup(w.root);
     // pid 500 is reused by this scope's next root: another measured identity.
-    const next = registration(500, w.marker, "next-birth");
+    const next = registration(500, w.marker, "502");
     w.state.roots = [next];
     w.state.rows = [{ pid: 500, ppid: 1, pgid: 500, birth: T3 }];
     await w.index.seedRoot(next);
@@ -386,8 +395,9 @@ describe("a root group proven empty leaves the index file (#694 r13)", () => {
     await w.index.seedRoot(w.root); // and its late seed
     const entry = JSON.parse(w.bytes()).entries[0];
     expect(entry.root_groups).toEqual([
-      { pgid: 500, leader_pid: 500, leader_birth: T3, leader_identity: known(500, "next-birth") },
+      { pgid: 500, leader_pid: 500, leader_birth: T3, leader_identity: known(500, "502") },
     ]);
+    expect(loadRunScopeIndex(w.path, () => {}).entries[0]!.root_groups).toEqual(entry.root_groups);
     // The root's own record of its leader decides, whatever the captured history says.
     const now: ProcessTableRow[] = [
       { pid: 500, ppid: 1, pgid: 500, birth: T3 },
@@ -452,24 +462,23 @@ describe("a root group proven empty leaves the index file (#694 r13)", () => {
         { pid: 9, pgid: -1, birth: T2 },
       ];
       orderCaptured(many);
-      expect(
-        many.map((row) => `${row.pid}:${row.pgid}:${row.birth === T3 ? "new" : "old"}`),
-      ).toEqual(["9:-1:old", "9:-1:old", "9:9:new", "8:-1:old", "8:8:new"]);
-    });
-
-    it("negative control: with the new captured leader BEFORE the emptied one's row the earlier host takes the old birth and loses the new group's uncaptured member", () => {
-      const unordered = bytesOf([fresh, member, old]);
-      expect(oldHostTargets(unordered).groups).toEqual([
-        expect.objectContaining({ pgid: 500, leader_birth: T1 }),
+      expect(many.map(({ pid, pgid, birth }) => [pid, pgid, birth])).toEqual([
+        [9, -1, T1],
+        [9, -1, T2],
+        [9, 9, T3],
+        [8, -1, T1],
+        [8, 8, T3],
       ]);
-      expect(oldHostMembers(unordered, now)).toEqual([500, 520]); // 521 is not reached
     });
 
     it("in the producer's order (either arrival order) the earlier host takes the live leader's birth and reaches the uncaptured member", () => {
-      for (const arrival of [
-        [old, fresh, member],
-        [fresh, member, old],
-      ]) {
+      const reversed = [fresh, member, old];
+      const unordered = bytesOf(reversed);
+      expect(oldHostTargets(unordered).groups).toEqual([
+        expect.objectContaining({ pgid: 500, leader_birth: T1 }),
+      ]);
+      expect(oldHostMembers(unordered, now)).toEqual([500, 520]); // The old reader misses 521.
+      for (const arrival of [[old, fresh, member], reversed]) {
         const captured = arrival.map((row) => ({ ...row }));
         orderCaptured(captured);
         const bytes = bytesOf(captured);
@@ -510,7 +519,7 @@ describe("a root group proven empty leaves the index file (#694 r13)", () => {
       // R closes by itself, its group is proven empty; pid 500 is reused at once by
       // this scope's next root, which is registered and seeded before the pass resumes.
       await index.retireRootGroup(root);
-      const next = registration(500, marker, "next-birth");
+      const next = registration(500, marker, "502");
       w.state.roots = [sroot, next];
       w.state.rows = [
         { pid: 800, ppid: 1, pgid: 800, birth: T1 },
@@ -523,6 +532,12 @@ describe("a root group proven empty leaves the index file (#694 r13)", () => {
       w.state.gate = null;
       await stale;
       const entry = JSON.parse(w.bytes()).entries[0];
+      expect(loadRunScopeIndex(w.path, () => {}).entries[0]!.root_groups).toContainEqual({
+        pgid: 500,
+        leader_pid: 500,
+        leader_birth: T3,
+        leader_identity: known(500, "502"),
+      });
       const of500 = entry.captured.filter((row: { pid: number }) => row.pid === 500);
       expect(of500).toEqual([
         { pid: 500, pgid: -1, birth: T1 }, // recorded later, written first

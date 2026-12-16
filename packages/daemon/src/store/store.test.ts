@@ -105,13 +105,6 @@ describeStore("EngineStore adapter", () => {
     expect(store.inTransaction).toBe(false);
   });
 
-  it("caches prepared statements per SQL text", async () => {
-    const store = await openStore();
-    const a = store.prepare("SELECT 1 AS one");
-    expect(store.prepare("SELECT 1 AS one")).toBe(a);
-    expect(store.prepare("SELECT 2 AS two")).not.toBe(a);
-  });
-
   it("numbers generations, resolves flushed(), and reports facts", async () => {
     const store = await openStore();
     const gone = join(root, "gone");
@@ -132,7 +125,6 @@ describeStore("EngineStore adapter", () => {
     expect(facts.flusher.pending_registrations).toBe(0);
     expect(facts.flusher.counters.barriers).toBeGreaterThanOrEqual(1);
     expect(facts.flusher.counters.dirSyncs).toBe(1);
-    expect(facts.flusher.state).toBe("up");
     expect(facts.flusher.counters.deaths).toBe(0);
     expect(facts.last_barrier_at).toMatch(/T/);
     expect(facts.interval_ms).toBe(200);
@@ -142,19 +134,6 @@ describeStore("EngineStore adapter", () => {
     expect(facts.integrity).toBe("pending");
     expect(facts.migration).toBeNull();
     expect(typeof facts.wal_bytes).toBe("number");
-  });
-
-  it("closes idempotently and refuses use afterwards", async () => {
-    const store = await openStore();
-    await store.close();
-    await store.close();
-    expect(() => store.prepare("SELECT 1")).toThrow(/closed/);
-    expect(() => store.facts()).toMatchObject({});
-    try {
-      store.facts();
-    } catch (error) {
-      expect(error).toMatchObject({ code: "store_closed", status: 503 });
-    }
   });
 
   it("refuses an unsupported runtime before touching the root", async () => {

@@ -46,7 +46,10 @@ describe("SetupSupervisor", () => {
     });
 
     await Promise.all([supervisor.start(), supervisor.start()]);
-    await waitUntil(() => ticks === 1);
+    await waitUntil(() => ticks >= 1);
+    // Give a wrongly overlapping zero-delay poll a turn while the first tick is held.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(ticks).toBe(1);
     expect(supervisor.health()).toMatchObject({ state: "healthy", activeTasks: 1 });
     expect(reconciles).toBe(1);
 
@@ -54,6 +57,7 @@ describe("SetupSupervisor", () => {
     const shutdown = supervisor.shutdown().then(() => {
       shutdownCompleted = true;
     });
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(shutdownCompleted).toBe(false);
     expect(supervisor.health()).toMatchObject({ state: "draining", activeTasks: 1 });
     expect(aborts).toBe(1);
@@ -172,7 +176,7 @@ describe("SetupSupervisor", () => {
     const shutdown = supervisor.shutdown().then(() => {
       shutdownCompleted = true;
     });
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(shutdownCompleted).toBe(false);
     reconcileGate.resolve();
     await expect(start).rejects.toThrow(/unavailable/);

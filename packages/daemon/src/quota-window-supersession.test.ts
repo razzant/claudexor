@@ -3,12 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
-import {
-  quotaSnapshotIdentity,
-  type QuotaSnapshot,
-  type QuotaConstraint,
-  type RateLimitSignal,
-} from "@claudexor/schema";
+import { type QuotaSnapshot, type QuotaConstraint, type RateLimitSignal } from "@claudexor/schema";
 import { BudgetLedger } from "../../budget/src/ledger.js";
 import { selectFromAccountPool } from "../../orchestrator/src/account-pool.js";
 import { profileQuotaBlock } from "../../orchestrator/src/credential-cooldown.js";
@@ -282,18 +277,18 @@ describe("full reads supersede matching native windows durably", () => {
       f.registry().upsert(full(0));
       f.now(1000);
       f.registry().upsert(partial(1000));
-      const append = vi.spyOn(f.journal(), "appendBatch").mockImplementationOnce(() => {
-        throw new Error("simulated append failure");
+      const journal = f.journal();
+      const before = journal.records();
+      const original = journal.appendBatch.bind(journal);
+      const append = vi.spyOn(journal, "appendBatch").mockImplementation((records) => {
+        if (records.some((record) => record.type === "quota.window.superseded"))
+          throw new Error("simulated append failure");
+        return original(records);
       });
       f.now(2000);
       expect(() => f.registry().upsert(full(2000))).toThrow("simulated append failure");
       expect(f.blocked()).toBe(true);
-      expect(
-        f
-          .journal()
-          .records()
-          .some((r) => r.type === "quota.window.superseded"),
-      ).toBe(false);
+      expect(journal.records()).toEqual(before);
       append.mockRestore();
       f.registry().upsert(full(2000));
       expect(f.blocked()).toBe(false);
@@ -563,7 +558,11 @@ describe.each([
         source: "codex_app_server",
       });
       expect(blocked("image")).toBe(false);
+      // Leave no matching measurement to heal a redelivery if the cutoff is lost.
+      f.now(3000);
+      f.registry().upsert({ ...full(3000, []), subject: imageSubject, source: "codex_app_server" });
       await f.restart();
+      expect(blocked("image")).toBe(false);
       f.registry().upsert(image);
       expect(blocked("image")).toBe(false);
       expect(blocked("text")).toBe(false);
@@ -690,7 +689,7 @@ describe.each([
               model,
               requestKind: kind,
             });
-            expect(selection.outcome === "exhausted").toBe(block);
+            expect(selection.outcome).toBe(block ? "exhausted" : "selected");
           } finally {
             vi.useRealTimers();
           }
@@ -716,7 +715,13 @@ describe.each([
           {
             version: 1,
             subject: codex,
-            snapshot_id: quotaSnapshotIdentity(legacyWindow(universal())),
+            snapshot_id: [
+              "codex",
+              "vendor_native",
+              "work",
+              "codex_app_server_event",
+              '["codex:primary",18000,null,false]',
+            ].join("\0"),
             observed_at: iso(1000),
           },
         ]);
@@ -793,6 +798,7 @@ describe.each([
         () => fullRead(1000, [bucket("codex", 20)], "other"),
       ],
       ["another window", ["secondary", 10080], () => healthy(1000)],
+      ["another window of the same duration", ["secondary", 300], () => healthy(1000)],
       ["another known duration", ["primary", 300], () => fullRead(1000, [bucket("codex", 20, 60)])],
       [
         "an unknown measured duration",

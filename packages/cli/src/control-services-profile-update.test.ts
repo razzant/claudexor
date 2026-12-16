@@ -16,7 +16,7 @@ import {
 import { QuotaRegistry, createAccountEvidence } from "@claudexor/daemon";
 import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
 import { controlServices } from "./control-services.js";
-import { bustGlobalCredentialStatusCaches } from "./credential-status-invalidation.js";
+import { setupLoginObserver } from "./credential-status-invalidation.js";
 import { registerConfigDirProfile } from "./profile-registration.js";
 import { invalidateStatusProjections } from "./status-projection-cache.js";
 
@@ -409,6 +409,7 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
       await svc.updateCredentialProfile({ harnessId: "claude", profileId: "work", enabled: true }),
     );
     expect(on.profile.enabled).toBe(true);
+    expect(loadConfig(noProjectRepoRoot()).global.credential_profiles[0]?.enabled).toBe(true);
     expect(noteCredentialChange).toHaveBeenCalledTimes(2);
   });
 
@@ -706,6 +707,7 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
 
   it("derives next_up and returns quota from one refreshed snapshot epoch", async () => {
     registerConfigDirProfile({ harnessId: "claude", profileId: "work" });
+    registerConfigDirProfile({ harnessId: "claude", profileId: "spare" });
     gatewayMock.profileReadiness = { availability: "available", verification: "passed" };
     updateGlobalConfig((config) => ({
       ...config,
@@ -715,7 +717,7 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
           ...(config.harnesses.claude ?? {}),
           profile_policy: {
             limit_action: "rotate",
-            rotation_eligible: ["work"],
+            rotation_eligible: ["work", "spare"],
             headroom_threshold: 0.9,
           },
         },
@@ -727,7 +729,14 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
       refreshed_at: "2026-07-28T01:02:03Z",
     });
     const snapshot = ControlCredentialProfilesSnapshotResponse.parse(
-      await services({ refreshedQuota, quotaEventCursor: "quota-fence-exact" }).credentialProfiles({
+      await services({
+        refreshedQuota,
+        quotaEventCursor: "quota-fence-exact",
+        readQuota: ControlQuotaResponse.parse({
+          ...refreshedQuota,
+          snapshots: [quotaSnapshot("work", 1)],
+        }),
+      }).credentialProfiles({
         snapshot: true,
       }),
     );
@@ -812,10 +821,10 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
   );
 
   it("pool selection skips an unready row and picks the next ready one", async () => {
-    registerConfigDirProfile({ harnessId: "claude", profileId: "work" });
+    registerConfigDirProfile({ harnessId: "claude", profileId: "first" });
     registerConfigDirProfile({ harnessId: "claude", profileId: "spare" });
     gatewayMock.profileReadinessById = {
-      work: { availability: "unavailable", verification: "failed" },
+      first: { availability: "unavailable", verification: "failed" },
       spare: { availability: "available", verification: "passed" },
     };
     updateGlobalConfig((config) => ({
@@ -826,7 +835,7 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
           ...(config.harnesses.claude ?? {}),
           profile_policy: {
             limit_action: "rotate",
-            rotation_eligible: ["work", "spare"],
+            rotation_eligible: ["first", "spare"],
             headroom_threshold: 0.9,
           },
         },
@@ -848,12 +857,14 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
   });
 
   it("a NON-EMPTY rotation_eligible list filters next_up to rows the runtime would select", async () => {
-    // Both rows are ready, but the explicit rotation policy names only
-    // "spare": advertising "work" would promise an account the runtime's
-    // staticRotationCandidates filter never picks.
     registerConfigDirProfile({ harnessId: "claude", profileId: "work" });
     registerConfigDirProfile({ harnessId: "claude", profileId: "spare" });
     gatewayMock.profileReadiness = { availability: "available", verification: "passed" };
+    const before = ControlCredentialProfilesResponse.parse(await services().credentialProfiles());
+    expect(before.accountPools.find((pool) => pool.harness_id === "claude")?.next_up).toEqual({
+      kind: "profile",
+      profileId: "spare",
+    });
     updateGlobalConfig((config) => ({
       ...config,
       harnesses: {
@@ -862,7 +873,7 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
           ...(config.harnesses.claude ?? {}),
           profile_policy: {
             limit_action: "rotate",
-            rotation_eligible: ["spare"],
+            rotation_eligible: ["work"],
             headroom_threshold: 0.9,
           },
         },
@@ -871,20 +882,13 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
     const listing = ControlCredentialProfilesResponse.parse(await services().credentialProfiles());
     expect(listing.accountPools.find((pool) => pool.harness_id === "claude")?.next_up).toEqual({
       kind: "profile",
-      profileId: "spare",
+      profileId: "work",
     });
   });
 
   it("projects the API-key ROUTE for an exhausted pool only under the EXPLICIT api_key preference (Q3=A)", async () => {
     registerConfigDirProfile({ harnessId: "claude", profileId: "work" });
     gatewayMock.profileReadiness = { availability: "available", verification: "passed" };
-    updateGlobalConfig((config) => ({
-      ...config,
-      harnesses: {
-        ...config.harnesses,
-        claude: { ...(config.harnesses.claude ?? {}), auth_preference: "api_key" },
-      },
-    }));
     gatewayMock.statuses = [
       {
         id: "claude",
@@ -908,6 +912,19 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
       refreshed_at: "2026-07-28T01:02:03Z",
     });
 
+    const automatic = ControlCredentialProfilesSnapshotResponse.parse(
+      await services({ refreshedQuota }).credentialProfiles({ snapshot: true }),
+    );
+    expect(
+      automatic.accountPools.find((pool) => pool.harness_id === "claude")?.next_up,
+    ).toMatchObject({ kind: "none" });
+    updateGlobalConfig((config) => ({
+      ...config,
+      harnesses: {
+        ...config.harnesses,
+        claude: { ...(config.harnesses.claude ?? {}), auth_preference: "api_key" },
+      },
+    }));
     const snapshot = ControlCredentialProfilesSnapshotResponse.parse(
       await services({ refreshedQuota }).credentialProfiles({ snapshot: true }),
     );
@@ -1031,23 +1048,6 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
     ).rejects.toBe(error);
   });
 
-  it("projects the non-secret {email, plan} identity from each row's OWN owned store (INV-067)", async () => {
-    const { profile } = registerConfigDirProfile({ harnessId: "claude", profileId: "work" });
-    const svc = services();
-    // The profile's OWN isolation-locator store discloses its identity.
-    writeFileSync(
-      join(profile.isolation_locator ?? "", ".claude.json"),
-      JSON.stringify({
-        oauthAccount: { emailAddress: "work@example.test", organizationType: "claude_max" },
-      }),
-    );
-
-    const listing = ControlCredentialProfilesResponse.parse(await svc.credentialProfiles());
-
-    const profileEntry = listing.profiles.find((p) => p.profile.profile_id === "work");
-    expect(profileEntry?.identity).toEqual({ email: "work@example.test", plan: "claude_max" });
-  });
-
   it("projects named Cursor emails from the Accounts-only probe receipts", async () => {
     registerConfigDirProfile({ harnessId: "cursor", profileId: "work" });
     gatewayMock.profileReadiness = { availability: "available", verification: "passed" };
@@ -1113,6 +1113,16 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
   it("never lets a token-bearing store leak beyond {email, plan}", async () => {
     const { profile } = registerConfigDirProfile({ harnessId: "claude", profileId: "work" });
     const svc = services();
+    const { profile: other } = registerConfigDirProfile({
+      harnessId: "claude",
+      profileId: "spare",
+    });
+    writeFileSync(
+      join(other.isolation_locator!, ".claude.json"),
+      JSON.stringify({
+        oauthAccount: { emailAddress: "spare@example.test", organizationType: "claude_pro" },
+      }),
+    );
     writeFileSync(
       join(profile.isolation_locator ?? "", ".claude.json"),
       JSON.stringify({
@@ -1129,7 +1139,11 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
     expect(serialized).not.toContain("uuid-secret-do-not-leak");
     expect(serialized).not.toContain("sk-ant-" + "secret-do-not-leak");
     const entry = listing.profiles.find((p) => p.profile.profile_id === "work");
-    expect(Object.keys(entry?.identity ?? {}).sort()).toEqual(["email", "plan"]);
+    expect(entry?.identity).toStrictEqual({ email: "work@example.test", plan: "claude_max" });
+    expect(listing.profiles.find((p) => p.profile.profile_id === "spare")?.identity).toStrictEqual({
+      email: "spare@example.test",
+      plan: "claude_pro",
+    });
   });
 });
 
@@ -1214,7 +1228,12 @@ describe("A7 per-subject unusable-ledger clearing on control-API credential muta
     expect(accountObservationLedger.liveSubstitutions().map((o) => o.profile_id)).toEqual([
       "other",
     ]);
-    bustGlobalCredentialStatusCaches(() => ({ noteCredentialChange }) as never, accounts);
+    const login = setupLoginObserver(
+      { quota: { noteCredentialChange } as never, accounts },
+      { invalidate() {} },
+      () => {},
+    );
+    login("claude", null, true);
     expect(accountObservationLedger.liveSubstitutions()).toEqual([]);
   });
 
@@ -1256,8 +1275,18 @@ describe("A7 per-subject unusable-ledger clearing on control-API credential muta
     ]);
     expect(accountObservationLedger.generation("claude", "oauth")).not.toBe(bound);
     expect(accountObservationLedger.generation("claude", "other")).toBe(sibling);
+    const rotated = accountObservationLedger.generation("claude", "oauth");
+    accountObservationLedger.recordRefusal(mark("oauth"));
+    accountObservationLedger.recordSubstitution(mark("oauth"));
+    expect(accountObservationLedger.liveRefusals()).toHaveLength(2);
+    expect(accountObservationLedger.liveSubstitutions()).toHaveLength(2);
     await svc.deleteSecret("claude_oauth:oauth");
-    expect(accountObservationLedger.generation("claude", "oauth")).not.toBe(bound);
+    expect(accountObservationLedger.generation("claude", "oauth")).not.toBe(rotated);
+    expect(accountObservationLedger.generation("claude", "other")).toBe(sibling);
+    expect(accountObservationLedger.liveRefusals().map((o) => o.profile_id)).toEqual(["other"]);
+    expect(accountObservationLedger.liveSubstitutions().map((o) => o.profile_id)).toEqual([
+      "other",
+    ]);
   });
 
   it("deleteSecret clears the referencing profile's subject too", async () => {

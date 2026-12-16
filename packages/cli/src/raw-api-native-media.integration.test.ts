@@ -9,15 +9,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRawApiAdapter, type RawApiMediaWire } from "@claudexor/harness-raw-api";
-import { ArtifactStore } from "@claudexor/artifact-store";
 import { Orchestrator, type ThreadContinuityContext } from "@claudexor/orchestrator";
-import { RunFailure, type Attachment, type HarnessEvent } from "@claudexor/schema";
+import type { Attachment, HarnessEvent } from "@claudexor/schema";
 import { noProjectRepoRoot } from "@claudexor/util";
 import { attachmentTypeFor } from "./local-attachment.js";
 import {
   KEY_ENV,
   attemptRecord,
   committed,
+  failureRecord,
   ownedDir,
   removeOwnedDirs,
   startLoopback,
@@ -41,7 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env[KEY_ENV];
   removeOwnedDirs();
-});
+}, 0); // Synchronous cleanup has no elapsed-time verdict (#376).
 
 const openrouter = (mediaWire?: RawApiMediaWire) =>
   createRawApiAdapter({
@@ -99,9 +99,7 @@ describe("native media on an explicitly chosen OpenRouter lane", () => {
     expect(result.lifecycle).toBe("failed");
     // One POST: no transient retry on the same key and no move to another account.
     expect(provider.posts).toHaveLength(1);
-    const failure = RunFailure.parse(
-      new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final", "failure.yaml")),
-    );
+    const failure = failureRecord(result.runDir);
     expect(failure.code).toBe("delivery_unknown");
     expect(failure.requestRefusal).toEqual({
       kind: "delivery_unknown",
@@ -115,9 +113,7 @@ describe("native media on an explicitly chosen OpenRouter lane", () => {
     const result = await ask(openrouter("openrouter"), [resource("clip.mp4", MP4)]);
     expect(result.lifecycle).toBe("failed");
     expect(provider.posts).toHaveLength(1);
-    const failure = RunFailure.parse(
-      new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final/failure.yaml")),
-    );
+    const failure = failureRecord(result.runDir);
     expect(failure.requestRefusal).toMatchObject({ kind: "delivery_unknown", http_status: status });
   });
 
@@ -146,9 +142,7 @@ describe("native media on an explicitly chosen OpenRouter lane", () => {
       expect(provider.posts).toHaveLength(1);
       expect(result).toMatchObject({ lifecycle: "cancelled", facts: { reason } });
       expect(result.summary).toContain("may have been processed and billed");
-      const failure = RunFailure.parse(
-        new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final/failure.yaml")),
-      );
+      const failure = failureRecord(result.runDir);
       expect(failure).toMatchObject({ category: "cancelled", code: "delivery_unknown" });
       expect(failure.nextActions.join(" ")).toContain(
         "Check the provider's activity log before running it again",
@@ -184,10 +178,12 @@ describe("native media on an explicitly chosen OpenRouter lane", () => {
         lifecycle: "cancelled",
         facts: { reason: "wall_clock_exceeded" },
       });
-      const failure = RunFailure.parse(
-        new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final/failure.yaml")),
-      );
+      const failure = failureRecord(result.runDir);
       expect(failure.category).toBe("cancelled");
+      const warning = "may have been processed and billed";
+      const summary = readFileSync(join(result.runDir, "final/summary.md"), "utf8");
+      expect(result.summary.includes(warning)).toBe(dispatched);
+      expect(summary.includes(warning)).toBe(dispatched);
       if (dispatched) {
         expect(failure).toMatchObject({
           code: "delivery_unknown",
@@ -196,9 +192,6 @@ describe("native media on an explicitly chosen OpenRouter lane", () => {
         });
         expect(failure.nextActions.join(" ")).toContain("Check the provider's activity log");
         expect(failure.nextActions.join(" ")).not.toContain("Increase --max-seconds");
-        expect(readFileSync(join(result.runDir, "final/summary.md"), "utf8")).toContain(
-          "may have been processed and billed",
-        );
       } else {
         expect(failure.requestRefusal).toBeUndefined();
         expect(failure.nextActions.join(" ")).not.toContain("Check the provider's activity log");
@@ -206,46 +199,43 @@ describe("native media on an explicitly chosen OpenRouter lane", () => {
     },
   );
 
-  it("does not re-send a media request answered 502 after its upload, while a text request still retries", async () => {
-    provider.answers = [{ status: 502 }, { text: "a second paid answer" }];
-    const media = await ask(openrouter("openrouter"), [resource("clip.mp4", MP4)]);
-    expect(media.lifecycle).toBe("failed");
-    expect(provider.posts).toHaveLength(1);
-    const failure = RunFailure.parse(
-      new ArtifactStore(media.runDir).readYaml(join(media.runDir, "final", "failure.yaml")),
-    );
-    expect(failure.requestRefusal).toMatchObject({ reason: "http_status", http_status: 502 });
-
-    provider.reset();
-    provider.answers = [{ status: 502 }, { text: "answered on retry" }];
-    const text = await ask(openrouter("openrouter"), []);
-    expect(text.lifecycle).not.toBe("failed");
-    expect(provider.posts).toHaveLength(2);
-  });
-
-  it("does not re-send a media request whose HTTP 200 answer carried a provider error, while a text request still retries", async () => {
-    provider.answers = [
-      { providerErrorType: "timeout", cost: 0.42 },
-      { text: "a second paid answer" },
-    ];
-    const media = await ask(openrouter("openrouter"), [resource("clip.mp4", MP4)]);
-    expect(media.lifecycle).toBe("failed");
-    expect(provider.posts).toHaveLength(1);
-    const failure = RunFailure.parse(
-      new ArtifactStore(media.runDir).readYaml(join(media.runDir, "final", "failure.yaml")),
-    );
-    expect(failure.requestRefusal).toMatchObject({ reason: "provider_error" });
-
-    provider.reset();
-    provider.answers = [{ providerErrorType: "timeout" }, { text: "answered on retry" }];
-    const text = await ask(openrouter("openrouter"), []);
-    expect(text.lifecycle).not.toBe("failed");
-    expect(provider.posts).toHaveLength(2);
-  });
+  it.each([
+    {
+      cause: "HTTP 502",
+      media: { status: 502 },
+      text: { status: 502 },
+      refusal: { reason: "http_status", http_status: 502 },
+    },
+    {
+      cause: "provider timeout in HTTP 200",
+      media: { providerErrorType: "timeout", cost: 0.42 },
+      text: { providerErrorType: "timeout" },
+      refusal: { reason: "provider_error" },
+    },
+  ])(
+    "after $cause a media upload is sent once and a text request retries",
+    async ({ media, text, refusal }) => {
+      provider.answers = [media, { text: "a second paid answer" }];
+      const uploaded = await ask(openrouter("openrouter"), [resource("clip.mp4", MP4)]);
+      expect(uploaded.lifecycle).toBe("failed");
+      expect(provider.posts).toHaveLength(1);
+      expect(failureRecord(uploaded.runDir).requestRefusal).toMatchObject({
+        kind: "delivery_unknown",
+        ...refusal,
+      });
+      provider.reset();
+      provider.answers = [text, { text: "answered on retry" }];
+      const retried = await ask(openrouter("openrouter"), []);
+      expect(retried.lifecycle).toBe("succeeded");
+      expect(provider.posts).toHaveLength(2);
+    },
+  );
 
   it("refuses media on a connection without the media wire and sends nothing", async () => {
     const result = await ask(openrouter(), [resource("clip.mp4", MP4)]);
     expect(result.lifecycle).toBe("failed");
+    expect(result.summary).toContain("openrouter cannot receive every mandatory attachment");
+    expect(result.summary).toContain("file video/mp4 is unsupported");
     expect(provider.posts).toEqual([]);
   });
 });
@@ -302,6 +292,7 @@ describe("a second question about an attached file in the same conversation (INV
         "## The question to answer now\n\nQUESTION-TWO: and how long after the flash?",
       ),
     ).toBe(true);
+    expect(content).toContain("QUESTION-ONE: what plays when the cut happens?");
     expect(content.indexOf("QUESTION-ONE: what plays when the cut happens?")).toBeLessThan(
       content.indexOf("FIRST-ANSWER: the music starts at 4.5 s, after the cut"),
     );
@@ -369,9 +360,7 @@ describe("a provider's explicit refusal ends the request where it was answered",
     // or a transient failure.
     expect(provider.posts).toHaveLength(1);
     expect(result.lifecycle).toBe("failed");
-    const failure = RunFailure.parse(
-      new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final/failure.yaml")),
-    );
+    const failure = failureRecord(result.runDir);
     expect(failure).toMatchObject({
       category: "harness_error",
       code: "provider_refused",
@@ -387,7 +376,7 @@ describe("a provider's explicit refusal ends the request where it was answered",
     expect(failure.nextActions.join(" ")).toContain("final/retained-output.md");
     expect(readFileSync(join(result.runDir, "final/retained-output.md"), "utf8")).toContain(WORDS);
     // The answered request's usage and declared cost are the run's.
-    expect(result.spendUsd).toBeCloseTo(0.0042);
+    expect(result.spendUsd).toBeCloseTo(0.0042, 6);
     expect(attemptRecord(result.runDir)).toContain("cost_usd: 0.0042");
     const usage = telemetryRecord(result.runDir).attempts.find((a) => a.attempt_id === "a01");
     expect(usage?.usage).toMatchObject({ input_tokens: 10, output_tokens: 10 });

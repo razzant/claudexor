@@ -240,11 +240,7 @@ describe("one request context for complete run projection", () => {
     });
     expect(detail.primaryOutput?.text).toBe("Answer for once.\n");
     expect(detail.runFacts?.run_id).toBe(record.runId);
-  });
 
-  it("keeps cash, valuation and plan before the display tail; truncating fold input loses them", () => {
-    const { record, events } = fixture("prefix");
-    const detail = inRunProjection(() => detailFor(record, [], events.length));
     expect(detail.timeline).toHaveLength(501);
     expect(detail.timeline[0]?.title).toBe("252 earlier event(s) omitted from this projection");
     expect(detail.timeline.slice(1).every((row) => row.type === "harness.event")).toBe(true);
@@ -263,7 +259,6 @@ describe("one request context for complete run projection", () => {
     expect(wrong.budget.valuationUsd).toBeNull();
     expect(wrong.planProgress).toBeNull();
   });
-
   it("keeps one scope stable and reads new evidence in the next request", () => {
     const { record, events, telemetry } = fixture("fresh");
     inRunProjection(() => {

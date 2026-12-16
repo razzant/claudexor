@@ -16,7 +16,9 @@ import {
   invalidateProgramObservations,
 } from "@claudexor/core";
 import { RunEventBus } from "@claudexor/daemon";
-import type { RunEvent } from "@claudexor/schema";
+import { CredentialProfile, type RunEvent } from "@claudexor/schema";
+import { trackHarnessRuns } from "./harness-maintenance-runs.js";
+import { publishedPid } from "../../core/src/test-support/process-fixtures.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { accountObservations } from "./account-observations.js";
 import { createHarnessMaintenance } from "./harness-maintenance-service.js";
@@ -83,7 +85,6 @@ if (verb === "inspect") {
   process.stdout.write(JSON.stringify({ harnesses: [row] }));
 } else if (verb === "update") {
   if (cfg.holdPreparation) await new Promise(() => setInterval(() => {}, 1000));
-  await new Promise((resolve) => setTimeout(resolve, cfg.prepareDelay ?? 0));
   if (process.env.CLAUDEXOR_MAINTENANCE_PROTOCOL !== "1") throw new Error("missing custody protocol");
   const input = createInterface({ input: process.stdin });
   process.stderr.write("CLAUDEXOR_MAINTENANCE_EVIDENCE " + JSON.stringify(cfg.evidence) + "\\n");
@@ -98,14 +99,13 @@ if (verb === "inspect") {
 `;
 const worlds: Array<{
   root: string;
-  sql: Awaited<ReturnType<typeof sqlFixture>>;
   close(): Promise<void>;
 }> = [];
 afterEachClosed(async () => {
   const owned = worlds.splice(0);
-  for (const w of owned) await w.close();
   vi.unstubAllEnvs();
   invalidateProgramObservations();
+  for (const w of owned) await w.close();
   return () => {
     for (const w of owned) rmSync(w.root, { recursive: true, force: true });
   };
@@ -117,12 +117,10 @@ async function harnessWorld(config: Record<string, unknown> = {}, spawn = spawnP
     log = join(root, "calls.jsonl"),
     state = join(root, "version");
   writeFileSync(script, FAKE_CLI);
-  const write = (patch: Record<string, unknown>) =>
-    writeFileSync(
-      configPath,
-      JSON.stringify({ log, state, row: ROW, evidence: EVIDENCE, receipt: RECEIPT, ...patch }),
-    );
-  write(config);
+  writeFileSync(
+    configPath,
+    JSON.stringify({ log, state, row: ROW, evidence: EVIDENCE, receipt: RECEIPT, ...config }),
+  );
   const sql = await sqlFixture(root);
   const store = sql.graph.commands.current();
   const controllers = new Map<string, AbortController>();
@@ -203,7 +201,6 @@ async function harnessWorld(config: Record<string, unknown> = {}, spawn = spawnP
   }
   worlds.push({
     root,
-    sql,
     close: async () => {
       for (const controller of controllers.values()) controller.abort();
       await Promise.allSettled(running);
@@ -219,10 +216,8 @@ async function harnessWorld(config: Record<string, unknown> = {}, spawn = spawnP
     bus,
     calls,
     run,
-    write,
     state,
     acknowledgments,
-    controllers,
     readiness,
   };
 }
@@ -243,6 +238,21 @@ function nativeEvent(
     payload: { attempt_id: attempt, harness_id: harness },
   } as RunEvent);
 }
+
+describe("active harness runs", () => {
+  it("counts only attempts that entered execution; a stopped preparation's lone completion changes nothing (#694)", () => {
+    const bus = new RunEventBus();
+    const runs = trackHarnessRuns(bus);
+    nativeEvent(bus, "harness.started", "run-1", "a01");
+    expect(runs.count("codex")).toBe(1);
+    // An attempt stopped while its envelope was prepared completes without a start.
+    nativeEvent(bus, "harness.completed", "run-1", "a02");
+    expect(runs.count("codex")).toBe(1);
+    nativeEvent(bus, "harness.completed", "run-1", "a01");
+    expect(runs.count("codex")).toBe(0);
+    runs.close();
+  });
+});
 
 describe("durable vendor operation", () => {
   it.each([20, "vendor_launch_failed", ""])(
@@ -398,14 +408,26 @@ describe("durable vendor operation", () => {
     // It never expires on its own, so only the maintenance invalidation can refresh it.
     const projection = new StatusProjectionCache<string>({ ttlMs: Infinity });
     expect(await projection.read(async () => "before")).toBe("before");
-    const dropAllAccounts = vi.spyOn(accountObservations, "invalidate");
+    async function read(harness: string, version: string) {
+      const profile = CredentialProfile.parse({
+        profile_id: harness + "-fixture",
+        harness_id: harness,
+        credential_kind: "config_dir_login",
+        display_name: "Fixture",
+        isolation_locator: w.root,
+      });
+      return (await accountObservations.read("profile", profile, async () => version)).value;
+    }
     try {
+      expect(await read("codex", "before")).toBe("before");
+      expect(await read("claude", "before")).toBe("before");
       const op = await w.maintenance.routes.createMaintenanceOperation(latest, "projections");
       expect(await w.run(op.id)).toMatchObject({ state: "succeeded" });
       expect(await projection.read(async () => "after")).toBe("after");
-      expect(dropAllAccounts).not.toHaveBeenCalled();
+      expect(await read("codex", "after")).toBe("after");
+      expect(await read("claude", "after")).toBe("before");
     } finally {
-      dropAllAccounts.mockRestore();
+      accountObservations.invalidate();
     }
   });
   it("cancel after mutation stops the child, re-observes effects and retains the command", async () => {
@@ -426,8 +448,15 @@ describe("durable vendor operation", () => {
       commands: EVIDENCE.commands,
       problem: { code: "maintenance_cancelled" },
     });
-    for (const pid of new Set(w.calls().map((c) => c.pid)))
-      expect(() => process.kill(pid, 0)).toThrow();
+    const calls = w.calls();
+    expect(calls.map((c) => [c.verb, c.phase])).toEqual([
+      ["update", "started"],
+      ["update", "mutated"],
+      ["inspect", "started"],
+    ]);
+    for (const pid of new Set(calls.map((c) => publishedPid(String(c.pid), c.verb)))) {
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    }
   });
   it("cancel before preparation does not authorize mutation", async () => {
     const w = await harnessWorld({ holdPreparation: true });
@@ -449,17 +478,15 @@ describe("durable vendor operation", () => {
       newest: { status: "unavailable" },
       operation: null,
     });
-    expect(w.calls().every((c) => c.verb === "inspect")).toBe(true);
+    expect(w.calls().map((call) => call.verb)).toEqual(["inspect"]);
     const op = await w.maintenance.routes.createMaintenanceOperation(latest, "offline-update");
     const pending = w.run(op.id);
-    let ticked = false;
-    await new Promise((resolve) =>
-      setTimeout(() => {
-        ticked = true;
-        resolve(null);
-      }, 10),
-    );
-    expect(ticked).toBe(true);
+    // A synchronous update would settle before this worker can deliver its timer.
+    const first = await Promise.race([
+      pending.then(() => "settled"),
+      new Promise((resolve) => setTimeout(() => resolve("tick"), 10)),
+    ]);
+    expect(first).toBe("tick");
     expect((await pending).state).toBe("succeeded");
     expect(
       (await w.maintenance.routes.maintenanceInventory({ harnessIds: ["codex"] })).harnesses[0],
@@ -469,31 +496,23 @@ describe("durable vendor operation", () => {
       operation: { id: op.id, outcome: "changed" },
     });
   });
-  it("an interrupted durable operation discloses uncertain effects", async () => {
-    const w = await harnessWorld();
-    const op = await w.maintenance.routes.createMaintenanceOperation(latest, "interrupted");
-    w.store.update(op.id, { state: "interrupted", result: EVIDENCE, error: "owner exited" });
-    expect(await w.maintenance.routes.getMaintenanceOperation(op.id)).toMatchObject({
-      state: "interrupted",
-      mutation: "unknown",
-      outcome: "unknown",
-      problem: { message: "owner exited" },
-    });
-  });
-  it("projects an empty recorded error code as the lifecycle's own code", async () => {
-    const w = await harnessWorld();
-    const op = await w.maintenance.routes.createMaintenanceOperation(latest, "empty-code");
-    w.store.update(op.id, {
-      state: "failed",
-      result: EVIDENCE,
-      error: "owner failed",
-      errorCode: "",
-    });
-    expect(await w.maintenance.routes.getMaintenanceOperation(op.id)).toMatchObject({
-      state: "failed",
-      problem: { code: "maintenance_failed", message: "owner failed" },
-    });
-  });
+  it.each([
+    { state: "interrupted", error: "owner exited", code: "maintenance_interrupted" },
+    { state: "failed", error: "owner failed", errorCode: "", code: "maintenance_failed" },
+  ] as const)(
+    "reports uncertain effects and the lifecycle code for $state maintenance",
+    async ({ code, ...record }) => {
+      const w = await harnessWorld();
+      const op = await w.maintenance.routes.createMaintenanceOperation(latest, record.state);
+      w.store.update(op.id, { ...record, result: EVIDENCE });
+      expect(await w.maintenance.routes.getMaintenanceOperation(op.id)).toMatchObject({
+        state: record.state,
+        mutation: "unknown",
+        outcome: "unknown",
+        problem: { code, message: record.error },
+      });
+    },
+  );
   it("rejects retired targets and discloses active maintenance on the bound readiness service", async () => {
     const w = await harnessWorld();
     for (const kind of ["previous", "baseline"])
@@ -502,7 +521,15 @@ describe("durable vendor operation", () => {
           { harness: "codex", target: { kind } },
           kind,
         ),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({
+        issues: [
+          {
+            path: ["target", "kind"],
+            message: expect.stringContaining("previous and baseline are retired"),
+          },
+        ],
+      });
+    expect(w.client.enqueue).not.toHaveBeenCalled();
     const op = await w.maintenance.routes.createMaintenanceOperation(latest, "active");
     const services = {
       harnesses: async () => ({ harnesses: [{ id: "codex", reasons: [], readiness: [] }] }),

@@ -96,18 +96,22 @@ describe("bounded SQL thread history", () => {
       const probe = { keys: 0, bodies: 0, promptBytes: 0 };
       const reader = new SqlThreadHistoryRead(f.store, f.graph.blobs, probe);
       const query = ThreadHistoryInput.parse({ threadId: f.thread.id });
+      const prepare = vi.spyOn(f.store, "prepare");
       const selected = reader.select(query, null);
-      for (const key of selected.keys) reader.turn(f.thread.id, key);
       expect(probe.keys).toBe(Math.min(count, 21));
-      expect(probe.bodies).toBe(Math.min(count, 20));
+      expect(selected.keys).toHaveLength(Math.min(count, 20));
+      // Explain the actual bound key read, separate from the ceiling lookup.
+      const keys = prepare.mock.calls.find(([sql]) => /\bFROM\s+turn\b.*\bLIMIT\s+\?/is.test(sql));
+      expect(keys).toBeDefined();
       const plan = f.store
-        .prepare(
-          "EXPLAIN QUERY PLAN SELECT id,ordinal FROM turn INDEXED BY turn_thread WHERE thread_id=? AND ordinal<? ORDER BY ordinal DESC LIMIT 21",
-        )
-        .all(f.thread.id, 3000);
+        .prepare(`EXPLAIN QUERY PLAN ${keys![0]}`)
+        .all(f.thread.id, selected.ceiling, query.limit + 1);
       expect(JSON.stringify(plan)).toContain("turn_thread");
+      expect(JSON.stringify(plan)).not.toContain("TEMP B-TREE");
       const fullRead = vi.spyOn(f.graph.blobs, "read");
+      const decode = vi.spyOn(SqlThreadHistoryRead.prototype, "turn");
       const page = f.read();
+      expect(decode).toHaveBeenCalledTimes(page.turns.length);
       expect(fullRead).not.toHaveBeenCalled();
       expect(page.turns.map((t) => t.id)).toEqual(f.ids.slice(-20));
       expect(page.hasOlder).toBe(count > 20);
@@ -354,10 +358,20 @@ describe("bounded SQL thread history", () => {
       expect.objectContaining({ status: 409 }),
     );
     expect(() => f.read({ cursor: "bad==" })).toThrow(expect.objectContaining({ status: 400 }));
-    expect(() => f.read({ cursor: "x".repeat(2049) })).toThrow();
-    expect(() => f.read({ beforeTurnId: "foreign" })).toThrow(
-      expect.objectContaining({ status: 404 }),
-    );
+    for (const length of [2048, 2049]) {
+      const input = ThreadHistoryInput.safeParse({
+        threadId: f.thread.id,
+        cursor: "x".repeat(length),
+      });
+      expect(input.success).toBe(length === 2048);
+    }
+    const other = f.graph.threads.createThread({ title: "other" });
+    const foreign = f.graph.threads.createTurn(other.id, "only in the other thread");
+    for (const beforeTurnId of ["missing", foreign.id]) {
+      expect(() => f.read({ beforeTurnId })).toThrow(
+        expect.objectContaining({ status: 404, code: "thread_turn_not_found" }),
+      );
+    }
     expect(() => f.read({ beforeTurnId: f.ids[1], afterTurnId: f.ids[2] })).toThrow();
     expect(() => f.read({ expectedStoreId: "different" })).toThrow(
       expect.objectContaining({ code: "store_mismatch" }),
@@ -368,7 +382,7 @@ describe("bounded SQL thread history", () => {
     expect(() => f.read()).toThrow(expect.objectContaining({ status: 410 }));
   });
 
-  it("bounds prompt reads before decoding and reconstructs a runless refused UTF-8 prompt", async () => {
+  it("reconstructs a runless refused UTF-8 prompt from bounded parts", async () => {
     const prompt = '\u0001\\"😀'.repeat(20_000);
     const f = await fixture(1, prompt);
     f.graph.threads.setTurnEnqueueError(f.ids[0]!, {
@@ -385,8 +399,8 @@ describe("bounded SQL thread history", () => {
     });
     expect(Buffer.byteLength(row.prompt)).toBeLessThanOrEqual(THREAD_HISTORY_PROMPT_BYTES);
     let offset = 0,
-      text = "",
-      sha = "";
+      text = "";
+    const expected = { sha256: sha256(prompt).slice(7), totalBytes: Buffer.byteLength(prompt) };
     do {
       const part = f.reads.threadPromptPart({
         threadId: f.thread.id,
@@ -395,13 +409,12 @@ describe("bounded SQL thread history", () => {
         maxBytes: 4001,
       });
       expect(part.nextOffset - part.offset).toBeLessThanOrEqual(4001);
-      expect(part.sha256).toMatch(/^[a-f0-9]{64}$/);
-      sha = part.sha256;
+      expect(part).toMatchObject({ ...expected, offset });
+      expect(part.nextOffset).toBeGreaterThan(offset);
       text += part.text;
       offset = part.nextOffset;
     } while (offset < row.promptInfo.totalTextBytes!);
     expect(text).toBe(prompt);
-    expect(sha).toBe(sha256(prompt).slice(7));
     expect(() =>
       f.reads.threadPromptPart({ threadId: f.thread.id, turnId: row.id, offset: 4, maxBytes: 4 }),
     ).toThrow(expect.objectContaining({ status: 400 }));

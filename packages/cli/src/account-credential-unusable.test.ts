@@ -185,20 +185,24 @@ describe("GET /v2/accounts/routing-evidence includeCredentialUnusable (service)"
     registerRows();
     const accounts = createAccountEvidence();
     const read = createCredentialProfilesService(() => quota, accounts).accountRoutingEvidence;
-    nativeTry(accounts, { profileId: "work", requestedModel: "older-model" }, [
-      ...refused("model_not_found"),
-    ]);
-    await new Promise((settle) => setTimeout(settle, 2));
-    nativeTry(accounts, { profileId: "work", requestedModel: "newer-model" }, [
-      ...refused("model_not_found"),
-    ]);
+    const now = Date.now();
+    nativeTry(
+      accounts,
+      { profileId: "work", requestedModel: "a-older" },
+      refused("model_not_found").map((event) => ({
+        ...event,
+        ts: new Date(now - 1000).toISOString(),
+      })),
+    );
+    nativeTry(
+      accounts,
+      { profileId: "work", requestedModel: "z-newer" },
+      refused("model_not_found").map((event) => ({ ...event, ts: new Date(now).toISOString() })),
+    );
     const asked = ControlAccountRoutingEvidenceResponse.parse(
       await read({ credentialUnusable: true }),
     );
-    expect(asked.credentialUnusable?.map((mark) => mark.model)).toEqual([
-      "newer-model",
-      "older-model",
-    ]);
+    expect(asked.credentialUnusable?.map((mark) => mark.model)).toEqual(["z-newer", "a-older"]);
   });
 
   it("a credential change voids the row's observations", async () => {

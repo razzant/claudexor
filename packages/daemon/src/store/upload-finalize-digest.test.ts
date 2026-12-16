@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
+import { payloadRef, readUploadRow } from "./resource-rows.js";
 import {
   chunks,
   resourceFixture,
@@ -70,13 +71,7 @@ describe("finalize uses the write-time digest", () => {
     const receipt = f.resources.finalize(initial.uploadId, undefined, "hot-final");
     expect(partReads(f.store.paths.uploads)).toEqual([]);
     expect(heldDigests(f).size).toBe(0);
-    expect(
-      f.resources.readModel({
-        resourceId: receipt.resourceId,
-        sha256: receipt.sha256,
-        sizeBytes: receipt.sizeBytes,
-      }),
-    ).toEqual(body);
+    expect(f.resources.readModel(payloadRef(receipt))).toEqual(body);
     const result = f.resources.publishModel(Buffer.from('{"answer":1}'));
     expect(f.resources.readModel(result).toString()).toBe('{"answer":1}');
     expect(heldDigests(f).size).toBe(0);
@@ -107,6 +102,7 @@ describe("finalize uses the write-time digest", () => {
     expect(f.resources.releaseResource(ready.resource!.resourceId, release).state).toBe("released");
     expect(f.resources.importUpload(request, "import").state).toBe("released");
     expect(partReads(f.store.paths.uploads)).toEqual([]);
+    expect(reads.paths).not.toContain(f.blobs.filePath(sha256.slice(7)));
   });
 
   it("still reads when replaying a publication, deduplicating, or recovering after restart", async () => {
@@ -123,14 +119,10 @@ describe("finalize uses the write-time digest", () => {
     link.mockRestore();
     reads.paths.length = 0;
     const replayed = first.resources.finalize(initial.uploadId, undefined, "replay");
-    expect(partReads(first.store.paths.uploads).length).toBeGreaterThan(0);
-    expect(
-      first.resources.readModel({
-        resourceId: replayed.resourceId,
-        sha256: replayed.sha256,
-        sizeBytes: replayed.sizeBytes,
-      }),
-    ).toEqual(body);
+    expect(partReads(first.store.paths.uploads)).toContain(
+      join(first.store.paths.uploads, `${initial.uploadId}.part`),
+    );
+    expect(first.resources.readModel(payloadRef(replayed))).toEqual(body);
 
     const duplicate = first.resources.create(request, "dedup");
     await first.resources.write(duplicate.uploadId, chunks(body));
@@ -147,42 +139,27 @@ describe("finalize uses the write-time digest", () => {
     expect(() => first.resources.finalize(interrupted.uploadId, undefined, "recover")).toThrow(
       /EIO/,
     );
+    const pending = readUploadRow(first.store, interrupted.uploadId)!.finalization!.result;
+    const cold = first.resources.create(uploadRequest, "cold");
+    await first.resources.write(cold.uploadId, chunks("test"));
     await first.close();
     const second = await open(path);
     reads.paths.length = 0;
-    expect((await second.obligations.completeOpen()).failed).toEqual([]);
-    expect(partReads(second.store.paths.uploads).length).toBeGreaterThan(0);
-    expect(
-      second.resources
-        .readModel({
-          resourceId: replayed.resourceId,
-          sha256: replayed.sha256,
-          sizeBytes: replayed.sizeBytes,
-        })
-        .toString(),
-    ).toBe("testdata");
-  });
-
-  it("reads the part when the write-time digest was lost on restart", async () => {
-    const path = root();
-    const first = await open(path);
-    const initial = first.resources.create(uploadRequest, "cold");
-    await first.resources.write(initial.uploadId, chunks("test"));
-    await first.close();
-    const second = await open(path);
-    reads.paths.length = 0;
-    const receipt = second.resources.finalize(initial.uploadId, undefined, "cold");
+    const recovery = await second.obligations.completeOpen();
+    expect(recovery.failed).toEqual([]);
+    expect(recovery.completed).toContainEqual({ kind: "publish_blob", key: interrupted.uploadId });
     expect(partReads(second.store.paths.uploads)).toContain(
-      join(second.store.paths.uploads, `${initial.uploadId}.part`),
+      join(second.store.paths.uploads, `${interrupted.uploadId}.part`),
     );
-    expect(
-      second.resources
-        .readModel({
-          resourceId: receipt.resourceId,
-          sha256: receipt.sha256,
-          sizeBytes: receipt.sizeBytes,
-        })
-        .toString(),
-    ).toBe("test");
+    expect(second.resources.readModel(payloadRef(pending)).toString()).toBe("other!!!");
+    expect(second.resources.readModel(payloadRef(replayed)).toString()).toBe("testdata");
+
+    // This upload had no publication to recover. Its first finalize needs the part.
+    reads.paths.length = 0;
+    const receipt = second.resources.finalize(cold.uploadId, undefined, "cold");
+    expect(partReads(second.store.paths.uploads)).toContain(
+      join(second.store.paths.uploads, `${cold.uploadId}.part`),
+    );
+    expect(second.resources.readModel(payloadRef(receipt)).toString()).toBe("test");
   });
 });

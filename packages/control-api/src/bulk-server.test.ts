@@ -164,40 +164,6 @@ function jobs(handler: (job: BulkJob) => Promise<BulkResults[BulkKind]>) {
 }
 
 describe("bulk projection leaves the HTTP control plane available", () => {
-  it("answers handshake, health, status and Stop while detail projection is held at a barrier", async () => {
-    const entered = latch();
-    const release = latch();
-    jobs(async (job) => {
-      if (job.kind === "detail") {
-        entered.resolve();
-        await release.promise;
-      }
-      return project(job);
-    });
-    const api = await fixture();
-    let detailDone = false;
-    const detail = api.get("/v2/runs/run-one").then((response) => {
-      detailDone = true;
-      return response;
-    });
-    await entered.promise;
-    const responses = await Promise.all([
-      api.get("/healthz"),
-      api.get("/v2/daemon/status"),
-      api.post("/v2/handshake", { protocolMajor: 3, client: "bulk-barrier" }),
-    ]);
-    expect(responses.map((response) => response.status)).toEqual([200, 200, 200]);
-    await Promise.all(responses.map((response) => response.json()));
-    const stopped = await api.post("/v2/runs/run-one/control", { control: { kind: "cancel" } });
-    expect(stopped.status).toBe(200);
-    expect(await stopped.json()).toMatchObject({ accepted: true });
-    expect(api.record.state).toBe("cancelled");
-    expect(detailDone).toBe(false);
-    release.resolve();
-    expect((await detail).status).toBe(200);
-    await (await detail).arrayBuffer();
-  });
-
   it("does not create a worker for a health-only embedded server", async () => {
     const api = await fixture();
     expect((await api.get("/healthz")).status).toBe(200);
@@ -338,9 +304,12 @@ describe("bulk projection leaves the HTTP control plane available", () => {
     expect([...replay.matchAll(/^id: (\d+)$/gm)].map((match) => Number(match[1]))).toEqual([
       2, 3, 4,
     ]);
-    expect(replay.indexOf("event: output.ready")).toBeLessThan(
-      replay.indexOf("event: run.completed"),
-    );
+    expect([...replay.matchAll(/^event: (.+)$/gm)].map((match) => match[1])).toEqual([
+      "interaction.requested",
+      "output.ready",
+      "run.completed",
+      "end",
+    ]);
   });
 
   it("keeps pipelined responses in request order on one keep-alive socket", async () => {
@@ -365,6 +334,12 @@ describe("bulk projection leaves the HTTP control plane available", () => {
       `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${api.port}\r\nAuthorization: Bearer ${token}\r\nX-Claudexor-Protocol-Major: 3\r\nConnection: ${connection}\r\n\r\n`;
     socket.write(request("/v2/runs/run-one", "keep-alive") + request("/v2/daemon/status", "close"));
     await Promise.all([entered.promise, healthEntered.promise]);
+    // A separate connection can stop the run while both pipelined replies are queued.
+    const stopped = await api.post("/v2/runs/run-one/control", { control: { kind: "cancel" } });
+    expect(stopped.status).toBe(200);
+    expect(await stopped.json()).toMatchObject({ accepted: true });
+    expect(api.record.state).toBe("cancelled");
+    expect(chunks).toHaveLength(0);
     release.resolve();
     await ended;
     const bodies = responseBodies(Buffer.concat(chunks));

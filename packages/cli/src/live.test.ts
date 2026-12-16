@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeOutcomeFacts, RunEvent } from "@claudexor/schema";
 import { CLAUDEXOR_VERSION } from "@claudexor/util";
-import { CliError, controlProblemError, renderCliFailure } from "./cli-error.js";
+import { captureText } from "./test-support/command-output.js";
+import { CliError, renderCliFailure } from "./cli-error.js";
 import { ENGINE_STOP_REMEDY, observedEngineSkew, recordEngineSkew } from "./engine-skew.js";
 import {
   controlApiAddress,
@@ -30,7 +31,7 @@ function sseServer(
             protocolMajor: 3,
             compatible: true,
             operationsPath: "/v2/operations",
-            engine: { version: "0.0.0-test", sha: "unknown", entry: "/test" },
+            engine: { version: CLAUDEXOR_VERSION, sha: "unknown", entry: "/test" },
           }),
         );
         return;
@@ -54,32 +55,40 @@ function frame(seq: number, type: string, payload: Record<string, unknown> = {})
 }
 
 describe("claudexor follow", () => {
-  let dir: string;
-  let prevConfigDir: string | undefined;
-
-  beforeEach(() => {
-    dir = mkdtempSync(join(realpathSync(tmpdir()), "claudexor-follow-"));
-    prevConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = dir;
+  it("renders only the soft reached control event", () => {
+    expect(
+      formatRunEventLine({
+        type: "control.applied",
+        payload: {
+          control: { kind: "time_limit", action: "reached" },
+          timeLimit: { mode: "soft" },
+          message:
+            "Soft time limit reached; work continues. The controller may extend, disable, or stop the run.",
+        },
+      }),
+    ).toContain("Soft time limit reached");
+    expect(
+      formatRunEventLine({
+        type: "control.applied",
+        payload: {
+          control: { kind: "time_limit", action: "reached" },
+          timeLimit: { mode: "hard" },
+        },
+      }),
+    ).toBeNull();
+    expect(
+      formatRunEventLine({
+        type: "control.applied",
+        payload: { control: { kind: "pause", action: "reached" }, timeLimit: { mode: "soft" } },
+      }),
+    ).toBeNull();
+    expect(
+      formatRunEventLine({
+        type: "control.applied",
+        payload: { control: { kind: "time_limit", action: "extend" }, timeLimit: { mode: "soft" } },
+      }),
+    ).toBeNull();
   });
-  afterEach(() => {
-    if (prevConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-    else process.env.CLAUDEXOR_CONFIG_DIR = prevConfigDir;
-    rmSync(dir, { recursive: true, force: true });
-  }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
-
-  function writeControlApiInfo(port: number): void {
-    const daemonDir = join(dir, "daemon");
-    mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
-    writeFileSync(
-      join(daemonDir, "control-api.json"),
-      JSON.stringify({ host: "127.0.0.1", port }),
-      {
-        mode: 0o600,
-      },
-    );
-    writeFileSync(join(daemonDir, "token"), "tkn-follow", { mode: 0o600 });
-  }
 
   it("renders per-lane browser effectiveness from the engine receipt", () => {
     expect(
@@ -288,15 +297,6 @@ describe("claudexor follow", () => {
     ).toBe("[a01] gates failed");
   });
 
-  it("renders an automatic interaction expiry as elapsed time", () => {
-    expect(
-      formatRunEventLine({
-        type: "interaction.timeout",
-        payload: { harness_id: "claude", attempt_id: "a01" },
-      }),
-    ).toBe("[a01/claude] no answer in time — continuing with assumptions");
-  });
-
   it("does not relabel a cancelled interaction wait as an automatic expiry", () => {
     expect(
       formatRunEventLine({
@@ -328,6 +328,13 @@ describe("claudexor follow", () => {
     expect(
       formatRunEventLine({ type: "interaction.timeout", payload: { ...who, delivery: "async" } }),
     ).toBe("[a01/codex] question expired unanswered — nothing was sent; the agent kept working");
+    // The historical Claude timeout may have no interaction id either.
+    expect(
+      formatRunEventLine({
+        type: "interaction.timeout",
+        payload: { harness_id: "claude", attempt_id: "a01" },
+      }),
+    ).toBe("[a01/claude] no answer in time — continuing with assumptions");
     // Blocking and historical rows keep their wording.
     for (const delivery of ["blocking", undefined]) {
       const payload = { ...who, ...(delivery ? { delivery } : {}) };
@@ -460,94 +467,131 @@ describe("claudexor follow", () => {
     );
   });
 
+  async function follow(handler: Parameters<typeof sseServer>[0], json = true) {
+    const cursors: number[] = [];
+    const { server, port } = await sseServer((last, res) => {
+      cursors.push(last);
+      handler(last, res);
+    });
+    const stderr = captureStderr();
+    const dir = mkdtempSync(join(realpathSync(tmpdir()), "claudexor-follow-"));
+    try {
+      vi.stubEnv("CLAUDEXOR_CONFIG_DIR", dir);
+      const daemonDir = join(dir, "daemon");
+      mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(daemonDir, "control-api.json"),
+        JSON.stringify({ host: "127.0.0.1", port }),
+        {
+          mode: 0o600,
+        },
+      );
+      writeFileSync(join(daemonDir, "token"), "tkn-follow", { mode: 0o600 });
+
+      const output = await captureText(() => followRun("run-f", json));
+      return { ...output, cursors, diagnostic: stderr.chunks.join("") };
+    } finally {
+      stderr.restore();
+      vi.unstubAllEnvs();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   it("resumes after a mid-stream drop via Last-Event-ID and exits 0 on the terminal", async () => {
-    let connections = 0;
-    const { server, port } = await sseServer((lastEventId, res) => {
-      connections += 1;
-      if (connections === 1) {
-        // First connection: two events, then a hard drop (no end frame).
+    let first = true;
+    const result = await follow((_last, res) => {
+      if (first) {
+        first = false;
         res.write(frame(1, "run.created"));
         res.write(frame(2, "harness.started"));
         setTimeout(() => res.destroy(), 50);
         return;
       }
-      // Reconnect must carry the resume cursor.
-      expect(lastEventId).toBe(2);
       res.write(frame(3, "run.completed", { lifecycle: "succeeded" }));
-      res.write("event: end\ndata: {}\n\n");
-      res.end();
+      res.end("event: end\ndata: {}\n\n");
     });
-    writeControlApiInfo(port);
-    try {
-      const code = await followRun("run-f", true);
-      expect(code).toBe(0);
-      expect(connections).toBe(2);
-    } finally {
-      server.close();
-    }
+    expect(result.code).toBe(0);
+    expect(result.cursors).toEqual([0, 2]);
+    expect(
+      result.text
+        .trimEnd()
+        .split("\n")
+        .map((line) => {
+          const event = JSON.parse(line);
+          return [event.seq, event.type];
+        }),
+    ).toEqual([
+      [1, "run.created"],
+      [2, "harness.started"],
+      [3, "run.completed"],
+    ]);
   }, 20_000);
 
-  it.each(["failed", "cancelled", "interrupted"])(
-    "exits 1 when the stream ends on a non-succeeded lifecycle (%s)",
-    async (lifecycle) => {
-      const eventType =
-        lifecycle === "cancelled" || lifecycle === "failed" ? "run.failed" : "run.failed";
-      const { server, port } = await sseServer((_last, res) => {
-        res.write(frame(1, eventType, { lifecycle }));
-        res.write("event: end\ndata: {}\n\n");
-        res.end();
-      });
-      writeControlApiInfo(port);
-      try {
-        expect(await followRun("run-f", true)).toBe(1);
-      } finally {
-        server.close();
-      }
-    },
-  );
-
-  it("exits 0 when a run.blocked stream ends on a succeeded lifecycle (Done · needs review)", async () => {
-    // D8: run.blocked fires on a SUCCEEDED lifecycle (needs review) → exit 0.
-    const { server, port } = await sseServer((_last, res) => {
-      res.write(frame(1, "run.blocked", { lifecycle: "succeeded" }));
-      res.write("event: end\ndata: {}\n\n");
-      res.end();
+  it.each([
+    ["run.failed", "failed", 1],
+    ["run.failed", "cancelled", 1],
+    ["run.failed", "interrupted", 1],
+    // A succeeded run awaiting a decision still exits zero.
+    ["run.blocked", "succeeded", 0],
+  ] as const)("follows %s with lifecycle %s to its terminal", async (type, lifecycle, code) => {
+    const result = await follow((_last, res) => {
+      res.write(frame(1, type, { lifecycle }));
+      res.end("event: end\ndata: {}\n\n");
     });
-    writeControlApiInfo(port);
-    try {
-      expect(await followRun("run-f", true)).toBe(0);
-    } finally {
-      server.close();
-    }
+    expect(result.code).toBe(code);
+    expect(JSON.parse(result.text)).toMatchObject({ type, payload: { lifecycle } });
+    expect(result.diagnostic).toBe("");
   });
 
-  it("exits 1 with 'stream lost' when the stream keeps ending without a terminal event", async () => {
-    const { server, port } = await sseServer((_last, res) => {
+  it("reports a lost stream after five reconnects without a terminal", async () => {
+    const result = await follow((_last, res) => {
       res.write(frame(1, "run.created"));
       setTimeout(() => res.destroy(), 20);
     });
-    writeControlApiInfo(port);
-    try {
-      const code = await followRun("run-f", true);
-      expect(code).toBe(1);
-    } finally {
-      server.close();
-    }
+    expect(result.code).toBe(1);
+    expect(result.cursors).toHaveLength(6);
+    expect(result.diagnostic).toContain(
+      "stream lost after 5 reconnects (no terminal event observed)",
+    );
   }, 30_000);
 
-  it("treats a server 'end' without any terminal event as a loss (interrupted run), not success", async () => {
-    const { server, port } = await sseServer((_last, res) => {
+  it("reports an explicit end without a terminal immediately", async () => {
+    const result = await follow((_last, res) => {
       res.write(frame(1, "run.created"));
-      res.write("event: end\ndata: {}\n\n");
-      res.end();
+      res.end("event: end\ndata: {}\n\n");
     });
-    writeControlApiInfo(port);
-    try {
-      const code = await followRun("run-f", true);
-      expect(code).toBe(1);
-    } finally {
-      server.close();
-    }
+    expect(result.code).toBe(1);
+    expect(result.cursors).toEqual([0]);
+    expect(result.diagnostic).toContain("stream ended without a terminal event");
+  });
+
+  it("prints the narration before progress and suppresses its repeated final on the live stream", async () => {
+    const answer = "The bug is in the retry loop.";
+    const message = {
+      type: "message",
+      harness_id: "codex",
+      attempt_id: "a01",
+      text: answer,
+      title: answer,
+    };
+    const result = await follow((_last, res) => {
+      res.write(frame(1, "harness.event", message));
+      res.write(frame(2, "output.ready", { path: "final/answer.md" }));
+      res.write(
+        frame(3, "harness.event", {
+          ...message,
+          final: true,
+          final_source: "codex_last_agent_message",
+        }),
+      );
+      res.write(frame(4, "run.completed", { lifecycle: "succeeded" }));
+      res.end("event: end\ndata: {}\n\n");
+    }, false);
+    expect(result.code).toBe(0);
+    expect(result.text).toBe(
+      `[a01/codex] The bug is in the retry loop.\noutput ready: final/answer.md\nrun completed: succeeded\n`,
+    );
   });
 });
 
@@ -629,86 +673,43 @@ describe("interactive TTY prompt lifetime", () => {
     ]);
   });
 
-  it("is abortable without a deadline when the run terminates", async () => {
-    const controller = new AbortController();
-    let closed = false;
-    const pending = collectInteractionAnswers(
-      "int-disabled",
-      [
-        {
-          id: "q1",
-          question: "Continue?",
-          header: "Choice",
-          options: [],
-          multi_select: false,
-        },
-      ] as never,
-      {
-        signal: controller.signal,
-        reader: {
-          question: (_prompt, options) =>
-            new Promise<string>((_resolve, reject) => {
-              options?.signal?.addEventListener(
-                "abort",
-                () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
-                { once: true },
-              );
-            }),
-          close: () => {
-            closed = true;
-          },
-        },
-      },
-    );
-
-    controller.abort();
-    await expect(pending).resolves.toBeNull();
-    expect(closed).toBe(true);
-  });
-
-  it("closes a prompt resolved by an interaction event without calling it a run ending", async () => {
-    const controller = new AbortController();
-    const written: string[] = [];
-    const write = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
-      written.push(String(chunk));
-      return true;
-    });
-    try {
-      const pending = collectInteractionAnswers(
-        "int-resolved",
-        [
+  it.each(["run ended", "question resolved"])(
+    "closes a prompt without a deadline when %s",
+    async (reason) => {
+      const controller = new AbortController();
+      const closed = vi.fn();
+      const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+      try {
+        const pending = collectInteractionAnswers(
+          reason === "run ended" ? "int-disabled" : "int-resolved",
+          [{ id: "q1", question: "Continue?", header: "Choice", options: [], multi_select: false }],
           {
-            id: "q1",
-            question: "Continue?",
-            header: "Choice",
-            options: [],
-            multi_select: false,
+            signal: controller.signal,
+            reader: {
+              question: (_prompt, options) =>
+                new Promise<string>((_resolve, reject) => {
+                  options?.signal?.addEventListener(
+                    "abort",
+                    () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+                    { once: true },
+                  );
+                }),
+              close: closed,
+            },
           },
-        ] as never,
-        {
-          signal: controller.signal,
-          reader: {
-            question: (_prompt, options) =>
-              new Promise<string>((_resolve, reject) => {
-                options?.signal?.addEventListener(
-                  "abort",
-                  () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
-                  { once: true },
-                );
-              }),
-            close: () => undefined,
-          },
-        },
-      );
-
-      controller.abort({ kind: "interaction_resolved", event: "interaction.answered" });
-      await expect(pending).resolves.toBeNull();
-    } finally {
-      write.mockRestore();
-    }
-    expect(written.join("\n")).toContain("question resolved");
-    expect(written.join("\n")).not.toContain("run ended");
-  });
+        );
+        if (reason === "run ended") controller.abort();
+        else controller.abort({ kind: "interaction_resolved", event: "interaction.answered" });
+        await expect(pending).resolves.toBeNull();
+        expect(closed).toHaveBeenCalledTimes(1);
+        const output = write.mock.calls.map(([chunk]) => String(chunk)).join("");
+        expect(output).toContain(`(${reason} — answer prompt closed)`);
+        expect(output).not.toContain(reason === "run ended" ? "question resolved" : "run ended");
+      } finally {
+        write.mockRestore();
+      }
+    },
+  );
 
   it("tells an async question's TTY that the agent keeps working and that silence sends nothing", async () => {
     const written: string[] = [];
@@ -829,21 +830,6 @@ describe("live formatter typed-final dedup", () => {
     },
   });
 
-  it("prints the codex answer once when the typed final repeats the narration", () => {
-    const format = createRunEventLineFormatter();
-    expect(format(message("a01", "The bug is in the retry loop."))).toBe(
-      "[a01/codex] The bug is in the retry loop.",
-    );
-    expect(
-      format(
-        message("a01", "The bug is in the retry loop.", {
-          final: true,
-          final_source: "codex_last_agent_message",
-        }),
-      ),
-    ).toBeNull();
-  });
-
   it("prints a final that carries text the narration never showed", () => {
     const format = createRunEventLineFormatter();
     format(message("a01", "Looking at the retry loop…"));
@@ -859,7 +845,7 @@ describe("live formatter typed-final dedup", () => {
 
   it("keeps a genuine repeat when neither copy is typed final", () => {
     const format = createRunEventLineFormatter();
-    format(message("a01", "Retrying."));
+    expect(format(message("a01", "Retrying."))).toBe("[a01/codex] Retrying.");
     expect(format(message("a01", "Retrying."))).toBe("[a01/codex] Retrying.");
   });
 
@@ -871,13 +857,6 @@ describe("live formatter typed-final dedup", () => {
     );
   });
 
-  it("leaves non-message events untouched", () => {
-    const format = createRunEventLineFormatter();
-    expect(format({ type: "run.completed", payload: { lifecycle: "succeeded" } })).toBe(
-      "run completed: succeeded",
-    );
-  });
-
   it("dedups on the rendered line: texts diverging past the 160-char cut never double-print", () => {
     // sol review of 00448bd8 (major): the printer truncates to 160 chars, so a
     // final whose full text differs only past the cut would render a line
@@ -886,6 +865,11 @@ describe("live formatter typed-final dedup", () => {
     const first = format(message("a01", `${"A".repeat(200)}x`));
     expect(first).not.toBeNull();
     expect(format(message("a01", `${"A".repeat(200)}y`, { final: true }))).toBeNull();
+    const large = "B".repeat(1_000_000);
+    const line = format(message("a01", large));
+    expect(line).not.toBeNull();
+    expect(line!.length).toBeLessThan(200);
+    expect(format(message("a01", large, { final: true }))).toBeNull();
   });
 
   it("dedups a whitespace-only final against its whitespace-only narration", () => {
@@ -895,84 +879,6 @@ describe("live formatter typed-final dedup", () => {
     const first = format(message("a01", "   "));
     expect(first).not.toBeNull();
     expect(format(message("a01", "   ", { final: true }))).toBeNull();
-  });
-
-  it("keeps per-lane state bounded to one rendered line, not full message bodies", () => {
-    // sol review of 00448bd8 (minor): the dedup key is the rendered line
-    // (≤160-char title cut), so a multi-megabyte narration body is never
-    // retained — pinned here via the truncation marker in the stored line.
-    const format = createRunEventLineFormatter();
-    const line = format(message("a01", "B".repeat(1_000_000)));
-    expect(line).not.toBeNull();
-    expect(line!.length).toBeLessThan(200);
-    expect(format(message("a01", "B".repeat(1_000_000), { final: true }))).toBeNull();
-  });
-});
-
-describe("claudexor follow text mode", () => {
-  let dir: string;
-  let prevConfigDir: string | undefined;
-
-  beforeEach(() => {
-    dir = mkdtempSync(join(realpathSync(tmpdir()), "claudexor-follow-text-"));
-    prevConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = dir;
-  });
-  afterEach(() => {
-    if (prevConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-    else process.env.CLAUDEXOR_CONFIG_DIR = prevConfigDir;
-    rmSync(dir, { recursive: true, force: true });
-  }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
-
-  it("prints the doubled codex answer once on the live stream", async () => {
-    const answer = "The bug is in the retry loop.";
-    const { server, port } = await sseServer((_last, res) => {
-      res.write(
-        frame(1, "harness.event", {
-          type: "message",
-          harness_id: "codex",
-          attempt_id: "a01",
-          text: answer,
-          title: answer,
-        }),
-      );
-      res.write(
-        frame(2, "harness.event", {
-          type: "message",
-          harness_id: "codex",
-          attempt_id: "a01",
-          text: answer,
-          title: answer,
-          final: true,
-          final_source: "codex_last_agent_message",
-        }),
-      );
-      res.write(frame(3, "run.completed", { lifecycle: "succeeded" }));
-      res.write("event: end\ndata: {}\n\n");
-      res.end();
-    });
-    const daemonDir = join(dir, "daemon");
-    mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
-    writeFileSync(
-      join(daemonDir, "control-api.json"),
-      JSON.stringify({ host: "127.0.0.1", port }),
-      {
-        mode: 0o600,
-      },
-    );
-    writeFileSync(join(daemonDir, "token"), "tkn-follow", { mode: 0o600 });
-    const written: string[] = [];
-    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
-      written.push(String(chunk));
-      return true;
-    });
-    try {
-      expect(await followRun("run-f", false)).toBe(0);
-    } finally {
-      spy.mockRestore();
-      server.close();
-    }
-    expect(written.filter((line) => line.includes(answer))).toHaveLength(1);
   });
 });
 
@@ -1030,38 +936,51 @@ function jsonServer(
   });
 }
 
+function captureStderr(): { chunks: string[]; restore: () => void } {
+  const chunks: string[] = [];
+  const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown): boolean => {
+    chunks.push(String(chunk));
+    return true;
+  });
+  return { chunks, restore: () => spy.mockRestore() };
+}
+
 describe("handshake engine identity (v3.0.3 S4c)", () => {
   afterEach(() => recordEngineSkew(null));
 
   it("discloses a daemon/CLI version skew on stderr once per handshake AND records the skew", async () => {
+    let sha = "x";
     const { server, port, requests } = await jsonServer(() => ({
       status: 200,
-      body: handshakeBody("9.9.9", "x"),
+      body: handshakeBody("9.9.9", sha),
     }));
-    const chunks: string[] = [];
-    const origWrite = process.stderr.write.bind(process.stderr);
-    (process.stderr as unknown as { write: (c: unknown) => boolean }).write = (c: unknown) => {
-      chunks.push(String(c));
-      return true;
-    };
+    const stderr = captureStderr();
     try {
-      await handshakeControlApi({ baseUrl: `http://127.0.0.1:${port}`, token: "t" });
-      await handshakeControlApi({ baseUrl: `http://127.0.0.1:${port}`, token: "t" });
+      for (sha of ["x", "not-a-sha"]) {
+        stderr.chunks.length = 0;
+        const identity = await handshakeControlApi({
+          baseUrl: `http://127.0.0.1:${port}`,
+          token: "t",
+        });
+        expect(identity).toEqual({
+          engineVersion: "9.9.9",
+          engineBuildSha: null,
+          servingMode: "normal",
+        });
+        expect(stderr.chunks.join("")).toBe(
+          `claudexor: daemon is engine 9.9.9 but this CLI is ${CLAUDEXOR_VERSION}; ${ENGINE_STOP_REMEDY}\n`,
+        );
+        expect(stderr.chunks.join("")).toContain("claudexor daemon stop");
+        expect(observedEngineSkew()).toStrictEqual({
+          daemonVersion: "9.9.9",
+          cliVersion: CLAUDEXOR_VERSION,
+        });
+      }
     } finally {
-      (process.stderr as unknown as { write: unknown }).write = origWrite;
+      stderr.restore();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    expect(requests.filter((u) => u === "/v2/handshake")).toHaveLength(2);
-    const warned = chunks.join("");
-    expect(warned).toContain("daemon is engine 9.9.9");
-    expect(warned).toContain("claudexor daemon stop");
-    expect(warned.match(/daemon is engine 9\.9\.9/g)).toHaveLength(2);
-    // The observed skew is recorded for the typed failure envelope (#93); the
-    // malformed "x" sha never rides along (echo hygiene).
-    expect(observedEngineSkew()).toEqual({
-      daemonVersion: "9.9.9",
-      cliVersion: CLAUDEXOR_VERSION,
-    });
+    expect(requests).toEqual(["/v2/handshake", "/v2/handshake"]);
   });
 
   it("overwrites a prior skew record on every successful handshake (clears when matching)", async () => {
@@ -1070,6 +989,7 @@ describe("handshake engine identity (v3.0.3 S4c)", () => {
       body: handshakeBody(CLAUDEXOR_VERSION),
     }));
     recordEngineSkew({ daemonVersion: "9.9.9", cliVersion: CLAUDEXOR_VERSION });
+    const stderr = captureStderr();
     try {
       const identity = await handshakeControlApi({
         baseUrl: `http://127.0.0.1:${port}`,
@@ -1080,7 +1000,9 @@ describe("handshake engine identity (v3.0.3 S4c)", () => {
         engineBuildSha: "unknown",
         servingMode: "normal",
       });
+      expect(stderr.chunks.join("")).toBe("");
     } finally {
+      stderr.restore();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
     // A long-lived MCP/ACP process that reconnects to a FIXED daemon must not
@@ -1106,68 +1028,9 @@ function projectCliError(e: CliError): Record<string, unknown> {
 describe("typed handshake refusal (#93)", () => {
   afterEach(() => recordEngineSkew(null));
 
-  it("preserves the server's typed 426 problem and appends the stop remedy", async () => {
-    const { server, port } = await jsonServer(() => ({
-      status: 426,
-      body: JSON.stringify({
-        code: "incompatible_protocol_major",
-        message: "control protocol major 3 is incompatible; server requires 4",
-        retryable: false,
-        fieldErrors: {},
-        requiredActions: ["use control protocol major 4"],
-        evidenceRefs: [],
-      }),
-    }));
-    // A stale same-major record from an earlier daemon must NOT annotate the
-    // refusal of a daemon this handshake can no longer identify.
-    recordEngineSkew({ daemonVersion: "3.2.1", cliVersion: CLAUDEXOR_VERSION });
-    const stderrChunks: string[] = [];
-    const stderrSpy = vi
-      .spyOn(process.stderr, "write")
-      .mockImplementation((chunk: unknown): boolean => {
-        stderrChunks.push(String(chunk));
-        return true;
-      });
-    try {
-      const err = await handshakeControlApi({
-        baseUrl: `http://127.0.0.1:${port}`,
-        token: "t",
-      }).then(
-        () => null,
-        (thrown: unknown) => thrown,
-      );
-      expect(err).toBeInstanceOf(CliError);
-      const problem = err as CliError;
-      // The WIRE code rides intact — no parallel CLI-minted code.
-      expect(problem.code).toBe("incompatible_protocol_major");
-      expect(problem.message).toBe("control protocol major 3 is incompatible; server requires 4");
-      expect(problem.category).toBe("operational");
-      expect(problem.retryable).toBe(false);
-      expect(problem.requiredActions).toEqual(["use control protocol major 4", ENGINE_STOP_REMEDY]);
-      expect(problem.context?.["engineSkew"]).toBeUndefined();
-      expect(observedEngineSkew()).toBeNull();
-      // R1 C-C1: the typed problem's own message wins in the human projector,
-      // so the remedy must ALSO reach human stderr as one bounded advisory
-      // line (same voice as the same-major skew advisory).
-      const advisory = stderrChunks.join("");
-      expect(advisory).toContain("refused the control API handshake (HTTP 426)");
-      expect(advisory).toContain(ENGINE_STOP_REMEDY);
-      expect(advisory).not.toContain("server requires 4"); // bounded: no server text
-    } finally {
-      stderrSpy.mockRestore();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-
   it.each(["daemon_stopping", "route_quarantined"])(
     "passes a typed %s problem through UNCHANGED — no advisory, no appended remedy (R2)",
     async (code) => {
-      // Only an ACTUAL protocol mismatch earns the mismatch treatment. A typed
-      // non-mismatch refusal (a healthy MATCHING daemon answering the handshake
-      // with daemon_stopping mid-shutdown, or any other typed problem) must be
-      // byte-identical to the plain controlProblemError projection of the same
-      // wire body: its own actions already say what to do, and the mismatch
-      // remedy would be a false diagnosis.
       const wireBody = {
         code,
         message: "the daemon declined this handshake for its own typed reason",
@@ -1196,13 +1059,16 @@ describe("typed handshake refusal (#93)", () => {
           (thrown: unknown) => thrown,
         );
         expect(err).toBeInstanceOf(CliError);
-        const expected = controlProblemError(
-          503,
-          wireBody,
-          "the daemon refused the control API handshake (HTTP 503)",
-        );
-        expect(projectCliError(err as CliError)).toEqual(projectCliError(expected));
-        expect((err as CliError).requiredActions).toEqual(["reconnect"]);
+        expect(projectCliError(err as CliError)).toStrictEqual({
+          category: "operational",
+          message: wireBody.message,
+          code,
+          retryable: true,
+          fieldErrors: undefined,
+          requiredActions: ["reconnect"],
+          details: undefined,
+          context: undefined,
+        });
         expect(stderrChunks.join("")).toBe("");
       } finally {
         stderrSpy.mockRestore();
@@ -1272,69 +1138,69 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
     writeFileSync(join(daemonDir, "token"), "tkn-r1", { mode: 0o600 });
   }
 
-  function captureStderr(): { chunks: string[]; restore: () => void } {
-    const chunks: string[] = [];
-    const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown): boolean => {
-      chunks.push(String(chunk));
-      return true;
-    });
-    return { chunks, restore: () => spy.mockRestore() };
-  }
-
-  it("rethrows the typed 426 and `follow --json` renders the canonical envelope", async () => {
-    const { server, port } = await jsonServer(() => ({
-      status: 426,
-      body: JSON.stringify({
-        code: "incompatible_protocol_major",
-        message: "control protocol major 3 is incompatible; server requires 4",
-        retryable: false,
-        fieldErrors: {},
-        requiredActions: ["use control protocol major 4"],
-        evidenceRefs: [],
-      }),
-    }));
-    writePointer(JSON.stringify({ host: "127.0.0.1", port }));
-    const stderr = captureStderr();
-    try {
-      const err: unknown = await followRun("run-r1", true).then(
-        () => null,
-        (thrown: unknown) => thrown,
-      );
-      // The typed CliError reaches the top-level projector intact — never the
-      // pre-fix `claudexor follow: <message>` flatten (return 1).
-      expect(err).toBeInstanceOf(CliError);
-      // Exactly what `claudexor follow --json` prints: renderCliFailure is the
-      // one projector the top-level catch feeds every thrown CliError into.
-      const stdoutChunks: string[] = [];
-      const stdoutSpy = vi
-        .spyOn(process.stdout, "write")
-        .mockImplementation((chunk: unknown): boolean => {
-          stdoutChunks.push(String(chunk));
-          return true;
-        });
-      let exitCode: number;
+  it.each([true, false])(
+    "follow --json preserves a typed 426 (server action: %s)",
+    async (action) => {
+      const actions = action ? ["use control protocol major 4"] : [];
+      const { server, port } = await jsonServer(() => ({
+        status: 426,
+        body: JSON.stringify({
+          code: "incompatible_protocol_major",
+          message: "control protocol major 3 is incompatible; server requires 4",
+          retryable: false,
+          fieldErrors: {},
+          requiredActions: actions,
+          evidenceRefs: [],
+        }),
+      }));
+      writePointer(JSON.stringify({ host: "127.0.0.1", port }));
+      recordEngineSkew({ daemonVersion: "3.2.1", cliVersion: CLAUDEXOR_VERSION });
+      const stderr = captureStderr();
+      const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
       try {
-        exitCode = renderCliFailure(true, err);
+        const err: unknown = await followRun("run-r1", true).then(
+          () => null,
+          (thrown: unknown) => thrown,
+        );
+        // The typed CliError reaches the top-level projector intact — never the
+        // pre-fix `claudexor follow: <message>` flatten (return 1).
+        expect(err).toBeInstanceOf(CliError);
+        const problem = err as CliError;
+        expect(problem.category).toBe("operational");
+        expect(problem.code).toBe("incompatible_protocol_major");
+        expect(problem.message).toBe("control protocol major 3 is incompatible; server requires 4");
+        expect(problem.retryable).toBe(false);
+        expect(problem.requiredActions).toEqual([...actions, ENGINE_STOP_REMEDY]);
+        expect(problem.context).toBeUndefined();
+        expect(observedEngineSkew()).toBeNull();
+        expect(stderr.chunks.join("")).toBe(
+          `claudexor: the daemon refused the control API handshake (HTTP 426); ${ENGINE_STOP_REMEDY}\n`,
+        );
+        // Exactly what `claudexor follow --json` prints: renderCliFailure is the
+        // one projector the top-level catch feeds every thrown CliError into.
+        expect(renderCliFailure(true, err)).toBe(1);
+        const output = Buffer.concat(
+          stdout.mock.calls.map(([chunk]) =>
+            typeof chunk === "string" ? Buffer.from(chunk) : chunk,
+          ),
+        );
+        const envelope = JSON.parse(output.toString("utf8")) as Record<string, unknown>;
+        expect(envelope["exitCode"]).toBe(1);
+        expect(envelope).not.toHaveProperty("context");
+        expect(envelope["ok"]).toBe(false);
+        expect(envelope["code"]).toBe("incompatible_protocol_major");
+        expect(envelope["message"]).toBe(
+          "control protocol major 3 is incompatible; server requires 4",
+        );
+        expect(envelope["retryable"]).toBe(false);
+        expect(envelope["requiredActions"]).toEqual([...actions, ENGINE_STOP_REMEDY]);
       } finally {
-        stdoutSpy.mockRestore();
+        stdout.mockRestore();
+        stderr.restore();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
-      expect(exitCode).toBe(1);
-      const envelope = JSON.parse(stdoutChunks.join("")) as Record<string, unknown>;
-      expect(envelope["ok"]).toBe(false);
-      expect(envelope["code"]).toBe("incompatible_protocol_major");
-      expect(envelope["message"]).toBe(
-        "control protocol major 3 is incompatible; server requires 4",
-      );
-      expect(envelope["retryable"]).toBe(false);
-      expect(envelope["requiredActions"]).toEqual([
-        "use control protocol major 4",
-        ENGINE_STOP_REMEDY,
-      ]);
-    } finally {
-      stderr.restore();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
+    },
+  );
 
   it("human path: the stop-remedy advisory reaches stderr before the rethrow", async () => {
     const { server, port } = await jsonServer(() => ({

@@ -242,24 +242,30 @@ describe("quiet run event stream", () => {
     expect(f.counts.statuses).toBe(0);
   });
 
-  it("falls back to the addressed status when the observation cannot answer", async () => {
-    const f = fixture();
-    f.ctx.opts.runObservations = async (ids) =>
-      ids.map(
-        () =>
-          ({
-            status: null,
-            pending: null,
-            token: null,
-            problem: "not_found",
-          }) as RunWaitManySummary,
-      );
-    f.writer().emit("run.created");
-    f.setLifecycle("succeeded");
-    await f.open();
-    expect(f.counts.statuses).toBe(1);
-    expect(f.res.ended).toBe(true);
-  });
+  it.each(["succeeded", "running"])(
+    "falls back to the addressed status when the observation cannot answer (%s at open)",
+    async (initial) => {
+      const f = fixture();
+      f.ctx.opts.runObservations = async (ids) =>
+        ids.map(
+          () =>
+            ({
+              status: null,
+              pending: null,
+              token: null,
+              problem: "not_found",
+            }) as RunWaitManySummary,
+        );
+      f.writer().emit("run.created");
+      f.setLifecycle(initial);
+      const status = vi
+        .spyOn(f.ctx.opts.daemon, "status")
+        .mockResolvedValue({ ...f.record, state: "succeeded" });
+      await f.open();
+      expect(status.mock.calls).toEqual([["job-x"]]);
+      expect(f.res.ended).toBe(true);
+    },
+  );
 
   it("binds a queued job's run directory after a notice instead of polling its status", async () => {
     const tick = manualPollTimer();

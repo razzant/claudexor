@@ -3,9 +3,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { RunEvent } from "@claudexor/schema";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { JOURNALED_RUN_EVENT_TYPES, journaledRunEventCopy } from "../journaled-run-events.js";
+import { JOURNALED_RUN_EVENT_TYPES } from "../journaled-run-events.js";
 import type { EventLedger } from "../store-contracts.js";
-import { BlobFiles, INLINE_BODY_MAX_BYTES } from "./blob-files.js";
+import { SqlRunEventStore } from "./run-events.js";
+import { BlobFiles } from "./blob-files.js";
 import { decodeJournalCursor, encodeJournalCursor, readJournalEvents } from "./cursors.js";
 import { appendPreparedEventInTx, deleteEventsInTx, SqlEventLedger } from "./event-store.js";
 import { bindIdempotencyInTx, lookupIdempotency } from "./idempotency.js";
@@ -76,7 +77,8 @@ describe("SQL EventLedger body and fold contract", () => {
   });
   it("stores exactly 64 KiB inline and a larger UTF-8 payload once, with hydrated reducer and SSE reads", async () => {
     const { store, blobs, ledger, partition } = await fixture();
-    const inline = "x".repeat(INLINE_BODY_MAX_BYTES - 2); // JSON quotes occupy two bytes.
+    const limit = 64 * 1024;
+    const inline = "x".repeat(limit - 2); // JSON quotes occupy two bytes.
     const large = { text: "🍐".repeat(20_000), untouched: { nested: [1, false, null] } };
     const first = ledger.append("small", inline);
     const prepare = vi.spyOn(blobs, "prepareBody");
@@ -91,7 +93,7 @@ describe("SQL EventLedger body and fold contract", () => {
     const rows = store
       .prepare("SELECT seq, payload, payload_sha FROM event ORDER BY seq")
       .all() as Array<{ seq: number; payload: Uint8Array; payload_sha: string | null }>;
-    expect(Buffer.from(rows[0]!.payload).byteLength).toBe(INLINE_BODY_MAX_BYTES);
+    expect(Buffer.from(rows[0]!.payload).byteLength).toBe(limit);
     expect(rows[0]!.payload_sha).toBeNull();
     expect(Buffer.from(rows[1]!.payload).toString()).toBe("null");
     expect(rows[1]!.payload_sha).toBe(body.body!.sha256);
@@ -204,8 +206,9 @@ describe("SQL EventLedger body and fold contract", () => {
 
   it("stores every journaled run-event type with the existing producer's redaction", async () => {
     const { ledger } = await fixture();
-    const expected = [...JOURNALED_RUN_EVENT_TYPES].map((type, index) => {
-      const source = RunEvent.parse({
+    const events = new SqlRunEventStore(ledger);
+    const originals = [...JOURNALED_RUN_EVENT_TYPES].map((type, index) =>
+      RunEvent.parse({
         seq: 1,
         ts: TIME,
         run_id: `run-${index}`,
@@ -217,33 +220,49 @@ describe("SQL EventLedger body and fold contract", () => {
             : type.startsWith("message.")
               ? { text: "private steering", text_sha256: "digest", text_bytes: 16 }
               : { evidence: type },
-      });
-      return journaledRunEventCopy(source);
-    });
-    for (const event of expected) ledger.append("run.event", event);
-    const actual = ledger.records<RunEvent>(0, ["run.event"]).map((record) => record.payload);
-    expect(actual).toEqual(expected);
-    expect(actual).toHaveLength(JOURNALED_RUN_EVENT_TYPES.size);
-    expect(actual.find((event) => event.type === "run.created")?.payload).toMatchObject({
-      prompt_bytes: 14,
-    });
-    expect(JSON.stringify(actual)).not.toContain("private prompt");
-    expect(JSON.stringify(actual)).not.toContain("private steering");
-    // A terminal folds only its own live group, preserving every other run.
-    ledger.append(
-      "run.event",
-      RunEvent.parse({
-        seq: 2,
-        ts: TIME,
-        run_id: "run-0",
-        task_id: "task",
-        type: "run.completed",
-        payload: {},
       }),
     );
-    expect(ledger.records<RunEvent>(0, ["run.event"]).map((record) => record.payload)).toHaveLength(
-      JOURNALED_RUN_EVENT_TYPES.size,
-    );
+    for (const event of originals) {
+      // Terminals enter SQL separately, through the command transaction.
+      if (["run.completed", "run.failed", "run.blocked"].includes(event.type))
+        ledger.append("run.event", event);
+      else events.record(event);
+    }
+    const read = () => ledger.records<RunEvent>(0, ["run.event"]).map((record) => record.payload);
+    const expected = originals.map((event) => {
+      if (event.type === "run.created")
+        return {
+          ...event,
+          payload: {
+            mode: "agent",
+            prompt_bytes: 14,
+            prompt_sha256: "6fe06b970bb77bb96bee521acbebf7e932c2bbc684494ad299a7e1851347fc8e",
+          },
+        };
+      if (event.type.startsWith("message."))
+        return { ...event, payload: { text_sha256: "digest", text_bytes: 16 } };
+      return event;
+    });
+    const actual = read();
+    expect(actual).toEqual(expected);
+    expect(JSON.stringify(actual)).not.toContain("private prompt");
+    expect(JSON.stringify(actual)).not.toContain("private steering");
+
+    const created = originals.find((event) => event.type === "run.created")!;
+    const progress = RunEvent.parse({
+      ...created,
+      seq: 2,
+      type: "output.ready",
+      payload: { part: 1 },
+    });
+    events.record(progress);
+    expect(read()).toEqual([...expected, progress]);
+    const terminal = RunEvent.parse({ ...created, seq: 3, type: "run.completed", payload: {} });
+    ledger.append("run.event", terminal);
+    expect(read()).toEqual([
+      ...expected.filter((event) => event.run_id !== created.run_id),
+      terminal,
+    ]);
   });
 
   it("hydrates only requested types and pid, preserving sparse sequence order and atomic batches", async () => {

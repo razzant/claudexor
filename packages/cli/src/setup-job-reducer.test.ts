@@ -38,19 +38,6 @@ function queued(): ControlSetupJob {
 }
 
 describe("setup lifecycle reducer", () => {
-  it("accepts a valid queued -> failed launch lifecycle", () => {
-    const start = queued();
-    expect(
-      reduceSetupJob(start, {
-        ...start,
-        state: "failed",
-        phase: "completed",
-        outcome: { reason: "launch_failed" },
-        finishedAt: "2026-01-01T00:00:02.000Z",
-      }).state,
-    ).toBe("failed");
-  });
-
   it("rejects terminal laundering and immutable identity changes", () => {
     const start = queued();
     const failed = reduceSetupJob(start, {
@@ -60,6 +47,7 @@ describe("setup lifecycle reducer", () => {
       outcome: { reason: "launch_failed" },
       finishedAt: "2026-01-01T00:00:02.000Z",
     });
+    expect(failed.state).toBe("failed");
     expect(() =>
       reduceSetupJob(failed, {
         ...failed,
@@ -86,17 +74,15 @@ describe("setup lifecycle reducer", () => {
 
   it("requires complete terminal evidence and chronological timestamps", () => {
     const start = queued();
-    expect(() => reduceSetupJob(start, { ...start, state: "failed", phase: "completed" })).toThrow(
-      /outcome/,
-    );
+    const terminal = { ...start, state: "failed", phase: "completed" } as const;
+    expect(() => reduceSetupJob(start, terminal)).toThrow(/outcome/);
     expect(() =>
-      reduceSetupJob(start, {
-        ...start,
-        state: "failed",
-        phase: "completed",
-        outcome: { reason: "launch_failed" },
-        finishedAt: "2025-12-31T23:59:59.000Z",
-      }),
+      reduceSetupJob(start, { ...terminal, finishedAt: "2026-01-01T00:00:02.000Z" }),
+    ).toThrow(/outcome/);
+    const outcome = { reason: "launch_failed" } as const;
+    expect(() => reduceSetupJob(start, { ...terminal, outcome })).toThrow(/finishedAt/);
+    expect(() =>
+      reduceSetupJob(start, { ...terminal, outcome, finishedAt: "2025-12-31T23:59:59.000Z" }),
     ).toThrow(/finishedAt/);
   });
 });

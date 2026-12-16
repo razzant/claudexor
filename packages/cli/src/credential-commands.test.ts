@@ -13,6 +13,19 @@ import {
 } from "./credential-commands.js";
 import { removeProfileFromRegistry } from "./profile-registration.js";
 
+const captureStreams = () => {
+  const output = { stdout: "", stderr: "" };
+  vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+    output.stdout += String(chunk);
+    return true;
+  }) as never);
+  vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+    output.stderr += String(chunk);
+    return true;
+  }) as never);
+  return output;
+};
+
 // `profiles add` is the ONLY subcommand that does not talk to the daemon —
 // it writes the durable registry through the locked global-config owner. The
 // test drives it against a scoped CLAUDEXOR_CONFIG_DIR (the hermetic root).
@@ -68,9 +81,15 @@ describe("claudexor profiles add (INV-135)", () => {
   });
 
   it("refuses a harness without config-dir profiles and a malformed id", async () => {
+    const output = captureStreams();
     expect(await profilesCommand(parseArgs(["profiles", "add", "opencode", "x"]), true)).not.toBe(
       0,
     );
+    expect(JSON.parse(output.stdout)).toMatchObject({
+      ok: false,
+      code: "invalid_argument",
+      message: expect.stringContaining("register claude, codex, cursor, agy, grok profiles here"),
+    });
     expect(
       await profilesCommand(parseArgs(["profiles", "add", "claude", "Bad Id"]), true),
     ).not.toBe(0);
@@ -140,19 +159,6 @@ describe("claudexor profiles verb flags and the rollback operand (#570)", () => 
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
-
-  const captureStreams = () => {
-    const output = { stdout: "", stderr: "" };
-    vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
-      output.stdout += String(chunk);
-      return true;
-    }) as never);
-    vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
-      output.stderr += String(chunk);
-      return true;
-    }) as never);
-    return output;
-  };
 
   it.each<[string, string[], object]>([
     ["one harness", ["codex"], { harnessId: "codex" }],
@@ -373,11 +379,7 @@ describe("claudexor profiles login machine output", () => {
   it.each(["cursor", "claude", "agy"])(
     "preserves %s --json refusal without creating or attaching a login job",
     async (harness) => {
-      let stdout = "";
-      const write = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
-        stdout += String(chunk);
-        return true;
-      }) as never);
+      const output = captureStreams();
       const ensureDaemon = vi.fn();
       const attach = vi.fn();
       const spawnSync = vi.fn();
@@ -399,26 +401,17 @@ describe("claudexor profiles login machine output", () => {
       expect(ensureDaemon).not.toHaveBeenCalled();
       expect(attach).not.toHaveBeenCalled();
       expect(spawnSync).not.toHaveBeenCalled();
-      expect(write).toHaveBeenCalledOnce();
-      expect(JSON.parse(stdout)).toMatchObject({ ok: false, exitCode: 2 });
-      expect(JSON.parse(stdout).message).toContain("does not support --json");
-      expect(JSON.parse(stdout)).not.toHaveProperty("job");
+      const refusal = JSON.parse(output.stdout);
+      expect(refusal).toMatchObject({ ok: false, exitCode: 2 });
+      expect(refusal.message).toContain("does not support --json");
+      expect(refusal).not.toHaveProperty("job");
     },
   );
 
   it.each([true, false])(
     "returns the typed ambiguous policy before output/spawn (json=%s)",
     async (json) => {
-      let stdout = "";
-      let stderr = "";
-      vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
-        stdout += String(chunk);
-        return true;
-      }) as never);
-      vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
-        stderr += String(chunk);
-        return true;
-      }) as never);
+      const output = captureStreams();
       const ensureDaemon = vi.fn();
       const listing = {
         profiles: [row("agy", "one"), row("agy", "two")],
@@ -435,8 +428,8 @@ describe("claudexor profiles login machine output", () => {
       // Refused before any daemon job, attachment or vendor process.
       expect(ensureDaemon).not.toHaveBeenCalled();
       if (json) {
-        expect(stderr).toBe("");
-        expect(JSON.parse(stdout)).toMatchObject({
+        expect(output.stderr).toBe("");
+        expect(JSON.parse(output.stdout)).toMatchObject({
           ok: false,
           code: "credential_profile_ambiguous",
           requiredActions: ["disable_extra_profiles"],
@@ -448,8 +441,8 @@ describe("claudexor profiles login machine output", () => {
           },
         });
       } else {
-        expect(stdout).toBe("");
-        expect(stderr).toContain("disable extra profiles before continuing");
+        expect(output.stdout).toBe("");
+        expect(output.stderr).toContain("disable extra profiles before continuing");
       }
     },
   );
@@ -459,16 +452,23 @@ describe("claudexor profiles login machine output", () => {
     order: string[],
     options: {
       receipt: boolean;
-      interruptDuringAttach?: boolean;
+      interruptDuringAttach?: Promise<void>;
       harness?: "cursor" | "grok" | "agy";
     },
   ) => {
     let interrupt: (() => void) | null = null;
     return {
       daemonGet: async () => {
+        const current = row(options.harness ?? "cursor", "work");
+        if (order.length > 0)
+          Object.assign(current.status, {
+            availability: "available",
+            verification: "passed",
+            detail: "new login verified",
+          });
         order.push("get");
         return {
-          profiles: [row(options.harness ?? "cursor", "work")],
+          profiles: [current],
           harnessAccounts: [],
           accountPools: [],
         };
@@ -477,7 +477,10 @@ describe("claudexor profiles login machine output", () => {
       attach: async (_addr: unknown, jobId: string) => {
         order.push(`attach ${jobId}`);
         // The terminal's Ctrl-C reaches this client (and the attached runner).
-        if (options.interruptDuringAttach) interrupt?.();
+        if (options.interruptDuringAttach) {
+          interrupt?.();
+          await options.interruptDuringAttach;
+        }
         return 0;
       },
       receiptExists: () => options.receipt,
@@ -495,7 +498,7 @@ describe("claudexor profiles login machine output", () => {
   it.each(["grok", "agy"] as const)(
     "%s profile login uses managed completion and re-reads fresh account status",
     async (harness) => {
-      vi.spyOn(console, "log").mockImplementation(() => {});
+      const output = captureStreams();
       const order: string[] = [];
       await withScriptedSetupDaemon(
         { harness, afterCreate: ["running", "succeeded"] },
@@ -520,6 +523,7 @@ describe("claudexor profiles login machine output", () => {
             },
           ]);
           expect(order).toEqual(["get", "attach setup-scripted-1", "unsubscribe", "get"]);
+          expect(output.stdout).toContain(`${harness}/work: available — new login verified`);
         },
       );
     },
@@ -560,19 +564,32 @@ describe("claudexor profiles login machine output", () => {
     },
   );
 
-  it("turns Ctrl-C into a daemon-side cancel and exits 130 after the job's proven end (#363)", async () => {
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const order: string[] = [];
-    await withScriptedSetupDaemon({ afterCreate: [] }, async (ensureDaemon, calls) => {
-      const code = await profilesCommandWithDeps(
-        parseArgs(["profiles", "login", "cursor", "work"]),
-        false,
-        loginDeps(ensureDaemon, order, { receipt: false, interruptDuringAttach: true }),
-      );
-      expect(code).toBe(130);
-      expect(calls).toEqual(["create", "cancel", "status"]);
-    });
-  });
+  it.each([false, true])(
+    "turns Ctrl-C into cancellation while attached and exits 130 after the job ends (receipt: %s)",
+    async (receipt) => {
+      captureStreams();
+      await withScriptedSetupDaemon({ afterCreate: [] }, async (ensureDaemon, calls) => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const login = profilesCommandWithDeps(
+          parseArgs(["profiles", "login", "cursor", "work"]),
+          false,
+          loginDeps(ensureDaemon, [], { receipt, interruptDuringAttach: gate }),
+        );
+        try {
+          await vi.waitUntil(() => calls.length >= 2, { timeout: 5000 });
+          expect(calls).toEqual(["create", "cancel"]);
+        } finally {
+          release();
+          await login;
+        }
+        expect(await login).toBe(130);
+        expect(calls).toEqual(["create", "cancel", "status"]);
+      });
+    },
+  );
 
   it("cancels a job whose terminal attachment ended without the vendor's receipt (#363)", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -589,12 +606,7 @@ describe("claudexor profiles login machine output", () => {
   });
 
   it("leaves the job to the daemon when this terminal could not attach (#363)", async () => {
-    const stderr: string[] = [];
-    vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
-      stderr.push(String(chunk));
-      return true;
-    }) as never);
-    vi.spyOn(console, "log").mockImplementation(() => {});
+    const output = captureStreams();
     await withScriptedSetupDaemon({ afterCreate: [] }, async (ensureDaemon, calls) => {
       const code = await profilesCommandWithDeps(
         parseArgs(["profiles", "login", "cursor", "work"]),
@@ -610,7 +622,7 @@ describe("claudexor profiles login machine output", () => {
       // Another terminal owns the attachment: no cancel from here.
       expect(calls).toEqual(["create"]);
     });
-    expect(stderr.join("")).toContain("setup job already has a client_pty attachment");
+    expect(output.stderr).toContain("setup job already has a client_pty attachment");
   });
 });
 
@@ -644,11 +656,7 @@ describe("claudexor accounts snapshot (read-only agent doorway)", () => {
   };
 
   it("prints the daemon-owned snapshot in JSON without probing or mutating", async () => {
-    let stdout = "";
-    const write = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
-      stdout += String(chunk);
-      return true;
-    }) as never);
+    const output = captureStreams();
     const evidence = { refusals: [], lastService: [], overloads: [], duplicateIdentities: [] };
     const get = vi.fn(async (path: string) =>
       path ===
@@ -669,11 +677,7 @@ describe("claudexor accounts snapshot (read-only agent doorway)", () => {
       "/credential-profiles?snapshot=true",
       "/accounts/routing-evidence?includeCapabilities=true&includeCredentialUnusable=true&includeObservations=true",
     ]);
-    expect(JSON.parse(stdout)).toMatchObject({
-      quotaEventCursor: "q-1",
-      routingEvidence: evidence,
-    });
-    expect(write).toHaveBeenCalledOnce();
+    expect(JSON.parse(output.stdout)).toMatchObject({ ...snapshot, routingEvidence: evidence });
   });
 
   it("rejects an unknown positional without contacting the daemon", async () => {
@@ -686,11 +690,7 @@ describe("claudexor accounts snapshot (read-only agent doorway)", () => {
   });
 
   it("names only the paused account while preserving a healthy next-up account", async () => {
-    let stdout = "";
-    vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
-      stdout += String(chunk);
-      return true;
-    }) as never);
+    const output = captureStreams();
     const code = await accountsCommandWithDeps(parseArgs(["accounts"]), false, {
       daemonGet: async (path: string) =>
         path ===
@@ -716,10 +716,10 @@ describe("claudexor accounts snapshot (read-only agent doorway)", () => {
             },
     });
     expect(code).toBe(0);
-    expect(stdout).toContain("quota refresh skipped for claude/limited (vendor_native):");
-    expect(stdout).toContain("pool order (default model) claude: work");
-    expect(stdout).not.toContain("quota refresh skipped for claude/work");
-    expect(stdout).not.toContain("routing evidence unavailable");
+    expect(output.stdout).toContain("quota refresh skipped for claude/limited (vendor_native):");
+    expect(output.stdout).toContain("pool order (default model) claude: work");
+    expect(output.stdout).not.toContain("quota refresh skipped for claude/work");
+    expect(output.stdout).not.toContain("routing evidence unavailable");
   });
 
   it("names the typed vendor refusal beside the availability (#793)", async () => {

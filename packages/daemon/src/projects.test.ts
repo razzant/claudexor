@@ -39,20 +39,25 @@ __afterAllReap(async () => {
   sqlStoresClosed = true;
 });
 
-async function fixture() {
+function roots() {
   const base = realpathSync(reapMk(join(tmpdir(), "claudexor-projects-")));
   const journalRoot = join(base, "state");
   const firstRoot = join(base, "first");
   const secondRoot = join(base, "second");
   mkdirSync(firstRoot);
   mkdirSync(secondRoot);
-  const sql = await openSql(journalRoot);
-  return { base, journalRoot, firstRoot, secondRoot, sql, store: sql.graph.projects };
+  return { base, journalRoot, firstRoot, secondRoot };
+}
+
+async function fixture() {
+  const dirs = roots();
+  const sql = await openSql(dirs.journalRoot);
+  return { ...dirs, sql, store: sql.graph.projects };
 }
 
 describe("ProjectStore", () => {
-  it("keeps the frozen registry replay selective over mixed legacy history", async () => {
-    const f = await fixture();
+  it("keeps the frozen registry replay selective over mixed legacy history", () => {
+    const f = roots();
     const journal = new DurableJournal({ rootDir: join(f.base, "legacy"), partition: "global" });
     const store = new FrozenProjectStore(journal);
     const project = store.register({
@@ -74,25 +79,14 @@ describe("ProjectStore", () => {
     journal.close();
   });
 
-  it("starts empty, registers idempotently, and survives restart without v1 import", async () => {
-    const f = await fixture();
-    expect(f.store.list()).toEqual([]);
-    const input = { root: f.firstRoot, idempotencyKey: "register-1", clientId: "test" };
-    const { project } = f.store.register(input);
-    expect(f.store.register(input).project.id).toBe(project.id);
-    expect(() => f.store.register({ ...input, root: f.secondRoot })).toThrow(/different request/);
-    await f.sql.close();
-    const reloaded = (await openSql(f.journalRoot)).graph.projects;
-    expect(reloaded.list()).toEqual([project]);
-    expect(reloaded.register(input).project.id).toBe(project.id);
-  });
-
   it("answers whether a registration created the project; a key replay repeats its first answer across restart", async () => {
     const f = await fixture();
+    expect(f.store.list()).toEqual([]);
     const first = { root: f.firstRoot, idempotencyKey: "created-1", clientId: "test" };
-    expect(f.store.register(first).created).toBe(true);
-    // The same key and request repeats the ORIGINAL answer, not "now it exists".
-    expect(f.store.register(first).created).toBe(true);
+    const { project, created } = f.store.register(first);
+    expect(created).toBe(true);
+    expect(f.store.register(first)).toMatchObject({ project: { id: project.id }, created: true });
+    expect(() => f.store.register({ ...first, root: f.secondRoot })).toThrow(/different request/);
     // A new key for an already-registered root (another spelling) finds it.
     const second = {
       root: `${f.base}/first/..//first`,
@@ -101,14 +95,17 @@ describe("ProjectStore", () => {
     };
     expect(f.store.register(second)).toMatchObject({
       created: false,
-      project: { root: realpathSync(f.firstRoot) },
+      project: { root: realpathSync(f.firstRoot), id: project.id },
     });
     await f.sql.close();
     const reloaded = (await openSql(f.journalRoot)).graph.projects;
-    expect(reloaded.register(first).created).toBe(true);
-    expect(reloaded.register(second).created).toBe(false);
+    expect(reloaded.list()).toEqual([project]);
+    expect(reloaded.register(first)).toMatchObject({ created: true, project: { id: project.id } });
+    expect(reloaded.register(second)).toMatchObject({
+      created: false,
+      project: { id: project.id },
+    });
     // Removal retires the key bindings: the root registers as a new project.
-    const { project } = reloaded.register(first);
     reloaded.unregister(project.id);
     const again = reloaded.register(first);
     expect(again.created).toBe(true);
@@ -207,6 +204,10 @@ describe("ProjectStore", () => {
     const reloaded = (await openSql(f.journalRoot)).graph.projects;
     expect(reloaded.list()).toEqual([]);
     expect(reloaded.unregister("prj-missing")).toBeUndefined();
+    const next = reloaded.register(input);
+    expect(next.created).toBe(true);
+    expect(next.project.id).not.toBe(project.id);
+    expect(reloaded.findByRoot(f.firstRoot)?.id).toBe(next.project.id);
   });
 });
 
@@ -269,7 +270,7 @@ function liveSizedRoots(): string[] {
 
 describe("whole-registry nesting (one pass)", () => {
   it("equals per-project nestingFor on nested, sibling and prefix-but-not-parent roots", async () => {
-    const { sql, store } = await syntheticRegistry([
+    const { sql, store, frozen } = await syntheticRegistry([
       "/w/a/b/c",
       "/w",
       "/w/a",
@@ -287,6 +288,7 @@ describe("whole-registry nesting (one pass)", () => {
     ]);
     const batch = store.listWithNesting();
     expect(batch).toStrictEqual(perProject(store));
+    expect(batch).toStrictEqual(perProject(frozen));
     const nesting = (root: string) => batch.find((project) => project.root === root)?.nesting;
     expect(nesting("/w/ab")?.map((n) => `${n.relation} ${n.root}`)).toEqual([
       "inside /",

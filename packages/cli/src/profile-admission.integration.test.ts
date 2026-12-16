@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { updateGlobalConfig, updateTrustConfig } from "@claudexor/config";
+import type { ModelAdapter } from "@claudexor/core";
 import { ControlProblem, Id } from "@claudexor/schema";
 import { controlProblemError, renderCliFailure } from "./cli-error.js";
 import {
@@ -50,11 +51,8 @@ vi.mock("./registry.js", async (original) => {
   };
 });
 
-afterEachClosed(async () => {
-  const handOverFolders = await closeDaemons();
-  resetRecorder();
-  return handOverFolders;
-}, 60_000);
+beforeEach(resetRecorder);
+afterEachClosed(closeDaemons, 60_000);
 afterAll(() => finishFixture(process.env.CLAUDEXOR_TEST_ADMISSION_OBSERVATIONS), 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
 const codexRows: Row[] = [
@@ -118,8 +116,9 @@ describe("requirements admission through the production Control API, queue and r
     const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     try {
       expect(renderCliFailure(true, cliError)).toBe(1);
-      expect(stdout).toHaveBeenCalledTimes(1);
-      const envelope: unknown = JSON.parse(String(stdout.mock.calls[0]![0]));
+      const envelope: unknown = JSON.parse(
+        stdout.mock.calls.map(([chunk]) => String(chunk)).join(""),
+      );
       expect(envelope).toMatchObject({
         ok: false,
         exitCode: 1,
@@ -721,7 +720,25 @@ describe("requirements admission through the production Control API, queue and r
 
   it("an account the run rejects fails after run preparation with no spawn; Exact Retry replays it unchanged", async () => {
     const accounts = configure(codexRows, ["work", "cl-work"]);
-    const daemon = await openDaemon();
+    const catalog = vi.fn<ModelAdapter["catalog"]>(async () => {
+      throw Object.assign(new Error("login required"), {
+        problem: ControlProblem.parse({
+          code: "auth_required",
+          message: "login required",
+          retryable: false,
+          context: { httpStatus: 401 },
+        }),
+      });
+    });
+    const daemon = await openDaemon({
+      sources: [
+        {
+          adapter: { id: "codex", catalog, invoke: vi.fn() },
+          label: "Codex",
+          credentialHarness: "codex",
+        },
+      ],
+    });
     const repo = await repository(daemon, { git: false, agents: true });
     const image = await upload(daemon, "image");
     const started = await http(daemon, "POST", "/runs", {
@@ -760,6 +777,21 @@ describe("requirements admission through the production Control API, queue and r
     expect(recorder.spawns).toEqual([
       expect.objectContaining({ profile: "spare", codexHome: accounts.home("spare") }),
     ]);
+    // This profile still passes the local login probe. A model-side revocation must
+    // also reach the Agent runner, through the daemon's shared account evidence.
+    await expect(daemon.modelCatalog("codex", "spare")).rejects.toMatchObject({
+      problem: {
+        code: "auth_required",
+        context: { httpStatus: 401, credentialProfileId: "spare" },
+      },
+    });
+    expect(catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["spare"]);
+    const revoked = await http(daemon, "POST", `/runs/${runId}/retry`, {});
+    expect(revoked.status).toBe(200);
+    const rejected = await terminal(daemon, String(revoked.body["runId"]));
+    expect(rejected.state).toBe("failed");
+    expect(rejected.error).toContain("auth_revoked");
+    expect(recorder.spawns).toHaveLength(1);
   }, 240_000);
 
   it("execution resolves map > scalar primary > settings default before model-scoped account evidence", async () => {
@@ -799,6 +831,7 @@ describe("requirements admission through the production Control API, queue and r
     for (const [name, extra] of [
       ["settings_default", {}],
       ["map_over_scalar", { models: { codex: "gpt-5.5" }, model: "gpt-5.4" }],
+      ["allowed_map", { models: { codex: "gpt-5.4" }, model: "gpt-5.5" }],
       ["scalar_primary", { model: "gpt-5.4" }],
     ] as const) {
       const before = recorder.spawns.length;
@@ -817,6 +850,7 @@ describe("requirements admission through the production Control API, queue and r
       // Negative controls: the evidence binds the model execution selects.
       settings_default: { status: 200, code: undefined, state: "failed", spawnedModel: null },
       map_over_scalar: { status: 200, code: undefined, state: "failed", spawnedModel: null },
+      allowed_map: { status: 200, code: undefined, state: "succeeded", spawnedModel: "gpt-5.4" },
       // The scalar names the primary's model, so this account may serve it.
       scalar_primary: { status: 200, code: undefined, state: "succeeded", spawnedModel: "gpt-5.4" },
     });

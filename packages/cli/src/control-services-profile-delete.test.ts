@@ -146,8 +146,7 @@ describe("deleteCredentialProfile (INV-135 delete service)", () => {
     ).rejects.toThrow(/login for this account is in progress/);
     expect(setupListFilters).toEqual([{ harness: "agy" }]);
 
-    // A harness OUTSIDE the setup enum still never resolves the manager: the
-    // fence is derived from the enum's own options, never a hand-copied list.
+    // Cursor also has managed logins, but this profile has no active job.
     setupListFilters.length = 0;
     const { profile } = registerConfigDirProfile({ harnessId: "cursor", profileId: "solo" });
     const locator = profile.isolation_locator as string;
@@ -158,6 +157,34 @@ describe("deleteCredentialProfile (INV-135 delete service)", () => {
     expect(receipt.removed).toBe(true);
     expect(receipt.credentialCleanup).toBe("config_dir_removed");
     expect(existsSync(locator)).toBe(false);
+    expect(setupListFilters).toEqual([{ harness: "cursor" }]);
+    setupListFilters.length = 0;
+
+    // An API-key-only harness has no managed setup jobs to inspect.
+    const { updateGlobalConfig } = await import("@claudexor/config");
+    updateGlobalConfig((cfg) => ({
+      ...cfg,
+      credential_profiles: [
+        ...cfg.credential_profiles,
+        {
+          profile_id: "api",
+          harness_id: "openrouter",
+          display_name: "API",
+          enabled: true,
+          credential_kind: "api_key",
+          isolation_locator: null,
+          secret_ref: "openrouter:api",
+          created_at: null,
+        },
+      ],
+    }));
+    await expect(
+      servicesWithJobs([]).deleteCredentialProfile({ harnessId: "openrouter", profileId: "api" }),
+    ).resolves.toMatchObject({
+      removed: true,
+      credentialCleanup: "secret_deleted",
+    });
+    expect(setupListFilters).toEqual([]);
   });
 
   it("refuses before registry removal when dependent partitions need recovery", async () => {
@@ -325,9 +352,13 @@ describe("deleteCredentialProfile (INV-135 delete service)", () => {
   });
 
   it("unknown ids refuse with a typed 404 before any cleanup", async () => {
+    const remove = vi.fn();
+    const svc = servicesWithJobs([], new Error("must not invalidate thread partitions"), remove);
     await expect(
-      servicesWithJobs([]).deleteCredentialProfile({ harnessId: "claude", profileId: "ghost" }),
+      svc.deleteCredentialProfile({ harnessId: "claude", profileId: "ghost" }),
     ).rejects.toMatchObject({ status: 404 });
+    expect(remove).not.toHaveBeenCalled();
+    expect(noteCredentialChange).not.toHaveBeenCalled();
   });
 
   it("sweeps the deleted profile's DURABLE per-lane read-only homes (INV-034 owner b)", async () => {

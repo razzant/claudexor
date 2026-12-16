@@ -29,6 +29,7 @@ import {
   captureExecutableEvidence,
   commandDigest,
   readRunnerDeviceCode,
+  readRunnerResult,
   sealLoginManifest,
 } from "./setup-login-protocol.js";
 import { projectSetupDeviceCode } from "./setup-client-pty.js";
@@ -227,24 +228,25 @@ describe("external client_pty attach runner", () => {
   );
 });
 
-describe("extractOAuthUrl", () => {
-  it("finds a sign-in URL through ANSI color noise and trims trailing punctuation", () => {
-    const text =
+describe("terminal sign-in URL detection", () => {
+  it.each([
+    [
+      "strips styling and punctuation",
       "\u001b[1mBrowser did not open?\u001b[0m Visit:\n" +
-      "\u001b[4mhttps://claude.ai/oauth/authorize?client=cli&state=abc123\u001b[0m.\n";
-    expect(extractOAuthUrl(text)).toBe("https://claude.ai/oauth/authorize?client=cli&state=abc123");
-  });
-
-  it("ignores URLs with no sign-in signature (a docs banner is not the login link)", () => {
-    expect(extractOAuthUrl("see https://docs.example.com/guide for help")).toBeNull();
-    expect(extractOAuthUrl("no urls at all")).toBeNull();
-  });
-
-  it("returns the FIRST qualifying URL when several are printed", () => {
-    const text =
+        "\u001b[4mhttps://claude.ai/oauth/authorize?client=cli&state=abc123\u001b[0m.\n",
+      "https://claude.ai/oauth/authorize?client=cli&state=abc123",
+    ],
+    ["ignores documentation", "see https://docs.example.com/guide for help", null],
+    ["ignores ordinary text", "no urls at all", null],
+    [
+      "keeps the first qualifying URL",
       "https://docs.example.com/guide then https://cursor.com/loginDeepControl?token=t1 " +
-      "and later https://cursor.com/loginDeepControl?token=t2";
-    expect(extractOAuthUrl(text)).toBe("https://cursor.com/loginDeepControl?token=t1");
+        "and later https://cursor.com/loginDeepControl?token=t2",
+      "https://cursor.com/loginDeepControl?token=t1",
+    ],
+  ] as const)("%s", (_label, text, expected) => {
+    expect(createOAuthUrlDetector().push(Buffer.from(text))).toBe(expected);
+    expect(extractOAuthUrl(text)).toBe(expected);
   });
 
   it("a buffer-end URL is provisional: published, then superseded by the full capture (FF-2)", () => {
@@ -289,7 +291,18 @@ describe("terminal-mode login worker OAuth URL disclosure", () => {
       "",
     ].join("\n");
     const { jobDir, manifestPath, spec } = prepareTerminalLogin(script);
-    expect(await runWorker(manifestPath, join(root, "native-claude"))).toBe(0);
+    let output = "";
+    const terminal = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      output += String(chunk);
+      return true;
+    });
+    try {
+      expect(await runWorker(manifestPath, join(root, "native-claude"))).toBe(0);
+    } finally {
+      terminal.mockRestore();
+    }
+    expect(output).toContain("Opening browser...");
+    expect(output).toContain("https://claude.ai/oauth/authorize?code=true&state=abc123");
 
     // Structured disclosure — the codex device-code sidecar shape, URL-only.
     const sidecar = readRunnerDeviceCode(spec.deviceCodePath as string);
@@ -529,6 +542,7 @@ describe("daemon-hosted no-Terminal login modes (owner directive 2026-08-04)", (
       'echo "Visit https://platform.claude.com/oauth/authorize?state=s1 then paste the code"',
       "IFS= read -r -t 8 line || exit 3",
       'printf "%s" "$line" > "$(dirname "$0")/received.txt"',
+      "IFS= read -r -t 1 duplicate && exit 9",
       "exit 0",
       "",
     ].join("\n");
@@ -567,7 +581,11 @@ describe("daemon-hosted no-Terminal login modes (owner directive 2026-08-04)", (
     // submission still conflicts), and the code itself stops existing on disk.
     const sidecar = readFileSync(join(jobDir, "runner-input.json"), "utf8");
     expect(sidecar).not.toContain("pasted-oauth-code-42");
-    expect(sidecar).toContain("consumed");
+    expect(JSON.parse(sidecar)).toMatchObject({
+      jobId: spec.jobId,
+      executionId: spec.executionId,
+      consumed: true,
+    });
   });
 
   it("an input sidecar bound to a different execution is never delivered", async () => {
@@ -590,9 +608,16 @@ describe("daemon-hosted no-Terminal login modes (owner directive 2026-08-04)", (
       value: "stolen-code",
       submittedAt: new Date().toISOString(),
     });
+    const before = readFileSync(spec.inputPath!, "utf8");
     // The vendor's bounded read must time out (exit 3): a foreign-execution
     // sidecar reads as absent, never as input.
     expect(await runWorker(manifestPath, join(root, "native"))).toBe(1);
+    expect(readRunnerResult(spec.resultPath)).toMatchObject({
+      commandStarted: true,
+      exitCode: 3,
+      signal: null,
+    });
+    expect(readFileSync(spec.inputPath!, "utf8")).toBe(before);
   });
 });
 
@@ -621,11 +646,8 @@ describe("pty-stdin login transport (agy)", () => {
     if (wrapped.status !== "ready") throw new Error("expect transport did not resolve");
     const script = wrapped.command.args[1]!;
     expect(script).toContain("spawn -noecho {/bin/a gy}");
-    // `interact` returns EXPECT's status, not the vendor's, so the script must
-    // wait on the child and exit with what it exited with — otherwise a login
-    // the vendor REJECTED is recorded as a successful one.
-    expect(script).toContain("catch {wait} r");
-    expect(script).toContain("exit [lindex $r 3]");
+    // The expect backend returns its child's status. The next test executes it on macOS.
+    expect(script).toMatch(/catch\s+\{wait\}\s+(\w+)\b.*exit\s+\[lindex\s+\$\1\s+3\]/s);
     // A word Tcl braces cannot carry is REFUSED, never escaped into a
     // different command than the manifest digest sealed.
     expect(
@@ -652,7 +674,7 @@ describe("pty-stdin login transport (agy)", () => {
   it("propagates the vendor's own exit status through the terminal helper", async () => {
     // The defect this closes: every failed agy sign-in was recorded as a
     // success because `interact` reports the wrapper's status.
-    const probe = join(root, "exitprobe.sh");
+    const probe = join(root, "exit probe.sh");
     mkdirSync(root, { recursive: true });
     writeFileSync(probe, "#!/bin/bash\n[ -t 0 ] || exit 3\nexit ${1:-0}\n", { mode: 0o700 });
     const run = async (code: string): Promise<number | null> => {

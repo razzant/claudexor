@@ -30,17 +30,17 @@ async function fixture() {
   const root = fs.mkdtempSync(join(tmpdir(), "empty-runtime-"));
   cleanup.push(root);
   const runtime = join(root, "runtime");
-  for (const name of [
+  const containers = [
     "runs/.retiring",
     "anchors/objects",
     "workspaces/task",
     "patches",
     "lanes/thread",
     "threads",
-  ])
-    fs.mkdirSync(join(runtime, name), { recursive: true });
+  ];
+  for (const name of containers) fs.mkdirSync(join(runtime, name), { recursive: true });
   age(runtime);
-  return { root, runtime, actual };
+  return { root, runtime, actual, containers };
 }
 function age(root: string) {
   for (const entry of fs.readdirSync(root, { withFileTypes: true }))
@@ -60,9 +60,9 @@ async function pass(runtime: string, dry_run = false, refresh?: () => Promise<vo
   );
 }
 it("reaps only old empty engine containers, including patches and lanes; preview keeps them", async () => {
-  const { runtime } = await fixture();
+  const { runtime, containers } = await fixture();
   await pass(runtime, true);
-  expect(fs.existsSync(join(runtime, "lanes/thread"))).toBe(true);
+  for (const name of containers) expect(fs.existsSync(join(runtime, name)), name).toBe(true);
   await pass(runtime);
   expect(fs.existsSync(runtime)).toBe(false);
 });
@@ -237,6 +237,10 @@ it("never follows links or visits tombstones and frozen stores", async () => {
   const outside = join(root, "outside/empty");
   fs.mkdirSync(outside, { recursive: true });
   fs.symlinkSync(join(root, "outside"), join(runtime, "workspaces/linked"), "dir");
+  // At the container level, following the link would remove its old empty child.
+  age(join(root, "outside"));
+  fs.rmSync(join(runtime, "lanes"), { recursive: true });
+  fs.symlinkSync(join(root, "outside"), join(runtime, "lanes"), "dir");
   for (const name of [
     "journal-legacy",
     "journal-archived",
@@ -256,7 +260,9 @@ it("never follows links or visits tombstones and frozen stores", async () => {
     "resource-store/idempotency",
     "runs/expired/keep-empty",
     "workspaces/linked",
+    "lanes",
   ])
     expect(fs.existsSync(join(runtime, name))).toBe(true);
   expect(fs.existsSync(outside)).toBe(true);
+  expect(fs.existsSync(join(runtime, "workspaces/task"))).toBe(false);
 });

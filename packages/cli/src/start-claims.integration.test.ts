@@ -76,6 +76,13 @@ async function check(sent: Promise<Answer>, success?: keyof typeof WIRE): Promis
   return answer;
 }
 
+function expectWithheld(problem: Record<string, unknown>, ...fields: string[]) {
+  for (const field of fields) {
+    expect(problem).not.toHaveProperty(field);
+    expect(problem).not.toHaveProperty(`context.${field}`);
+  }
+}
+
 function runnerFor(
   root: string,
   engine: () => StartLookupEngine,
@@ -430,7 +437,7 @@ describe("start claims of one-shot runs", () => {
         requiredActions: [expect.stringContaining("only claim issuance")],
       },
     });
-    expect(result.body).not.toHaveProperty("claimId");
+    expectWithheld(result.body, "claimId", "requestDigest");
     expect(count(e, "start_claim")).toBe(1);
     expect(count(e, "command")).toBe(0);
   });
@@ -1042,9 +1049,11 @@ describe("start claims of thread turns", () => {
       const gate = pausePreflight();
       const preflight = vi.fn(gate.wait);
       let detailUnavailable = false;
+      let detailReads = 0;
       const e = await fixture((real) => ({
         ...real,
         threadDetail: async (id) => {
+          detailReads++;
           if (detailUnavailable) throw new Error("unrelated historical prompt unreadable");
           return real.threadDetail(id);
         },
@@ -1057,11 +1066,17 @@ describe("start claims of thread turns", () => {
         await check(e.post(`/start-claims/threads/${threadId}/turns`, body, key), "claim")
       ).body;
       const create = `/start-claims/${claim["claimId"]}/threads/${threadId}/turns`;
+      const settleWithoutHistory = async (overrides = {}) => {
+        const before = detailReads;
+        const answer = await settle(e, claim, key, overrides);
+        expect(detailReads).toBe(before);
+        return answer;
+      };
       try {
         // Unknown fields and non-literal values cannot silently become a mutating settle.
-        expect((await settle(e, claim, key, { observeOnli: true })).status).toBe(400);
-        expect((await settle(e, claim, key, { observeOnly: false })).status).toBe(400);
-        expect(await check(settle(e, claim, key, { observeOnly: true }))).toMatchObject({
+        expect((await settleWithoutHistory({ observeOnli: true })).status).toBe(400);
+        expect((await settleWithoutHistory({ observeOnly: false })).status).toBe(400);
+        expect(await check(settleWithoutHistory({ observeOnly: true }))).toMatchObject({
           status: 409,
           body: { code: "start_claim_pending", retryable: true },
         });
@@ -1071,12 +1086,12 @@ describe("start claims of thread turns", () => {
         expect(turn?.run_id).toBeNull();
         expect(count(e, "command")).toBe(0);
         detailUnavailable = true;
-        expect(await check(settle(e, claim, key, { observeOnly: true }))).toMatchObject({
+        expect(await check(settleWithoutHistory({ observeOnly: true }))).toMatchObject({
           status: 409,
           body: { code: "start_claim_pending", retryable: true },
         });
         if (seal) {
-          const proof = await check(settle(e, claim, key), "settlement");
+          const proof = await check(settleWithoutHistory(), "settlement");
           expect(proof.body).toMatchObject({
             status: "turn_sealed",
             turnId: turn!.id,
@@ -1101,13 +1116,13 @@ describe("start claims of thread turns", () => {
           expect(e.sql.graph.threads.getTurn(turn!.id)?.enqueue_error?.code).toBe(
             "thread_turn_initial_dispatch_closed",
           );
-          expect((await settle(e, claim, key, { observeOnly: true })).body).toEqual(proof.body);
+          expect((await settleWithoutHistory({ observeOnly: true })).body).toEqual(proof.body);
         } else {
           gate.release();
           const started = await inFlight;
           expect(started.status).toBe(200);
           expect(
-            (await check(settle(e, claim, key, { observeOnly: true }), "settlement")).body,
+            (await check(settleWithoutHistory({ observeOnly: true }), "settlement")).body,
           ).toMatchObject({
             status: "accepted",
             handle: { jobId: started.body["jobId"], turnId: turn!.id, threadId },
@@ -1463,6 +1478,9 @@ describe("start claims of thread turns", () => {
       e.post(`/start-claims/threads/${threadId}/turns`, { prompt: BIND }, "t-5"),
     );
     expect(trashed).toMatchObject({ status: 409, body: { code: "thread_trashed" } });
+    expect(e.sql.store.prepare("SELECT id FROM start_claim").all()).toEqual([
+      { id: claim.claimId },
+    ]);
     // The sealed claim on that thread still answers its settle.
     expect((await settle(e, claim, "t-3")).body).toMatchObject({ status: "refused" });
   });
@@ -1587,17 +1605,21 @@ describe("flusher barriers", () => {
       .spyOn(e.sql.store, "flushed")
       .mockImplementationOnce(realFlush)
       .mockRejectedValue(unavailable());
-    const uncertainJob = await check(create(second, "turn-command"));
-    expect(uncertainJob).toMatchObject({
-      status: 503,
-      body: { code: "store_flush_unavailable", retryable: true },
-    });
-    expect(uncertainJob.body).not.toHaveProperty("context.jobId");
-    expect((await check(create(second, "turn-command"))).status).toBe(503);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const uncertainJob = await check(create(second, "turn-command"));
+      expect(uncertainJob).toMatchObject({
+        status: 503,
+        body: { code: "store_flush_unavailable", retryable: true },
+      });
+      expectWithheld(uncertainJob.body, "jobId", "runId");
+    }
     failingJob.mockRestore();
-    expect((await check(settle(e, second, "turn-command"), "settlement")).body["status"]).toBe(
-      "accepted",
-    );
+    const commands = e.sql.records();
+    expect(commands).toHaveLength(1);
+    expect((await check(settle(e, second, "turn-command"), "settlement")).body).toMatchObject({
+      status: "accepted",
+      handle: { jobId: commands[0]!.id },
+    });
     expect(count(e, "command")).toBe(1);
   });
 
@@ -1612,8 +1634,11 @@ describe("flusher barriers", () => {
     // The worker died twice: the barrier retried once, then withheld the answer.
     expect(flushed).toHaveBeenCalledTimes(2);
     flushed.mockRestore();
+    expectWithheld(lost.body, "claimId", "requestDigest");
+    const issued = e.sql.store.prepare("SELECT id, state FROM start_claim").all();
     // The claim was committed; repeating the issue answers it.
     const claim = (await check(e.post("/start-claims/runs", ask(BIND), "d-1"), "claim")).body;
+    expect(issued).toEqual([{ id: claim.claimId, state: "open" }]);
     expect(count(e, "start_claim")).toBe(1);
     expect(count(e, "command")).toBe(0);
 
@@ -1625,14 +1650,13 @@ describe("flusher barriers", () => {
       status: 503,
       body: { code: "store_flush_unavailable", retryable: true },
     });
-    for (const field of ["runId", "jobId", "context.jobId"])
-      expect(unproven.body).not.toHaveProperty(field);
+    expectWithheld(unproven.body, "jobId", "runId");
     const replay = await check(e.post(`/start-claims/${claim["claimId"]}/runs`, ask(BIND), "d-1"));
     expect(replay).toMatchObject({
       status: 503,
       body: { code: "store_flush_unavailable", retryable: true },
     });
-    expect(replay.body).not.toHaveProperty("context.jobId");
+    expectWithheld(replay.body, "jobId", "runId");
 
     // Read the accepted command and its claim before settle can change either observation.
     const commands = e.sql.records();
@@ -1649,6 +1673,7 @@ describe("flusher barriers", () => {
       status: 503,
       body: { code: "store_flush_unavailable" },
     });
+    expectWithheld(decidedUnproven.body, "status", "handle", "decidedAt", "jobId", "runId");
     flushed.mockRestore();
     // The acceptance consumed the claim: settle answers that start, never a refusal.
     const decision = await check(settle(e, claim, "d-1"), "settlement");
@@ -1663,9 +1688,19 @@ describe("flusher barriers", () => {
     // A refusal decided under a failed barrier is sent only once a barrier covers it.
     const open = (await e.post("/start-claims/runs", ask("never started"), "d-2")).body;
     flushed = vi.spyOn(e.sql.store, "flushed").mockRejectedValue(unavailable());
-    expect((await settle(e, open, "d-2")).status).toBe(503);
+    const refusal = await check(settle(e, open, "d-2"));
+    expect(refusal).toMatchObject({ status: 503, body: { code: "store_flush_unavailable" } });
+    expectWithheld(refusal.body, "status", "handle", "decidedAt", "jobId", "runId");
+    const saved = e.sql.store
+      .prepare("SELECT state, decided_at FROM start_claim WHERE id=?")
+      .get(open.claimId);
+    expect(saved).toMatchObject({ state: "settled", decided_at: expect.any(String) });
     flushed.mockRestore();
-    expect((await settle(e, open, "d-2")).body).toMatchObject({ status: "refused" });
+    expect((await check(settle(e, open, "d-2"), "settlement")).body).toMatchObject({
+      status: "refused",
+      claimId: open.claimId,
+      decidedAt: saved!.decided_at,
+    });
     const late = await e.post(`/start-claims/${open["claimId"]}/runs`, ask("never started"), "d-2");
     expect(late).toMatchObject({ status: 409, body: { code: "start_claim_settled" } });
   });
@@ -1754,9 +1789,10 @@ describe("issued start failures", () => {
     expect(result.body).not.toHaveProperty("context.turnId");
     expect(count(e, "turn")).toBe(1);
     expect(count(e, "command")).toBe(0);
+    const [savedTurn] = e.sql.graph.threads.turnsFor(threadId);
     expect(await check(settle(e, claim, key), "settlement")).toMatchObject({
       status: 200,
-      body: { status: "turn_sealed", turnId: expect.any(String) },
+      body: { status: "turn_sealed", turnId: savedTurn!.id },
     });
   });
 

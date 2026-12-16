@@ -96,7 +96,6 @@ function fixture(poison = true) {
     threadDetail: async () => ({ thread, turns, sessions: [] }),
     createThreadTurn: async () => ({ id: "new-turn" }),
     purgeThread: async () => ({ ...thread, state: "purged" }),
-    applyThread: async () => ({ status: "empty", applied: false }),
     beginDelivery: async () => ({ id: "delivery-fixture", state: "running", reused: false }),
     completeDelivery: async () => {},
     failDelivery: async () => {},
@@ -175,18 +174,26 @@ describe("[INV-142:addressed-reads] collection routes with 1600 unrelated record
     ]);
     expect(f.queries).toContainEqual({ continuationChainOf: "run-predecessor" });
     expect(f.queries).toContainEqual({ delegatedDescendantsOf: "run-source" });
-    expect(f.enqueued).toHaveLength(1);
+    expect(f.enqueued).toMatchObject([{ continueFrom: "run-predecessor", prompt: "continue" }]);
   });
 
-  it("purges only idle threads and applies their addressed contributions", async () => {
+  it("addresses an empty thread apply and purges only an idle thread", async () => {
     const f = fixture();
+    const applies: unknown[] = [];
+    f.services.applyThread = async (id, options) => {
+      applies.push({ id, options });
+      return { status: "empty", applied: false };
+    };
     await withApi(f, async (request) => {
       f.source.state = "running";
       expect((await request("/threads/thread/purge", {})).status).toBe(409);
       f.source.state = "succeeded";
+      const result = await request("/threads/thread/apply", { mode: "apply" });
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({ status: "empty", applied: false });
       expect((await request("/threads/thread/purge", {})).status).toBe(200);
-      expect((await request("/threads/thread/apply", { mode: "apply" })).status).toBe(200);
     });
+    expect(applies).toMatchObject([{ id: "thread", options: { mode: "apply" } }]);
     expect(f.queries).toContainEqual({ threadId: "thread", activeOnly: true });
     expect(f.queries).toContainEqual({ activeOnly: true });
     expect(f.queries).toContainEqual({ ids: ["run-source"] });
@@ -275,13 +282,18 @@ describe("[INV-142:addressed-reads] collection routes with 1600 unrelated record
     expect(await readThreadHeads(f.daemon, [])).toEqual([]);
     expect(f.queries).toHaveLength(0);
     const ids = Array.from({ length: 2001 }, (_, i) => `thread-${i}`);
-    await readThreadHeads(
-      f.daemon,
-      ids.map((id) => ({ head_run_id: id })),
-    );
-    await readCommandIds(f.daemon, ids);
-    expect(
-      f.queries.map((q) => ("ids" in q ? q.ids.length : "threadIds" in q ? q.threadIds.length : 0)),
-    ).toEqual([1000, 1000, 1, 1000, 1000, 1]);
+    ids[999] = "run-source";
+    ids[1000] = "run-child";
+    ids[2000] = "run-predecessor";
+    const threads = ids.map((head_run_id) => ({ head_run_id }));
+    const expected = ["run-source", "run-child", "run-predecessor"];
+    const batches = [
+      { ids: ids.slice(0, 1000) },
+      { ids: ids.slice(1000, 2000) },
+      { ids: ids.slice(2000) },
+    ];
+    expect((await readThreadHeads(f.daemon, threads)).map((r) => r.runId)).toEqual(expected);
+    expect((await readCommandIds(f.daemon, ids)).map((r) => r.runId)).toEqual(expected);
+    expect(f.queries).toEqual([...batches, ...batches]);
   });
 });

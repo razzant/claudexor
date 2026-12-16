@@ -36,8 +36,9 @@ describe("request validation bounds", () => {
       ],
     }) as Error & { fieldErrors: Record<string, string[]> };
     const elapsed = performance.now() - started;
-    const [pointer] = Object.keys(error.fieldErrors);
-    expect(Buffer.byteLength(pointer ?? "", "utf8")).toBeLessThanOrEqual(256);
+    const fields = Object.entries(error.fieldErrors);
+    expect(fields).toEqual([[expect.stringMatching(/^\/x/), ["invalid"]]]);
+    expect(Buffer.byteLength(fields[0]![0], "utf8")).toBeLessThanOrEqual(256);
     expect(elapsed).toBeLessThan(2_000);
   });
 });
@@ -53,12 +54,11 @@ describe("revertRefusedProblem — typed reason from the producer (W3)", () => {
     expect(p.message).toContain("affected files changed after this turn");
     // The raw (redacted, bounded) vendor stderr rides as evidence, not as the message.
     expect(p.context.detail).toContain("stderr");
-  });
-
-  it("classifies reverse_apply_failed from the typed code", () => {
-    const p = revertRefusedProblem("anything at all", "reverse_apply_failed");
-    expect(p.context.reason).toBe("reverse_apply_failed");
-    expect(p.message).toContain("could not be applied");
+    for (const message of ["anything at all", "turn-owned postimage no longer matches"]) {
+      const reverse = revertRefusedProblem(message, "reverse_apply_failed");
+      expect(reverse.context.reason).toBe("reverse_apply_failed");
+      expect(reverse.message).toContain("could not be applied");
+    }
   });
 
   // #535 R5 E1: an object revert's typed cause rides along; a fixed remedy is named.

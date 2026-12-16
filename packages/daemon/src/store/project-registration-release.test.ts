@@ -423,6 +423,17 @@ describe("paired project registration (engine side)", () => {
     writeFileSync(join(dir, "sentinel.txt"), "fixture\n");
     const { project, storeId } = register("one", "release");
     const binding = { expectedStoreId: storeId!, expectedRoot: project.root };
+    const registered = journal();
+    expect(() =>
+      sql.release(project.id, {
+        ...binding,
+        expectedStoreId: "00000000-0000-4000-8000-000000000000",
+      }),
+    ).toThrow(expect.objectContaining({ code: "store_mismatch", status: 409 }));
+    expect(() => sql.release(project.id, { ...binding, expectedRoot: path("other") })).toThrow(
+      expect.objectContaining({ code: "project_root_mismatch", status: 409 }),
+    );
+    expect(journal()).toEqual(registered);
     expect(sql.release(project.id, binding)).toEqual({
       projectId: project.id,
       storeId,
@@ -457,11 +468,12 @@ describe("paired project registration (engine side)", () => {
     const { project, storeId } = register("one", "busy");
     const binding = { expectedStoreId: storeId!, expectedRoot: project.root };
     const commands = commandsOf(project.id);
-    liveWorkspaceCommand(commands, "job-1", "/another-fs-domain/q");
-    expect(refusalOf(() => sql.release(project.id, binding))).toEqual({
-      code: "project_has_active_run",
-      status: 409,
-    });
+    const other = path("other");
+    expect(sql.inspectRegistration(project.id, binding, other).candidateMatch).toBe("different");
+    liveWorkspaceCommand(commands, "job-1", other);
+    expect(() => sql.release(project.id, binding)).toThrow(
+      expect.objectContaining({ code: "project_has_active_run", status: 409 }),
+    );
     expect(store.prepare("SELECT status FROM project WHERE id=?").get(project.id)).toEqual({
       status: "active",
     });
@@ -537,21 +549,24 @@ describe("paired project registration (engine side)", () => {
       idempotencyKey: "start",
       params: { mode: "ask", prompt: "first" },
     });
-    const resources = new SqlResourceStore(store, blobs, obligations);
-    const drafts = new SqlDeferredMessages(store, blobs, commands.generation, commands, (refs) => {
-      resources.resolve(refs);
-    });
+    const drafts = draftsOf(commands);
     const receipt = drafts.mutate(
       { action: "create", predecessorId: "job-1", prompt: "next", attachments: [] },
       "create",
       ControlRunStartRequest.parse({ mode: "ask", prompt: "next" }),
     );
-    expect(receipt.draft.state).toBe("waiting");
     const draftId = receipt.draft.draftId;
-    expect(refusalOf(() => sql.release(project.id, binding))).toEqual({
-      code: "project_has_active_run",
-      status: 409,
-    });
+    // Finish the command so only the draft, not the queued job, can keep the partition busy.
+    commands.update("job-1", { state: "succeeded", finishedAt: new Date().toISOString() });
+    const held = () => {
+      expect(commands.get("job-1")?.state).toBe("succeeded");
+      expect(drafts.get(draftId)?.state).toBe("waiting");
+      expect(() => sql.release(project.id, binding)).toThrow(
+        expect.objectContaining({ code: "project_has_active_run", status: 409 }),
+      );
+    };
+    expect(receipt.draft.state).toBe("waiting");
+    held();
     // The slot is pid-keyed, so an owner change (a replace keeps the row) holds it too.
     drafts.mutate(
       {
@@ -563,12 +578,8 @@ describe("paired project registration (engine side)", () => {
       },
       "replace",
     );
-    expect(refusalOf(() => sql.release(project.id, binding))).toEqual({
-      code: "project_has_active_run",
-      status: 409,
-    });
+    held();
     drafts.mutate({ action: "clear", draftId, expectedRevision: 2 }, "clear");
-    commands.update("job-1", { state: "succeeded", finishedAt: new Date().toISOString() });
     expect(sql.release(project.id, binding).state).toBe("released");
   });
 
@@ -605,34 +616,6 @@ describe("paired project registration (engine side)", () => {
         expectedRoot: p.project.root,
       }).state,
     ).toBe("released");
-  });
-
-  it("counts a reserved one-off draft whose captured start records only its scope", () => {
-    const { project, storeId } = register("one", "draft-one-off");
-    const binding = { expectedStoreId: storeId!, expectedRoot: project.root };
-    const commands = oneOffCommands();
-    commands.accept({
-      id: "job-off",
-      clientId: "test",
-      idempotencyKey: "job-off",
-      params: { mode: "ask", prompt: "first" },
-    });
-    const drafts = draftsOf(commands);
-    const draft = drafts.mutate(
-      { action: "create", predecessorId: "job-off", prompt: "next", attachments: [] },
-      "create",
-      ControlRunStartRequest.parse({
-        mode: "ask",
-        prompt: "next",
-        scope: { kind: "project", root: project.root, ephemeral: true },
-      }),
-    ).draft;
-    expect(refusalOf(() => sql.release(project.id, binding))).toEqual({
-      code: "project_has_active_run",
-      status: 409,
-    });
-    drafts.mutate({ action: "clear", draftId: draft.draftId, expectedRevision: 1 }, "clear");
-    expect(sql.release(project.id, binding).state).toBe("released");
   });
 
   it("counts a reserved slot only while its generation is served", () => {
@@ -691,26 +674,23 @@ describe("paired project registration (engine side)", () => {
         body_sha: string;
       }
     ).body_sha;
-    // Readable, the draft names A only: B's release is free.
-    expect(
-      sql.release(b.project.id, { expectedStoreId: b.storeId!, expectedRoot: b.project.root })
-        .state,
-    ).toBe("released");
-    // Unreadable, the same draft proves nothing either way: A is held, not
-    // guessed. One poisoned read only — no row, file or digest is damaged.
+    const before = blobs.read(bodySha);
+    const bindingA = { expectedStoreId: a.storeId!, expectedRoot: a.project.root };
+    const bindingB = { expectedStoreId: b.storeId!, expectedRoot: b.project.root };
+    const busy = expect.objectContaining({ code: "project_has_active_run", status: 409 });
+    // Readable, the captured start alone holds A. Unreadable, it must hold even B.
+    expect(() => sql.release(a.project.id, bindingA)).toThrow(busy);
     const poisoned = new SqlProjectStore(store, new UnreadableBody(store, bodySha), obligations);
+    expect(() => poisoned.release(b.project.id, bindingB)).toThrow(busy);
+    expect(sql.release(b.project.id, bindingB).state).toBe("released");
+    expect(() => poisoned.release(a.project.id, bindingA)).toThrow(busy);
     expect(
-      refusalOf(() =>
-        poisoned.release(a.project.id, {
-          expectedStoreId: a.storeId!,
-          expectedRoot: a.project.root,
-        }),
-      ),
-    ).toEqual({ code: "project_has_active_run", status: 409 });
-    expect(
-      store.prepare("SELECT state FROM deferred_message WHERE id=?").get(draft.draftId),
-    ).toEqual({ state: "waiting" });
-    expect(blobs.read(bodySha).byteLength).toBeGreaterThan(0);
+      store.prepare("SELECT state,body_sha FROM deferred_message WHERE id=?").get(draft.draftId),
+    ).toEqual({ state: "waiting", body_sha: bodySha });
+    expect(before.byteLength).toBeGreaterThan(0);
+    expect(blobs.read(bodySha)).toEqual(before);
+    drafts.mutate({ action: "clear", draftId: draft.draftId, expectedRevision: 1 }, "clear");
+    expect(sql.release(a.project.id, bindingA).state).toBe("released");
   });
 
   it("refuses release over a non-purged thread without touching it", () => {

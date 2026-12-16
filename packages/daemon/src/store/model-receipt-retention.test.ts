@@ -2,7 +2,6 @@ import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { BlobFiles } from "./blob-files.js";
 import { SqlCommandPruner } from "./command-prune.js";
 import { SqlEventLedger } from "./event-store.js";
 import { bindIdempotencyInTx } from "./idempotency.js";
@@ -21,10 +20,8 @@ import {
 } from "./retention.js";
 import { createSqlDaemonServices } from "./sql-daemon-services.js";
 import { EngineStore } from "./store.js";
-import { ImportContext } from "./import-context.js";
-import { prepareImportRecords } from "./import-records.js";
-import { lookupIdempotency } from "./idempotency.js";
 import { chunks, uploadRequest } from "./test-support/resource-fixture.js";
+import { observeReads } from "./test-support/observed-reads.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
 const sqliteAvailable = await import("node:sqlite").then(
@@ -40,9 +37,11 @@ beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-model-receipts-")));
 });
 afterEachClosed(async () => {
+  const ownedRoot = root;
+  const ownedStores = stores.splice(0);
   for (const close of cleanups.splice(0).reverse()) await close();
-  for (const store of stores.splice(0)) await store.close();
-  return () => rmSync(root, { recursive: true, force: true });
+  for (const store of ownedStores) await store.close();
+  return () => rmSync(ownedRoot, { recursive: true, force: true });
 });
 async function openStore(now?: () => Date, manualTick = true): Promise<EngineStore> {
   const entry = resolve(import.meta.dirname, "../../dist/store/flusher-worker.js");
@@ -58,7 +57,8 @@ async function openStore(now?: () => Date, manualTick = true): Promise<EngineSto
 }
 
 const NOW = new Date("2026-11-09T00:00:00.000Z");
-const CUTOFF = new Date(NOW.getTime() - MODEL_SETTLED_RECEIPT_RETENTION_MS).toISOString();
+const DAY = 24 * 60 * 60 * 1000;
+const CUTOFF = new Date(NOW.getTime() - DAY).toISOString();
 const OLD = "2026-09-01T00:00:00.000Z";
 const YOUNG = new Date(Date.parse(CUTOFF) + 1).toISOString();
 
@@ -228,13 +228,29 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
 
     let cursor: ModelReceiptCursor = INITIAL_MODEL_RECEIPT_CURSOR;
     const victims: string[] = [];
-    for (let call = 0; call < 5; call++) {
-      const step = modelReceiptCandidates(store, { now: NOW, cursor, window: 100 });
-      expect(step.ids.length).toBeLessThanOrEqual(100);
+    for (const [examined, selected, afterRowid] of [
+      [100, 0, 101],
+      [100, 0, 201],
+      [100, 50, 301],
+      [100, 100, 401],
+      [0, 0, 0],
+    ] as const) {
+      const { result: step, reads } = observeReads(store, () =>
+        modelReceiptCandidates(store, { now: NOW, cursor, window: 100 }),
+      );
+      const fetched = reads.filter(
+        (r) => r.sql === MODEL_RECEIPT_PAGE_SQL || r.sql === MODEL_RECEIPT_EXPIRED_EXPIRY_PAGE_SQL,
+      );
+      expect(fetched.reduce((sum, r) => sum + r.rows, 0)).toBe(examined);
+      expect(step.examined).toBe(examined);
+      expect(step.ids).toHaveLength(selected);
+      expect(step.next.afterRowid).toBe(afterRowid);
       victims.push(...step.ids);
       cursor = step.next;
     }
-    expect(victims).toHaveLength(150);
+    expect(victims).toEqual(
+      Array.from({ length: 150 }, (_, n) => `old-${String(n).padStart(3, "0")}`),
+    );
 
     // Advance cursor partway through young acknowledged rows (past rowid 1), THEN ACK rowid 1!
     cursor = modelReceiptCandidates(store, {
@@ -263,7 +279,10 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
     }
 
     // Exactly 24h after ACK: wrapping finds and selects rowid 1!
-    const afterAckWindow = new Date(Date.parse(ackTime) + MODEL_SETTLED_RECEIPT_RETENTION_MS);
+    const afterAckWindow = new Date(Date.parse(ackTime) + DAY);
+    expect(
+      modelReceiptCandidates(store, { now: new Date(afterAckWindow.getTime() - 1) }).ids,
+    ).not.toContain("late-ready-at-rowid-1");
     const revisited: string[] = [];
     for (let call = 0; call < 6; call++) {
       const step = modelReceiptCandidates(store, { now: afterAckWindow, cursor, window: 100 });
@@ -289,11 +308,18 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
     await graph.resources.write(created.uploadId, chunks("test"));
     const promptRes = graph.resources.finalize(created.uploadId, undefined, "caller-finalize");
 
+    const uploadKeys = () =>
+      store
+        .prepare(
+          "SELECT pid,operation,target_id FROM idempotency WHERE owner='upload' ORDER BY operation",
+        )
+        .all();
+    const pair = (target_id: string) =>
+      ["create", "finalize"].map((operation) => ({ pid: 0, operation, target_id }));
+    expect(uploadKeys()).toEqual(pair(created.uploadId));
     // 2. Internal response publishModel (creates 0 idempotency rows + 1 upload + 1 resource).
     const responseRef = graph.resources.publishModel(Buffer.from('{"ok":true}'));
-    expect(
-      store.prepare("SELECT count(*) AS n FROM idempotency WHERE owner='upload'").get(),
-    ).toEqual({ n: 2 });
+    expect(uploadKeys()).toEqual(pair(created.uploadId));
 
     // 3. Ordinary attachment upload (purpose undefined -> never swept by model upload pruner).
     const ordinaryCreated = graph.resources.create(
@@ -379,6 +405,10 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
       store.prepare("SELECT count(*) AS n FROM effect_obligation WHERE kind='publish_blob'").get(),
     ).toEqual({ n: 0 });
 
+    const commandKeys = () =>
+      store.prepare("SELECT pid,target_id,key_digest FROM idempotency WHERE owner='command'").all();
+    expect(commandKeys()).toEqual([{ pid, target_id: "model-1", key_digest: "cmd-key" }]);
+    expect(store.prepare("SELECT count(*) AS n FROM upload").get()).toEqual({ n: 3 });
     // At ACK + 24h + 1ms: model-1, its stream event, its command idempotency, AND both model upload+resource pairs + caller bindings go!
     clock = Date.parse(ackAt) + MODEL_SETTLED_RECEIPT_RETENTION_MS + 1;
     expect(pruner.pruneHistory(500, 30 * 86_400_000, clock)).toEqual(["model-1"]);
@@ -387,6 +417,11 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
     expect(readResourceRow(store, promptRes.resourceId)).toBeUndefined();
     expect(readResourceRow(store, responseRef.resourceId)).toBeUndefined();
     expect(readUploadRow(store, created.uploadId)).toBeUndefined();
+    expect(commandKeys()).toEqual([]);
+    expect(uploadKeys()).toEqual(pair(ordinaryCreated.uploadId));
+    expect(store.prepare("SELECT id FROM upload").all()).toEqual([
+      { id: ordinaryCreated.uploadId },
+    ]);
     expect(graph.resources.create(uploadRequest, "caller-create").uploadId).not.toBe(
       created.uploadId,
     );
@@ -397,124 +432,5 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
       store.prepare("SELECT count(*) AS n FROM idempotency WHERE owner='upload'").get(),
     ).toEqual({ n: 3 }); // newly minted caller-create (1) + ord-create + ord-fin (2)!
     expect(readResourceRow(store, ordinaryRes.resourceId)).toBeDefined();
-  });
-
-  it("honors persisted result.response.releasedAt on imported pre-SQL journal commands with 0 resource rows", async () => {
-    const day1 = "2026-04-01T00:00:00.000Z";
-    const day6 = "2026-04-06T00:00:00.000Z";
-    const day31 = "2026-05-01T00:00:00.000Z";
-    const store = await openStore(() => new Date(day6));
-    const pid = store.transaction(() => {
-      const g = createPartition(store, "global");
-      setGlobalGenerationInTx(store, g.pid);
-      return g.pid;
-    });
-    const sqlCtx = new ImportContext(store.db, store.paths.blobs);
-    const params = {
-      kind: "model",
-      request: { resourceId: "res-req-gone", sha256: `sha256:${"a".repeat(64)}`, sizeBytes: 4 },
-    };
-    const respRef = {
-      resourceId: "res-resp-gone",
-      sha256: `sha256:${"b".repeat(64)}`,
-      sizeBytes: 12,
-    };
-    const frameBase = {
-      partition: "global",
-      epoch: "e",
-      previousFrameHash: "0",
-      frameHash: "1",
-      byteOffset: 0,
-    };
-    const applyBatch = prepareImportRecords(sqlCtx, [
-      {
-        ...frameBase,
-        seq: 1,
-        time: day1,
-        type: "command.accepted",
-        payload: {
-          keyDigest: "imported-model-key",
-          requestDigest: "imported-model-req",
-          record: {
-            id: "imported-model-1",
-            state: "queued",
-            createdAt: day1,
-            params,
-          },
-        },
-      },
-      {
-        ...frameBase,
-        seq: 2,
-        time: day1,
-        type: "command.updated",
-        payload: {
-          record: {
-            id: "imported-model-1",
-            state: "succeeded",
-            createdAt: day1,
-            finishedAt: day1,
-            result: {
-              lifecycle: "succeeded",
-              dispatch: { state: "response_received", startedAt: day1, route: null },
-              response: { state: "ready", ref: respRef, readyAt: day1, expiresAt: day31 },
-              usage: {},
-              cost: null,
-              problem: null,
-            },
-          },
-        },
-      },
-      {
-        ...frameBase,
-        seq: 3,
-        time: day6,
-        type: "command.updated",
-        payload: {
-          record: {
-            id: "imported-model-1",
-            state: "succeeded",
-            createdAt: day1,
-            finishedAt: day1,
-            result: {
-              lifecycle: "succeeded",
-              dispatch: { state: "response_received", startedAt: day1, route: null },
-              response: { state: "acknowledged", ref: respRef, releasedAt: day6 },
-              usage: {},
-              cost: null,
-              problem: null,
-            },
-          },
-        },
-      },
-    ]);
-    sqlCtx.transaction(() => {
-      applyBatch(pid);
-      sqlCtx.prepare("UPDATE command SET live = 1 WHERE pid = ?").run(pid);
-    });
-    expect(store.prepare("SELECT count(*) AS n FROM resource").get()).toEqual({ n: 0 });
-
-    const pruner = new SqlCommandPruner(store, new BlobFiles(store));
-    // At day 6 + 5 minutes: must NOT prune even though resource rows are absent and finished_at is day 1!
-    expect(pruner.pruneHistory(500, 0, Date.parse(day6) + 5 * 60_000)).toEqual([]);
-    expect(
-      lookupIdempotency(
-        store,
-        { owner: "command", pid, keyDigest: "imported-model-key" },
-        "imported-model-req",
-      )?.targetId,
-    ).toBe("imported-model-1");
-
-    // At day 6 + 24h + 1ms: retires both command and idempotency binding!
-    expect(
-      pruner.pruneHistory(500, 0, Date.parse(day6) + MODEL_SETTLED_RECEIPT_RETENTION_MS + 1),
-    ).toEqual(["imported-model-1"]);
-    expect(
-      lookupIdempotency(
-        store,
-        { owner: "command", pid, keyDigest: "imported-model-key" },
-        "imported-model-req",
-      ),
-    ).toBeUndefined();
   });
 });

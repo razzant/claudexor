@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ControlRunMessageResponse } from "@claudexor/schema";
 import { DaemonControlApiServer } from "@claudexor/control-api";
 import {
   createPartition,
@@ -117,28 +118,27 @@ describe("live messages over the SQL delivery ledger across run binding", () => 
   it("replays a queued job's receipt after its run binds, by job or run id, sending nothing", async () => {
     const f = await fixture();
     const early = await f.post("job-msg", "queued-early");
-    expect(early).toMatchObject({
-      status: 200,
-      body: { outcome: "not_active", reason: "no_live_session", runId: "job-msg" },
+    expect(early.status).toBe(200);
+    expect(ControlRunMessageResponse.parse(early.body)).toMatchObject({
+      accepted: false,
+      messageId: "queued-early",
+      outcome: "not_active",
+      reason: "no_live_session",
+      runId: "job-msg",
     });
-    expect(await f.post("job-msg", "queued-early")).toEqual(early);
+    async function replay(id: string) {
+      expect(await f.post(id, "queued-early")).toEqual(early);
+      expect(await f.post(id, "queued-early", { text: "A different message." })).toEqual(conflict);
+      expect(await f.post(id, "queued-early", { text: TEXT, expectedAttemptId: "a01" })).toEqual(
+        conflict,
+      );
+    }
+    await replay("job-msg");
     f.bind();
-    expect(await f.post("job-msg", "queued-early")).toEqual(early);
-    expect(await f.post("run-msg", "queued-early")).toEqual(early);
+    await replay("job-msg");
+    await replay("run-msg");
     expect(f.send).not.toHaveBeenCalled();
     expect(f.journaled()).toEqual([]);
-  });
-
-  it("keeps a changed body or attempt guard in conflict before and after binding", async () => {
-    const f = await fixture();
-    await f.post("job-msg", "queued-early");
-    const changed = [{ text: "A different message." }, { text: TEXT, expectedAttemptId: "a01" }];
-    for (const body of changed)
-      expect(await f.post("job-msg", "queued-early", body)).toEqual(conflict);
-    f.bind();
-    for (const id of ["job-msg", "run-msg"])
-      for (const body of changed) expect(await f.post(id, "queued-early", body)).toEqual(conflict);
-    expect(f.send).not.toHaveBeenCalled();
   });
 
   it("delivers a fresh key once after binding and replays that bound receipt by either id", async () => {

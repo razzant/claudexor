@@ -33,14 +33,18 @@ describe("remainingQuotaRefreshDemand", () => {
     );
   });
 
-  it("requires matching primary evidence rather than reactive evidence", () => {
+  it("requires fresh primary evidence for the matching subject", () => {
     const owner = subject("codex", "work");
-    expect(remainingQuotaRefreshDemand([snapshot(owner, "codex_rollout")], [owner])).toEqual(
-      new Set(["codex\0work"]),
-    );
-    expect(remainingQuotaRefreshDemand([snapshot(owner, "codex_app_server")], [owner])).toEqual(
-      new Set(),
-    );
+    const primary = snapshot(owner, "codex_app_server");
+    const due = new Set(["codex\0work"]);
+    expect(remainingQuotaRefreshDemand([snapshot(owner, "codex_rollout")], [owner])).toEqual(due);
+    for (const rows of [[], [{ ...primary, freshness: "stale" as const }]]) {
+      expect(remainingQuotaRefreshDemand(rows, [owner])).toEqual(due);
+      expect(remainingQuotaRefreshDemand(rows, [owner], Date.parse(primary.observed_at))).toEqual(
+        due,
+      );
+    }
+    expect(remainingQuotaRefreshDemand([primary], [owner])).toEqual(new Set());
   });
 
   it("keeps current-time staleness strict while horizon demand includes TTL equality", () => {
@@ -84,18 +88,6 @@ describe("remainingQuotaRefreshDemand", () => {
     expect(
       remainingQuotaRefreshDemand([withReset("2026-08-09T00:05:00.001Z")], [owner], deadline),
     ).toEqual(new Set());
-  });
-
-  it("preserves missing and already-stale demand", () => {
-    const owner = subject("codex", "work");
-    expect(remainingQuotaRefreshDemand([], [owner], Date.now())).toEqual(new Set(["codex\0work"]));
-    expect(
-      remainingQuotaRefreshDemand(
-        [{ ...snapshot(owner, "codex_app_server"), freshness: "stale" }],
-        [owner],
-        Date.now(),
-      ),
-    ).toEqual(new Set(["codex\0work"]));
   });
 });
 
@@ -169,9 +161,11 @@ describe("earliestFreshRenewalAt (#263: a window reset within the next tick is r
   };
 
   it("names a reset due within (now, deadline] for evidence observed since the cycle began", () => {
-    expect(
-      earliestFreshRenewalAt([resetting], [owner], observed, observed, observed + minute),
-    ).toBe(observed + 30_000);
+    for (const deadline of [observed + 30_000, observed + minute]) {
+      expect(earliestFreshRenewalAt([resetting], [owner], observed, observed, deadline)).toBe(
+        observed + 30_000,
+      );
+    }
     // Observed before the cycle began (pre-aged): the ladder's business.
     expect(
       earliestFreshRenewalAt([resetting], [owner], observed + 1, observed, observed + minute),

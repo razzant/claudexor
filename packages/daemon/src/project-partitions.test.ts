@@ -181,9 +181,22 @@ describe("SqlCommandRouter", () => {
       new Error(`provider rejected ${token} ${"diagnostic ".repeat(1_000)}`),
     );
 
-    const durable = JSON.stringify(journal(f.graph, "global"));
+    const events = journal(f.graph, "global");
     const projected = f.partitions.findById(delivery.id)?.get(delivery.id)?.error;
-    expect(durable).not.toContain(token);
+    expect(projected).toContain("provider rejected [redacted]");
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "command.updated",
+        payload: expect.objectContaining({
+          record: expect.objectContaining({
+            id: delivery.id,
+            state: "failed",
+            error: projected,
+          }),
+        }),
+      }),
+    );
+    expect(JSON.stringify(events)).not.toContain(token);
     expect(projected).not.toContain(token);
     expect(projected?.length).toBeLessThanOrEqual(2_000);
     await f.close();
@@ -210,8 +223,17 @@ describe("SqlCommandRouter", () => {
     const noProjectCommands = f.partitions.forRequest({ scope: { kind: "none" } });
     const aCommands = f.partitions.forRequest({ scope: { kind: "project", root: projectA } });
     const bCommands = f.partitions.forRequest({ scope: { kind: "project", root: projectB } });
-    expect(noProjectCommands).not.toBe(aCommands);
-    expect(aCommands).not.toBe(bCommands);
+    const pids = [
+      noProjectCommands.generation.pid,
+      aCommands.generation.pid,
+      bCommands.generation.pid,
+    ];
+    expect(new Set(pids).size).toBe(3);
+    expect(pids).toEqual([
+      f.projects.global().pid,
+      f.projects.partition(a.id)?.pid,
+      f.projects.partition(b.id)?.pid,
+    ]);
 
     const threadA = f.partitions.createThread({ repoRoot: projectA });
     const threadB = f.partitions.createThread({ repoRoot: projectB });
@@ -376,7 +398,10 @@ describe("SqlCommandRouter", () => {
     });
     const thread = f.partitions.createThread({ repoRoot: project });
     expect(f.partitions.getThread(thread.id)?.repo?.root).toBe(realpathSync(project));
-    expect(f.projects.list()).toHaveLength(1);
+    expect(f.projects.list().map((p) => p.root)).toEqual([project]);
+    expect(f.partitions.forRequest({ threadId: thread.id }).generation.pid).not.toBe(
+      f.partitions.forRequest({}).generation.pid,
+    );
     await f.close();
   });
 
@@ -393,7 +418,7 @@ describe("SqlCommandRouter", () => {
     rmSync(doomed, { recursive: true, force: true });
     const { threads, problems } = f.partitions.listThreadsResilient();
     // The alive project's threads still load; the dead one is skipped + disclosed.
-    expect(threads.map((t) => t.id)).toContain(aliveThread.id);
+    expect(threads.map((t) => t.id)).toEqual([aliveThread.id]);
     expect(problems).toEqual([
       {
         projectId: doomedId,
@@ -509,6 +534,8 @@ describe("SqlCommandRouter", () => {
     });
     // Materialize the partition on disk (a project-scoped command).
     f.partitions.forRequest({ scope: { kind: "project", root } });
+    expect(() => f.partitions.removeProject(project.id, new Set([root]))).toThrow(/live or queued/);
+    expect(f.projects.get(project.id)).toEqual(project);
     const receipt = f.partitions.removeProject(project.id, new Set());
     expect(receipt).toMatchObject({
       projectId: project.id,
@@ -567,23 +594,14 @@ describe("SqlCommandRouter", () => {
     await f.close();
   });
 
-  it("refuses to remove a project with a live/queued run referencing it (QA-049)", async () => {
-    const f = await fixture();
-    const root = join(f.root, "busy");
-    mkdirSync(root);
-    const { project } = f.partitions.registerProject({
-      root,
-      idempotencyKey: "register-busy",
-      clientId: "test",
-    });
-    expect(() => f.partitions.removeProject(project.id, new Set([root]))).toThrow(/live or queued/);
-    await f.close();
-  });
-
   it("rejects removal of an unknown project id with a typed 404 (QA-049)", async () => {
     const f = await fixture();
     expect(() => f.partitions.removeProject("prj-does-not-exist", new Set())).toThrow(
-      /no such project/,
+      expect.objectContaining({
+        code: "project_not_found",
+        status: 404,
+        message: expect.stringMatching(/no such project/),
+      }),
     );
     await f.close();
   });
@@ -617,27 +635,6 @@ describe("SqlCommandRouter", () => {
     await f.close();
   });
 
-  it("creates a thread on an ephemeral root without registering it either", async () => {
-    const f = await fixture();
-    const root = join(f.root, "disposable-thread-tree");
-    mkdirSync(root, { recursive: true });
-
-    const thread = f.partitions.createThread({ repoRoot: root, ephemeral: true });
-
-    // Same promise the run route already keeps: nothing durable names the
-    // disposable tree, so it is not registry litter or a ghost candidate.
-    expect(f.projects.list()).toEqual([]);
-    expect(f.partitions.quarantineGhostProjects()).toEqual([]);
-    // And the thread is fully usable from the global no-project partition,
-    // whose command authority its turns share.
-    expect(f.partitions.getThread(thread.id)?.repo?.root).toBe(root);
-    expect(f.partitions.listThreads().map((t) => t.id)).toContain(thread.id);
-    expect(f.partitions.forRequest({ threadId: thread.id }).generation.pid).toBe(
-      f.partitions.forRequest({}).generation.pid,
-    );
-    await f.close();
-  });
-
   it("keeps a thread of an ephemeral root on its route through turns and a later registration", async () => {
     const f = await fixture();
     const root = join(f.root, "disposable-thread-tree");
@@ -645,10 +642,17 @@ describe("SqlCommandRouter", () => {
     const thread = f.partitions.createThread({ repoRoot: root, ephemeral: true });
     const global = f.partitions.forRequest({}).generation.pid;
 
+    expect(f.projects.list()).toEqual([]);
+    expect(f.partitions.quarantineGhostProjects()).toEqual([]);
+    // And the thread is fully usable from the global no-project partition,
+    // whose command authority its turns share.
+    expect(f.partitions.getThread(thread.id)?.repo?.root).toBe(root);
+    expect(f.partitions.listThreads().map((t) => t.id)).toContain(thread.id);
+    expect(f.partitions.forRequest({ threadId: thread.id }).generation.pid).toBe(global);
+
     // What every turn sends: the thread id, with the project scope rebuilt from thread.repo.
     const turn = { threadId: thread.id, scope: { kind: "project", root } };
     expect(f.partitions.forRequest(turn).generation.pid).toBe(global);
-    expect(f.projects.list()).toEqual([]);
     // That scope alone has no route: a turn reaches the root only through its thread.
     expect(() => f.partitions.forRequest({ scope: turn.scope })).toThrow(
       /project is not registered/,
@@ -658,20 +662,6 @@ describe("SqlCommandRouter", () => {
     expect(f.projects.list().map((project) => project.root)).toEqual([root]);
     expect(f.partitions.forRequest(turn).generation.pid).toBe(global);
     expect(f.partitions.getThread(thread.id)?.repo?.root).toBe(root);
-    await f.close();
-  });
-
-  it("still auto-registers a durable (non-ephemeral) thread root", async () => {
-    const f = await fixture();
-    const root = join(f.root, "durable-project");
-    mkdirSync(root, { recursive: true });
-
-    const thread = f.partitions.createThread({ repoRoot: root });
-
-    expect(f.projects.list().map((p) => p.root)).toEqual([root]);
-    expect(f.partitions.forRequest({ threadId: thread.id }).generation.pid).not.toBe(
-      f.partitions.forRequest({}).generation.pid,
-    );
     await f.close();
   });
 

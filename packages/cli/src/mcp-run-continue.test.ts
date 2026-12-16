@@ -268,6 +268,9 @@ describe("MCP sparse continuation query", () => {
   it.each([
     { effort: "MAX" },
     { effort: "" },
+    { runId: "" },
+    { prompt: 1 },
+    { idempotencyKey: "" },
     { effort: 3 },
     { efforts: "max" },
     { efforts: { codex: "MAX" } },
@@ -387,14 +390,6 @@ describe("MCP sparse continuation query", () => {
     });
     expect(controlApiFetch).toHaveBeenCalledTimes(1);
   });
-
-  it.each([{ runId: "" }, { runId: "run-p", prompt: 1 }, { runId: "run-p", idempotencyKey: "" }])(
-    "rejects invalid input %j before connection",
-    async (input) => {
-      await expect(runContinueQuery(input)).rejects.toBeDefined();
-      expect(connectDaemonIfRunning).not.toHaveBeenCalled();
-    },
-  );
 
   it("rejects an invalid successful response", async () => {
     connected({ state: "queued" });

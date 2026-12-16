@@ -11,12 +11,12 @@ import {
   importSetupBindingInTx,
 } from "@claudexor/daemon";
 import { hashJson } from "@claudexor/util";
-import type { ControlSetupJob } from "@claudexor/schema";
+import { ControlSetupJob } from "@claudexor/schema";
+import { queuedSetupJob } from "./test-support/queued-setup-job.js";
 import { insertEventInTx, restoreEventSequenceInTx } from "../../daemon/src/store/retention.js";
 import { SetupJobStore as FrozenSetupJobStore } from "../../daemon/src/store/test-support/fixtures/legacy/cli/setup-job-store.js";
 import { SqlSetupJobStore } from "./sql-setup-store.js";
 import type { SetupJournalPayload } from "./setup-job-persistence.js";
-import { SetupLifecycleBinding } from "./setup-lifecycle-binding.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
 const TIME = "2026-10-10T12:00:00.000Z";
@@ -36,42 +36,7 @@ afterEachClosed(async () => {
   };
 });
 
-function job(jobId: string): ControlSetupJob & { harness: "codex" } {
-  return {
-    jobId,
-    harness: "codex",
-    action: "login",
-    transport: "daemon",
-    state: "queued",
-    phase: "preparing",
-    command: null,
-    guideUrl: null,
-    message: "waiting",
-    createdAt: TIME,
-    startedAt: null,
-    finishedAt: null,
-    profileId: null,
-    authCapability: {
-      attemptId: `attempt-${jobId}`,
-      challengeDigest: "a".repeat(64),
-      requestDigest: "b".repeat(64),
-      state: "disclosed",
-      disclosure: {
-        schemaVersion: 1,
-        protocolVersion: 1,
-        harness: "codex",
-        requested: "subscription",
-        requiredRoute: "vendor_native",
-        requiredSource: "native_session",
-        networkScope: "selected_harness_only",
-        billingKnowledge: "unknown",
-        incrementalCostKnowledge: "unknown",
-        mayConsumeQuota: true,
-        generatedAt: TIME,
-      },
-    },
-  };
-}
+const job = (jobId: string) => queuedSetupJob(jobId, TIME);
 
 async function fixture(epoch = EPOCH) {
   const dataRoot = join(root, "sql");
@@ -279,21 +244,26 @@ describe("SQL setup persistence with the shared lifecycle projection", () => {
       for (let i = previousCount; i < count; i++)
         f.ledger.append("setup.job.saved", { job: job(`setup-other-${i}`) });
       previousCount = count;
+      const prepare = vi.spyOn(f.store, "prepare");
       const read = vi.spyOn(f.blobs, "read");
       const saved = f.api.events("setup-main", snapshot.cursor);
       expect(saved).toHaveLength(1);
       expect(saved[0]!.previousCursor).toBe(snapshot.cursor);
       expect(saved[0]!.sequence).toBe(snapshot.sequence + 2);
-      expect(saved[0]!.message).toHaveLength(70_000);
+      expect(saved[0]!.message).toBe("m".repeat(70_000));
       expect(read).toHaveBeenCalledTimes(1);
       read.mockRestore();
-      const plan = f.store
-        .prepare(
-          "EXPLAIN QUERY PLAN SELECT seq,time,type,payload,payload_sha FROM event INDEXED BY event_group WHERE pid=? AND group_key=? AND seq>? AND type='setup.job.saved' ORDER BY seq",
-        )
-        .all(f.generation.pid, "s:setup-main:saved", 0) as Array<{ detail: string }>;
-      expect(plan.some((row) => /SEARCH event USING INDEX event_group/.test(row.detail))).toBe(
-        true,
+      // Explain the SELECT and bound arguments the real reader just used.
+      const queries = prepare.mock.results
+        .flatMap((result) => (result.type === "return" ? [result.value.expandedSQL] : []))
+        .filter((sql) => /\bFROM\s+event\b/i.test(sql));
+      prepare.mockRestore();
+      expect(queries).toHaveLength(1);
+      const plan = f.store.prepare(`EXPLAIN QUERY PLAN ${queries[0]}`).all() as Array<{
+        detail: string;
+      }>;
+      expect(plan.map((row) => row.detail).join("\n")).toMatch(
+        /SEARCH event USING INDEX event_group/,
       );
     }
     expect(f.api.snapshot("setup-main").sequence).toBeGreaterThan(
@@ -301,23 +271,36 @@ describe("SQL setup persistence with the shared lifecycle projection", () => {
     );
   });
 
-  it("keeps stateful semantic recovery and refuses old global generations", async () => {
-    const f = await fixture();
-    f.api.create(job("setup-main"));
-    f.ledger.append("setup.job.saved", { job: { ...job("setup-main"), harness: "claude" } });
-    const invalid = new SqlSetupJobStore(f.dataRoot, f.store, f.ledger);
-    expect(invalid.recoveryState()).toMatchObject({
-      status: "recovery_required",
-      location: { kind: "cursor", epoch: f.generation.epoch, seq: 2 },
-    });
-    expect(() => invalid.update("setup-main", { message: "must not save" })).toThrow(
-      /requires recovery/,
-    );
-    f.store.transaction(() =>
-      f.store.prepare("UPDATE partition SET status='quarantined' WHERE id=?").run(f.generation.pid),
-    );
-    expect(() => f.api.create(job("setup-late"))).toThrow(/requires recovery/);
-  });
+  it.each(["invalid payload", "immutable field"])(
+    "requires recovery for %s and refuses old global generations",
+    async (problem) => {
+      const f = await fixture();
+      f.api.create(job("setup-main"));
+      const next =
+        problem === "invalid payload"
+          ? { ...job("setup-main"), harness: "claude" }
+          : ControlSetupJob.parse({ ...job("setup-main"), createdAt: "2026-10-10T12:00:01.000Z" });
+      f.ledger.append("setup.job.saved", { job: next });
+      const invalid = new SqlSetupJobStore(f.dataRoot, f.store, f.ledger);
+      expect(invalid.recoveryState()).toMatchObject({
+        status: "recovery_required",
+        location: { kind: "cursor", epoch: f.generation.epoch, seq: 2 },
+        reason:
+          problem === "invalid payload"
+            ? "invalid setup.job.saved payload at journal seq 2"
+            : "invalid setup lifecycle transition at journal seq 2: setup field 'createdAt' is immutable",
+      });
+      expect(() => invalid.update("setup-main", { message: "must not save" })).toThrow(
+        /requires recovery/,
+      );
+      f.store.transaction(() =>
+        f.store
+          .prepare("UPDATE partition SET status='quarantined' WHERE id=?")
+          .run(f.generation.pid),
+      );
+      expect(() => f.api.create(job("setup-late"))).toThrow(/requires recovery/);
+    },
+  );
 
   it("keeps a missing create-bound SQL row in the typed semantic recovery plane", async () => {
     const f = await fixture();
@@ -337,67 +320,5 @@ describe("SQL setup persistence with the shared lifecycle projection", () => {
         }),
       }),
     );
-  });
-
-  it("rebinds one setup supervisor to the new SQL global generation", async () => {
-    const f = await fixture();
-    const key = { key: "request", client: "fixture", request: {} };
-    f.api.create(job("setup-old"), key);
-    let current = f.api;
-    let generation = 1;
-    const calls: string[] = [];
-    const lifecycle = new SetupLifecycleBinding(
-      { current: () => current, generation: () => generation },
-      (api) => {
-        const bound = generation;
-        return {
-          start: async () => {
-            api.validateProjection();
-            calls.push(`start-${bound}`);
-          },
-          list: (filter: { active: boolean }) => api.list(filter),
-          beginDrain: () => {
-            calls.push(`drain-${bound}`);
-          },
-          shutdown: async () => {
-            calls.push(`stop-${bound}`);
-          },
-        };
-      },
-    );
-    await lifecycle.start();
-    await lifecycle.start();
-    await lifecycle.replaceAfter(() => {
-      f.store.transaction(() => {
-        f.store
-          .prepare("UPDATE partition SET status='quarantined' WHERE id=?")
-          .run(f.generation.pid);
-        const next = f.store
-          .prepare(
-            "INSERT INTO partition(name,epoch,status,next_seq,created_at) VALUES('global',?,'ready',1,?)",
-          )
-          .run("new-epoch", TIME);
-        f.store
-          .prepare("UPDATE meta SET value=? WHERE key='global_pid'")
-          .run(String(next.lastInsertRowid));
-      });
-      current = new SqlSetupJobStore(
-        f.dataRoot,
-        f.store,
-        new SqlEventLedger(f.store, f.blobs, currentGeneration(f.store, "global")!),
-      );
-      generation++;
-    });
-    await lifecycle.start();
-    expect(calls).toEqual(["start-1", "drain-1", "stop-1", "start-2"]);
-    expect(current.resolveCreate(key)).toBeNull();
-    expect(() => f.api.resolveCreate(key)).toThrow(/requires recovery/);
-    current.create(job("setup-new"), key);
-    expect(current.resolveCreate(key)?.jobId).toBe("setup-new");
-    expect(
-      f.store.prepare("SELECT DISTINCT pid FROM idempotency WHERE owner='setup'").all(),
-    ).toHaveLength(2);
-    await lifecycle.shutdown();
-    expect(calls.slice(-2)).toEqual(["drain-2", "stop-2"]);
   });
 });

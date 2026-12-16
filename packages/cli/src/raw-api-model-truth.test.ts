@@ -7,7 +7,6 @@ import { createFakeHarness } from "@claudexor/harness-fake";
 import {
   ControlHarnessAccountModelsResponse,
   ControlHarnessModelsResponse,
-  ControlSettingsUpdateRequest,
   CredentialProfile,
   GlobalConfig,
 } from "@claudexor/schema";
@@ -21,7 +20,7 @@ import {
   harnessModels,
 } from "./registry.js";
 import { noProjectRepoRoot } from "@claudexor/util";
-import { assertSettingsPatchValid, settingsControlServices } from "./settings-service.js";
+import { settingsControlServices } from "./settings-service.js";
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -47,10 +46,10 @@ describe("the openrouter registry instance over its typed catalog (#393, #145, #
   it("declares its routing variants once, in the registry, and the manifest carries them", async () => {
     const manifest = await buildRegistry({ includeFakes: false }).get("openrouter")!.discover();
     expect(manifest.capabilities.model_routing_variants).toEqual(OPENROUTER_ROUTING_VARIANTS);
-    expect(OPENROUTER_ROUTING_VARIANTS.map((variant) => variant.suffix)).toEqual([
-      ":nitro",
-      ":floor",
-      ":exacto",
+    expect(manifest.capabilities.model_routing_variants).toEqual([
+      { suffix: ":nitro", billing: "service_tier" },
+      { suffix: ":floor", billing: "service_tier" },
+      { suffix: ":exacto", billing: "base" },
     ]);
     expect(manifest.capabilities.model_refused_variants).toEqual(OPENROUTER_REFUSED_VARIANTS);
     expect(OPENROUTER_REFUSED_VARIANTS).toEqual([
@@ -94,47 +93,14 @@ describe("the openrouter registry instance over its typed catalog (#393, #145, #
     );
   });
 
-  it("admits a settings write an unavailable catalog cannot verify with its note; a rejected key refuses typed", async () => {
-    const patch = ControlSettingsUpdateRequest.parse({
-      harnesses: { openrouter: { defaultModel: "vendor/m" } },
-    });
-    const current = { goal: "auto" as const, qualityTiers: {}, harnesses: {} };
-    routerAnswers(() => new Response("upstream down", { status: 503 }));
-    const notes: string[] = [];
-    await assertSettingsPatchValid(patch, current, notes);
-    expect(notes).toEqual([
-      "harness 'openrouter' defaultModel 'vendor/m' (truth source: api): the live model catalog " +
-        'could not be read (http_status; HTTP 503: upstream down), so model "vendor/m" could not ' +
-        "be verified; it is sent unchanged on the same key and the provider accepts or refuses it",
-    ]);
-    routerAnswers(() => new Response("bad key", { status: 401 }));
-    const write = assertSettingsPatchValid(patch, current);
-    await expect(write).rejects.toMatchObject({
-      code: "model_catalog_unavailable",
-      status: 409,
-      retryable: false,
-      context: { cause: "auth_rejected", httpStatus: 401 },
-    });
-    await expect(write).rejects.toThrow(
-      "harness 'openrouter' refused defaultModel 'vendor/m' (truth source: api): the live model " +
-        "catalog could not be read (auth_rejected; HTTP 401: bad key), so model " +
-        '"vendor/m" cannot be verified',
-    );
-    // A model a readable catalog does not list keeps the ordinary invalid_request refusal.
-    catalog([{ id: "vendor/other" }]);
-    await expect(assertSettingsPatchValid(patch, current)).rejects.toMatchObject({
-      code: "invalid_request",
-      status: 400,
-    });
-  });
-
-  it("answers POST /settings over real HTTP: persisted with the note on 503, typed 409 on 401", async () => {
+  it("writes settings over HTTP with a 503 note and distinguishes a rejected key from an unlisted model", async () => {
     // The catalog is a LOCAL endpoint; the settings write goes through the
     // daemon's own problem projection, as the app and CLI receive it.
     let status = 503;
     const catalogServer = createServer((_req, res) => {
       res.statusCode = status;
-      res.end(status === 401 ? "bad key" : "upstream down");
+      if (status === 200) res.end(JSON.stringify({ data: [{ id: "vendor/other" }] }));
+      else res.end(status === 401 ? "bad key" : "upstream down");
     });
     await new Promise<void>((ready) => catalogServer.listen(0, "127.0.0.1", ready));
     const catalogPort = (catalogServer.address() as AddressInfo).port;
@@ -160,15 +126,29 @@ describe("the openrouter registry instance over its typed catalog (#393, #145, #
       };
       expect(saved.harnesses.openrouter.defaultModel).toBe("vendor/m");
       expect(saved.notes).toEqual([
-        expect.stringContaining('model "vendor/m" could not be verified; it is sent unchanged'),
+        "harness 'openrouter' defaultModel 'vendor/m' (truth source: api): the live model catalog " +
+          'could not be read (http_status; HTTP 503: upstream down), so model "vendor/m" could not ' +
+          "be verified; it is sent unchanged on the same key and the provider accepts or refuses it",
       ]);
       status = 401;
       const rejected = await write();
       expect(rejected.status).toBe(409);
       expect(await rejected.json()).toMatchObject({
         code: "model_catalog_unavailable",
+        message: expect.stringContaining(
+          "harness 'openrouter' refused defaultModel 'vendor/m' (truth source: api): the live model " +
+            "catalog could not be read (auth_rejected; HTTP 401: bad key), so model " +
+            '"vendor/m" cannot be verified',
+        ),
         retryable: false,
         context: { cause: "auth_rejected", httpStatus: 401 },
+      });
+      status = 200;
+      const absent = await write();
+      expect(absent.status).toBe(400);
+      expect(await absent.json()).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("vendor/other"),
       });
     } finally {
       await server.stop();

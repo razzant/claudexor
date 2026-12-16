@@ -12,7 +12,7 @@ import {
   type JournalRecord,
 } from "./frame-codec.js";
 import { readFrames, type FrameReadResult } from "./frame-reader.js";
-import type { JournalFold } from "./journal-fold.js";
+import { keepEverything, type JournalFold } from "./journal-fold.js";
 
 let root: string;
 beforeEach(() => {
@@ -95,7 +95,8 @@ describe("positional frame reader", () => {
   it("matches replayFrames on a clean multi-frame journal and reports disk chain state", () => {
     const batch = ordinaryFrames(40);
     const { positional } = equivalent(batch.bytes);
-    expect(positional.retained).toHaveLength(40);
+    expect(positional.retained).toEqual(batch.records);
+    expect(readBytes(batch.bytes, { fold: keepEverything })).toEqual(positional);
     expect(positional).toMatchObject({
       epoch: "epoch-test",
       nextSeq: 41,
@@ -117,16 +118,20 @@ describe("positional frame reader", () => {
   });
 
   it.each([
-    ["prefix checksum", (bytes: Buffer, at: number) => bytes.writeUInt32BE(999, at + 14)],
-    ["frame hash", (bytes: Buffer, at: number) => (bytes[at + 60] ^= 1)],
-    ["magic", (bytes: Buffer, at: number) => (bytes[at] ^= 0xff)],
-  ])("matches replayFrames on mid-file %s corruption", (_name, mutate) => {
+    [
+      "prefix checksum",
+      "frame prefix checksum mismatch",
+      (bytes: Buffer, at: number) => bytes.writeUInt32BE(999, at + 14),
+    ],
+    ["frame hash", "frame checksum mismatch", (bytes: Buffer, at: number) => (bytes[at + 60] ^= 1)],
+    ["magic", "frame magic mismatch", (bytes: Buffer, at: number) => (bytes[at] ^= 0xff)],
+  ])("matches replayFrames on mid-file %s corruption", (_name, reason, mutate) => {
     const batch = ordinaryFrames(6);
     const bytes = Buffer.from(batch.bytes);
     mutate(bytes, batch.records[3]!.byteOffset);
     const { legacy } = equivalent(bytes);
     expect(legacy.records).toHaveLength(3);
-    expect(legacy.error?.offset).toBe(batch.records[3]!.byteOffset);
+    expect(legacy.error).toEqual({ offset: batch.records[3]!.byteOffset, reason });
   });
 
   it("matches replayFrames on a broken hash chain", () => {
@@ -175,13 +180,22 @@ describe("positional frame reader", () => {
     expect(torn.incompleteOffset).toBe(batch.records[2]!.byteOffset);
   });
 
-  it("reads frames larger than the read-ahead window through an exact buffer", () => {
-    const batch = ordinaryFrames(3, undefined, (n) => ({ n, blob: "x".repeat(5 * 1024 * 1024) }));
+  it("keeps payloads detached across reads of frames larger than the read-ahead window", () => {
+    const data = (n: number) => ({
+      n,
+      nested: { deep: [n] },
+      blob: String(n).repeat(5 * 1024 * 1024),
+    });
+    const batch = ordinaryFrames(3, undefined, data);
     const { positional } = equivalent(batch.bytes);
-    expect(positional.retained).toHaveLength(3);
-    expect((positional.retained[2]!.payload as { blob: string }).blob).toHaveLength(
-      5 * 1024 * 1024,
-    );
+    const again = readBytes(batch.bytes);
+    const payload = (record: JournalRecord) => record.payload as ReturnType<typeof data>;
+    for (const result of [positional, again]) {
+      expect(result.retained.map((record) => payload(record).nested.deep)).toEqual([[0], [1], [2]]);
+      expect(result.retained).toEqual(batch.records);
+    }
+    payload(again.retained[0]!).nested.deep[0] = -1;
+    expect(payload(positional.retained[0]!).nested.deep).toEqual([0]);
   });
 
   it("applies the fold while streaming and keeps disk chain state when the last frame is dropped", () => {
@@ -228,15 +242,5 @@ describe("positional frame reader", () => {
     } finally {
       closeSync(fd);
     }
-  });
-
-  it("returns records detached from the read buffer", () => {
-    const batch = ordinaryFrames(2, undefined, (n) => ({ n, nested: { deep: [n] } }));
-    const result = readBytes(batch.bytes);
-    const payloads = result.retained.map((record) => JSON.stringify(record.payload));
-    const again = readBytes(batch.bytes);
-    expect(again.retained.map((record: JournalRecord) => JSON.stringify(record.payload))).toEqual(
-      payloads,
-    );
   });
 });

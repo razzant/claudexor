@@ -62,6 +62,7 @@ it.each(["lookup", "children"] as const)(
       closed = resolve;
     });
     const project = vi.fn(async () => JSON.stringify({ projected: true }));
+    const cursor = vi.fn(async () => 0);
     let held = true;
     const block = async (at: string): Promise<void> => {
       if (held && phase === at) {
@@ -84,7 +85,7 @@ it.each(["lookup", "children"] as const)(
               return [];
             },
             project,
-            cursor: async () => 0,
+            cursor,
             serialized: (response, body) => response.end(body),
             json: (response, status, body) => {
               response.writeHead(status, { "content-type": "application/json" });
@@ -111,11 +112,13 @@ it.each(["lookup", "children"] as const)(
       release();
       await Promise.all(pending);
       expect(project).not.toHaveBeenCalled();
+      expect(cursor).toHaveBeenCalledTimes(phase === "lookup" ? 0 : 1);
       held = false;
       const live = await fetch(url);
       expect(live.status).toBe(200);
       expect(await live.json()).toEqual({ projected: true });
       expect(project).toHaveBeenCalledOnce();
+      expect(cursor).toHaveBeenCalledTimes(phase === "lookup" ? 1 : 2);
     } finally {
       release();
       client.destroy();

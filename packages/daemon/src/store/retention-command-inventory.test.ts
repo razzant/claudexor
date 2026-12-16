@@ -40,9 +40,11 @@ beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-inventory-")));
 });
 afterEachClosed(async () => {
+  const ownedRoot = root,
+    ownedStores = stores.splice(0);
   for (const controller of controllers.splice(0)) await controller.stop();
-  for (const store of stores.splice(0)) await store.close();
-  return () => rmSync(root, { recursive: true, force: true });
+  for (const store of ownedStores) await store.close();
+  return () => rmSync(ownedRoot, { recursive: true, force: true });
 });
 async function openStore(): Promise<EngineStore> {
   const entry = resolve(import.meta.dirname, "../../dist/store/flusher-worker.js");
@@ -100,8 +102,8 @@ function seed(store: EngineStore, rows: readonly Row[]): void {
   });
 }
 
-function counting(store: EngineStore) {
-  const fetched = { notIndexedRows: 0, indexedRows: 0 };
+function counting(store: EngineStore, live: number) {
+  const fetched = { notIndexedRows: 0, indexedRows: 0, liveModels: 0, liveMaintenance: 0 };
   const proxy = new Proxy(store, {
     get(target, key) {
       if (key !== "prepare") {
@@ -112,13 +114,18 @@ function counting(store: EngineStore) {
         const statement = target.prepare(sql);
         const notIndexed = /FROM command NOT INDEXED/.test(sql);
         const indexed = /FROM command INDEXED BY/.test(sql);
-        if (!notIndexed && !indexed) return statement;
+        if (!/\bFROM\s+command\b/i.test(sql)) return statement;
         return new Proxy(statement, {
           get(inner, name) {
             const value = Reflect.get(inner, name, inner) as Function;
             if (name !== "all") return typeof value === "function" ? value.bind(inner) : value;
             return (...args: unknown[]) => {
-              const rows = value.apply(inner, args) as unknown[];
+              const rows = value.apply(inner, args) as Pick<Row, "kind" | "pid">[];
+              for (const row of rows) {
+                if (row.pid !== live) continue;
+                if (row.kind === "model") fetched.liveModels++;
+                if (row.kind === "maintenance") fetched.liveMaintenance++;
+              }
               if (notIndexed) fetched.notIndexedRows += rows.length;
               if (indexed) fetched.indexedRows += rows.length;
               return rows;
@@ -151,7 +158,7 @@ async function inventory(store: EngineStore, live: number, indexed: boolean) {
 }
 
 describeStore("indexed and off-thread retention command inventory", () => {
-  it("matches the unfiltered page oracle across live/archived generations while touching zero model rows", async () => {
+  it("matches the full inventory without returning live model or maintenance rows", async () => {
     const store = await openStore();
     const [live, archived] = store.transaction(() => {
       const l = createPartition(store, "global");
@@ -198,45 +205,6 @@ describeStore("indexed and off-thread retention command inventory", () => {
       { id: "mystery", pid: live, kind: "product", state: "unexpected" },
       { id: "dir", pid: live, kind: "product", state: "running", runId: "dir-run", runDir: dir },
       { id: "delivery-1", pid: live, kind: "delivery", state: "succeeded" },
-      { id: "seed-alias", pid: live, kind: "product", state: "succeeded", runId: "seed-run" },
-      ...noise("model-c", live, 400, 1),
-    ]);
-    const before = counting(store);
-    const after = counting(store);
-    const expected = await inventory(before.store, live, false);
-    const actual = await inventory(after.store, live, true);
-    expect(actual).toEqual(expected);
-    expect(expected.referencedRunIds).toEqual(
-      expect.arrayContaining(["base-run", "retry-run", "plan-run", "seed-run"]),
-    );
-    expect(expected.records.map((r) => r.runId)).toContain("arch-run");
-    expect(expected.nativeReferenceError).toContain("mystery");
-    expect(expected.nativeReferenceError).not.toContain("lost-owner");
-    expect(expected.hasActiveCommands).toBe(true);
-    expect(expected.nativeWatchRunDirs).toEqual([dir]);
-    // Zero NOT INDEXED scans on command in the indexed path, and none of the 3,900 live model rows read!
-    expect(after.fetched.notIndexedRows).toBe(0);
-    expect(after.fetched.indexedRows).toBeLessThan(600);
-
-    for (const sql of [
-      INVENTORY_LIVE_PRODUCT_FIRST_SQL,
-      INVENTORY_LIVE_PRODUCT_NEXT_SQL,
-      INVENTORY_LIVE_DELIVERY_SQL,
-      INVENTORY_NONLIVE_PARTITION_SQL,
-    ]) {
-      const plan = queryPlan(store, sql).join("\n");
-      expect(plan).not.toMatch(/^SCAN command$/m);
-    }
-  });
-
-  it("ignores unsettled delivery.run.message and records unsettled non-message deliveries as holds instead of throwing", async () => {
-    const store = await openStore();
-    const live = store.transaction(() => {
-      const g = createPartition(store, "global");
-      setGlobalGenerationInTx(store, g.pid);
-      return g.pid;
-    });
-    seed(store, [
       {
         id: "delivery-msg",
         pid: live,
@@ -253,9 +221,16 @@ describeStore("indexed and off-thread retention command inventory", () => {
         scopeRoot: "/repo/apply",
         state: "running",
       },
+      { id: "seed-alias", pid: live, kind: "product", state: "succeeded", runId: "seed-run" },
+      ...noise("model-c", live, 400, 1),
     ]);
-    for (const indexed of [false, true]) {
-      const result = await inventory(store, live, indexed);
+    const before = counting(store, live);
+    const after = counting(store, live);
+    const expected = await inventory(before.store, live, false);
+    const actual = await inventory(after.store, live, true);
+    expect(actual).toEqual(expected);
+    // A pending message does not hold the workspace, but an unfinished Apply does.
+    for (const result of [expected, actual]) {
       expect(result.unsettledDeliveries).toEqual([
         {
           id: "delivery-apply",
@@ -264,6 +239,29 @@ describeStore("indexed and off-thread retention command inventory", () => {
           scopeRoot: "/repo/apply",
         },
       ]);
+    }
+    expect(expected.referencedRunIds).toEqual(
+      expect.arrayContaining(["base-run", "retry-run", "plan-run", "seed-run"]),
+    );
+    expect(expected.records.map((r) => r.runId)).toContain("arch-run");
+    expect(expected.nativeReferenceError).toContain("mystery");
+    expect(expected.nativeReferenceError).not.toContain("lost-owner");
+    expect(expected.hasActiveCommands).toBe(true);
+    expect(expected.nativeWatchRunDirs).toEqual([dir]);
+    // Count returned rows, including an unhinted SELECT, independently of the plan checks.
+    expect(before.fetched).toMatchObject({ liveModels: 2599, liveMaintenance: 1301 });
+    expect(after.fetched).toMatchObject({ liveModels: 0, liveMaintenance: 0 });
+    expect(after.fetched.notIndexedRows).toBe(0);
+    expect(after.fetched.indexedRows).toBeLessThan(600);
+
+    for (const sql of [
+      INVENTORY_LIVE_PRODUCT_FIRST_SQL,
+      INVENTORY_LIVE_PRODUCT_NEXT_SQL,
+      INVENTORY_LIVE_DELIVERY_SQL,
+      INVENTORY_NONLIVE_PARTITION_SQL,
+    ]) {
+      const plan = queryPlan(store, sql).join("\n");
+      expect(plan).not.toMatch(/^SCAN command$/m);
     }
   });
 
@@ -308,12 +306,12 @@ describeStore("indexed and off-thread retention command inventory", () => {
         state: "succeeded",
       })),
     );
-    expect(
-      changes.current(({ table, id }) => {
-        readIds.push(`${table}:${id}`);
-      }),
-    ).toBe(true);
+    const observe = () => changes.current(({ table, id }) => readIds.push(`${table}:${id}`));
+    expect(observe()).toBe(true);
     expect(readIds).toEqual([]);
+    seed(store, [{ id: "next-product", pid: live, kind: "product", state: "queued" }]);
+    expect(observe()).toBe(true);
+    expect(readIds).toEqual(["command:next-product"]);
     changes.close();
     snapshot.close?.();
   });
@@ -340,10 +338,13 @@ describeStore("indexed and off-thread retention command inventory", () => {
       seen.push(...page.map((row) => row.id));
       if (!mutated) {
         mutated = true;
+        const rowid = store.prepare("SELECT rowid FROM command WHERE id=?");
+        expect(rowid.get("r-1499")).toEqual({ rowid: 1500 });
         store.transaction(() => {
           store.prepare("DELETE FROM command WHERE id='r-1499'").run();
         });
         seed(store, [{ id: "reused-f", pid: live, kind: "product", state: "succeeded" }]);
+        expect(rowid.get("reused-f")).toEqual({ rowid: 1500 });
       }
     }
     expect(seen.at(-1)).toBe("reused-f");
@@ -472,9 +473,14 @@ describeStore("indexed and off-thread retention command inventory", () => {
 
     const pass1 = await diskRetentionReferences(store, new Set(), undefined, maintenance);
     expect(pass1.laneThreadIds!("/unused").has("th-quar")).toBe(true);
-    expect(pass1.referencedRunIds.has("ir-269")).toBe(true);
-    expect(pass1.referencedRunIds.has("turn-run-269")).toBe(true);
-    expect(pass1.nativeSessions.get("codex")?.size).toBe(270);
+    const indices = Array.from({ length: 270 }, (_, i) => i);
+    for (const prefix of ["ir-", "turn-run-"]) {
+      const ids = [...pass1.referencedRunIds].filter((id) => id.startsWith(prefix));
+      expect(new Set(ids)).toEqual(new Set(indices.map((i) => prefix + i)));
+    }
+    expect(pass1.nativeSessions.get("codex")).toEqual(
+      new Set(indices.map((i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`)),
+    );
     expect(pass1.referencedRunIds.has("cont-anc")).toBe(true);
     pass1.close?.();
 

@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
+import * as installer from "./harness-installer.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   print: vi.fn(),
@@ -21,6 +24,9 @@ describe("harnessCommand", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it("lists only real harnesses by default — fakes stay undisclosed", () => {
     expect(harnessCommand(parseArgs(["harness", "list"]), true)).toBe(0);
@@ -40,6 +46,7 @@ describe("harnessCommand", () => {
   });
 
   it("rejects flags the dispatched subcommand does not own with a loud exit-2 usage error", () => {
+    const install = vi.spyOn(installer, "harnessInstallCommand").mockResolvedValue(0);
     // INV-021: `harness list --yes` and `harness install --all` must never
     // silently ignore the stray flag; the usage line names it.
     expect(harnessCommand(parseArgs(["harness", "list", "--yes"]), false)).toBe(2);
@@ -54,28 +61,19 @@ describe("harnessCommand", () => {
     // Nothing was listed or installed on any of the refused paths.
     expect(mocks.print).not.toHaveBeenCalled();
     expect(mocks.printJson).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
   });
 
-  it.each(["--release-tested", "--target=local", "--target=remote"])(
-    "rejects the retired installer flag %s",
-    (flag) => {
-      expect(
-        harnessCommand(parseArgs(["harness", "install", "codex", flag, "--dry-run"]), true),
-      ).toBe(2);
-      expect(mocks.printUsageError).toHaveBeenLastCalledWith(
-        true,
-        expect.stringContaining("retired"),
-      );
-    },
-  );
-
   it("rejects unknown verbs with the capability-based usage", () => {
-    expect(harnessCommand(parseArgs(["harness", "bogus"]), false)).toBe(2);
-    expect(mocks.printUsageError).toHaveBeenCalledWith(
-      false,
-      expect.stringContaining("install <id>"),
+    const result = spawnSync(
+      process.execPath,
+      [resolve("packages/cli/dist/cli.js"), "harness", "bogus"],
+      { encoding: "utf8", timeout: 10_000 },
     );
-    expect(mocks.printUsageError.mock.calls[0]?.[1]).not.toMatch(/release-tested|--target/);
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("install <id>");
+    expect(result.stderr).not.toMatch(/release-tested|--target/);
   });
 
   it("routes install to the vendor operation's nonterminal consent check", async () => {

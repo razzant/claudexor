@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -10,10 +11,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { CLAUDEXOR_VERSION } from "@claudexor/util";
 import { describe, expect, it } from "vitest";
-import { pluginCommandErrorResult, runPluginCommand } from "./plugins.js";
+import { runPluginCommand } from "./plugins.js";
 
 const MANAGED_VERSION_MARKER = `claudexor:managed host-plugin-lifecycle; version=${CLAUDEXOR_VERSION}`;
 
@@ -131,26 +132,33 @@ function oldThinShimManifest(): string {
 }
 
 describe("plugin lifecycle", () => {
-  it("formats structured JSON preflight failures for invalid plugin CLI input", () => {
-    expect(pluginCommandErrorResult("bogus", "all", false, 2, "bad verb")).toEqual({
-      verb: "bogus",
-      target: "all",
-      dryRun: false,
-      results: [],
-      ok: false,
-      exitCode: 2,
-      error: "bad verb",
-    });
-    expect(pluginCommandErrorResult("status", "bogus", true, 2, "bad target")).toEqual({
-      verb: "status",
-      target: "bogus",
-      dryRun: true,
-      results: [],
-      ok: false,
-      exitCode: 2,
-      error: "bad target",
-    });
-  });
+  it.each([
+    { verb: "bogus", target: "all", dryRun: false, reason: /^usage: claudexor plugin / },
+    { verb: "status", target: "bogus", dryRun: true, reason: /unknown plugin target 'bogus'/ },
+  ])(
+    "returns a JSON preflight failure for plugin $verb $target",
+    async ({ verb, target, dryRun, reason }) => {
+      await withTempHome(({ dir }) => {
+        const args = [resolve("packages/cli/dist/cli.js"), "plugin", verb, target, "--json"];
+        if (dryRun) args.push("--dry-run");
+        const result = spawnSync(process.execPath, args, {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 10_000,
+        });
+        expect(result.status, result.stderr).toBe(2);
+        expect(JSON.parse(result.stdout)).toEqual({
+          verb,
+          target,
+          dryRun,
+          results: [],
+          ok: false,
+          exitCode: 2,
+          error: expect.stringMatching(reason),
+        });
+      });
+    },
+  );
 
   it("composes and restores an existing Claude statusLine without overwriting drift", async () => {
     await withTempHome(async ({ home }) => {
@@ -202,12 +210,13 @@ describe("plugin lifecycle", () => {
     await withTempHome(async ({ home, config, cli }) => {
       const install = await runPluginCommand("install", "all");
       expect(install.exitCode).toBe(0);
-      expect(install.results.map((r) => [r.host, r.state])).toEqual([
+      const installed = [
         ["cursor", "installed"],
         ["claude", "installed"],
         ["codex", "registered"],
         ["opencode", "installed"],
-      ]);
+      ];
+      expect(install.results.map((r) => [r.host, r.state])).toEqual(installed);
       const claudeManifest = readJson(
         join(home, ".claude", "skills", "claudexor", ".claude-plugin", "plugin.json"),
       );
@@ -240,8 +249,6 @@ describe("plugin lifecycle", () => {
       expect(cursorManifest.skills).toEqual(["skills/claudexor"]);
       expect(cursorManifest.displayName).toBeUndefined();
       expect(cursorManifest.publisher).toBeUndefined();
-      for (const p of [...cursorManifest.commands, ...cursorManifest.skills])
-        expect(p).not.toContain("*");
       expect(existsSync(join(home, ".cursor", "plugins", "local", "claudexor", "mcp.json"))).toBe(
         true,
       );
@@ -286,140 +293,88 @@ describe("plugin lifecycle", () => {
       expect(opencode.mcp.claudexor.command.slice(-2)).toEqual(["mcp", "serve"]);
       expect(opencode.mcp.claudexor.environment.CLAUDEXOR_CONFIG_DIR).toBe(config);
       expect(existsSync(join(config, "plugins", "state.json"))).toBe(true);
-      const goldenFiles = [
-        ".claude/skills/claudexor/.claude-plugin/plugin.json",
-        ".claude/skills/claudexor/.mcp.json",
-        ".claude/skills/claudexor/commands/claudexor.md",
-        ".claude/skills/claudexor/skills/claudexor/SKILL.md",
-        ".codex/plugins/claudexor/.codex-plugin/plugin.json",
-        ".codex/plugins/claudexor/.mcp.json",
-        ".codex/plugins/claudexor/skills/claudexor/SKILL.md",
-        ".cursor/plugins/local/claudexor/.cursor-plugin/plugin.json",
-        ".cursor/plugins/local/claudexor/commands/claudexor.md",
-        ".cursor/plugins/local/claudexor/mcp.json",
-        ".config/opencode/commands/claudexor.md",
-        ".config/opencode/plugins/claudexor.js",
-        ".config/opencode/skills/claudexor/SKILL.md",
+      const mcp = [
+        '  "mcpServers": {',
+        '      "command": "<NODE>",',
+        '        "CLAUDEXOR_MANAGED": "claudexor:managed host-plugin-lifecycle",',
+        '        "CLAUDEXOR_CONFIG_DIR": "<CONFIG>",',
       ];
-      const snapshot = Object.fromEntries(
-        goldenFiles.map((file) => {
-          const text = readFileSync(join(home, file), "utf8");
-          return [
-            file,
-            normalizeHome(text, home, cli, config)
-              .split("\n")
-              .filter(
-                (line) =>
-                  (line.includes("claudexor:managed host-plugin-lifecycle") &&
-                    !line.includes("env CLAUDEXOR_MANAGED=")) ||
-                  line.includes('"CLAUDEXOR_CONFIG_DIR"') ||
-                  line.includes('"skills"') ||
-                  line.includes('"mcpServers"') ||
-                  line.includes('"experimental.chat.system.transform"') ||
-                  line.includes('"command"') ||
-                  line.includes('"longDescription"') ||
-                  line.includes("MCP run tools enqueue work") ||
-                  line.includes("Readiness has separate owners") ||
-                  line.includes("For durable MCP conversations"),
-              ),
-          ];
-        }),
-      );
-      expect(snapshot).toEqual({
+      const skill = [
+        `<!-- ${MANAGED_VERSION_MARKER} -->`,
+        'MCP run tools enqueue work and return a durable handle (`jobId`, and `runId` once bound), not terminal output or a live thread. Follow the handle with `claudexor_run_status`/`claudexor_run_result` (or the CLI) before claiming the answer, completion, or applyability. Public one-shot launches accept an optional caller `idempotencyKey` with an explicit `repoPath` (or, where `claudexor_ask` advertises it, `noProject: true` for a general question with no project); recover an unknown response with the same key and arguments. `claudexor_runs_wait` observes 1..1000 `targets` entries shaped `{runId, seen?}` with compact positional summaries and attention indexes; for example, `{"targets":[{"runId":"job-a"},{"runId":"job-b"}],"waitMs":0}`. Echo each summary token as `seen` to suppress unchanged terminal or question attention; a token is neither an event cursor nor an answer. Read output and question bodies separately with `claudexor_run_result` and `claudexor_run_interactions`; read abort or timeout never cancels the worker. A `problems` response keeps healthy summaries: retain their handles/tokens, reconcile `not_found` against store/receipts/group and remove only obsolete watch targets, retry `snapshot_unavailable` with bounded backoff, and keep `not_observed` for a later read. Echo the null token of a problem row as its `seen` to acknowledge that problem and keep waiting for the healthy targets (an older daemon refuses that null; omit `seen` there); never busy-loop unchanged problems or infer permission to relaunch. `claudexor_run_wait` returns already written events first, even beside a pending question, then a batch (or the first event with `wake: "event"`); resume with `nextSeq` as `afterSeq`, read an `oversizedEvent` in parts with `claudexor_run_event_read`, and never treat timeout or cancelled observation as a stopped worker. `claudexor_run_message` sends an authorized correction with an explicit message key; accepted is not observed delivery, a pending blocking question refuses it (an async one does not, and no message answers a question), and an unknown outcome needs the same key/body. `claudexor_run_continue` submits an authorized terminal-run successor with optional empty prompt; only mode, scope, execution, harness, model, strictModel and prompt-cache lifetime carry over (this tool cannot change strictModel; another lifetime, Default included, needs a new run), plus the selector and level of each inherited `family/<key>` or Cursor `context/<context>/<level id>` lane. A restated effort for a Cursor context selector must match its encoded level or the run is refused. Restate the access, web, account, other effort, budget, time and review controls the successor must keep. None of these controls expands Delegate authority.',
+        "Readiness has separate owners: `claudexor_status`/doctor is the aggregate/default-store projection, `claudexor_accounts` is the server-authored exact-profile readiness/quota snapshot, `claudexor_capabilities` declares setup transport, and `claudexor models --harness <id>` is default-route discovery rather than a named profile entitlement. An unpinned request may still be admitted through the canonical account pool when it selects a ready exact profile; only a genuinely profile-less/default fallback depends on doctor status. For a selected profile, strict run/reviewer preflight owns model admission and result telemetry owns the observed profile/model route. `unknown/not_run`, stale quota, or unavailable inventory is uncertainty/refusal; `external_terminal` means the supported client terminal attach path and is not itself unreadiness.",
+      ];
+      const command = [
+        ...skill,
+        "For durable MCP conversations, create once with `claudexor_thread_create`, continue with `claudexor_thread_turn`, and inspect with `claudexor_thread_read`. These tools do not expose portable native vendor sessions or a live vendor conversation. Ask for an explicit repo path if the target project is ambiguous.",
+      ];
+      const goldenFiles = {
         ".claude/skills/claudexor/.claude-plugin/plugin.json": [
           '  "description": "Claudexor control plane host integration (claudexor:managed host-plugin-lifecycle)",',
           '    "marker": "claudexor:managed host-plugin-lifecycle",',
         ],
-        ".claude/skills/claudexor/.mcp.json": [
-          '  "mcpServers": {',
-          '      "command": "<NODE>",',
-          '        "CLAUDEXOR_MANAGED": "claudexor:managed host-plugin-lifecycle",',
-          '        "CLAUDEXOR_CONFIG_DIR": "<CONFIG>",',
-        ],
-        ".claude/skills/claudexor/commands/claudexor.md": [
-          `<!-- ${MANAGED_VERSION_MARKER} -->`,
-          'MCP run tools enqueue work and return a durable handle (`jobId`, and `runId` once bound), not terminal output or a live thread. Follow the handle with `claudexor_run_status`/`claudexor_run_result` (or the CLI) before claiming the answer, completion, or applyability. Public one-shot launches accept an optional caller `idempotencyKey` with an explicit `repoPath` (or, where `claudexor_ask` advertises it, `noProject: true` for a general question with no project); recover an unknown response with the same key and arguments. `claudexor_runs_wait` observes 1..1000 `targets` entries shaped `{runId, seen?}` with compact positional summaries and attention indexes; for example, `{"targets":[{"runId":"job-a"},{"runId":"job-b"}],"waitMs":0}`. Echo each summary token as `seen` to suppress unchanged terminal or question attention; a token is neither an event cursor nor an answer. Read output and question bodies separately with `claudexor_run_result` and `claudexor_run_interactions`; read abort or timeout never cancels the worker. A `problems` response keeps healthy summaries: retain their handles/tokens, reconcile `not_found` against store/receipts/group and remove only obsolete watch targets, retry `snapshot_unavailable` with bounded backoff, and keep `not_observed` for a later read. Echo the null token of a problem row as its `seen` to acknowledge that problem and keep waiting for the healthy targets (an older daemon refuses that null; omit `seen` there); never busy-loop unchanged problems or infer permission to relaunch. `claudexor_run_wait` returns already written events first, even beside a pending question, then a batch (or the first event with `wake: "event"`); resume with `nextSeq` as `afterSeq`, read an `oversizedEvent` in parts with `claudexor_run_event_read`, and never treat timeout or cancelled observation as a stopped worker. `claudexor_run_message` sends an authorized correction with an explicit message key; accepted is not observed delivery, a pending blocking question refuses it (an async one does not, and no message answers a question), and an unknown outcome needs the same key/body. `claudexor_run_continue` submits an authorized terminal-run successor with optional empty prompt; only mode, scope, execution, harness, model, strictModel and prompt-cache lifetime carry over (this tool cannot change strictModel; another lifetime, Default included, needs a new run), plus the selector and level of each inherited `family/<key>` or Cursor `context/<context>/<level id>` lane. A restated effort for a Cursor context selector must match its encoded level or the run is refused. Restate the access, web, account, other effort, budget, time and review controls the successor must keep. None of these controls expands Delegate authority.',
-          "Readiness has separate owners: `claudexor_status`/doctor is the aggregate/default-store projection, `claudexor_accounts` is the server-authored exact-profile readiness/quota snapshot, `claudexor_capabilities` declares setup transport, and `claudexor models --harness <id>` is default-route discovery rather than a named profile entitlement. An unpinned request may still be admitted through the canonical account pool when it selects a ready exact profile; only a genuinely profile-less/default fallback depends on doctor status. For a selected profile, strict run/reviewer preflight owns model admission and result telemetry owns the observed profile/model route. `unknown/not_run`, stale quota, or unavailable inventory is uncertainty/refusal; `external_terminal` means the supported client terminal attach path and is not itself unreadiness.",
-          "For durable MCP conversations, create once with `claudexor_thread_create`, continue with `claudexor_thread_turn`, and inspect with `claudexor_thread_read`. These tools do not expose portable native vendor sessions or a live vendor conversation. Ask for an explicit repo path if the target project is ambiguous.",
-        ],
-        ".claude/skills/claudexor/skills/claudexor/SKILL.md": [
-          `<!-- ${MANAGED_VERSION_MARKER} -->`,
-          'MCP run tools enqueue work and return a durable handle (`jobId`, and `runId` once bound), not terminal output or a live thread. Follow the handle with `claudexor_run_status`/`claudexor_run_result` (or the CLI) before claiming the answer, completion, or applyability. Public one-shot launches accept an optional caller `idempotencyKey` with an explicit `repoPath` (or, where `claudexor_ask` advertises it, `noProject: true` for a general question with no project); recover an unknown response with the same key and arguments. `claudexor_runs_wait` observes 1..1000 `targets` entries shaped `{runId, seen?}` with compact positional summaries and attention indexes; for example, `{"targets":[{"runId":"job-a"},{"runId":"job-b"}],"waitMs":0}`. Echo each summary token as `seen` to suppress unchanged terminal or question attention; a token is neither an event cursor nor an answer. Read output and question bodies separately with `claudexor_run_result` and `claudexor_run_interactions`; read abort or timeout never cancels the worker. A `problems` response keeps healthy summaries: retain their handles/tokens, reconcile `not_found` against store/receipts/group and remove only obsolete watch targets, retry `snapshot_unavailable` with bounded backoff, and keep `not_observed` for a later read. Echo the null token of a problem row as its `seen` to acknowledge that problem and keep waiting for the healthy targets (an older daemon refuses that null; omit `seen` there); never busy-loop unchanged problems or infer permission to relaunch. `claudexor_run_wait` returns already written events first, even beside a pending question, then a batch (or the first event with `wake: "event"`); resume with `nextSeq` as `afterSeq`, read an `oversizedEvent` in parts with `claudexor_run_event_read`, and never treat timeout or cancelled observation as a stopped worker. `claudexor_run_message` sends an authorized correction with an explicit message key; accepted is not observed delivery, a pending blocking question refuses it (an async one does not, and no message answers a question), and an unknown outcome needs the same key/body. `claudexor_run_continue` submits an authorized terminal-run successor with optional empty prompt; only mode, scope, execution, harness, model, strictModel and prompt-cache lifetime carry over (this tool cannot change strictModel; another lifetime, Default included, needs a new run), plus the selector and level of each inherited `family/<key>` or Cursor `context/<context>/<level id>` lane. A restated effort for a Cursor context selector must match its encoded level or the run is refused. Restate the access, web, account, other effort, budget, time and review controls the successor must keep. None of these controls expands Delegate authority.',
-          "Readiness has separate owners: `claudexor_status`/doctor is the aggregate/default-store projection, `claudexor_accounts` is the server-authored exact-profile readiness/quota snapshot, `claudexor_capabilities` declares setup transport, and `claudexor models --harness <id>` is default-route discovery rather than a named profile entitlement. An unpinned request may still be admitted through the canonical account pool when it selects a ready exact profile; only a genuinely profile-less/default fallback depends on doctor status. For a selected profile, strict run/reviewer preflight owns model admission and result telemetry owns the observed profile/model route. `unknown/not_run`, stale quota, or unavailable inventory is uncertainty/refusal; `external_terminal` means the supported client terminal attach path and is not itself unreadiness.",
-        ],
+        ".claude/skills/claudexor/.mcp.json": mcp,
+        ".claude/skills/claudexor/commands/claudexor.md": command,
+        ".claude/skills/claudexor/skills/claudexor/SKILL.md": skill,
         ".codex/plugins/claudexor/.codex-plugin/plugin.json": [
           '  "description": "Claudexor control plane host integration (claudexor:managed host-plugin-lifecycle)",',
           '  "skills": "./skills/",',
           '  "mcpServers": "./.mcp.json",',
           '    "longDescription": "Use Claudexor for local planning, runs, races, and review through generated skills and durable-handle MCP tools.",',
         ],
-        ".codex/plugins/claudexor/.mcp.json": [
-          '  "mcpServers": {',
-          '      "command": "<NODE>",',
-          '        "CLAUDEXOR_MANAGED": "claudexor:managed host-plugin-lifecycle",',
-          '        "CLAUDEXOR_CONFIG_DIR": "<CONFIG>",',
-        ],
-        ".codex/plugins/claudexor/skills/claudexor/SKILL.md": [
-          `<!-- ${MANAGED_VERSION_MARKER} -->`,
-          'MCP run tools enqueue work and return a durable handle (`jobId`, and `runId` once bound), not terminal output or a live thread. Follow the handle with `claudexor_run_status`/`claudexor_run_result` (or the CLI) before claiming the answer, completion, or applyability. Public one-shot launches accept an optional caller `idempotencyKey` with an explicit `repoPath` (or, where `claudexor_ask` advertises it, `noProject: true` for a general question with no project); recover an unknown response with the same key and arguments. `claudexor_runs_wait` observes 1..1000 `targets` entries shaped `{runId, seen?}` with compact positional summaries and attention indexes; for example, `{"targets":[{"runId":"job-a"},{"runId":"job-b"}],"waitMs":0}`. Echo each summary token as `seen` to suppress unchanged terminal or question attention; a token is neither an event cursor nor an answer. Read output and question bodies separately with `claudexor_run_result` and `claudexor_run_interactions`; read abort or timeout never cancels the worker. A `problems` response keeps healthy summaries: retain their handles/tokens, reconcile `not_found` against store/receipts/group and remove only obsolete watch targets, retry `snapshot_unavailable` with bounded backoff, and keep `not_observed` for a later read. Echo the null token of a problem row as its `seen` to acknowledge that problem and keep waiting for the healthy targets (an older daemon refuses that null; omit `seen` there); never busy-loop unchanged problems or infer permission to relaunch. `claudexor_run_wait` returns already written events first, even beside a pending question, then a batch (or the first event with `wake: "event"`); resume with `nextSeq` as `afterSeq`, read an `oversizedEvent` in parts with `claudexor_run_event_read`, and never treat timeout or cancelled observation as a stopped worker. `claudexor_run_message` sends an authorized correction with an explicit message key; accepted is not observed delivery, a pending blocking question refuses it (an async one does not, and no message answers a question), and an unknown outcome needs the same key/body. `claudexor_run_continue` submits an authorized terminal-run successor with optional empty prompt; only mode, scope, execution, harness, model, strictModel and prompt-cache lifetime carry over (this tool cannot change strictModel; another lifetime, Default included, needs a new run), plus the selector and level of each inherited `family/<key>` or Cursor `context/<context>/<level id>` lane. A restated effort for a Cursor context selector must match its encoded level or the run is refused. Restate the access, web, account, other effort, budget, time and review controls the successor must keep. None of these controls expands Delegate authority.',
-          "Readiness has separate owners: `claudexor_status`/doctor is the aggregate/default-store projection, `claudexor_accounts` is the server-authored exact-profile readiness/quota snapshot, `claudexor_capabilities` declares setup transport, and `claudexor models --harness <id>` is default-route discovery rather than a named profile entitlement. An unpinned request may still be admitted through the canonical account pool when it selects a ready exact profile; only a genuinely profile-less/default fallback depends on doctor status. For a selected profile, strict run/reviewer preflight owns model admission and result telemetry owns the observed profile/model route. `unknown/not_run`, stale quota, or unavailable inventory is uncertainty/refusal; `external_terminal` means the supported client terminal attach path and is not itself unreadiness.",
-        ],
+        ".codex/plugins/claudexor/.mcp.json": mcp,
+        ".codex/plugins/claudexor/skills/claudexor/SKILL.md": skill,
         ".cursor/plugins/local/claudexor/.cursor-plugin/plugin.json": [
           '  "description": "Claudexor control plane host integration (claudexor:managed host-plugin-lifecycle)",',
           '  "skills": [',
           '  "mcpServers": "./mcp.json"',
         ],
-        ".cursor/plugins/local/claudexor/commands/claudexor.md": [
-          `<!-- ${MANAGED_VERSION_MARKER} -->`,
-          'MCP run tools enqueue work and return a durable handle (`jobId`, and `runId` once bound), not terminal output or a live thread. Follow the handle with `claudexor_run_status`/`claudexor_run_result` (or the CLI) before claiming the answer, completion, or applyability. Public one-shot launches accept an optional caller `idempotencyKey` with an explicit `repoPath` (or, where `claudexor_ask` advertises it, `noProject: true` for a general question with no project); recover an unknown response with the same key and arguments. `claudexor_runs_wait` observes 1..1000 `targets` entries shaped `{runId, seen?}` with compact positional summaries and attention indexes; for example, `{"targets":[{"runId":"job-a"},{"runId":"job-b"}],"waitMs":0}`. Echo each summary token as `seen` to suppress unchanged terminal or question attention; a token is neither an event cursor nor an answer. Read output and question bodies separately with `claudexor_run_result` and `claudexor_run_interactions`; read abort or timeout never cancels the worker. A `problems` response keeps healthy summaries: retain their handles/tokens, reconcile `not_found` against store/receipts/group and remove only obsolete watch targets, retry `snapshot_unavailable` with bounded backoff, and keep `not_observed` for a later read. Echo the null token of a problem row as its `seen` to acknowledge that problem and keep waiting for the healthy targets (an older daemon refuses that null; omit `seen` there); never busy-loop unchanged problems or infer permission to relaunch. `claudexor_run_wait` returns already written events first, even beside a pending question, then a batch (or the first event with `wake: "event"`); resume with `nextSeq` as `afterSeq`, read an `oversizedEvent` in parts with `claudexor_run_event_read`, and never treat timeout or cancelled observation as a stopped worker. `claudexor_run_message` sends an authorized correction with an explicit message key; accepted is not observed delivery, a pending blocking question refuses it (an async one does not, and no message answers a question), and an unknown outcome needs the same key/body. `claudexor_run_continue` submits an authorized terminal-run successor with optional empty prompt; only mode, scope, execution, harness, model, strictModel and prompt-cache lifetime carry over (this tool cannot change strictModel; another lifetime, Default included, needs a new run), plus the selector and level of each inherited `family/<key>` or Cursor `context/<context>/<level id>` lane. A restated effort for a Cursor context selector must match its encoded level or the run is refused. Restate the access, web, account, other effort, budget, time and review controls the successor must keep. None of these controls expands Delegate authority.',
-          "Readiness has separate owners: `claudexor_status`/doctor is the aggregate/default-store projection, `claudexor_accounts` is the server-authored exact-profile readiness/quota snapshot, `claudexor_capabilities` declares setup transport, and `claudexor models --harness <id>` is default-route discovery rather than a named profile entitlement. An unpinned request may still be admitted through the canonical account pool when it selects a ready exact profile; only a genuinely profile-less/default fallback depends on doctor status. For a selected profile, strict run/reviewer preflight owns model admission and result telemetry owns the observed profile/model route. `unknown/not_run`, stale quota, or unavailable inventory is uncertainty/refusal; `external_terminal` means the supported client terminal attach path and is not itself unreadiness.",
-          "For durable MCP conversations, create once with `claudexor_thread_create`, continue with `claudexor_thread_turn`, and inspect with `claudexor_thread_read`. These tools do not expose portable native vendor sessions or a live vendor conversation. Ask for an explicit repo path if the target project is ambiguous.",
-        ],
-        ".cursor/plugins/local/claudexor/mcp.json": [
-          '  "mcpServers": {',
-          '      "command": "<NODE>",',
-          '        "CLAUDEXOR_MANAGED": "claudexor:managed host-plugin-lifecycle",',
-          '        "CLAUDEXOR_CONFIG_DIR": "<CONFIG>",',
-        ],
-        ".config/opencode/commands/claudexor.md": [
-          `<!-- ${MANAGED_VERSION_MARKER} -->`,
-          'MCP run tools enqueue work and return a durable handle (`jobId`, and `runId` once bound), not terminal output or a live thread. Follow the handle with `claudexor_run_status`/`claudexor_run_result` (or the CLI) before claiming the answer, completion, or applyability. Public one-shot launches accept an optional caller `idempotencyKey` with an explicit `repoPath` (or, where `claudexor_ask` advertises it, `noProject: true` for a general question with no project); recover an unknown response with the same key and arguments. `claudexor_runs_wait` observes 1..1000 `targets` entries shaped `{runId, seen?}` with compact positional summaries and attention indexes; for example, `{"targets":[{"runId":"job-a"},{"runId":"job-b"}],"waitMs":0}`. Echo each summary token as `seen` to suppress unchanged terminal or question attention; a token is neither an event cursor nor an answer. Read output and question bodies separately with `claudexor_run_result` and `claudexor_run_interactions`; read abort or timeout never cancels the worker. A `problems` response keeps healthy summaries: retain their handles/tokens, reconcile `not_found` against store/receipts/group and remove only obsolete watch targets, retry `snapshot_unavailable` with bounded backoff, and keep `not_observed` for a later read. Echo the null token of a problem row as its `seen` to acknowledge that problem and keep waiting for the healthy targets (an older daemon refuses that null; omit `seen` there); never busy-loop unchanged problems or infer permission to relaunch. `claudexor_run_wait` returns already written events first, even beside a pending question, then a batch (or the first event with `wake: "event"`); resume with `nextSeq` as `afterSeq`, read an `oversizedEvent` in parts with `claudexor_run_event_read`, and never treat timeout or cancelled observation as a stopped worker. `claudexor_run_message` sends an authorized correction with an explicit message key; accepted is not observed delivery, a pending blocking question refuses it (an async one does not, and no message answers a question), and an unknown outcome needs the same key/body. `claudexor_run_continue` submits an authorized terminal-run successor with optional empty prompt; only mode, scope, execution, harness, model, strictModel and prompt-cache lifetime carry over (this tool cannot change strictModel; another lifetime, Default included, needs a new run), plus the selector and level of each inherited `family/<key>` or Cursor `context/<context>/<level id>` lane. A restated effort for a Cursor context selector must match its encoded level or the run is refused. Restate the access, web, account, other effort, budget, time and review controls the successor must keep. None of these controls expands Delegate authority.',
-          "Readiness has separate owners: `claudexor_status`/doctor is the aggregate/default-store projection, `claudexor_accounts` is the server-authored exact-profile readiness/quota snapshot, `claudexor_capabilities` declares setup transport, and `claudexor models --harness <id>` is default-route discovery rather than a named profile entitlement. An unpinned request may still be admitted through the canonical account pool when it selects a ready exact profile; only a genuinely profile-less/default fallback depends on doctor status. For a selected profile, strict run/reviewer preflight owns model admission and result telemetry owns the observed profile/model route. `unknown/not_run`, stale quota, or unavailable inventory is uncertainty/refusal; `external_terminal` means the supported client terminal attach path and is not itself unreadiness.",
-          "For durable MCP conversations, create once with `claudexor_thread_create`, continue with `claudexor_thread_turn`, and inspect with `claudexor_thread_read`. These tools do not expose portable native vendor sessions or a live vendor conversation. Ask for an explicit repo path if the target project is ambiguous.",
-        ],
+        ".cursor/plugins/local/claudexor/skills/claudexor/SKILL.md": skill,
+        ".cursor/plugins/local/claudexor/commands/claudexor.md": command,
+        ".cursor/plugins/local/claudexor/mcp.json": mcp,
+        ".config/opencode/commands/claudexor.md": command,
         ".config/opencode/plugins/claudexor.js": [
           `// ${MANAGED_VERSION_MARKER}`,
           '    "experimental.chat.system.transform": async (_input, output) => {',
         ],
-        ".config/opencode/skills/claudexor/SKILL.md": [
-          `<!-- ${MANAGED_VERSION_MARKER} -->`,
-          'MCP run tools enqueue work and return a durable handle (`jobId`, and `runId` once bound), not terminal output or a live thread. Follow the handle with `claudexor_run_status`/`claudexor_run_result` (or the CLI) before claiming the answer, completion, or applyability. Public one-shot launches accept an optional caller `idempotencyKey` with an explicit `repoPath` (or, where `claudexor_ask` advertises it, `noProject: true` for a general question with no project); recover an unknown response with the same key and arguments. `claudexor_runs_wait` observes 1..1000 `targets` entries shaped `{runId, seen?}` with compact positional summaries and attention indexes; for example, `{"targets":[{"runId":"job-a"},{"runId":"job-b"}],"waitMs":0}`. Echo each summary token as `seen` to suppress unchanged terminal or question attention; a token is neither an event cursor nor an answer. Read output and question bodies separately with `claudexor_run_result` and `claudexor_run_interactions`; read abort or timeout never cancels the worker. A `problems` response keeps healthy summaries: retain their handles/tokens, reconcile `not_found` against store/receipts/group and remove only obsolete watch targets, retry `snapshot_unavailable` with bounded backoff, and keep `not_observed` for a later read. Echo the null token of a problem row as its `seen` to acknowledge that problem and keep waiting for the healthy targets (an older daemon refuses that null; omit `seen` there); never busy-loop unchanged problems or infer permission to relaunch. `claudexor_run_wait` returns already written events first, even beside a pending question, then a batch (or the first event with `wake: "event"`); resume with `nextSeq` as `afterSeq`, read an `oversizedEvent` in parts with `claudexor_run_event_read`, and never treat timeout or cancelled observation as a stopped worker. `claudexor_run_message` sends an authorized correction with an explicit message key; accepted is not observed delivery, a pending blocking question refuses it (an async one does not, and no message answers a question), and an unknown outcome needs the same key/body. `claudexor_run_continue` submits an authorized terminal-run successor with optional empty prompt; only mode, scope, execution, harness, model, strictModel and prompt-cache lifetime carry over (this tool cannot change strictModel; another lifetime, Default included, needs a new run), plus the selector and level of each inherited `family/<key>` or Cursor `context/<context>/<level id>` lane. A restated effort for a Cursor context selector must match its encoded level or the run is refused. Restate the access, web, account, other effort, budget, time and review controls the successor must keep. None of these controls expands Delegate authority.',
-          "Readiness has separate owners: `claudexor_status`/doctor is the aggregate/default-store projection, `claudexor_accounts` is the server-authored exact-profile readiness/quota snapshot, `claudexor_capabilities` declares setup transport, and `claudexor models --harness <id>` is default-route discovery rather than a named profile entitlement. An unpinned request may still be admitted through the canonical account pool when it selects a ready exact profile; only a genuinely profile-less/default fallback depends on doctor status. For a selected profile, strict run/reviewer preflight owns model admission and result telemetry owns the observed profile/model route. `unknown/not_run`, stale quota, or unavailable inventory is uncertainty/refusal; `external_terminal` means the supported client terminal attach path and is not itself unreadiness.",
-        ],
-      });
+        ".config/opencode/skills/claudexor/SKILL.md": skill,
+      };
+      for (const [file, expected] of Object.entries(goldenFiles)) {
+        const text = readFileSync(join(home, file), "utf8");
+        const selected = normalizeHome(text, home, cli, config)
+          .split("\n")
+          .filter(
+            (line) =>
+              (line.includes("claudexor:managed host-plugin-lifecycle") &&
+                !line.includes("env CLAUDEXOR_MANAGED=")) ||
+              line.includes('"CLAUDEXOR_CONFIG_DIR"') ||
+              line.includes('"skills"') ||
+              line.includes('"mcpServers"') ||
+              line.includes('"experimental.chat.system.transform"') ||
+              line.includes('"command"') ||
+              line.includes('"longDescription"') ||
+              line.includes("MCP run tools enqueue work") ||
+              line.includes("Readiness has separate owners") ||
+              line.includes("For durable MCP conversations"),
+          );
+        expect(selected, file).toEqual(expected);
+      }
 
       const status = await runPluginCommand("status", "all");
       expect(status.exitCode).toBe(0);
       expect(status.ok).toBe(true);
-      expect(status.results.every((r) => r.state === "installed" || r.state === "registered")).toBe(
-        true,
-      );
-
-      const doctor = await runPluginCommand("doctor", "all");
-      expect(doctor.exitCode).toBe(0);
-      expect(
-        doctor.results.every((r) =>
-          r.actions.includes("MCP initialize/tools-list self-test passed"),
-        ),
-      ).toBe(true);
-
-      const dryDoctor = await runPluginCommand("doctor", "all", { dryRun: true });
-      expect(dryDoctor.exitCode).toBe(0);
-      expect(
-        dryDoctor.results.every((r) =>
-          r.actions.includes("would run MCP initialize/initialized/tools-list self-test"),
-        ),
-      ).toBe(true);
+      expect(status.results.map((r) => [r.host, r.state])).toEqual(installed);
+      for (const [dryRun, action] of [
+        [false, "MCP initialize/tools-list self-test passed"],
+        [true, "would run MCP initialize/initialized/tools-list self-test"],
+      ] as const) {
+        const doctor = await runPluginCommand("doctor", "all", dryRun ? { dryRun } : {});
+        expect(doctor.exitCode).toBe(0);
+        expect(doctor.results.map((r) => [r.host, r.state])).toEqual(installed);
+        for (const result of doctor.results) {
+          expect(result.actions, result.host).toContain(action);
+        }
+      }
     });
   });
 
@@ -427,9 +382,13 @@ describe("plugin lifecycle", () => {
     await withTempHome(async ({ home, config }) => {
       const result = await runPluginCommand("install", "all", { dryRun: true });
       expect(result.exitCode).toBe(0);
-      expect(result.results.every((r) => r.changed)).toBe(true);
-      expect(existsSync(join(home, ".codex", "plugins", "claudexor"))).toBe(false);
-      expect(existsSync(join(config, "plugins", "state.json"))).toBe(false);
+      expect(result.results.map((r) => r.host)).toEqual(["cursor", "claude", "codex", "opencode"]);
+      for (const row of result.results) {
+        expect(row.changed, row.host).toBe(true);
+        expect(row.actions, row.host).toContainEqual(expect.stringMatching(/^would write /));
+      }
+      expect(readdirSync(home)).toEqual([]);
+      expect(readdirSync(config)).toEqual([]);
     });
   });
 
@@ -1016,38 +975,74 @@ describe("plugin lifecycle", () => {
     });
   });
 
-  it("repairs managed drift for all hosts and then uninstalls all owned artifacts/config", async () => {
-    await withTempHome(async ({ home }) => {
-      expect((await runPluginCommand("install", "all")).exitCode).toBe(0);
-      const driftPaths = [
-        join(home, ".claude", "skills", "claudexor", "skills", "claudexor", "SKILL.md"),
-        join(home, ".codex", "plugins", "claudexor", ".codex-plugin", "plugin.json"),
-        join(home, ".cursor", "plugins", "local", "claudexor", "mcp.json"),
-        join(home, ".config", "opencode", "plugins", "claudexor.js"),
-      ];
-      for (const path of driftPaths)
-        writeFileSync(path, readFileSync(path, "utf8") + "\nmanual drift\n");
+  it.each(["all", "claude"] as const)(
+    "repairs managed drift then removes owned artifacts for %s",
+    async (target) => {
+      await withTempHome(async ({ home }) => {
+        expect((await runPluginCommand("install", target)).exitCode).toBe(0);
+        const settings = join(home, ".claude", "settings.json");
+        const marketplacePath = join(home, ".agents", "plugins", "marketplace.json");
+        const config = join(home, ".config", "opencode", "opencode.json");
+        const files = () =>
+          readdirSync(home, { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => join(entry.parentPath, entry.name));
+        const owned = files().filter((path) => ![settings, marketplacePath, config].includes(path));
+        const skill = join(
+          home,
+          ".claude",
+          "skills",
+          "claudexor",
+          "skills",
+          "claudexor",
+          "SKILL.md",
+        );
+        const paths =
+          target === "claude"
+            ? [skill]
+            : [
+                skill,
+                join(home, ".codex", "plugins", "claudexor", ".codex-plugin", "plugin.json"),
+                join(home, ".cursor", "plugins", "local", "claudexor", "mcp.json"),
+                join(home, ".config", "opencode", "plugins", "claudexor.js"),
+              ];
+        const originals = paths.map((path) => [path, readFileSync(path, "utf8")] as const);
+        const drift = "\nmanual drift\n";
+        for (const [path, text] of originals) writeFileSync(path, text + drift);
+        const status = await runPluginCommand("status", "claude");
+        expect(status.results[0]?.state).toBe("drifted");
+        expect(status.exitCode).toBe(1);
 
-      const repair = await runPluginCommand("repair", "all");
-      expect(repair.exitCode).toBe(0);
-      expect(repair.results.every((r) => r.ok)).toBe(true);
-      expect(
-        repair.results.some((r) => r.notes.some((note) => note.includes(".claudexor-backups"))),
-      ).toBe(true);
-      for (const path of driftPaths)
-        expect(readFileSync(path, "utf8")).not.toContain("manual drift");
+        const repair = await runPluginCommand("repair", target);
+        expect(repair.exitCode).toBe(0);
+        expect(repair.results.map((row) => row.host)).toEqual(
+          target === "all" ? ["cursor", "claude", "codex", "opencode"] : ["claude"],
+        );
+        for (const row of repair.results) {
+          expect(row.ok, row.host).toBe(true);
+          expect(row.notes.join("\n"), row.host).toContain(".claudexor-backups");
+        }
+        const backups = files()
+          .filter((path) => path.includes(".claudexor-backups"))
+          .map((path) => readFileSync(path, "utf8"));
+        for (const [path, text] of originals) {
+          expect(readFileSync(path, "utf8"), path).toBe(text);
+          expect(backups, path).toContain(text + drift);
+        }
 
-      const uninstall = await runPluginCommand("uninstall", "all");
-      expect(uninstall.exitCode).toBe(0);
-      for (const path of driftPaths) expect(existsSync(path)).toBe(false);
-      const marketplace = readJson(join(home, ".agents", "plugins", "marketplace.json"));
-      expect(marketplace.plugins.some((p: { name?: string }) => p.name === "claudexor")).toBe(
-        false,
-      );
-      const opencode = readJson(join(home, ".config", "opencode", "opencode.json"));
-      expect(opencode.mcp.claudexor).toBeUndefined();
-    });
-  });
+        const uninstall = await runPluginCommand("uninstall", target);
+        expect(uninstall.exitCode).toBe(0);
+        for (const path of owned) expect(existsSync(path), path).toBe(false);
+        if (existsSync(settings)) expect(readJson(settings)).not.toHaveProperty("statusLine");
+        if (target === "all") {
+          expect(readJson(marketplacePath).plugins).not.toContainEqual(
+            expect.objectContaining({ name: "claudexor" }),
+          );
+          expect(readJson(config).mcp.claudexor).toBeUndefined();
+        }
+      });
+    },
+  );
 
   it("blocks forged lifecycle state paths during uninstall", async () => {
     await withTempHome(async ({ home, config }) => {
@@ -1099,57 +1094,41 @@ describe("plugin lifecycle", () => {
     });
   });
 
-  it("cleans obsolete state-owned artifacts under the host root during repair", async () => {
-    await withTempHome(async ({ home, config }) => {
-      expect((await runPluginCommand("install", "cursor")).exitCode).toBe(0);
-      const obsolete = join(home, ".cursor", "plugins", "local", "claudexor", ".mcp.json");
-      const text = '{"old":true,"marker":"claudexor:managed host-plugin-lifecycle"}\n';
-      writeFileSync(obsolete, text);
-      const statePath = join(config, "plugins", "state.json");
-      const state = readJson(statePath);
-      state.hosts.cursor.artifacts[obsolete] = {
-        host: "cursor",
-        path: obsolete,
-        hash: hashText(text),
-        description: "obsolete Cursor MCP config",
-        updatedAt: new Date().toISOString(),
-      };
-      writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
-
-      const repair = await runPluginCommand("repair", "cursor");
-      expect(repair.exitCode).toBe(0);
-      expect(existsSync(obsolete)).toBe(false);
-      expect(repair.results[0]?.actions.join("\n")).toContain("obsolete Claudexor artifact");
-    });
-  });
-
-  it("blocks obsolete state-owned artifacts that drifted even if the marker remains", async () => {
-    await withTempHome(async ({ home, config }) => {
-      expect((await runPluginCommand("install", "cursor")).exitCode).toBe(0);
-      const obsolete = join(home, ".cursor", "plugins", "local", "claudexor", ".mcp.json");
-      const text = '{"old":true,"marker":"claudexor:managed host-plugin-lifecycle"}\n';
-      writeFileSync(obsolete, text);
-      const statePath = join(config, "plugins", "state.json");
-      const state = readJson(statePath);
-      state.hosts.cursor.artifacts[obsolete] = {
-        host: "cursor",
-        path: obsolete,
-        hash: hashText(text),
-        description: "obsolete Cursor MCP config",
-        updatedAt: new Date().toISOString(),
-      };
-      writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
-      writeFileSync(obsolete, text + "user edits\n");
-
-      const repair = await runPluginCommand("repair", "cursor");
-
-      expect(repair.exitCode).toBe(1);
-      expect(repair.results[0]?.errors.join("\n")).toContain(
-        "obsolete Claudexor state but no longer matches ownership evidence",
-      );
-      expect(readFileSync(obsolete, "utf8")).toContain("user edits");
-    });
-  });
+  it.each([false, true])(
+    "checks obsolete Cursor config ownership before repair (edited=%s)",
+    async (edited) => {
+      await withTempHome(async ({ home, config }) => {
+        expect((await runPluginCommand("install", "cursor")).exitCode).toBe(0);
+        const obsolete = join(home, ".cursor", "plugins", "local", "claudexor", ".mcp.json");
+        const text = '{"old":true,"marker":"claudexor:managed host-plugin-lifecycle"}\n';
+        writeFileSync(obsolete, text);
+        const statePath = join(config, "plugins", "state.json");
+        const state = readJson(statePath);
+        state.hosts.cursor.artifacts[obsolete] = {
+          host: "cursor",
+          path: obsolete,
+          hash: hashText(text),
+          description: "obsolete Cursor MCP config",
+          updatedAt: new Date().toISOString(),
+        };
+        writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
+        const changed = text + "user edits\n";
+        if (edited) writeFileSync(obsolete, changed);
+        const repair = await runPluginCommand("repair", "cursor");
+        if (edited) {
+          expect(repair.exitCode).toBe(1);
+          expect(repair.results[0]?.errors.join("\n")).toContain(
+            "obsolete Claudexor state but no longer matches ownership evidence",
+          );
+          expect(readFileSync(obsolete, "utf8")).toBe(changed);
+        } else {
+          expect(repair.exitCode).toBe(0);
+          expect(existsSync(obsolete)).toBe(false);
+          expect(repair.results[0]?.actions.join("\n")).toContain("obsolete Claudexor artifact");
+        }
+      });
+    },
+  );
 
   it("treats invalid Cursor ide_state.json as advisory", async () => {
     await withTempHome(async ({ home }) => {
@@ -1174,63 +1153,50 @@ describe("plugin lifecycle", () => {
     await withTempHome(async ({ home }) => {
       const marketplacePath = join(home, ".agents", "plugins", "marketplace.json");
       mkdirSync(dirname(marketplacePath), { recursive: true });
+      const other = {
+        name: "other",
+        source: { source: "local", path: "./plugins/other" },
+        policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" },
+        category: "Productivity",
+      };
       writeFileSync(
         marketplacePath,
         JSON.stringify(
-          {
-            name: "personal",
-            interface: { displayName: "Personal" },
-            plugins: [
-              {
-                name: "other",
-                source: { source: "local", path: "./plugins/other" },
-                policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" },
-                category: "Productivity",
-              },
-            ],
-          },
+          { name: "personal", interface: { displayName: "Personal" }, plugins: [other] },
           null,
           2,
         ),
       );
       const opencodePath = join(home, ".config", "opencode", "opencode.json");
       mkdirSync(dirname(opencodePath), { recursive: true });
-      writeFileSync(
-        opencodePath,
-        JSON.stringify({ mcp: { other: { type: "local", command: ["node", "other"] } } }, null, 2),
-      );
+      const server = { type: "local", command: ["node", "other"] };
+      writeFileSync(opencodePath, JSON.stringify({ mcp: { other: server } }, null, 2));
 
       expect((await runPluginCommand("install", "all")).exitCode).toBe(0);
-      expect(
-        readJson(marketplacePath).plugins.some((p: { name?: string }) => p.name === "other"),
-      ).toBe(true);
-      expect(readJson(opencodePath).mcp.other).toBeDefined();
+      expect(readJson(marketplacePath).plugins).toContainEqual(other);
+      expect(readJson(opencodePath).mcp.other).toEqual(server);
     });
 
     await withTempHome(async ({ home }) => {
       const marketplacePath = join(home, ".agents", "plugins", "marketplace.json");
       mkdirSync(dirname(marketplacePath), { recursive: true });
-      writeFileSync(
-        marketplacePath,
-        JSON.stringify(
-          {
-            name: "personal",
-            plugins: [{ name: "claudexor", source: { source: "local", path: "./somewhere-else" } }],
-          },
-          null,
-          2,
-        ),
+      const marketplace = JSON.stringify(
+        {
+          name: "personal",
+          plugins: [{ name: "claudexor", source: { source: "local", path: "./somewhere-else" } }],
+        },
+        null,
+        2,
       );
+      writeFileSync(marketplacePath, marketplace);
       const opencodePath = join(home, ".config", "opencode", "opencode.json");
       mkdirSync(dirname(opencodePath), { recursive: true });
-      writeFileSync(
-        opencodePath,
-        JSON.stringify(
-          { mcp: { claudexor: { type: "local", command: ["node", "other"] } } },
-          null,
-          2,
-        ),
+      const opencode = JSON.stringify(
+        { mcp: { claudexor: { type: "local", command: ["node", "other"] } } },
+        null,
+        2,
       );
+      writeFileSync(opencodePath, opencode);
 
       const install = await runPluginCommand("install", "all");
       expect(install.exitCode).toBe(1);
@@ -1240,6 +1206,8 @@ describe("plugin lifecycle", () => {
       expect(install.results.find((r) => r.host === "opencode")?.errors.join("\n")).toContain(
         "unowned mcp.claudexor entry",
       );
+      expect(readFileSync(marketplacePath, "utf8")).toBe(marketplace);
+      expect(readFileSync(opencodePath, "utf8")).toBe(opencode);
     });
   });
 
@@ -1358,20 +1326,19 @@ describe("plugin lifecycle", () => {
     await withTempHome(async ({ home }) => {
       const marketplacePath = join(home, ".agents", "plugins", "marketplace.json");
       mkdirSync(dirname(marketplacePath), { recursive: true });
-      writeFileSync(
-        marketplacePath,
-        JSON.stringify(
-          {
-            name: "personal",
-            plugins: [{ name: "claudexor", source: { source: "local", path: "./foreign" } }],
-          },
-          null,
-          2,
-        ),
+      const original = JSON.stringify(
+        {
+          name: "personal",
+          plugins: [{ name: "claudexor", source: { source: "local", path: "./foreign" } }],
+        },
+        null,
+        2,
       );
+      writeFileSync(marketplacePath, original);
       const result = await runPluginCommand("uninstall", "codex");
       expect(result.exitCode).toBe(1);
-      expect(readJson(marketplacePath).plugins).toHaveLength(1);
+      expect(result.results[0]?.errors.join("\n")).toContain("unowned claudexor marketplace entry");
+      expect(readFileSync(marketplacePath, "utf8")).toBe(original);
     });
   });
 
@@ -1379,84 +1346,61 @@ describe("plugin lifecycle", () => {
     await withTempHome(async ({ home }) => {
       const cfg = join(home, ".config", "opencode", "opencode.jsonc");
       mkdirSync(dirname(cfg), { recursive: true });
-      writeFileSync(cfg, "{ // comment\n}\n");
+      const original = "{ // comment\n}\n";
+      writeFileSync(cfg, original);
       const result = await runPluginCommand("install", "opencode");
       expect(result.exitCode).toBe(1);
       expect(result.results[0]?.state).toBe("blocked");
       expect(result.results[0]?.errors.join("\n")).toContain("not strict JSON");
-    });
-  });
-
-  it("repair restores managed drift", async () => {
-    await withTempHome(async ({ home }) => {
-      expect((await runPluginCommand("install", "claude")).exitCode).toBe(0);
-      const skill = join(home, ".claude", "skills", "claudexor", "skills", "claudexor", "SKILL.md");
-      writeFileSync(skill, readFileSync(skill, "utf8") + "\nmanual drift\n");
-      const status = await runPluginCommand("status", "claude");
-      expect(status.results[0]?.state).toBe("drifted");
-      const repair = await runPluginCommand("repair", "claude");
-      expect(repair.exitCode).toBe(0);
-      expect(readFileSync(skill, "utf8")).not.toContain("manual drift");
+      expect(readFileSync(cfg, "utf8")).toBe(original);
     });
   });
 
   // QA-029A/B / A-2: the generated Claude artifacts must disclose the exact
   // namespaced slash invocation and, when MCP is denied, offer an EXECUTABLE
   // absolute CLI fallback — never a bare `claudexor` that exits 127 off-PATH.
-  it("generated Claude artifacts carry the namespaced invocation and an absolute (non-bare) fallback", async () => {
-    await withTempHome(async ({ home, cli }) => {
-      const install = await runPluginCommand("install", "claude");
-      expect(install.exitCode).toBe(0);
-      // The reload/status note prints the exact slash command.
-      expect(install.results[0]?.notes.join("\n")).toContain("/claudexor:claudexor");
-      const status = await runPluginCommand("status", "claude");
-      expect(status.results[0]?.notes.join("\n")).toContain("/claudexor:claudexor");
+  it.each(["default", "custom"])(
+    "keeps the Claude namespace and absolute fallback with the %s Node path",
+    async (kind) => {
+      await withTempHome(async ({ dir, home, cli }) => {
+        let node = process.execPath;
+        if (kind !== "default") {
+          // A string replacement would expand $& into the matched word.
+          node = join(dir, "no$&de");
+          writeFileSync(node, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, {
+            mode: 0o755,
+          });
+          process.env.CLAUDEXOR_NODE_PATH = node;
+        }
+        const install = await runPluginCommand("install", "claude");
+        expect(install.exitCode).toBe(0);
+        // The reload/status note prints the exact slash command.
+        expect(install.results[0]?.notes.join("\n")).toContain("/claudexor:claudexor");
+        const status = await runPluginCommand("status", "claude");
+        expect(status.results[0]?.notes.join("\n")).toContain("/claudexor:claudexor");
 
-      const root = join(home, ".claude", "skills", "claudexor");
-      const skill = readFileSync(join(root, "skills", "claudexor", "SKILL.md"), "utf8");
-      const command = readFileSync(join(root, "commands", "claudexor.md"), "utf8");
-      const readme = readFileSync(join(root, "README.md"), "utf8");
+        const root = join(home, ".claude", "skills", "claudexor");
+        const skill = readFileSync(join(root, "skills", "claudexor", "SKILL.md"), "utf8");
+        const command = readFileSync(join(root, "commands", "claudexor.md"), "utf8");
+        const readme = readFileSync(join(root, "README.md"), "utf8");
 
-      // The exact namespaced slash command is disclosed everywhere a user reads
-      // how to invoke the plugin, and plain `/claudexor` is called out as NOT an alias.
-      for (const text of [skill, command, readme]) {
-        expect(text).toContain("/claudexor:claudexor");
-        expect(text).toContain("not an alias");
-      }
+        // The exact namespaced slash command is disclosed everywhere a user reads
+        // how to invoke the plugin, and plain `/claudexor` is called out as NOT an alias.
+        for (const text of [skill, command, readme]) {
+          expect(text).toContain("/claudexor:claudexor");
+          expect(text).toContain("not an alias");
+        }
 
-      // The fallback is the executable absolute node+cli command (the SAME
-      // runtime path the MCP descriptor uses), shell-quoted, not bare `claudexor`.
-      for (const text of [skill, command]) {
-        expect(text).toContain(`'${cli}'`);
-        // No bare-`claudexor` fallback command (ask/agent/best-of/plan) survives.
-        expect(text).not.toMatch(/`claudexor (ask|agent|best-of|plan)\b/);
-      }
-      // The MCP descriptor and the fallback resolve to the SAME cli entrypoint.
-      const mcp = readJson(join(root, ".mcp.json"));
-      expect(mcp.mcpServers.claudexor.args[0]).toBe(cli);
-      expect(skill).toContain(`'${cli}' ask`);
-    });
-  });
-
-  it("keeps a `$`-bearing runtime prefix verbatim in the fallback commands (no $-pattern corruption)", async () => {
-    await withTempHome(async ({ dir, home }) => {
-      // A Node path with a literal `$&` (valid filename chars). A STRING
-      // replacement would expand `$&` to the regex match ("claudexor") and
-      // corrupt the emitted fallback command; the function replacement keeps it
-      // verbatim. The shim execs the real node so the MCP doctor still passes.
-      const trickyNode = join(dir, "no$&de");
-      writeFileSync(trickyNode, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, {
-        mode: 0o755,
+        const descriptor = readJson(join(root, ".mcp.json")).mcpServers.claudexor;
+        expect(descriptor.command).toBe(node);
+        expect(descriptor.args[0]).toBe(cli);
+        for (const text of [skill, command]) {
+          expect(text).toContain(`'${node}' '${cli}' ask `);
+          expect(text).not.toContain("noclaudexorde");
+          // No bare-`claudexor` fallback command (ask/agent/best-of/plan) survives.
+          expect(text).not.toMatch(/`claudexor (ask|agent|best-of|plan)\b/);
+        }
       });
-      process.env.CLAUDEXOR_NODE_PATH = trickyNode;
-      const install = await runPluginCommand("install", "claude");
-      expect(install.exitCode).toBe(0);
-      const skill = readFileSync(
-        join(home, ".claude", "skills", "claudexor", "skills", "claudexor", "SKILL.md"),
-        "utf8",
-      );
-      expect(skill).toContain("no$&de"); // literal prefix, uncorrupted
-      expect(skill).not.toContain("noclaudexorde"); // `$&` was NOT expanded to the match
-    });
-  });
+    },
+  );
 });

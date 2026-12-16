@@ -312,6 +312,7 @@ describe("thread delivery keeps credential-shaped bytes exact and gates only pub
     async () => {
       const { repo, remote, threads } = await threadWithLeak("text");
       const headBefore = git(repo, "rev-parse", "HEAD");
+      const branchesBefore = git(repo, "branch", "--list");
       const remoteRefsBefore = git(remote, "for-each-ref");
       const result = await applyThreadDiff(threads, "thread-1", { mode: "pr" });
       expect(result).toMatchObject({ applied: false, status: "rejected" });
@@ -320,6 +321,7 @@ describe("thread delivery keeps credential-shaped bytes exact and gates only pub
       expect(result.detail).not.toContain(secret);
       expect(existsSync(join(repo, "LEAK.txt"))).toBe(false);
       expect(git(repo, "rev-parse", "HEAD")).toBe(headBefore);
+      expect(git(repo, "branch", "--list")).toBe(branchesBefore);
       expect(git(remote, "for-each-ref")).toBe(remoteRefsBefore);
     },
   );
@@ -338,7 +340,14 @@ describe("thread delivery keeps credential-shaped bytes exact and gates only pub
 
       expect(result.applied).toBe(true);
       expect(result.status).toBe(mode === "branch" ? "branched" : "committed");
-      expect(git(repo, "show", `${result.delivery?.commit ?? "HEAD"}:LEAK.txt`)).toBe(secret);
+      const blob = execFileSync("git", [
+        "-C",
+        repo,
+        "cat-file",
+        "blob",
+        `${result.delivery?.commit ?? "HEAD"}:LEAK.txt`,
+      ]);
+      expect(blob.equals(leakBytes("text"))).toBe(true);
       // Local only: the remote is untouched.
       expect(git(remote, "for-each-ref")).toBe(remoteRefsBefore);
     },

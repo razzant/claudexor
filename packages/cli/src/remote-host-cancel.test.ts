@@ -11,19 +11,19 @@
  * binds, cut or drop the step's answer, and let a competing install act at
  * the moment this one runs.
  */
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { signRemoteRuntimeManifest } from "../../../scripts/lib/remote-runtime-manifest-contract.mjs";
+import {
+  FINGERPRINT_A,
+  FINGERPRINT_B,
+  signedRuntime,
+  sshKey,
+} from "./test-support/remote-runtime.js";
 import { installRemoteHost } from "./remote-host-install.js";
 import { type RemoteHostDeps, preflightRemoteHost } from "./remote-host-preflight.js";
 import { UNREAD, parseHostFacts } from "./remote-host-facts.js";
-import {
-  REMOTE_RUNTIME_TARGETS,
-  remoteRuntimeArchiveName,
-  remoteRuntimeArchiveUrl,
-  remoteRuntimeManifestUrl,
-} from "./remote-host-manifest.js";
+import { remoteRuntimeArchiveUrl, remoteRuntimeManifestUrl } from "./remote-host-manifest.js";
 import {
   INSTALL_SCRIPT_ESCAPED,
   type InstallRefusal,
@@ -42,22 +42,6 @@ const VERSION = "9.0.1";
 const BUILD_SHA = "ab".repeat(20);
 const ARCHIVE = Buffer.from("synthetic runtime archive, never unpacked");
 const SHA = createHash("sha256").update(ARCHIVE).digest("hex");
-
-/** A synthetic SSH public key: the wire format names its own type first. */
-function sshKey(seed: number, type = "ssh-ed25519"): string {
-  const name = Buffer.from(type);
-  const head = Buffer.alloc(4);
-  head.writeUInt32BE(name.length);
-  const body = Buffer.alloc(36, seed);
-  body.writeUInt32BE(32);
-  return `${type} ${Buffer.concat([head, name, body]).toString("base64")}`;
-}
-
-/** What `ssh-keygen -l` prints for that key, computed independently. */
-function fingerprint(key: string): string {
-  const blob = Buffer.from(key.split(" ")[1]!, "base64");
-  return `SHA256:${createHash("sha256").update(blob).digest("base64").replace(/=+$/, "")}`;
-}
 
 const KEY_A = sshKey(1);
 const KEY_B = sshKey(2);
@@ -82,6 +66,8 @@ interface Host {
   home: string;
   machine: string;
   keys: string[];
+  tools: boolean;
+  writable: boolean;
   current: string | null;
   lock: boolean;
   /** The files the read-only check reads in the pointed directory: an object
@@ -119,8 +105,8 @@ function facts(host: Host): string {
     "os=Linux",
     `machine=${host.machine}`,
     ...host.keys.map((key) => `hostkey=${key}`),
-    "tools=yes",
-    "writable=yes",
+    `tools=${host.tools ? "yes" : "no"}`,
+    `writable=${host.writable ? "yes" : "no"}`,
     `lock=${host.lock ? "present" : "absent"}`,
     ...current,
     "claudexor-preflight-end",
@@ -188,6 +174,8 @@ function double(options: {
     home: "/home/builder",
     machine: "x86_64",
     keys: [KEY_A],
+    tools: true,
+    writable: true,
     current: null,
     lock: false,
     meta: null,
@@ -268,50 +256,20 @@ function double(options: {
   };
 }
 
-function release(
-  lifetime: AbortController,
-  opts: { hangManifest?: boolean; buildSha?: string; archive?: Buffer; version?: string } = {},
-) {
+function release(opts: { buildSha?: string; archive?: Buffer; version?: string } = {}) {
   const version = opts.version ?? VERSION;
   const archive = opts.archive ?? ARCHIVE;
   const sha = createHash("sha256").update(archive).digest("hex");
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const authority = {
-    keyId: "claudexor-remote-cancel-test-only",
-    algorithm: "Ed25519" as const,
-    publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-  };
-  const manifest = signRemoteRuntimeManifest(
-    {
-      version,
-      buildSha: opts.buildSha ?? BUILD_SHA,
-      protocolMajor: 3,
-      minAppVersion: version,
-      notes: "",
-      assets: REMOTE_RUNTIME_TARGETS.map((target) => ({
-        target,
-        platform: target.split("-")[0] as "linux" | "darwin",
-        arch: target.split("-")[1] as "x64" | "arm64",
-        nodeVersion: "24.22.3",
-        archiveName: remoteRuntimeArchiveName(version, target),
-        archiveUrl: remoteRuntimeArchiveUrl(version, target),
-        sha256: sha,
-      })),
-    },
-    privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    authority,
-  );
+  const { manifest, authority } = signedRuntime({
+    version,
+    buildSha: opts.buildSha ?? BUILD_SHA,
+    sha256: sha,
+  });
   const fetches: string[] = [];
-  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+  const fetchImpl = (async (input: string | URL | Request) => {
     const url = input instanceof Request ? input.url : String(input);
     fetches.push(url);
-    if (url === remoteRuntimeManifestUrl(version)) {
-      if (opts.hangManifest) {
-        lifetime.abort();
-        init?.signal?.throwIfAborted();
-      }
-      return new Response(JSON.stringify(manifest));
-    }
+    if (url === remoteRuntimeManifestUrl(version)) return new Response(JSON.stringify(manifest));
     if (url === remoteRuntimeArchiveUrl(version, "linux-x64")) return new Response(archive);
     throw new Error(`the test fetch serves no ${url}`);
   }) as typeof fetch;
@@ -337,7 +295,7 @@ async function digestFor(deps: Omit<RemoteHostDeps, "signal">): Promise<string> 
 async function confirmed(options: Omit<Parameters<typeof double>[0], "lifetime"> = {}) {
   const lifetime = new AbortController();
   const d = double({ ...options, lifetime });
-  const deps = { transport: d.transport, ...release(lifetime).source };
+  const deps = { transport: d.transport, ...release().source };
   const digest = await digestFor(deps);
   const install = () =>
     installRemoteHost("synthetic-host", digest, { ...deps, signal: lifetime.signal });
@@ -352,7 +310,7 @@ describe("cancelling remote preflight and install", () => {
     const refused = await failure(
       preflightRemoteHost("synthetic-host", {
         transport: d.transport,
-        ...release(lifetime).source,
+        ...release().source,
         signal: lifetime.signal,
       }),
     );
@@ -366,14 +324,27 @@ describe("cancelling remote preflight and install", () => {
   it("reports a fetch it cancelled as its own stop, never as a blocked release", async () => {
     const lifetime = new AbortController();
     const d = double({ lifetime });
+    const cancelled: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      lifetime.abort();
+      if (init?.signal?.aborted)
+        cancelled.push(input instanceof Request ? input.url : String(input));
+      init?.signal?.throwIfAborted();
+      return new Response(null, { status: 503 });
+    }) as typeof fetch;
     const refused = await failure(
       preflightRemoteHost("synthetic-host", {
         transport: d.transport,
-        ...release(lifetime, { hangManifest: true }).source,
+        version: VERSION,
+        fetchImpl,
         signal: lifetime.signal,
       }),
     );
-    expect(refused).toMatchObject({ code: "cancelled", context: { host: "nothing_written" } });
+    expect(cancelled).toEqual([remoteRuntimeManifestUrl(VERSION)]);
+    expect(refused).toMatchObject({
+      code: "cancelled",
+      context: { cancelled: true, notStarted: "preflight", host: "nothing_written" },
+    });
     expect(d.started()).toEqual(["read"]);
   });
 
@@ -477,7 +448,7 @@ describe("cancelling remote preflight and install", () => {
   it("reports a local file it could not make before the writing step by its system code, as nothing activated", async () => {
     const lifetime = new AbortController();
     const d = double({ lifetime });
-    const { source } = release(lifetime);
+    const { source } = release();
     const digest = await digestFor({ transport: d.transport, ...source });
     const failing = (error: Error): PinnableSshTransport => ({
       destination: d.transport.destination,
@@ -515,7 +486,7 @@ describe("cancelling remote preflight and install", () => {
 interface Variant {
   destination?: string;
   host?: Partial<Host>;
-  release?: Parameters<typeof release>[1];
+  release?: Parameters<typeof release>[0];
 }
 
 describe("what one confirmation binds", () => {
@@ -525,7 +496,7 @@ describe("what one confirmation binds", () => {
     const d = double({ lifetime, host: variant.host, destination });
     const pre = await preflightRemoteHost(destination, {
       transport: d.transport,
-      ...release(lifetime, variant.release).source,
+      ...release(variant.release).source,
     });
     expect(pre.state).toBe("empty");
     return pre.digest!;
@@ -561,12 +532,12 @@ describe("what one confirmation binds", () => {
     const d = double({ lifetime, host: { keys: [KEY_B, KEY_A, KEY_A] } });
     const pre = await preflightRemoteHost("synthetic-host", {
       transport: d.transport,
-      ...release(lifetime).source,
+      ...release().source,
     });
-    const expected = [KEY_A, KEY_B]
-      .map((key) => ({ type: "ssh-ed25519", fingerprint: fingerprint(key) }))
-      .sort((a, b) => (a.fingerprint < b.fingerprint ? -1 : 1));
-    expect(pre.server.hostKeys).toEqual(expected);
+    expect(pre.server.hostKeys).toEqual([
+      { type: "ssh-ed25519", fingerprint: FINGERPRINT_A },
+      { type: "ssh-ed25519", fingerprint: FINGERPRINT_B },
+    ]);
     expect(JSON.stringify(pre)).not.toContain(KEY_A.split(" ")[1]);
   });
 
@@ -738,20 +709,6 @@ describe("an install racing an honest competing client", () => {
     expect(d.started().filter((step) => step === "pinned:read")).toHaveLength(1);
   });
 
-  it("settles a lost answer by reading this install's own pointer, once", async () => {
-    const { d, install } = await confirmed({
-      answer: {
-        install: ({ serve }) => {
-          serve();
-          return dropped("Connection reset by peer");
-        },
-      },
-    });
-    const installed = await install();
-    expect(installed.runtime.pointer).toBe(d.host.current);
-    expect(d.started().slice(-2)).toEqual(["pinned:install", "pinned:read"]);
-  });
-
   it("leaves a lost answer unknown when the server shows nothing of this install", async () => {
     const { d, install } = await confirmed({
       answer: { install: () => dropped("Connection reset by peer") },
@@ -841,22 +798,36 @@ describe("an install racing an honest competing client", () => {
 });
 
 describe("reading the writing step's answer", () => {
-  it("takes a receipt cut off mid-line as none and settles activation by one confirmed read", async () => {
-    const { d, install } = await confirmed({
-      answer: {
-        install: ({ serve }) => {
-          const whole = serve().stdout.toString("utf8");
-          return {
-            ...dropped("Connection reset by peer"),
-            stdout: Buffer.from(whole.slice(0, 24)),
-          };
+  it.each([
+    { bytes: 0, visible: true },
+    { bytes: 24, visible: true },
+    { bytes: 24, visible: false },
+  ])(
+    "settles a broken receipt by one confirmed read (bytes=$bytes, pointer visible=$visible)",
+    async ({ bytes, visible }) => {
+      const { d, install } = await confirmed({
+        answer: {
+          install: ({ host, serve }) => {
+            const { stdout } = serve();
+            if (!visible) host.current = null;
+            return { ...dropped("Connection reset by peer"), stdout: stdout.subarray(0, bytes) };
+          },
         },
-      },
-    });
-    const installed = await install();
-    expect(installed.runtime.pointer).toBe(d.host.current);
-    expect(d.started().slice(-2)).toEqual(["pinned:install", "pinned:read"]);
-  });
+      });
+      if (visible) {
+        const installed = await install();
+        expect(installed.runtime.pointer).toBe(d.host.current);
+      } else {
+        const refused = await failure(install());
+        expect(refused).toMatchObject({
+          code: "install_outcome_unknown",
+          context: { step: "install", observed: "absent", lock: false, exitCode: 255 },
+        });
+        expect(refused).not.toHaveProperty("context.activated");
+      }
+      expect(d.started()).toEqual(["read", "read", "pinned:read", "pinned:install", "pinned:read"]);
+    },
+  );
 
   it("takes a refusal cut off mid-line as none: unknown, never nothing activated", async () => {
     const { d, install } = await confirmed({
@@ -907,7 +878,7 @@ describe("a release the install cannot read", () => {
   it("reports a manifest it could not fetch as unavailable, not as a changed server", async () => {
     const lifetime = new AbortController();
     const d = double({ lifetime });
-    const { source } = release(lifetime);
+    const { source } = release();
     const digest = await digestFor({ transport: d.transport, ...source });
     const offline = (async () => {
       throw new TypeError("fetch failed");
@@ -945,7 +916,7 @@ describe("hosts the first install does not touch", () => {
       const d = double({ lifetime, host: { current: theirs, ...host } });
       const pre = await preflightRemoteHost("synthetic-host", {
         transport: d.transport,
-        ...release(lifetime).source,
+        ...release().source,
       });
       return [pre.state, pre.problem?.code ?? null, pre.runtime?.pointer ?? null];
     };
@@ -980,7 +951,7 @@ describe("hosts the first install does not touch", () => {
         lifetime,
         host: { current: theirs, meta: runtimeMeta(), marker: SHA, ...unread },
       });
-      const { source, fetches } = release(lifetime);
+      const { source, fetches } = release();
       // Blocked with the server and the pointer as read: no install is offered
       // over it, and nothing there is run.
       expect(
@@ -1030,7 +1001,7 @@ describe("hosts the first install does not touch", () => {
         marker: "e".repeat(64),
       },
     });
-    const { source, fetches } = release(lifetime);
+    const { source, fetches } = release();
     const deps = { transport: d.transport, ...source };
     expect(await preflightRemoteHost("synthetic-host", deps)).toMatchObject({
       state: "blocked",
@@ -1047,16 +1018,15 @@ describe("hosts the first install does not touch", () => {
     expect(d.started()).toEqual(["read", "read"]);
   });
 
-  it("refuses to offer an install it could not bind to the server's host keys", async () => {
-    const lifetime = new AbortController();
-    const d = double({ lifetime, host: { keys: [] } });
-    const { source, fetches } = release(lifetime);
+  it.each([
+    { host: { keys: [] }, code: "host_key_unavailable" },
+    { host: { tools: false }, code: "missing_tools" },
+    { host: { writable: false }, code: "home_not_writable" },
+  ])("blocks an empty host before fetching a release ($code)", async ({ host, code }) => {
+    const d = double({ lifetime: new AbortController(), host });
+    const { source, fetches } = release();
     const pre = await preflightRemoteHost("synthetic-host", { transport: d.transport, ...source });
-    expect(pre).toMatchObject({
-      state: "blocked",
-      digest: null,
-      problem: { code: "host_key_unavailable" },
-    });
+    expect(pre).toMatchObject({ state: "blocked", digest: null, install: null, problem: { code } });
     expect(fetches).toEqual([]);
   });
 });

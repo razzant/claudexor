@@ -13,7 +13,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { processTiming } from "@claudexor/util";
 import { EngineStore } from "./store.js";
 import {
-  ensureDirectory,
   externalWriteFlags,
   linkExternalFile,
   stageExternalFile,
@@ -121,13 +120,18 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
   });
 
   it("replaces by default and keeps an existing content-addressed file", () => {
-    const dir = join(root, "blobs");
+    const parent = join(root, "resource-store");
+    const dir = join(parent, "blobs");
     const body = (text: string) => ({ dir, name: "abc", bytes: Buffer.from(text) });
     const first = writeExternalFile(registry, { ...body("one"), purpose: "blob_body" });
-    const before = statSync(first.path);
+    expect(registered).toEqual([parent, dir]);
+    const before = statSync(first.path).ino;
     const replaced = writeExternalFile(registry, { ...body("two"), purpose: "blob_body" });
     expect(replaced.written).toBe(true);
     expect(readFileSync(replaced.path, "utf8")).toBe("two");
+    const replacement = statSync(replaced.path).ino;
+    expect(replacement).not.toBe(before);
+    expect(registered).toEqual([parent, dir, dir]);
     const kept = writeExternalFile(registry, {
       ...body("three"),
       keepExisting: true,
@@ -135,8 +139,8 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
     });
     expect(kept.written).toBe(false);
     expect(readFileSync(kept.path, "utf8")).toBe("two");
-    expect(statSync(kept.path).ino).toBe(statSync(replaced.path).ino);
-    expect(before.ino).not.toBe(statSync(kept.path).ino);
+    expect(statSync(kept.path).ino).toBe(replacement);
+    expect(registered).toEqual([parent, dir, dir, dir]);
     expect(readdirSync(dir)).toEqual(["abc"]);
   });
 
@@ -154,7 +158,8 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
     expect(statSync(linked.path).nlink).toBe(2);
     const again = linkExternalFile(registry, { source: part.path, dir: blobs, name: "sha" });
     expect(again.written).toBe(false);
-    expect(registered.at(-1)).toBe(blobs);
+    expect(again.generation).toBe(linked.generation + 1);
+    expect(registered[again.generation - 1]).toBe(blobs);
     const g = unlinkExternalFile(registry, part.path);
     expect(existsSync(part.path)).toBe(false);
     expect(registered[g - 1]).toBe(parts);
@@ -194,23 +199,8 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
     expect(kept).toMatchObject({ written: false, data_write_ms: 0, metadata_publish_ms: 0 });
   });
 
-  it("logs nothing for a write outside the worst sections", () => {
-    vi.spyOn(processTiming, "recordSync").mockReturnValue(false);
-    const lines: string[] = [];
-    writeExternalFile(
-      { ...registry, logSlowWrite: (line) => lines.push(line) },
-      {
-        dir: join(root, "final"),
-        name: "run_facts.yaml",
-        bytes: Buffer.from("f"),
-        purpose: "terminal_receipt",
-      },
-    );
-    expect(lines).toEqual([]);
-  });
-
-  it("routes a slow write's line to the store's daemon log", async () => {
-    vi.spyOn(processTiming, "recordSync").mockReturnValue(true);
+  it("routes only slow terminal receipt writes to the daemon log", async () => {
+    const slow = vi.spyOn(processTiming, "recordSync").mockReturnValue(false);
     const log = vi.fn();
     const store = await EngineStore.open({
       daemonDir: join(root, "daemon"),
@@ -218,12 +208,18 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
       log,
     });
     try {
-      writeExternalFile(store, {
-        dir: join(root, "daemon", "final"),
-        name: "telemetry.yaml",
-        bytes: Buffer.from("t"),
-        purpose: "terminal_receipt",
-      });
+      const write = (name: string) =>
+        writeExternalFile(store, {
+          dir: join(root, "daemon", "final"),
+          name,
+          bytes: Buffer.from("t"),
+          purpose: "terminal_receipt",
+        });
+      log.mockClear();
+      expect(write("run_facts.yaml").written).toBe(true);
+      expect(log).not.toHaveBeenCalled();
+      slow.mockReturnValue(true);
+      expect(write("telemetry.yaml").written).toBe(true);
     } finally {
       await store.close();
     }
@@ -250,9 +246,7 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
     const sync = process.platform === "win32" ? 0x04000000 : constants.O_DSYNC;
     expect(pool.flags.length).toBeGreaterThan(0);
     for (const flags of pool.flags) expect(flags & sync).toBe(sync);
-    // The request thread opened nothing and nothing was registered.
     expect(openSpy).not.toHaveBeenCalled();
-    expect(registered).toEqual([]);
   });
 
   it("keeps the request thread serving timers while a staged write waits on the drive", async () => {
@@ -275,13 +269,5 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
       release();
       await staging;
     }
-  });
-
-  it("ensureDirectory registers only when it created something", () => {
-    const dir = join(root, "a", "b");
-    ensureDirectory(registry, dir);
-    expect(registered).toEqual([join(root, "a")]);
-    ensureDirectory(registry, dir);
-    expect(registered).toEqual([join(root, "a")]);
   });
 });

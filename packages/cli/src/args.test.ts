@@ -19,6 +19,9 @@ describe("cli args", () => {
     expect(flagBool(parseArgs(["run", "p", "--in-place"]), "in-place")).toBe(true);
     // Absent.
     expect(flagBool(parseArgs(["run", "p"]), "in-place")).toBe(false);
+    const beforeTask = parseArgs(["agent", "--in-place", "task"]);
+    expect(beforeTask._).toEqual(["agent", "task"]);
+    expect(flagBool(beforeTask, "in-place")).toBe(true);
   });
 
   it("keeps --mode/--attempts/--access/--reviewer-model reachable alongside --in-place", () => {
@@ -128,6 +131,15 @@ describe("boolean flags never eat positionals", () => {
     const baseline = parseArgs(["harness", "install", "codex", "--release-tested", "--dry-run"]);
     expect(baseline._).toEqual(["harness", "install", "codex"]);
     expect(flagBool(baseline, "release-tested")).toBe(true);
+    const beforeHarness = parseArgs([
+      "harness",
+      "install",
+      "--release-tested",
+      "codex",
+      "--dry-run",
+    ]);
+    expect(beforeHarness._).toEqual(["harness", "install", "codex"]);
+    expect(flagBool(beforeHarness, "release-tested")).toBe(true);
     const exact = parseArgs([
       "harness",
       "install",
@@ -149,6 +161,7 @@ describe("boolean flags never eat positionals", () => {
   it("value flags still consume their argument", () => {
     const a = parseArgs(["run", "--model", "gpt-5.5", "--json"]);
     expect(a.flags["model"]).toBe("gpt-5.5");
+    expect(a._).toEqual(["run"]);
     expect(flagBool(a, "json")).toBe(true);
   });
 

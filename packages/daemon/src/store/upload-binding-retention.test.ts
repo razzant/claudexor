@@ -8,8 +8,13 @@ import { payloadRef, putResourceInTx, readResourceRow } from "./resource-rows.js
 import { ImportContext } from "./import-context.js";
 import { prepareImportRecords } from "./import-records.js";
 import { prepareImportResources } from "./import-resources.js";
-import { createPartition } from "./partitions.js";
-import { setGlobalGenerationInTx } from "./generations.js";
+import { createPartition, partitionById } from "./partitions.js";
+import {
+  globalGeneration,
+  setGlobalGenerationInTx,
+  quarantineGenerationInTx,
+} from "./generations.js";
+import { observeReads } from "./test-support/observed-reads.js";
 import { queryPlan } from "./retention.js";
 import { RETENTION_AGE_REVISIT_MS } from "./retention-pages.js";
 import {
@@ -22,6 +27,7 @@ import {
   uploadKeyDigest,
 } from "./upload-binding-retention.js";
 import { SqlCommandPruner } from "./command-prune.js";
+import { lookupIdempotency } from "./idempotency.js";
 import { SqlUploads } from "./uploads.js";
 import { runMutation } from "./mutation.js";
 import { putUploadInTx, readUploadRow } from "./resource-rows.js";
@@ -32,6 +38,7 @@ import {
   uploaded,
   uploadRequest,
   type ResourceFixture,
+  uploadBindingCount as bindings,
 } from "./test-support/resource-fixture.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
@@ -76,14 +83,6 @@ afterEachClosed(async () => {
 });
 /** A scan that reached the last key and deleted `removed` bindings. */
 const finished = (removed: number) => ({ removed, interrupted: false });
-const bindings = (f: ResourceFixture) =>
-  Number(
-    (
-      f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE owner='upload'").get() as {
-        n: number;
-      }
-    ).n,
-  );
 function legacyMarker(f: ResourceFixture, value: string) {
   f.store.transaction(() =>
     f.store
@@ -114,30 +113,26 @@ function refusal(
   });
 }
 
+const day = 24 * 60 * 60 * 1000;
 describe("upload binding retention and legacy point replay", () => {
   it("uses exactly sha256(operation NUL raw key) and validates legacy records without inventing fields", () => {
     expect(uploadKeyDigest("create", "key")).toBe(
       "b1349c0393c10640d69f9073d21f9ff22afc650b9430d4dcf9ba411f2f14c842",
     );
-    expect(
-      parseLegacyUploadBinding(
-        {
-          operation: "create",
-          key: "k",
-          requestDigest: "saved",
-          result: { uploadId: "upl-1", state: "open", receivedBytes: 0, expectedBytes: 4 },
-        },
-        "create",
-        "k",
-      )?.requestDigest,
-    ).toBe("saved");
-    expect(
-      parseLegacyUploadBinding(
-        { operation: "finalize", key: "k", requestDigest: "saved", result: {} },
-        "create",
-        "k",
-      ),
-    ).toBeUndefined();
+    const saved = {
+      operation: "create",
+      key: "k",
+      requestDigest: "saved",
+      result: { uploadId: "upl-1", state: "open", receivedBytes: 0, expectedBytes: 4 },
+    };
+    expect(parseLegacyUploadBinding(saved, "create", "k")?.requestDigest).toBe("saved");
+    for (const invalid of [
+      { ...saved, operation: "finalize" },
+      { ...saved, result: {} },
+      { ...saved, operation: "finalize", result: {} },
+    ]) {
+      expect(parseLegacyUploadBinding(invalid, "create", "k")).toBeUndefined();
+    }
   });
 
   it("expires model keys at 24h after release while keeping ordinary managed upload bindings for 30 days", async () => {
@@ -180,7 +175,7 @@ describe("upload binding retention and legacy point replay", () => {
       sha256: managedReady.resource!.sha256,
     });
     const released = clock;
-    clock = released + MODEL_UPLOAD_BINDING_RETENTION_MS - 1;
+    clock = released + day - 1;
     expect(f.resources.create(uploadRequest, "create")).toEqual(first);
     expect(f.resources.finalize(first.uploadId, undefined, "finalize")).toEqual(a);
     expect(await f.resources.pruneUploadBindings()).toEqual(finished(0));
@@ -201,8 +196,12 @@ describe("upload binding retention and legacy point replay", () => {
     await f.tick();
     new SqlCommandPruner(f.store, f.blobs).pruneHistory(500, UPLOAD_BINDING_RETENTION_MS, clock);
     expect(readResourceRow(f.store, a.resourceId)).toBeUndefined();
-    clock = released + UPLOAD_BINDING_RETENTION_MS;
-    expect(await new UploadBindings(f.store).prune()).toEqual(finished(1)); // managed-import now expires at 30d
+    clock = released + 30 * day - 1;
+    expect(await new UploadBindings(f.store).prune()).toEqual(finished(0));
+    clock++;
+    expect(await new UploadBindings(f.store).prune()).toEqual(finished(1));
+    await f.resources.drainCleanup();
+    expect(f.logs).toEqual([]);
   });
 
   it("honors known expiry timestamps, leaves unknown legacy release and cancelled uploads unexpired", async () => {
@@ -393,6 +392,8 @@ describe("upload binding retention and legacy point replay", () => {
         f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE target_id = ?").get(oldId),
       ).toEqual({ n: 0 });
     }
+    await f.resources.drainCleanup();
+    expect(f.logs).toEqual([]);
   });
 
   it("replays descriptor-free pre-SQL create/finalize during command custody and expires both cleanly when the command retires (Astra C1-1b & C1-2)", async () => {
@@ -527,15 +528,25 @@ describe("upload binding retention and legacy point replay", () => {
 
     // Even 4 days later (day5 + 5m), while cmd-custody is still under custody, Pair A replays cleanly!
     clock = day5 + 5 * 60_000;
+    const pruner = new SqlCommandPruner(f.store, f.blobs);
+    const postBinding = () =>
+      lookupIdempotency(
+        f.store,
+        { owner: "command", pid, keyDigest: "kd-cmd-post" },
+        "rd-cmd-post",
+      );
+    expect(f.store.prepare("SELECT count(*) AS n FROM resource").get()).toEqual({ n: 0 });
+    expect(pruner.pruneHistory(500, 0, clock)).toEqual([]);
+    expect(postBinding()?.targetId).toBe("cmd-post");
     expect(f.resources.create(uploadRequest, "custody-create")).toEqual(custCreate);
     expect(f.resources.finalize(custCreate.uploadId, undefined, "custody-finalize")).toEqual(
       custRes,
     );
 
     // At ACK + 24h + 1ms: both historical commands retire AND pruneModelUploads sweeps Pair A's synthetic row + bindings!
-    const pruner = new SqlCommandPruner(f.store, f.blobs);
-    clock = day5 + MODEL_UPLOAD_BINDING_RETENTION_MS + 1;
+    clock = day5 + 86_400_000 + 1;
     expect(pruner.pruneHistory(500, 0, clock).sort()).toEqual(["cmd-custody", "cmd-post"]);
+    expect(postBinding()).toBeUndefined();
     // Ensure the upload sweep runs after command deletion (one more pass if upload ran before receipt slice).
     pruner.pruneHistory(500, 0, clock);
     expect(bindings(f)).toBe(0);
@@ -872,13 +883,24 @@ describe("upload binding retention and legacy point replay", () => {
         .get(v1.created.uploadId),
     ).toEqual({ n: 0 });
 
-    // 4. v6.6.0-adopted V2: even if never swept by pruneModelUploads, UploadBindings.prune() at day 40 sweeps it!
-    // Re-seed V2 (since pruner above swept V2 too) and test UploadBindings.prune() in isolation at day 40.
+    // Recreate both legacy bindings to exercise the binding sweep in isolation.
+    const v2Keys = () =>
+      f.store
+        .prepare(
+          "SELECT operation,key_digest FROM idempotency WHERE owner='upload' AND pid=0 AND target_id=? ORDER BY operation",
+        )
+        .all(v2.created.uploadId);
+    expect(v2Keys()).toEqual([]);
     seedV660Adopted(v2, "v660-v2-sweep");
+    expect(v2Keys()).toEqual([
+      { operation: "create", key_digest: uploadKeyDigest("create", "v660-v2-sweep-create") },
+      { operation: "finalize", key_digest: uploadKeyDigest("finalize", "v660-v2-sweep-finalize") },
+    ]);
     clock = day1 + 40 * 86_400_000;
     const sweepScan = await new UploadBindings(f.store).prune();
     expect(sweepScan.removed).toBeGreaterThanOrEqual(2);
     expect(readUploadRow(f.store, v2.created.uploadId)).toBeUndefined();
+    expect(v2Keys()).toEqual([]);
     expect(() => f.resources.finalize(v2.created.uploadId, undefined, "v660-v2-finalize")).toThrow(
       /no such upload/,
     );
@@ -889,7 +911,7 @@ describe("upload binding retention and legacy point replay", () => {
       state: "open",
     });
 
-    // 5. After Command B retires at day 7 + 1ms, B expires cleanly too!
+    // B stayed live in the first pass. At day 1 + 40 days it is well past expiry.
     expect(pruner.pruneHistory(500, 0, clock)).toEqual(["cmd-b"]);
     pruner.pruneHistory(500, 0, clock);
     expect(() => f.resources.finalize(b.created.uploadId, undefined, "stagger-b-finalize")).toThrow(
@@ -1019,6 +1041,8 @@ describe("upload binding retention and legacy point replay", () => {
     expect(
       f.resources.finalize(freshMod.uploadId, undefined, "v660-res-backed-fin").resourceId,
     ).not.toBe(modRes.resourceId);
+    await f.resources.drainCleanup();
+    expect(f.logs).toEqual([]);
   });
 
   it("runs zero table scans on legacy create lookup and never floods retired_legacy_uploads when pruning v4.0-v6.6.0 SQL uploads (Opus P1)", async () => {
@@ -1107,14 +1131,14 @@ describe("upload binding retention and legacy point replay", () => {
 
     // 1. Replaying stale-p1-hit must run ZERO upload/resource/command scans and mint a fresh writable upload
     // despite the unrelated live ready resource of size 4242!
-    const preparedSql: string[] = [];
-    const origPrepare = f.store.prepare.bind(f.store);
-    const spy = vi.spyOn(f.store, "prepare").mockImplementation((sql: string) => {
-      preparedSql.push(sql);
-      return origPrepare(sql);
-    });
-    const fresh = f.resources.create(hitReq, "stale-p1-hit");
-    spy.mockRestore();
+    const {
+      result: fresh,
+      reads,
+      prepared: preparedSql,
+    } = observeReads(f.store, () => f.resources.create(hitReq, "stale-p1-hit"));
+    const plans = reads.map((read) => read.plan()).join("\n");
+    expect(plans).toContain("SEARCH upload USING INDEX");
+    expect(plans).not.toMatch(/\bSCAN (?!CONSTANT ROW)/i);
     expect(fresh.uploadId).not.toBe(staleHit.uploadId);
     expect(f.resources.status(fresh.uploadId)).toMatchObject({
       uploadId: fresh.uploadId,
@@ -1154,12 +1178,22 @@ describe("upload binding retention and legacy point replay", () => {
 
   it("keeps pid0 bindings across global quarantine and disables legacy reads when marked absent", async () => {
     const f = await open();
+    const original = f.store.transaction(() => {
+      const global = createPartition(f.store, "global");
+      setGlobalGenerationInTx(f.store, global.pid);
+      return global;
+    });
     const initial = await uploaded(f);
     const resource = f.resources.finalize(initial.uploadId, undefined, "f");
-    f.store.transaction(() => {
-      f.store.prepare("UPDATE partition SET status='quarantined' WHERE name='global'").run();
-      f.store.prepare("UPDATE meta SET value='999' WHERE key='global_pid'").run();
-    });
+    const next = f.store.transaction(() =>
+      quarantineGenerationInTx(f.store, original.pid, {
+        epoch: "d".repeat(32),
+        createdAt: new Date(clock).toISOString(),
+      }),
+    );
+    expect(partitionById(f.store, original.pid)?.status).toBe("quarantined");
+    expect(next.pid).not.toBe(original.pid);
+    expect(globalGeneration(f.store)?.pid).toBe(next.pid);
     expect(f.resources.create(uploadRequest, "create")).toEqual(initial);
     expect(f.resources.finalize(initial.uploadId, undefined, "f")).toEqual(resource);
     legacyMarker(f, "absent");
@@ -1316,8 +1350,30 @@ describe("upload binding scan", () => {
     },
   );
 
-  it("both scan statements seek by key: no read grows with the store", async () => {
+  it("a read returns one window's targets and a transaction settles one batch at most", async () => {
     const f = await open();
+    await uploads(f, 6, true);
+    clock += UPLOAD_BINDING_RETENTION_MS;
+    // Every binding is eligible: the worst case for both bounds.
+    // EngineStore caches one statement per SQL string. Observe both executions.
+    const boundaries = vi.spyOn(f.store.prepare(UPLOAD_BINDING_WINDOW_END_SQL), "get");
+    const windows = vi.spyOn(f.store.prepare(UPLOAD_BINDING_WINDOW_SQL), "all");
+    const left: number[] = [];
+    const actual =
+      await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+    vi.mocked(timers.setImmediate)
+      .mockClear()
+      .mockImplementation(((...args: Parameters<typeof actual.setImmediate>) => {
+        left.push(bindings(f));
+        return actual.setImmediate(...args);
+      }) as typeof timers.setImmediate);
+    expect(await new UploadBindings(f.store).prune({ window: 4, batch: 2 })).toEqual(finished(12));
+    vi.mocked(timers.setImmediate).mockImplementation(actual.setImmediate);
+    expect(boundaries).toHaveBeenCalled();
+    expect(windows.mock.calls.length).toBeGreaterThan(1);
+    for (const result of windows.mock.results) expect(result.value.length).toBeLessThanOrEqual(4);
+    boundaries.mockRestore();
+    windows.mockRestore();
     // The window end reads the next rows of the primary key and nothing else.
     expect(queryPlan(f.store, UPLOAD_BINDING_WINDOW_END_SQL).join("\n")).toContain(
       "SEARCH idempotency USING PRIMARY KEY (owner=? AND pid=? AND key_digest>?)",
@@ -1332,44 +1388,6 @@ describe("upload binding scan", () => {
       ]),
     );
     expect(plan.filter((line) => line.startsWith("SCAN"))).toEqual([]);
-  });
-
-  it("a read returns one window's targets and a transaction settles one batch at most", async () => {
-    const f = await open();
-    await uploads(f, 6, true);
-    clock += UPLOAD_BINDING_RETENTION_MS;
-    // Every binding is eligible: the worst case for both bounds.
-    const read: number[] = [];
-    const prepare = f.store.prepare.bind(f.store);
-    vi.spyOn(f.store, "prepare").mockImplementation((sql: string) => {
-      const statement = prepare(sql);
-      if (sql !== UPLOAD_BINDING_WINDOW_SQL) return statement;
-      return new Proxy(statement, {
-        get(target, key) {
-          const value = Reflect.get(target, key, target) as unknown;
-          if (typeof value !== "function") return value;
-          return (...args: unknown[]) => {
-            const result = (value as (...args: unknown[]) => unknown).apply(target, args);
-            if (key === "all") read.push((result as unknown[]).length);
-            return result;
-          };
-        },
-      });
-    });
-    const left: number[] = [];
-    const actual =
-      await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
-    vi.mocked(timers.setImmediate)
-      .mockClear()
-      .mockImplementation(((...args: Parameters<typeof actual.setImmediate>) => {
-        left.push(bindings(f));
-        return actual.setImmediate(...args);
-      }) as typeof timers.setImmediate);
-    expect(await new UploadBindings(f.store).prune({ window: 4, batch: 2 })).toEqual(finished(12));
-    vi.mocked(timers.setImmediate).mockImplementation(actual.setImmediate);
-    // Four bindings per window hold at most four targets.
-    expect(read.length).toBeGreaterThan(1);
-    expect(Math.max(...read)).toBeLessThanOrEqual(4);
     // Between two yields at most one batch of two targets (four bindings) went.
     const steps = [12, ...left, 0].map((n, i, all) => (i ? all[i - 1]! - n : 0));
     expect(Math.max(...steps)).toBeLessThanOrEqual(4);
@@ -1411,7 +1429,10 @@ describe("upload binding scan", () => {
           throw new Error("fixture: the second batch cannot commit");
         return result;
       })) as never);
-    await expect(scanner.prune({ window: 4, batch: 2 })).rejects.toThrow();
+    await expect(scanner.prune({ window: 4, batch: 2 })).rejects.toThrow(
+      "fixture: the second batch cannot commit",
+    );
+    expect(deleting).toBe(2);
     // The first batch of two targets stays deleted.
     expect(bindings(f)).toBe(8);
     failing.mockRestore();
@@ -1541,6 +1562,7 @@ describe("upload binding scan", () => {
     const f = await open();
     const upload = await uploaded(f);
     const resource = f.resources.finalize(upload.uploadId, undefined, "finalize");
+    clock += 2 * day;
     f.store.transaction(() =>
       putResourceInTx(f.store, {
         resource,
@@ -1549,8 +1571,9 @@ describe("upload binding scan", () => {
         expiresAt: new Date(clock).toISOString(),
       }),
     );
-    clock += UPLOAD_BINDING_RETENTION_MS - 1;
+    clock += 30 * day - 1;
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(0));
+    expect(bindings(f)).toBe(2);
     clock += 1;
     expect(await new UploadBindings(f.store).prune()).toEqual(finished(2));
     expect(bindings(f)).toBe(0);
@@ -1657,35 +1680,44 @@ describe("upload binding scan", () => {
     await expect(new UploadBindings(f.store).prune()).rejects.toThrow(/malformed JSON/i);
   });
 
-  it("leaves a binding younger than the lifetime to a later scan while lookup applies the lifetime", async () => {
-    const path = root();
-    const legacyRoot = join(path, "daemon", "resource-store");
-    const old = new FrozenResourceStore(legacyRoot);
-    const initial = old.create(uploadRequest, "old-create");
-    await old.write(initial.uploadId, chunks("test"));
-    const resource = old.finalize(initial.uploadId, undefined, "old-finalize");
-    const f = await open(path);
-    const released = clock;
-    f.store.transaction(() =>
-      putResourceInTx(f.store, {
-        resource,
-        state: "released",
-        releasedAt: new Date(released).toISOString(),
-        expiresAt: null,
-      }),
-    );
-    legacyMarker(f, "present");
-    // The historical receipt is adopted an hour before its resource's 24h lifetime ends.
-    clock = released + MODEL_UPLOAD_BINDING_RETENTION_MS - 60 * 60 * 1_000;
-    expect(f.resources.finalize(initial.uploadId, undefined, "old-finalize")).toEqual(resource);
-    expect(bindings(f)).toBe(1);
-    clock = released + MODEL_UPLOAD_BINDING_RETENTION_MS;
-    expect(await new UploadBindings(f.store).prune()).toEqual(finished(0));
-    expect(bindings(f)).toBe(1);
-    // The read applies the exact lifetime and frees the row itself.
-    expect(() => f.resources.finalize(initial.uploadId, undefined, "old-finalize")).toThrow(
-      /no such upload/,
-    );
-    expect(bindings(f)).toBe(0);
-  });
+  it.each(["lookup", "scan"])(
+    "ages a late-adopted model binding independently of its released resource (%s)",
+    async (mode) => {
+      const path = root();
+      const legacyRoot = join(path, "daemon", "resource-store");
+      const old = new FrozenResourceStore(legacyRoot);
+      const initial = old.create(uploadRequest, "old-create");
+      await old.write(initial.uploadId, chunks("test"));
+      const resource = old.finalize(initial.uploadId, undefined, "old-finalize");
+      const f = await open(path);
+      const released = clock;
+      f.store.transaction(() =>
+        putResourceInTx(f.store, {
+          resource,
+          state: "released",
+          releasedAt: new Date(released).toISOString(),
+          expiresAt: null,
+        }),
+      );
+      legacyMarker(f, "present");
+      // The historical receipt is adopted an hour before its resource's 24h lifetime ends.
+      const adopted = released + day - 60 * 60 * 1000;
+      clock = adopted;
+      expect(f.resources.finalize(initial.uploadId, undefined, "old-finalize")).toEqual(resource);
+      expect(bindings(f)).toBe(1);
+      clock = released + (mode === "lookup" ? day : 30 * day);
+      expect(await new UploadBindings(f.store).prune()).toEqual(finished(0));
+      expect(bindings(f)).toBe(1);
+      if (mode === "lookup") {
+        // The read applies the exact lifetime and frees the row itself.
+        expect(() => f.resources.finalize(initial.uploadId, undefined, "old-finalize")).toThrow(
+          /no such upload/,
+        );
+      } else {
+        clock = adopted + 30 * day;
+        expect(await new UploadBindings(f.store).prune()).toEqual(finished(1));
+      }
+      expect(bindings(f)).toBe(0);
+    },
+  );
 });

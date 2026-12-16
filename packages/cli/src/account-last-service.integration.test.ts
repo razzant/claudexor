@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { DaemonControlApiServer } from "@claudexor/control-api";
 import { bindCredentialMutationWindow, runCapture, type HarnessAdapter } from "@claudexor/core";
@@ -159,13 +159,15 @@ const reap: string[] = [];
 const closers: Array<() => Promise<void>> = [];
 /** Folders whose test closed its daemons in time: the only ones removed at file end (#376). */
 const closedRoots: string[] = [];
+beforeEach(() => {
+  script.behavior = {};
+  script.afterStart = {};
+  script.spawns = [];
+});
 afterEachClosed(async () => {
   // This test's folders, taken before its closes: a later test never hands them over.
   const ownedRoots = reap.splice(0);
   for (const close of closers.splice(0).reverse()) await close();
-  script.behavior = {};
-  script.afterStart = {};
-  script.spawns = [];
   return () => {
     closedRoots.push(...ownedRoots);
   };
@@ -500,20 +502,19 @@ for (const lane of ["agent", "ask"] as const) {
         script.behavior = { a: "alias" };
         expect((await run(daemon, "fable", { pin: "a" })).lifecycle).toBe("succeeded");
         expect(facts("fable")).toEqual({ a: expect.any(Number) });
-        // Events naming another account, or a paid API-key route, are not this row's service.
-        script.behavior = { a: "foreign" };
-        await run(daemon, "model-f", { pin: "a" });
-        expect(facts("model-f")).toEqual({});
-        script.behavior = { a: "paid" };
-        await run(daemon, "model-p", { pin: "a" });
-        expect(facts("model-p")).toEqual({});
-        // An empty try or an errored message-only try served nothing.
-        script.behavior = { a: "empty" };
-        await run(daemon, "model-e", { pin: "a" });
-        expect(facts("model-e")).toEqual({});
-        script.behavior = { a: "message_error" };
-        await run(daemon, "model-x", { pin: "a" });
-        expect(facts("model-x")).toEqual({});
+        // A foreign identity, a paid route, an empty reply or an errored
+        // partial message must reach the adapter without proving service.
+        for (const [model, behavior] of [
+          ["model-f", "foreign"],
+          ["model-p", "paid"],
+          ["model-e", "empty"],
+          ["model-x", "message_error"],
+        ] as const) {
+          script.behavior = { a: behavior };
+          const result = await run(daemon, model, { pin: "a" });
+          expect.soft(result.spawns, behavior).toEqual(["a"]);
+          expect(facts(model)).toEqual({});
+        }
         // A try cancelled before progress served nothing.
         script.behavior = { a: "serve" };
         expect((await run(daemon, "model-c", { pin: "a", cancel: true })).lifecycle).toBe(
@@ -556,11 +557,14 @@ for (const lane of ["agent", "ask"] as const) {
         try {
           // The window opens while the session is in flight.
           script.afterStart = { a: () => login.open() };
-          await run(daemon, "model-w", { pin: "a" });
+          const opening = await run(daemon, "model-w", { pin: "a" });
+          expect(opening).toMatchObject({ spawns: ["a"], lifecycle: "succeeded" });
+          expect(windowOpen).toBe(true);
           expect(facts("model-w")).toEqual({});
           // A try bound inside the open window.
           script.afterStart = {};
-          await run(daemon, "model-in", { pin: "a" });
+          const during = await run(daemon, "model-in", { pin: "a" });
+          expect(during).toMatchObject({ spawns: ["a"], lifecycle: "succeeded" });
           expect(facts("model-in")).toEqual({});
         } finally {
           login.close();
@@ -692,6 +696,10 @@ for (const lane of ["agent", "ask"] as const) {
         // A served fallback is a success: no failure record, no account list.
         script.behavior = { a: "refuse_usage", b: "serve" };
         const fallback = await run(daemon, "model-e");
+        expect(fallback.spawns).toEqual(["a", "b"]);
+        expect(
+          fallback.events.filter((e) => e.type === "route.profile.rotated").map((e) => e.payload),
+        ).toMatchObject([{ from_profile_id: "a", to_profile_id: "b" }]);
         expect(fallback.lifecycle).toBe("succeeded");
         expect(fallback.failure).toBeNull();
         expect(fallback.detail["failure"]).toBeNull();

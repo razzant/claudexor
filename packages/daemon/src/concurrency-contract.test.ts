@@ -497,40 +497,24 @@ describe.each(["sql"] as const)(
       expect(await f.health()).toMatchObject({ active: 0, queue: 0 });
     });
 
-    it("waits for a model result held 1.2 s after its single send (#441)", async () => {
-      const f = await fixture({ holdModel: true });
-      const raw = await f.createModel("held-result");
-      await f.sent(raw.id);
-      expect(await f.detail(raw.id)).toMatchObject({
-        state: "running",
-        dispatch: { state: "started" },
-        response: { state: "absent" },
-      });
-      const release = setTimeout(() => f.modelResult.release(), 1_200);
-      try {
-        expect(await f.done(raw.id)).toMatchObject({
-          state: "succeeded",
-          dispatch: { state: "response_received" },
-          response: { state: "ready" },
-        });
-      } finally {
-        clearTimeout(release);
-      }
-      expect(f.sends).toBe(1);
-    });
-
     it.each([
       { hold: "dispatch barrier", sends: 0 },
       { hold: "model result", sends: 1 },
     ] as const)(
-      "a never-released $hold fails the bounded wait with its phase and keeps the slot (#441)",
+      "a held $hold keeps the slot and reports its phase until the single send settles (#441)",
       async ({ hold, sends }) => {
         const f = await fixture(
           hold === "dispatch barrier" ? { holdDispatchBarrier: true } : { holdModel: true },
         );
         const raw = await f.createModel(`never-released-${sends}`);
-        if (hold === "model result") await f.sent(raw.id);
-        else
+        if (hold === "model result") {
+          await f.sent(raw.id);
+          expect(await f.detail(raw.id)).toMatchObject({
+            state: "running",
+            dispatch: { state: "started" },
+            response: { state: "absent" },
+          });
+        } else
           await vi.waitFor(() => expect(f.sql.flushed).toHaveBeenCalled(), {
             timeout: SETTLE_MS,
           });
@@ -542,11 +526,19 @@ describe.each(["sql"] as const)(
           active: 1,
           admission: { active: { model: 1, non_model: 0 } },
         });
-        (hold === "dispatch barrier" ? f.dispatchBarrier : f.modelResult).release();
-        expect(await f.done(raw.id)).toMatchObject({
-          state: "succeeded",
-          response: { state: "ready" },
-        });
+        // A short diagnostic wait must not shorten the ordinary wait for a slow response.
+        if (hold === "dispatch barrier") f.dispatchBarrier.release();
+        const release =
+          hold === "model result" ? setTimeout(() => f.modelResult.release(), 1_200) : undefined;
+        try {
+          expect(await f.done(raw.id)).toMatchObject({
+            state: "succeeded",
+            dispatch: { state: "response_received" },
+            response: { state: "ready" },
+          });
+        } finally {
+          clearTimeout(release);
+        }
         expect(f.sends).toBe(1);
       },
     );
@@ -658,9 +650,8 @@ describe.each(["sql"] as const)(
       const stopping = f.server.stop().then(() => {
         stopped = true;
       });
-      await Promise.resolve();
-      expect(stopped).toBe(false);
       expect((await f.health()).active).toBe(1);
+      expect(stopped).toBe(false);
       f.modelResult.release();
       await stopping;
       expect(f.sends).toBe(1);
@@ -689,20 +680,18 @@ describe.each(["sql"] as const)(
       const all = vi.spyOn(f.graph.blobs, "read");
       await f.createAgent("one");
       await f.createAgent("two");
-      // Scheduler metadata is live-only.
-      all.mockClear();
       await f.health();
       const model = await f.createModel("raw");
       expect(await f.done(model.id)).toMatchObject({ state: "succeeded" });
-      // Admission and status cannot hydrate unrelated history.
-      all.mockClear();
       await f.createAgent("three");
       await f.health();
-      expect(all).not.toHaveBeenCalledWith(
-        createHash("sha256")
-          .update(JSON.stringify({ prompt: "retained" }))
-          .digest("hex"),
-      );
+      // Check the whole interval, from the first admission to the final health read.
+      const retained = createHash("sha256")
+        .update(JSON.stringify({ prompt: "retained" }))
+        .digest("hex");
+      expect(all).not.toHaveBeenCalledWith(retained);
+      expect(f.store.get("history-0")?.params).toEqual({ prompt: "retained" });
+      expect(all).toHaveBeenCalledWith(retained);
     });
 
     it.each([

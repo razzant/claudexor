@@ -3,7 +3,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CLAUDE_TURN_REPLIES_HEADER, ControlRunEventPart, RunEvent } from "@claudexor/schema";
 import {
   DaemonControlApiServer,
@@ -11,7 +11,6 @@ import {
   type DaemonRunRecord,
 } from "./daemon-server.js";
 import { handleRunEventPartRoute } from "./run-event-part-routes.js";
-import { sseDataLine } from "./sse-shared.js";
 
 const token = "daemon-token-event-part";
 const dirs: string[] = [];
@@ -52,11 +51,15 @@ function facade(records: DaemonRunRecord[]): DaemonFacadeClient {
   };
 }
 
-async function withServer(records: DaemonRunRecord[], fn: (base: string) => Promise<void>) {
-  const server = new DaemonControlApiServer({ token, daemon: facade(records), pollMs: 5 });
+async function withServer(
+  records: DaemonRunRecord[],
+  fn: (base: string, daemon: DaemonFacadeClient) => Promise<void>,
+) {
+  const daemon = facade(records);
+  const server = new DaemonControlApiServer({ token, daemon, pollMs: 5 });
   const { host, port } = await server.start();
   try {
-    await fn(`http://${host}:${port}/v2`);
+    await fn(`http://${host}:${port}/v2`, daemon);
   } finally {
     await server.stop();
   }
@@ -66,32 +69,6 @@ const get = (base: string, path: string, headers: Record<string, string> = {}) =
   fetch(`${base}${path}`, {
     headers: { authorization: `Bearer ${token}`, "X-Claudexor-Protocol-Major": "3", ...headers },
   });
-
-/** The data line the run event stream delivers for its first frame. */
-async function firstStreamData(base: string, runId: string): Promise<string> {
-  const controller = new AbortController();
-  const response = await fetch(`${base}/runs/${runId}/events`, {
-    headers: {
-      authorization: `Bearer ${token}`,
-      "X-Claudexor-Protocol-Major": "3",
-      "Last-Event-ID": "0",
-    },
-    signal: controller.signal,
-  });
-  const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  for (;;) {
-    const chunk = await reader.read();
-    if (chunk.done) break;
-    text += decoder.decode(chunk.value, { stream: true });
-    const frame = text.indexOf("\n\n", text.indexOf("id: 1\n"));
-    if (text.includes("id: 1\n") && frame >= 0) break;
-  }
-  controller.abort();
-  const start = text.indexOf("data: ", text.indexOf("id: 1\n")) + "data: ".length;
-  return text.slice(start, text.indexOf("\n", start));
-}
 
 describe("GET /v2/runs/:id/events/:seq parts", () => {
   it("reads a known reply past a damaged line in verified text pages", async () => {
@@ -193,9 +170,21 @@ describe("GET /v2/runs/:id/events/:seq parts", () => {
       const bytes = Buffer.from(text, "utf8");
       expect(bytes.length).toBe(parts[0]!.totalBytes);
       expect(createHash("sha256").update(bytes).digest("hex")).toBe(parts[0]!.sha256);
-      expect(text).toBe(await firstStreamData(base, "run-e1"));
+      const [first] = await streamFrames(base, "run-e1", 1);
+      expect(first).toMatchObject({ id: 1, event: "run.created" });
+      expect(text).toBe(first!.data);
       expect(text).toContain(SECRET);
       expect(RunEvent.parse(JSON.parse(text))).toMatchObject({ seq: 1, type: "run.created" });
+      const legacy = await get(base, "/runs/run-e1/events/4");
+      expect(legacy.status).toBe(200);
+      expect(ControlRunEventPart.parse(await legacy.json())).toMatchObject({
+        seq: 4,
+        type: "harness.event",
+        offset: 0,
+      });
+      const malformed = await get(base, "/runs/run-e1/events/3");
+      expect(malformed.status).toBe(422);
+      expect(await malformed.json()).toMatchObject({ code: "run_event_invalid" });
     });
   });
 
@@ -218,34 +207,30 @@ describe("GET /v2/runs/:id/events/:seq parts", () => {
     });
   });
 
-  it("addresses legacy lines by the stream's line-number id and refuses malformed lines", async () => {
-    await withServer([record()], async (base) => {
-      const legacy = await get(base, "/runs/run-e1/events/4");
-      expect(legacy.status).toBe(200);
-      expect(ControlRunEventPart.parse(await legacy.json())).toMatchObject({
-        seq: 4,
-        type: "harness.event",
-        offset: 0,
-      });
-      const malformed = await get(base, "/runs/run-e1/events/3");
-      expect(malformed.status).toBe(422);
-      expect(await malformed.json()).toMatchObject({ code: "run_event_invalid" });
+  it.each([
+    "/runs/run-e1/events/1?limit=3",
+    "/runs/run-e1/events/1?limit=65537",
+    "/runs/run-e1/events/1?offset=-1",
+    "/runs/run-e1/events/01",
+    "/runs/run-e1/events/0",
+    "/runs/run-e1/events/1?path=events.jsonl",
+  ])("refuses malformed %s before looking up the run", async (path) => {
+    await withServer([record()], async (base, daemon) => {
+      const list = vi.spyOn(daemon, "list");
+      const response = await get(base, path);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ code: "invalid_request" });
+      expect(list).not.toHaveBeenCalled();
     });
   });
 
-  it.each([
-    ["/runs/run-e1/events/1?limit=3", "invalid_request"],
-    ["/runs/run-e1/events/1?limit=65537", "invalid_request"],
-    ["/runs/run-e1/events/1?offset=-1", "invalid_request"],
-    ["/runs/run-e1/events/01", "invalid_request"],
-    ["/runs/run-e1/events/0", "invalid_request"],
-    ["/runs/run-e1/events/1?path=events.jsonl", "invalid_request"],
-    ["/runs/run-e1/events/2?offset=999999", "invalid_request"],
-  ])("refuses %s before reading parts", async (path, code) => {
-    await withServer([record()], async (base) => {
-      const response = await get(base, path);
+  it("refuses an offset beyond the addressed event after lookup", async () => {
+    await withServer([record()], async (base, daemon) => {
+      const list = vi.spyOn(daemon, "list");
+      const response = await get(base, "/runs/run-e1/events/2?offset=999999");
       expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({ code });
+      expect(await response.json()).toMatchObject({ code: "invalid_request" });
+      expect(list.mock.calls).toEqual([[{ id: "run-e1" }]]);
     });
   });
 
@@ -436,10 +421,9 @@ describe("GET /v2/runs/:id/events/:seq behind a long history", () => {
       parts.push(part);
       offset = part.nextOffset;
     } while (offset < parts[0]!.totalBytes);
-    const expected = sseDataLine(raw);
     expect(parts.length).toBeGreaterThan(1);
-    expect(parts.map((part) => part.text).join("")).toBe(expected);
-    expect(parts[0]!.sha256).toBe(createHash("sha256").update(expected).digest("hex"));
+    expect(parts.map((part) => part.text).join("")).toBe(raw);
+    expect(parts[0]!.sha256).toBe(createHash("sha256").update(raw).digest("hex"));
   });
 
   it("answers retention's 410 when the run is reclaimed while its history is scanned", async () => {

@@ -189,9 +189,12 @@ function steppedClock(opts: { frozen?: boolean; bootId?: string } = {}) {
 }
 
 describe("run-deadline/1 at the scheduler", () => {
-  it("trial 1: a queued start whose answer was lost never starts after its deadline", async () => {
+  it("trial 1: a queued start with a lost answer and a queued thread turn both expire before launch", async () => {
     const slot = slotRunner();
-    const d = await daemon(slot.runner);
+    const turns: Array<{ turnId: string; problem: unknown }> = [];
+    const d = await daemon(slot.runner, {
+      onTurnEnqueueFailed: (turnId, problem) => turns.push({ turnId, problem }),
+    });
     try {
       await d.client.enqueue({ label: "blocker" }, { idempotencyKey: "b", clientId: "t" });
       const request = { label: "late", deadline: { at: inMs(3_000) } };
@@ -206,6 +209,11 @@ describe("run-deadline/1 at the scheduler", () => {
       expect(read).toMatchObject({ at: request.deadline.at, revision: 0, state: "armed" });
       expect(Date.parse(read.serverNow)).toBeGreaterThan(0);
       expect(read.stopGraceSec).toBe(RUN_DEADLINE_STOP_GRACE_SEC);
+      const accepted = await d.client.enqueue(
+        { label: "turn", turnId: "turn-1", deadline: { at: inMs(2_000) } },
+        { idempotencyKey: "t1", clientId: "t" },
+      );
+      expect(accepted.state).toBe("queued");
       const ended = await until(
         () => d.client.status(found.id),
         (record) => !live(record),
@@ -216,9 +224,24 @@ describe("run-deadline/1 at the scheduler", () => {
         errorStatus: 409,
         errorRetryable: false,
       });
+      const turn = await until(
+        () => d.client.status(accepted.id),
+        (record) => !live(record),
+      );
+      expect(turn).toMatchObject({
+        state: "cancelled",
+        errorCode: "run_deadline_expired",
+        errorRetryable: false,
+      });
       slot.release();
       await sleep(200);
       expect(slot.ran).toEqual(["blocker"]);
+      expect(turns).toEqual([
+        {
+          turnId: "turn-1",
+          problem: expect.objectContaining({ code: "run_deadline_expired", retryable: false }),
+        },
+      ]);
       expect(await d.client.runDeadline(found.id, { action: "read" })).toMatchObject({
         state: "expired",
       });
@@ -269,21 +292,6 @@ describe("run-deadline/1 at the scheduler", () => {
       expect(await d.client.runDeadline(accepted.id, { action: "read" })).toMatchObject({
         state: "expired",
       });
-    } finally {
-      await d.close();
-    }
-  });
-
-  it("refuses a start whose deadline already passed and accepts nothing", async () => {
-    const d = await daemon(async () => ({ lifecycle: "succeeded" }));
-    try {
-      const request = { label: "past", deadline: { at: inMs(-1_000) } };
-      expect(await errorOf(d.client.enqueue(request, { idempotencyKey: "x", clientId: "t" }))).toBe(
-        "run_deadline_passed",
-      );
-      expect(await d.client.findAccepted(request, { idempotencyKey: "x", clientId: "t" })).toBe(
-        null,
-      );
     } finally {
       await d.close();
     }
@@ -590,34 +598,6 @@ describe("run-deadline/1 at the scheduler", () => {
       await d.close();
     }
   });
-
-  it("item 3: a queued thread turn its deadline ended records the reason on the turn", async () => {
-    const slot = slotRunner();
-    const turns: Array<{ turnId: string; problem: unknown }> = [];
-    const d = await daemon(slot.runner, {
-      onTurnEnqueueFailed: (turnId, problem) => turns.push({ turnId, problem }),
-    });
-    try {
-      await d.client.enqueue({ label: "blocker" }, { idempotencyKey: "b", clientId: "t" });
-      const accepted = await d.client.enqueue(
-        { label: "turn", turnId: "turn-1", deadline: { at: inMs(2_000) } },
-        { idempotencyKey: "t1", clientId: "t" },
-      );
-      await until(
-        () => d.client.status(accepted.id),
-        (record) => !live(record),
-      );
-      expect(turns).toEqual([
-        {
-          turnId: "turn-1",
-          problem: expect.objectContaining({ code: "run_deadline_expired", retryable: false }),
-        },
-      ]);
-    } finally {
-      slot.release();
-      await d.close();
-    }
-  });
 });
 
 describe("run-deadline/1: one durable record", () => {
@@ -625,6 +605,13 @@ describe("run-deadline/1: one durable record", () => {
     const slot = slotRunner();
     const d = await daemon(slot.runner);
     try {
+      const { readdirSync } = await import("node:fs");
+      const past = { label: "past", deadline: { at: inMs(-1_000) } };
+      expect(await errorOf(d.client.enqueue(past, { idempotencyKey: "x", clientId: "t" }))).toBe(
+        "run_deadline_passed",
+      );
+      expect(await d.client.findAccepted(past, { idempotencyKey: "x", clientId: "t" })).toBe(null);
+      expect(existsSync(d.deadlineDir) ? readdirSync(d.deadlineDir) : []).toEqual([]);
       await d.client.enqueue({ label: "blocker" }, { idempotencyKey: "b", clientId: "t" });
       const request = { label: "q", deadline: { at: inMs(60_000) } };
       const accepted = await d.client.enqueue(request, { idempotencyKey: "q", clientId: "t" });
@@ -634,7 +621,6 @@ describe("run-deadline/1: one durable record", () => {
         { id: accepted.id, reused: true },
       );
       await sleep(50);
-      const { readdirSync } = await import("node:fs");
       expect(readdirSync(d.deadlineDir).filter((name) => name.endsWith(".json"))).toEqual([
         `${accepted.id}.json`,
       ]);
@@ -644,115 +630,135 @@ describe("run-deadline/1: one durable record", () => {
     }
   });
 
-  it("Stop during a set: a terminal that arrives before the set is confirmed wins (invariant 3), even after the new revision was published; the answer, the live read and the record after a restart agree", async () => {
-    for (const order of ["terminal-first", "before-decision", "after-publication"] as const) {
+  // The first publish is the prior. Observe the actual candidate, not an I/O call number.
+  function watchChange(
+    observe: (phase: "staged" | "prior" | "published", jobId: string) => void,
+  ): RecordIo {
+    return {
+      ...fileRecordIo,
+      async stage(path, record) {
+        const tmp = await fileRecordIo.stage(path, record);
+        if (record.revision === 1) observe("staged", record.jobId);
+        return tmp;
+      },
+      async publish(tmp, path) {
+        await fileRecordIo.publish(tmp, path);
+        const record = readRecord(path);
+        if (!record || record === "unreadable") return;
+        if (path.endsWith(".prior")) observe("prior", record.jobId);
+        else if (record.revision === 1 && record.state === "armed")
+          observe("published", record.jobId);
+      },
+    };
+  }
+
+  it.each(["terminal-first", "before-chain", "staged", "prior", "published"] as const)(
+    "Stop before a set commits wins across restart (%s)",
+    async (order) => {
       const slot = slotRunner();
-      let onPublish: (() => void) | null = null;
-      const io: RecordIo = {
-        ...fileRecordIo,
-        publish: async (tmp, path) => {
-          await fileRecordIo.publish(tmp, path);
-          const hook = onPublish;
-          onPublish = null;
-          hook?.();
-        },
-      };
-      const a = await daemon(slot.runner, { io });
-      await a.client.enqueue({ label: "blocker" }, { idempotencyKey: "b", clientId: "t" });
-      const accepted = await a.client.enqueue(
-        { label: "q", deadline: { at: inMs(60_000) } },
-        { idempotencyKey: "q", clientId: "t" },
-      );
-      const set = () =>
-        a.server.deadlines
-          .set(accepted.id, { at: inMs(90_000), expectedRevision: 0 }, { delegated: false })
-          .then(
-            (snapshot) => ({
-              ok: true as const,
-              revision: snapshot.revision,
-              state: snapshot.state,
-            }),
-            (error: { code?: string }) => ({ ok: false as const, code: error.code }),
-          );
-      let answer: Awaited<ReturnType<typeof set>>;
-      if (order === "terminal-first") {
-        a.server.cancelJob(accepted.id);
-        answer = await set();
-      } else if (order === "before-decision") {
-        // The terminal arrives while the new revision is staged, before the set decided.
-        const pending = set();
-        a.server.cancelJob(accepted.id);
-        answer = await pending;
-      } else {
-        // The terminal arrives right after the new revision became visible.
-        onPublish = () => a.server.cancelJob(accepted.id);
-        answer = await set();
-      }
-      // Whatever the order, the terminal arrived before the confirmation: it
-      // freezes the revision in force (0); the published one is replaced back.
-      expect(answer).toEqual({ ok: false, code: "run_deadline_closed" });
-      const expected = 0;
-      expect(await a.client.runDeadline(accepted.id, { action: "read" })).toMatchObject({
-        revision: expected,
-        state: "closed",
+      let stopped: string | undefined;
+      let published = false;
+      const io = watchChange((phase, id) => {
+        if (phase === "published") published = true;
+        if (phase === order) {
+          a.server.cancelJob(id);
+          stopped = id;
+        }
       });
-      expect(a.record(accepted.id)).toMatchObject({ revision: expected, state: "closed" });
-      slot.release();
-      await a.close();
+      const a = await daemon(slot.runner, { io });
+      const original = inMs(60_000);
+      const closed = { state: "closed", revision: 0, at: original };
+      let id: string;
+      try {
+        await a.client.enqueue({ label: "blocker" }, { idempotencyKey: "b", clientId: "t" });
+        const job = await a.client.enqueue(
+          { label: "q", deadline: { at: original } },
+          { idempotencyKey: "q", clientId: "t" },
+        );
+        id = job.id;
+        if (order === "terminal-first") a.server.cancelJob(id);
+        const set = a.server.deadlines.set(
+          id,
+          { at: inMs(90_000), expectedRevision: 0 },
+          { delegated: false },
+        );
+        if (order === "before-chain") a.server.cancelJob(id);
+        await expect(set).rejects.toMatchObject({ code: "run_deadline_closed" });
+        if (order !== "terminal-first" && order !== "before-chain") expect(stopped).toBe(id);
+        expect(published).toBe(order === "published");
+        expect(await a.client.runDeadline(id, { action: "read" })).toMatchObject(closed);
+        expect(a.record(id)).toMatchObject({
+          revision: 0,
+          state: "closed",
+          frozen: { at: original },
+        });
+      } finally {
+        slot.release();
+        await a.close();
+      }
       const b = await daemon(async () => ({ lifecycle: "succeeded" }), {
         dir: a.dir,
         deadlineDir: a.deadlineDir,
       });
       try {
-        expect(await b.client.runDeadline(accepted.id, { action: "read" })).toMatchObject({
-          revision: expected,
-          state: "closed",
-        });
+        expect(await b.client.runDeadline(id, { action: "read" })).toMatchObject(closed);
       } finally {
         await b.close();
       }
-    }
-  });
+    },
+  );
 
-  it("a set whose replaced deadline was reached during its publication is refused, and the record restores it as enforcing", async () => {
-    const slot = slotRunner();
-    const time = steppedClock();
-    const d = await daemon(slot.runner, { clock: time.clock });
-    try {
-      await d.client.enqueue({ label: "blocker" }, { idempotencyKey: "b", clientId: "t" });
-      const accepted = await d.client.enqueue(
-        { label: "q", deadline: { at: inMs(5_000) } },
-        { idempotencyKey: "q", clientId: "t" },
-      );
-      // The due check and the conversion read the present; the reading after the
-      // durable publication is past the replaced deadline.
-      time.advanceHostAfterReads(2, 6_000);
-      expect(
-        await errorOf(
-          d.server.deadlines.set(
-            accepted.id,
-            { at: inMs(60_000), expectedRevision: 0 },
-            { delegated: false },
-          ),
-        ),
-      ).toBe("run_deadline_expired");
-      expect(d.record(accepted.id)).toMatchObject({ revision: 0 });
-      expect(["enforcing", "expired"]).toContain(d.record(accepted.id).state);
-      expect(
-        await until(
-          () => d.client.status(accepted.id),
-          (record) => !live(record),
-        ),
-      ).toMatchObject({ state: "cancelled", errorCode: "run_deadline_expired" });
-      expect(await d.client.runDeadline(accepted.id, { action: "read" })).toMatchObject({
-        state: "expired",
-        revision: 0,
+  it.each(["before", "after"])(
+    "refuses a set when the old deadline passes %s the candidate rename",
+    async (order) => {
+      const slot = slotRunner();
+      const time = steppedClock({ frozen: true });
+      let published: string | undefined;
+      const io = watchChange((phase, id) => {
+        if (phase === "published") {
+          published = id;
+          if (order === "after") time.advanceHost(7_000);
+        }
       });
-    } finally {
-      slot.release();
-      await d.close();
-    }
-  });
+      const d = await daemon(slot.runner, { clock: time.clock, io });
+      try {
+        await d.client.enqueue({ label: "blocker" }, { idempotencyKey: "b", clientId: "t" });
+        const original = new Date(time.clock.wallNow() + 5_000).toISOString();
+        const accepted = await d.client.enqueue(
+          { label: "q", deadline: { at: original } },
+          { idempotencyKey: "q", clientId: "t" },
+        );
+        // Due check and conversion see the present. The pre-rename verdict is late.
+        if (order === "before") time.advanceHostAfterReads(2, 6_000);
+        expect(
+          await errorOf(
+            d.server.deadlines.set(
+              accepted.id,
+              { at: inMs(60_000), expectedRevision: 0 },
+              { delegated: false },
+            ),
+          ),
+        ).toBe("run_deadline_expired");
+        expect(published).toBe(order === "after" ? accepted.id : undefined);
+        expect(d.record(accepted.id)).toMatchObject({ revision: 0, own: { at: original } });
+        expect(["enforcing", "expired"]).toContain(d.record(accepted.id).state);
+        expect(
+          await until(
+            () => d.client.status(accepted.id),
+            (record) => !live(record),
+          ),
+        ).toMatchObject({ state: "cancelled", errorCode: "run_deadline_expired" });
+        expect(await d.client.runDeadline(accepted.id, { action: "read" })).toMatchObject({
+          state: "expired",
+          at: original,
+          revision: 0,
+        });
+      } finally {
+        slot.release();
+        await d.close();
+      }
+    },
+  );
 
   it("a set after the warden claimed enforcement is refused expired; the claim is folded into the record", async () => {
     const slot = slotRunner();
@@ -763,9 +769,10 @@ describe("run-deadline/1: one durable record", () => {
         { label: "q", deadline: { at: inMs(60_000) } },
         { idempotencyKey: "q", clientId: "t" },
       );
+      const at = inMs(0);
       claimEnforcement(join(d.deadlineDir, `${accepted.id}.json`), {
         revision: 0,
-        at: inMs(0),
+        at,
         targetNs: "0",
         by: "warden",
       });
@@ -787,6 +794,11 @@ describe("run-deadline/1: one durable record", () => {
       ).toMatchObject({ state: "cancelled", errorCode: "run_deadline_expired", errorStatus: 409 });
       expect(await d.client.runDeadline(accepted.id, { action: "read" })).toMatchObject({
         state: "expired",
+      });
+      expect(d.record(accepted.id)).toMatchObject({
+        revision: 0,
+        state: "expired",
+        frozen: { at, targetNs: "0" },
       });
     } finally {
       slot.release();
@@ -942,7 +954,10 @@ describe("run-deadline/1: one durable record", () => {
       time.stepWall(61_000);
       await d.server.deadlines.prepareSuccessor("job-next-2", params);
       const spent = d.record("job-next-2");
+      expect(spent).toMatchObject({ successorOf: predecessor.id, own: { at } });
       expect(BigInt(spent.own!.targetNs)).toBeLessThanOrEqual(time.clock.hostNow());
+      d.server.deadlines.admit("job-next-2");
+      expect(d.server.deadlines.mustNotStart("job-next-2")).toBe(true);
     } finally {
       await d.close();
     }
@@ -991,6 +1006,7 @@ describe("run-deadline/1: one durable record", () => {
         { label: "q", deadline: { at: inMs(60_000) } },
         { idempotencyKey: "q", clientId: "t" },
       );
+      const before = d.record(accepted.id);
       const restore = failWrites(d.deadlineDir);
       try {
         expect(
@@ -1007,8 +1023,10 @@ describe("run-deadline/1: one durable record", () => {
       }
       expect(await d.client.runDeadline(accepted.id, { action: "read" })).toMatchObject({
         revision: 0,
+        at: before.own!.at,
       });
-      expect(d.record(accepted.id)).toMatchObject({ revision: 0 });
+      expect(d.record(accepted.id)).toEqual(before);
+      expect(before.revision).toBe(0);
     } finally {
       slot.release();
       await d.close();
@@ -1021,9 +1039,13 @@ describe("run-deadline/1: one durable record", () => {
       const request = { label: "q", deadline: { at: inMs(60_000) } };
       const restore = failWrites(d.deadlineDir);
       try {
-        expect(
-          await errorOf(d.client.enqueue(request, { idempotencyKey: "q", clientId: "t" })),
-        ).toBe("run_deadline_record_unavailable");
+        await expect(
+          d.client.enqueue(request, { idempotencyKey: "q", clientId: "t" }),
+        ).rejects.toMatchObject({
+          code: "run_deadline_record_unavailable",
+          status: 503,
+          retryable: true,
+        });
       } finally {
         restore();
       }
@@ -1060,20 +1082,23 @@ describe("RunDeadlines registry: Delegate children", () => {
     const dir = temp();
     const deadlines = registry(dir);
     try {
-      await hold(deadlines, "parent", inMs(10_000));
+      const parentAt = inMs(10_000);
+      await hold(deadlines, "parent", parentAt);
       await hold(deadlines, "child", inMs(60_000), "parent");
-      const parentAt = (await deadlines.read("parent"))!.at;
+      expect((await deadlines.read("parent"))!.at).toBe(parentAt);
       expect(await deadlines.read("child")).toMatchObject({
         at: parentAt,
         inheritedFrom: "parent",
       });
+      const requested = inMs(30_000);
       const extended = await deadlines.set(
         "parent",
-        { at: inMs(30_000), expectedRevision: 0 },
+        { at: requested, expectedRevision: 0 },
         { delegated: false },
       );
+      expect(extended.at).toBe(requested);
       expect(await deadlines.read("child")).toMatchObject({
-        at: extended.at,
+        at: requested,
         inheritedFrom: "parent",
       });
       await expect(
@@ -1100,45 +1125,50 @@ describe("RunDeadlines registry: Delegate children", () => {
     const a = registry(dir);
     await hold(a, "parent", inMs(120_000));
     await hold(a, "child", null, "parent");
+    const requested = inMs(60_000);
     const shortened = await a.set(
       "parent",
-      { at: inMs(60_000), expectedRevision: 0 },
+      { at: requested, expectedRevision: 0 },
       { delegated: false },
     );
+    expect(shortened.at).toBe(requested);
     await a.dispose();
     const b = registry(dir);
     const child = readRecord(join(dir, "child.json")) as DeadlineRecord;
     const warden = governingBound(child, diskReader(dir))!;
     expect(b.durableSnapshot("child")).toMatchObject({
-      at: shortened.at,
+      at: requested,
       inheritedFrom: "parent",
     });
-    expect(warden.at).toBe(shortened.at);
+    expect(warden.at).toBe(requested);
   });
 
   it("a finished child keeps the deadline it ended under; its survivors stay capped by the parent's current one", async () => {
     const dir = temp();
     const deadlines = registry(dir);
     try {
-      await hold(deadlines, "parent", inMs(3_600_000));
+      const initial = inMs(3_600_000);
+      await hold(deadlines, "parent", initial);
       await hold(deadlines, "child", null, "parent");
-      const before = (await deadlines.read("child"))!;
+      expect((await deadlines.read("child"))!.at).toBe(initial);
       deadlines.close("child");
+      const requested = inMs(30_000);
       const shortened = await deadlines.set(
         "parent",
-        { at: inMs(30_000), expectedRevision: 0 },
+        { at: requested, expectedRevision: 0 },
         { delegated: false },
       );
+      expect(shortened.at).toBe(requested);
       expect(await deadlines.read("child")).toMatchObject({
-        at: before.at,
+        at: initial,
         inheritedFrom: "parent",
         state: "closed",
       });
       // What the closed child's warden obeys for its surviving processes.
       const child = readRecord(join(dir, "child.json")) as DeadlineRecord;
-      expect(governingBound(child, diskReader(dir))!.at).toBe(shortened.at);
+      expect(governingBound(child, diskReader(dir))!.at).toBe(requested);
       deadlines.forget("parent");
-      expect(await deadlines.read("child")).toMatchObject({ at: before.at, state: "closed" });
+      expect(await deadlines.read("child")).toMatchObject({ at: initial, state: "closed" });
     } finally {
       await deadlines.dispose();
     }
@@ -1173,14 +1203,22 @@ describe("RunDeadlines registry: Delegate children", () => {
 
   it("a warden ready after the deadline refuses the launch", async () => {
     const dir = temp();
+    const time = steppedClock({ frozen: true });
+    let ready = false;
     const deadlines = registry(dir, {
-      spawnWarden: () => new Promise((resolve) => setTimeout(() => resolve({ pid: 1 }), 400)),
+      clock: time.clock,
+      spawnWarden: async () => {
+        time.advanceHost(400);
+        ready = true;
+        return { pid: 1 };
+      },
     });
     try {
-      await hold(deadlines, "job", inMs(150));
+      await hold(deadlines, "job", new Date(time.clock.wallNow() + 150).toISOString());
       await expect(
         deadlines.attachScope("job", `CLAUDEXOR_RUN_SCOPE_${"b".repeat(32)}`),
       ).rejects.toMatchObject({ code: "run_deadline_expired" });
+      expect(ready).toBe(true);
       expect((await deadlines.read("job"))?.state).toBe("enforcing");
     } finally {
       await deadlines.dispose();
@@ -1272,10 +1310,10 @@ describe("run-deadline/1 startup cost", () => {
         observationRecords: (ids: readonly string[]) => {
           queried.push([...ids]);
           return ids
-            .filter((id) => id === "job-a")
-            .map((jobId) => ({
-              jobId,
-              runId: null,
+            .filter((id) => id === "job-a" || id === "run-a")
+            .map(() => ({
+              jobId: "job-a",
+              runId: "run-a",
               partition: "global",
               epoch: "e",
               state: "interrupted",
@@ -1306,13 +1344,18 @@ describe("run-deadline/1 startup cost", () => {
       { cancel: () => {}, abort: () => {}, resume: () => {} },
     );
     await b.startup();
-    expect(queried[0]?.sort()).toEqual(["job-a", "job-b"]);
+    expect(queried.map((ids) => ids.slice().sort())).toEqual([["job-a", "job-b"]]);
+    queried.length = 0;
     expect(readRecord(join(dir, "job-a.json"))).toMatchObject({ state: "closed" });
     // job-b is not retained: its record went (no warden was ever ready).
     expect(readRecord(join(dir, "job-b.json"))).toBe(null);
     expect(await b.rpc({ id: "job-a", request: { action: "read" } })).toMatchObject({
       state: "closed",
     });
+    expect(await b.rpc({ id: "run-a", request: { action: "read" } })).toMatchObject({
+      state: "closed",
+    });
+    expect(queried).toEqual([["job-a"], ["run-a"]]);
   });
 
   it("a removal sweep asks each record's parent once and keeps what an unreadable active record may depend on", () => {

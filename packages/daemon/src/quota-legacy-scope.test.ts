@@ -213,39 +213,7 @@ describe("legacy quota scope restore (#394 compatibility)", () => {
       cooldown_until: null,
     });
     journalOld(journal, oauth);
-    const agy: QuotaSnapshot = {
-      subject: {
-        harness: "agy",
-        credential_route: "vendor_native",
-        plan_label: null,
-        subject_id: "a",
-      },
-      source: "agy_command_usage",
-      observed_at: new Date(T0).toISOString(),
-      freshness: "fresh",
-      constraints: [
-        {
-          id: "gemini-weekly",
-          label: "Weekly",
-          applies_to_models: ["gemini-3.1-pro-high"],
-          applies_to_model_prefixes: ["gemini-"],
-          used_ratio: 1,
-          window_seconds: 7 * 86400,
-          resets_at: RESET,
-          cooldown_until: null,
-        },
-        {
-          id: "mystery-weekly",
-          label: "Weekly",
-          applies_to_models: null,
-          used_ratio: 1,
-          window_seconds: 7 * 86400,
-          resets_at: RESET,
-          cooldown_until: null,
-        },
-      ],
-    };
-    journalOld(journal, agy);
+    journalOld(journal, agyRead(T0, [knownGemini, unknownGroup]));
     // Control: a Codex full read without model scope is genuinely global.
     journalOld(journal, {
       subject: {
@@ -275,7 +243,9 @@ describe("legacy quota scope restore (#394 compatibility)", () => {
         .filter((s) => s.subject.harness === harness)
         .flatMap((s) => s.constraints.map((c) => c.id));
     expect(ids("claude")).toEqual(["five_hour"]);
-    expect(ids("agy")).toEqual(["gemini-weekly"]);
+    const agy = restored.filter((row) => row.subject.harness === "agy");
+    expect(agy).toMatchObject([{ freshness: "fresh", constraints: [{ id: "gemini-weekly" }] }]);
+    expect(remainingQuotaRefreshDemand(agy, [agySubject], T0 + 60_000).size).toBe(0);
     expect(ids("codex")).toEqual(["codex:primary"]);
     expect(blocked(restored, "work", "claude-sonnet-5")).toBe(false);
     expect(blocked(restored, "a", "claude-sonnet-5")).toBe(false);
@@ -355,19 +325,6 @@ describe("legacy quota scope restore (#394 compatibility)", () => {
     expect(
       remainingQuotaRefreshDemand(registry.read().snapshots, [agySubject], T0 + 60_000).size,
     ).toBe(0);
-  });
-
-  it("an old reading with a known window keeps it fresh beside the dropped unknown group", () => {
-    const journal = memoryLedger();
-    journalOld(journal, agyRead(T0, [knownGemini, unknownGroup]));
-    const restored = new QuotaRegistry(journal, [], () => new Date(T0 + 60_000)).read().snapshots;
-    expect(restored).toHaveLength(1);
-    expect(restored[0]).toMatchObject({
-      freshness: "fresh",
-      constraints: [{ id: "gemini-weekly" }],
-    });
-    expect(remainingQuotaRefreshDemand(restored, [agySubject], T0 + 60_000).size).toBe(0);
-    expect(blocked(restored, "a", "gemini-9-pro")).toBe(true);
   });
 
   it("normalizes historical AGY epoch and Go zero-time resets on replay without affecting post-1970 or non-AGY windows (#819)", () => {
