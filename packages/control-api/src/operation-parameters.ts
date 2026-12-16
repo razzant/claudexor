@@ -118,7 +118,7 @@ export const FAILURE_CODES_HEADER = headerParam({
   name: CONTROL_FAILURE_CODES_HEADER,
   enum: ["1"],
   description:
-    "Send `1` to read post-6.6.4 failure vocabulary: `delivery_unknown` and `provider_refused` as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers.",
+    "Send `1` to read post-6.6.4 failure vocabulary, including `delivery_unknown`, `provider_refused` and `process_argument_too_large`, as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers.",
 });
 
 export const REPLY_PROJECTION_HEADER = headerParam({

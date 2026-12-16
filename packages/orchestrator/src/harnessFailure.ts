@@ -7,7 +7,7 @@
  * guidance appears ONLY on `auth_failed`, exactly as budget guidance appears
  * only on a real budget refusal.
  */
-import type { HarnessFailureCategory, VendorFailureEvidence } from "@claudexor/schema";
+import type { HarnessFailureCategory, RunFailure, VendorFailureEvidence } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 import type { TransientFailureObservation } from "./transientClassify.js";
 
@@ -15,6 +15,27 @@ const INVOICE_ACTION = "Pay the outstanding invoice on the refused account in th
 const BILLING_ACTION =
   "Resolve the billing refusal on the affected account in the vendor dashboard";
 const billingRefused = (f: TransientFailureObservation) => f.adapterCode === "billing_error";
+
+export function inputFailureActions(
+  failure: Partial<Pick<RunFailure, "code" | "requestRefusal">>,
+): string[] | undefined {
+  const refusal = failure.requestRefusal;
+  if (refusal?.kind === "process_argument_too_large") {
+    return [
+      refusal.argument === "--rules"
+        ? "Open context/task.yaml for the original instructions; shorten the instructions at their source before retrying"
+        : "Reduce the serialized output schema at its source, or omit it if the run does not require it",
+      "Choose a harness with a compatible input transport if the request must stay unchanged",
+    ];
+  }
+  if (failure.code === "input_too_large") {
+    return [
+      "Fit the input to the reported transport limit or supply source references",
+      "Choose another compatible harness if the complete input must remain inline",
+    ];
+  }
+  return undefined;
+}
 
 /**
  * The category that best explains a terminal harness failure across a run's

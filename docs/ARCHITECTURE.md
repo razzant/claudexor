@@ -430,8 +430,8 @@ explicit trusted `full`; no access rewrite hides that difference.
 Control API read projections keep the released run and thread shapes unless the
 client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
 Opted-in readers get the enriched route and inconclusive-readiness facts. Likewise
-`delivery_unknown` and `provider_refused` reach run, thread-history and
-route-health reads as failure codes and request-refusal kinds only with
+post-6.6.4 failure codes and request-refusal kinds on run, thread-history and
+route-health reads use
 `X-Claudexor-Failure-Codes: 1`; other readers get such a failure with
 `code: null` and no refusal, which 6.6.4 strict readers decode.
 
@@ -9065,7 +9065,11 @@ recorded oversized-input refusal remains separate: the app-server preserves
 RPC data and emits `request_refusal`, which reaches final failure as
 `input_too_large` with Unicode-scalar measurements and no quota reset. It stops
 account rotation, same-harness fallback-model and convergence retries; ordinary
-failover remains unchanged. Grok's startup frame reporting an `apiKeySource`
+failover remains unchanged. Grok's proven [OS argument overflow](../packages/harness-grok/README.md#models-effort-and-protocol)
+uses the same request-refusal channel, but `process_argument_too_large` is an
+adapter preflight, not native error evidence or a model input limit: it is stored
+as `validation` with the measured flag and bounds. No task process starts and
+the engine does not retry the same harness or rotate accounts. Grok's startup frame reporting an `apiKeySource`
 other than `oauth` (session login) is the `credential_source_unconfirmed`
 request refusal with the reported value and stops the same paths, also when
 that frame contradicts the scoped tool policy: each further launch could send
