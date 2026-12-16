@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -104,15 +104,18 @@ function fixture() {
   return { repo, worktreePath, baseCommitSha, context, envelope, blobOid };
 }
 
+function consumeFixture(input: ReturnType<typeof fixture>) {
+  return consumeRawPatchEnvelope({
+    repoRoot: input.repo,
+    worktreePath: input.worktreePath,
+    baseCommitSha: input.baseCommitSha,
+    context: input.context,
+    envelope: input.envelope,
+  });
+}
 async function refusalCode(input: ReturnType<typeof fixture>): Promise<string | undefined> {
   try {
-    await consumeRawPatchEnvelope({
-      repoRoot: input.repo,
-      worktreePath: input.worktreePath,
-      baseCommitSha: input.baseCommitSha,
-      context: input.context,
-      envelope: input.envelope,
-    });
+    await consumeFixture(input);
   } catch (error) {
     return error instanceof RawPatchRefusalError ? error.code : undefined;
   }
@@ -186,7 +189,7 @@ const refusalCases: Array<{
   },
 ];
 
-describe("raw patch envelope capture (INV-062)", () => {
+describe("raw patch envelope capture (INV-146)", () => {
   // Assembled at runtime so no secret-shaped literal lives in this file.
   const tokenLike = ["ghp", "y".repeat(24)].join("_");
   const patch = `diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+${tokenLike}\n`;
@@ -205,13 +208,7 @@ describe("raw patch envelope capture (INV-062)", () => {
       },
     }) as HarnessEvent;
 
-  it("keeps an envelope whose patch holds secret-like content instead of refusing it early", () => {
-    const captured = captureRawPatchEnvelope(true, null, event());
-    expect(captured?.patch).toBe(patch);
-    expect(captured?.patch_hash).toBe(sha256(patch));
-  });
-
-  it("still refuses a disabled lane, a second envelope and a missing envelope", () => {
+  it("keeps exact content from one enabled envelope and refuses disabled, duplicate and missing envelopes", () => {
     const refusal = (run: () => unknown) => {
       try {
         run();
@@ -224,6 +221,8 @@ describe("raw patch envelope capture (INV-062)", () => {
       "raw_patch_missing_evidence",
     );
     const first = captureRawPatchEnvelope(true, null, event());
+    expect(first?.patch).toBe(patch);
+    expect(first?.patch_hash).toBe(sha256(patch));
     expect(refusal(() => captureRawPatchEnvelope(true, first, event()))).toBe(
       "raw_patch_missing_evidence",
     );
@@ -240,19 +239,36 @@ describe("raw patch envelope capture (INV-062)", () => {
 describe("raw patch envelope consumer", () => {
   it("checks against the exact base and materializes only in the isolated worktree", async () => {
     const input = fixture();
-    const result = await consumeRawPatchEnvelope({
-      repoRoot: input.repo,
-      worktreePath: input.worktreePath,
-      baseCommitSha: input.baseCommitSha,
-      context: input.context,
-      envelope: input.envelope,
-    });
+    const result = await consumeFixture(input);
     expect(result.materializedTreeSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(
+      execFileSync(
+        "git",
+        ["-C", input.worktreePath, "show", `${result.materializedTreeSha}:a.txt`],
+        { encoding: "utf8" },
+      ),
+    ).toBe("new\n");
     expect(readFileSync(join(input.worktreePath, "a.txt"), "utf8")).toBe("new\n");
     expect(readFileSync(join(input.repo, "a.txt"), "utf8")).toBe("old\n");
   });
 
   it("binds create, delete, and rename operations to absent/present base evidence", async () => {
+    const checkPreimages = async (input: ReturnType<typeof fixture>) => {
+      // Invert one side at a time, including each end of a rename.
+      const { envelope } = input;
+      for (const entry of envelope.touched_paths) {
+        const touched_paths = envelope.touched_paths.map((item) =>
+          item === entry
+            ? { ...item, expected_blob_oid: item.expected_blob_oid === null ? input.blobOid : null }
+            : item,
+        );
+        expect(
+          await refusalCode({ ...input, envelope: { ...envelope, touched_paths } }),
+          entry.path,
+        ).toBe("raw_patch_stale_preimage");
+      }
+      await consumeFixture(input);
+    };
     const created = fixture();
     const createPatch = [
       "diff --git a/new.txt b/new.txt",
@@ -269,13 +285,7 @@ describe("raw patch envelope consumer", () => {
       patch_hash: sha256(createPatch),
       touched_paths: [{ path: "new.txt", expected_blob_oid: null }],
     });
-    await consumeRawPatchEnvelope({
-      repoRoot: created.repo,
-      worktreePath: created.worktreePath,
-      baseCommitSha: created.baseCommitSha,
-      context: created.context,
-      envelope: created.envelope,
-    });
+    await checkPreimages(created);
     expect(readFileSync(join(created.worktreePath, "new.txt"), "utf8")).toBe("new\n");
 
     const deleted = fixture();
@@ -294,13 +304,7 @@ describe("raw patch envelope consumer", () => {
       patch_hash: sha256(deletePatch),
       touched_paths: [{ path: "a.txt", expected_blob_oid: deleted.blobOid }],
     });
-    await consumeRawPatchEnvelope({
-      repoRoot: deleted.repo,
-      worktreePath: deleted.worktreePath,
-      baseCommitSha: deleted.baseCommitSha,
-      context: deleted.context,
-      envelope: deleted.envelope,
-    });
+    await checkPreimages(deleted);
     expect(existsSync(join(deleted.worktreePath, "a.txt"))).toBe(false);
 
     const renamed = fixture();
@@ -320,13 +324,7 @@ describe("raw patch envelope consumer", () => {
         { path: "b.txt", expected_blob_oid: null },
       ],
     });
-    await consumeRawPatchEnvelope({
-      repoRoot: renamed.repo,
-      worktreePath: renamed.worktreePath,
-      baseCommitSha: renamed.baseCommitSha,
-      context: renamed.context,
-      envelope: renamed.envelope,
-    });
+    await checkPreimages(renamed);
     expect(existsSync(join(renamed.worktreePath, "a.txt"))).toBe(false);
     expect(readFileSync(join(renamed.worktreePath, "b.txt"), "utf8")).toBe("old\n");
   });
@@ -579,16 +577,9 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
     expect(existsSync(join(f.repo, "debug.log"))).toBe(false);
   });
 
-  it("the record is the worktree's own: the source repository and a sibling worktree have none", async () => {
+  it("transfers accepted membership to the adopted worktree without sharing the source ref", async () => {
     const f = ignoring();
-    const first = packetOf(f.worktreePath, f.baseCommitSha, await rawCandidateTree(f.worktreePath));
-    await consumeRawPatchEnvelope({
-      repoRoot: f.repo,
-      worktreePath: f.worktreePath,
-      baseCommitSha: f.baseCommitSha,
-      context: first,
-      envelope: proposal(first, create("debug.log", "proposed"), ["debug.log"]),
-    });
+    await round(f, create("debug.log", "proposed"), ["debug.log"]);
     const sibling = reapMk(join(tmpdir(), "raw-patch-sibling-"));
     execFileSync("git", ["-C", f.repo, "worktree", "add", "--detach", sibling, f.baseCommitSha]);
     writeFileSync(join(sibling, "debug.log"), "the sibling's own log\n");
@@ -596,53 +587,32 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
     expect(f.paths(await rawCandidateTree(sibling))).toEqual([".gitignore", "a.txt"]);
     expect(git(f.repo, "for-each-ref")).not.toContain("claudexor");
     expect(await rawAcceptedPaths(f.worktreePath, f.baseCommitSha)).toEqual(["debug.log"]);
-  });
-
-  it("transfers accepted membership to the adopted worktree without sharing the source ref", async () => {
-    const f = ignoring();
-    const first = packetOf(f.worktreePath, f.baseCommitSha, await rawCandidateTree(f.worktreePath));
-    await consumeRawPatchEnvelope({
-      repoRoot: f.repo,
-      worktreePath: f.worktreePath,
-      baseCommitSha: f.baseCommitSha,
-      context: first,
-      envelope: proposal(first, create("debug.log", "proposed"), ["debug.log"]),
-    });
     const adopted = reapMk(join(tmpdir(), "raw-patch-adopted-"));
     execFileSync("git", ["-C", f.repo, "worktree", "add", "--detach", adopted, f.baseCommitSha]);
     await transferRawRecords(f.worktreePath, adopted);
     expect(await rawAcceptedPaths(adopted, f.baseCommitSha)).toEqual(["debug.log"]);
+    expect(existsSync(join(adopted, "debug.log"))).toBe(false);
     // Record transfer follows the already-delivered bytes; it does not copy files.
     writeFileSync(join(adopted, "debug.log"), "proposed\n");
     expect(f.paths(await rawCandidateTree(adopted))).toContain("debug.log");
+    expect(await rawIgnoredAcceptedPaths(adopted, f.baseCommitSha)).toEqual(["debug.log"]);
     git(adopted, "add", "-f", "debug.log");
     expect(await rawIgnoredAcceptedPaths(adopted, f.baseCommitSha)).toEqual([]);
     expect(await rawAcceptedPaths(f.repo, f.baseCommitSha)).toEqual([]);
+    git(adopted, "update-ref", "-d", RAW_ACCEPTED_REF);
+    expect(await rawAcceptedPaths(adopted, f.baseCommitSha)).toEqual([]);
+    expect(await rawAcceptedPaths(f.worktreePath, f.baseCommitSha)).toEqual(["debug.log"]);
   });
 
   it("a file no raw patch wrote stays out when a later patch makes the ignore rules hide it", async () => {
     const f = ignoring();
-    const consume = async (patch: string, paths: string[]) => {
-      const packet = packetOf(
-        f.worktreePath,
-        f.baseCommitSha,
-        await rawCandidateTree(f.worktreePath),
-      );
-      return consumeRawPatchEnvelope({
-        repoRoot: f.repo,
-        worktreePath: f.worktreePath,
-        baseCommitSha: f.baseCommitSha,
-        context: packet,
-        envelope: proposal(packet, patch, paths),
-      });
-    };
-    await consume(create("debug.log", "proposed"), ["debug.log"]);
+    await round(f, create("debug.log", "proposed"), ["debug.log"]);
     // A gate leaves a file the ignore rules do not match yet, so the next packet holds it.
     writeFileSync(join(f.worktreePath, "gate.tmp"), "what a gate leaves\n");
     const ignoreGate =
       "diff --git a/.gitignore b/.gitignore\n--- a/.gitignore\n+++ b/.gitignore\n" +
       "@@ -1,2 +1,3 @@\n *.log\n out/\n+gate.tmp\n";
-    await consume(ignoreGate, [".gitignore"]);
+    await round(f, ignoreGate, [".gitignore"]);
     expect((await rawAcceptedPaths(f.worktreePath, f.baseCommitSha)).sort()).toEqual([
       ".gitignore",
       "debug.log",
@@ -665,29 +635,11 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
   it("a same-path Raw edit explicitly accepts a native file before a later ignore rule hides it", async () => {
     const f = ignoring();
     writeFileSync(join(f.worktreePath, "native.txt"), "native\n");
-    const packet = packetOf(
-      f.worktreePath,
-      f.baseCommitSha,
-      await rawCandidateTree(f.worktreePath),
-    );
-    await consumeRawPatchEnvelope({
-      repoRoot: f.repo,
-      worktreePath: f.worktreePath,
-      baseCommitSha: f.baseCommitSha,
-      context: packet,
-      envelope: proposal(packet, edit("native.txt", "native", "raw-edited"), ["native.txt"]),
-    });
+    await round(f, edit("native.txt", "native", "raw-edited"), ["native.txt"]);
     const ignore =
       "diff --git a/.gitignore b/.gitignore\n--- a/.gitignore\n+++ b/.gitignore\n" +
       "@@ -1,2 +1,3 @@\n *.log\n out/\n+native.txt\n";
-    const next = packetOf(f.worktreePath, f.baseCommitSha, await rawCandidateTree(f.worktreePath));
-    await consumeRawPatchEnvelope({
-      repoRoot: f.repo,
-      worktreePath: f.worktreePath,
-      baseCommitSha: f.baseCommitSha,
-      context: next,
-      envelope: proposal(next, ignore, [".gitignore"]),
-    });
+    await round(f, ignore, [".gitignore"]);
     expect(await rawAcceptedPaths(f.worktreePath, f.baseCommitSha)).toContain("native.txt");
     const captured = await captureWorkingTreeTransient(f.worktreePath, f.baseCommitSha, [], {
       projectRoot: f.repo,
@@ -700,21 +652,7 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
 
   it("a copy preserves an accepted source and carries membership to its destination", async () => {
     const f = ignoring();
-    const consume = async (patch: string, paths: string[]) => {
-      const packet = packetOf(
-        f.worktreePath,
-        f.baseCommitSha,
-        await rawCandidateTree(f.worktreePath),
-      );
-      return consumeRawPatchEnvelope({
-        repoRoot: f.repo,
-        worktreePath: f.worktreePath,
-        baseCommitSha: f.baseCommitSha,
-        context: packet,
-        envelope: proposal(packet, patch, paths),
-      });
-    };
-    await consume(create("debug.log", "proposed"), ["debug.log"]);
+    await round(f, create("debug.log", "proposed"), ["debug.log"]);
     const copy =
       "diff --git a/debug.log b/copied.log\n" +
       "similarity index 100%\n" +
@@ -795,17 +733,14 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
     await expect(consumed).rejects.toMatchObject({ code: "raw_patch_requires_isolation" });
     expect(existsSync(join(f.worktreePath, "debug.log"))).toBe(false);
     // Git 2.43 tells a failed lookup from a missing ref (`show-ref --exists`); older Git cannot.
-    const tells = (() => {
-      try {
-        execFileSync("git", ["-C", f.repo, "show-ref", "--exists", "refs/heads/none"], {
-          stdio: "pipe",
-        });
-        return true;
-      } catch (error) {
-        return (error as { status?: number }).status === 2;
-      }
-    })();
-    if (tells)
+    const probe = spawnSync("git", ["-C", f.repo, "show-ref", "--exists", "refs/heads/none"], {
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+    });
+    expect(probe.error).toBeUndefined();
+    expect(probe.signal).toBeNull();
+    expect([2, 129]).toContain(probe.status);
+    if (probe.status === 2)
       await expect(rawAcceptedPaths(f.worktreePath, f.baseCommitSha)).rejects.toThrow(
         /could not be read/,
       );
@@ -832,7 +767,11 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
   it("a patch that applied whole but missed its promotion is promoted by the next patch, which then applies", async () => {
     const f = ignoring();
     block(f, RAW_ACCEPTED_REF, "folder");
-    const first = await round(f, create("debug.log", "proposed"), ["debug.log"]);
+    const first = await round(
+      f,
+      create("debug.log", "proposed") + create("untouched.log", "kept"),
+      ["debug.log", "untouched.log"],
+    );
     expect(git(f.worktreePath, "rev-parse", RAW_PENDING_RESULT_REF)).toBe(
       first.materializedTreeSha,
     );
@@ -842,10 +781,17 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
     });
     const second = await round(f, edit("debug.log", "proposed", "edited"), ["debug.log"]);
     expect(readFileSync(join(f.worktreePath, "debug.log"), "utf8")).toBe("edited\n");
-    expect(f.paths(git(f.worktreePath, "rev-parse", RAW_ACCEPTED_REF))).toEqual(["debug.log"]);
+    expect(f.paths(git(f.worktreePath, "rev-parse", RAW_ACCEPTED_REF))).toEqual([
+      "debug.log",
+      "untouched.log",
+    ]);
+    expect(readFileSync(join(f.worktreePath, "untouched.log"), "utf8")).toBe("kept\n");
     expect(await rawCandidateTree(f.worktreePath)).toBe(second.materializedTreeSha);
     expect(git(f.worktreePath, "for-each-ref", "refs/worktree/")).not.toContain("raw-pending");
-    expect(await rawAcceptedPaths(f.worktreePath, f.baseCommitSha)).toEqual(["debug.log"]);
+    expect((await rawAcceptedPaths(f.worktreePath, f.baseCommitSha)).sort()).toEqual([
+      "debug.log",
+      "untouched.log",
+    ]);
   });
 
   it("a pending record the worktree no longer matches stays refused", async () => {
@@ -855,6 +801,19 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
     rmSync(join(git(f.worktreePath, "rev-parse", "--absolute-git-dir"), RAW_ACCEPTED_REF), {
       recursive: true,
     });
+    const pending = () =>
+      git(
+        f.worktreePath,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        RAW_PENDING_REF,
+        RAW_PENDING_RESULT_REF,
+      ).split("\n");
+    const before = pending();
+    expect(before.map((line) => line.split(" ")[0])).toEqual([
+      RAW_PENDING_REF,
+      RAW_PENDING_RESULT_REF,
+    ]);
     // Something other than the pending patch changed the candidate since.
     writeFileSync(join(f.worktreePath, "a.txt"), "changed elsewhere\n");
     await expect(
@@ -864,7 +823,7 @@ describe("the paths an accepted patch wrote stay whatever the ignore rules say (
       message: expect.stringContaining("never completed"),
     });
     expect(readFileSync(join(f.worktreePath, "a.txt"), "utf8")).toBe("changed elsewhere\n");
-    expect(git(f.worktreePath, "for-each-ref", "refs/worktree/")).toContain("raw-pending");
+    expect(pending()).toEqual(before);
   });
 
   it("a record that exists but names no readable tree is thrown, never read as nothing accepted", async () => {

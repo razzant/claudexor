@@ -115,6 +115,9 @@ describe.skipIf(!posix)("one verified payload per digest within a run", () => {
     // process removed its staging name, so they are not hashed again either.
     const reads = vi.spyOn(fileCopy.fileCopyHost, "digest");
     const env = await directory(manager, "a");
+    const storedReads = () =>
+      reads.mock.calls.filter(([path]) => String(path).includes(`${sep}content${sep}`));
+    expect(storedReads()).toEqual([]);
     for (const at of [0, 1]) {
       reads.mockClear();
       await manager.captureFiles(env, join(root, `attempt-${at}`));
@@ -126,7 +129,7 @@ describe.skipIf(!posix)("one verified payload per digest within a run", () => {
         ),
       );
       // A held payload, verified by this run and unchanged since, is not read again.
-      expect(paths.filter((path) => path.includes(`${sep}content${sep}`))).toEqual([]);
+      expect(storedReads()).toEqual([]);
     }
   });
 
@@ -144,6 +147,7 @@ describe.skipIf(!posix)("one verified payload per digest within a run", () => {
       const manager = run(root, source, "run-1");
       const env = await inPlace(manager);
       const reads = vi.spyOn(fileCopy.fileCopyHost, "digest");
+      const copies = vi.spyOn(fileCopy.fileCopyHost, "isSparse");
       const captured = await manager.captureFiles(env, join(root, "attempt-0"));
       const of = (name: string) =>
         blobOf(captured.manifest.entries.find((item) => item.path === name)!.after);
@@ -155,7 +159,10 @@ describe.skipIf(!posix)("one verified payload per digest within a run", () => {
       const content = join(root, "attempt-0", "final/files/content");
       const names = await readdir(content);
       expect(names.every((name) => /^[0-9a-f]{64}$/.test(name))).toBe(true);
-      expect(new Set(names).size).toBe(names.length);
+      // One stream for both small files, even when staging files would have been cleaned up.
+      expect(
+        copies.mock.calls.filter(([info]) => info.size === Buffer.byteLength("same small bytes\n")),
+      ).toHaveLength(1);
       expect(await sha(join(root, "attempt-0", of("b.txt").artifactPath!))).toBe(
         of("b.txt").sha256,
       );
@@ -233,6 +240,7 @@ describe.skipIf(!posix)("one verified payload per digest within a run", () => {
       return real(from, to);
     });
     const second = await manager.captureFiles(env, join(root, "attempt-1"));
+    await expect(lstat(held)).rejects.toMatchObject({ code: "ENOENT" });
     const kept = join(root, "attempt-1", state.artifactPath!);
     expect(blobOf(second.manifest.entries.find((item) => item.path === "disk.img")!.after)).toEqual(
       state,
@@ -244,13 +252,21 @@ describe.skipIf(!posix)("one verified payload per digest within a run", () => {
     const { root, source } = await project();
     const manager = run(root, source, "run-1");
     const env = await inPlace(manager);
-    await manager.captureFiles(env, join(root, "attempt-0"));
-    vi.spyOn(fileCopy.fileCopyHost, "link").mockRejectedValue(
-      Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }),
-    );
+    const first = await manager.captureFiles(env, join(root, "attempt-0"));
+    const state = blobOf(first.manifest.entries.find((item) => item.path === "a.txt")!.after);
+    const held = join(root, "attempt-0", state.artifactPath!);
+    const link = fileCopy.fileCopyHost.link;
+    let refused = false;
+    vi.spyOn(fileCopy.fileCopyHost, "link").mockImplementation(async (from, to) => {
+      if (String(from) !== held) return link(from, to);
+      refused = true;
+      throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    });
     await expect(manager.captureFiles(env, join(root, "attempt-1"))).rejects.toMatchObject({
       code: "EACCES",
     });
+    expect(refused).toBe(true);
+    expect(await sha(held)).toBe(state.sha256);
   });
 });
 
@@ -258,13 +274,16 @@ describe("per-digest claims", () => {
   it("never make a keeper of one digest wait for another digest", async () => {
     const index = new RunContentIndex();
     let release!: () => void;
-    const slow = index.exclusive("sha256:a", () => new Promise<void>((done) => (release = done)));
+    const held = new Promise<void>((done) => (release = done));
     const order: string[] = [];
+    const slow = index.exclusive("sha256:a", async () => {
+      await held;
+      order.push("a finished");
+    });
     await index.exclusive("sha256:b", async () => void order.push("b"));
     const same = index.exclusive("sha256:a", async () => void order.push("a again"));
-    expect(order).toEqual(["b"]);
     release();
     await Promise.all([slow, same]);
-    expect(order).toEqual(["b", "a again"]);
+    expect(order).toEqual(["b", "a finished", "a again"]);
   });
 });

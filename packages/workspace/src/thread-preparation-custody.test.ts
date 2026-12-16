@@ -12,6 +12,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -35,6 +36,8 @@ import {
   gitFilterCommand,
   shellQuote,
   endIdentified,
+  identify,
+  publishedPid,
   startOf as ps,
   type Identity,
 } from "../../core/src/test-support/process-fixtures.js";
@@ -151,13 +154,9 @@ function world() {
       // this test's custody only with its measured start, and that read must succeed.
       await until("the survivor to report", () => existsSync(survivorFile));
       await until("the filter to hold", () => existsSync(holding));
-      const pid = Number(readFileSync(survivorFile, "utf8"));
-      if (!Number.isInteger(pid) || pid <= 0) throw new Error(`bad survivor pid ${pid}`);
-      let start: string | "gone" | null = null;
-      await until("the survivor's start time", () => (start = ps(pid)) !== null);
-      if (start === "gone") throw new Error(`survivor ${pid} ended before it was identified`);
-      own.push({ pid, start: start as unknown as string });
-      return pid;
+      const pid = publishedPid(readFileSync(survivorFile, "utf8"), survivorFile);
+      const [child] = await identify([pid]);
+      own.push(child!);
     },
     branch: (id: string) =>
       execFileSync("git", ["-C", repo, "branch", "--list", `claudexor/thread-${id}`])
@@ -200,6 +199,16 @@ describe.runIf(posix)("thread preparation custody (#694 r10)", () => {
     expect(w.branch("th")).toContain("claudexor/thread-th");
     expect(threadTreeState(w.tree("th"))).toBe("held");
     const recordBytes = readFileSync(threadPreparationRecordPath(w.tree("th")), "utf8");
+    // Git can roll back its own interrupted add. Neither refusal may
+    // change the registration or the tree left behind by that add.
+    const state = () => {
+      const tree = w.tree("th");
+      return {
+        registered: w.registered(tree),
+        files: existsSync(tree) ? readdirSync(tree).sort() : null,
+      };
+    };
+    const stopped = state();
 
     // Retry, a reader of the recorded path and purge all refuse with the addresses.
     w.unhold();
@@ -214,8 +223,10 @@ describe.runIf(posix)("thread preparation custody (#694 r10)", () => {
         preparation: { tree: w.tree("th"), branch: "claudexor/thread-th" },
       },
     });
+    expect(state()).toEqual(stopped);
     expect(() => assertThreadTreeReady(w.tree("th"))).toThrow(PreparationHeld);
     await expect(purgeThreadWorktree(w.repo, "th")).rejects.toBeInstanceOf(PreparationHeld);
+    expect(state()).toEqual(stopped);
     // A refusal rewrites nothing.
     expect(readFileSync(threadPreparationRecordPath(w.tree("th")), "utf8")).toBe(recordBytes);
     expect(w.branch("th")).toContain("claudexor/thread-th");
@@ -224,6 +235,7 @@ describe.runIf(posix)("thread preparation custody (#694 r10)", () => {
     const next = await ensureThreadWorktree(w.repo, "th");
     expect(next).toMatchObject({ path: w.tree("th"), created: true });
     expect(threadTreeState(w.tree("th"))).toBe("ready");
+    expect(w.registered(next.path)).toBe(true);
     expect(readFileSync(join(w.tree("th"), "y.held"), "utf8")).toBe("committed\n");
   }, 60_000);
 
@@ -255,10 +267,8 @@ describe.runIf(posix)("thread preparation custody (#694 r10)", () => {
       env: { ...process.env, ...scopeMarkerEnv(marker) },
       stdio: "ignore",
     });
-    let start: string | "gone" | null = null;
-    await until("the writer's start time", () => (start = ps(writer.pid!)) !== null);
-    if (start === "gone") throw new Error("the writer ended before it was identified");
-    own.push({ pid: writer.pid!, start: start as unknown as string });
+    const [identity] = await identify([writer.pid!]);
+    own.push(identity!);
     // The half checkout is never taken as a tree.
     expect(threadTreeState(tree)).toBe("held");
     const refused = await ensureThreadWorktree(w.repo, "crash").catch((e: unknown) => e);
@@ -268,7 +278,7 @@ describe.runIf(posix)("thread preparation custody (#694 r10)", () => {
     expect(readFileSync(join(tree, ".git"), "utf8")).toBe(gitfile);
     expect(readFileSync(threadPreparationRecordPath(tree), "utf8")).toBe(record);
     expect(git(w.repo, "worktree", "list", "--porcelain")).toBe(registrations);
-    expect(ps(writer.pid!)).toBe(start);
+    expect(ps(writer.pid!)).toBe(identity!.start);
     await endOwn();
     await until(
       "the writer to be gone",

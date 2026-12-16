@@ -44,15 +44,24 @@ function deferred<T = void>() {
 /** A scripted Git for a folder that is not a repository yet; mutations are logged. */
 function scriptedGit(hold?: { stage: string; until: Promise<void> }) {
   const mutations: string[] = [];
-  const runGit = async (_repo: string, args: string[]): Promise<GitCommandResult> => {
+  const interruptions: boolean[] = [];
+  const runGit = async (
+    _repo: string,
+    args: string[],
+    _input?: string,
+    signal?: AbortSignal,
+  ): Promise<GitCommandResult> => {
     if (args[0] === "rev-parse" && args[1] === "--is-inside-work-tree")
       return { code: 128, stdout: "", stderr: "not a git repository" };
     const stage = args.includes("commit") ? "commit" : (args[0] as string);
     mutations.push(stage);
-    if (hold?.stage === stage) await hold.until;
+    if (hold?.stage === stage) {
+      await hold.until;
+      interruptions.push(signal?.aborted ?? false);
+    }
     return stage === "rev-parse" ? ok("0123456789abcdef0123456789abcdef01234567\n") : ok();
   };
-  return { runGit, mutations };
+  return { runGit, mutations, interruptions };
 }
 
 describe("a Stop at the initializer's beforeMutation barrier (#694 V17)", () => {
@@ -123,6 +132,7 @@ describe("a Stop at the initializer's beforeMutation barrier (#694 V17)", () => 
       (thrown: unknown) => thrown,
     );
     expect(error).toBeInstanceOf(GitInitializationError);
+    expect(git.interruptions).toEqual([false]);
     expect((error as GitInitializationError).progress).toMatchObject({
       initialized: true,
       baselineCommitted: false,

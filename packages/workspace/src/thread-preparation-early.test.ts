@@ -25,6 +25,8 @@ import { mintRunScopeMarker, preparationQuiet, type ScopeReapOutcome } from "@cl
 import { projectRuntimeDir } from "@claudexor/util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PreparationCancelled } from "./git-run.js";
+import { git as workspaceGit } from "./git.js";
+import { recordGitCalls } from "../test-support/git-launcher.js";
 import {
   assertThreadTreeReady,
   PreparationCleanupFailed,
@@ -39,6 +41,9 @@ import {
   gitFilterCommand,
   shellQuote,
   endIdentified,
+  allAlive,
+  identify,
+  publishedPid,
   startOf as ps,
   type Identity,
 } from "../../core/src/test-support/process-fixtures.js";
@@ -197,6 +202,8 @@ function world(plain = false) {
   return {
     repo,
     tree,
+    root,
+    holding: () => existsSync(join(root, "holding")),
     record: (id: string) => threadPreparationRecordPath(tree(id)),
     set: (name: string) => writeFileSync(flag(name), ""),
     clear: (name: string) => rmSync(flag(name), { force: true }),
@@ -211,14 +218,11 @@ function world(plain = false) {
         await until("the filter to hold", () => existsSync(join(root, "holding")));
         rmSync(join(root, "holding"), { force: true });
       }
-      const pid = Number(readFileSync(survivorFile, "utf8"));
-      if (!Number.isInteger(pid) || pid <= 0) throw new Error(`bad survivor pid ${pid}`);
-      let start: string | "gone" | null = null;
-      await until("the survivor's start time", () => (start = ps(pid)) !== null);
-      if (start === "gone") throw new Error(`survivor ${pid} ended before it was identified`);
-      own.push({ pid, start: start as unknown as string });
+      const pid = publishedPid(readFileSync(survivorFile, "utf8"), survivorFile);
+      const [child] = await identify([pid]);
+      own.push(child!);
       rmSync(survivorFile, { force: true });
-      return pid;
+      return child!;
     },
     branch: (id: string) => git(repo, "branch", "--list", `claudexor/thread-${id}`),
     registered: (id: string) =>
@@ -291,7 +295,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
         preparation: { early: true, scope_marker: first.marker, record: w.record("th") },
       },
     });
-    expect(ps(survivor)).not.toBe("gone");
+    expect(await allAlive([survivor])).toBe(true);
     const bytes = readFileSync(w.record("th"), "utf8");
     expect(JSON.parse(bytes)).toMatchObject({ early: true, held: { reason: "output_held" } });
     expect(existsSync(w.tree("th"))).toBe(false);
@@ -314,7 +318,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
       PreparationHeld,
     );
     expect(readFileSync(w.record("th"), "utf8")).toBe(bytes);
-    expect(ps(survivor)).not.toBe("gone"); // a refusal signals nothing
+    expect(await allAlive([survivor])).toBe(true); // a refusal signals nothing
 
     // The writer ends: the next attempt frees the record and makes the tree.
     await endOwn();
@@ -340,7 +344,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
     const stopped = await preparing.catch((e: unknown) => e);
     expect(stopped).toBeInstanceOf(PreparationCancelled);
     expect(s.order).toEqual(["settle", "quiet"]);
-    expect(ps(survivor)).toBe("gone");
+    expect(ps(survivor.pid)).toBe("gone");
     expect(existsSync(w.record("th"))).toBe(false);
     expect(existsSync(dirname(w.tree("th")))).toBe(false);
   }, 60_000);
@@ -356,6 +360,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
       ...stop.options,
     });
     await until("the snapshot's filter to run", () => w.cleanRuns() === 1);
+    await until("the filter to replace its shell", w.holding);
     expect(existsSync(w.record("th"))).toBe(true);
     controller.abort("stop");
     expect(await preparing.catch((e: unknown) => e)).toBeInstanceOf(PreparationCancelled);
@@ -382,6 +387,11 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
 
   it("a scope or a record that cannot be made durable refuses before any Git child of the preparation is spawned", async () => {
     const w = world();
+    const { home, started, reset } = recordGitCalls(w.root);
+    vi.stubEnv("HOME", home);
+    expect((await workspaceGit(w.repo, ["rev-parse", "HEAD"])).code).toBe(0);
+    expect(started()).toHaveLength(1);
+    reset();
     let settled = 0;
     const settleScope = async () => {
       settled += 1;
@@ -395,6 +405,8 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
         settleScope,
       }),
     ).rejects.toThrow("the scope index is not durable");
+    expect(started()).toEqual([]);
+    expect(settled).toBe(1);
     expect(w.cleanRuns()).toBe(0);
     expect(existsSync(dirname(w.tree("th")))).toBe(false);
 
@@ -409,6 +421,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
     expect(refused).toMatchObject({ code: "EACCES" });
     expect(s.opened()).toBe(1);
     expect(settled).toBe(2);
+    expect(started()).toEqual([]);
     expect(w.cleanRuns()).toBe(0);
     expect(existsSync(dirname(w.tree("th")))).toBe(false);
   });
@@ -495,7 +508,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
   it("a failed add settles its scope before its one release: what the checkout left is ended first, then everything it made goes", async () => {
     const w = world();
     // The settlement ends the survivor once it is in this test's custody.
-    let inCustody: Promise<number> = Promise.resolve(0);
+    let inCustody: Promise<Identity>;
     const s = scope(async () => {
       await inCustody;
       await endOwn();
@@ -509,7 +522,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
     expect((failed as Error).message).toMatch(/git worktree add failed/);
     expect((failed as Error).message).not.toMatch(/is held until|could not be/);
     expect(s.order).toEqual(["settle", "quiet"]);
-    expect(ps(survivor)).toBe("gone");
+    expect(ps(survivor.pid)).toBe("gone");
     expect(existsSync(dirname(w.tree("th")))).toBe(false);
     expect(w.branch("th")).toBe("");
     expect(w.registered("th")).toBe(false);
@@ -524,7 +537,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
     const failed = await preparing;
     expect((failed as Error).message).toMatch(
       new RegExp(
-        `git worktree add failed.*is held until what its unfinished preparation started has ended: scope member ${survivor} is alive`,
+        `git worktree add failed.*is held until what its unfinished preparation started has ended: scope member ${survivor.pid} is alive`,
         "s",
       ),
     );
@@ -549,7 +562,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
   // typed and retryable — never an unconfirmed termination, and never untyped.
   it("an unconfirmed Stop whose end the settlement then proves, with an early record that cannot be removed: a typed cleanup refusal; Retry refuses without a second snapshot while the fault stands, then makes the tree", async () => {
     const w = world();
-    let inCustody: Promise<number> = Promise.resolve(0);
+    let inCustody: Promise<Identity>;
     const first = scope(async () => {
       await inCustody;
       await endOwn();
@@ -568,7 +581,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
     // The stop itself was unconfirmed (output_held); the settlement ended the
     // survivor and the release's read proved it before the removal failed.
     expect(first.order).toEqual(["settle", "quiet"]);
-    expect(ps(survivor)).toBe("gone");
+    expect(ps(survivor.pid)).toBe("gone");
     expect(stopped).toBeInstanceOf(PreparationCleanupFailed);
     expect(stopped).not.toBeInstanceOf(PreparationHeld);
     expect(stopped).toMatchObject({
@@ -631,7 +644,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
     const base = git(w.tree("th"), "rev-parse", "HEAD");
     git(w.repo, "update-ref", "-d", "refs/heads/main"); // an unborn HEAD: a baseline is needed again
     w.set("clean-hold");
-    let inCustody: Promise<number> = Promise.resolve(0);
+    let inCustody: Promise<Identity>;
     const s = scope(async () => {
       await inCustody;
       await endOwn();
@@ -646,7 +659,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
     refuseRecordRemoval = true;
     controller.abort("stop");
     const stopped = await preparing;
-    expect(ps(survivor)).toBe("gone");
+    expect(ps(survivor.pid)).toBe("gone");
     expect(stopped).toBeInstanceOf(PreparationCleanupFailed);
     expect(stopped).toMatchObject({
       code: "preparation_cleanup_failed",
@@ -717,7 +730,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
         },
       });
       expect(readFileSync(w.record("th"), "utf8")).toBe(early);
-      expect(ps(survivor)).not.toBe("gone");
+      expect(await allAlive([survivor])).toBe(true);
 
       // The survivor lives: the read (its scope marker) keeps the thread held.
       w.clear("clean-hold");
@@ -728,7 +741,7 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
       ).catch((e: unknown) => e);
       expect(held).toBeInstanceOf(PreparationHeld);
       expect(held).toMatchObject({ code: "termination_unconfirmed" });
-      expect(ps(survivor)).not.toBe("gone"); // a refusal signals nothing
+      expect(await allAlive([survivor])).toBe(true); // a refusal signals nothing
 
       // It ended; the record still cannot be removed: now a cleanup refusal.
       await endOwn();

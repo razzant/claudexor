@@ -61,27 +61,30 @@ function treeWith(repo: string, entries: { mode: string; content: string; path: 
 
 describe("materializeTree content proof", () => {
   // Windows filesystems cannot hold these names.
-  it.skipIf(process.platform === "win32")(
-    "proves paths Git would read as quoted on stdin (F5)",
-    async () => {
+  it.skipIf(process.platform === "win32").each(["100644", "120000"])(
+    "proves quoted stdin paths as ordinary files or flattened links (mode %s)",
+    async (mode) => {
       const repo = userRepo();
+      if (mode === "120000") git(repo, ["config", "core.symlinks", "false"]);
       const names = [
         '"quoted.txt',
         '"both".txt',
         "back\\slash.txt",
         "tab\there.txt",
         "new\nline.txt",
+        "cr\rctrl\x01.txt",
       ];
       const from = git(repo, ["rev-parse", "HEAD^{tree}"]);
       const to = treeWith(
         repo,
-        names.map((path, at) => ({ mode: "100644", content: `file ${at}\n`, path })),
+        names.map((path, at) => ({ mode, content: `file ${at}\n`, path })),
       );
       const written = await materializeTree({ worktree: repo, from, to, index: "temporary" });
       expect(written).toEqual({ ok: true, changed: names.length, treeMutated: true });
-      names.forEach((path, at) =>
-        expect(readFileSync(join(repo, path), "utf8")).toBe(`file ${at}\n`),
-      );
+      names.forEach((path, at) => {
+        expect(lstatSync(join(repo, path)).isFile()).toBe(true);
+        expect(readFileSync(join(repo, path), "utf8")).toBe(`file ${at}\n`);
+      });
     },
   );
 

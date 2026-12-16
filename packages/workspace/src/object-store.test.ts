@@ -1,4 +1,5 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { publishedPid } from "../../core/src/test-support/process-fixtures.js";
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { git, gitWithin, holdsObject, objectIds } from "../test-support/git.js";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { defaultProcessIdentityService } from "@claudexor/core";
 import {
@@ -29,67 +31,6 @@ const dirs: string[] = [];
 afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-
-const ENV = {
-  ...process.env,
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_AUTHOR_NAME: "t",
-  GIT_AUTHOR_EMAIL: "t@example.invalid",
-  GIT_COMMITTER_NAME: "t",
-  GIT_COMMITTER_EMAIL: "t@example.invalid",
-};
-// #650: synchronous fixture Git must not block the worker past testTimeout.
-const GIT_BOUND_MS = 30_000;
-type GitFailure = NodeJS.ErrnoException & {
-  status: number | null;
-  signal: string | null;
-  stderr: Buffer | null;
-};
-const gitWithin =
-  (timeoutMs: number) =>
-  (repo: string, args: string[], env: Record<string, string> = {}, input?: string) => {
-    const argv = ["-C", repo, ...args];
-    try {
-      return execFileSync("git", argv, {
-        env: { ...ENV, ...env },
-        input,
-        stdio: "pipe", // diagnostics reach the error, not the run log
-        maxBuffer: 1 << 26,
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-      })
-        .toString("utf8")
-        .trim();
-    } catch (error) {
-      // The same error, its fields kept: the command and its ending lead the message.
-      const failure = error as GitFailure;
-      const { code, status, signal } = failure;
-      const ending = code === "ETIMEDOUT" ? `timed out after ${timeoutMs} ms` : "failed";
-      failure.message = `git ${argv.join(" ")} ${ending} (status ${status}, signal ${signal}): ${failure.message}`;
-      throw failure;
-    }
-  };
-const git = gitWithin(GIT_BOUND_MS);
-
-/** Whether `repo` holds `oid`. Absence is exactly `cat-file -e` finishing with
- * status 1 and no diagnostics; any other ending is a failed read and throws. */
-function holdsObject(
-  repo: string,
-  oid: string,
-  env: Record<string, string> = {},
-  run = git,
-): boolean {
-  try {
-    run(repo, ["cat-file", "-e", oid], env);
-    return true;
-  } catch (error) {
-    // `code` comes first: a timed-out child can still carry status 1 beside it.
-    const { code, status, stderr } = error as GitFailure;
-    if (code === undefined && status === 1 && stderr?.length === 0) return false;
-    throw error;
-  }
-}
 
 function userRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "claudexor-store-user-"));
@@ -132,10 +73,8 @@ describe("project object store (rev 12/14 D)", () => {
   it("retains a capture beyond its boundary and verifies it against the store alone", async () => {
     const repo = userRepo();
     const head = git(repo, ["rev-parse", "HEAD"]);
-    const { source, tree } = scratchCapture(repo, {
-      "big.txt": "x".repeat(200_000),
-      "small.txt": "s\n",
-    });
+    const added = { "big.txt": "x".repeat(200_000), "small.txt": "s\n" };
+    const { source, tree } = scratchCapture(repo, added);
     const retained = await retainInObjectStore({
       projectRoot: repo,
       source,
@@ -148,13 +87,17 @@ describe("project object store (rev 12/14 D)", () => {
     expect(existsSync(join(store, "objects", "info", "alternates"))).toBe(false);
     // tree + 2 new blobs; the committed blob stays the user's.
     expect(retained.objects).toBe(3);
-    const check = git(
-      store,
-      ["cat-file", "--batch-check"],
-      storeEnv(store),
-      `${tree}\n${tree}:kept.txt\n`,
-    );
-    expect(check.split("\n")[0]).toContain(" tree ");
+    const env = storeEnv(store);
+    expect(git(store, ["cat-file", "-t", tree], env)).toBe("tree");
+    const expected = [tree];
+    for (const [name, bytes] of Object.entries(added)) {
+      const oid = git(repo, ["hash-object", "--stdin"], {}, bytes);
+      expect(git(store, ["rev-parse", `${tree}:${name}`], env)).toBe(oid);
+      expected.push(oid);
+    }
+    const kept = git(repo, ["rev-parse", "HEAD:kept.txt"]);
+    expect(holdsObject(store, kept, env)).toBe(false);
+    expect(objectIds(store, env)).toEqual(expected.sort());
   });
 
   it("deduplicates: a second retain of the same bytes copies nothing", async () => {
@@ -263,10 +206,8 @@ describe("project object store (rev 12/14 D)", () => {
 
   it("streams a wanted subset of a pack (bounded memory) when the pack cannot be adopted whole", async () => {
     const repo = userRepo();
-    const blobs = ["one", "two", "three"].map((name) => {
+    for (const name of ["one", "two", "three"])
       writeFileSync(join(repo, `${name}.txt`), `${name} `.repeat(50_000));
-      return name;
-    });
     git(repo, ["add", "-A"]);
     git(repo, ["commit", "-qm", "packed"]);
     git(repo, ["gc", "-q"]);
@@ -280,7 +221,7 @@ describe("project object store (rev 12/14 D)", () => {
       [wanted],
       20,
     );
-    expect(blobs).toHaveLength(3);
+    expect(objectIds(dest, { GIT_DIR: dest })).toEqual([wanted]);
     expect(moved).toMatchObject({ linkedPacks: 0, linkedLoose: 0, streamedObjects: 1 });
     expect(git(dest, ["cat-file", "-t", wanted], { GIT_DIR: dest })).toBe("blob");
     // Only the wanted object travelled; the rest of the pack stayed behind.
@@ -367,7 +308,10 @@ describe("pending custody and the prune lock under concurrency", () => {
   }
   function deadPid(): number {
     const child = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"]);
-    return Number(child.stdout.toString("utf8"));
+    expect(child).toMatchObject({ status: 0, signal: null });
+    const pid = publishedPid(child.stdout.toString("utf8"), "fixture");
+    expect(pid).toBe(child.pid);
+    return pid;
   }
 
   it("keeps a live import's custody past any age while its process lives (F1)", async () => {
@@ -440,13 +384,21 @@ describe("pending custody and the prune lock under concurrency", () => {
     const lock = join(store, "claudexor", "prune.lock");
     mkdirSync(lock);
     const started = Date.now();
-    const released = setTimeout(() => rmSync(lock, { recursive: true, force: true }), 500);
+    let released = false;
+    const release = setTimeout(() => {
+      rmSync(lock, { recursive: true, force: true });
+      released = true;
+    }, 500);
     try {
       const pending = await beginPendingRoots(store, []);
-      expect(Date.now() - started).toBeGreaterThanOrEqual(450);
-      endPendingRoots(pending);
+      try {
+        expect(released).toBe(true);
+        expect(Date.now() - started).toBeGreaterThanOrEqual(450);
+      } finally {
+        endPendingRoots(pending);
+      }
     } finally {
-      clearTimeout(released);
+      clearTimeout(release);
     }
   });
 });

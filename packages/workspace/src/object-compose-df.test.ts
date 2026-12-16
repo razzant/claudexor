@@ -1,15 +1,8 @@
 import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  lstatSync,
-  mkdtempSync,
-  readFileSync,
-  readlinkSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fixtureTree as tree } from "../test-support/fixture-tree.js";
 import { afterAll, describe, expect, it } from "vitest";
 import { composeOnTarget } from "./object-compose.js";
 import { materializeTree } from "./object-materialize.js";
@@ -33,26 +26,12 @@ const ENV = {
   GIT_COMMITTER_NAME: "t",
   GIT_COMMITTER_EMAIL: "t@example.invalid",
 };
-const git = (repo: string, args: string[], env: Record<string, string> = {}, input?: string) =>
-  execFileSync("git", ["-C", repo, ...args], { env: { ...ENV, ...env }, input })
+const git = (repo: string, args: string[]) =>
+  execFileSync("git", ["-C", repo, ...args], { env: ENV })
     .toString("utf8")
     .trim();
 
 type Entry = string | { link: string };
-function tree(repo: string, files: Record<string, Entry>): string {
-  const scratch = mkdtempSync(join(tmpdir(), "cx-compose-df-index-"));
-  dirs.push(scratch);
-  const env = { GIT_INDEX_FILE: join(scratch, "index") };
-  let info = "";
-  for (const [path, entry] of Object.entries(files)) {
-    const bytes = typeof entry === "string" ? entry : entry.link;
-    const oid = git(repo, ["hash-object", "-w", "--stdin"], env, bytes);
-    info += `${typeof entry === "string" ? "100644" : "120000"} ${oid}\t${path}\0`;
-  }
-  git(repo, ["update-index", "--add", "-z", "--index-info"], env, info);
-  return git(repo, ["write-tree"], env);
-}
-
 /** A repository checked out at the tree of `files`, committed on main. */
 function repoAt(files: Record<string, Entry>): { repo: string; base: string } {
   const repo = mkdtempSync(join(tmpdir(), "cx-compose-df-"));
@@ -68,15 +47,6 @@ const lines = (mark: string) =>
   Array.from({ length: 30 }, (_, at) => `${mark} line ${at}\n`).join("");
 
 describe("a directory that becomes a file or a symlink", () => {
-  it("composes on an unchanged target as a file", async () => {
-    const { repo, base } = repoAt({ "d/x.txt": "x\n", "d/sub/y.txt": "y\n", "kept.txt": "kept\n" });
-    const candidate = tree(repo, { d: "now a file\n", "kept.txt": "kept\n" });
-
-    const composed = await composeOnTarget({ repo, base, target: base, candidate });
-
-    expect(composed).toMatchObject({ ok: true, tree: candidate });
-  });
-
   it.skipIf(process.platform === "win32")(
     "composes on an unchanged target as a symlink",
     async () => {
@@ -134,7 +104,7 @@ describe("a directory that becomes a file or a symlink", () => {
     const { repo, base } = repoAt({ "d/x.txt": "x\n", "d/sub/y.txt": "y\n", "kept.txt": "kept\n" });
     const candidate = tree(repo, { d: "now a file\n", "kept.txt": "kept\n" });
     const composed = await composeOnTarget({ repo, base, target: base, candidate });
-    expect(composed.ok).toBe(true);
+    expect(composed).toMatchObject({ ok: true, tree: candidate });
     if (!composed.ok) return;
 
     expect(
@@ -220,7 +190,6 @@ describe("a file that becomes a directory", () => {
       refusal: { code: "revert_conflict" },
     });
     expect(readFileSync(join(repo, "f/inside.txt"), "utf8")).toBe("the user's edit\n");
-    expect(existsSync(join(repo, "f/inside.txt"))).toBe(true);
   });
 
   it.skipIf(process.platform === "win32")(
@@ -231,7 +200,14 @@ describe("a file that becomes a directory", () => {
       const composed = await composeOnTarget({ repo, base, target: base, candidate });
       expect(composed).toMatchObject({ ok: true, tree: candidate });
       if (!composed.ok) return;
-      await materializeTree({ worktree: repo, from: base, to: composed.tree, index: "temporary" });
+      const written = await materializeTree({
+        worktree: repo,
+        from: base,
+        to: composed.tree,
+        index: "temporary",
+      });
+      expect(written.ok).toBe(true);
+      expect(readFileSync(join(repo, "l/inside.txt"), "utf8")).toBe("inside\n");
 
       const reverted = await revertDeliveryPair({
         worktree: repo,
@@ -280,6 +256,7 @@ describe("many paths under a directory that becomes a file", () => {
     const files: Record<string, Entry> = {};
     for (let at = 0; at < 450; at += 1) files[`d/f${at}.txt`] = `${at}\n`;
     const { repo, base } = repoAt(files);
+    expect(git(repo, ["ls-tree", "-r", "--name-only", base]).split("\n")).toHaveLength(450);
     const candidate = tree(repo, { d: "now a file\n" });
 
     const composed = await composeOnTarget({ repo, base, target: base, candidate });

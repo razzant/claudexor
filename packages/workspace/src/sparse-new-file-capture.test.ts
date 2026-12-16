@@ -268,10 +268,15 @@ describe("new files outside the sparse-checkout patterns (#734)", () => {
       const capture = await captureWorkingTreeTransient(sparse, "HEAD", [], {
         projectRoot: sparse,
       });
-      await expect(snapshotTree(sparse)).rejects.toThrow();
+      const refused = {
+        code: "capture_read_failed",
+        message: expect.stringContaining("tests/locked.py"),
+      };
+      await expect(snapshotTree(sparse)).rejects.toMatchObject(refused);
 
       expect(capture.captureIncomplete).toBe(true);
-      expect(capture.captureFailure).toBeInstanceOf(Error);
+      expect(capture.captureFailure).toBeInstanceOf(GitOperationError);
+      expect(capture.captureFailure).toMatchObject(refused);
       expect(capture.result).toBeUndefined();
     },
   );
@@ -306,13 +311,17 @@ describe("NUL-delimited Git name listings are decoded byte-faithfully (#734)", (
       Buffer.from([0xff]),
       Buffer.alloc(1),
     ]);
-    expect(() => decodeNulNames(malformed, "ls-files (new files)")).toThrow(GitOperationError);
+    let failure: unknown;
     try {
       decodeNulNames(malformed, "ls-files (new files)");
     } catch (error) {
-      expect((error as GitOperationError).code).toBe("capture_read_failed");
-      expect((error as Error).message).toContain("not valid UTF-8");
+      failure = error;
     }
+    expect(failure).toBeInstanceOf(GitOperationError);
+    expect(failure).toMatchObject({
+      code: "capture_read_failed",
+      message: expect.stringContaining("not valid UTF-8"),
+    });
     // A valid name before the malformed one is never turned into a silent omission.
     expect(() => decodeNulNames(Buffer.concat([listing(["ok.py"]), malformed]), "ls")).toThrow(
       GitOperationError,

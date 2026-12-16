@@ -1,5 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -77,6 +86,7 @@ describe("worktreePrune", () => {
     mkdirSync(join(owned, ".."), { recursive: true });
     await worktreeAdd(repo, owned, "claudexor/task/a01", base);
     rmSync(owned, { recursive: true, force: true });
+    expect(registeredWorktrees(repo)).toContain(owned);
 
     await worktreePrune(repo);
 
@@ -84,7 +94,12 @@ describe("worktreePrune", () => {
   });
 
   it("is a no-op on a directory that is not a git repository", async () => {
-    await expect(worktreePrune(tempDir("claudexor-not-a-repo-"))).resolves.toBeUndefined();
+    const dir = tempDir("claudexor-not-a-repo-");
+    const file = join(dir, "notes.txt");
+    writeFileSync(file, "preserve\n");
+    await expect(worktreePrune(dir)).resolves.toBeUndefined();
+    expect(readdirSync(dir)).toEqual(["notes.txt"]);
+    expect(readFileSync(file, "utf8")).toBe("preserve\n");
   });
 });
 
@@ -103,7 +118,12 @@ describe("worktreeAddExisting", () => {
     await worktreeAdd(repo, ours, "claudexor/thread-t1", base);
     rmSync(ours, { recursive: true, force: true });
 
+    expect(registeredWorktrees(repo)).toEqual(expect.arrayContaining([ours, foreign]));
     await worktreeAddExisting(repo, ours, "claudexor/thread-t1");
+    expect(existsSync(join(ours, ".git"))).toBe(true);
+    expect(git(ours, ["rev-parse", "HEAD"]).trim()).toBe(base);
+    expect(git(ours, ["branch", "--show-current"]).trim()).toBe("claudexor/thread-t1");
+    expect(readFileSync(join(ours, "README.md"), "utf8")).toBe("base\n");
 
     // The recovery must succeed AND leave the co-writer registered: a repo-wide
     // `git worktree prune` here would deregister their live workspace, which we

@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -43,8 +44,10 @@ describe("auxiliary writable root admission", () => {
   });
 
   afterEach(() => {
-    process.env.HOME = savedHome;
-  });
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    rmSync(base, { recursive: true, force: true });
+  }, 0); // Synchronous removal has no deadline (#376).
 
   const live = () => ({ repoRoot: project, executionRoot: project });
 
@@ -67,11 +70,11 @@ describe("auxiliary writable root admission", () => {
       code: "auxiliary_writable_root_invalid",
       retryable: true,
       status: 400,
-    });
-    expect(() => realpathSync(dirname(missing))).toThrow();
-    expect(refusal(() => admitAuxiliaryWritableRoots([missing], live()))).toMatchObject({
       requiredActions: [expect.stringContaining("claudexor_run_continue inherits execution")],
     });
+    expect(() => realpathSync(dirname(missing))).toThrow(
+      expect.objectContaining({ code: "ENOENT" }),
+    );
     const file = join(base, "file");
     writeFileSync(file, "x");
     expect(refusal(() => auxiliaryWritableRootDirectory(file))).toMatchObject({
@@ -213,20 +216,39 @@ describe("auxiliary writable root admission", () => {
     },
   );
 
-  it("follows a worktree's gitdir pointer to its private and common Git directories", () => {
-    const common = join(base, "origin.git");
-    const gitDir = join(common, "worktrees", "wt");
-    mkdirSync(gitDir, { recursive: true });
-    writeFileSync(join(gitDir, "commondir"), "../..\n");
-    const worktree = join(base, "worktree");
-    mkdirSync(worktree);
-    writeFileSync(join(worktree, ".git"), `gitdir: ${gitDir}\n`);
-    const ctx = { repoRoot: project, executionRoot: worktree };
-    for (const root of [gitDir, common]) {
-      expect(refusal(() => admitAuxiliaryWritableRoots([root], ctx))).toMatchObject({
-        context: { reason: "git_metadata" },
-      });
-    }
-    expect(admitAuxiliaryWritableRoots([cache], ctx)).toEqual([cache]);
-  });
+  it.each(["project", "execution"])(
+    "protects private and common Git metadata of the %s worktree",
+    (role) => {
+      const common = join(base, "origin.git");
+      const objects = join(common, "objects");
+      const gitDir = join(common, "worktrees", "wt");
+      mkdirSync(gitDir, { recursive: true });
+      mkdirSync(objects);
+      writeFileSync(join(gitDir, "commondir"), "../..\n");
+      const worktree = join(base, "worktree");
+      mkdirSync(worktree);
+      const ctx =
+        role === "project"
+          ? { repoRoot: worktree, executionRoot: project }
+          : { repoRoot: project, executionRoot: worktree };
+      const check = (dir: string) => {
+        writeFileSync(join(worktree, ".git"), `gitdir: ${dir}\n`);
+        for (const root of [dir, common, objects]) {
+          expect(() => admitAuxiliaryWritableRoots([root], ctx)).toThrow(
+            expect.objectContaining({
+              code: "auxiliary_writable_root_unsafe",
+              context: expect.objectContaining({ reason: "git_metadata" }),
+            }),
+          );
+        }
+        expect(admitAuxiliaryWritableRoots([cache], ctx)).toEqual([cache]);
+      };
+      check(gitDir);
+      // Neither side can conceal a missed check just by containing the other.
+      const separate = join(base, "private");
+      mkdirSync(separate);
+      writeFileSync(join(separate, "commondir"), "../origin.git\n");
+      check(separate);
+    },
+  );
 });

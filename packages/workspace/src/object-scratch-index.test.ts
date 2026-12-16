@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { fixtureTree } from "../test-support/fixture-tree.js";
+import { git } from "../test-support/git.js";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,25 +25,11 @@ afterEach(() => {
   if (configDir === undefined) delete process.env["CLAUDEXOR_CONFIG_DIR"];
   else process.env["CLAUDEXOR_CONFIG_DIR"] = configDir;
 });
-const ENV = {
-  ...process.env,
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_AUTHOR_NAME: "t",
-  GIT_AUTHOR_EMAIL: "t@example.invalid",
-  GIT_COMMITTER_NAME: "t",
-  GIT_COMMITTER_EMAIL: "t@example.invalid",
-};
 function temp(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
   return dir;
 }
-const git = (repo: string, args: string[], env: Record<string, string> = {}) =>
-  execFileSync("git", ["-C", repo, ...args], { env: { ...ENV, ...env } })
-    .toString("utf8")
-    .trim();
-
 function userRepo(): string {
   const repo = temp("cx-scratch-");
   git(repo, ["init", "-q", "-b", "main"]);
@@ -54,15 +41,7 @@ function userRepo(): string {
 
 /** HEAD's tree with `changes`, through a private index. */
 function treeWith(repo: string, changes: Record<string, string>): string {
-  const env = { GIT_INDEX_FILE: join(temp("cx-scratch-index-"), "index") };
-  git(repo, ["read-tree", "HEAD"], env);
-  for (const [path, content] of Object.entries(changes)) {
-    const scratch = join(temp("cx-scratch-blob-"), "blob");
-    writeFileSync(scratch, content);
-    const oid = git(repo, ["hash-object", "-w", scratch]);
-    git(repo, ["update-index", "--add", "--cacheinfo", `100644,${oid},${path}`], env);
-  }
-  return git(repo, ["write-tree"], env);
+  return fixtureTree(repo, changes, "HEAD");
 }
 
 /** Split the repository's own index; returns the check on its Git directory. */
@@ -112,23 +91,44 @@ describe("a scratch index never writes a shared index into the user's Git direct
     unchanged();
   });
 
-  it("the as-written tree of a take-back", async () => {
-    const repo = userRepo();
-    const pre = git(repo, ["rev-parse", "HEAD^{tree}"]);
-    const post = treeWith(repo, { "a.txt": "written\n" });
-    const current = treeWith(repo, { "a.txt": "seen through a filter\n" });
-    writeFileSync(join(repo, "a.txt"), "written\n");
-    const unchanged = splitIndex(repo);
+  it.each([false, true])(
+    "the as-written tree of a take-back (matching filter: %s)",
+    async (filtered) => {
+      const repo = userRepo();
+      const pre = git(repo, ["rev-parse", "HEAD^{tree}"]);
+      const post = treeWith(repo, { "a.txt": "written\n" });
+      const current = treeWith(repo, { "a.txt": "seen through a filter\n" });
+      if (filtered) {
+        // Only the written bytes change under clean. The restored bytes round-trip.
+        git(repo, ["config", "filter.proof.clean", "sed 's/^written$/seen through a filter/'"]);
+        git(repo, ["config", "filter.proof.smudge", "cat"]);
+        writeFileSync(join(repo, ".git/info/attributes"), "a.txt filter=proof\n");
+      }
+      writeFileSync(join(repo, "a.txt"), "written\n");
+      expect(git(repo, ["hash-object", "a.txt"])).toBe(
+        git(repo, ["rev-parse", `${filtered ? current : post}:a.txt`]),
+      );
+      const unchanged = splitIndex(repo);
 
-    await revertDeliveryPair({
-      worktree: repo,
-      pair: { pre_tree: pre, post_tree: post },
-      currentTree: current,
-      unproven: ["a.txt"],
-    });
+      const reverted = await revertDeliveryPair({
+        worktree: repo,
+        pair: { pre_tree: pre, post_tree: post },
+        currentTree: current,
+        unproven: ["a.txt"],
+      });
 
-    unchanged();
-  });
+      if (filtered) expect(reverted).toMatchObject({ ok: true, tree: pre });
+      else
+        expect(reverted).toMatchObject({
+          ok: false,
+          treeMutated: false,
+          refusal: { code: "revert_target_changed" },
+        });
+
+      expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe(filtered ? "a.txt\n" : "written\n");
+      unchanged();
+    },
+  );
 
   it("a capture", async () => {
     const repo = userRepo();
@@ -160,12 +160,15 @@ describe("a scratch index never writes a shared index into the user's Git direct
     const baseSha = git(repo, ["rev-parse", "HEAD"]);
     const unchanged = splitIndex(repo);
 
-    await materializePatchTree(
+    const tree = await materializePatchTree(
       repo,
       baseSha,
       "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a.txt\n+patched\n",
     );
 
+    expect(git(repo, ["rev-parse", `${tree}:a.txt`])).toBe(
+      git(repo, ["hash-object", "--stdin"], {}, "patched\n"),
+    );
     unchanged();
   });
 });

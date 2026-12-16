@@ -116,27 +116,23 @@ for (const [mode, patterns] of Object.entries(PATTERNS))
       });
     });
 
-    it("refuses a result that changes an out-of-pattern file kept on disk, keeping the user's bytes", async () => {
-      const r = await result((clone) => writeFileSync(join(clone, "far/x.txt"), "agent edit\n"));
-      git(r.repo, "sparse-checkout", "set", ...patterns);
-      mkdirSync(join(r.repo, "far"), { recursive: true });
-      writeFileSync(join(r.repo, "far/x.txt"), "x\n");
+    it.each(["modify", "delete"])(
+      "refuses to %s an out-of-pattern file kept on disk, keeping the user's bytes",
+      async (action) => {
+        const r = await result((clone) => {
+          const path = join(clone, "far/x.txt");
+          if (action === "modify") writeFileSync(path, "agent edit\n");
+          else rmSync(path);
+        });
+        git(r.repo, "sparse-checkout", "set", ...patterns);
+        mkdirSync(join(r.repo, "far"), { recursive: true });
+        writeFileSync(join(r.repo, "far/x.txt"), "x\n");
 
-      expect(await r.apply()).toMatchObject(outside(["far/x.txt"]));
+        expect(await r.apply()).toMatchObject(outside(["far/x.txt"]));
 
-      expect(read(r.repo, "far/x.txt")).toBe("x\n");
-    });
-
-    it("refuses a result that deletes an out-of-pattern file kept on disk, keeping it", async () => {
-      const r = await result((clone) => rmSync(join(clone, "far/x.txt")));
-      git(r.repo, "sparse-checkout", "set", ...patterns);
-      mkdirSync(join(r.repo, "far"), { recursive: true });
-      writeFileSync(join(r.repo, "far/x.txt"), "x\n");
-
-      expect(await r.apply()).toMatchObject(outside(["far/x.txt"]));
-
-      expect(read(r.repo, "far/x.txt")).toBe("x\n");
-    });
+        expect(read(r.repo, "far/x.txt")).toBe("x\n");
+      },
+    );
 
     it("refuses a result that deletes an out-of-pattern file the checkout does not hold, as main does", async () => {
       const r = await result((clone) => {
@@ -161,6 +157,7 @@ for (const [mode, patterns] of Object.entries(PATTERNS))
       const applied = await r.apply();
       expect(applied).toMatchObject({ applied: true });
       expect(read(r.repo, "near/new.txt")).toBe("agent\n");
+      expect(read(r.repo, "near/n.txt")).toBe("n, by the agent\n");
       const anchor = await createPairRevertAnchor(r.repo, applied.deliveryPair!, r.repo);
 
       expect(await revertInPlaceFromAnchor(r.repo, anchor, r.repo)).toMatchObject({

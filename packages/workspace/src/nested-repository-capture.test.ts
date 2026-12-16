@@ -170,8 +170,9 @@ it("takes accepted ignored paths from a subdirectory by their top-relative names
   const names = (commit: string | null) =>
     output("ls-tree", "-r", "--name-only", commit ?? "").split("\n");
   // The snapshot's own add covers the whole tree from any directory.
-  expect(names(await stashCreate(sub, {}, [], keep))).toEqual(expect.arrayContaining(keep));
-  expect(names(await stashCreate(sub, {}, [], keep))).not.toContain("sub/noise.log");
+  const kept = names(await stashCreate(sub, {}, [], keep));
+  expect(kept).toEqual(expect.arrayContaining(keep));
+  expect(kept).not.toContain("sub/noise.log");
   // The capture's covers only its directory; an exclusion still wins over a kept path.
   const captured = await captureWorkingTreeTransient(sub, "HEAD", [], { keep });
   expect(captured.patch).toContain("b/sub/result.log");
@@ -184,7 +185,8 @@ it("takes accepted ignored paths from a subdirectory by their top-relative names
     { keep: ["sub/plain.txt"] },
   );
   expect(excluded.captureIncomplete).toBe(false);
-  expect(excluded.result?.candidate_tree).toBe(excluded.result?.base_tree);
+  const head = output("rev-parse", "HEAD^{tree}");
+  expect(excluded.result).toMatchObject({ candidate_tree: head, base_tree: head });
 
   // A real record read from the subdirectory names the same top-relative paths.
   const index = { ...process.env, GIT_INDEX_FILE: join(root, ".git", "record-index") };
@@ -213,6 +215,7 @@ it("excludes a nested repository by its literal name, never as a glob over its s
 
   expect(captured.captureIncomplete).toBe(false);
   expect(captured.patch).toContain("b/ev/b");
+  expect(captured.patch).not.toContain("ev/[ab]");
   expect(captured.excludedNestedRepositories).toEqual(["ev/[ab]"]);
 });
 

@@ -249,74 +249,33 @@ describe("a delivery that fails after writing leaves the tree unchanged (INV-114
     },
   );
 
-  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "a checkout that stops partway is not called unchanged: it is taken back and typed",
-    async () => {
+  // Git writes a.txt first, then the file in z fails. The second name resembles a lock refusal.
+  it
+    .skipIf(process.platform === "win32" || process.getuid?.() === 0)
+    .each(["new.txt", "index.lock.txt"])(
+    "measures and takes back a checkout that stops partway at z/%s",
+    async (name) => {
       const f = await fixture((tree) => {
         writeFileSync(join(tree, "a.txt"), lines({ 10: "candidate" }));
-        writeFileSync(join(tree, "z", "new.txt"), "cannot land\n");
+        writeFileSync(join(tree, "z", name), "cannot land\n");
       });
       const before = preimage(f.repo);
-      // Git writes a.txt first, then cannot create z/new.txt.
       chmodSync(join(f.repo, "z"), 0o555);
       locked.push(join(f.repo, "z"));
       const delivered = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.run });
+      expect(preimage(f.repo)).toEqual(before);
       expect(delivered).toMatchObject({
         applied: false,
         refused: true,
         treeMutated: false,
         refusal: { code: "git_failed" },
       });
-      expect(delivered.detail).toContain("the checkout stopped partway");
-      expect(delivered.detail).toContain(TAKEN_BACK);
       expect(delivered.deliveryPair).toBeUndefined();
-      expect(preimage(f.repo)).toEqual(before);
-    },
-  );
-
-  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "a partial checkout whose failing path is named like a refusal is still measured as written",
-    async () => {
-      const f = await fixture((tree) => {
-        writeFileSync(join(tree, "a.txt"), lines({ 10: "candidate" }));
-        writeFileSync(join(tree, "z", "index.lock.txt"), "cannot land\n");
-      });
-      const before = preimage(f.repo);
-      // Git writes a.txt, then cannot create z/index.lock.txt: its message names index.lock.
-      chmodSync(join(f.repo, "z"), 0o555);
-      locked.push(join(f.repo, "z"));
-      const delivered = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.run });
-      expect(preimage(f.repo)).toEqual(before);
-      expect(delivered).toMatchObject({
-        applied: false,
-        refused: true,
-        treeMutated: false,
-        refusal: { code: "git_failed" },
-      });
-      expect(delivered.detail).toContain("index.lock.txt");
+      expect(delivered.detail).toContain(name);
       expect(delivered.detail).toContain("the checkout stopped partway");
       expect(delivered.detail).toContain(TAKEN_BACK);
     },
   );
-
-  it("a proof that cannot run is a typed result, never an escaped throw over a changed tree", async () => {
-    const f = await fixture(candidate, (repo) => {
-      git(repo, "config", "filter.up.clean", "exit 1");
-      git(repo, "config", "filter.up.smudge", "cat");
-      git(repo, "config", "filter.up.required", "true");
-    });
-    const delivered = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.run });
-    // The same filter also stops the restore's snapshot: the write stays, said honestly.
-    expect(delivered).toMatchObject({
-      applied: false,
-      refused: true,
-      treeMutated: true,
-      refusal: { code: "git_failed" },
-    });
-    expect(delivered.detail).toContain("the written paths could not be proven");
-    expect(delivered.detail).toContain("RECOVERY REQUIRED");
-    expect(delivered.deliveryPair).toBeDefined();
-  });
 
   it("a proof that could not run is taken back on every path it left unproven", async () => {
     // The filter fails once, during the proof, then works but does not round-trip:
@@ -420,7 +379,18 @@ describe("a delivery that fails after writing leaves the tree unchanged (INV-114
     });
     const a = readFileSync(join(f.repo, "a.txt"), "utf8");
     const delivered = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.run });
-    expect(delivered.treeMutated).toBe(true);
+    // The same filter also stops the restore's snapshot: the write stays, said honestly.
+    expect(delivered).toMatchObject({
+      applied: false,
+      refused: true,
+      treeMutated: true,
+      refusal: { code: "git_failed" },
+    });
+    expect(delivered.detail).toContain("the written paths could not be proven");
+    expect(delivered.detail).toContain("RECOVERY REQUIRED");
+    expect(delivered.deliveryPair).toBeDefined();
+    expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe(lines({ 10: "candidate" }));
+    expect(readFileSync(join(f.repo, "new.weird"), "utf8")).toBe("lower bytes\n");
     const { createPairRevertAnchor } = await import("@claudexor/workspace");
     git(f.repo, "config", "--unset", "filter.up.required");
     git(f.repo, "config", "--unset", "filter.up.clean");
@@ -760,25 +730,6 @@ describe("known limits of taking a write back", () => {
     },
   );
 
-  it("a commit whose take-back cannot prove itself leaves the user's own staging alone", async () => {
-    const f = await fixture(
-      (tree) => writeFileSync(join(tree, "old.weird"), "lower changed\n"),
-      nonRoundTripFilter,
-      (repo) => settled(repo, "old.weird", "lower\n"),
-    );
-    // The user stages a file right after the write: the index no longer holds exactly M.
-    afterWrite = {
-      repo: f.repo,
-      edit: () => {
-        writeFileSync(join(f.repo, "stray.txt"), "stray\n");
-        git(f.repo, "add", "stray.txt");
-      },
-    };
-    const delivered = await verifyAndDeliver(f.repo, f, { mode: "commit", owner: f.run });
-    expect(delivered).toMatchObject({ applied: false, refused: true, treeMutated: true });
-    expect(git(f.repo, "diff", "--cached", "--name-only")).toContain("stray.txt");
-  });
-
   it("a commit whose take-back and live-index return both fail names both", async () => {
     const f = await fixture(
       (tree) => writeFileSync(join(tree, "old.weird"), "lower changed\n"),
@@ -796,6 +747,8 @@ describe("known limits of taking a write back", () => {
     };
     const delivered = await verifyAndDeliver(f.repo, f, { mode: "commit", owner: f.run });
     expect(delivered).toMatchObject({ applied: false, refused: true, treeMutated: true });
+    expect(git(f.repo, "diff", "--cached", "--name-only")).toContain("stray.txt");
+    expect(git(f.repo, "show", ":stray.txt")).toBe("stray");
     for (const said of [delivered.refusal?.message, delivered.detail]) {
       expect(said).toContain("the write could not be taken back (");
       expect(said).toContain("written paths do not hold the delivered content");

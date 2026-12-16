@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,8 +13,8 @@ import {
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
-import { composeBaseEnv, summarizeDiffPaths } from "@claudexor/core";
+import { describe, expect, it, vi } from "vitest";
+import { composeSpawnEnv, composeBaseEnv, summarizeDiffPaths } from "@claudexor/core";
 import { projectRuntimeDir } from "@claudexor/util";
 import {
   applyPatchProtected,
@@ -25,9 +26,12 @@ import {
   snapshotTree,
 } from "./git.js";
 import { revertWorkingTreePatch, revertWorkingTreeTo } from "./revert.js";
+import { statusPorcelainMeaningful } from "./artifact-paths.js";
 import { createRevertAnchor, readRevertPair } from "./anchor-store.js";
 import { treeOf } from "./git-result.js";
 import { importIntoRepository } from "./object-store.js";
+import { holdsObject } from "../test-support/git.js";
+import { branchExists, registrations } from "../test-support/worktree-state.js";
 import { revertDeliveryPair } from "./object-revert.js";
 import {
   CLAUDE_BRIDGE_CONTENT,
@@ -51,8 +55,16 @@ __afterAllReap(() => {
   for (const dir of __reapDirs.splice(0)) __rmSyncReap(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
+function applyToFreshClone(repo: string, diff: string) {
+  const clone = reapMk(join(tmpdir(), "claudexor-diff-clone-"));
+  execFileSync("git", ["clone", "-q", repo, clone]);
+  execFileSync("git", ["apply", "--check", "-"], { cwd: clone, input: diff });
+  execFileSync("git", ["apply", "-"], { cwd: clone, input: diff });
+  return clone;
+}
+
 describe("revertWorkingTreeTo", () => {
-  it("restores a modified file, removes a turn-added file, and refuses when the tree diverged", async () => {
+  it("restores tracked bytes, reports turn additions including quoted names, and refuses later edits", async () => {
     const repo = reapMk(join(tmpdir(), "claudexor-revert-"));
     await git(repo, ["init", "-b", "main"]);
     writeFileSync(join(repo, "keep.ts"), "original\n");
@@ -61,9 +73,13 @@ describe("revertWorkingTreeTo", () => {
     await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
 
     const preTurn = await snapshotTree(repo); // clean -> HEAD
-    // The "turn" mutates the live tree: edit a tracked file + add a new one.
+    const special = "naïve file with space.txt";
+    function addTurnFiles() {
+      writeFileSync(join(repo, "added.ts"), "new file from the turn\n");
+      writeFileSync(join(repo, special), "added by turn\n");
+    }
     writeFileSync(join(repo, "keep.ts"), "MUTATED by the turn\n");
-    writeFileSync(join(repo, "added.ts"), "new file from the turn\n");
+    addTurnFiles();
     const postTurn = await snapshotTree(repo);
 
     // A later user edit outside the turn-owned patch (including staged index
@@ -77,13 +93,15 @@ describe("revertWorkingTreeTo", () => {
     // Happy path: turn-owned hunks still equal postTurn -> restore only them.
     const r1 = await revertWorkingTreeTo(repo, preTurn, postTurn);
     expect(r1.reverted).toBe(true);
-    expect(r1.removed).toContain("added.ts");
+    expect(r1.removed.sort()).toEqual(["added.ts", special]);
     expect(readFileSync(join(repo, "keep.ts"), "utf8")).toBe("original\n");
     expect(existsSync(join(repo, "added.ts"))).toBe(false);
+    expect(existsSync(join(repo, special))).toBe(false);
     expect(readFileSync(join(repo, "other.ts"), "utf8")).toBe("later user edit\n");
     expect(readFileSync(indexPath).equals(indexBefore)).toBe(true);
 
-    // Divergence fence: re-mutate then ask to revert against the STALE postTurn.
+    // Restore both postimages so only the later edit to keep.ts can block the reverse.
+    addTurnFiles();
     writeFileSync(join(repo, "keep.ts"), "edited again after the turn\n");
     const r2 = await revertWorkingTreeTo(repo, preTurn, postTurn);
     expect(r2.reverted).toBe(false);
@@ -93,6 +111,9 @@ describe("revertWorkingTreeTo", () => {
     expect(r2.reasonCode).toBe("postimage_diverged");
     // The refused revert touched nothing.
     expect(readFileSync(join(repo, "keep.ts"), "utf8")).toBe("edited again after the turn\n");
+    expect(readFileSync(join(repo, "added.ts"), "utf8")).toBe("new file from the turn\n");
+    expect(readFileSync(join(repo, special), "utf8")).toBe("added by turn\n");
+    expect(readFileSync(indexPath)).toEqual(indexBefore);
   });
 });
 
@@ -105,18 +126,30 @@ describe("transient in-place diff", () => {
 
     const patch = await diffWorkingTreeTransient(repo, base);
     expect(patch).toContain(secret);
-    const objects = execFileSync(
-      "git",
-      ["-C", repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"],
-      { encoding: "utf8" },
-    );
-    for (const line of objects.trim().split("\n")) {
-      const [sha, type] = line.split(" ");
-      if (type !== "blob" || !sha) continue;
-      expect(execFileSync("git", ["-C", repo, "cat-file", "blob", sha]).includes(secret)).toBe(
-        false,
+    function expectNoSecretInBlobs() {
+      const objects = execFileSync(
+        "git",
+        [
+          "-C",
+          repo,
+          "cat-file",
+          "--batch-all-objects",
+          "--batch-check=%(objectname) %(objecttype)",
+        ],
+        { encoding: "utf8" },
       );
+      let blobs = 0;
+      for (const line of objects.trim().split("\n")) {
+        const [sha, type] = line.split(" ");
+        if (type !== "blob" || !sha) continue;
+        blobs++;
+        expect(execFileSync("git", ["-C", repo, "cat-file", "blob", sha]).includes(secret)).toBe(
+          false,
+        );
+      }
+      expect(blobs).toBeGreaterThan(0);
     }
+    expectNoSecretInBlobs();
 
     const reverted = await revertWorkingTreePatch(repo, patch, { isolateObjectWrites: true });
     expect(reverted).toMatchObject({ reverted: true });
@@ -132,18 +165,7 @@ describe("transient in-place diff", () => {
     });
     expect(refused).toMatchObject({ reverted: false, reasonCode: "postimage_diverged" });
     expect(readFileSync(join(repo, "unsafe.txt"), "utf8")).toBe("later user bytes\n");
-    const objectsAfter = execFileSync(
-      "git",
-      ["-C", repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"],
-      { encoding: "utf8" },
-    );
-    for (const line of objectsAfter.trim().split("\n")) {
-      const [sha, type] = line.split(" ");
-      if (type !== "blob" || !sha) continue;
-      expect(execFileSync("git", ["-C", repo, "cat-file", "blob", sha]).includes(secret)).toBe(
-        false,
-      );
-    }
+    expectNoSecretInBlobs();
   });
 
   it("handles a macOS repository path containing the path-list separator", async () => {
@@ -167,29 +189,41 @@ async function initRepo(): Promise<string> {
   return repo;
 }
 
-describe("WorkspaceManager", () => {
-  it("does not bridge the macOS login keychain into generic scoped homes", async () => {
-    const repo = await initRepo();
-    const mgr = new WorkspaceManager(repo);
-    const env = await mgr.create({ taskId: "task-keychain", attemptId: "a01", baseRef: "HEAD" });
-    expect(existsSync(join(env.home_dir, "Library", "Keychains"))).toBe(false);
-    expect(env.home_dir).not.toBe(process.env.HOME);
-    expect(env.harness_config_dirs["cursor_config"]).toBe(join(env.home_dir, ".cursor"));
-    await mgr.dispose(env);
-  });
+async function pruneUnreachable(repo: string) {
+  expect((await git(repo, ["reflog", "expire", "--expire=now", "--all"])).code).toBe(0);
+  expect((await git(repo, ["gc", "--prune=now"])).code).toBe(0);
+}
 
+async function repoWithGuidance() {
+  const repo = reapMk(join(tmpdir(), "claudexor-ws-bridge-"));
+  await git(repo, ["init", "-b", "main"]);
+  writeFileSync(join(repo, "AGENTS.md"), "# project agents guidance\n");
+  await git(repo, ["add", "-A"]);
+  await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
+  return repo;
+}
+
+describe("WorkspaceManager", () => {
   it("creates an isolated worktree with scoped dirs and captures a diff", async () => {
     const repo = await initRepo();
     const mgr = new WorkspaceManager(repo);
     const env = await mgr.create({ taskId: "task-1", attemptId: "a01", baseRef: "HEAD" });
 
+    const base = join(projectRuntimeDir(repo), "workspaces", "task-1", "a01");
+    expect(env.home_dir).toBe(join(base, "home"));
+    expect(env.home_dir).not.toBe(process.env.HOME);
+    expect(
+      lstatSync(join(env.home_dir, "Library", "Keychains"), { throwIfNoEntry: false }),
+    ).toBeUndefined();
+    expect(env.harness_config_dirs["cursor_config"]).toBe(join(env.home_dir, ".cursor"));
+    expect(env.harness_config_dirs["codex_home"]).toBe(join(env.home_dir, ".codex"));
     expect(existsSync(env.worktree_path)).toBe(true);
     expect(existsSync(env.harness_config_dirs["codex_home"] as string)).toBe(true);
 
     const scoped = mgr.envFor(env);
     expect(scoped.HOME).toBe(env.home_dir);
-    expect(scoped.CODEX_HOME).toContain(".codex");
-    expect(scoped.CLAUDE_CONFIG_DIR).toContain(".claude");
+    expect(scoped.CODEX_HOME).toBe(join(env.home_dir, ".codex"));
+    expect(scoped.CLAUDE_CONFIG_DIR).toBe(join(env.home_dir, ".claude"));
 
     writeFileSync(join(env.worktree_path, "NEW.txt"), "hello world\n");
     // Simulate a harness writing secrets/state into its scoped HOME (e.g. codex auth.json).
@@ -212,11 +246,7 @@ describe("WorkspaceManager", () => {
 
   it("writes the CLAUDE.md bridge into the envelope worktree and keeps it out of the candidate patch (INV-113)", async () => {
     // A project that standardizes on AGENTS.md with no CLAUDE.md.
-    const repo = reapMk(join(tmpdir(), "claudexor-ws-bridge-"));
-    await git(repo, ["init", "-b", "main"]);
-    writeFileSync(join(repo, "AGENTS.md"), "# project agents guidance\n");
-    await git(repo, ["add", "-A"]);
-    await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
+    const repo = await repoWithGuidance();
 
     const mgr = new WorkspaceManager(repo);
     const env = await mgr.create({ taskId: "task-bridge", attemptId: "a01", baseRef: "HEAD" });
@@ -243,11 +273,7 @@ describe("WorkspaceManager", () => {
   });
 
   it("generates no CLAUDE.md bridge for a direct in-place run or a thread worktree (#691)", async () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-ws-bridge-direct-"));
-    await git(repo, ["init", "-b", "main"]);
-    writeFileSync(join(repo, "AGENTS.md"), "# project agents guidance\n");
-    await git(repo, ["add", "-A"]);
-    await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
+    const repo = await repoWithGuidance();
 
     const mgr = new WorkspaceManager(repo);
     const live = await mgr.create({ taskId: "task-bridge-live", attemptId: "a01", inPlace: true });
@@ -282,11 +308,7 @@ describe("WorkspaceManager", () => {
     // candidate that appends real instructions to the generated CLAUDE.md but
     // leaves the ownership marker in place must NOT be silently dropped from
     // patch.diff (a substring check on the marker lost that work).
-    const repo = reapMk(join(tmpdir(), "claudexor-ws-bridge-edit-"));
-    await git(repo, ["init", "-b", "main"]);
-    writeFileSync(join(repo, "AGENTS.md"), "# project agents guidance\n");
-    await git(repo, ["add", "-A"]);
-    await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
+    const repo = await repoWithGuidance();
 
     const mgr = new WorkspaceManager(repo);
     const env = await mgr.create({ taskId: "task-bridge-edit", attemptId: "a01", baseRef: "HEAD" });
@@ -305,35 +327,13 @@ describe("WorkspaceManager", () => {
     await mgr.dispose(env);
   });
 
-  it("A-3: an untouched generated bridge is still excluded (byte-identical only)", async () => {
-    // The other side of the byte-equality contract: a pristine generated bridge
-    // the candidate never touched stays out of patch.diff.
-    const repo = reapMk(join(tmpdir(), "claudexor-ws-bridge-pristine-"));
-    await git(repo, ["init", "-b", "main"]);
-    writeFileSync(join(repo, "AGENTS.md"), "# project agents guidance\n");
-    await git(repo, ["add", "-A"]);
-    await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
-
-    const mgr = new WorkspaceManager(repo);
-    const env = await mgr.create({ taskId: "task-bridge-keep", attemptId: "a01", baseRef: "HEAD" });
-    writeFileSync(join(env.worktree_path, "feature.ts"), "export const x = 1;\n");
-    const diff = await mgr.diff(env);
-    expect(diff).toContain("feature.ts");
-    expect(diff).not.toContain("CLAUDE.md");
-    await mgr.dispose(env);
-  });
-
   it("the created-this-run bridge fact survives a manager restart (persisted marker)", async () => {
     // gate-5 advisory: the fact was in-memory per-instance, so a daemon
     // restart mid-run lost it and diff() CAPTURED our own pristine bridge as
     // if candidate-authored. The envelope-id-bound bridge-created.json marker
     // keeps the exclusion across manager recreation; a pristine bridge stays
     // out of the patch even when a FRESH manager runs the diff.
-    const repo = reapMk(join(tmpdir(), "claudexor-ws-bridge-restart-"));
-    await git(repo, ["init", "-b", "main"]);
-    writeFileSync(join(repo, "AGENTS.md"), "# project agents guidance\n");
-    await git(repo, ["add", "-A"]);
-    await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
+    const repo = await repoWithGuidance();
 
     const runtimeRoot = reapMk(join(tmpdir(), "claudexor-ws-bridge-restart-rt-"));
     const creator = new WorkspaceManager(repo, { runtimeRoot });
@@ -341,6 +341,12 @@ describe("WorkspaceManager", () => {
       taskId: "task-bridge-restart",
       attemptId: "a01",
       baseRef: "HEAD",
+    });
+    expect(readFileSync(join(env.worktree_path, "CLAUDE.md"), "utf8")).toBe(CLAUDE_BRIDGE_CONTENT);
+    const marker = join(dirname(env.worktree_path), "bridge-created.json");
+    expect(JSON.parse(readFileSync(marker, "utf8"))).toMatchObject({
+      envelope_id: env.id,
+      generation: "envelope-v1",
     });
     writeFileSync(join(env.worktree_path, "feature.ts"), "export const x = 1;\n");
     // A DIFFERENT manager instance (same runtime root) runs the diff — the
@@ -356,11 +362,7 @@ describe("WorkspaceManager", () => {
     // The created-this-run fact names WHICH bytes Claudexor wrote. A candidate
     // that turns the current generated bridge into the exact legacy bytes made
     // a real edit; neither the creating manager nor a restarted one may drop it.
-    const repo = reapMk(join(tmpdir(), "claudexor-ws-bridge-generation-"));
-    await git(repo, ["init", "-b", "main"]);
-    writeFileSync(join(repo, "AGENTS.md"), "# project agents guidance\n");
-    await git(repo, ["add", "-A"]);
-    await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
+    const repo = await repoWithGuidance();
 
     const runtimeRoot = reapMk(join(tmpdir(), "claudexor-ws-bridge-generation-rt-"));
     const creator = new WorkspaceManager(repo, { runtimeRoot });
@@ -386,11 +388,7 @@ describe("WorkspaceManager", () => {
     // emit only the legacy bytes. A restarted manager keeps that pristine
     // bridge out of the patch, and captures a candidate rewrite to the
     // current generation's bytes.
-    const repo = reapMk(join(tmpdir(), "claudexor-ws-bridge-legacy-marker-"));
-    await git(repo, ["init", "-b", "main"]);
-    writeFileSync(join(repo, "AGENTS.md"), "# project agents guidance\n");
-    await git(repo, ["add", "-A"]);
-    await git(repo, ["-c", "user.email=t@t.dev", "-c", "user.name=Test", "commit", "-m", "init"]);
+    const repo = await repoWithGuidance();
 
     const runtimeRoot = reapMk(join(tmpdir(), "claudexor-ws-bridge-legacy-marker-rt-"));
     const creator = new WorkspaceManager(repo, { runtimeRoot });
@@ -459,7 +457,7 @@ describe("WorkspaceManager", () => {
     // notarized runtime; its dir must win over an ad-hoc Homebrew Node.
     // Canonicalize: the prepend now anchors the REAL dir (realpath), and on
     // macOS tmpdir is /var -> /private/var.
-    const runnerDir = realpathSync(mkdtempSync(join(tmpdir(), "lane-runner-")));
+    const runnerDir = realpathSync(reapMk(join(tmpdir(), "lane-runner-")));
     const fakeNode = join(runnerDir, "node");
     writeFileSync(fakeNode, "#!/bin/sh\nexit 0\n");
     chmodSync(fakeNode, 0o755);
@@ -475,20 +473,25 @@ describe("WorkspaceManager", () => {
       ["durable thread lane", laneHome.env],
     ];
 
-    for (const mode of ["mirror_native", "clean"] as const) {
-      for (const [label, laneEnv] of laneEnvs) {
-        // The spawn layer merges the lane's scoped env ON TOP of composeBaseEnv;
-        // no lane env sets PATH, so the prepend must survive for every lane.
-        const spawnEnv = { ...composeBaseEnv(mode, hostileParent, fakeNode, "darwin"), ...laneEnv };
-        const first = (spawnEnv.PATH ?? "").split(delimiter)[0];
-        expect(first, `${mode} / ${label}`).toBe(dirname(fakeNode));
-        expect(spawnEnv.HOME).toBe(laneEnv.HOME);
+    const original = process.execPath;
+    try {
+      process.execPath = fakeNode;
+      vi.stubEnv("PATH", hostileParent.PATH).stubEnv("HOME", hostileParent.HOME);
+      for (const mode of ["mirror_native", "clean"] as const) {
+        expect(
+          composeBaseEnv(mode, hostileParent, fakeNode, "darwin").PATH?.split(delimiter)[0],
+        ).toBe(runnerDir);
+        for (const [label, laneEnv] of laneEnvs) {
+          const spawnEnv = composeSpawnEnv(mode, laneEnv);
+          expect(spawnEnv.PATH?.split(delimiter)[0], `${mode} / ${label}`).toBe(runnerDir);
+          expect(spawnEnv.HOME).toBe(laneEnv.HOME);
+        }
       }
+    } finally {
+      process.execPath = original;
+      vi.unstubAllEnvs();
+      await Promise.all([mgr.dispose(envelope), readOnly.dispose()]);
     }
-
-    await mgr.dispose(envelope);
-    await readOnly.dispose();
-    rmSync(runnerDir, { recursive: true, force: true });
   });
 
   it("excludes the run-owned artifact child from the candidate diff but keeps real code (F4)", async () => {
@@ -660,6 +663,15 @@ describe("WorkspaceManager", () => {
 
     const env = await mgr.create({ taskId: "t3", attemptId: "a01", dirtyPolicy: "snapshot" });
     expect(existsSync(env.worktree_path)).toBe(true);
+    expect(readFileSync(join(env.worktree_path, "README.md"), "utf8")).toBe(
+      "# changed (uncommitted)\n",
+    );
+    expect(await revParse(env.worktree_path, "HEAD")).toBe(env.base_sha);
+    expect(
+      execFileSync("git", ["-C", env.worktree_path, "show", "HEAD:README.md"], {
+        encoding: "utf8",
+      }),
+    ).toBe("# changed (uncommitted)\n");
     await mgr.dispose(env);
   });
 
@@ -761,18 +773,18 @@ describe("WorkspaceManager", () => {
     writeFileSync(join(dir, "README.md"), "plain folder\n");
     const mgr = new WorkspaceManager(dir);
     const env = await mgr.create({ taskId: "t-bin", attemptId: "a01", inPlace: true });
-    writeFileSync(
-      join(dir, "LEAK.bin"),
-      Buffer.concat([Buffer.from([0]), Buffer.from(`sk-${"z".repeat(24)}`)]),
-    );
+    const bytes = Buffer.concat([Buffer.from([0]), Buffer.from(["sk", "z".repeat(24)].join("-"))]);
+    const file = join(dir, "LEAK.bin");
+    writeFileSync(file, bytes);
 
     const captured = await mgr.captureDiff(env);
 
     expect(captured.diff).toContain("Binary files");
     expect(captured.captureIncomplete).toBe(false);
     // V4C: capture classifies, it never removes — the bytes stay in the folder.
-    expect(existsSync(join(dir, "LEAK.bin"))).toBe(true);
+    expect(readFileSync(file)).toEqual(bytes);
     await mgr.dispose(env);
+    expect(readFileSync(file)).toEqual(bytes);
   });
 
   it("keeps a token beyond the 200k projection out of the bounded non-git copy", async () => {
@@ -827,8 +839,10 @@ describe("WorkspaceManager", () => {
     const env = await mgr.create({ taskId: "t-git-bin", attemptId: "a01", inPlace: true });
     // Postimage carries the token; the preimage-only case is scrubbed here.
     writeFileSync(join(repo, "new-leak.bin"), withToken);
-    writeFileSync(join(repo, "old-leak.bin"), Buffer.from([0, 9, 9, 9]));
-    writeFileSync(join(repo, "plain.bin"), Buffer.from([0, 7, 7, 7]));
+    const oldAfter = Buffer.from([0, 9, 9, 9]);
+    const plain = Buffer.from([0, 7, 7, 7]);
+    writeFileSync(join(repo, "old-leak.bin"), oldAfter);
+    writeFileSync(join(repo, "plain.bin"), plain);
 
     const captured = await mgr.captureDiff(env);
 
@@ -836,6 +850,20 @@ describe("WorkspaceManager", () => {
     // The exact patch still carries every binary payload (it is what gets applied).
     expect(captured.diff.match(/^GIT binary patch$/gm)?.length).toBe(3);
     expect(readFileSync(join(repo, "new-leak.bin")).equals(withToken)).toBe(true);
+    // A clone already holds the old blob. Git can reuse it even when the
+    // binary patch's reverse literal is wrong, so start with the file alone.
+    const target = reapMk(join(tmpdir(), "claudexor-binary-target-"));
+    execFileSync("git", ["init", "-q", target]);
+    writeFileSync(join(target, "old-leak.bin"), withToken);
+    expect((await git(target, ["apply", "--check", "-"], captured.diff)).code).toBe(0);
+    expect((await git(target, ["apply", "-"], captured.diff)).code).toBe(0);
+    expect(readFileSync(join(target, "old-leak.bin"))).toEqual(oldAfter);
+    expect(readFileSync(join(target, "new-leak.bin"))).toEqual(withToken);
+    expect(readFileSync(join(target, "plain.bin"))).toEqual(plain);
+    expect((await git(target, ["apply", "--reverse", "-"], captured.diff)).code).toBe(0);
+    expect(readFileSync(join(target, "old-leak.bin"))).toEqual(withToken);
+    expect(existsSync(join(target, "new-leak.bin"))).toBe(false);
+    expect(existsSync(join(target, "plain.bin"))).toBe(false);
     await mgr.dispose(env);
   });
 
@@ -971,13 +999,15 @@ describe("WorkspaceManager", () => {
     const target = await snapshotTree(repo);
 
     expect(await advanceThreadWorktree(repo, "th-gc", wt.path, target)).toBe(target);
-    expect((await git(wt.path, ["status", "--porcelain"])).stdout).toBe("");
+    expect(await git(wt.path, ["status", "--porcelain"])).toMatchObject({ code: 0, stdout: "" });
     expect(await revParse(repo, "claudexor/thread-th-gc")).toBe(target);
 
-    await git(repo, ["worktree", "remove", "--force", wt.path]);
-    await git(repo, ["reflog", "expire", "--expire=now", "--all"]);
-    await git(repo, ["gc", "--prune=now"]);
+    expect((await git(repo, ["worktree", "remove", "--force", wt.path])).code).toBe(0);
+    await pruneUnreachable(repo);
+    expect(existsSync(wt.path)).toBe(false);
+    expect(holdsObject(repo, target)).toBe(true);
     const restored = await ensureThreadWorktree(repo, "th-gc");
+    expect(restored.created).toBe(true);
     expect(restored.baseSha).toBe(target);
     expect(readFileSync(join(restored.path, "delivered.txt"), "utf8")).toBe("delivered\n");
   });
@@ -1006,18 +1036,19 @@ describe("WorkspaceManager", () => {
     const post = await snapshotTree(repo);
     const anchorId = await createRevertAnchor(repo, pre, post);
 
-    await git(repo, ["reflog", "expire", "--expire=now", "--all"]);
-    await git(repo, ["gc", "--prune=now"]);
+    await pruneUnreachable(repo);
     // #535: the anchor is the turn's actual object pair, kept in the project
     // store; revert imports what the user's gc removed, then runs on that pair.
     const pair = readRevertPair(repo, anchorId);
     expect(pair).not.toBeNull();
+    expect(holdsObject(repo, pair!.post_tree)).toBe(false);
     const imported = await importIntoRepository({
       projectRoot: repo,
       repo,
       roots: [pair!.pre_tree, pair!.post_tree],
     });
     expect(imported.missing).toEqual([]);
+    expect(holdsObject(repo, pair!.post_tree)).toBe(true);
     const reverted = await revertDeliveryPair({
       worktree: repo,
       pair: pair!,
@@ -1036,10 +1067,8 @@ describe("WorkspaceManager", () => {
     await purgeThreadWorktree(repo, "th-purge");
 
     expect(existsSync(wt.path)).toBe(false);
-    expect((await git(repo, ["rev-parse", "--verify", "claudexor/thread-th-purge"])).code).not.toBe(
-      0,
-    );
-    expect(existsSync(join(repo, "README.md"))).toBe(true);
+    expect(await branchExists(repo, "claudexor/thread-th-purge")).toBe(false);
+    expect(readFileSync(join(repo, "README.md"), "utf8")).toBe("# test\n");
   });
 
   it("snapshotTree + applyPatch work INSIDE a linked worktree (.git is a file there)", async () => {
@@ -1086,8 +1115,8 @@ describe("WorkspaceManager", () => {
     // routinely). Diffing vs HEAD would now be empty (work is committed, no index delta);
     // diffing vs base_sha must still surface it, or the candidate's output is silently lost.
     writeFileSync(join(env.worktree_path, "feature.ts"), "export const x = 1;\n");
-    await git(env.worktree_path, ["add", "-A"]);
-    await git(env.worktree_path, [
+    expect((await git(env.worktree_path, ["add", "-A"])).code).toBe(0);
+    const committed = await git(env.worktree_path, [
       "-c",
       "user.email=h@h.dev",
       "-c",
@@ -1096,6 +1125,12 @@ describe("WorkspaceManager", () => {
       "-m",
       "harness work",
     ]);
+    expect(committed.code, committed.stderr).toBe(0);
+    expect(await revParse(env.worktree_path, "HEAD")).not.toBe(env.base_sha);
+    expect(await git(env.worktree_path, ["status", "--porcelain"])).toMatchObject({
+      code: 0,
+      stdout: "",
+    });
     const diff = await mgr.diff(env);
     expect(diff).toContain("feature.ts");
     expect(diff).toContain("export const x = 1;");
@@ -1108,11 +1143,11 @@ describe("WorkspaceManager", () => {
     const env1 = await mgr.create({ taskId: "task-gc", attemptId: "a01", baseRef: "HEAD" });
     const branch = env1.branch_name;
     if (!branch) throw new Error("Git envelope must carry its real branch");
-    expect((await git(env1.worktree_path, ["rev-parse", "--verify", branch])).code).toBe(0);
-    expect((await git(repo, ["rev-parse", "--verify", branch])).code).not.toBe(0);
+    expect(await branchExists(env1.worktree_path, branch)).toBe(true);
+    expect(await branchExists(repo, branch)).toBe(false);
     await mgr.dispose(env1);
     // No branch was ever published into the source repository...
-    expect((await git(repo, ["rev-parse", "--verify", branch])).code).not.toBe(0);
+    expect(await branchExists(repo, branch)).toBe(false);
     // ...the empty per-task dir was pruned...
     expect(existsSync(join(projectRuntimeDir(repo), "workspaces", "task-gc"))).toBe(false);
     // ...and a re-attempt with the SAME ids succeeds (previously collided on worktree add -b).
@@ -1148,6 +1183,8 @@ describe("ensureGitRepository", () => {
     expect(result.gitignoreSeeded).toBe(false);
     expect(result.headSha).toMatch(/^[0-9a-f]{40}$/);
     expect(await isGitRepo(dir)).toBe(true);
+    expect(result.headSha).toBe(await revParse(dir, "HEAD"));
+    expect(await git(dir, ["show", "HEAD:data.txt"])).toMatchObject({ code: 0, stdout: "hello\n" });
     expect(existsSync(join(dir, ".gitignore"))).toBe(false);
     const tracked = await git(dir, ["ls-files"]);
     expect(tracked.stdout).toContain("data.txt");
@@ -1158,12 +1195,15 @@ describe("ensureGitRepository", () => {
 
   it("creates a baseline commit for a repo with an unborn HEAD", async () => {
     const dir = reapMk(join(tmpdir(), "claudexor-ensure-"));
-    await git(dir, ["init", "-b", "main"]);
+    expect((await git(dir, ["init", "-b", "main"])).code).toBe(0);
     writeFileSync(join(dir, "x.txt"), "x\n");
     const result = await ensureGitRepository(dir);
     expect(result.initialized).toBe(false);
     expect(result.baselineCommitted).toBe(true);
     expect((await git(dir, ["rev-parse", "--verify", "HEAD"])).code).toBe(0);
+    expect(result.gitignoreSeeded).toBe(false);
+    expect(result.headSha).toBe(await revParse(dir, "HEAD"));
+    expect(await git(dir, ["show", "HEAD:x.txt"])).toMatchObject({ code: 0, stdout: "x\n" });
   });
 
   it("is a no-op for a healthy repo and never rewrites an existing .gitignore entry", async () => {
@@ -1200,28 +1240,49 @@ describe("ensureGitRepository", () => {
 });
 
 describe("disposeOrphan (crash GC)", () => {
-  it("removes an orphaned envelope's worktree, branch, and scoped base by ids alone", async () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-orphan-"));
-    execFileSync("git", ["init", "-q"], { cwd: repo });
-    writeFileSync(join(repo, "a.txt"), "x\n");
-    execFileSync("git", ["add", "-A"], { cwd: repo });
-    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], {
-      cwd: repo,
-    });
-    const wsm = new WorkspaceManager(repo);
-    const env = await wsm.create({ taskId: "task-orph", attemptId: "a01" });
-    // Simulate the crash: the envelope is on disk with no live owner.
-    expect(existsSync(env.worktree_path)).toBe(true);
-    const wsm2 = new WorkspaceManager(repo);
-    await wsm2.disposeOrphan("task-orph", "a01");
-    expect(existsSync(join(projectRuntimeDir(repo), "workspaces", "task-orph"))).toBe(false);
-    const branches = execFileSync("git", ["branch", "--list", "claudexor/*"], {
-      cwd: repo,
-      encoding: "utf8",
-    });
-    expect(branches.trim()).toBe("");
-    rmSync(repo, { recursive: true, force: true });
-  });
+  it.each(["private", "legacy", "private with same-name source branch"])(
+    "cleans up an orphan by ids alone: %s",
+    async (kind) => {
+      const repo = reapMk(join(tmpdir(), "claudexor-orphan-"));
+      execFileSync("git", ["init", "-q"], { cwd: repo });
+      writeFileSync(join(repo, "a.txt"), "x\n");
+      execFileSync("git", ["add", "-A"], { cwd: repo });
+      execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], {
+        cwd: repo,
+      });
+
+      const taskId = "task-orph";
+      const branch = "claudexor/task-orph/a01";
+      const base = join(projectRuntimeDir(repo), "workspaces", taskId, "a01");
+      const tree = join(base, "tree");
+      const marker = join(base, "private-clone-v1");
+      const collision = kind === "private with same-name source branch";
+      if (kind === "legacy") {
+        mkdirSync(base, { recursive: true });
+        expect((await git(repo, ["worktree", "add", "-b", branch, tree, "HEAD"])).code).toBe(0);
+        expect(await registrations(repo)).toContain(realpathSync(tree));
+        expect(existsSync(marker)).toBe(false);
+      } else {
+        const env = await new WorkspaceManager(repo).create({ taskId, attemptId: "a01" });
+        expect(env.worktree_path).toBe(tree);
+        expect(existsSync(marker)).toBe(true);
+        expect(await branchExists(repo, branch)).toBe(false);
+        if (collision) expect((await git(repo, ["branch", branch, "HEAD"])).code).toBe(0);
+      }
+      expect(await branchExists(tree, branch)).toBe(true);
+      const userHead = await revParse(repo, "HEAD");
+      const path = realpathSync(tree);
+      await new WorkspaceManager(repo).disposeOrphan(taskId, "a01");
+      expect(existsSync(dirname(base))).toBe(false);
+      expect(await registrations(repo)).not.toContain(path);
+      const branches = execFileSync(
+        "git",
+        ["-C", repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/claudexor"],
+        { encoding: "utf8" },
+      );
+      expect(branches.trim()).toBe(collision ? `refs/heads/${branch} ${userHead}` : "");
+    },
+  );
 
   it("recovers an in-place envelope identity and removes its run-created artifact root", async () => {
     const repo = await initRepo();
@@ -1240,7 +1301,10 @@ describe("disposeOrphan (crash GC)", () => {
     expect(existsSync(artifactRoot)).toBe(false);
   });
 
-  it("preserves recovery evidence when an artifact marker has no valid envelope identity", async () => {
+  it.each([
+    ["invalid", /artifact ownership exists without valid recovery identity/],
+    ["mismatched", /artifact ownership does not match recovery identity/],
+  ] as const)("preserves recovery evidence for %s owner identity", async (kind, message) => {
     const repo = await initRepo();
     const runtimeRoot = reapMk(join(tmpdir(), "claudexor-orphan-invalid-owner-"));
     const wsm = new WorkspaceManager(repo, { runtimeRoot });
@@ -1252,43 +1316,20 @@ describe("disposeOrphan (crash GC)", () => {
     const owned = wsm.ensureArtifactDirectory(env);
     writeFileSync(join(owned, "shot.png"), Buffer.from([0x89, 0x50]));
     const base = join(runtimeRoot, "workspaces", "task-orph-invalid", "a01");
-    writeFileSync(
-      join(base, "owner.json"),
-      `${JSON.stringify({ pid: 999_999_990, created_at: new Date().toISOString() })}\n`,
-    );
-
+    const ownerPath = join(base, "owner.json");
+    const owner = JSON.parse(readFileSync(ownerPath, "utf8"));
+    const replacement =
+      kind === "invalid"
+        ? { pid: 999_999_990, created_at: new Date().toISOString() }
+        : { ...owner, envelope_id: "env-other" };
+    writeFileSync(ownerPath, `${JSON.stringify(replacement)}\n`);
     await expect(
       new WorkspaceManager(repo, { runtimeRoot }).disposeOrphan("task-orph-invalid", "a01"),
-    ).rejects.toThrow(/artifact ownership exists without valid recovery identity/);
+    ).rejects.toThrow(message);
     expect(existsSync(base)).toBe(true);
     expect(existsSync(join(base, "artifact-created.json"))).toBe(true);
     expect(existsSync(owned)).toBe(true);
-
-    await wsm.dispose(env);
-  });
-
-  it("preserves recovery evidence when owner and artifact envelope identities disagree", async () => {
-    const repo = await initRepo();
-    const runtimeRoot = reapMk(join(tmpdir(), "claudexor-orphan-mismatched-owner-"));
-    const wsm = new WorkspaceManager(repo, { runtimeRoot });
-    const env = await wsm.create({
-      taskId: "task-orph-mismatch",
-      attemptId: "a01",
-      inPlace: true,
-    });
-    const owned = wsm.ensureArtifactDirectory(env);
-    writeFileSync(join(owned, "shot.png"), Buffer.from([0x89, 0x50]));
-    const base = join(runtimeRoot, "workspaces", "task-orph-mismatch", "a01");
-    const ownerPath = join(base, "owner.json");
-    const owner = JSON.parse(readFileSync(ownerPath, "utf8")) as Record<string, unknown>;
-    writeFileSync(ownerPath, `${JSON.stringify({ ...owner, envelope_id: "env-other" })}\n`);
-
-    await expect(
-      new WorkspaceManager(repo, { runtimeRoot }).disposeOrphan("task-orph-mismatch", "a01"),
-    ).rejects.toThrow(/artifact ownership does not match recovery identity/);
-    expect(existsSync(base)).toBe(true);
-    expect(existsSync(join(base, "artifact-created.json"))).toBe(true);
-    expect(existsSync(owned)).toBe(true);
+    expect(readFileSync(join(owned, "shot.png"))).toEqual(Buffer.from([0x89, 0x50]));
 
     await wsm.dispose(env);
   });
@@ -1306,13 +1347,13 @@ describe("diff fidelity", () => {
     const wsm = new WorkspaceManager(repo);
     const env = await wsm.create({ taskId: "task-crlf", attemptId: "a01" });
     // Harness edit inside the worktree keeps CRLF endings.
-    writeFileSync(join(env.worktree_path, "win.txt"), "line one\r\nCHANGED two\r\nline three\r\n");
+    const expected = "line one\r\nCHANGED two\r\nline three\r\n";
+    writeFileSync(join(env.worktree_path, "win.txt"), expected);
     const diff = await wsm.diff(env);
     expect(diff).toContain("\r"); // CR bytes SURVIVE capture (readline used to strip them)
     // The patch must apply cleanly onto the base tree.
-    const clone = reapMk(join(tmpdir(), "claudexor-crlf-clone-"));
-    execFileSync("git", ["clone", "-q", repo, clone]);
-    execFileSync("git", ["apply", "--check", "-"], { cwd: clone, input: diff });
+    const clone = applyToFreshClone(repo, diff);
+    expect(readFileSync(join(clone, "win.txt"), "utf8")).toBe(expected);
     await wsm.dispose(env);
     rmSync(repo, { recursive: true, force: true });
     rmSync(clone, { recursive: true, force: true });
@@ -1328,51 +1369,33 @@ describe("diff fidelity", () => {
     });
     const wsm = new WorkspaceManager(repo);
     const env = await wsm.create({ taskId: "task-bin", attemptId: "a01" });
-    writeFileSync(
-      join(env.worktree_path, "img.bin"),
-      Buffer.from([0, 1, 2, 3, 255, 254, 0, 10, 13, 7]),
-    );
+    const expected = Buffer.from([0, 1, 2, 3, 255, 254, 0, 10, 13, 7]);
+    writeFileSync(join(env.worktree_path, "img.bin"), expected);
     const diff = await wsm.diff(env);
     expect(diff).toContain("GIT binary patch");
     expect(diff).not.toContain("img.bin differ");
-    const clone = reapMk(join(tmpdir(), "claudexor-bin-clone-"));
-    execFileSync("git", ["clone", "-q", repo, clone]);
-    execFileSync("git", ["apply", "--check", "-"], { cwd: clone, input: diff });
+    const clone = applyToFreshClone(repo, diff);
+    expect(readFileSync(join(clone, "img.bin"))).toEqual(expected);
     await wsm.dispose(env);
     rmSync(repo, { recursive: true, force: true });
     rmSync(clone, { recursive: true, force: true });
   });
 });
 
-describe("revert with quoted/special filenames", () => {
-  it("removes a turn-added non-ASCII file and reports it (git C-quotes it on the newline format)", async () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-revert-q-"));
-    execFileSync("git", ["init", "-q"], { cwd: repo });
-    writeFileSync(join(repo, "base.txt"), "base\n");
-    execFileSync("git", ["add", "-A"], { cwd: repo });
-    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], {
-      cwd: repo,
-    });
-    const pre = await snapshotTree(repo);
-    // The turn adds a file whose name git quotes under core.quotePath=true.
-    const special = "naïve file with space.txt";
-    writeFileSync(join(repo, special), "added by turn\n");
-    const post = await snapshotTree(repo);
-    const res = await revertWorkingTreeTo(repo, pre, post);
-    expect(res.reverted).toBe(true);
-    expect(res.removed).toContain(special);
-    expect(existsSync(join(repo, special))).toBe(false);
-    rmSync(repo, { recursive: true, force: true });
-  });
-});
+function versionedConfig() {
+  const repo = reapMk(join(tmpdir(), "cx-snap-art-"));
+  const g = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+  g(["init", "-q"]);
+  mkdirSync(join(repo, ".claudexor"), { recursive: true });
+  writeFileSync(join(repo, ".claudexor", "config.yaml"), "tests: []\n");
+  writeFileSync(join(repo, "src.txt"), "hello\n");
+  g(["add", "-A"]);
+  g(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+  return { repo, g };
+}
 
 describe("repo .claudexor is entirely USER STATE", () => {
   it("counts both tracked config and untracked similarly-named files as user changes", async () => {
-    const { mkdirSync, writeFileSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { execFileSync } = await import("node:child_process");
-    const { statusPorcelainMeaningful } = await import("./artifact-paths.js");
     const repo = reapMk(join(tmpdir(), "cx-tracked-art-"));
     const g = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
     g(["init", "-q"]);
@@ -1387,67 +1410,37 @@ describe("repo .claudexor is entirely USER STATE", () => {
     writeFileSync(join(repo, ".claudexor", "runs", "run-x", "events.jsonl"), "{}\n");
     // Dirty check must not hide either path based on its name.
     const dirty = await statusPorcelainMeaningful(repo);
-    expect(dirty.some((l) => l.includes(".claudexor/config.yaml"))).toBe(true);
-    expect(dirty.some((l) => l.includes("runs"))).toBe(true);
+    expect(dirty).toContain(" M .claudexor/config.yaml");
+    expect(dirty).toContain("?? .claudexor/runs/run-x/events.jsonl");
   });
 });
 
 describe("snapshot keeps every repo .claudexor change", () => {
   it("captures tracked config edits and untracked similarly-named files", async () => {
-    const { mkdirSync, writeFileSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { execFileSync } = await import("node:child_process");
-    const { snapshotTree } = await import("./git.js");
-    const repo = reapMk(join(tmpdir(), "cx-snap-art-"));
-    const g = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
-    g(["init", "-q"]);
-    mkdirSync(join(repo, ".claudexor"), { recursive: true });
-    writeFileSync(join(repo, ".claudexor", "config.yaml"), "tests: []\n");
-    writeFileSync(join(repo, "src.txt"), "hello\n");
-    g(["add", "-A"]);
-    g(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    // An independent checkout: no earlier status read can refresh its index.
+    const { repo, g } = versionedConfig();
     // The turn edits tracked config and adds another user-owned project file.
     writeFileSync(join(repo, ".claudexor", "config.yaml"), 'tests: ["node --test"]\n');
     mkdirSync(join(repo, ".claudexor", "runs", "run-y"), { recursive: true });
     writeFileSync(join(repo, ".claudexor", "runs", "run-y", "events.jsonl"), "{}\n");
     const sha = await snapshotTree(repo);
-    const files = execFileSync("git", ["-C", repo, "ls-tree", "-r", "--name-only", sha], {
-      encoding: "utf8",
-    });
+    const files = g(["ls-tree", "-r", "--name-only", sha]);
     expect(files).toContain(".claudexor/config.yaml");
     expect(files).toContain(".claudexor/runs/run-y/events.jsonl");
-    const content = execFileSync("git", ["-C", repo, "show", `${sha}:.claudexor/config.yaml`], {
-      encoding: "utf8",
-    });
+    const content = g(["show", `${sha}:.claudexor/config.yaml`]);
     expect(content).toContain("node --test"); // the EDIT, not the base version
   });
 });
 
 describe("pre-STAGED deletion of a versioned artifact-dir file (R33 cycle-3)", () => {
   it("a user-staged `git rm .claudexor/config.yaml` counts as dirty and the snapshot carries the deletion", async () => {
-    const { mkdirSync, writeFileSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { execFileSync } = await import("node:child_process");
-    const { snapshotTree } = await import("./git.js");
-    const { statusPorcelainMeaningful } = await import("./artifact-paths.js");
-    const repo = reapMk(join(tmpdir(), "cx-staged-del-"));
-    const g = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
-    g(["init", "-q"]);
-    mkdirSync(join(repo, ".claudexor"), { recursive: true });
-    writeFileSync(join(repo, ".claudexor", "config.yaml"), "tests: []\n");
-    writeFileSync(join(repo, "src.txt"), "hello\n");
-    g(["add", "-A"]);
-    g(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    const { repo, g } = versionedConfig();
     // The USER stages the deletion before any run (index entry gone).
     g(["rm", "-q", ".claudexor/config.yaml"]);
     const dirty = await statusPorcelainMeaningful(repo);
-    expect(dirty.some((l) => l.includes(".claudexor/config.yaml"))).toBe(true);
+    expect(dirty).toContain("D  .claudexor/config.yaml");
     const sha = await snapshotTree(repo);
-    const files = execFileSync("git", ["-C", repo, "ls-tree", "-r", "--name-only", sha], {
-      encoding: "utf8",
-    });
+    const files = g(["ls-tree", "-r", "--name-only", sha]);
     // The snapshot tree reflects the DELETION (file absent), not HEAD's copy.
     expect(files).not.toContain(".claudexor/config.yaml");
     expect(files).toContain("src.txt");

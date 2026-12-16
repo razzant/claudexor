@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   mkdtemp,
   mkdir,
   readFile,
   readdir,
+  readlink,
   rm,
   stat,
   symlink,
@@ -39,6 +41,17 @@ async function fixture() {
   };
 }
 
+async function saved(
+  run: string,
+  capture: Awaited<ReturnType<WorkspaceManager["captureFiles"]>>,
+  path: string,
+) {
+  const after = capture.manifest.entries.find((entry) => entry.path === path)?.after;
+  if (after?.kind !== "file" || !after.artifactPath)
+    throw new Error(`missing stored data for ${path}`);
+  return readFile(join(run, after.artifactPath), "utf8");
+}
+
 describe("ordinary directory workspaces", () => {
   it("runs directly without a full baseline copy and retains observed large binary bytes after disposal", async () => {
     const f = await fixture();
@@ -57,8 +70,17 @@ describe("ordinary directory workspaces", () => {
     const base = join(f.runtime, "workspaces/t/a");
     expect(await readdir(base)).not.toContain("baseline");
     const output = await open(join(f.source, "large.bin"), "w");
-    await output.truncate(34 * 1024 * 1024);
-    await output.close();
+    try {
+      await output.truncate(34 * 1024 * 1024);
+      await output.write(Buffer.from([0xff]), 0, 1, 34 * 1024 * 1024 - 1);
+    } finally {
+      await output.close();
+    }
+    const digest = async (path: string) =>
+      createHash("sha256")
+        .update(await readFile(path))
+        .digest("hex");
+    const expected = await digest(join(f.source, "large.bin"));
     const captured = await f.manager.captureFiles(env, f.run, { observedPaths: ["large.bin"] });
     expect(captured.changedPaths).toEqual(["large.bin"]);
     expect(captured.manifest.entries[0]?.before).toBe("unknown");
@@ -72,6 +94,7 @@ describe("ordinary directory workspaces", () => {
     expect(
       await readWorkspaceFilesManifest(f.run, captured.manifestPath, captured.manifestSha256),
     ).toEqual(captured.manifest);
+    expect(await digest(join(f.run, bytes.artifactPath!))).toBe(expected);
     expect((await stat(join(f.source, "large.bin"))).size).toBe(34 * 1024 * 1024);
     expect(await readdir(f.source)).not.toContain(".git");
     expect(await applyWorkspaceFiles(f.source, captured.manifest, f.run)).toMatchObject({
@@ -91,10 +114,17 @@ describe("ordinary directory workspaces", () => {
       scopePaths: ["src/a.txt", "src"],
     });
     expect(await readdir(env.worktree_path)).toEqual(["src"]);
+    expect(await readFile(join(env.worktree_path, "src/a.txt"), "utf8")).toBe("before\r\n");
+    expect(await readlink(join(env.worktree_path, "src/link"))).toBe("a.txt");
+    expect(await readdir(join(env.worktree_path, "src/empty"))).toEqual([]);
     await writeFile(join(env.worktree_path, "src/a.txt"), "after\r\n");
     await writeFile(join(env.worktree_path, "new.bin"), Buffer.from([0, 255, 13, 10]));
     const captured = await f.manager.captureFiles(env, f.run);
     expect(captured.manifest.entries.map((entry) => entry.path)).toContain("src/empty");
+    expect(captured.manifest.entries.find((e) => e.path === "src/link")).toMatchObject({
+      before: { kind: "symlink", target: "a.txt" },
+      after: { kind: "symlink", target: "a.txt" },
+    });
     expect(captured.changedPaths).toEqual(["new.bin", "src/a.txt"]);
     expect(await readFile(join(f.source, "src/a.txt"), "utf8")).toBe("before\r\n");
     await f.manager.dispose(env);
@@ -128,17 +158,29 @@ describe("ordinary directory workspaces", () => {
     expect(await applyWorkspaceFiles(f.source, captured.manifest, f.run)).toMatchObject({
       applied: false,
       treeMutated: false,
+      appliedPaths: [],
+      detail: "Target preimage changed: src/a.txt",
     });
     expect(await readFile(join(f.source, "src/a.txt"), "utf8")).toBe("concurrent");
     expect(await readdir(f.source)).not.toContain("new.txt");
     await writeFile(join(f.source, "src/a.txt"), "before\r\n");
-    const item = captured.manifest.entries.find((entry) => entry.path === "new.txt")!.after;
-    if (item?.kind !== "file") throw new Error("expected bytes");
-    await writeFile(join(f.run, item.artifactPath!), "corrupt");
-    expect(await applyWorkspaceFiles(f.source, captured.manifest, f.run)).toMatchObject({
-      applied: false,
-      treeMutated: false,
-    });
+    // A corrupt later artifact must also stop the first valid entry from landing.
+    for (const path of ["new.txt", "src/a.txt"]) {
+      const item = captured.manifest.entries.find((e) => e.path === path)!.after;
+      if (item?.kind !== "file") throw new Error("expected bytes");
+      const file = join(f.run, item.artifactPath!);
+      const original = await readFile(file);
+      await writeFile(file, "corrupt");
+      expect(await applyWorkspaceFiles(f.source, captured.manifest, f.run)).toMatchObject({
+        applied: false,
+        treeMutated: false,
+        appliedPaths: [],
+        detail: `Artifact bytes do not match the manifest: ${path}`,
+      });
+      expect(await readdir(f.source)).not.toContain("new.txt");
+      expect(await readFile(join(f.source, "src/a.txt"), "utf8")).toBe("before\r\n");
+      await writeFile(file, original);
+    }
   });
 
   it("preserves deletions and file/directory replacements using exact preimages", async () => {
@@ -156,6 +198,7 @@ describe("ordinary directory workspaces", () => {
     expect(await applyWorkspaceFiles(f.source, first.manifest, f.run)).toMatchObject({
       applied: true,
     });
+    expect(await readFile(join(f.source, "src/a.txt/nested"), "utf8")).toBe("replacement");
     const next = await f.manager.create({
       taskId: "t",
       attemptId: "b",
@@ -182,7 +225,10 @@ describe("ordinary directory workspaces", () => {
     });
     await writeFile(join(f.source, "src/a.txt"), "live result");
     await f.manager.captureFiles(env, f.run);
+    const base = join(f.runtime, "workspaces/t/a");
+    expect(await readdir(base)).toContain("home");
     await new WorkspaceManager(f.source, { runtimeRoot: f.runtime }).disposeOrphan("t", "a");
+    await expect(stat(base)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readWorkspaceFile(join(f.source, "src/a.txt"))).toMatchObject({ kind: "file" });
     expect(await readFile(join(f.source, "src/a.txt"), "utf8")).toBe("live result");
   });
@@ -201,6 +247,7 @@ describe("ordinary directory workspaces", () => {
     expect(captured.manifest.entries.find((entry) => entry.path === "unselected.txt")?.before).toBe(
       "unknown",
     );
+    expect(await saved(f.run, captured, "unselected.txt")).toBe("candidate output");
     expect(await applyWorkspaceFiles(f.source, captured.manifest, f.run)).toMatchObject({
       applied: true,
       treeMutated: true,
@@ -255,9 +302,15 @@ describe("vendor state directories in a selected folder", () => {
       expect(await readFile(join(copied.worktree_path, dir, "config.toml"), "utf8")).toBe(
         "[cli]\n",
       );
+      const session = `${dir}/sessions/s.jsonl`;
+      expect(await readFile(join(copied.worktree_path, session), "utf8")).toBe('{"role":"user"}\n');
       await writeFile(join(copied.worktree_path, dir, "config.toml"), "[cli]\nx = 1\n");
       const captured = await f.manager.captureFiles(copied, join(f.root, "run-copy"));
       expect(captured.changedPaths).toEqual([`${dir}/config.toml`]);
+      expect(await saved(join(f.root, "run-copy"), captured, session)).toBe('{"role":"user"}\n');
+      expect(await saved(join(f.root, "run-copy"), captured, `${dir}/config.toml`)).toBe(
+        "[cli]\nx = 1\n",
+      );
       const live = await f.manager.create({
         taskId: "t",
         attemptId: "live",
@@ -267,8 +320,9 @@ describe("vendor state directories in a selected folder", () => {
       });
       await writeFile(join(f.source, "src", "a.txt"), "live\r\n");
       const direct = await f.manager.captureFiles(live, join(f.root, "run-live"));
-      expect(direct.changedPaths).toContain("src/a.txt");
-      expect(direct.manifest.entries.some((entry) => entry.path.startsWith(dir))).toBe(true);
+      expect(direct.changedPaths).toEqual(["src/a.txt"]);
+      expect(await saved(join(f.root, "run-live"), direct, session)).toBe('{"role":"user"}\n');
+      expect(await saved(join(f.root, "run-live"), direct, `${dir}/config.toml`)).toBe("[cli]\n");
     },
   );
 

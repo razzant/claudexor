@@ -1,7 +1,7 @@
-import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { git, holdsObject } from "../test-support/git.js";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { importIntoRepository, objectStorePath, retainInObjectStore } from "./object-store.js";
 import { GitOperationError } from "./git-observed.js";
@@ -50,12 +50,6 @@ const dirs: string[] = [];
 afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
-const git = (cwd: string, args: string[], env: Record<string, string> = {}, input?: string) =>
-  execFileSync("git", ["-C", cwd, ...args], { env: { ...ENV, ...env }, input })
-    .toString("utf8")
-    .trim();
-
 describe("transferObjects on a filesystem without hard links", () => {
   it("streams loose objects it cannot link", async () => {
     const source = mkdtempSync(join(tmpdir(), "cx-transfer-src-"));
@@ -90,17 +84,11 @@ describe("transfer into a repository on another filesystem (F4)", () => {
     dirs.push(config, repo);
     const previous = process.env["CLAUDEXOR_CONFIG_DIR"];
     process.env["CLAUDEXOR_CONFIG_DIR"] = config;
-    const userEnv = {
-      GIT_AUTHOR_NAME: "t",
-      GIT_AUTHOR_EMAIL: "t@example.invalid",
-      GIT_COMMITTER_NAME: "t",
-      GIT_COMMITTER_EMAIL: "t@example.invalid",
-    };
     try {
       git(repo, ["init", "-q", "-b", "main"]);
       writeFileSync(join(repo, "kept.txt"), "committed\n");
       git(repo, ["add", "-A"]);
-      git(repo, ["commit", "-qm", "base"], userEnv);
+      git(repo, ["commit", "-qm", "base"]);
       const head = git(repo, ["rev-parse", "HEAD"]);
       // The candidate's objects exist only in a capture scratch (never in the user's repository).
       const scratch = mkdtempSync(join(tmpdir(), "cx-transfer-scratch-"));
@@ -128,16 +116,18 @@ describe("transfer into a repository on another filesystem (F4)", () => {
         owner: repo,
       });
       rmSync(scratch, { recursive: true, force: true });
-      expect(spawnSync("git", ["-C", repo, "cat-file", "-e", tree], { env: ENV }).status).not.toBe(
-        0,
-      );
+      expect(holdsObject(repo, tree)).toBe(false);
       const imported = await importIntoRepository({ projectRoot: repo, repo, roots: [tree] });
       expect(imported.missing).toEqual([]);
       expect(imported.streamedObjects).toBeGreaterThan(0);
       expect(git(repo, ["cat-file", "-p", `${tree}:new.txt`])).toBe("candidate bytes");
       // Nothing staged for the publication is left behind on either side.
-      const objects = join(repo, ".git", "objects");
-      expect(readdirSync(objects).filter((name) => name.startsWith("tmp_"))).toEqual([]);
+      for (const objects of [
+        join(repo, ".git", "objects"),
+        join(objectStorePath(repo), "objects"),
+      ]) {
+        expect(readdirSync(objects).filter((name) => name.startsWith("tmp_"))).toEqual([]);
+      }
       expect(readdirSync(join(objectStorePath(repo), "claudexor", "tmp"))).toEqual([]);
     } finally {
       volumeOf = null;

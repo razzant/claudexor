@@ -124,23 +124,21 @@ function initRepo(): string {
 }
 
 /** Route-scoped auth material the adapters place in a scoped home. */
-function seedAuth(home: string): { codexAuth: string; bridge: string } {
+function seedAuth(home: string) {
   const codexAuth = join(home, ".codex", "auth.json");
   mkdirSync(join(home, ".codex"), { recursive: true });
   writeFileSync(codexAuth, "{}\n");
   const bridge = join(home, ".claudexor-claude-native", "Library", "Keychains");
   mkdirSync(join(home, ".claudexor-claude-native", "Library"), { recursive: true });
-  symlinkSync(tmpdir(), bridge, "dir");
-  return { codexAuth, bridge };
-}
-
-function linkExists(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch {
-    return false;
-  }
+  const target = temp("keychain-target");
+  const sentinel = join(target, "keep");
+  writeFileSync(sentinel, "untouched");
+  symlinkSync(target, bridge, "dir");
+  return () => {
+    expect(lstatSync(codexAuth, { throwIfNoEntry: false })).toBeUndefined();
+    expect(lstatSync(bridge, { throwIfNoEntry: false })).toBeUndefined();
+    expect(readFileSync(sentinel, "utf8")).toBe("untouched");
+  };
 }
 
 async function createKept(repo: string, runDir: string, taskId = "task-p") {
@@ -208,13 +206,12 @@ describe("retained envelopes (A9 custody)", () => {
     const { wsm, env } = await createKept(repo, predRunDir);
     const base = envelopeBaseOf(env);
     expect(readEnvelopeCustody(base)).toMatchObject({ state: "live", holder_run_id: "run-p" });
-    const auth = seedAuth(env.home_dir);
+    const expectAuthRemoved = seedAuth(env.home_dir);
 
     const custody = retainForContinuation(env, { runId: "run-p", runDir: predRunDir }, "cancelled");
     expect(custody).toMatchObject({ state: "retained", cause: "cancelled" });
     expect(custody.bytes).toBeGreaterThan(0);
-    expect(existsSync(auth.codexAuth)).toBe(false);
-    expect(linkExists(auth.bridge)).toBe(false);
+    expectAuthRemoved();
     expect(retainedEnvelopeOfRun(predRunDir, "run-p")?.envelope.id).toBe(env.id);
     expect(retainedEnvelopeOfRun(predRunDir, "run-other")).toBeNull();
 
@@ -223,15 +220,27 @@ describe("retained envelopes (A9 custody)", () => {
     await new WorkspaceManager(repo).dispose(env);
     expect(existsSync(env.worktree_path)).toBe(true);
 
+    const expected = structuredClone(env);
+    const path = join(base, "owner.json");
+    const previous = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify({ ...previous, pid: 999_999_990 }));
     const adopted = adoptRetainedEnvelope(custody, { runId: "run-s", runDir: succRunDir });
-    expect(adopted).toEqual(env);
+    expect(adopted).toEqual(expected);
     expect(readFileSync(join(adopted.worktree_path, "a.txt"), "utf8")).toBe("edited\n");
     expect(readFileSync(join(adopted.worktree_path, "new.txt"), "utf8")).toBe("new file\n");
-    expect(readEnvelopeCustody(base)).toMatchObject({ state: "live", holder_run_id: "run-s" });
-    expect(JSON.parse(readFileSync(join(base, "owner.json"), "utf8"))).toMatchObject({
-      pid: process.pid,
-      envelope_id: env.id,
+    expect(readEnvelopeCustody(base)).toMatchObject({
+      state: "live",
+      holder_run_id: "run-s",
+      holder_run_dir: succRunDir,
     });
+    const owner = JSON.parse(readFileSync(path, "utf8"));
+    expect(owner).toMatchObject({
+      pid: process.pid,
+      envelope_id: expected.id,
+      created_at: expected.created_at,
+      execution_root: repo,
+    });
+    expect(Date.parse(owner.adopted_at)).toBeGreaterThanOrEqual(Date.parse(expected.created_at));
     // The predecessor no longer reports the envelope; its pointer is gone.
     expect(existsSync(join(predRunDir, RETAINED_ENVELOPE_POINTER))).toBe(false);
     expect(retainedEnvelopeOfRun(predRunDir, "run-p")).toBeNull();
@@ -263,9 +272,9 @@ describe("retained envelopes (A9 custody)", () => {
     });
     expect(retainedEnvelopeOfRun(runDir, "run-p")?.envelope.id).toBe(crashed.id);
     // Already retained: kept, its auth stripped again.
-    const auth = seedAuth(crashed.home_dir);
+    const expectAuthRemoved = seedAuth(crashed.home_dir);
     expect(await recoverOrphanCustody(envelopeBaseOf(crashed))).toBe("kept");
-    expect(existsSync(auth.codexAuth)).toBe(false);
+    expectAuthRemoved();
     // Crashed before any change: nothing to continue, an ordinary orphan.
     const clean = await new WorkspaceManager(repo).create({
       taskId: "task-clean",
@@ -306,7 +315,7 @@ describe("retention at a run end, off the main thread (#704)", () => {
     const repo = initRepo();
     const runDir = temp("async-run");
     const { env } = await createKept(repo, runDir, "task-async");
-    const auth = seedAuth(env.home_dir);
+    const expectAuthRemoved = seedAuth(env.home_dir);
     const custodyFile = join(envelopeBaseOf(env), "continuation-custody.json");
     const liveRecord = statSync(custodyFile).size;
     const retained = await measured(() =>
@@ -320,8 +329,7 @@ describe("retention at a run end, off the main thread (#704)", () => {
     expect(retained.value).toMatchObject({ state: "retained", cause: "cancelled" });
     const growth = statSync(custodyFile).size - liveRecord;
     expect(retained.value.bytes).toBe(envelopeDiskBytes(envelopeBaseOf(env))! - growth);
-    expect(existsSync(auth.codexAuth)).toBe(false);
-    expect(linkExists(auth.bridge)).toBe(false);
+    expectAuthRemoved();
     expect(readEnvelopeCustody(envelopeBaseOf(env))).toMatchObject({ state: "retained" });
     expect(retainedEnvelopeOfRun(runDir, "run-p")?.envelope.id).toBe(env.id);
   });

@@ -21,6 +21,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   utimesSync,
@@ -30,6 +31,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   defaultProcessIdentityService,
+  isKnownProcessIdentity,
   compareProcessBirth,
   createAsyncProcessIdentityReader,
   executeWin32ProcessTimesAsync,
@@ -81,12 +83,26 @@ import {
 } from "./staging-owner.js";
 import { ensureThreadWorktree } from "./thread-tree.js";
 
+// Observe the real contents of the envelope just before the owner goes.
+const removing = vi.hoisted(() => ({ owner: "", remaining: [] as string[] }));
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  const rm: typeof fs.rm = (path, options) => {
+    if (path === removing.owner) removing.remaining = readdirSync(dirname(removing.owner));
+    return fs.rm(path, options);
+  };
+  return { ...fs, rm, default: { ...fs, rm } };
+});
+
 const posix = process.platform !== "win32";
 const dirs: string[] = [];
 const children: Array<ReturnType<typeof spawn>> = [];
 afterEach(() => {
+  removing.owner = "";
+  removing.remaining = [];
   // Only this test's own children, through their own handles.
-  for (const child of children.splice(0)) if (child.exitCode === null) child.kill("SIGKILL");
+  for (const child of children.splice(0))
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 });
 
 describe("current child lifetime at the maintenance door (#694 V14)", () => {
@@ -198,15 +214,30 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
     90_000,
   );
 
+  const liveChild = async () => {
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    const directExit = once(child, "exit").then(() => {});
+    await once(child, "spawn");
+    return {
+      child,
+      directExit,
+      cause: {
+        reason: "direct_child_alive" as const,
+        groups: [],
+        rootPid: child.pid!,
+        directExited: false,
+        directExit,
+      },
+    };
+  };
+
   it.each(["thread", "envelope"] as const)(
     "%s: refuses new and recorded confirmations until its real direct child exits",
     async (kind) => {
       const root = temp("cx-current-child-");
-      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
-        stdio: ["pipe", "ignore", "ignore"],
-      });
-      const directExit = once(child, "exit").then(() => {});
-      await once(child, "spawn");
+      const { child, directExit, cause } = await liveChild();
       const quiet: PreparationQuietRead = (facts) => preparationQuiet(facts, { platform: "win32" });
       const path = join(root, "resource");
       mkdirSync(path);
@@ -234,13 +265,6 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
             preparation: { preparing: true, scope_marker: null },
           }),
         );
-      const cause = {
-        reason: "direct_child_alive" as const,
-        groups: [],
-        rootPid: child.pid!,
-        directExited: false,
-        directExit,
-      };
       const callDone = preparationUnderWay(path);
       try {
         if (kind === "thread") holdThreadPreparation(path, cause);
@@ -268,7 +292,7 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
         for (let attempt = 0; attempt < 2; attempt++) {
           expect(await confirm()).toMatchObject({ outcome: "refused" });
           await automatic();
-          expect(child.exitCode).toBeNull();
+          expect([child.exitCode, child.signalCode]).toEqual([null, null]);
           expect(readFileSync(join(path, "keep"), "utf8")).toBe("partial bytes");
         }
         // An already-recorded basis cannot override the current handle either.
@@ -285,8 +309,10 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
         writeFileSync(recordPath, JSON.stringify(record));
         expect(await confirm()).toMatchObject({ outcome: "refused" });
         await automatic();
+        expect([child.exitCode, child.signalCode]).toEqual([null, null]);
         child.stdin.end();
         await directExit;
+        expect([child.exitCode, child.signalCode]).toEqual([0, null]);
         await vi.waitFor(() => {
           const now = JSON.parse(readFileSync(recordPath, "utf8"));
           expect((kind === "thread" ? now : now.preparation).held.direct_exit_observed_at).toEqual(
@@ -353,24 +379,6 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
       },
     },
   ];
-  const liveChild = async () => {
-    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
-      stdio: ["pipe", "ignore", "ignore"],
-    });
-    const directExit = once(child, "exit").then(() => {});
-    await once(child, "spawn");
-    return {
-      child,
-      directExit,
-      cause: {
-        reason: "direct_child_alive" as const,
-        groups: [],
-        rootPid: child.pid!,
-        directExited: false,
-        directExit,
-      },
-    };
-  };
   /** A half-made thread tree with the owning record its preparation wrote. */
   const halfThread = (prefix: string) => {
     const root = temp(prefix);
@@ -434,7 +442,7 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
           await expect(
             releaseThreadPreparation(root, tree, quiet, { platformLimit: true }),
           ).rejects.toBeInstanceOf(PreparationHeld);
-          expect(child.exitCode).toBeNull();
+          expect([child.exitCode, child.signalCode]).toEqual([null, null]);
           expect(readFileSync(join(tree, "keep"), "utf8")).toBe("partial bytes");
         };
         // Its current child is owned all the same, and outweighs every release.
@@ -459,6 +467,7 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
         // where no read proves an end the release stays the operator's.
         child.stdin.end();
         await directExit;
+        expect([child.exitCode, child.signalCode]).toEqual([0, null]);
         await vi.waitFor(() => expect(hasPreparationChild(tree)).toBe(false));
         expect(await confirm()).toMatchObject({
           outcome: "released",
@@ -530,8 +539,10 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
       });
       expect(hasPreparationChild(tree)).toBe(true);
       mkdirSync(inTheWay); // the stamp's rewrite of the record will be refused
+      expect([child.exitCode, child.signalCode]).toEqual([null, null]);
       child.stdin.end();
       await directExit;
+      expect([child.exitCode, child.signalCode]).toEqual([0, null]);
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(readFileSync(recordPath, "utf8")).toBe(held);
       expect(hasPreparationChild(tree)).toBe(false);
@@ -577,7 +588,7 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
       pid: child.pid!,
       platform: "win32",
       source: "win32_process_times",
-      processGroupId: -1,
+      processGroupId: child.pid!,
       startToken: "win32:134000000000000000",
     };
     const read = vi.spyOn(defaultProcessIdentityService, "read").mockImplementation((pid) => ({
@@ -587,8 +598,11 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
       reason: "helper_unavailable",
     }));
     try {
-      for (const recorded of [true, false]) {
-        const name = `tmp_claudexor-${recorded ? "known" : "pid"}`;
+      for (const kind of ["malformed", "known", "pid"] as const) {
+        const recorded = kind !== "pid";
+        const birth = kind === "malformed" ? { ...identity, processGroupId: -1 } : identity;
+        if (recorded) expect(isKnownProcessIdentity(birth)).toBe(kind === "known");
+        const name = `tmp_claudexor-${kind}`;
         const path = join(store, "objects", name);
         mkdirSync(path, { recursive: true });
         const record: StagingOwnerRecord = {
@@ -596,7 +610,7 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
           intent: "index-pack",
           creator: { pid: process.pid },
           scope: null,
-          writer: { pid: child.pid!, ...(recorded ? { identity } : {}) },
+          writer: { pid: child.pid!, ...(recorded ? { identity: birth } : {}) },
         };
         const confirm = () =>
           confirmStagingRelease(store, name, {
@@ -604,9 +618,13 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
             readWriter: null,
           });
         writeStagingOwner(path, record);
+        read.mockClear();
         expect(await stagingVerdict(path, ownerState)).toBe("keep");
+        if (kind === "known") expect(read).toHaveBeenCalledWith(child.pid);
         if (recorded) {
-          expect(await stagingRead(record)).not.toHaveProperty("writerInUse");
+          const verdict = await stagingRead(record);
+          expect(verdict.status).toBe("held");
+          expect(verdict).not.toHaveProperty("writerInUse");
           expect(await confirm()).toMatchObject({ outcome: "refused" });
           record.operator_release = {
             generation: stagingGeneration(record),
@@ -624,11 +642,13 @@ c.on('message',()=>{c.disconnect();c.unref();process.exit(0);});`,
           });
         }
       }
+      expect([child.exitCode, child.signalCode]).toEqual([null, null]);
     } finally {
       read.mockRestore();
       child.stdin.end();
       await exit;
     }
+    expect([child.exitCode, child.signalCode]).toEqual([0, null]);
   });
 
   it("a parseable non-record never authorizes automatic thread cleanup", async () => {
@@ -834,9 +854,15 @@ describe("the release decision (#694 r17)", () => {
 });
 
 describe("the operator's door over a thread record (#694 r17)", () => {
+  function expectRegistered(repo: string, tree: string) {
+    const records = git(repo, "worktree", "list", "--porcelain", "-z").split("\0");
+    const path = realpathSync(tree).replaceAll("\\", "/");
+    expect(records).toContain(`worktree ${path}`);
+  }
   it("early: frees only its record; the tree, registration and branch that were there stay as they were", async () => {
     const w = world();
     const made = await ensureThreadWorktree(w.repo, "early");
+    expectRegistered(w.repo, made.path);
     writeFileSync(join(made.path, "work"), "w\n");
     writeThreadPreparation(w.record("early", { early: true }));
     await expect(releaseThreadPreparation(w.repo, made.path, win32Quiet())).rejects.toMatchObject({
@@ -847,6 +873,7 @@ describe("the operator's door over a thread record (#694 r17)", () => {
       basis: "operator_confirmed",
     });
     expect(threadTreeState(made.path)).toBe("ready");
+    expectRegistered(w.repo, made.path);
     expect(readFileSync(join(made.path, "work"), "utf8")).toBe("w\n");
     expect(w.tip("early")).toBe(made.baseSha);
   });
@@ -854,6 +881,7 @@ describe("the operator's door over a thread record (#694 r17)", () => {
   it("complete: only the record goes, the finished checkout is handed over as made", async () => {
     const w = world();
     const made = await ensureThreadWorktree(w.repo, "done");
+    expectRegistered(w.repo, made.path);
     writeFileSync(join(made.path, "work"), "w\n");
     writeThreadPreparation(
       w.record("done", {
@@ -864,6 +892,7 @@ describe("the operator's door over a thread record (#694 r17)", () => {
     );
     expect(await confirm(w, "done", win32Quiet())).toMatchObject({ outcome: "completed" });
     expect(threadTreeState(made.path)).toBe("ready");
+    expectRegistered(w.repo, made.path);
     expect(readFileSync(join(made.path, "work"), "utf8")).toBe("w\n");
     expect(w.tip("done")).toBe(made.baseSha);
   });
@@ -1043,10 +1072,13 @@ describe("the operator's door over an envelope base (#694 r17)", () => {
   it("held where nothing can be read; released on confirmation, owner.json last", async () => {
     const dir = base({ pid: process.pid, started: processStartTime(process.pid) });
     expect(await releaseEnvelopeBase(dir, win32Quiet())).toBe(false);
+    writeFileSync(join(dir, "z-artifact"), "last sibling");
+    removing.owner = join(dir, "owner.json");
     expect(await confirmBase(dir)).toMatchObject({
       outcome: "released",
       basis: "operator_confirmed",
     });
+    expect(removing.remaining).toEqual(["owner.json"]);
     expect(existsSync(dir)).toBe(false);
   });
 
@@ -1076,12 +1108,19 @@ describe("the operator's door over an envelope base (#694 r17)", () => {
   it("continuation custody: the base is kept for its custody owner and only its hold is lifted", async () => {
     const dir = base({ pid: process.pid, started: processStartTime(process.pid) });
     writeFileSync(join(dir, ENVELOPE_CUSTODY_FILE), "{}\n");
-    expect(await confirmBase(dir)).toMatchObject({ outcome: "completed" });
+    const receipt = await confirmBase(dir);
+    expect(receipt).toMatchObject({
+      outcome: "completed",
+      basis: "operator_confirmed",
+      confirmed_at: expect.any(String),
+    });
+    if (receipt.outcome !== "completed") throw new Error("Expected a completed release");
+    expect(readFileSync(join(dir, ENVELOPE_CUSTODY_FILE), "utf8")).toBe("{}\n");
     expect(existsSync(join(dir, "tree", "a.txt"))).toBe(true);
     const owner = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
     expect(owner.preparation).toMatchObject({
       preparing: false,
-      operator_release: expect.any(Object),
+      operator_release: { confirmed_at: receipt.confirmed_at, generation: receipt.generation },
     });
   });
 });
@@ -1136,11 +1175,12 @@ describe.runIf(posix)("the operator's door over object-store staging (#694 r17)"
     const unproven = staging(s, 1, scoped(null));
     const pidOnly = staging(s, 2, scoped({ pid: child.pid! }));
     const identity = identityOf(child.pid!);
+    // The default Windows reader has no birth probe without an explicit opt-in.
+    if (process.platform === "darwin" || process.platform === "linux")
+      expect(identity?.pid).toBe(child.pid);
     const alive = staging(s, 3, scoped({ pid: child.pid!, ...(identity ? { identity } : {}) }));
-    const self = {
-      pid: process.pid,
-      ...(identityOf(process.pid) ? { identity: identityOf(process.pid)! } : {}),
-    };
+    const mine = identityOf(process.pid);
+    const self = { pid: process.pid, ...(mine ? { identity: mine } : {}) };
     const underWay = staging(s, 4, scoped(null, self));
     const liveCreator = staging(s, 5, scoped(null, { pid: child.pid! }));
     // The prune's verdict where its scope read proves nothing (Windows): every one stays.
