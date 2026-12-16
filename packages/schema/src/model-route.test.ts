@@ -42,9 +42,13 @@ describe("estimateEffectiveAuthRoute (W11, INV-061 projection)", () => {
     }) as never;
 
   it("auto prefers the native session (native-first doctrine)", () => {
-    expect(estimateEffectiveAuthRoute("auto", [src("native_session"), src("api_key_env")])).toBe(
-      "local_session",
-    );
+    const native = src("native_session");
+    const api = src("api_key_env");
+    for (const sources of [
+      [api, native],
+      [native, api],
+    ])
+      expect(estimateEffectiveAuthRoute("auto", sources)).toBe("local_session");
   });
 
   it("auto falls back to api_key when no native source is usable", () => {
@@ -78,7 +82,9 @@ describe("deriveAuthRouteReason (W10)", () => {
     expect(deriveAuthRouteReason("api_key", "api_key")).toBe("as_requested");
     expect(deriveAuthRouteReason("subscription", "api_key")).toBe("requested_route_unavailable");
     expect(deriveAuthRouteReason("api_key", "local_session")).toBe("requested_route_unavailable");
-    expect(deriveAuthRouteReason("auto", null)).toBe("undisclosed");
-    expect(deriveAuthRouteReason("auto", "unknown")).toBe("undisclosed");
+    for (const request of ["auto", "subscription", "api_key"] as const) {
+      expect(deriveAuthRouteReason(request, null)).toBe("undisclosed");
+      expect(deriveAuthRouteReason(request, "unknown")).toBe("undisclosed");
+    }
   });
 });

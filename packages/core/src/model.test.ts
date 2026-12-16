@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HarnessModel } from "@claudexor/schema";
 import {
   HarnessUnavailableError,
@@ -33,37 +33,13 @@ describe("validateModel under an AUTHORITATIVE declaration (strict model truth)"
     expect(validateModel("  opus  ", known, "manifest", "authoritative").status).toBe("ok"); // trimmed
   });
 
-  it("REJECTS an explicit model when the harness has no truth list (never forwarded to die natively)", () => {
-    const manifest = validateModel("anything", [], "manifest", "authoritative");
-    expect(manifest.status).toBe("rejected");
-    expect(manifest.message).toContain("cannot verify models");
-    expect(manifest.message).toContain("manifest known_models");
-    const api = validateModel("anything", [], "api", "authoritative");
-    expect(api.status).toBe("rejected");
-    expect(api.message).toContain("live model inventory");
-    expect(api.message).toContain("repair the live account/auth route");
-    expect(api.message).not.toContain("known_models");
-  });
-
-  it("REJECTS a miss naming the truth source and the list (the fable regression, now typed)", () => {
-    const r = validateModel("fable-x", known, "manifest", "authoritative");
-    expect(r.status).toBe("rejected");
-    expect(r.message).toContain('model "fable-x"');
-    expect(r.message).toContain("manifest known-model list");
-    expect(r.message).toContain("sonnet");
-  });
-
-  it("REJECTS an api-inventory miss", () => {
-    const r = validateModel("ghost", ["gpt-4o", "gpt-4o-mini"], "api", "authoritative");
-    expect(r.status).toBe("rejected");
-    expect(r.message).toContain("live model inventory");
-  });
-
   it("truncates giant truth lists in the refusal message", () => {
     const big = Array.from({ length: 120 }, (_, i) => `m-${i}`);
     const r = validateModel("nope", big, "api", "authoritative");
     expect(r.status).toBe("rejected");
-    expect(r.message).toContain("(120 total)");
+    expect(r.message).toMatch(/m-79, \.\.\. \(120 total\)\)$/);
+    expect(r.message).not.toContain("m-80");
+    expect(r.message).not.toContain("m-119");
   });
 });
 
@@ -79,23 +55,14 @@ describe("validateModel under an AUTHORITATIVE declaration (strict model truth)"
 describe("validateModel under an ADVISORY declaration", () => {
   const stale = ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.2"];
 
-  it("FORWARDS a model the live list lacks, with the unverified note", () => {
-    const r = validateModel("gpt-6-astra", stale, "api", "advisory");
-    expect(r.status).toBe("ok");
-    expect(r.unverified).toBe(true);
+  it.each([
+    { models: stale, why: `model "gpt-6-astra" is not in this account's listed models` },
+    { models: [], why: "the harness returned no model list" },
+  ])("forwards an unverified model when $why", ({ models, why }) => {
+    const r = validateModel("gpt-6-astra", models, "api", "advisory");
+    expect(r).toMatchObject({ status: "ok", unverified: true });
     expect(r.message).toBe(
-      "model \"gpt-6-astra\" is not in this account's listed models; this harness's list " +
-        "cannot prove a model is absent, so the request is forwarded to the vendor",
-    );
-  });
-
-  it("FORWARDS on an empty live list (the second live failure mode), saying which case it is", () => {
-    const r = validateModel("gpt-6-astra", [], "api", "advisory");
-    expect(r.status).toBe("ok");
-    expect(r.unverified).toBe(true);
-    expect(r.message).toBe(
-      "the harness returned no model list; this harness's list cannot prove a model is " +
-        "absent, so the request is forwarded to the vendor",
+      `${why}; this harness's list cannot prove a model is absent, so the request is forwarded to the vendor`,
     );
   });
 
@@ -133,6 +100,12 @@ describe("validateModel under an ADVISORY declaration", () => {
   });
 
   it("keeps the authoritative refusals byte-identical on both sources", () => {
+    expect(
+      validateModel("fable-x", ["sonnet", "opus", "claude-opus-4-8"], "manifest", "authoritative"),
+    ).toEqual({
+      status: "rejected",
+      message: `model "fable-x" is not in the harness's manifest known-model list (sonnet, opus, claude-opus-4-8)`,
+    });
     expect(validateModel("gpt-6-astra", stale, "api", "authoritative")).toEqual({
       status: "rejected",
       message:
@@ -277,8 +250,9 @@ describe("a FAILED catalog read is no list at all (#393)", () => {
       sourceProgram: null,
       failSoft: true,
     });
+    const models = vi.fn(async () => [row]);
     const typed = {
-      models: async () => [],
+      models,
       modelCatalog: async () => ({ status: "listed" as const, models: [] }),
     };
     expect(await readModelCatalog(typed)).toEqual({
@@ -288,7 +262,7 @@ describe("a FAILED catalog read is no list at all (#393)", () => {
       failSoft: false,
     });
     const failed = {
-      models: async () => [],
+      models,
       modelCatalog: async () => ({ status: "unavailable" as const, failure }),
     };
     expect(await readModelCatalog(failed)).toEqual({
@@ -296,6 +270,7 @@ describe("a FAILED catalog read is no list at all (#393)", () => {
       failure,
       sourceProgram: null,
     });
+    expect(models).not.toHaveBeenCalled();
   });
 });
 
@@ -330,29 +305,23 @@ describe("declared routing variants (#145)", () => {
     expect(check("openai/gpt-5.2:nitro:exacto").message).toContain("routing variant :nitro:exacto");
   });
 
-  it("keeps a catalog variant in the row id: m:free:nitro needs m:free itself listed", () => {
-    expect(check("vendor/laguna:free:nitro")).toMatchObject({ status: "ok", unverified: true });
-    expect(check("openai/gpt-5.2:free:nitro")).toMatchObject({ status: "rejected" });
-    expect(routingVariantOf("vendor/laguna:free:nitro", variants)?.metadataId).toBe(
-      "vendor/laguna:free",
-    );
-  });
-
   it("admits the documented any-order combinations without assuming a catalog variant", () => {
     // OpenRouter: suffixes "can be combined in any order"; one catalog variant,
     // any number of routing variants. Only declared routing segments are removed.
-    expect(check("vendor/laguna:nitro:free")).toMatchObject({ status: "ok", unverified: true });
-    expect(check("vendor/laguna:nitro:free").message).toContain(
-      'is listed model "vendor/laguna:free" with routing variant :nitro;',
-    );
-    expect(routingVariantOf("vendor/laguna:nitro:free", variants)?.metadataId).toBe(
-      "vendor/laguna:free",
-    );
+    for (const suffix of [":nitro:free", ":free:nitro"]) {
+      const listed = `vendor/laguna${suffix}`;
+      const result = check(listed);
+      expect(result).toMatchObject({ status: "ok", unverified: true });
+      expect(result.message).toContain(
+        'is listed model "vendor/laguna:free" with routing variant :nitro;',
+      );
+      expect(routingVariantOf(listed, variants)?.metadataId).toBe("vendor/laguna:free");
+      expect(check(`openai/gpt-5.2${suffix}`).status).toBe("rejected");
+    }
     expect(check("openai/gpt-5.2:exacto:nitro").message).toContain(
       "routing variant :exacto:nitro;",
     );
     for (const model of [
-      "openai/gpt-5.2:nitro:free", // its :free row is not listed: never assumed
       "openai/gpt-5.2:nitro:unknownsuffix",
       "openai/gpt-5.2:online:nitro",
       "openai/gpt-5.2:nitro:online",
@@ -382,17 +351,18 @@ describe("declared routing variants (#145)", () => {
       "openai/gpt-5.2:nitro:online",
       "vendor/laguna:online:free",
     ]) {
-      // Even a list that names the id cannot admit it.
-      const listedCheck = validateModel(model, [...listed, model], "api", "authoritative", {
-        catalogRead: true,
-        routingVariants: variants,
-        refusedVariants,
-      });
-      expect(listedCheck, model).toMatchObject({
-        status: "rejected",
-        refusedVariant: refusedVariants[0],
-      });
-      expect(listedCheck.message).toBe(`model "${model}" ${reason}`);
+      for (const rows of [[...listed, model], listed]) {
+        const result = validateModel(model, rows, "api", "authoritative", {
+          catalogRead: true,
+          routingVariants: variants,
+          refusedVariants,
+        });
+        expect(result, model).toMatchObject({
+          status: "rejected",
+          refusedVariant: refusedVariants[0],
+        });
+        expect(result.message).toBe(`model "${model}" ${reason}`);
+      }
       for (const absence of ["authoritative", "advisory"] as const)
         expect(
           validateModelOnUnreadCatalog(model, failed, absence, { refusedVariants }),
@@ -567,42 +537,51 @@ describe("validateModel judges a family/<key> selector as a selector, never as a
     );
   });
 
+  function expectDeferredSelection(check: ReturnType<typeof validateModel>) {
+    expect(check).toMatchObject({ status: "ok", unverified: true });
+    expect(check.message).toContain(
+      "resolved from the running account's live list at dispatch, or refused there before the task is sent",
+    );
+    expect(check.message).not.toContain("forwarded to the vendor");
+  }
+
   it("only live rows count: hint rows and fail-soft ids leave the spawn to decide", () => {
     const hints = live.map((id) => HarnessModel.parse({ id, origin: "hint" }));
     const fromHints = validateModel("family/grok-4.7", live, "api", "advisory", {
       familySelectors: true,
       listedRows: hints,
     });
-    expect(fromHints).toMatchObject({ status: "ok", unverified: true });
     expect(fromHints.message).toContain("not the running account's own live catalog read");
-    expect(fromHints.message).toContain("refused there before the task is sent");
-    // Ids alone (an unscoped listing, a fail-soft answer) never judge a family.
-    expect(
+    expectDeferredSelection(fromHints);
+    expectDeferredSelection(
       validateModel("family/grok-9", live, "api", "advisory", {
         familySelectors: true,
         catalogRead: true,
       }),
-    ).toMatchObject({ status: "ok", unverified: true });
+    );
     expect(
       validateModel("family/grok-4.7", live, "api", "authoritative", { familySelectors: true })
         .status,
     ).toBe("rejected");
-    expect(
-      validateModel("family/grok-4.7", [], "api", "advisory", { familySelectors: true }).message,
-    ).toContain("the harness returned no model list");
-    expect(
-      validateModel("family/grok-4.7", live, "manifest", "advisory", { familySelectors: true })
-        .message,
-    ).toContain("manifest hints never resolve a family selector");
+    const empty = validateModel("family/grok-4.7", [], "api", "advisory", {
+      familySelectors: true,
+    });
+    expectDeferredSelection(empty);
+    expect(empty.message).toContain("the harness returned no model list");
+    const manifest = validateModel("family/grok-4.7", live, "manifest", "advisory", {
+      familySelectors: true,
+    });
+    expectDeferredSelection(manifest);
+    expect(manifest.message).toContain("manifest hints never resolve a family selector");
   });
 
   it("an unread catalog leaves the selector to the spawn's own read (advisory) or refuses it", () => {
     const failure = { cause: "timeout" as const, httpStatus: null, detail: "slow" };
-    expect(
+    expectDeferredSelection(
       validateModelOnUnreadCatalog("family/grok-4.7", failure, "advisory", {
         familySelectors: true,
       }),
-    ).toMatchObject({ status: "ok", unverified: true });
+    );
     expect(
       validateModelOnUnreadCatalog("family/grok-4.7", failure, "authoritative", {
         familySelectors: true,

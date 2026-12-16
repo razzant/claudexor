@@ -35,8 +35,9 @@ describe("ToolRef command outcome (#450)", () => {
 
   it("keeps legacy results unchanged and lets the old reader skip the new facts", () => {
     const legacy = { name: "shell", kind: "command", status: "ok", exit_code: 0 };
-    expect(ToolRef.parse(legacy)).toEqual(legacy);
-    expect(ToolRef.parse(legacy)).not.toHaveProperty("command_outcome");
+    const parsed = ToolRef.parse(legacy);
+    expect(parsed).toEqual(legacy);
+    expect(parsed).not.toHaveProperty("command_outcome");
     const old = LegacyToolRef.parse(handoff);
     expect(old).not.toHaveProperty("command_outcome");
     expect(old.status).toBe("ok");
@@ -161,7 +162,10 @@ describe("Command outcome refinement (#546)", () => {
       { ...refinement, type: "tool_result" },
       { ...refinement, payload: { code: "live_input_delivered" } },
       { ...refinement, payload: undefined },
-      { ...refinement, tool: { ...refinement.tool, use_id: undefined } },
+      ...[undefined, 12, ""].map((use_id) => ({
+        ...refinement,
+        tool: { ...refinement.tool, use_id },
+      })),
       { ...refinement, tool: { ...refinement.tool, command_outcome: { state: "suspended" } } },
       { ...refinement, tool: { ...refinement.tool, command_outcome: undefined } },
       { ...refinement, tool: { ...refinement.tool, command_outcome: handoff.command_outcome } },
@@ -210,12 +214,14 @@ describe("Command outcome refinement (#546)", () => {
   });
 
   it("never lets a status row prove an exit, though the wire can carry that shape", () => {
-    const greening = {
-      ...refinement,
-      tool: { ...refinement.tool, exit_code: 0, command_outcome: { state: "exited" as const } },
-    };
-    // Reachable: the event schema cannot refuse it, so every reader must.
-    expect(HarnessEvent.safeParse(greening).success).toBe(true);
-    expect(commandOutcomeRefinement(greening)).toBeNull();
+    for (const command_outcome of [
+      { state: "exited" },
+      { state: "exited", completion_status: "success" },
+    ]) {
+      const event = { ...refinement, tool: { ...refinement.tool, exit_code: 0, command_outcome } };
+      // The event can carry this shape. A status message never proves an exit.
+      expect(HarnessEvent.safeParse(event).success).toBe(true);
+      expect(commandOutcomeRefinement(event)).toBeNull();
+    }
   });
 });

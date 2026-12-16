@@ -9,11 +9,18 @@
 // No test here signals a process that is not this test's own child.
 import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runCaptureRaw } from "./capture-raw.js";
-import { capturedCandidates, NO_GROUP_BASIS, type ProcessTableRow } from "./process-table.js";
+import { runCaptureRaw } from "./proc.js";
+import { identify, endIdentified, publishedPid } from "./test-support/process-fixtures.js";
+import {
+  capturedCandidates,
+  createProcessTableReader,
+  NO_GROUP_BASIS,
+  type ProcessTableRow,
+} from "./process-table.js";
 import {
   liveChildProcesses,
   onChildGroupRetired,
+  onChildProcessRegistered,
   registerChildProcess,
   retireChildProcess,
   unregisterChildProcess,
@@ -42,12 +49,9 @@ describe("a group proven empty is no membership basis", () => {
   // its leader is gone, its members are all born after the scope floor.
   const stranger: ProcessTableRow[] = [{ pid: 501, ppid: 1, pgid: 500, birth: T2 }];
 
-  it("the hole while the row still names the group: the stranger group is admitted (negative control)", () => {
-    const found = capturedCandidates([{ pid: 500, pgid: 500, birth: T1 }], stranger, T0);
-    expect([...found.candidates.keys()]).toEqual([501]);
-  });
-
   it("once the row lost its group (as written, and as reloaded) the stranger group is not admitted", () => {
+    const before = capturedCandidates([{ pid: 500, pgid: 500, birth: T1 }], stranger, T0);
+    expect([...before.candidates.keys()]).toEqual([501]);
     const found = capturedCandidates([{ pid: 500, pgid: NO_GROUP_BASIS, birth: T1 }], stranger, T0);
     expect([...found.candidates.keys()]).toEqual([]);
     expect(found.unproven).toEqual([]);
@@ -147,35 +151,22 @@ describe.runIf(process.platform !== "win32")("which close retires a group", () =
     return child.pid!;
   };
 
-  it("only an ESRCH answer retires; an alive or unknown probe does not", async () => {
+  it("retires only on ESRCH, not a live group or an EPERM probe", async () => {
     const seen = observe();
     const pid = await leader();
-    const child = registerChildProcess(pid, "leader");
-    expect(child).not.toBeNull();
-    retireChildProcess(child!, () => true); // alive, or a probe that failed (unknown)
-    expect(seen).toEqual([]);
-    const again = registerChildProcess(pid, "leader")!;
-    retireChildProcess(again, () => false); // ESRCH
-    expect(seen).toEqual([again]);
-  });
-
-  it("EPERM (a group this user may not signal) and any error but ESRCH are unknown, not empty", async () => {
-    const seen = observe();
-    const pid = await leader();
-    const child = registerChildProcess(pid, "leader")!;
-    // The probe itself is stubbed: nothing is sent to any process.
-    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
-      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
-    });
-    retireChildProcess(child); // the default probe
-    expect(kill).toHaveBeenCalledWith(-pid, 0);
-    expect(seen).toEqual([]);
-    kill.mockImplementation(() => {
-      throw Object.assign(new Error("no such process"), { code: "ESRCH" });
-    });
-    const again = registerChildProcess(pid, "leader")!;
-    retireChildProcess(again);
-    expect(seen).toEqual([again]);
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    for (const outcome of ["alive", "EPERM", "ESRCH"]) {
+      const child = registerChildProcess(pid, "leader");
+      expect(child).not.toBeNull();
+      if (outcome !== "alive")
+        kill.mockImplementationOnce(() => {
+          throw Object.assign(new Error(outcome), { code: outcome });
+        });
+      retireChildProcess(child!);
+      expect(kill).toHaveBeenCalledExactlyOnceWith(-pid, 0);
+      kill.mockClear();
+      expect(seen).toEqual(outcome === "ESRCH" ? [child] : []);
+    }
   });
 
   it("Windows has no group to probe: nothing is concluded there", async () => {
@@ -191,17 +182,6 @@ describe.runIf(process.platform !== "win32")("which close retires a group", () =
     }
     expect(seen).toEqual([]);
     expect(liveChildProcesses().some((c) => c === child)).toBe(false); // still unregistered
-  });
-
-  it("only the exact registration is removed, by a close, an error or a stop alike", async () => {
-    const pid = await leader();
-    const first = registerChildProcess(pid, "first")!;
-    const second = registerChildProcess(pid, "second")!;
-    retireChildProcess(first, () => true); // the earlier child's natural close
-    unregisterChildProcess(first); // its error, or its close after a stop
-    expect(liveChildProcesses().filter((c) => c.pid === pid)).toEqual([second]);
-    unregisterChildProcess(second);
-    expect(liveChildProcesses().some((c) => c.pid === pid)).toBe(false);
   });
 
   it("a stopped capture's close does not unregister a later registration under its pid", async () => {
@@ -228,21 +208,45 @@ describe.runIf(process.platform !== "win32")("which close retires a group", () =
     }
   });
 
+  function registrations(marker: string) {
+    const registered: LiveChildProcess[] = [];
+    unsubscribe.push(
+      onChildProcessRegistered((child) => {
+        if (child.scopeMarker === marker) registered.push(child);
+      }),
+    );
+    return registered;
+  }
+
   it("a marked capture that closes by itself with its group empty retires it", async () => {
     const seen = observe();
     const marker = mintRunScopeMarker();
-    const result = await runCaptureRaw(process.execPath, ["-e", "process.exit(0)"], {
-      env: { ...process.env, ...scopeMarkerEnv(marker) },
-    });
-    expect(result.code).toBe(0);
-    const mine = seen.filter((child) => child.scopeMarker === marker);
-    expect(mine).toHaveLength(1);
-    expect(mine[0]!.processGroup.pgid).toBe(mine[0]!.pid);
+    const registered = registrations(marker);
+    let atOutput: LiveChildProcess[] = [];
+    const result = await runCaptureRaw(
+      process.execPath,
+      ["-e", "setTimeout(() => process.stdout.write('finished\\r\\n'), 100)"],
+      {
+        env: scopeMarkerEnv(marker),
+        timeoutMs: 5000,
+        onOutput: () => {
+          atOutput = liveChildProcesses().filter((c) => c.scopeMarker === marker);
+        },
+      },
+    );
+    expect(result).toEqual({ code: 0, signal: null, stdout: "finished\r\n", stderr: "" });
+    expect(registered).toHaveLength(1);
+    const child = registered[0]!;
+    expect(atOutput).toEqual([child]);
+    expect(child.processGroup.pgid).toBe(child.pid);
+    expect(liveChildProcesses().some((c) => c.pid === child.pid)).toBe(false);
+    expect(seen.filter((c) => c.scopeMarker === marker)).toEqual([child]);
   });
 
   it("a capture whose group still has a member when it closes retires nothing", async () => {
     const seen = observe();
     const marker = mintRunScopeMarker();
+    const registered = registrations(marker);
     // The child leaves a background sibling in its own group (stdio detached, so
     // the capture closes), then exits.
     const result = await runCaptureRaw(
@@ -253,29 +257,33 @@ describe.runIf(process.platform !== "win32")("which close retires a group", () =
       ],
       { env: { ...process.env, ...scopeMarkerEnv(marker) } },
     );
-    expect(result.code).toBe(0);
-    const sibling = Number(result.stdout.trim());
+    const sibling = publishedPid(result.stdout.trim(), "capture sibling");
+    const own = await identify([sibling]);
     try {
+      expect(result.code).toBe(0);
+      expect(registered).toHaveLength(1);
+      expect(await createProcessTableReader().row(sibling)).toMatchObject({
+        pgid: registered[0]!.pid,
+      });
       expect(seen.filter((child) => child.scopeMarker === marker)).toEqual([]);
     } finally {
-      try {
-        process.kill(sibling, "SIGKILL"); // this test's own grandchild, alive in that group
-      } catch {
-        /* already gone */
-      }
+      await endIdentified(own);
     }
   });
 
   it("a stop we asked for retires nothing, whatever the group", async () => {
     const seen = observe();
     const marker = mintRunScopeMarker();
+    const registered = registrations(marker);
     const controller = new AbortController();
     const run = runCaptureRaw(process.execPath, ["-e", "setInterval(()=>{},1000)"], {
       env: { ...process.env, ...scopeMarkerEnv(marker) },
       abortSignal: controller.signal,
     });
     setTimeout(() => controller.abort(), 100);
-    await run;
+    const result = await run;
+    expect(registered).toHaveLength(1);
+    expect(result.termination).toEqual({ status: "confirmed", proof: "group_empty" });
     expect(seen.filter((child) => child.scopeMarker === marker)).toEqual([]);
   });
 });

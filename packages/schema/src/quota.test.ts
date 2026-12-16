@@ -142,6 +142,14 @@ describe("quotaSnapshotAvailability", () => {
       expect(availability.blocking_constraints).toEqual(["weekly_scoped:Fable"]);
       expect(availability.resets_at).toBe(FUTURE);
     }
+    const longNameOnly = [{ ...constraints[0]!, applies_to_models: ["claude-fable-5"] }];
+    expect(
+      quotaSnapshotAvailability({ constraints: longNameOnly }, { now: NOW, model: "Fable" }),
+    ).toMatchObject({
+      state: "exhausted",
+      blocking_constraints: ["weekly_scoped:Fable"],
+      resets_at: FUTURE,
+    });
     // A different model keeps the subject spendable.
     const other = quotaSnapshotAvailability({ constraints }, { now: NOW, model: "gpt-5.6-sol" });
     expect(other.state).toBe("available");
@@ -237,77 +245,47 @@ describe("quotaSnapshotAvailability", () => {
     });
   });
 
-  it("withQuotaAvailability decorates every snapshot and leaves the rest intact", () => {
-    const response: ControlQuotaResponse = {
+  it("decorates single and mixed quota sources without changing the raw response", () => {
+    const oauth: ControlQuotaResponse["snapshots"][number] = {
+      subject: {
+        harness: "claude",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: "work",
+      },
+      source: "claude_oauth_usage",
+      observed_at: NOW.toISOString(),
+      freshness: "fresh",
+      constraints: [constraint({ id: "global", used_ratio: 0.4, resets_at: FUTURE })],
+    };
+    const fable = (id: string) =>
+      constraint({ id, applies_to_models: ["fable"], used_ratio: 1, resets_at: FUTURE });
+    const single: ControlQuotaResponse = {
       snapshots: [
         {
-          subject: {
-            harness: "claude",
-            credential_route: "vendor_native",
-            plan_label: null,
-            subject_id: "abstractdl",
-          },
-          constraints: [
-            constraint({
-              id: "weekly_scoped:Fable",
-              applies_to_models: ["fable"],
-              used_ratio: 1,
-              resets_at: FUTURE,
-            }),
-          ],
-          source: "claude_oauth_usage",
-          observed_at: "2026-08-07T00:00:00.000Z",
-          freshness: "fresh",
+          ...oauth,
+          subject: { ...oauth.subject, subject_id: "single" },
+          constraints: [fable("weekly_scoped:Fable")],
         },
       ],
       absences: [],
       refreshed_at: null,
     };
-    const decorated = withQuotaAvailability(response, { now: NOW });
-    expect(decorated.snapshots[0]?.availability?.state).toBe("available");
-    expect(decorated.snapshots[0]?.availability?.model_scoped_exhaustions).toHaveLength(1);
-    expect(decorated.absences).toEqual([]);
-    expect(decorated.refreshed_at).toBeNull();
-    // The input response is not mutated.
-    expect(response.snapshots[0]).not.toHaveProperty("availability");
-    const scoped = withQuotaAvailability(response, { now: NOW, model: "fable" });
+    const original = structuredClone(single);
+    const alone = withQuotaAvailability(single, { now: NOW });
+    expect(alone.snapshots[0]?.availability?.state).toBe("available");
+    expect(alone.snapshots[0]?.availability?.model_scoped_exhaustions).toHaveLength(1);
+    expect(alone.absences).toEqual([]);
+    expect(alone.refreshed_at).toBeNull();
+    expect(single.snapshots[0]).not.toHaveProperty("availability");
+    const scoped = withQuotaAvailability(single, { now: NOW, model: "fable" });
     expect(scoped.snapshots[0]?.availability?.state).toBe("exhausted");
-  });
+    expect(single).toStrictEqual(original);
 
-  it("decorates every source independently without mutating the raw multi-source response", () => {
     const response: ControlQuotaResponse = {
       snapshots: [
-        {
-          subject: {
-            harness: "claude",
-            credential_route: "vendor_native",
-            plan_label: null,
-            subject_id: "work",
-          },
-          constraints: [constraint({ id: "global", used_ratio: 0.4, resets_at: FUTURE })],
-          source: "claude_oauth_usage",
-          observed_at: NOW.toISOString(),
-          freshness: "fresh",
-        },
-        {
-          subject: {
-            harness: "claude",
-            credential_route: "vendor_native",
-            plan_label: null,
-            subject_id: "work",
-          },
-          constraints: [
-            constraint({
-              id: "fable_only",
-              applies_to_models: ["fable"],
-              used_ratio: 1,
-              resets_at: FUTURE,
-            }),
-          ],
-          source: "claude_statusline",
-          observed_at: NOW.toISOString(),
-          freshness: "fresh",
-        },
+        oauth,
+        { ...oauth, source: "claude_statusline", constraints: [fable("fable_only")] },
       ],
       absences: [],
       refreshed_at: null,

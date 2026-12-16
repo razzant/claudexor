@@ -128,7 +128,10 @@ echo 1.0.0
     const home = root();
     const path = join(home, "custom/wrapper");
     executable(path, "vendor-cli 2.0.0");
-    const sourceEnv = { HOME: home, PATH: "", FIXTURE_BIN: path };
+    const bin = join(home, "bin");
+    const competing = join(bin, "fixture-program");
+    executable(competing, "vendor-cli 9.0.0");
+    const sourceEnv = { HOME: home, PATH: bin, FIXTURE_BIN: path };
     expect(resolveSelectedProgram(fixture, { sourceEnv, environment: sourceEnv })).toMatchObject({
       path,
       version: "2.0.0",
@@ -136,6 +139,10 @@ echo 1.0.0
       overrideValue: path,
     });
     rmSync(path);
+    const fallback = { HOME: home, PATH: bin };
+    expect(
+      resolveSelectedProgram(fixture, { sourceEnv: fallback, environment: fallback }),
+    ).toMatchObject({ path: competing, version: "9.0.0" });
     expect(resolveSelectedProgram(fixture, { sourceEnv, environment: sourceEnv }).path).toBeNull();
   });
   it("observes a version changed behind an unchanged wrapper and masks only an old launcher", () => {
@@ -445,12 +452,12 @@ exit 9
     });
     expect(asked!.env).toEqual({ ...plain!.env, FIXTURE_UPDATE: "off" });
 
-    // A cancelled declared question stays unknown; the fixture would answer after 20 s.
+    // Without cancellation the fixture answers well before the independent 10s timeout.
     const slow = join(home, "slow");
     const slowLog = join(home, "slow-log");
     writeFileSync(
       slow,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${slowLog}'\n/bin/sleep 20\necho vendor 1.0.111\n`,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${slowLog}'\n/bin/sleep 2\necho vendor 1.0.111\n`,
       { mode: 0o755 },
     );
     const controller = new AbortController();
@@ -461,6 +468,7 @@ exit 9
     await vi.waitFor(() => expect(existsSync(slowLog)).toBe(true), { timeout: 10_000 });
     controller.abort();
     expect(await asking).toMatchObject({ path: slow, version: null });
+    expect(capture.mock.lastCall?.[2]?.abortSignal).toBe(controller.signal);
     expect(readFileSync(slowLog, "utf8").trim().split("\n")).toEqual([
       "--fixture-no-update --version",
     ]);

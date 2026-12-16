@@ -30,16 +30,15 @@ describe("prompt-cache lifetime contract", () => {
 
   it("the receipt is strict and keeps unknown counts null", () => {
     expect(PromptCacheTtlReceipt.parse(receipt)).toEqual(receipt);
-    expect(
-      PromptCacheTtlReceipt.parse({
-        ...receipt,
-        requested: null,
-        submitted: null,
-        observed: "unknown",
-        write_5m_tokens: null,
-        write_1h_tokens: null,
-      }).observed,
-    ).toBe("unknown");
+    const unknown = {
+      ...receipt,
+      requested: null,
+      submitted: null,
+      observed: "unknown",
+      write_5m_tokens: null,
+      write_1h_tokens: null,
+    };
+    expect(PromptCacheTtlReceipt.parse(unknown)).toEqual(unknown);
     expect(PromptCacheTtlReceipt.safeParse({ ...receipt, applied: true }).success).toBe(false);
     expect(PromptCacheTtlReceipt.safeParse({ ...receipt, write_1h_tokens: -1 }).success).toBe(
       false,

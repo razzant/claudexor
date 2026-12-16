@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { mergeEffortLadders } from "@claudexor/schema";
-import { normalizeEffort, resolveEffort } from "./effort.js";
+import { effortRankLadder, normalizeEffort, resolveEffort } from "./effort.js";
 
 /**
  * There is NO static rank table: rank is a level's position in the ladder the
@@ -25,6 +25,15 @@ describe("normalizeEffort against vendor-ordered ladders", () => {
   it("clamps a too-weak request UP to the weakest supported level", () => {
     const MERGED = ["low", "medium", "high", "xhigh"];
     expect(normalizeEffort("low", ["high", "xhigh"], MERGED)).toBe("high");
+    expect(resolveEffort("none", ["high", "max"], ["none", "low", "high", "max"])).toMatchObject({
+      status: "ok",
+      effort: "high",
+      clamped: true,
+      placedBy: "vendor",
+    });
+    expect(resolveEffort("none", ["high", "unranked"], ["none", "low", "high"]).status).toBe(
+      "rejected",
+    );
   });
 
   it("resolves an interior gap downward inside the vendor order", () => {
@@ -33,6 +42,13 @@ describe("normalizeEffort against vendor-ordered ladders", () => {
     expect(normalizeEffort("medium", ["low", "high"], MERGED)).toBe("low");
     // xhigh between high and max is a tie -> high (cheaper).
     expect(normalizeEffort("xhigh", ["high", "max"], MERGED)).toBe("high");
+    // Even when max is nearer, the lower supported level wins.
+    expect(resolveEffort("xhigh", ["low", "max"], MERGED)).toMatchObject({
+      status: "ok",
+      effort: "low",
+      clamped: true,
+      placedBy: "vendor",
+    });
   });
 
   it("returns null when effort is not a tunable surface (empty supported)", () => {
@@ -40,18 +56,17 @@ describe("normalizeEffort against vendor-ordered ladders", () => {
     expect(normalizeEffort("max", [])).toBeNull();
   });
 
-  it("returns null when nothing was requested", () => {
+  it("distinguishes an omitted effort from the explicit level none", () => {
+    for (const effort of [null, "none"]) {
+      expect(resolveEffort(effort, ["none", "high"])).toMatchObject({
+        status: "ok",
+        effort,
+        clamped: false,
+        placedBy: null,
+      });
+    }
     expect(normalizeEffort(null, ["low", "medium", "high"])).toBeNull();
     expect(normalizeEffort(undefined, ["low", "medium", "high"])).toBeNull();
-  });
-
-  it("without a wider ladder, an unadvertised level cannot clamp and is refused", () => {
-    // The degenerate single-list case: the target's own order IS the only order
-    // known, so there is no honest position for `xhigh` here — no invented
-    // "nearest", the caller discloses instead (the claude 2.1.89 shape).
-    expect(normalizeEffort("xhigh", ["low", "medium", "high", "max"])).toBeNull();
-    const check = resolveEffort("xhigh", ["low", "medium", "high", "max"]);
-    expect(check.status).toBe("rejected");
   });
 });
 
@@ -134,12 +149,17 @@ describe("open vocabulary: levels no ladder places", () => {
     // change here. It must not be clamped to a neighbour we merely guessed at.
     const FUTURE = ["low", "medium", "high", "hyper"] as const;
     expect(normalizeEffort("hyper", FUTURE)).toBe("hyper");
-    expect(resolveEffort("hyper", FUTURE)).toMatchObject({
-      status: "ok",
-      effort: "hyper",
-      clamped: false,
-      placedBy: null,
-    });
+    for (const [effort, advertised] of [
+      ["hyper", FUTURE],
+      ["future", ["future"]],
+    ] as const) {
+      expect(resolveEffort(effort, advertised)).toMatchObject({
+        status: "ok",
+        effort,
+        clamped: false,
+        placedBy: null,
+      });
+    }
   });
 
   it("REFUSES a level the ladder cannot place, naming what IS advertised", () => {
@@ -148,13 +168,7 @@ describe("open vocabulary: levels no ladder places", () => {
     expect(check.status).toBe("rejected");
     if (check.status !== "rejected") throw new Error("expected a rejection");
     expect(check.message).toContain("turbo");
-    expect(check.message).toContain("low, medium, high, xhigh");
-  });
-
-  it("never silently downgrades an unplaceable level: the arg builder gets null, not a guess", () => {
-    // A typo must not quietly become `high`. normalizeEffort answers "send no
-    // flag" so the vendor default stands, and the refusal text reaches the user
-    // through the surfaces that can talk back.
+    expect(check.message).toContain("(advertised: low, medium, high, xhigh)");
     expect(normalizeEffort("turbo", ["low", "medium", "high"])).toBeNull();
   });
 
@@ -163,5 +177,18 @@ describe("open vocabulary: levels no ladder places", () => {
     // no honest landing spot either.
     const check = resolveEffort("high", ["hyper", "turbo"], ["low", "high"]);
     expect(check.status).toBe("rejected");
+  });
+});
+
+it("does not turn display tie-breaking between unrelated ladders into effort ranks", () => {
+  const ladder = effortRankLadder([
+    ["low", "high"],
+    ["mild", "strong"],
+  ]);
+  expect(resolveEffort("strong", ["low", "high"], ladder).status).toBe("rejected");
+  expect(resolveEffort("strong", ["strong"], ladder)).toMatchObject({
+    status: "ok",
+    effort: "strong",
+    clamped: false,
   });
 });

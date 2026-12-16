@@ -57,9 +57,10 @@ describe("retained task group page schemas", () => {
   it("keeps empty retained-view qualifiers and actual nullable run binding", () => {
     expect(TaskGroupRunsResult.parse(empty)).toEqual(empty);
     const result = { ...empty, members: [member, { ...member, jobId: "job-b", runId: "run-b" }] };
-    expect(TaskGroupRunsResult.parse(result)).toEqual(result);
-    expect(TaskGroupRunsResult.parse(result).members[0]!.runId).toBeNull();
-    expect(result).not.toHaveProperty("total");
+    const parsed = TaskGroupRunsResult.parse(result);
+    expect(parsed).toEqual(result);
+    expect(parsed.members[0]!.runId).toBeNull();
+    expect(parsed).not.toHaveProperty("total");
   });
 
   it("reuses all compact observations, including explicit unavailable rather than pending:false", () => {
@@ -188,13 +189,30 @@ describe("strict versioned task group cursor codec", () => {
     const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
     expect(() => decodeTaskGroupCursor(encoded)).toThrow();
   });
+  const valid = Buffer.from(JSON.stringify(cursor));
+  // The final Q and R differ only in unused base64 bits.
+  const noncanonical = valid.toString("base64url").slice(0, -1) + "R";
+  const overlong = { ...cursor, last: { ...cursor.last, id: "x".repeat(1600) } };
+  const longToken = Buffer.from(JSON.stringify(overlong)).toString("base64url");
   it.each([
-    "",
-    "not a cursor",
-    "a".repeat(2049),
-    Buffer.from("null").toString("base64url"),
-    Buffer.from("[]").toString("base64url"),
-  ])("rejects invalid encoding without an empty-page fallback: %s", (value) => {
-    expect(() => decodeTaskGroupCursor(value)).toThrow();
+    ["empty", ""],
+    ["not base64url", "not a cursor"],
+    ["overlong garbage", "a".repeat(2049)],
+    ["null", Buffer.from("null").toString("base64url")],
+    ["array", Buffer.from("[]").toString("base64url")],
+    ["noncanonical", noncanonical],
+    ["valid payload over 2048 characters", longToken],
+  ])("rejects invalid encoding without an empty-page fallback: %s", (_case, value) => {
+    if (value === noncanonical) {
+      expect(value).not.toBe(valid.toString("base64url"));
+      expect(Buffer.from(value, "base64url")).toEqual(valid);
+    }
+    if (value === longToken) {
+      expect(value.length).toBeGreaterThan(2048);
+      expect(TaskGroupCursor.parse(overlong)).toEqual(overlong);
+    }
+    expect(() => decodeTaskGroupCursor(value)).toThrow(
+      expect.objectContaining({ code: "invalid_task_group_cursor", status: 400, retryable: false }),
+    );
   });
 });

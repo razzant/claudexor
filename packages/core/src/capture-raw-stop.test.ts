@@ -5,7 +5,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runCaptureRaw, type CaptureTermination } from "./proc.js";
 import { ProcessGroupService } from "./process-group.js";
 import type { ProcessIdentityReader } from "./process-identity.js";
-import { endIdentified, startOf, type Identity } from "./test-support/process-fixtures.js";
+import {
+  endIdentified,
+  publishedPid,
+  startOf,
+  type Identity,
+} from "./test-support/process-fixtures.js";
 
 const posix = process.platform !== "win32";
 
@@ -17,7 +22,7 @@ const remember = (pid: number): void => {
 };
 /** End this test's own processes by measured identity (`endIdentified`). */
 const endOwn = (): Promise<void> => endIdentified(own);
-afterEach(endOwn);
+afterEach(() => endIdentified(own.splice(0)));
 
 const until = async (what: string, ok: () => boolean, ms = 10_000): Promise<void> => {
   const end = Date.now() + ms;
@@ -46,16 +51,10 @@ const parentWithSurvivor = (holdPipes: boolean): string[] => [
   `,
 ];
 
-const grandchildOf = (stdout: string): number => Number(/grandchild (\d+)/.exec(stdout)?.[1]);
+const grandchildOf = (stdout: string) =>
+  publishedPid(/grandchild (\d+)/.exec(stdout)?.[1] ?? "", "capture grandchild");
 
 describe.runIf(posix)("runCaptureRaw stop outcome (#694)", () => {
-  it("an ordinary run carries no stop outcome and keeps its exact bytes", async () => {
-    const r = await runCaptureRaw(process.execPath, ["-e", "process.stdout.write('a\\r\\nb')"]);
-    expect(r.stdout).toBe("a\r\nb");
-    expect(r.termination).toBeUndefined();
-    expect(r.drain).toBeUndefined();
-  });
-
   it("a stopped child whose group is empty is confirmed", async () => {
     const controller = new AbortController();
     const running = runCaptureRaw(process.execPath, ["-e", "setInterval(()=>{},1000)"], {
@@ -142,17 +141,32 @@ describe.runIf(posix)("runCaptureRaw stop outcome (#694)", () => {
     const service = new ProcessGroupService({
       signalProcessGroup: (pgid, signal) => {
         groupSignals.push([pgid, signal]);
-        process.kill(pgid, signal);
+        if (groupSignals.length === 1 && signal === "SIGINT") process.kill(pgid, signal);
       },
     });
+    const attempts: Array<{
+      signal: NodeJS.Signals;
+      exited: boolean;
+      result: ReturnType<ProcessGroupService["signal"]>;
+    }> = [];
+    const signalGroup = service.signal.bind(service);
+    let exited = false;
+    service.signal = (handle, signal) => {
+      const result = signalGroup(handle, signal);
+      attempts.push({ signal, exited, result });
+      return result;
+    };
     const controller = new AbortController();
     let stdout = "";
     const running = runCaptureRaw(process.execPath, parentWithSurvivor(true), {
+      onExit: () => {
+        exited = true;
+      },
       abortSignal: controller.signal,
       processGroups: service,
       cancelKillDelayMs: 500,
-      exitDrainMs: 200,
-      exitDrainMaxMs: 3_000,
+      exitDrainMs: 1200,
+      exitDrainMaxMs: 3000,
       stdoutProjection: {
         write: (chunk) => {
           stdout += chunk.toString();
@@ -167,6 +181,10 @@ describe.runIf(posix)("runCaptureRaw stop outcome (#694)", () => {
     // SIGINT reached the whole group (the leader died of it); the 500 ms SIGKILL
     // found the leader missing and was refused.
     expect(groupSignals.map(([, s]) => s)).toEqual(["SIGINT"]);
+    expect(attempts).toMatchObject([
+      { signal: "SIGINT", exited: false, result: { status: "sent" } },
+      { signal: "SIGKILL", exited: true, result: { status: "unknown", reason: "missing_leader" } },
+    ]);
     expect(r.termination).toMatchObject({ status: "unconfirmed", directExited: true });
   });
 

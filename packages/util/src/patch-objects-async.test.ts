@@ -145,25 +145,43 @@ describe("awaited run-patch publication (#688)", () => {
       reached,
       release: new Promise<void>((resolve) => (release = resolve)),
     };
-    const first = writePatchObjectAsync(dir, join(dir, "a", "patch.diff"), patch);
-    await atObjectRename;
-    io.touched = [];
-    const second = writePatchObjectAsync(dir, join(dir, "b", "patch.diff"), patch);
-    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
-    // Direction 1: while the first holds its object rename, the second has not
-    // even read the cache entry the first is about to publish.
-    expect(io.touched).toEqual([]);
-    release();
-    await Promise.all([first, second]);
-    // Direction 2: both published, the second reusing the first's object.
-    expect(fs.readFileSync(join(dir, "b", "patch.diff"), "utf8")).toBe(patch);
-    expect(fs.statSync(join(dir, "a", "patch.diff")).ino).toBe(
-      fs.statSync(join(dir, "b", "patch.diff")).ino,
-    );
-    // Different bytes are not held behind it.
-    io.touched = [];
-    await writePatchObjectAsync(dir, join(dir, "c", "patch.diff"), "other bytes\n");
-    expect(io.touched.length).toBeGreaterThan(0);
+    const pool = Symbol.for("claudexor.libuvPoolSize");
+    const global = globalThis as Record<symbol, unknown>;
+    const previous = global[pool];
+    global[pool] = 4; // Two write slots, one held by the first object rename.
+    const a = join(dir, "a", "patch.diff");
+    const b = join(dir, "b", "patch.diff");
+    const c = join(dir, "c", "patch.diff");
+    const pending: Promise<void>[] = [];
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    try {
+      pending.push(writePatchObjectAsync(dir, a, patch));
+      await atObjectRename;
+      io.touched = [];
+      const same = writePatchObjectAsync(dir, b, patch);
+      const other = writePatchObjectAsync(dir, c, "other bytes\n");
+      pending.push(same, other);
+      // A global queue would deadlock. Unblock it so we can inspect actual publication order.
+      guard = setTimeout(release, 5000);
+      await other;
+      expect(fs.existsSync(c)).toBe(true);
+      expect(io.touched).not.toContain(a);
+      expect(fs.readFileSync(c, "utf8")).toBe("other bytes\n");
+      expect(io.touched).toContain(c);
+      expect(io.touched).not.toContain(object);
+      expect(io.touched).not.toContain(b);
+    } finally {
+      clearTimeout(guard);
+      release();
+      io.holdObjectRename = null;
+      if (previous === undefined) delete global[pool];
+      else global[pool] = previous;
+      await Promise.allSettled(pending);
+    }
+    await Promise.all(pending);
+    expect(fs.readFileSync(a, "utf8")).toBe(patch);
+    expect(fs.readFileSync(b, "utf8")).toBe(patch);
+    expect(fs.statSync(a).ino).toBe(fs.statSync(b).ino);
   });
 
   it("keeps an object from a retention pass while its publication is in flight, and collects a finished one (#704)", async () => {
@@ -187,13 +205,16 @@ describe("awaited run-patch publication (#688)", () => {
       return fs.promises.link(from, to);
     });
     const publication = writePatchObjectAsync(dir, target, patch);
-    await atLink;
-    expect(fs.statSync(object).nlink).toBe(1);
-    // Direction 1: the pass leaves the object in flight, and the publication
-    // completes with the exact bytes.
-    await expect(prunePatchObjects(dir, false)).resolves.toBe(Buffer.byteLength(stale));
-    release();
-    await publication;
+    try {
+      await atLink;
+      expect(fs.statSync(object).nlink).toBe(1);
+      // Direction 1: the pass leaves the object in flight, and the publication
+      // completes with the exact bytes.
+      await expect(prunePatchObjects(dir, false)).resolves.toBe(Buffer.byteLength(stale));
+    } finally {
+      release();
+      await publication;
+    }
     expect(fs.readFileSync(target, "utf8")).toBe(patch);
     expect(fs.statSync(target).ino).toBe(fs.statSync(object).ino);
     // Direction 2: once no run path holds it, a later pass collects it too.

@@ -47,23 +47,30 @@ describe("main-thread work by class (timing.work)", () => {
     expect(launchMs).toBeGreaterThanOrEqual(5);
     expect(handlerMs).toBeGreaterThanOrEqual(5);
     // The commit and the launch are not counted again inside the handler.
-    expect(handlerMs + launchMs + committed).toBeLessThanOrEqual(elapsed + 0.01);
     expect(handlerMs).toBeLessThan(elapsed - committed - launchMs + 0.01);
   });
 
   it("ends a section when its body returns a promise, and still records a throwing one", async () => {
-    const before = total("journal.append").count;
-    await measureWork("journal.append", async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+    const before = total("journal.append");
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
     });
-    expect(total("journal.append").count).toBe(before + 1);
-    expect(total("journal.append").maxMs).toBeLessThan(20);
+    const start = performance.now();
+    const result = measureWork("journal.append", () => pending);
+    const elapsed = performance.now() - start;
+    const returned = total("journal.append");
+    expect(returned.count).toBe(before.count + 1);
+    expect(returned.maxMs).toBeLessThanOrEqual(Math.max(before.maxMs, elapsed + 0.01));
+    finish();
+    await result;
+    expect(total("journal.append")).toEqual(returned);
     expect(() =>
       measureWork("journal.append", () => {
         throw new Error("refused");
       }),
     ).toThrow("refused");
-    expect(total("journal.append").count).toBe(before + 2);
+    expect(total("journal.append").count).toBe(before.count + 2);
   });
 
   it("keeps run streams per harness, folds past 64 keys into other, and closes windows", () => {

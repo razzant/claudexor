@@ -7,6 +7,7 @@ import {
   liveChildProcesses,
   onChildProcessRegistered,
   registerChildProcess,
+  retireChildProcess,
   unregisterChildProcess,
 } from "./process-registry.js";
 import { mintRunScopeMarker } from "./process-scope.js";
@@ -122,12 +123,15 @@ describe("process registry scope marker", () => {
         expect(liveChildProcesses().find((c) => c.pid === pid)?.scopeMarker).toBeUndefined();
         // Only the exact registration is removed: the earlier one's removal (its
         // close, error or stop) leaves the later one under the same pid.
+        expect(latest).not.toBeNull();
+        retireChildProcess(first!, () => true);
+        expect(liveChildProcesses().find((c) => c.pid === pid)).toBe(latest);
         unregisterChildProcess(first);
         expect(liveChildProcesses().find((c) => c.pid === pid)).toBe(latest);
       } finally {
         unregisterChildProcess(latest);
-        expect(liveChildProcesses().some((c) => c.pid === pid)).toBe(false);
         child.kill("SIGKILL");
+        expect(liveChildProcesses().some((c) => c.pid === pid)).toBe(false);
       }
     },
   );

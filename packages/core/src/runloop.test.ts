@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { processTiming } from "@claudexor/util";
@@ -91,11 +91,13 @@ describe("runCliHarness one-shot input", () => {
   }, 15_000);
 
   it("refuses competing one-shot and bidirectional stdin owners before spawn", async () => {
+    const spawn = vi.fn<typeof spawnProcess>(async function* () {});
     const collect = async (): Promise<void> => {
       for await (const _event of runCliHarness({
         bin: process.execPath,
         args: ["-e", "process.exit(0)"],
         input: "one shot",
+        spawn,
         spec: spec(),
         parseEvent: () => [],
         session: {
@@ -109,6 +111,7 @@ describe("runCliHarness one-shot input", () => {
     };
 
     await expect(collect()).rejects.toThrow(/mutually exclusive stdin owners/);
+    expect(spawn).not.toHaveBeenCalled();
   });
 });
 
@@ -282,48 +285,56 @@ describe("runCliHarness proven-death terminal", () => {
     "setTimeout(() => {}, 5000)",
   ].join(";");
 
-  it("emits an error + termination_unconfirmed completed payload when death is unconfirmed", async () => {
-    const ac = new AbortController();
-    const runSpec = HarnessRunSpec.parse({
-      session_id: "ses-unconfirmed",
-      intent: "implement",
-      prompt: "hi",
-      cwd: process.cwd(),
-    });
-    runSpec.extra["abortSignal"] = ac.signal;
-    const events: HarnessEvent[] = [];
-    for await (const ev of runCliHarness({
-      bin: process.execPath,
-      args: ["-e", quickBin],
-      spec: runSpec,
-      parseEvent: (obj) => {
-        const o = obj as Record<string, unknown>;
-        if (o["type"] === "ready") {
-          ac.abort();
-          return [];
-        }
-        return null;
-      },
-      reap: async () => ({
-        state: "unconfirmed",
+  it.each([
+    { unresolved: [{ pgid: 999, reason: "leader identity unreadable" }] },
+    { unresolved: [] },
+  ])(
+    "reports unconfirmed death separately from harness failures (unresolved: $unresolved)",
+    async ({ unresolved }) => {
+      const ac = new AbortController();
+      const runSpec = HarnessRunSpec.parse({
+        session_id: "ses-unconfirmed",
+        intent: "implement",
+        prompt: "hi",
+        cwd: process.cwd(),
+      });
+      runSpec.extra["abortSignal"] = ac.signal;
+      const events: HarnessEvent[] = [];
+      for await (const ev of runCliHarness({
+        bin: process.execPath,
+        args: ["-e", quickBin],
+        spec: runSpec,
+        parseEvent: (obj) => {
+          const o = obj as Record<string, unknown>;
+          if (o["type"] === "ready") {
+            ac.abort();
+            return [];
+          }
+          return null;
+        },
+        reap: async () => ({
+          state: "unconfirmed",
+          survivors: [424242],
+          unresolved,
+        }),
+      })) {
+        events.push(ev);
+      }
+      // Disclosed as an error event (non-clean) ...
+      const err = events.find((e) => e.type === "error");
+      expect(err, "unconfirmed death error emitted").toBeTruthy();
+      expect(err?.error).toMatch(/could not confirm process death/i);
+      // ... and as a typed field on the terminal completed event.
+      const completed = events.at(-1);
+      expect(completed?.type).toBe("completed");
+      expect(completed?.payload?.["termination_unconfirmed"]).toEqual({
         survivors: [424242],
-        unresolved: [{ pgid: 999, reason: "leader identity unreadable" }],
-      }),
-    })) {
-      events.push(ev);
-    }
-    // Disclosed as an error event (non-clean) ...
-    const err = events.find((e) => e.type === "error");
-    expect(err, "unconfirmed death error emitted").toBeTruthy();
-    expect(err?.error).toMatch(/could not confirm process death/i);
-    // ... and as a typed field on the terminal completed event.
-    const completed = events.at(-1);
-    expect(completed?.type).toBe("completed");
-    const tu = completed?.payload?.["termination_unconfirmed"] as
-      { survivors?: number[]; unresolved?: unknown[] } | undefined;
-    expect(tu?.survivors).toEqual([424242]);
-    expect(tu?.unresolved).toHaveLength(1);
-  }, 15_000);
+        unresolved,
+      });
+      expect(completed?.payload).not.toHaveProperty("harness_reported_error");
+    },
+    15_000,
+  );
 });
 
 describe("runCliHarness post-exit drain disclosure", () => {
@@ -358,21 +369,20 @@ describe("runCliHarness post-exit drain disclosure", () => {
     return events;
   };
 
-  it("discloses a forced closure on the completed payload and keeps the result", async () => {
-    const events = await run(true);
-    expect(events.find((event) => event.final)?.text).toBe("kept");
-    expect(events.some((event) => event.type === "error")).toBe(false);
-    const completed = events.at(-1);
-    expect(completed?.type).toBe("completed");
-    expect(completed?.payload?.["exit_code"]).toBe(0);
-    expect(completed?.payload?.["output_drain"]).toBe("truncated");
-  }, 15_000);
-
-  it("adds no drain disclosure when the pipe closes with the process (control)", async () => {
-    const events = await run(false);
-    expect(events.find((event) => event.final)?.text).toBe("kept");
-    expect(events.at(-1)?.payload).not.toHaveProperty("output_drain");
-  }, 15_000);
+  it.each([true, false])(
+    "keeps the result and discloses only forced closure (pipe held %s)",
+    async (holdPipe) => {
+      const events = await run(holdPipe);
+      expect(events.find((event) => event.final)?.text).toBe("kept");
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      const completed = events.at(-1);
+      expect(completed?.type).toBe("completed");
+      expect(completed?.payload?.["exit_code"]).toBe(0);
+      if (holdPipe) expect(completed?.payload?.["output_drain"]).toBe("truncated");
+      else expect(completed?.payload).not.toHaveProperty("output_drain");
+    },
+    15_000,
+  );
 });
 
 // GH #120: the redacted stderr tail must ride the terminal completed payload on
@@ -596,29 +606,6 @@ describe("runCliHarness harness_reported_error terminal fact", () => {
     expect(reported(events)).toBe(false);
   }, 15_000);
 
-  it("stays quiet on an UNCONFIRMED termination", async () => {
-    const ac = new AbortController();
-    const runSpec = spec();
-    runSpec.extra["abortSignal"] = ac.signal;
-    const events = await run(
-      {
-        args: [
-          "-e",
-          "console.log(JSON.stringify({ type: 'ok' })); process.on('SIGINT', () => process.exit(0)); setTimeout(() => {}, 5000)",
-        ],
-        parseEvent: (obj) => {
-          if ((obj as Record<string, unknown>)["type"] === "ok") ac.abort();
-          return [];
-        },
-        reap: async () => ({ state: "unconfirmed", survivors: [424242], unresolved: [] }),
-      },
-      runSpec,
-    );
-    expect(events.find((e) => e.type === "error")?.error).toMatch(/could not confirm/i);
-    expect(events.at(-1)?.payload?.["termination_unconfirmed"]).toBeTruthy();
-    expect(reported(events)).toBe(false);
-  }, 15_000);
-
   it("stays quiet on a clean exit", async () => {
     const events = await run({ args: ["-e", "console.log(JSON.stringify({ type: 'ok' }))"] });
     expect(events.some((e) => e.type === "error")).toBe(false);
@@ -693,6 +680,18 @@ describe("runCliHarness session onIo + hold", () => {
       bin: process.execPath,
       args: ["-e", FAKE_MULTI_TURN_CLI],
       spec: spec(),
+      spawn: (bin, args, options) =>
+        spawnProcess(bin, args, {
+          ...options,
+          onSpawn: (io) =>
+            options?.onSpawn?.({
+              ...io,
+              write(data) {
+                io.write(data);
+                calls.push(data);
+              },
+            }),
+        }),
       parseEvent: (obj) => ((obj as Record<string, unknown>)["type"] === "result" ? [] : null),
       session: {
         initialStdin: userFrame,
@@ -704,7 +703,7 @@ describe("runCliHarness session onIo + hold", () => {
     })) {
       events.push(ev);
     }
-    expect(calls).toEqual(["io:ses-loop", "null:ses-loop"]);
+    expect(calls).toEqual([userFrame, "io:ses-loop", "null:ses-loop"]);
     expect(events.at(-1)).toMatchObject({ type: "completed", payload: { exit_code: 0 } });
   }, 15_000);
 

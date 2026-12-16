@@ -113,14 +113,21 @@ describe("deferred one-shot typed success", () => {
     expect(deferredMessageHold("succeeded", null)?.code).toBe("predecessor_facts_unavailable");
     expect(hold({ ...receipt(), run_id: "foreign" })?.code).toBe("predecessor_facts_unavailable");
     expect(hold(receipt(), "failed")?.code).toBe("predecessor_failed");
+    const failed = receipt();
+    failed.outcome.lifecycle = "failed";
+    failed.outcome.reason = "harness_failed";
+    expect(hold(failed, "succeeded")?.code).toBe("predecessor_facts_unavailable");
     const facts = receipt();
     facts.gates.configured = true;
     expect(hold(facts)?.code).toBe("predecessor_facts_unavailable");
   });
   it("requires canonical useful ready output", () => {
     const facts = receipt();
-    facts.deliverable = { present: false, kind: null, path: null, producer_attempt_id: null };
     facts.presentation = { state: "diagnostic", primary: null };
+    expect(hold(facts)?.code).toBe("predecessor_output_unavailable");
+    facts.deliverable = { present: false, kind: null, path: null, producer_attempt_id: null };
+    expect(hold(facts)?.code).toBe("predecessor_output_unavailable");
+    facts.presentation = { state: "ready", primary: null };
     expect(hold(facts)?.code).toBe("predecessor_output_unavailable");
   });
   it("replacement and clear carry no executable controls or alternate target", () => {
@@ -131,14 +138,20 @@ describe("deferred one-shot typed success", () => {
       prompt: "Verify the result",
       attachments: [],
     };
-    expect(DeferredMessageMutation.safeParse(edit).success).toBe(true);
-    for (const extra of [
-      { access: "full_access" },
-      { predecessorId: "other" },
-      { controls: { credentialProfileId: "other" } },
-      { force: true },
-    ]) {
-      expect(DeferredMessageMutation.safeParse({ ...edit, ...extra }).success).toBe(false);
+    const clear = { action: "clear", draftId: "draft-1", expectedRevision: 1 };
+    expect(
+      DeferredMessageMutation.safeParse({ action: "clear", expectedRevision: 1 }).success,
+    ).toBe(false);
+    for (const change of [edit, clear]) {
+      expect(DeferredMessageMutation.safeParse(change).success).toBe(true);
+      for (const extra of [
+        { access: "full_access" },
+        { predecessorId: "other" },
+        { controls: { credentialProfileId: "other" } },
+        { force: true },
+      ]) {
+        expect(DeferredMessageMutation.safeParse({ ...change, ...extra }).success).toBe(false);
+      }
     }
     expect(
       DeferredMessageMutation.safeParse({

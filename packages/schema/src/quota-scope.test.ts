@@ -84,6 +84,17 @@ describe("withCurrentQuotaScopes (restore-only compatibility)", () => {
       },
     });
     expect(withCurrentQuotaScopes(codex)).toBe(codex);
+
+    // Even a retired alias list is untouched outside its producing harness and source.
+    const aliases = [{ id: "cooldown", applies_to_models: ["opus", "best"] }];
+    for (const other of [
+      snapshot(aliases, { subject: cursorBase.subject, source: "claude_api_retry" }),
+      snapshot(aliases, { source: "claude_statusline" }),
+    ]) {
+      const original = structuredClone(other);
+      expect(withCurrentQuotaScopes(other)).toBe(other);
+      expect(other).toEqual(original);
+    }
   });
 
   it("drops a single-window record whose only window had an unknown scope", () => {
@@ -174,6 +185,7 @@ describe("withCurrentQuotaScopes (restore-only compatibility)", () => {
       source: "claude_oauth_usage",
     });
     expect(withCurrentQuotaScopes(claudeEpoch)).toBe(claudeEpoch);
+    expect(claudeEpoch.constraints[0]?.resets_at).toBe("1970-01-01T00:00:00Z");
   });
 });
 

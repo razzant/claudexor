@@ -6,6 +6,25 @@ import {
   UnsupportedOutputSchemaError,
 } from "./output-schema.js";
 
+function expectUnsupported(check: () => unknown, message: RegExp) {
+  let refusal: unknown;
+  try {
+    check();
+  } catch (error) {
+    refusal = error;
+  }
+  expect(refusal).toBeInstanceOf(UnsupportedOutputSchemaError);
+  expect(refusal).toMatchObject({
+    message: expect.stringMatching(message),
+    code: "invalid_output_schema",
+    status: 400,
+    retryable: false,
+  });
+  expect((refusal as UnsupportedOutputSchemaError).requiredActions).toEqual([
+    "fix the output schema and retry the run",
+  ]);
+}
+
 describe("strictifyOutputSchema", () => {
   it("restores adapter-created nulls only for optional non-nullable properties", () => {
     const schema = {
@@ -112,7 +131,10 @@ describe("strictifyOutputSchema", () => {
     };
 
     expect(normalizeUserOutputSchema(source)).toBe(source);
-    expect(strictifyOutputSchema(source)).toMatchObject({
+    const transport = strictifyOutputSchema(source);
+    expect(transport).not.toHaveProperty("$defs");
+    expect(transport).not.toHaveProperty("properties.result.$ref");
+    expect(transport).toMatchObject({
       properties: {
         result: {
           type: "object",
@@ -185,15 +207,17 @@ describe("strictifyOutputSchema", () => {
   });
 
   it.each([
-    ["external", "https://example.test/schema.json#/$defs/result"],
-    ["missing", "#/$defs/missing"],
-  ])("rejects %s refs before provider invocation", (_label, ref) => {
-    expect(() =>
-      normalizeUserOutputSchema({
-        type: "object",
-        properties: { result: { $ref: ref } },
-      }),
-    ).toThrow(UnsupportedOutputSchemaError);
+    ["external", "https://example.test/schema.json#/$defs/result", /external refs are unsupported/],
+    ["missing", "#/$defs/missing", /does not resolve/],
+  ])("rejects %s refs before provider invocation", (_label, ref, message) => {
+    expectUnsupported(
+      () =>
+        normalizeUserOutputSchema({
+          type: "object",
+          properties: { result: { $ref: ref } },
+        }),
+      message,
+    );
   });
 
   it("rejects cyclic local refs before provider invocation", () => {
@@ -315,25 +339,6 @@ describe("strictifyOutputSchema", () => {
     ).toThrow(/nested \$id scopes/);
   });
 
-  it("shape refusals carry the typed invalid_output_schema contract", () => {
-    // Fail-closed refusals must flow the daemon's W24 errorCode/errorStatus
-    // path exactly like compile failures — never an untyped 500.
-    try {
-      normalizeUserOutputSchema({
-        type: "object",
-        properties: { x: { $ref: "https://example.test/remote.json#/x" } },
-      });
-      expect.unreachable("external $ref must be refused");
-    } catch (err) {
-      expect(err).toBeInstanceOf(UnsupportedOutputSchemaError);
-      const typed = err as UnsupportedOutputSchemaError;
-      expect(typed.code).toBe("invalid_output_schema");
-      expect(typed.status).toBe(400);
-      expect(typed.retryable).toBe(false);
-      expect(typed.requiredActions).toEqual(["fix the output schema and retry the run"]);
-    }
-  });
-
   it("round-trips an own __proto__ key as data instead of dropping it", () => {
     // JSON.parse creates "__proto__" as an OWN property; plain assignment in
     // the transport copy would hit the Object.prototype setter and silently
@@ -359,26 +364,30 @@ describe("strictifyOutputSchema", () => {
       }),
     ).toThrow(/external refs are unsupported/);
 
-    expect(() =>
-      normalizeUserOutputSchema({
-        type: "object",
-        properties: { ok: { type: "boolean" } },
-        junk: { $ref: "#/properties/ok" },
-        holder: { keep: { $ref: "#/properties/ok" } },
-      }),
-    ).toThrow(/\$ref under non-schema key/);
+    const local = { $ref: "#/properties/ok" };
+    for (const extra of [{ junk: local }, { holder: { keep: local } }]) {
+      expect(() =>
+        normalizeUserOutputSchema({
+          type: "object",
+          properties: { ok: { type: "boolean" } },
+          ...extra,
+        }),
+      ).toThrow(/\$ref under non-schema key/);
+    }
   });
 
   it("refuses a flat linear $ref chain as a typed depth refusal, not stack exhaustion", () => {
     const defs: Record<string, unknown> = { link0: { type: "boolean" } };
     for (let i = 1; i <= 300; i++) defs[`link${i}`] = { $ref: `#/$defs/link${i - 1}` };
-    expect(() =>
-      strictifyOutputSchema({
-        type: "object",
-        properties: { x: { $ref: "#/$defs/link300" } },
-        $defs: defs,
-      }),
-    ).toThrow(/nests past 256 levels/);
+    expectUnsupported(
+      () =>
+        strictifyOutputSchema({
+          type: "object",
+          properties: { x: { $ref: "#/$defs/link300" } },
+          $defs: defs,
+        }),
+      /nests past 256 levels/,
+    );
   });
 
   it("refuses schema nesting past the typed depth ceiling", () => {
@@ -386,7 +395,7 @@ describe("strictifyOutputSchema", () => {
     for (let i = 0; i < 300; i++) {
       leaf = { type: "object", properties: { next: leaf } };
     }
-    expect(() => normalizeUserOutputSchema(leaf)).toThrow(/nesting exceeds/);
+    expectUnsupported(() => normalizeUserOutputSchema(leaf), /nesting exceeds/);
   });
 
   it("refuses a local-ref expansion that exceeds the transport budget", () => {

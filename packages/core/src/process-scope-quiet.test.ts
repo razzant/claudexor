@@ -297,7 +297,10 @@ describe("preparationQuiet (#694 r10 B)", () => {
         scopeStartAt: openedAt,
       };
       const held = await preparationQuiet({ marker, groups: [] }, { sources, deadlineMs: 800 });
-      expect(held.status).toBe("held");
+      expect(held).toMatchObject({
+        status: "held",
+        reasons: expect.arrayContaining([`scope member ${child.pid} is alive`]),
+      });
       expect(child.exitCode).toBeNull();
       expect(child.signalCode).toBeNull();
       child.kill("SIGKILL");

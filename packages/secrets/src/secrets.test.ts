@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,33 +19,17 @@ vi.mock("@claudexor/util", async (importOriginal) => {
 });
 
 import { SecretStore, isManagedSecretName, resolveSecret } from "./index.js";
-import { rmSync as __rmSyncReap } from "node:fs";
-import { afterAll as __afterAllReap } from "vitest";
 
-// W-h: reap every temp dir this suite creates so the gate stops leaking tmpdirs.
-const __reapDirs: string[] = [];
-function reapMk(...args: Parameters<typeof mkdtempSync>): string {
-  const dir = mkdtempSync(...args);
-  __reapDirs.push(dir);
-  return dir;
-}
-__afterAllReap(() => {
-  for (const dir of __reapDirs.splice(0)) __rmSyncReap(dir, { recursive: true, force: true });
-}, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-
-let prev: string | undefined;
-
+let root: string;
 beforeEach(() => {
   durability.observeDirectoryFsync.mockReset();
-  prev = process.env.CLAUDEXOR_CONFIG_DIR;
-  process.env.CLAUDEXOR_CONFIG_DIR = reapMk(join(tmpdir(), "claudexor-secrets-"));
+  root = mkdtempSync(join(tmpdir(), "claudexor-secrets-"));
+  vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
 });
-
 afterEach(() => {
-  if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-  else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-  delete process.env.MY_API_KEY;
-});
+  vi.unstubAllEnvs();
+  rmSync(root, { recursive: true, force: true });
+}, 0);
 
 describe("SecretStore backend", () => {
   it("is unconditionally file-only", () => {
@@ -93,11 +77,16 @@ describe("SecretStore (file backend)", () => {
 });
 
 describe("resolveSecret", () => {
-  it("resolves the stored value (the env/helper indirections were retired)", () => {
+  it("disables default resolution independently of an explicit scoped store", () => {
     const store = new SecretStore();
     store.set("KEY", "from-store");
+    vi.stubEnv("CLAUDEXOR_DISABLE_STORED_SECRETS", undefined);
+    expect(resolveSecret("KEY")).toBe("from-store");
     expect(resolveSecret("KEY", { store })).toBe("from-store");
     expect(resolveSecret("MISSING", { store })).toBeNull();
+    vi.stubEnv("CLAUDEXOR_DISABLE_STORED_SECRETS", "1");
+    expect(resolveSecret("KEY")).toBeNull();
+    expect(resolveSecret("KEY", { store })).toBe("from-store");
   });
 });
 

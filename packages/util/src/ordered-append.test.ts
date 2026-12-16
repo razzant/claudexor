@@ -249,18 +249,19 @@ describe("ordered appender", () => {
     const inFlight = join(root, "in-flight.jsonl");
     const held = join(root, "held.jsonl");
     const failure = new Error("EIO");
+    const later = new Error("unobserved write failed");
     await holding(async (calls) => {
       orderedAppender.append(inFlight, "a\n");
       const barrier = orderedAppender.settled(inFlight);
       orderedAppender.append(held, "a\n");
       await until("both writes start", () => calls.length === 2);
-      for (const call of calls) call.fail(failure);
+      for (const call of calls) call.fail(call.path === held ? later : failure);
       await expect(barrier).rejects.toBe(failure);
       await orderedAppender.drained(held);
     });
     // The barrier consumed the first; the second file held its own.
     await expect(orderedAppender.settled(inFlight)).resolves.toBeUndefined();
-    await expect(orderedAppender.settled(held)).rejects.toBe(failure);
+    await expect(orderedAppender.settled(held)).rejects.toBe(later);
     await expect(orderedAppender.settled(held)).resolves.toBeUndefined();
     expect(unhandled).toEqual([]);
   });
@@ -268,6 +269,7 @@ describe("ordered appender", () => {
   it("treats a throw from landed as that landing's failure and lands the rest of the batch", async () => {
     const path = join(freshRoot(), "events.jsonl");
     const refused = new Error("journal refused");
+    const unobserved = new Error("b refused");
     const order: string[] = [];
     const waiter = deferred();
     await holding(async (calls) => {
@@ -282,7 +284,7 @@ describe("ordered appender", () => {
       orderedAppender.append(path, "b\n", {
         landed: () => {
           order.push("b");
-          throw refused;
+          throw unobserved;
         },
       });
       orderedAppender.append(path, "c\n", { landed: () => order.push("c") });
@@ -295,7 +297,7 @@ describe("ordered appender", () => {
     expect(order).toEqual(["b", "c"]);
     expect(readFileSync(path, "utf8")).toBe("0\na\nb\nc\n");
     // `b`'s failure had nobody waiting: the next barrier consumes it, once.
-    await expect(orderedAppender.settled(path)).rejects.toBe(refused);
+    await expect(orderedAppender.settled(path)).rejects.toBe(unobserved);
     await expect(orderedAppender.settled(path)).resolves.toBeUndefined();
     expect(unhandled).toEqual([]);
   });
@@ -316,7 +318,11 @@ describe("ordered appender", () => {
         .settledUnder(join(root, "run-a-sibling"))
         .then(() => (done.sibling = true));
       void orderedAppender.settledAll().then(() => (done.all = true));
-      for (const call of calls) if (call.path !== sibling) call.release();
+      calls.find((call) => call.path === events)!.release();
+      await orderedAppender.settled(events);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(done).toEqual({ run: false, sibling: false, all: false });
+      calls.find((call) => call.path === journal)!.release();
       await until("the run directory settles", () => done.run);
       await quiet();
       expect(done).toEqual({ run: true, sibling: false, all: false });
@@ -384,7 +390,7 @@ describe("ordered appender", () => {
     expect(unhandled).toEqual([]);
   });
 
-  it("lands every append when only the close fails, and holds that failure once", async () => {
+  it("lands every append on close failure and reports it once to the covering or next caller", async () => {
     const path = join(freshRoot(), "events.jsonl");
     const closing = new Error("close failed");
     const landed: string[] = [];
@@ -400,39 +406,23 @@ describe("ordered appender", () => {
       orderedAppender.append(path, "b\n", { landed: () => landed.push("b") });
       await expect(waiter.promise).resolves.toBeUndefined();
       await orderedAppender.drained(path);
-    } finally {
-      spy.mockRestore();
-    }
-    expect(landed).toEqual(["a", "b"]);
-    expect(readFileSync(path, "utf8")).toBe("a\nb\n");
-    await expect(orderedAppender.settled(path)).rejects.toBe(closing);
-    await expect(orderedAppender.settled(path)).resolves.toBeUndefined();
-    expect(unhandled).toEqual([]);
-  });
-
-  it("gives a close failure to the barrier that covers its batch, and holds it only when none does", async () => {
-    const path = join(freshRoot(), "events.jsonl");
-    const closing = new Error("close failed");
-    const spy = patchHandles((_path, _write, close) => ({
-      close: async () => {
-        await close();
-        throw closing;
-      },
-    }));
-    try {
-      // Direction 1: a barrier in flight over the batch hears its close failure.
-      orderedAppender.append(path, "a\n");
+      expect(landed).toEqual(["a", "b"]);
+      expect(readFileSync(path, "utf8")).toBe("a\nb\n");
       await expect(orderedAppender.settled(path)).rejects.toBe(closing);
-      // ...and consumed it: nothing is held for the next append.
-      expect(orderedAppender.append(path, "b\n")).toBe(false);
-      // Direction 2: with no barrier in flight, the file holds the failure once.
+      await expect(orderedAppender.settled(path)).resolves.toBeUndefined();
+      expect(unhandled).toEqual([]);
+
+      // An active barrier consumes the next close failure.
+      orderedAppender.append(path, "c\n");
+      await expect(orderedAppender.settled(path)).rejects.toBe(closing);
+      expect(orderedAppender.append(path, "d\n")).toBe(false);
       await orderedAppender.drained(path);
     } finally {
       spy.mockRestore();
     }
-    expect(() => orderedAppender.append(path, "c\n")).toThrow(closing);
+    expect(() => orderedAppender.append(path, "e\n")).toThrow(closing);
     await expect(orderedAppender.settled(path)).resolves.toBeUndefined();
-    expect(readFileSync(path, "utf8")).toBe("a\nb\n");
+    expect(readFileSync(path, "utf8")).toBe("a\nb\nc\nd\n");
     expect(unhandled).toEqual([]);
   });
 
@@ -606,29 +596,40 @@ describe("pacedByAppends", () => {
     const large = join(root, "large.jsonl");
     const small = join(root, "small.jsonl");
     const pacing = { waiting: false, version: 0 };
-    const seenWaiting: boolean[] = [];
+    const line = "x".repeat(mark / 2) + "\n";
+    const steps: (typeof pacing)[] = [];
     let reading!: Promise<void>;
     await holding(async (calls) => {
       reading = (async () => {
         for await (const value of pacedByAppends(counted(4, { count: 0 }), [large], pacing)) {
-          seenWaiting.push(pacing.waiting);
-          orderedAppender.append(large, `${"x".repeat(mark / 2)}\n`);
+          steps.push({ ...pacing });
+          orderedAppender.append(large, line);
           void value;
         }
       })();
-      await until("the first write is held", () => calls.length === 1);
-      await quiet();
-      // Direction 1: the reader waits for the full file, marked as waiting.
-      expect(orderedAppender.full(large)).toBe(true);
-      expect(pacing).toEqual({ waiting: true, version: 1 });
+      let next = 0;
+      for (const version of [1, 3]) {
+        await until("a full pair is held", () => calls.length > next);
+        expect(orderedAppender.full(large)).toBe(true);
+        expect(pacing).toEqual({ waiting: true, version });
+        // Release one pair, whether it was batched or written separately.
+        let bytes = 0;
+        while (bytes < 2 * line.length) {
+          await until("the rest of the pair is held", () => calls.length > next);
+          const call = calls[next++]!;
+          bytes += call.data.length;
+          call.release();
+        }
+      }
     });
     await reading;
-    // Each wait ended, its start and end counted; the reader's own steps between
-    // waits were never marked.
-    expect(pacing.waiting).toBe(false);
-    expect(pacing.version).toBeGreaterThanOrEqual(2);
-    expect(pacing.version % 2).toBe(0);
-    expect(seenWaiting).toEqual([false, false, false, false]);
+    expect(pacing).toEqual({ waiting: false, version: 4 });
+    expect(steps).toEqual([
+      { waiting: false, version: 0 },
+      { waiting: false, version: 0 },
+      { waiting: false, version: 2 },
+      { waiting: false, version: 2 },
+    ]);
     // Direction 2: a file that never fills is never waited for, nor marked.
     const unpaced = { waiting: false, version: 0 };
     for await (const value of pacedByAppends(counted(4, { count: 0 }), [small], unpaced)) {

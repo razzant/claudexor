@@ -12,6 +12,7 @@ import * as fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { holdWriteSlot } from "../test-support/held-write.js";
 
 // Count util's own filesystem calls (it imports both modules by name).
 vi.mock("node:fs", async (importOriginal) => {
@@ -24,17 +25,49 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  const patched = { mkdir: vi.fn(actual.mkdir), writeFile: vi.fn(actual.writeFile) };
+  const patched = {
+    stat: vi.fn(actual.stat),
+    mkdir: vi.fn(actual.mkdir),
+    writeFile: vi.fn(actual.writeFile),
+  };
   return { ...actual, ...patched, default: { ...actual, ...patched } };
 });
-const { processTiming, withPoolWriteSlot, writeText, writeTextAsync } = await import("./index.js");
+const { processTiming, appendLine, writeText, writeTextAsync } = await import("./index.js");
 
 const root = mkdtempSync(join(tmpdir(), "claudexor-write-text-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 beforeEach(() => {
-  for (const spy of [fs.mkdirSync, fs.writeFileSync, fsp.mkdir, fsp.writeFile])
+  for (const spy of [fs.mkdirSync, fs.writeFileSync, fsp.mkdir, fsp.stat, fsp.writeFile])
     vi.mocked(spy).mockClear();
+});
+
+describe("appendLine", () => {
+  it("appends in order through the UTF-8 write, creating a missing directory once", () => {
+    const path = join(root, "nested", "deeper", "events.jsonl");
+    appendLine(path, '{"seq":1}');
+    expect(fs.mkdirSync).toHaveBeenCalledTimes(1);
+    for (let seq = 2; seq <= 50; seq += 1) appendLine(path, `{"seq":${seq},"text":"ж"}\n`);
+    // Steady state: one write per line, never another mkdir.
+    expect(fs.mkdirSync).toHaveBeenCalledTimes(1);
+    expect(fs.writeFileSync).toHaveBeenCalledTimes(51); // the first line's refused try + 50 appends
+    for (const call of vi.mocked(fs.writeFileSync).mock.calls) {
+      expect(call[2]).toEqual({ flag: "a", mode: 0o600, encoding: "utf8" });
+    }
+    const lines = readFileSync(path, "utf8").split("\n");
+    expect(lines).toEqual([
+      '{"seq":1}',
+      ...Array.from({ length: 49 }, (_, i) => `{"seq":${i + 2},"text":"ж"}`),
+      "",
+    ]);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  it("still fails loudly when the path cannot be appended", () => {
+    const file = join(root, "plain-file-append");
+    appendLine(file, "x");
+    expect(() => appendLine(join(file, "child.jsonl"), "y")).toThrow(/ENOTDIR/);
+  });
 });
 
 describe("writeText (#688)", () => {
@@ -108,33 +141,27 @@ describe("writeTextAsync (#688)", () => {
 
 describe("writeTextAsync under the pool write gate (#688)", () => {
   it("waits for a write slot while the gate is full, and writes once one is released", async () => {
-    const applied = Symbol.for("claudexor.libuvPoolSize");
-    const global = globalThis as Record<symbol, unknown>;
-    const saved = global[applied];
-    global[applied] = 3; // a pool of three leaves one write slot
-    try {
-      let release!: () => void;
-      const holder = withPoolWriteSlot(
-        undefined,
-        () => new Promise<void>((resolve) => (release = resolve)),
-      );
-      const path = join(root, "gated", "file.md");
-      const write = writeTextAsync(path, "gated\n");
-      for (let turn = 0; turn < 20; turn += 1) await new Promise((r) => setImmediate(r));
-      // Direction 1: while another write holds the only slot, nothing reached the disk.
-      expect(fsp.writeFile).not.toHaveBeenCalled();
-      expect(fsp.mkdir).not.toHaveBeenCalled();
-      expect(existsSync(path)).toBe(false);
-      release();
-      await holder;
-      await write;
-      // Direction 2: released, the write ran, its directory made on the way, each in its own slot.
-      expect(readFileSync(path, "utf8")).toBe("gated\n");
-      expect(fsp.mkdir).toHaveBeenCalledTimes(1);
-      expect(fsp.writeFile).toHaveBeenCalledTimes(2);
-    } finally {
-      if (saved === undefined) delete global[applied];
-      else global[applied] = saved;
-    }
+    const path = join(root, "gated", "file.md");
+    await holdWriteSlot(
+      () => writeTextAsync(path, "gated\n"),
+      async () => {
+        await vi.waitFor(
+          () =>
+            expect(vi.mocked(fsp.stat).mock.settledResults[0]).toMatchObject({
+              type: "rejected",
+              value: { code: "ENOENT" },
+            }),
+          { interval: 2, timeout: 5000 },
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(fsp.writeFile).not.toHaveBeenCalled();
+        expect(fsp.mkdir).not.toHaveBeenCalled();
+        expect(existsSync(path)).toBe(false);
+      },
+    );
+    // Direction 2: released, the write ran, its directory made on the way, each in its own slot.
+    expect(readFileSync(path, "utf8")).toBe("gated\n");
+    expect(fsp.mkdir).toHaveBeenCalledTimes(1);
+    expect(fsp.writeFile).toHaveBeenCalledTimes(2);
   });
 });

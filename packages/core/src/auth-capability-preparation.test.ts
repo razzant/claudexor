@@ -45,6 +45,7 @@ function lifecycle(spec: HarnessRunSpec): Event[] {
 async function verify(events: (spec: HarnessRunSpec) => Event[]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "cap-prep-")));
   roots.push(root);
+  let received: HarnessRunSpec | undefined;
   const adapter: HarnessAdapter = {
     id: "claude",
     async discover() {
@@ -54,7 +55,7 @@ async function verify(events: (spec: HarnessRunSpec) => Event[]) {
       throw new Error("unexpected doctor");
     },
     run: async function* (spec) {
-      expect(spec).toMatchObject({ effort_hint: null, credential_profile: null });
+      received = spec;
       yield* events(spec) as unknown as HarnessEvent[];
     },
   };
@@ -70,7 +71,10 @@ async function verify(events: (spec: HarnessRunSpec) => Event[]) {
     requiredRoute: "vendor_native",
     requiredSource: "native_session",
   });
-  return subject.verify({ binding, startedAt: ts });
+  const receipt = await subject.verify({ binding, startedAt: ts });
+  // The verifier converts anything thrown by run into an adapter_error receipt.
+  expect(received).toMatchObject({ effort_hint: null, credential_profile: null });
+  return receipt;
 }
 
 describe("auth capability preparation versus vendor lifecycle", () => {
@@ -94,6 +98,8 @@ describe("auth capability preparation versus vendor lifecycle", () => {
         preparation(spec, { effort_resolution: { ...omission, source, parameter: null } }),
         ...lifecycle(spec),
       ]);
+      expect(different.verification).toBe("passed");
+      expect(different.evidenceRefs).toContain("event:effort_prepared");
       expect(receipt.streamDigest).not.toBe(different.streamDigest);
     },
   );
@@ -123,25 +129,34 @@ describe("auth capability preparation versus vendor lifecycle", () => {
   });
 
   it("rejects a malformed receipt through schema validation", async () => {
-    const receipt = await verify((spec) => [
-      preparation(spec, { effort_resolution: { ...omission, source: "untrusted" } }),
-      ...lifecycle(spec),
-    ]);
+    let emitted = false;
+    const receipt = await verify((spec) => {
+      emitted = true;
+      return [
+        preparation(spec, { effort_resolution: { ...omission, source: "untrusted" } }),
+        ...lifecycle(spec),
+      ];
+    });
+    expect(emitted).toBe(true);
+    expect(receipt.stream.startedEvents).toBe(0);
     expect(receipt).toMatchObject({ verification: "failed", selectionReason: "adapter_error" });
   });
 
   it.each(["message", "tool_call", "tool_result", "error", "completed"])(
     "still rejects prestart %s even with an effort receipt",
     async (type) => {
-      const receipt = await verify((spec) => [
-        preparation(spec),
-        preparation(spec, { type }),
-        ...lifecycle(spec),
-      ]);
-      expect(receipt).toMatchObject({
-        verification: "failed",
-        selectionReason: "protocol_violation",
-      });
+      for (const repeated of [false, true]) {
+        const receipt = await verify((spec) => [
+          ...(repeated ? [preparation(spec)] : []),
+          preparation(spec, { type }),
+          ...lifecycle(spec),
+        ]);
+        expect(receipt.evidenceRefs.includes("event:effort_prepared")).toBe(repeated);
+        expect(receipt).toMatchObject({
+          verification: "failed",
+          selectionReason: "protocol_violation",
+        });
+      }
     },
   );
 

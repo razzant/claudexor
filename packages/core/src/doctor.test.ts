@@ -47,42 +47,19 @@ describe("diagnostic generation policy", () => {
     // `fresh` stays fresh: it neither reads nor seeds either entry.
     expect(fresh[0]?.reasons).toEqual(["forbidden-3"]);
     expect(calls).toBe(3);
+    const cachedReasons = async () => [
+      (await runDoctor(registry, withheld))[0]?.reasons,
+      (await runDoctor(registry, { cwd: "/repo" }))[0]?.reasons,
+    ];
+    expect(await cachedReasons()).toEqual([["forbidden-1"], ["full-2"]]);
+    const freshFull = await runDoctor(registry, { cwd: "/repo", fresh: true });
+    expect(freshFull[0]?.reasons).toEqual(["full-4"]);
+    expect(await cachedReasons()).toEqual([["forbidden-1"], ["full-2"]]);
+    expect(calls).toBe(4);
   });
 });
 
 describe("runDoctor fresh probes", () => {
-  it("bypasses cache reads and writes without clearing the shared cached report", async () => {
-    invalidateDoctorCache();
-    let calls = 0;
-    const adapter = {
-      id: "real-cache-test",
-      discover: async () => {
-        throw new Error("not used");
-      },
-      doctor: async () =>
-        ConformanceReport.parse({
-          harness_id: "real-cache-test",
-          status: "ok",
-          reasons: [`call-${++calls}`],
-        }),
-      run: async function* () {
-        /* not used */
-      },
-    } satisfies HarnessAdapter;
-    const registry = new Map([[adapter.id, adapter]]);
-
-    const first = await runDoctor(registry, { cwd: "/repo" });
-    const cached = await runDoctor(registry, { cwd: "/repo" });
-    const fresh = await runDoctor(registry, { cwd: "/repo", fresh: true });
-    const cachedAgain = await runDoctor(registry, { cwd: "/repo" });
-
-    expect(first[0]?.reasons).toEqual(["call-1"]);
-    expect(cached[0]?.reasons).toEqual(["call-1"]);
-    expect(fresh[0]?.reasons).toEqual(["call-2"]);
-    expect(cachedAgain[0]?.reasons).toEqual(["call-1"]);
-    expect(calls).toBe(2);
-  });
-
   it("separates cache entries by auth source and never caches an abort-bound probe", async () => {
     invalidateDoctorCache();
     let calls = 0;
@@ -269,72 +246,51 @@ describe("runDoctor fresh probes", () => {
     );
   });
 
-  it("keeps an exact failed source probe typed as unknown instead of omitting it", async () => {
-    invalidateDoctorCache();
-    const adapter = {
+  const secret = `ghp_${"s".repeat(36)}`;
+  it.each([
+    {
       id: "real-failed-exact-source",
-      discover: async () => {
-        throw new Error("not used");
-      },
-      doctor: async () => {
-        throw new Error("native status transport failed");
-      },
-      run: async function* () {
-        /* not used */
-      },
-    } satisfies HarnessAdapter;
+      message: "native status transport failed",
+      detail: "native status transport failed",
+    },
+    {
+      id: "real-secret-bearing-failure",
+      message: `vendor rejected credential ${secret}`,
+      detail: "vendor rejected credential [redacted]",
+    },
+  ])(
+    "returns a safe, typed unknown for an exact source failure on $id",
+    async ({ id, message, detail }) => {
+      invalidateDoctorCache();
+      const adapter = {
+        id,
+        discover: async () => {
+          throw new Error("not used");
+        },
+        doctor: async () => {
+          throw new Error(message);
+        },
+        run: async function* () {
+          /* not used */
+        },
+      } satisfies HarnessAdapter;
 
-    const [report] = await runDoctor(new Map([[adapter.id, adapter]]), {
-      cwd: "/repo",
-      authSource: "native_session",
-      fresh: true,
-    });
+      const [report] = await runDoctor(new Map([[adapter.id, adapter]]), {
+        cwd: "/repo",
+        authSource: "native_session",
+        fresh: true,
+      });
 
-    expect(report).toMatchObject({
-      harness_id: adapter.id,
-      status: "unavailable",
-      auth_sources: [
+      expect(report).toMatchObject({ harness_id: id, status: "unavailable", reasons: [detail] });
+      expect(report?.auth_sources).toEqual([
         {
           source: "native_session",
           availability: "unknown",
           verification: "not_run",
-          detail: "native status transport failed",
+          detail,
         },
-      ],
-    });
-  });
-
-  it("redacts adapter error secrets before projecting reasons or exact source detail", async () => {
-    invalidateDoctorCache();
-    const secret = `ghp_${"s".repeat(36)}`;
-    const adapter = {
-      id: "real-secret-bearing-failure",
-      discover: async () => {
-        throw new Error("not used");
-      },
-      doctor: async () => {
-        throw new Error(`vendor rejected credential ${secret}`);
-      },
-      run: async function* () {
-        /* not used */
-      },
-    } satisfies HarnessAdapter;
-
-    const [report] = await runDoctor(new Map([[adapter.id, adapter]]), {
-      cwd: "/repo",
-      authSource: "native_session",
-      fresh: true,
-    });
-
-    expect(report?.reasons).toEqual(["vendor rejected credential [redacted]"]);
-    expect(report?.auth_sources).toEqual([
-      {
-        source: "native_session",
-        availability: "unknown",
-        verification: "not_run",
-        detail: "vendor rejected credential [redacted]",
-      },
-    ]);
-    expect(JSON.stringify(report)).not.toContain(secret);
-  });
+      ]);
+      expect(JSON.stringify(report)).not.toContain(secret);
+    },
+  );
 });
