@@ -1,0 +1,399 @@
+name: qa release 680 transport v5
+
+# TEST-ONLY, one-use transport for the Claudexor 6.8.0 release candidate. Not a
+# product gate and not a release. It starts only on a push to qa/release-680-3
+# whose head is a transport commit carrying ONLY this file and whose parent
+# (HEAD~1) is the candidate.
+# Results are counted from the vitest JSON reporter, never from an exit code or
+# a JUnit total: vitest.config.ts has passWithNoTests, so an empty filter passes.
+#
+# Jobs: native credit-row renders; release:verify + fixture drift; the Windows suites CI omits
+# (DEVELOPMENT.md:325-334); the release delta's 13 changed test files, which must
+# pass on the candidate and fail on assertions when placed on the unchanged old
+# tree d0879e0a together with the delta's fixture, manifest and test helper.
+
+on:
+  push:
+    branches: [qa/release-680-3]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-release-680
+  cancel-in-progress: false
+
+env:
+  CANDIDATE_SHA: 8b2a8d85f49207b4234259a9aa1291f8f25a91ae
+  CANDIDATE_TREE: 59f750d31e0f6cf40a859c7a164ee01d94a5f070
+  OLD_TREE_SHA: d0879e0ae1634e2a68678e0d37704acbb2dacbdf
+  SELECTED_TESTS: |-
+    packages/cli/src/codex-usage-refusal.integration.test.ts
+    packages/cli/src/credit-admission.test.ts
+    packages/daemon/src/quota-window-supersession.test.ts
+    packages/harness-codex/src/app-server-approvals.test.ts
+    packages/harness-codex/src/app-server-mcp-startup.test.ts
+    packages/harness-codex/src/app-server-persistent.test.ts
+    packages/harness-codex/src/conformance.test.ts
+    packages/harness-codex/src/continuity.test.ts
+    packages/harness-codex/src/parse.test.ts
+    packages/harness-codex/src/usage-refusal.test.ts
+    packages/orchestrator/src/account-credit-continuity.integration.test.ts
+    packages/orchestrator/src/codex-exact-retry-processing.integration.test.ts
+    packages/orchestrator/src/codex-processing-rotation.integration.test.ts
+  SUPPORT_FILES: |-
+    packages/harness-codex/fixtures/app-server/synthetic-persistent-turn-finality-0.177.1.jsonl
+    packages/harness-codex/fixtures/manifest.yaml
+    packages/harness-codex/src/test-support/usage-refusal-wire.ts
+  SUMMARY_JS: |
+    const fs = require('node:fs');
+    const [reportPath, listPath, mode] = process.argv.slice(2);
+    const remaining = new Set(fs.readFileSync(listPath, 'utf8').trim().split(/\r?\n/));
+    if (!['pass', 'red'].includes(mode) || remaining.size === 0) throw Error('bad control inputs');
+    const tests = [];
+    for (const file of JSON.parse(fs.readFileSync(reportPath, 'utf8')).testResults) {
+      const name = file.name.replaceAll('\\', '/');
+      const key = [...remaining].find(path => name === path || name.endsWith('/'+path));
+      if (!key || !file.assertionResults.some(t => ['passed', 'failed'].includes(t.status))) {
+        throw Error('missing, duplicate, unloaded, skipped or unexpected file: '+name);
+      }
+      remaining.delete(key);
+      tests.push(...file.assertionResults);
+    }
+    if (remaining.size) throw Error('not exercised: '+[...remaining].join(', '));
+    const failed = tests.filter(t => t.status === 'failed');
+    console.log(mode, 'passed', tests.filter(t => t.status === 'passed').length, 'failed', failed.length,
+                'other', tests.filter(t => !['passed','failed'].includes(t.status)).length);
+    for (const t of failed) console.log(t.fullName, t.failureMessages?.[0]?.split('\n')[0]);
+    if (mode === 'pass' && failed.length) throw Error('candidate failed');
+    const windowsChecks = [
+      [/returns the .?assertNativeSendQuota.? refusal itself when teardown adds only the Windows limit/, /expected null to be|fixture admission refused before send/i],
+      [/returns the .?beforeAccountCreditSend.? refusal itself when teardown adds only the Windows limit/, /expected null to be|fixture admission refused before send/i],
+      [/keeps a lost process over the refusal when teardown leaves .?surviving process/, null],
+      [/keeps a lost process over the refusal when teardown leaves .?other unconfirmed reason/, null],
+      [/keeps a failed read ahead of the refusal when the limit only surfaced/, null],
+      [/does not turn a refusal that met Stop/, null],
+    ];
+    if (listPath.endsWith('login.txt')) {
+      const executed = tests.filter(t => t.status === 'passed');
+      if (executed.length !== 3 || executed.some(t => !t.fullName.includes("Cursor's Windows package at login")))
+        throw Error('incomplete login filter');
+    }
+    const windowsOnly = listPath.endsWith('proof.txt');
+    if (windowsOnly || mode === 'red' || listPath.endsWith('/tests.txt')) {
+      const witnesses = windowsOnly ? windowsChecks : [
+        ...windowsChecks,
+        [/accepts only the latest turn's answer \(present: true\)/, /expected true to be false|Earlier turn answer/i],
+        [/accepts only the latest turn's answer \(present: false\)/, /expected true to be false|Earlier turn answer/i],
+        [/applies an unchanged legacy 100 percent poll at reserve 1(?:\.0+)? .*provider_window/, /legacy poll freshness.*unknown/i],
+        [/applies an unchanged legacy 90 percent poll at reserve 0\.80* .*owner_reserve/, /legacy poll freshness.*unknown/i],
+        [/first=.?(?:c).?: only a typed native denial \(false\) can hop to credits/, /credit dispatch sequence.*c,d/i],
+        [/first=.?(?:c).?: only a typed native denial \(true\) can hop to credits/, null],
+        [/are told only once proven, then in drain order through goal continuations/, /turn-old/],
+        [/D1 paid: .?already superseded turn.? cannot authorize a second paid send/, /credit dispatch sequence.*c,d/],
+        [/D1 paid: .?contradicted current turn.? cannot authorize a second paid send/, /credit dispatch sequence.*c,d/],
+        [/D1 wire: prior turn quota and current words-only failure/, /stale quota signals.*expected 1 to be \+?0/],
+        [/D1a CLI: queued wire refusal alone/, null],
+        [/D1a wire: a systemError is terminal even with a later start/, null],
+        [/D1a wire: keeps the confirmed refusal after an earlier active status/, /expected null to be .turn-usage/i],
+        [/D1b wire: retires a prior refusal/, /expected 1 to be \+?0/],
+        [/D1b wire: keeps a confirmed retry refusal before/, /expected (?:undefined|null) to be .turn-approval-2/i],
+        [/D1b wire: keeps a confirmed retry refusal written during teardown/, /expected .turn-approval-1. to be .turn-approval-2/i],
+        [/D1b wire: keeps the retry answer without reviving/, /new answer|stale answer/],
+        [/reads the typed reason a systemError raced ahead of/, null],
+        [/takes a typed reason the process wrote only while it shut down/, null],
+        [/the same-turn rollout supplies the unknown reopening/, null],
+      ];
+      if (!windowsOnly) {
+        const s3 = tests.filter(t => /S3 (wire|rollout):/.test(t.fullName));
+        if (s3.length !== 14 || s3.some(t => !['passed','failed'].includes(t.status))) throw Error('missing terminal test');
+        console.log('S3 terminal controls:', s3.map(t => [t.status, t.fullName]));
+        if (mode === 'pass') {
+          const late = tests.filter(t => t.fullName.includes('keeps the latest typed standalone shutdown error'));
+          if (late.length !== 2 || late.some(t => t.status !== 'passed')) throw Error('missing original shutdown test');
+        }
+      }
+      for (const [pattern, reason] of witnesses) {
+        const hits = tests.filter(t => pattern.test(t.fullName));
+        const want = reason && mode === 'red' ? 'failed' : 'passed';
+        if (hits.length !== 1 || hits[0].status !== want) throw Error(`expected exactly one ${want}: ${pattern}`);
+        if (want === 'failed') {
+          const text = hits[0].failureMessages.join('\n').replace(/\x1b\[[0-9;]*m/g,'');
+          if (!/AssertionError|expected /i.test(text) || !reason.test(text)) throw Error(`wrong failure: ${pattern}`);
+        }
+      }
+    }
+
+jobs:
+  release-verify:
+    name: Ubuntu release:verify + Codex fixture drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the pushed history to the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~1)" = "$CANDIDATE_SHA"
+          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/qa-release-680.yml"
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain)"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      # As in ci.yml: some tests exercise the pinned publication scanner.
+      - name: Provision publication scanner (pinned Betterleaks)
+        run: |
+          set -euo pipefail
+          node scripts/provision-betterleaks.mjs --dest "$RUNNER_TEMP/betterleaks/betterleaks"
+          echo "CLAUDEXOR_BETTERLEAKS_PATH=$RUNNER_TEMP/betterleaks/betterleaks" >> "$GITHUB_ENV"
+
+      - run: node scripts/publication-scan.mjs --repo . --range "v6.7.0..HEAD" --tree HEAD
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm release:verify
+      - run: node scripts/gen-codex-failure-fixtures.mjs --check
+
+  selected-tests:
+    name: Delta tests pass on candidate, fail on old tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the pushed history to the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~1)" = "$CANDIDATE_SHA"
+          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/qa-release-680.yml"
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/qa"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install and build the candidate
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Write the JSON summarizer and the selected test list
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SUMMARY_JS" > "$RUNNER_TEMP/qa/summarize.cjs"
+          printf '%s\n' "$SELECTED_TESTS" | grep -v '^$' > "$RUNNER_TEMP/qa/tests.txt"
+
+      - name: Selected tests pass on the candidate
+        run: |
+          set -euo pipefail
+          mapfile -t tests < "$RUNNER_TEMP/qa/tests.txt"
+          pnpm vitest run "${tests[@]}" --reporter=json --outputFile="$RUNNER_TEMP/qa/candidate.json"
+          node "$RUNNER_TEMP/qa/summarize.cjs" "$RUNNER_TEMP/qa/candidate.json" "$RUNNER_TEMP/qa/tests.txt" pass
+
+      - name: Old tree plus the selected tests and support files
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t tests < "$RUNNER_TEMP/qa/tests.txt"
+          old="$RUNNER_TEMP/old-tree"
+          git worktree add --detach "$old" "$OLD_TREE_SHA"
+          printf '%s\n%s\n' "$SELECTED_TESTS" "$SUPPORT_FILES" | grep -v '^$' |
+            while IFS= read -r path; do cp --parents -- "$path" "$old"; done
+          # Verify names and bytes, not only their count. No product source is replaced.
+          printf '%s\n%s\n' "$SELECTED_TESTS" "$SUPPORT_FILES" | LC_ALL=C sort > "$RUNNER_TEMP/qa/input-list.txt"
+          { git -C "$old" diff --name-only HEAD; git -C "$old" ls-files --others --exclude-standard; } | LC_ALL=C sort > "$RUNNER_TEMP/qa/actual-list.txt"
+          diff -u "$RUNNER_TEMP/qa/input-list.txt" "$RUNNER_TEMP/qa/actual-list.txt"
+          while IFS= read -r path; do cmp -- "$path" "$old/$path"; done < "$RUNNER_TEMP/qa/input-list.txt"
+          git -C "$old" rev-parse HEAD > "$RUNNER_TEMP/qa/old-tree-head.txt"
+          cd "$old"
+          pnpm install --frozen-lockfile
+          pnpm build
+          code=0
+          pnpm vitest run "${tests[@]}" --reporter=json --outputFile="$RUNNER_TEMP/qa/old-tree.json" || code=$?
+          test "$code" -eq 1
+          node "$RUNNER_TEMP/qa/summarize.cjs" "$RUNNER_TEMP/qa/old-tree.json" "$RUNNER_TEMP/qa/tests.txt" red
+
+      - name: Upload JSON evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-release-680-selected
+          path: ${{ runner.temp }}/qa
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-native:
+    name: Windows suites CI omits, after build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the pushed history to the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~1)" = "$CANDIDATE_SHA"
+          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/qa-release-680.yml"
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/qa"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Initialize pinned x64 MSVC environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw "vswhere.exe is unavailable on the hosted Windows image"
+          }
+          $installation = (& $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath | Select-Object -First 1).Trim()
+          if (-not $installation) { throw "x64 MSVC build tools are unavailable" }
+          $devCmd = Join-Path $installation "Common7\Tools\VsDevCmd.bat"
+          if (-not (Test-Path -LiteralPath $devCmd -PathType Leaf)) {
+            throw "VsDevCmd.bat is unavailable at $devCmd"
+          }
+          $setup = Join-Path $env:RUNNER_TEMP "claudexor-msvc-env.cmd"
+          "@call `"$devCmd`" -no_logo -arch=x64 -host_arch=x64`r`n@set`r`n" |
+            Set-Content -LiteralPath $setup -Encoding ascii
+          $developer = @{}
+          & $env:ComSpec /d /s /c "`"$setup`"" | ForEach-Object {
+            $separator = $_.IndexOf("=")
+            if ($separator -gt 0) {
+              $developer[$_.Substring(0, $separator)] = $_.Substring($separator + 1)
+            }
+          }
+          foreach ($name in @("Path", "INCLUDE", "LIB", "LIBPATH", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "UCRTVersion")) {
+            if ($developer.ContainsKey($name)) {
+              Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$($developer[$name])" -Encoding utf8
+            }
+          }
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      # Same script as in the Ubuntu job; bash exists on the Windows runner.
+      - name: Write the JSON summarizer
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SUMMARY_JS" > "$RUNNER_TEMP/qa/summarize.cjs"
+
+      - name: Run the omitted Windows suites and the native login case (JSON counted)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $qa = Join-Path $env:RUNNER_TEMP "qa"
+          $suites = @(
+            "packages/harness-cursor/src/win32-launch.test.ts",
+            "packages/core/src/package-launch.test.ts",
+            "packages/harness-cursor/src/windows-scoped-env.test.ts",
+            "packages/cli/src/harness-npm-conversion-win32.test.ts",
+            "packages/cli/src/harness-program-command-win32.test.ts",
+            "packages/daemon/src/root-authority-floor.test.ts",
+            "packages/daemon/src/store/project-registration-release.test.ts",
+            "packages/cli/src/project-registration-http.test.ts",
+            "packages/cli/src/daemon-floor-command.test.ts",
+            "packages/cli/src/daemon-floor-stopped-root.test.ts"
+          )
+          git rev-parse HEAD | Set-Content (Join-Path $qa "head.txt")
+          $vitest = @("node_modules/vitest/vitest.mjs", "run", "--maxWorkers=2", "--reporter=json")
+          $suites | Set-Content (Join-Path $qa "win-suites.txt")
+          & node @vitest @suites "--outputFile=$(Join-Path $qa 'win-suites.json')"
+          if ($LASTEXITCODE -ne 0) { throw "Windows suites exited $LASTEXITCODE" }
+          node (Join-Path $qa "summarize.cjs") (Join-Path $qa "win-suites.json") (Join-Path $qa "win-suites.txt") pass
+          if ($LASTEXITCODE -ne 0) { throw "Windows selection incomplete" }
+
+          "packages/cli/src/native-login.test.ts" | Set-Content (Join-Path $qa "login.txt")
+          & node @vitest "packages/cli/src/native-login.test.ts" -t 'Cursor''s Windows package at login' "--outputFile=$(Join-Path $qa 'native-login.json')"
+          if ($LASTEXITCODE -ne 0) { throw "native-login run exited $LASTEXITCODE" }
+          node (Join-Path $qa "summarize.cjs") (Join-Path $qa "native-login.json") (Join-Path $qa "login.txt") pass
+          if ($LASTEXITCODE -ne 0) { throw "native-login selection incomplete" }
+
+          $proof = "packages/harness-codex/src/app-server-mcp-startup.test.ts"
+          $proof | Set-Content (Join-Path $qa "proof.txt")
+          & node @vitest $proof -t "Codex admission refusal versus a Windows death-proof limit" "--outputFile=$(Join-Path $qa 'proof.json')"
+          if ($LASTEXITCODE -ne 0) { throw "admission control exited $LASTEXITCODE" }
+          node (Join-Path $qa "summarize.cjs") (Join-Path $qa "proof.json") (Join-Path $qa "proof.txt") pass
+          if ($LASTEXITCODE -ne 0) { throw "admission selection incomplete" }
+
+      - name: Upload JSON evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-release-680-windows
+          path: ${{ runner.temp }}/qa
+          if-no-files-found: error
+          retention-days: 30
+
+  native-renders:
+    name: Render the candidate's Accounts controls on synthetic data
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm the source, then run the existing offscreen AppKit test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~1)" = "$CANDIDATE_SHA"
+          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/qa-release-680.yml"
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain)"
+          export CX_RESOURCE_RENDER_QA=1 CX_RESOURCE_RENDER_OUTPUT="$RUNNER_TEMP/credit-rows"
+          cd apps/macos/ClaudexorApp
+          swift test --filter nativeAccountCreditRows
+          for mode in off allowed positive-balance-unavailable previous-payer unknown-payer provider-managed; do
+            for theme in light dark; do
+              test -s "$CX_RESOURCE_RENDER_OUTPUT/credits-$mode-$theme.png"
+            done
+          done
+          git rev-parse HEAD 'HEAD^{tree}' > "$CX_RESOURCE_RENDER_OUTPUT/source.txt"
+          (cd "$CX_RESOURCE_RENDER_OUTPUT" && shasum -a 256 credits-*.png > SHA256SUMS)
+      - name: Upload synthetic native renders
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: qa-release-680-credit-rows
+          path: ${{ runner.temp }}/credit-rows
+          if-no-files-found: error
+          retention-days: 14
