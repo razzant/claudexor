@@ -18,6 +18,7 @@ import {
   type AttemptTelemetry,
 } from "./attemptTelemetry.js";
 import { aggregateRunWebEvidence } from "./webEvidence.js";
+import { composedSendMismatch } from "./selector-sent-model.js";
 
 /** One attempt of the run as the telemetry writer receives it; `applied` is the
  * attempt's applied-facts block where its lane records one (Agent attempts). */
@@ -183,6 +184,10 @@ export function writeRunTelemetryArtifact(args: {
         const native = disclosing?.last_native_model ?? null;
         const sentModel = native ? (native.native ?? native.submitted) : null;
         const observedModel = native?.observed ?? null;
+        // A `context/` pair goes out as its expansion and comes back as a display
+        // label, which is neither its match nor a conflict (composedSendMismatch).
+        const composed = composedSendMismatch(native?.submitted, sentModel, observedModel);
+        const differs = composed === undefined ? sentModel !== observedModel : composed === true;
         // The requested route is the RESOLVED per-harness preference of the
         // disclosing lane (run-level scalar → per-harness config → global),
         // not the bare run-level scalar — otherwise a configured
@@ -201,7 +206,7 @@ export function writeRunTelemetryArtifact(args: {
           profile_id: disclosing?.profile_id ?? null,
           // Typed mismatch, only when BOTH sides are known and differ.
           model_mismatch:
-            sentModel !== null && observedModel !== null && sentModel !== observedModel
+            sentModel !== null && observedModel !== null && differs
               ? { requested: sentModel, observed: observedModel }
               : null,
         };

@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
-import { HarnessUnavailableError, ModelFamilyUnresolvedError } from "@claudexor/core";
+import {
+  HarnessUnavailableError,
+  ModelFamilyUnresolvedError,
+  ModelSelectionRequiredError,
+} from "@claudexor/core";
 import {
   ConformanceReport,
   HarnessManifest,
@@ -1183,5 +1187,96 @@ describe("reviewer panels judge a family selector on the selected account's own 
         { harness: "cursor", model: "grok-9-high", credentialProfileId: "first" },
       ]),
     ).rejects.toThrow(/does not support requested model 'grok-9-high'/);
+  });
+});
+
+/**
+ * `context/<context>/<level id>` on the adapter that expands it names its own
+ * level: a reviewer whose own effort names another level, or a selector its
+ * grammar refuses, never reaches an account, doctor or catalog read.
+ */
+describe("reviewer panels judge a context selector from its own strings", () => {
+  const SELECTOR = "context/1m/gemini-4-neon-xhigh";
+  const MALFORMED = "context/1m/gemini 4 neon-xhigh";
+  const CONTRADICTED = 'effort "high" contradicts the level "xhigh" the selector names';
+  const GRAMMAR = "the grammar is `context/<context>/<level id>`";
+  /** A carrier that expands selectors and records every read it is asked for. */
+  const carrier = (order: string[], ignored: string[] = []) => {
+    const adapter = reviewerAdapter("cursor", "cursor", ["low", "high", "xhigh"]);
+    Object.assign(adapter, { effortParameter: "--model", modelContexts: async () => [] });
+    const discover = adapter.discover.bind(adapter);
+    const doctor = adapter.doctor.bind(adapter);
+    adapter.discover = async () => (order.push("discover"), discover());
+    adapter.doctor = async (spec) => (order.push("doctor"), doctor(spec));
+    adapter.models = async () => (order.push("models"), []);
+    return {
+      ...deps([adapter]),
+      onIgnoredSetting: (detail: string) => ignored.push(detail),
+      resolveReviewerProfile: async (): Promise<CredentialProfile | null> => {
+        order.push("account");
+        throw new Error("reached the account read");
+      },
+    };
+  };
+
+  it("EXPLICIT: another level or a malformed selector is refused before any read, pinned or not", async () => {
+    for (const [model, effort, why] of [
+      [SELECTOR, "high", CONTRADICTED],
+      [MALFORMED, "xhigh", GRAMMAR],
+      [MALFORMED, undefined, GRAMMAR],
+    ] as const) {
+      for (const credentialProfileId of ["first", undefined]) {
+        const order: string[] = [];
+        const refused = resolveExplicitReviewerPanel(carrier(order), [
+          {
+            harness: "cursor",
+            model,
+            ...(effort ? { effort } : {}),
+            ...(credentialProfileId ? { credentialProfileId } : {}),
+          },
+        ]);
+        await expect(refused).rejects.toBeInstanceOf(ModelSelectionRequiredError);
+        // A plain selection refusal: no family class, account or catalog hint.
+        await expect(refused).rejects.not.toBeInstanceOf(ModelFamilyUnresolvedError);
+        await expect(refused).rejects.toMatchObject({ code: "model_selection_required" });
+        await expect(refused).rejects.toThrow(
+          `reviewer harness 'cursor' refused requested model '${model}': before any candidate work: ${why}`,
+        );
+        expect(order).toEqual([]);
+      }
+    }
+  });
+
+  it("EXPLICIT: the selector's own level, or none, goes on to the account read", async () => {
+    for (const effort of ["xhigh", undefined]) {
+      const order: string[] = [];
+      // The run's lane effort is not this reviewer's own: the selector keeps its level.
+      const reached = resolveExplicitReviewerPanel(
+        { ...carrier(order), runEffortFor: () => "high" },
+        [{ harness: "cursor", model: SELECTOR, ...(effort ? { effort } : {}) }],
+      );
+      await expect(reached).rejects.toThrow("reached the account read");
+      expect(order).toEqual(["account"]);
+    }
+  });
+
+  it("AUTO: another level or a malformed selector is skipped with its reason at zero cost", async () => {
+    for (const [model, effort, why] of [
+      [SELECTOR, "high", CONTRADICTED],
+      [MALFORMED, "xhigh", GRAMMAR],
+    ] as const) {
+      const order: string[] = [];
+      const ignored: string[] = [];
+      const skipped = await resolveAutoReviewerPanel(carrier(order, ignored), {
+        reviewerModels: { cursor: model },
+        reviewerEfforts: { cursor: effort },
+      });
+      expect(skipped).toEqual([]);
+      // Only the discovery that names the provider family ran.
+      expect(order).toEqual(["discover"]);
+      expect(ignored).toEqual([
+        expect.stringContaining(`reviewer family 'cursor' skipped: model '${model}': ${why}`),
+      ]);
+    }
   });
 });

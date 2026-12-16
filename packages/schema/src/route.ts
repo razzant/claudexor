@@ -4,7 +4,7 @@ import { Id, ProviderFamily } from "./primitives.js";
 export const RouteProofStatus = z
   .enum(["verified", "accepted_model_arg", "unverified", "same_model_fallback"])
   .describe(
-    "How strongly the executed route is proven: verified (observed evidence matches the request), accepted_model_arg (the requested model arg was accepted without stream evidence), unverified, or same_model_fallback (a fallback landed on the same model).",
+    "Route evidence: verified (model observed and any requested profile matched), accepted_model_arg (argument accepted without independent model evidence), unverified, or same_model_fallback. Compare the request and observation separately: a display name alone does not verify the context window.",
   );
 export type RouteProofStatus = z.infer<typeof RouteProofStatus>;
 

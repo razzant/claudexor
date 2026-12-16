@@ -1,18 +1,23 @@
 import {
   ModelFamilyUnresolvedError,
+  ModelSelectionRequiredError,
   familySelectorRefusal,
+  modelContextRefusal,
+  supportsModelContextSelectors,
   supportsModelFamilySelectors,
   type HarnessAdapter,
 } from "@claudexor/core";
-import { isModelFamilySelector, type EffortHint } from "@claudexor/schema";
+import { isModelContextSelector, isModelFamilySelector, type EffortHint } from "@claudexor/schema";
 
 /**
  * A `family/<key>` reviewer's level: its own effort first, then the run's
  * (`runEffortFor`), then the harness setting. A selector its grammar refuses
  * (`family/`, `family/a b`) or an unplaceable level is a `refusal`; null = placeable on
  * some account (the reviewer's own dispatch still resolves it on the account
- * that runs). A native id (or a harness without family selectors) returns its
- * own effort unchanged.
+ * that runs). A `context/` selector on an adapter that expands it carries its
+ * own level: a malformed one, or the reviewer's own effort naming another
+ * level, is a `refusal` too, before any account, doctor or catalog read. A
+ * native id (or a harness without selectors) returns its own effort unchanged.
  */
 export function reviewerFamilyEffort(
   deps: {
@@ -24,6 +29,8 @@ export function reviewerFamilyEffort(
   requestedModel: string | null,
   own: EffortHint | null,
 ): { family: boolean; effort: EffortHint | null; refusal: string | null } {
+  if (supportsModelContextSelectors(adapter) && isModelContextSelector(requestedModel))
+    return { family: false, effort: own, refusal: modelContextRefusal(requestedModel, own) };
   if (!supportsModelFamilySelectors(adapter) || !isModelFamilySelector(requestedModel))
     return { family: false, effort: own, refusal: null };
   const effort =
@@ -31,6 +38,21 @@ export function reviewerFamilyEffort(
   // The selector's own grammar first, then its level: both are refused before
   // any account, doctor or catalog read (the same owner as the spawn gate).
   return { family: true, effort, refusal: familySelectorRefusal(requestedModel, effort) };
+}
+
+/** A reviewer `refusal` from `reviewerFamilyEffort`, typed by its selector: a
+ * family's own class, else a plain selection refusal (`model_selection_required`). */
+export function reviewerSelectorRefusal(
+  harnessId: string,
+  requestedModel: string | null,
+  family: boolean,
+  why: string,
+): ModelSelectionRequiredError {
+  return family
+    ? reviewerFamilyRefusal(harnessId, requestedModel, null, why)
+    : new ModelSelectionRequiredError(
+        `reviewer harness '${harnessId}' refused requested model '${requestedModel}': ${why}`,
+      );
 }
 
 /** The typed selection refusal of a family reviewer on the account whose own

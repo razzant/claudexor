@@ -109,11 +109,9 @@ export function controlServices(
   const harnessesPollCache = new StatusProjectionCache<Awaited<ReturnType<typeof listHarnesses>>>({
     versionOf: globalConfigVersion,
   });
-  // The capability catalog is the same sweep plus model truth per harness. Read
-  // per run entry, it kept doctors running after 3 s callers left (2026-11-01).
-  // Past the window it answers its held composition (dated by generatedAt) for
-  // five more minutes while one recompute refreshes it: a host reading it after
-  // a quiet spell waited 11-19 s for that sweep (2026-11-14).
+  // The sweep plus model checks outlived 3 s callers (2026-11-01) and took 11–19 s
+  // after idle (2026-11-14). Serve the dated catalog for five more minutes while
+  // one background refresh runs.
   const catalogCache = new StatusProjectionCache<
     Awaited<ReturnType<typeof buildAgentCapabilityCatalog>>
   >({ versionOf: globalConfigVersion, holdMs: CATALOG_HOLD_MS });
@@ -283,6 +281,8 @@ export function controlServices(
       route?: "local_session" | "api_key";
       view?: "accounts";
       credentialProfileId?: string;
+      includeModelContexts?: true;
+      signal?: AbortSignal;
     }) =>
       input.view === "accounts"
         ? harnessAccountModels({

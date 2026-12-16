@@ -11,7 +11,7 @@ import type {
   DeferredMessageProjection,
   DeferredMessageStopReport,
 } from "@claudexor/schema";
-import { delegatedParentOf, TaskContract } from "@claudexor/schema";
+import { delegatedParentOf, isModelContextSelector, TaskContract } from "@claudexor/schema";
 import type { EffortHint, ProcessingPreference, PromptCacheTtl } from "@claudexor/schema";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -92,6 +92,52 @@ export function paramsRecord(record: Pick<DaemonRunRecord, "params">): Record<st
     : {};
 }
 
+/** The scalar's recorded lane, without consulting current Settings. */
+export function recordedPrimaryHarness(params: Record<string, unknown>): string | undefined {
+  const primary = params["primaryHarness"];
+  const pool = params["harnesses"];
+  return typeof primary === "string"
+    ? primary
+    : Array.isArray(pool) && pool.length === 1 && typeof pool[0] === "string"
+      ? pool[0]
+      : undefined;
+}
+
+/** For a source with an implicit primary, project a context-shaped scalar onto
+ * its proven lane, or use the historical frozen-map rule without that evidence.
+ * Empty means shadowed; undefined leaves the source scalar in place. */
+export function frozenContextScalarModel(
+  params: Record<string, unknown>,
+  frozenModels: Readonly<Record<string, string>> | undefined,
+  frozenPrimary?: string,
+): Record<string, string> | undefined {
+  const scalar = params["model"];
+  if (
+    typeof scalar !== "string" ||
+    !isModelContextSelector(scalar) ||
+    recordedPrimaryHarness(params) !== undefined
+  )
+    return undefined;
+  const named = paramsRecord({ params: params["models"] });
+  if (frozenPrimary !== undefined) {
+    const override = named[frozenPrimary];
+    return typeof override === "string" && override.trim() ? {} : { [frozenPrimary]: scalar };
+  }
+  if (!frozenModels) return undefined;
+  const matches = Object.entries(frozenModels).filter(([, model]) => model === scalar);
+  if (matches.length === 0) {
+    // The resolver keeps every nonblank named model and applies the scalar only
+    // to an unset primary. Require the named choices to survive in the snapshot
+    // before interpreting an absent scalar as shadowed rather than unrecorded.
+    const choices = Object.entries(named).filter(
+      ([, model]) => typeof model === "string" && model.trim(),
+    );
+    if (choices.length === 0 || !choices.every(([lane, model]) => frozenModels[lane] === model))
+      return undefined;
+  }
+  return Object.fromEntries(matches);
+}
+
 /** Persisted Delegate-only descendant graph; ordinary parentRunId is ignored.
  * Unlike the addressed direct-child read, the cancellation cascade this feeds
  * is deliberately UNCAPPED: every live descendant must be reachable. */
@@ -124,8 +170,8 @@ export function delegatedDescendantsFromRecords(
 }
 
 /** QA-035: read the model/effort the engine froze into the source run's
- * TaskContract (a `continueFrom` successor also reads a family lane's effort
- * here). Exact Retry injects these as the immutable route so a settings
+ * TaskContract (a `continueFrom` successor also reads selector lanes here).
+ * Exact Retry injects these as the immutable route so a settings
  * change between runs cannot silently re-resolve the model or drop the effort.
  * The efforts are replayed as the WHOLE per-lane map (not a single primary-lane
  * scalar) so a non-primary lane keeps its own frozen effort. A missing/old/
@@ -133,6 +179,7 @@ export function delegatedDescendantsFromRecords(
 export function readFrozenRouting(source: Pick<DaemonRunRecord, "runDir">): {
   models?: Record<string, string>;
   efforts?: Record<string, EffortHint>;
+  primary?: string;
   processingPreference?: ProcessingPreference;
   promptCacheTtl?: PromptCacheTtl;
 } {
@@ -154,6 +201,7 @@ export function readFrozenRouting(source: Pick<DaemonRunRecord, "runDir">): {
   return {
     ...(models ? { models } : {}),
     ...(efforts ? { efforts } : {}),
+    ...(contract.routing_primary !== undefined ? { primary: contract.routing_primary } : {}),
     ...(contract.processing_preference !== undefined
       ? { processingPreference: contract.processing_preference }
       : {}),

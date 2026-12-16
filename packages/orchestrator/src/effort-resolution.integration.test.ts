@@ -431,6 +431,32 @@ it("model_mismatch compares the observation with the SUBMITTED id, not the calle
   expect(persist(plain, "lane").auth_route?.model_mismatch).toBeNull();
 });
 
+it("model_mismatch takes no display label of a context pair for its match or a conflict", () => {
+  const base = { type: "status", session_id: "mm", ts: new Date(0).toISOString() };
+  const selector = "context/1m/gemini-4-neon-xhigh";
+  const prepared = prepareCursorProcessing(undefined, selector, [], true, "xhigh");
+  const answered = (observed: string) => [
+    HarnessEvent.parse({ ...base, effort_resolution: prepared.effort }),
+    HarnessEvent.parse({
+      ...base,
+      type: "started",
+      observed_model: observed,
+      processing: prepared.receipt,
+    }),
+    HarnessEvent.parse({ ...base, type: "completed", processing: prepared.receipt }),
+  ];
+  // Cursor's own answer to this pair (a recorded `--print` run), and another window's label.
+  for (const label of ["Gemini 4 Neon 1M Extra High", "Gemini 4 Neon 300K Extra High"]) {
+    const telemetry = persist(answered(label), "cursor", selector);
+    expect(telemetry.attempts[0]?.observed_model).toBe(label);
+    expect(telemetry.attempts[0]?.processing?.submittedNative).toBe(prepared.model);
+    expect(telemetry.auth_route?.model_mismatch).toBeNull();
+  }
+  // An echo of the id it sent is a match, as for any id.
+  const echoed = persist(answered(prepared.model!), "cursor", selector);
+  expect(echoed.auth_route?.model_mismatch).toBeNull();
+});
+
 it.each([
   { name: "Codex Standard", harness: "codex", processing: prepareCodexProcessing("standard") },
   {

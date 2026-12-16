@@ -11,10 +11,18 @@ import {
   continuationRefusalError,
   continuedRunOf,
   assertDeferredReservation,
+  isModelContextSelectorForHarness,
   isModelFamilySelector,
   isTerminalLifecycle,
+  parseModelContextSelectorForHarness,
 } from "@claudexor/schema";
-import { paramsRecord, readFrozenRouting, type DaemonFacadeClient } from "./run-record.js";
+import {
+  frozenContextScalarModel,
+  paramsRecord,
+  readFrozenRouting,
+  recordedPrimaryHarness,
+  type DaemonFacadeClient,
+} from "./run-record.js";
 
 /** What a continuation needs to find its carrier and workspace: the work's
  * kind, project and execution tree, harness and model, the strict-model routing
@@ -100,12 +108,15 @@ export function inheritContinuationBody(
   const modelInherited = !("model" in raw || "models" in raw);
   resolved["continueModelInherited"] = modelInherited;
   if (!modelInherited) return resolved;
-  // An inherited family lane keeps the selector that governed it, even one a
+  // An inherited selector lane keeps the selector that governed it, even one a
   // since-changed Settings default chose, TOGETHER with its effective level.
-  const lanes = familyLanes(predecessor, inherited);
+  const frozen = readFrozenRouting(predecessor);
+  const lanes = selectorLanes(inherited, frozen);
+  const placed = frozenContextScalarModel(inherited, frozen.models);
+  if (placed !== undefined) delete resolved["model"];
+  if (placed !== undefined || (lanes && Object.keys(lanes.models).length > 0))
+    resolved["models"] = { ...lanes?.models, ...placed, ...record(resolved["models"]) };
   if (!lanes) return resolved;
-  if (Object.keys(lanes.models).length > 0)
-    resolved["models"] = { ...lanes.models, ...record(resolved["models"]) };
   // A scalar effort governs every lane; an `efforts` entry wins only for its
   // harness. A malformed `efforts` (an array, a scalar) stays as sent, for the
   // request parser to refuse.
@@ -127,49 +138,62 @@ function record(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
+/** A lane model that only its harness's own preparation turns into a sent id:
+ * any `family/<key>`, and a `context/` selector on the harness that expands it. */
+function selectorModel(harness: string, model: unknown): model is string {
+  return (
+    typeof model === "string" &&
+    (isModelFamilySelector(model) || isModelContextSelectorForHarness(harness, model))
+  );
+}
+
 /**
- * Each inherited `family/<key>` lane: its selector and effective effort. A
+ * Each inherited selector lane (`family/<key>`, or Cursor's
+ * `context/<context>/<level id>`): its selector and effective effort. A family
  * selector names no level, so a successor that inherits it without its level
- * would refuse or run another level; and one a Settings default chose is in no
- * request, so a later Settings change would silently re-route it. Read from the
- * predecessor's frozen contract (routing_models / routing_efforts, the values
- * that governed it), else from its accepted request (a queued handle has no
- * contract yet). Native lanes are never touched. Null = no family lane.
+ * would refuse or run another level; a context selector names its level, and a
+ * successor under a since-changed Settings effort would be refused (without a
+ * recorded effort, the selector's own level is the lane's). And a
+ * selector a Settings default chose is in no request, so a later Settings
+ * change would silently re-route it (a context one to another window). Read
+ * from the predecessor's frozen contract (routing_models / routing_efforts,
+ * the values that governed it), else from its accepted request (a queued
+ * handle has no contract yet). Native lanes are never touched. Null = no
+ * selector lane.
  */
-function familyLanes(
-  predecessor: { runDir?: string },
+function selectorLanes(
   params: Record<string, unknown>,
+  frozen: ReturnType<typeof readFrozenRouting>,
 ): { models: Record<string, string>; efforts: Record<string, string> } | null {
   const models: Record<string, string> = {};
   const efforts: Record<string, string> = {};
   const named = record(params["efforts"]);
   const scalar = typeof params["effort"] === "string" ? params["effort"] : undefined;
-  let family = false;
+  let found = false;
   const lane = (harness: string, model: unknown, effort: unknown, fromContract = false) => {
-    if (!isModelFamilySelector(model as string)) return;
-    family = true;
+    if (!selectorModel(harness, model)) return;
+    found = true;
     // The request already carries its own selectors; the contract adds the
     // ones a Settings default chose.
-    if (fromContract) models[harness] = model as string;
-    if (typeof effort === "string") efforts[harness] = effort;
+    if (fromContract) models[harness] = model;
+    // A context selector sent its own level: without a recorded effort that
+    // level is the lane's, so a later Settings effort cannot contradict it.
+    const level =
+      typeof effort === "string"
+        ? effort
+        : parseModelContextSelectorForHarness(harness, model)?.effort;
+    if (level) efforts[harness] = level;
   };
   const map = record(params["models"]);
   for (const [harness, model] of Object.entries(map))
     lane(harness, model, named[harness] ?? scalar);
-  const harnesses = Array.isArray(params["harnesses"]) ? params["harnesses"] : [];
-  const primary =
-    typeof params["primaryHarness"] === "string"
-      ? params["primaryHarness"]
-      : harnesses.length === 1 && typeof harnesses[0] === "string"
-        ? harnesses[0]
-        : undefined;
+  const primary = recordedPrimaryHarness(params);
   // A `models` entry wins over the scalar model, so a native one leaves the
   // primary a native lane whatever the scalar names.
   if (primary && !(primary in map)) lane(primary, params["model"], named[primary] ?? scalar);
-  const frozen = readFrozenRouting(predecessor);
   for (const [harness, model] of Object.entries(frozen.models ?? {}))
     lane(harness, model, frozen.efforts?.[harness] ?? efforts[harness], true);
-  return family ? { models, efforts } : null;
+  return found ? { models, efforts } : null;
 }
 
 /** Throw the typed admission refusal (with its context) for a continuation

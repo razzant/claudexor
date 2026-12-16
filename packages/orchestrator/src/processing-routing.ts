@@ -1,14 +1,20 @@
 import {
   type AdapterRegistry,
   assertFamilyEffortPlaceable,
+  assertModelContextPlaceable,
   type DiagnosticGeneration,
+  type HarnessAdapter,
+  missingRouteModel,
+  modelContextRefusal,
   ModelFamilyUnresolvedError,
   prepareHarnessProcessing,
   type PreparedHarnessProcessing,
+  supportsModelContextSelectors,
   supportsModelFamilySelectors,
 } from "@claudexor/core";
 import { billingKnowledgeForAuthRoute, processingBillingKnowledge } from "@claudexor/budget";
 import {
+  isModelContextSelector,
   isModelFamilySelector,
   type BillingKnowledge,
   type CostEvidence,
@@ -28,6 +34,7 @@ import {
   type FamilyAccountAdmission,
   type ReviewerFamilyAccounts,
 } from "./family-account-admission.js";
+import { accountPreparedSelector, selectorSentModel } from "./selector-sent-model.js";
 
 /** A lane's run effort: its harness's (`efforts[id]`), else the run's, else the setting. */
 function laneEffort(
@@ -41,7 +48,8 @@ function laneEffort(
 /** An explicitly selected lane whose `family/<key>` request no account could
  * place (its grammar, then its level) is refused before any readiness,
  * account or catalog read (`assertFamilyEffortPlaceable`); a placeable one is
- * still resolved by each account's own read. */
+ * still resolved by each account's own read. A `context/` selector is refused
+ * the same way when malformed or contradicted by the lane's effort. */
 export function assertExplicitFamilyLanesPlaceable(
   input: Pick<RunInput, "harnesses" | "models" | "efforts" | "effort">,
   registry: AdapterRegistry,
@@ -49,11 +57,37 @@ export function assertExplicitFamilyLanesPlaceable(
 ): void {
   for (const id of input.harnesses ?? []) {
     const setting = settings[id];
-    if (setting?.enabled === false || !supportsModelFamilySelectors(registry.get(id))) continue;
+    if (setting?.enabled === false) continue;
     const model = input.models?.[id] ?? setting?.default_model ?? null;
-    if (isModelFamilySelector(model))
-      assertFamilyEffortPlaceable(model, laneEffort(input, id, setting?.effort));
+    const effort = laneEffort(input, id, setting?.effort);
+    if (supportsModelFamilySelectors(registry.get(id)) && isModelFamilySelector(model))
+      assertFamilyEffortPlaceable(model, effort);
+    if (supportsModelContextSelectors(registry.get(id)) && isModelContextSelector(model))
+      assertModelContextPlaceable(model, effort);
   }
+}
+
+/**
+ * Why a pooled lane cannot be sent, judged from its strings alone (no catalog
+ * read, account preparation or spawn): no model where one is required, or a
+ * `context/` selector its grammar or the lane's effort refuses. An implicit
+ * pool omits only that lane with this disclosure; an explicit lane was already
+ * refused above with the same cause.
+ */
+export function laneModelRefusal(
+  id: string,
+  adapter: Pick<HarnessAdapter, "id" | "modelRequirement" | "modelContexts">,
+  input: Pick<RunInput, "models" | "efforts" | "effort">,
+  setting: GlobalConfig["harnesses"][string] | undefined,
+): string | null {
+  const model = input.models?.[id] ?? setting?.default_model;
+  const missing = missingRouteModel(adapter, model);
+  if (missing || !supportsModelContextSelectors(adapter) || !isModelContextSelector(model))
+    return missing;
+  const why = modelContextRefusal(model, laneEffort(input, id, setting?.effort));
+  return why
+    ? `${id} (model context selector "${model.trim()}" was refused before the task was sent: ${why})`
+    : null;
 }
 
 export async function prepareRoutedProcessing(
@@ -65,7 +99,10 @@ export async function prepareRoutedProcessing(
   envFor: ((id: string) => Record<string, string> | undefined) | undefined,
   /** The mode the readiness admission probed under; never re-derived from the budget alone. */
   diagnosticGeneration: DiagnosticGeneration,
-  /** Moves a `family/<key>` lane off an account that cannot serve it (family-account-admission.ts). */
+  /**
+   * Moves a `family/<key>` (or Cursor `context/`) lane off an account that
+   * cannot serve it (family-account-admission.ts).
+   */
   familyAccounts?: FamilyAccountAdmission,
 ): Promise<Array<{ routed: RoutedAdapter; error: unknown }>> {
   const refused: Array<{ routed: RoutedAdapter; error: unknown }> = [];
@@ -111,7 +148,8 @@ export async function prepareRoutedProcessing(
       // attempt's typed failure; a spent member on every account it may use is
       // returned as the lane's account refusal, like an ordinary preflight's.
       const first = subjectOf(route);
-      const prepared = isModelFamilySelector(route.quotaAdmission.model)
+      // A context selector is moved the same way, judged by its exact expansion.
+      const prepared = accountPreparedSelector(route.adapter, route.quotaAdmission.model)
         ? await prepareFamilyAccount({
             harnessId,
             model: route.quotaAdmission.model,
@@ -188,16 +226,13 @@ export function quotaAdmissionModel(
 }
 
 /** The same rule for any request: the prepared member of a `family/<key>`
- * selector, else the request as given. */
+ * selector, the prepared exact expansion of a `context/` selector, else the
+ * request as given. */
 export function quotaJudgedModel<T extends string | null | undefined>(
   requested: T,
   submittedNative: string | null | undefined,
 ): T | string {
-  return isModelFamilySelector(requested) &&
-    submittedNative &&
-    !isModelFamilySelector(submittedNative)
-    ? submittedNative
-    : requested;
+  return selectorSentModel(requested, submittedNative) ?? requested;
 }
 
 /** Routing-time preparation is an estimate: a `family/<key>` selector it cannot
@@ -314,10 +349,10 @@ export async function prepareReviewerProcessing(
       // admission as a lane's); its effort, preference and paid policy never change.
       const seam = families && reviewerFamilySeam(families, reviewer);
       const processing = await (
-        seam && isModelFamilySelector(reviewer.requestedModel)
+        seam && accountPreparedSelector(reviewer.adapter, reviewer.requestedModel)
           ? prepareFamilyAccount({
               harnessId: reviewer.adapter.id,
-              model: reviewer.requestedModel,
+              model: reviewer.requestedModel ?? null,
               defaultRoute: null,
               authPreference: reviewer.authPreference,
               declared: reviewer.authModes,

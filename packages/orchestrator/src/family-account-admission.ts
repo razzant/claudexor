@@ -1,18 +1,20 @@
 /**
- * Quota and catalog fit of the member `prepareHarnessProcessing` resolved on
- * this account (2026-12-03 decision). Reuse ordinary account choice at admission
- * and the typed account-scoped refusal at dispatch. The family and level stay fixed.
+ * Quota and catalog fit of an account's prepared selector: a listed `family/`
+ * member or an exact Cursor `context/` expansion. Reuse ordinary account choice
+ * and typed dispatch refusal; reselection keeps the requested family and level or exact pair.
  */
 import {
   ModelFamilyUnresolvedError,
   abortSignalFromSpec,
   confirmedNativeModel,
+  supportsModelContextSelectors,
   type PreparedHarnessProcessing,
   type ProcessingAdmission,
 } from "@claudexor/core";
 import {
   REOPENING_UNKNOWN_REFUSAL_CODE,
   isModelFamilySelector,
+  parseModelContextSelector,
   type AuthPreference,
   type CredentialProfile,
   type HarnessManifest,
@@ -36,6 +38,7 @@ import {
   quotaRefusalResetsAt,
   quotaRefusalWithScope,
 } from "./quota-refusal-scope.js";
+import { selectorSentModel } from "./selector-sent-model.js";
 import { classifyAdapterThrow } from "./transientClassify.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import type { LaneAccountSubject } from "./lane-admission.js";
@@ -172,31 +175,16 @@ export interface FamilyAccountAdmission {
 }
 
 /**
- * Prepare a family request on its admitted account; when that account cannot
- * serve it (its prepared member is spent, or its read list lacks the family),
- * let the ordinary account choice pick the next one and prepare there, each
- * account once. `admit` re-admits the request on the chosen account as one
- * subject (its route, verification and readiness, `admitLaneAccount`).
+ * Prepare on the admitted account. A spent prepared id or an absent family
+ * lets ordinary account choice re-admit the whole lane, each account once.
  *
- * When no account serves, the accounts it tried decide, with no second policy:
- * - only absent families: the first account stands with no prepared result, so
- *   the spawn gate states the typed catalog refusal (`unserved: "refuse"`, a
- *   reviewer panel that must refuse before any candidate spends, throws it);
- * - a spent member on the one account it may use (pinned, profile-less, or no
- *   other admits): that account's own quota refusal, code and reset kept;
- * - several accounts with a spent member among them, or a cause on the
- *   accounts the ordinary choice itself refused (its typed pool rows, e.g. an
- *   account-wide cooldown or an account not ready): the ordinary pool verdict
- *   over all of them (`credentialPoolExhausted`: earliest reset of its members
- *   or unknown; an account without the family is model-incompatible, never
- *   quota evidence, and a not-ready one's windows promise no reopening);
- * - except when the ordinary choice refused an Ask because an account's
- *   sign-in check was inconclusive: its retryable readiness refusal, with no
- *   reset, naming each tried account's own cause (INV-135).
- * Stop ends it with no verdict. Any other error of that choice is rethrown, never read as "no account".
- * Quota refusals are thrown so the caller treats them exactly like an ordinary
- * account preflight refusal. Every refusal it throws is `familyUnserved`.
- * An unread or empty list is no known blocker: it stays deferred either way.
+ * Only absent families defer the first catalog refusal to spawn unless
+ * `unserved: "refuse"` requires it now. A sole spent account keeps its own
+ * quota code and reset; a spent id among several accounts or a cause in the
+ * remaining pool uses the ordinary pool verdict. Absence is not quota evidence,
+ * and inconclusive Ask readiness keeps its retryable refusal without a reset.
+ * Known refusals carry `familyUnserved`; an unread/empty list stays deferred.
+ * Stop ends without a verdict; unexpected account-choice errors propagate.
  */
 export async function prepareFamilyAccount<A extends { profile: CredentialProfile | null }>(args: {
   harnessId: string;
@@ -223,17 +211,20 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
     const profile = args.admission().profile;
     try {
       const prepared = await args.prepare();
-      const member = prepared.receipt.submittedNative ?? prepared.model;
+      const member = selectorSentModel(
+        args.model,
+        prepared.receipt.submittedNative ?? prepared.model,
+      );
       const block = args.seam?.memberBlock(args.harnessId, args.defaultRoute, args.declared);
-      const blocked =
-        isModelFamilySelector(args.model) && member && !isModelFamilySelector(member)
-          ? block?.(profile, member, {
-              authPreference:
-                typeof args.authPreference === "function"
-                  ? args.authPreference()
-                  : args.authPreference,
-            })
-          : null;
+      const blocked = member
+        ? block?.(profile, member, {
+            fromFamilySelector: isModelFamilySelector(args.model),
+            authPreference:
+              typeof args.authPreference === "function"
+                ? args.authPreference()
+                : args.authPreference,
+          })
+        : null;
       if (!blocked) return prepared;
       tried.push({ profile, blocker: blocked });
       return null;
@@ -479,13 +470,18 @@ export function withReviewerFamilyGate<
       if (abortSignalFromSpec(actual)?.aborted) return;
       const reviewer = input.reviewers[index];
       if (reviewer) {
-        const fromFamilySelector = isModelFamilySelector(actual.model_hint);
+        const requested = actual.model_hint?.trim() || null;
+        const fromFamilySelector = isModelFamilySelector(requested);
         const submitted = actual.processing?.submittedNative?.trim() || null;
+        // A context selector sends its own expansion, whatever a receipt carries.
+        const expansion = supportsModelContextSelectors(reviewer.adapter)
+          ? parseModelContextSelector(requested)?.nativeId
+          : undefined;
         const member = fromFamilySelector
           ? submitted && !isModelFamilySelector(submitted)
             ? submitted
             : null
-          : submitted || actual.model_hint?.trim() || implicitModelFact(actual);
+          : expansion || submitted || requested || implicitModelFact(actual);
         if (!fromFamilySelector || member !== null) {
           const { adapter, authModes } = reviewer;
           const block = familyMemberBlock(
@@ -500,13 +496,9 @@ export function withReviewerFamilyGate<
             authPreference: actual.auth_preference ?? null,
           });
           if (blocked) throw blocked;
-          // For a flag adapter, submittedNative is a service tier, not its model.
-          armNativeQuotaAssertion(
-            actual,
-            fromFamilySelector ? member : actual.model_hint?.trim() || null,
-            block,
-            { fromFamilySelector },
-          );
+          // Bind the selector's native id, not a flag adapter's submitted service tier.
+          const nativeQuotaModel = fromFamilySelector ? member : (expansion ?? requested);
+          armNativeQuotaAssertion(actual, nativeQuotaModel, block, { fromFamilySelector });
         }
       }
       await next?.(index, actual);

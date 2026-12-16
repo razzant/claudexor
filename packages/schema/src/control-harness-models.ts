@@ -3,6 +3,7 @@ import { z } from "zod/v3";
 import { Id, IsoTimestamp, NonBlankString } from "./primitives.js";
 import { HarnessModel, ModelRoutingVariants } from "./harness-model.js";
 import { HarnessModelFamily } from "./model-family.js";
+import { HarnessModelContext } from "./model-context.js";
 import { AccountCatalogAvailability } from "./model-operation.js";
 import { ControlProblem } from "./problem.js";
 
@@ -61,6 +62,12 @@ export const ControlHarnessAccountCatalog = ControlHarnessModelsResponse.omit({
       .optional()
       .describe(
         "Effort families this account's LIVE list offers, published only when the request opts in with `includeModelFamilies=true` (view=accounts), and only by a harness whose effort rides the model id (Cursor, Antigravity) and supports `family/<key>` selectors; omitted otherwise, by other harnesses, by manifest-hint rows and by engines that predate selectors. Present (even empty) = the engine resolves `family/<key>` for this account.",
+      ),
+    modelContexts: z
+      .array(HarnessModelContext)
+      .optional()
+      .describe(
+        "Context-window requests (`context/<context>/<level id>`) this account's live list and its vendor's parameter definitions allow, published only when the request opts in with `includeModelContexts=true` (view=accounts) and only by a harness that expands such selectors (Cursor). Omitted = not read (another harness, a hint-only or failed read, a vendor answer that proves nothing); present and empty = read, nothing offered. Never rows of `models` and never families.",
       ),
   })
   .strict();

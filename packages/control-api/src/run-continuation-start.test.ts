@@ -1,8 +1,10 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CommandListQuery } from "@claudexor/schema";
+import { ControlRunStartRequest, ResolvedConfig, type CommandListQuery } from "@claudexor/schema";
 import { afterAll, describe, expect, it } from "vitest";
+import { resolveRunInputDefaults } from "../../orchestrator/src/run-input-resolution.js";
+import { buildTaskContract } from "../../orchestrator/src/task-contract-builder.js";
 import { DaemonControlApiServer } from "./daemon-server.js";
 import type { DaemonFacadeClient, DaemonRunRecord } from "./run-record.js";
 import { readContinuationBody, resolveContinuationBody } from "./run-continuation-start.js";
@@ -61,8 +63,8 @@ function predecessor(root: string, overrides: Partial<DaemonRunRecord> = {}): Da
   };
 }
 
-async function postRun(base: string, body: unknown): Promise<Response> {
-  return globalThis.fetch(`${base}/v2/runs`, {
+async function postRun(base: string, body: unknown, suffix = ""): Promise<Response> {
+  return globalThis.fetch(`${base}/v2/runs${suffix}`, {
     method: "POST",
     headers: {
       authorization: "Bearer tok",
@@ -212,9 +214,9 @@ function frozenRunDir(models: Record<string, string>, efforts: Record<string, st
       "  kind: agent",
       "user_intent:",
       "  raw: test run",
-      "routing_models:",
+      Object.keys(models).length ? "routing_models:" : "routing_models: {}",
       ...map(models),
-      "routing_efforts:",
+      Object.keys(efforts).length ? "routing_efforts:" : "routing_efforts: {}",
       ...map(efforts),
       "tests:",
       "  commands: []",
@@ -417,6 +419,290 @@ describe("POST /v2/runs continueFrom: a Settings-chosen family lane stays frozen
       expect(response.status).toBe(400);
     });
     expect(enqueued).toEqual([]);
+  });
+});
+
+describe("Run replay: Cursor context routing", () => {
+  const selector = "context/1m/gemini-4-neon-xhigh";
+  const models = { cursor: selector };
+  const efforts = { cursor: "xhigh" };
+  function source(params: Record<string, unknown>, runDir?: string) {
+    const root = tempDir();
+    return predecessor(root, {
+      runDir,
+      params: {
+        prompt: "p",
+        mode: "agent",
+        scope: { kind: "project", root },
+        harnesses: ["cursor", "claude"],
+        ...params,
+      },
+    });
+  }
+
+  async function replay(
+    source: DaemonRunRecord,
+    kind: "Continue" | "Exact Retry" | "Decision Rerun",
+    body: Record<string, unknown> = {},
+  ) {
+    // /decision requires a run directory, even if it has no frozen routing.
+    const record =
+      kind === "Decision Rerun"
+        ? { ...source, runDir: source.runDir ?? tempDir(), state: "succeeded" }
+        : source;
+    const { daemon, enqueued } = fakeDaemon([record]);
+    await withServer(daemon, async (base) => {
+      const response =
+        kind === "Continue"
+          ? await postRun(base, { continueFrom: "run-p", ...body })
+          : kind === "Exact Retry"
+            ? await postRun(base, {}, "/run-p/retry")
+            : await postRun(
+                base,
+                { action: "rerun_with_feedback", feedback: "Address the review." },
+                "/run-p/decision",
+              );
+      expect(response.status, await response.text()).toBe(200);
+    });
+    expect(enqueued).toHaveLength(1);
+    return enqueued[0]!;
+  }
+
+  function route(body: unknown, primary: string | null, defaults: unknown = {}) {
+    const {
+      scope,
+      prompt,
+      mode,
+      model,
+      models,
+      harnesses,
+      primaryHarness,
+      strictModel,
+      effort,
+      efforts,
+    } = ControlRunStartRequest.parse(body);
+    if (scope.kind !== "project") throw new Error("expected a project scope");
+    const routing = { model, models, harnesses, primaryHarness, strictModel, effort, efforts };
+    return resolveRunInputDefaults(
+      { repoRoot: scope.root, prompt, mode, ...routing },
+      {
+        registryIds: ["cursor", "claude", "codex"],
+        config: ResolvedConfig.parse({
+          project: {},
+          trust: {},
+          global: { routing: { primary_harness: primary }, harnesses: defaults },
+        }),
+      },
+    );
+  }
+
+  describe.each(["Continue", "Exact Retry", "Decision Rerun"] as const)("%s", (kind) => {
+    it.each([
+      ["cursor", "claude", "claude-fable-5-1"],
+      ["claude", "cursor", "gemini-4-neon"],
+    ] as const)(
+      "keeps a context-shaped scalar on %s after switching primary to %s",
+      async (from, to, native) => {
+        // Naming the other lane's model can mask a replayed scalar after the switch.
+        // With no primary, even a scalar masked by a named map still refuses.
+        for (const named of [undefined, { [to]: native }]) {
+          const original = source({ model: selector, ...(named && { models: named }) });
+          const expectedModels = { ...named, [from]: selector };
+          const expectedEfforts = from === "cursor" ? efforts : {};
+          const initial = route(original.params, from);
+          expect(initial.models).toEqual(expectedModels);
+          expect(initial.efforts).toEqual(expectedEfforts);
+          original.runDir = frozenRunDir(initial.models!, initial.efforts!);
+          const next = await replay(original, kind);
+          expect(next).not.toHaveProperty("model");
+          for (const primary of [to, null]) {
+            const routed = route(next, primary);
+            expect(routed.primaryHarness).toBe(primary ?? undefined);
+            expect(routed.models).toEqual(expectedModels);
+            expect(routed.efforts).toEqual(expectedEfforts);
+          }
+        }
+      },
+    );
+
+    it("does not revive a shadowed scalar when Settings switches to a lane without a model", async () => {
+      const named = { claude: "claude-fable-5-1" };
+      const original = source({ model: selector, models: named });
+      const initial = route(original.params, "claude");
+      expect(initial.models).toEqual(named);
+      original.runDir = frozenRunDir(initial.models!, initial.efforts!);
+
+      const result = await replay(original, kind);
+      expect(result).not.toHaveProperty("model");
+      for (const primary of ["cursor", null]) {
+        const routed = route(result, primary);
+        expect(routed.primaryHarness).toBe(primary ?? undefined);
+        expect(routed.models).toEqual(named);
+        expect(routed.efforts).toEqual({});
+      }
+    });
+
+    it("keeps all exact frozen lanes without adding one at the new primary", async () => {
+      const original = source({
+        model: selector,
+        models,
+        harnesses: ["cursor", "claude", "codex"],
+      });
+      const initial = route(original.params, "claude");
+      const expected = { ...models, claude: selector };
+      expect(initial.models).toEqual(expected);
+      original.runDir = frozenRunDir(initial.models!, initial.efforts!);
+
+      const result = await replay(original, kind);
+      expect(result).not.toHaveProperty("model");
+      for (const primary of ["codex", null]) {
+        const routed = route(result, primary);
+        expect(routed.primaryHarness).toBe(primary ?? undefined);
+        expect(routed.models).toEqual(expected);
+        expect(routed.efforts).toEqual(efforts);
+      }
+    });
+
+    it("keeps legacy scalar replay when the snapshot does not corroborate shadowing", async () => {
+      const other = { claude: "claude-fable-5-1" };
+      const runDir = frozenRunDir(other, {});
+      for (const original of [
+        source({ model: selector, models: other }),
+        source({ model: selector, models: other }, frozenRunDir({}, {})),
+        source({ model: selector, models: { claude: "another-model" } }, runDir),
+        source({ model: selector, models: { ...other, cursor: "gemini-4-neon" } }, runDir),
+        source({ model: selector }, runDir),
+      ]) {
+        const result = await replay(original, kind);
+        expect(result["model"]).toBe(selector);
+        expect(() => route(result, null)).toThrow("ambiguous without a primary harness");
+      }
+    });
+
+    it("keeps a strict singleton context choice despite the current primary", async () => {
+      const strict = { harnesses: ["cursor"], model: selector, strictModel: true };
+      const result = await replay(source(strict, frozenRunDir(models, efforts)), kind);
+      expect(result).toMatchObject(strict);
+      expect(route(result, "claude")).toMatchObject({
+        primaryHarness: "cursor",
+        models,
+        efforts,
+      });
+    });
+  });
+
+  it("Decision Rerun still takes current defaults for choices omitted from the request", async () => {
+    const original = source({ model: selector });
+    const initial = route(original.params, "claude", {
+      cursor: { default_model: "gemini-4-neon", effort: "low" },
+    });
+    expect(initial.models).toEqual({ claude: selector, cursor: "gemini-4-neon" });
+    original.runDir = frozenRunDir(initial.models!, initial.efforts!);
+
+    const result = await replay(original, "Decision Rerun");
+    expect(result).not.toHaveProperty("model");
+    expect(result["models"]).toEqual({ claude: selector });
+    expect(result).not.toHaveProperty("efforts");
+    expect(
+      route(result, "cursor", {
+        cursor: { default_model: "gemini-4-neon-high", effort: "high" },
+      }),
+    ).toMatchObject({
+      primaryHarness: "cursor",
+      models: { claude: selector, cursor: "gemini-4-neon-high" },
+      efforts: { cursor: "high" },
+    });
+  });
+
+  it.each(["claude", "cursor"] as const)(
+    "Decision Rerun distinguishes an explicit 1M choice from a matching old default (primary: %s)",
+    async (originalPrimary) => {
+      const named = { claude: "claude-fable-5-1" };
+      const original = source({ model: selector, models: named });
+      const oldDefaults = { cursor: { default_model: selector, effort: "xhigh" } };
+      // Both contracts come from the same request and settings apart from the
+      // primary. The frozen model and effort maps cannot tell them apart.
+      const contracts = Object.fromEntries(
+        (["claude", "cursor"] as const).map((primary) => [
+          primary,
+          buildTaskContract(route(original.params, primary, oldDefaults), "task-p", "agent", {}),
+        ]),
+      );
+      for (const primary of ["claude", "cursor"] as const) {
+        expect(contracts[primary]).toMatchObject({
+          routing_primary: primary,
+          routing_models: { ...named, cursor: selector },
+          routing_efforts: efforts,
+        });
+      }
+      const runDir = tempDir();
+      mkdirSync(join(runDir, "context"));
+      writeFileSync(
+        join(runDir, "context", "task.yaml"),
+        JSON.stringify(contracts[originalPrimary]),
+      );
+
+      const result = await replay({ ...original, runDir }, "Decision Rerun");
+      expect(result).not.toHaveProperty("model");
+      expect(result).not.toHaveProperty("primaryHarness");
+      expect(result).not.toHaveProperty("efforts");
+      const explicit = originalPrimary === "cursor";
+      expect(result["models"]).toEqual(explicit ? { ...named, cursor: selector } : named);
+      const standard = "context/300k/gemini-4-neon-high";
+      const routed = route(result, explicit ? "claude" : "cursor", {
+        cursor: { default_model: standard, effort: "high" },
+      });
+      expect(routed.models).toEqual({ ...named, cursor: explicit ? selector : standard });
+      expect(routed.efforts).toEqual({ cursor: explicit ? "xhigh" : "high" });
+    },
+  );
+
+  it("Continue carries a Settings-only selector and its level, but not a native default", async () => {
+    const recordedEfforts: Record<string, string>[] = [
+      { claude: "low", ...efforts },
+      { claude: "low" },
+    ];
+    for (const recorded of recordedEfforts) {
+      const frozen = frozenRunDir({ ...models, claude: "claude-fable-5-1" }, recorded);
+      const result = await replay(source({}, frozen), "Continue");
+      expect(result["models"]).toEqual(models);
+      expect(result["efforts"]).toEqual(efforts);
+    }
+  });
+
+  it("Continue takes explicit replacement models instead of the inherited pair", async () => {
+    const original = source({ model: selector }, frozenRunDir(models, efforts));
+    const replacement = { claude: "claude-fable-5-1" };
+    const result = await replay(original, "Continue", { models: replacement });
+    expect(result["models"]).toEqual(replacement);
+    expect(result).not.toHaveProperty("model");
+    expect(result).not.toHaveProperty("efforts");
+    expect(route(result, null).models).toEqual(replacement);
+  });
+
+  it("Continue honors a fresh explicit context choice that was previously shadowed", async () => {
+    const named = { claude: "claude-fable-5-1" };
+    const original = source({ model: selector, models: named }, frozenRunDir(named, {}));
+    const result = await replay(original, "Continue", { model: selector });
+    expect(result["model"]).toBe(selector);
+    expect(result).not.toHaveProperty("models");
+    expect(route(result, "cursor")).toMatchObject({ models, efforts });
+  });
+
+  it("Exact Retry keeps a strict singleton scalar and its explicit or frozen effort", async () => {
+    const strict = { harnesses: ["cursor"], model: selector, strictModel: true };
+    for (const runDir of [undefined, frozenRunDir(models, {})]) {
+      const result = await replay(source(strict, runDir), "Exact Retry");
+      expect(result).toMatchObject({ ...strict, efforts, retryOf: "run-p" });
+    }
+    const frozen = frozenRunDir(models, { cursor: "high" });
+    for (const explicit of [{}, { cursor: "low" }]) {
+      const result = await replay(source({ ...strict, efforts: explicit }, frozen), "Exact Retry");
+      expect(result["efforts"]).toEqual({ cursor: "high", ...explicit });
+    }
+    const scalar = await replay(source({ ...strict, effort: "low" }), "Exact Retry");
+    expect(scalar["effort"]).toBe("low");
+    expect(scalar).not.toHaveProperty("efforts");
   });
 });
 

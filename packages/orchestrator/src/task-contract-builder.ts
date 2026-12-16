@@ -53,6 +53,7 @@ interface TaskContractBuildInput {
   maxTurns?: number | null;
   models?: Record<string, string>;
   efforts?: Record<string, EffortHint>;
+  contextScalarPrimary?: string;
   processingPreference?: ProcessingPreference;
   promptCacheTtl?: PromptCacheTtl;
   reasoningMode?: ReasoningMode;
@@ -212,6 +213,7 @@ export function buildTaskContract(
     // primary by resolveRunInput). The contract is what route spec building
     // reads — there is no run-global model (INV-103).
     routing_models: input.models ?? {},
+    ...(input.contextScalarPrimary ? { routing_primary: input.contextScalarPrimary } : {}),
     // QA-035: resolveRunInputDefaults has already expanded explicit, scalar,
     // and Settings-derived effort into a frozen per-lane map. Persist that map
     // verbatim so TaskContract construction cannot re-read a later Settings

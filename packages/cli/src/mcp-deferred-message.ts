@@ -40,7 +40,7 @@ export async function deferredMessageQuery(
     connection.addr,
     path,
     read
-      ? // This reader splits inherited family-lane efforts by their capture provenance.
+      ? // This reader splits inherited selector-lane efforts by their capture provenance.
         { method: "GET", signal, headers: { [CONTROL_CAPTURE_PROVENANCE_HEADER]: "1" } }
       : {
           method: "POST",
@@ -88,7 +88,7 @@ function capturedControls(detail: DeferredMessageDetail): DeferredMessageCapture
     );
   const inherited = pick(CONTINUATION_INHERITED_KEYS);
   const resolved = pick([...DEFERRED_MESSAGE_CONTROL_KEYS, "routingGoal"]);
-  // An inherited family lane's effort is reported with its selector, by the
+  // An inherited lane's effort is reported with its family or context selector, by the
   // provenance recorded at capture; other efforts stay as captured.
   const fromPredecessor = new Set(detail.capturedStart?.inheritedEfforts ?? []);
   const efforts = Object.entries(detail.capturedStart?.efforts ?? {});

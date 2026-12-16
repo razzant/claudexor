@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HarnessModel } from "@claudexor/schema";
+import { CredentialProfile, HarnessModel } from "@claudexor/schema";
 import { createCursorAdapter } from "./index.js";
 
 const WITHHELD = /verification not run: paid diagnostic generation is disabled/;
@@ -129,4 +129,62 @@ describe("Cursor diagnostic generation (forbidden at a $0 paid limit)", () => {
     await adapter.models!({ cwd: "/repo" });
     expect(smokes).toHaveLength(1);
   });
+});
+
+describe("Cursor context offers on an API-key account", () => {
+  it("never start a key smoke or read ACP for a key account", async () => {
+    const acp: unknown[] = [];
+    const smokes: string[] = [];
+    const adapter = createCursorAdapter({
+      detectVersion: async () => "cursor-test",
+      nativeAuthOk: async () => ({ kind: "loggedOut" }),
+      cursorApiKey: () => "fixture-not-a-real-key",
+      resolveProfileSecret: () => "fixture-not-a-real-key",
+      listCursorModels: async () => [HarnessModel.parse({ id: "gemini-4-neon-xhigh" })],
+      listCursorAcpModels: async (env) => (acp.push(env), []),
+      smokeIsolatedApiKey: async (key) => {
+        smokes.push(key ?? "");
+        return { ok: true, detail: "fixture smoke" };
+      },
+    });
+    const offers = await adapter.modelContexts!(
+      { cwd: "/repo", credentialProfile: apiProfile, authPreference: "api_key" },
+      [HarnessModel.parse({ id: "gemini-4-neon-xhigh" })],
+    );
+    expect([offers, smokes, acp]).toEqual([null, [], []]);
+  });
+});
+
+it("retains the standalone catalog's stale-positive rule but never starts ACP on it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cursor-stale-context-"));
+  try {
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
+    const profile = CredentialProfile.parse({
+      profile_id: "native",
+      harness_id: "cursor",
+      display_name: "Native",
+      credential_kind: "config_dir_login",
+      isolation_locator: join(root, "native"),
+    });
+    const listCursorModels = vi.fn(async () => [HarnessModel.parse({ id: "neon-high" })]);
+    const listCursorAcpModels = vi.fn(async () => []);
+    const adapter = createCursorAdapter({
+      nativeAuthOk: async () => ({
+        kind: "unknown",
+        timedOut: true,
+        lastPositive: { observedAt: new Date().toISOString(), ageMs: 10_000 },
+      }),
+      listCursorModels,
+      listCursorAcpModels,
+    });
+    const spec = { cwd: root, credentialProfile: profile };
+    const rows = await adapter.models!(spec);
+    expect(rows.map(({ id }) => id)).toEqual(["neon-high"]);
+    expect(await adapter.modelContexts!(spec, rows)).toBeNull();
+    expect(listCursorAcpModels).not.toHaveBeenCalled();
+    expect(listCursorModels).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

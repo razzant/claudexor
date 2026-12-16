@@ -341,3 +341,27 @@ it("a fresh account read asks again while a passive read shares its pending proc
   expect(acquire).toHaveBeenCalledOnce();
   expect((await f.catalog())[0]!.catalog?.sourceProgram?.version).toBe("2.0.0");
 });
+
+it("does not start a dependent catalog read on a different program than its flat read", async () => {
+  const f = fixture();
+  const flat = () => accountObservations.read("flat", f.profile, f.models, false, f.program);
+  const old = await flat();
+  f.setVersion("2.0.0");
+  await f.refresh();
+  const acquire = vi.fn(async () => "projected");
+  await expect(
+    accountObservations.read("flat:detail", f.profile, acquire, false, f.program, undefined, {
+      basedOn: old,
+    }),
+  ).rejects.toThrow(/catalog (changed|came from a different program)/);
+  expect(acquire).not.toHaveBeenCalled();
+
+  const current = await flat();
+  expect(current.value[0]?.id).toBe("2.0.0");
+  await expect(
+    accountObservations.read("flat:detail", f.profile, acquire, false, f.program, undefined, {
+      basedOn: current,
+    }),
+  ).resolves.toMatchObject({ value: "projected" });
+  expect(acquire).toHaveBeenCalledOnce();
+});

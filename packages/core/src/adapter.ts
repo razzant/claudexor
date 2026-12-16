@@ -12,6 +12,7 @@ import type {
   HarnessEvent,
   HarnessManifest,
   HarnessModel,
+  HarnessModelContext,
   HarnessRunSpec,
   InteractionAnswerSet,
   InteractionRequest,
@@ -259,6 +260,18 @@ export interface HarnessAdapter {
    * fail-soft projection of this answer. Never throws.
    */
   modelCatalog?(spec?: HarnessModelSpec): Promise<ModelCatalogObservation>;
+
+  /**
+   * Optional `context/<context>/<level id>` offers of ONE account, declared
+   * only by an adapter that expands such selectors when it prepares a run (its
+   * presence is that declaration). Read only on an explicit account-view
+   * opt-in, over the rows that same read listed. Never throws: null = nothing
+   * was read or the answer proves nothing, [] = read with no offer.
+   */
+  modelContexts?(
+    spec: HarnessModelSpec,
+    rows: readonly HarnessModel[],
+  ): Promise<HarnessModelContext[] | null>;
 
   /** Capacity facts for a spec whose transport inlines a RawContextPacket
    * (#147), from `catalog`: the rows of the dispatch gate's own read for this

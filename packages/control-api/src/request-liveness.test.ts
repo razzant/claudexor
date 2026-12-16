@@ -125,6 +125,61 @@ it.each(["lookup", "children"] as const)(
   },
 );
 
+it("ends only the disconnected context reader, then answers a live reader on daemon Stop", async () => {
+  const cleanup = new AbortController();
+  const service = vi.fn(async (input: { signal?: AbortSignal }) => {
+    const signal = AbortSignal.any([cleanup.signal, ...(input.signal ? [input.signal] : [])]);
+    signal.throwIfAborted();
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    signal.throwIfAborted();
+  });
+  const api = new DaemonControlApiServer({
+    token: "fixture",
+    daemon: {} as DaemonFacadeClient,
+    services: { harnessModels: service },
+  });
+  const { host, port } = await api.start();
+  const controller = new AbortController();
+  const url = `http://${host}:${port}/v2/harnesses/cursor/models?view=accounts&includeModelContexts=true`;
+  const read = (signal?: AbortSignal) =>
+    fetch(url, {
+      ...(signal ? { signal } : {}),
+      headers: { authorization: "Bearer fixture", "X-Claudexor-Protocol-Major": "3" },
+    });
+  const disconnected = read(controller.signal).catch((error: unknown) => error);
+  let live: Promise<Response> | undefined;
+  try {
+    await vi.waitFor(() => expect(service).toHaveBeenCalledOnce());
+    live = read(AbortSignal.timeout(10_000));
+    void live.catch(() => {});
+    await vi.waitFor(() => expect(service).toHaveBeenCalledTimes(2));
+    const [first, second] = service.mock.calls.map(([input]) => input.signal);
+    expect(first?.aborted).toBe(false);
+    expect(second?.aborted).toBe(false);
+    controller.abort();
+    await vi.waitFor(() => expect(first?.aborted).toBe(true));
+    expect(second?.aborted).toBe(false);
+
+    const stopped = api.stop();
+    expect(second?.aborted).toBe(true);
+    const response = await live;
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      code: "daemon_stopping",
+      retryable: true,
+      requiredActions: ["reconnect"],
+    });
+    await stopped;
+  } finally {
+    controller.abort();
+    cleanup.abort();
+    await Promise.allSettled([disconnected, live]);
+    await api.stop();
+  }
+});
+
 it("stops a yielding run page before projecting another row after disconnect", async () => {
   let active = true;
   const project = vi.fn((record) => {

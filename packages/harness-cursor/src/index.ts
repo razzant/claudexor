@@ -57,6 +57,8 @@ import {
 export { canonicalCursorProfileHome, cursorProfilePathEnv } from "./profile.js";
 export { readCursorDashboard, CursorDashboardError } from "./quota.js";
 import { prepareCursorMcpInjection } from "./mcp-config.js";
+import { runCursorContextSelection } from "./context-run.js";
+import type { CursorAcpModelLister } from "./acp-models.js";
 import { cursorVersionUnavailable, detectCursorVersion, resolveCursorBin } from "./bin.js";
 export { resolveCursorBin } from "./bin.js";
 import {
@@ -66,7 +68,7 @@ import {
   type CursorApiSmokeDeps,
 } from "./smoke.js";
 import {
-  listCursorModelsFromReadyRoute,
+  cursorReadyRouteReads,
   queryCursorModels,
   type CursorEnvMap as EnvMap,
   type CursorModelLister,
@@ -150,6 +152,7 @@ type CursorRuntimeDeps = CursorApiSmokeDeps & {
   nativeAuthOk: CursorStatusRead;
   cursorApiKey: typeof cursorApiKey;
   listCursorModels: CursorModelLister;
+  listCursorAcpModels?: CursorAcpModelLister;
   runCliHarness: typeof runCliHarnessDefault;
   /** INV-146: profile secrets are resolved transiently, never logged. */
   resolveProfileSecret: (ref: string) => string | null;
@@ -245,10 +248,9 @@ export function createCursorAdapter(deps: Partial<CursorRuntimeDeps> = {}): Harn
     // listed variant of the requested family from this account's list, with its receipt.
     effortParameter: "--model",
     capabilityProfile: CURSOR_CAPABILITY_PROFILE,
-    ...cursorProcessingMethods((input) =>
-      listCursorModelsFromReadyRoute(
+    ...cursorProcessingMethods(
+      cursorReadyRouteReads(
         runtime,
-        input,
         ({ cursorApiKey, ...query }) =>
           resolveCursorAuthRoute(cursorApiKey ? { ...runtime, cursorApiKey } : runtime, query),
         (key, fresh, generation) => smokeCursorApiKey(runtime, key, fresh, generation),
@@ -457,7 +459,7 @@ async function* runCursor(
     false,
     prepared.limitScopeModel,
   );
-  yield* deps.runCliHarness({
+  yield* runCursorContextSelection(deps.runCliHarness, {
     program: CURSOR_PROGRAM,
     bin: resolveCursorBin(),
     args,

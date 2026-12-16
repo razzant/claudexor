@@ -125,16 +125,48 @@ the effort receipt (`parameter: --model`); an id that cannot be placed stays
 unchanged with an `omitted` receipt. To choose the family and the level
 separately, store the model `family/<key>` with an effort: each spawn resolves
 it to the member its account lists or refuses with `model_selection_required`.
-A bare `continueFrom` successor keeps each family lane's frozen selector and
-effective effort, even when Settings chose them and has changed since, unless the
-caller sends `effort` or an `efforts` entry for that lane. A `model` or `models` in
-the request replaces the whole inherited model group: no lane keeps a frozen selector
-or level then. The MCP `claudexor_run_continue` takes no model.
+A bare `continueFrom` keeps the selector and level of each inherited family or
+Cursor context lane, even after Settings changes. A scalar `effort` or a lane's
+`efforts` entry can restate its effort; a contradicting level for a Cursor
+context selector refuses before send. `model` or `models` replaces the whole
+inherited model group, including these selector levels. MCP
+`claudexor_run_continue` takes no model. Exact Retry also keeps the recorded
+Cursor selector and falls back to its own level if no effort was recorded.
 `GET /v2/harnesses/:id/models` with `view=accounts&includeModelFamilies=true`
 lists `accounts[].catalog.modelFamilies` (`selector`, `label`, `effortLevels`,
 `members[{effort, id}]`); without the flag the account view keeps its earlier
-strict shape, and the flag without `view=accounts` is a 400. The
-[effort contract](ARCHITECTURE.md#4-routing) specifies existing result/artifact
+strict shape, and the flag without `view=accounts` is a 400. On Cursor,
+`context/<context>/<level id>` (for example `context/1m/gemini-4-neon-xhigh`)
+chooses a context window and level exactly: send it with `strictModel: true`;
+any explicit effort must match the level it names. The run sends
+`gemini-4-neon[context=1m,reasoning_effort=xhigh]`. `includeModelContexts=true`
+(also `view=accounts`, combinable with `includeModelFamilies`) adds
+`accounts[].catalog.modelContexts` (`selector`, `modelId`, `nativeId`,
+`context`, `label`, `effort`); absent means not read (an unanswered read is
+tried again by the next request with the flag), `[]` means read with no offer,
+and an offer is not a confirmed pair. Only ready native accounts supply offers.
+This read does not run a diagnostic generation even for the flat list: a key
+requiring one can return `catalog: null`. A larger window can cost more;
+`allowPaid` cannot substitute a cheaper window. A reviewer seat with an
+unpriced context selection cannot dispatch under `paid_fallback: never` or a
+zero paid budget, including in standalone and sealed reviews. The same price
+rule applies when the final native argument exactly matches a selector's
+expansion. Only the selector requests a separate Cursor config folder.
+Disconnecting ends the caller's read without cancelling other readers. Daemon
+shutdown ends the opt-in read with a retryable `503 daemon_stopping`.
+
+For a reviewer, use an explicit `reviewerPanel` entry on `POST /v2/runs` in
+Agent mode: `{"harness":"cursor","model":"context/1m/gemini-4-neon-xhigh"}`.
+The equivalent CLI option is
+`--reviewer-panel-json '[{"harness":"cursor","model":"context/1m/gemini-4-neon-xhigh"}]'`.
+An explicit `effort` must match the selector; add `credentialProfileId` only
+to pin an account. Automatic seats judge model hints against authoritative
+inventory evidence, even when considering another account. Cursor's flat
+inventory lists level IDs, not the bracketed native IDs these selectors expand
+to. An unlisted ID is skipped in automatic selection, so `reviewerModels` is
+not a substitute for the explicit panel when choosing this window.
+
+The [effort contract](ARCHITECTURE.md#4-routing) specifies existing result/artifact
 locations, omission versus explicit `none`, and independent provider observation.
 Raw model clients discover `captureEffortEvidence` (and, the same way,
 `captureRoutingEvidence`) on the model-operation POST descriptor and freeze that
@@ -2065,8 +2097,8 @@ change `strictModel` or the lifetime; an explicit `strictModel: false` on a raw 
 successor opts out. Another lifetime, Default included, needs a new run. Every other control takes its ordinary
 new-run default, not the predecessor's value, unless restated: `access`, `web`
 or `externalContextPolicy`, `credentialProfileId`, `effort` and `efforts` (an
-`efforts` entry wins for its harness; an inherited `family/<key>` lane keeps its
-frozen selector and level per lane), `paidBudget`, `maxSeconds` and
+`efforts` entry wins for its harness, subject to [selector inheritance and
+validation](#caller-owned-model-operations)), `paidBudget`, `maxSeconds` and
 `timeLimitMode`, `review`, `reviewerPanel`, `reviewerModels`,
 `reviewerEfforts`, and `continueCarrier` (`auto` or `packet`). A successor of a
 `readonly` Agent run therefore resolves the project's default access, normally
@@ -2175,7 +2207,7 @@ current settings apply to the editable follow-up.
 HTTP uses `POST /v2/runs/next-message` with the mutation body and required
 `Idempotency-Key`, plus addressed `GET /v2/runs/next-message/:id` for full editing
 content; with `X-Claudexor-Capture-Provenance: 1` its `capturedStart` also carries
-the captured `strictModel` and names the inherited family-lane efforts
+the captured `strictModel` and names the inherited family or Cursor context lane efforts
 (`inheritedEfforts`), which the MCP read requests. Without the header both are
 omitted from that read only. The draft retains both fields. The successor receives
 `strictModel` and the effort values, without the read-only provenance field.

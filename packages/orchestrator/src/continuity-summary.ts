@@ -44,6 +44,7 @@ import {
   type DeclaredAuthModes,
   type FamilyMemberBlock,
 } from "./family-account-admission.js";
+import { selectorSentModel } from "./selector-sent-model.js";
 
 /** Default wall-clock ceiling for one inline summary pass. */
 export const SUMMARY_TIMEOUT_MS = 60_000;
@@ -171,9 +172,10 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
     // attempt's own model and level on the summary's OWN account: a caller's
     // receipt may come from another account (an earlier try, a rotation) or an
     // earlier model (a fallback), and its member is never sent here. A family
-    // member is then judged by this account's quota. An unresolvable family or a
-    // spent member throws and the caller keeps the mechanical collapse: nothing
-    // is sent on a vendor default or a spent window.
+    // member (or a Cursor context selector's exact expansion) is then judged by
+    // this account's quota. An unresolvable family or a spent member throws and
+    // the caller keeps the mechanical collapse: nothing is sent on a vendor
+    // default or a spent window.
     const family = isModelFamilySelector(params.model);
     const carried = family || (!!params.model && supportsModelFamilySelectors(params.adapter));
     let processing = params.processing;
@@ -212,10 +214,15 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
           : { ...prepared.receipt, requested: null },
         processing_cost_basis: prepared.costBasis,
       };
-      const member = prepared.receipt.submittedNative ?? prepared.model;
-      if (family && member && !isModelFamilySelector(member)) {
+      // A family member, or a context selector's exact expansion, is the id sent.
+      const member = selectorSentModel(
+        params.model,
+        prepared.receipt.submittedNative ?? prepared.model,
+      );
+      if (member) {
         quotaModel = member;
         const spent = quota(params.credentialProfile, member, {
+          fromFamilySelector: family,
           authPreference: params.authPreference,
         });
         if (spent) throw spent;
@@ -296,12 +303,12 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
     }
     // Cancelled while preparing: nothing is admitted or sent.
     if (abort.signal.aborted) return null;
-    // This side pass never inherits the main run's paid authorization.
     if (
       (params.familyMemberBlock || params.quotaSnapshots) &&
       (!family || !isModelFamilySelector(quotaModel))
     )
       armNativeQuotaAssertion(spec, quotaModel, quota, { fromFamilySelector: family });
+    // This side pass never inherits the main run's paid-credit authorization.
     // Summary is a bounded side computation (`max_turns: 1`): enforce one native send.
     await admitCurrentProfileDispatch({ ...params, singleNativeDispatch: true }, spec);
     // Cancelled during that admission: unmarked (above) and never sent.

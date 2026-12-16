@@ -97,7 +97,7 @@ export const CAPTURE_PROVENANCE_HEADER = headerParam({
   name: CONTROL_CAPTURE_PROVENANCE_HEADER,
   enum: ["1"],
   description:
-    "Send `1` to receive `capturedStart.strictModel` and `capturedStart.inheritedEfforts` (the harnesses whose captured effort is an inherited family-lane level). Omission keeps the released response shape. The draft retains both fields; the successor receives strictModel and the effort values, without inheritedEfforts.",
+    "Send `1` to receive `capturedStart.strictModel` and `capturedStart.inheritedEfforts` (the harnesses whose captured effort came from an inherited family or Cursor context selector lane). Omission keeps the released response shape. The draft retains both fields; the successor receives strictModel and the effort values, without inheritedEfforts.",
 });
 
 export const QUOTA_SOURCES_HEADER = headerParam({

@@ -832,6 +832,72 @@ id an earlier receipt or another account chose, and keeps the mechanical
 collapse when that account's quota refuses a family member. Account catalogs publish `modelFamilies` only to a request with
 `includeModelFamilies=true` (`view=accounts`); the same observation without it
 keeps the released strict catalog shape.
+A Cursor `context/<context>/<level id>` model chooses one exact context window
+and level (`schema/model-context.ts` owns the codec, `core/model-contexts.ts`
+the refusals). An adapter implementing `modelContexts` expands it at spawn to
+`<key>[context=<c>,reasoning_effort=<level>]` without choosing a processing
+variant or looking up a different level. The normal account and model checks
+still apply. No inventory establishes the price of this explicit native choice
+(`source: cursor_context_selector`): omitted and explicit processing preferences
+both use unknown-cost admission and settlement. The identical literal native
+argument gets the same price treatment but retains native selection semantics.
+At reviewer dispatch, including
+standalone and sealed reviews without a lease, a zero paid budget or
+`paid_fallback: never` refuses a context seat whose inclusion is not proven.
+A run-supplied selector takes precedence over a saved effort; a saved selector
+without an effort supplies its own. An explicit effort must match its level
+(`resolution: exact`). A malformed selector, a contradicting effort or a
+carried `submittedNative` naming another id refuses with
+`model_selection_required` before the task is sent. A settings write checks the
+merged model and effort together. An implicit pool drops the conflicting lane;
+an automatic reviewer panel skips the conflicting seat. Every other harness keeps
+`context/...` an ordinary manual id. The selector stays `model_hint` on every
+path (governed spawn, reviewer, continuity summary, a `continueFrom` successor,
+Exact Retry, and decision rerun). Continue and Exact Retry recover a missing
+recorded level from the selector, not newer Settings. For an implicitly bound
+`context/`-shaped scalar, decision rerun uses `TaskContract.routing_primary`, the
+original primary at input resolution, not the harness that eventually ran. A
+named model on that lane shadowed the scalar; other lanes' omitted choices still
+use current Settings. Without `routing_primary`, decision rerun uses the same
+historical rule as Continue and Exact Retry: keep the scalar on exact
+`routing_models` matches (including manual ids outside Cursor), or drop it when
+there are no matches and all nonblank named choices survive in the snapshot.
+Without that evidence the earlier request remains authoritative.
+The quota view, account choice, admission,
+rotation and continuity summary judge the same expansion as Cursor's limit
+scope. The requested selector, `processing.submittedNative` and the final
+attempt's vendor observation are separate evidence. A stream observation can
+identify the profile and show a display name, not prove the window or billing;
+string inequality with the native argument alone does not prove substitution.
+Cursor persists the chosen model and Max Mode in its config folder, so after
+the lane's MCP reconcile (its stale-belt
+cleanup stays in the lane) the run gets `<lane>-context-<uuid>` as
+`CURSOR_CONFIG_DIR`: copies of `cli-config.json`, `permissions.json` and
+`mcp.json`, and the lane's `chats` (where `--resume` looks) linked in; it is
+removed afterwards without following the link, while HOME, XDG, APPDATA
+credentials and `CURSOR_DATA_DIR` stay. An interrupted process or a file still
+locked during cleanup can leave the private copy behind; a failed cleanup
+does not overturn the result. cursor-agent 2026.12.04 reads user MCP
+only from `HOME/.cursor/mcp.json`, so on an account row (HOME the profile,
+`CURSOR_CONFIG_DIR` the lane) that reading stays the profile's file without
+the engine's injection, a limit that predates this folder; nothing is merged
+between them. A run without a Claudexor-owned config
+folder refuses. A vendor "Cannot use this model" error names the sent id and
+both likely causes (the account lacks that context, or the vendor's
+parameterized list did not load in time). Account catalogs publish
+`modelContexts` only to `includeModelContexts=true` (`view=accounts`): an
+explicit read through `cursor-agent acp` (`initialize`, then
+`cursor/list_available_models`, stdin closed after the one answer; no session,
+no generation). The opt-in flat read also forbids diagnostic generation;
+a key that needs a smoke may have no catalog here. Only a currently eligible
+native account can supply the new observation. ACP offers
+only models whose parameters are exactly `context,reasoning_effort` and whose
+levels the same account lists as legacy ids. It never delays the ordinary
+catalog. An answer (`[]` or offers) belongs to one flat observation and
+program; Refresh or a credential change invalidates it. Only current waiters
+share an unanswered read, so the next explicit request can try again. A
+disconnect cancels that reader; the last departure aborts a pending read.
+Daemon Stop ends pending opt-in reads with a retryable `503 daemon_stopping`.
 The level choice never crosses fast/standard: the
 existing fast-pair and paid policy run after it on the selected id. A settings
 write accepts the preference for these routes like any flag carrier. Claude
