@@ -16,6 +16,7 @@ import { SetupLoginCapability } from "./readiness.js";
 import { WorkspaceKind } from "./files-manifest.js";
 import { ProcessingPreference } from "./processing.js";
 import { PromptCacheTtl } from "./prompt-cache.js";
+import { ReasoningMode } from "./reasoning-mode.js";
 import { CatalogInputLimit } from "./harness-input.js";
 import { ControlProblem } from "./problem.js";
 import { RunDecisionAction } from "./control.js";
@@ -109,6 +110,12 @@ export const CatalogHarness = z
       .optional()
       .describe(
         "Exact promptCacheTtl values this harness's adapter translates into native controls; empty when a requested value would be disclosed as ignored, omitted by engines without the run control.",
+      ),
+    reasoningModes: z
+      .array(ReasoningMode)
+      .optional()
+      .describe(
+        "Exact reasoningMode values this harness's adapter requests and verifies natively; empty when such a run would be refused, omitted by engines without the run control.",
       ),
     accountCatalog: z.boolean().optional(),
     id: z

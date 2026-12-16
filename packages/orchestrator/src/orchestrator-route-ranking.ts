@@ -78,7 +78,7 @@ export function laneCostEvidence(route: RoutedAdapter, authRoute: RouteAuthEvide
 /** Project resolved account and billing separately into the budget router. */
 export function laneRankingCandidates(
   pool: readonly RoutedAdapter[],
-  input: Pick<RunInput, "efforts" | "effort">,
+  input: Pick<RunInput, "reasoningMode" | "efforts" | "effort">,
   config: GlobalConfig,
   metrics: ReturnType<typeof loadHarnessMetrics>,
   statusFor: (id: string) =>
@@ -136,6 +136,7 @@ export function laneRankingCandidates(
       model: r.quotaAdmission.model,
       quotaModel: quotaAdmissionModel(r),
       effort:
+        input.reasoningMode ??
         input.efforts?.[r.adapter.id] ??
         input.effort ??
         config.harnesses[r.adapter.id]?.effort ??

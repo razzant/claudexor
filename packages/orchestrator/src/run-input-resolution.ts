@@ -1,5 +1,5 @@
 import type { EffortHint, ResolvedConfig, RoutingGoal } from "@claudexor/schema";
-import { strictModelViolation } from "@claudexor/schema";
+import { reasoningModeViolation, strictModelViolation } from "@claudexor/schema";
 import { HarnessUnavailableError, chosenModel, type AdapterRegistry } from "@claudexor/core";
 import { noProjectRepoRoot } from "@claudexor/util";
 import type { RunInput } from "./orchestrator.js";
@@ -29,7 +29,7 @@ export function effectiveHarnessPool(
 
 /** Resolve stable pool, primary, model, web, and routing defaults once per run. */
 export function resolveRunInputDefaults(input: RunInput, deps: RunInputResolutionDeps): RunInput {
-  const strictViolation = strictModelViolation(input);
+  const strictViolation = strictModelViolation(input) ?? reasoningModeViolation(input);
   if (strictViolation) throw new Error(strictViolation);
   if (
     input.contextMode === "off" &&
@@ -97,7 +97,8 @@ export function resolveRunInputDefaults(input: RunInput, deps: RunInputResolutio
     if (defaultModel) models[harnessId] ??= defaultModel;
   }
   const efforts: Record<string, EffortHint> = { ...input.efforts };
-  for (const harnessId of snapshotLaneIds) {
+  // An exact reasoning mode is its strict lane's whole effort choice: no default competes.
+  for (const harnessId of input.reasoningMode ? [] : snapshotLaneIds) {
     const effort = input.effort ?? harnessCfg[harnessId]?.effort;
     if (effort) efforts[harnessId] ??= effort;
   }

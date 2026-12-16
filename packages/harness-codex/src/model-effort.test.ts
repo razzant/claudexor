@@ -312,3 +312,44 @@ it("refuses native-only Ultra for an unlisted raw model as an option, not an acc
   expect(f.dispatch).not.toHaveBeenCalled();
   expect(f.fetch).toHaveBeenCalledTimes(1);
 });
+
+it.each(["target", "unlisted"])(
+  "refuses Persistent on raw model %s: it is only a native run's exact mode",
+  async (model) => {
+    const f = fixture(["low", "high", "persistent"]);
+    const result = await f.adapter.invoke(
+      { ...f.request, model, options: { reasoningEffort: "persistent" } },
+      f.context,
+    );
+    expect(result.problem).toMatchObject({
+      code: "unsupported_parameter",
+      context: { parameter: "reasoningEffort" },
+    });
+    expect(result.effortResolution).toMatchObject({
+      requested: "persistent",
+      submitted: null,
+      resolution: "rejected",
+      source: "adapter",
+      reason: expect.stringContaining("reasoningMode"),
+    });
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.fetch.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET"]);
+  },
+);
+
+it("does not publish Persistent as a raw generation effort or default", () => {
+  const [model] = parseCodexModelCatalog({
+    models: [
+      {
+        slug: "target",
+        supported_reasoning_levels: [{ effort: "high" }, { effort: "persistent" }],
+        default_reasoning_level: "persistent",
+      },
+    ],
+  });
+  expect(model).toMatchObject({
+    reasoningEfforts: ["high"],
+    reasoningEffortPreferenceOrder: ["high", "persistent"],
+    defaultReasoningEffort: null,
+  });
+});

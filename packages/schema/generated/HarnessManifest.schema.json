@@ -440,6 +440,17 @@
                 "description": "Native prompt-cache lifetime for the main conversation and helper requests of a harness that declares it. Omission sends no override: native defaults, profile settings and the inherited environment stay in effect."
               },
               "description": "Prompt-cache lifetimes this adapter translates into native controls; a requested lifetime outside the list (or with the list absent) is disclosed as ignored."
+            },
+            "reasoning_modes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "persistent"
+                ],
+                "description": "Exact native reasoning mode for one run on a harness that declares it. It is never ranked, clamped or dropped: a route that cannot prove the mode on the serving account and CLI refuses before any task is sent. Requires strictModel with one explicit harness and model and no effort or efforts; Exact Retry replays it, and a continuation runs without it unless restated."
+              },
+              "description": "Exact reasoning modes this adapter requests and verifies natively; a run asking for a mode outside the list (or with the list absent) is refused, never run at another level."
             }
           },
           "additionalProperties": false,

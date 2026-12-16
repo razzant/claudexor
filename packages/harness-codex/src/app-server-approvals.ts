@@ -220,8 +220,9 @@ export class CodexApprovals {
     } else if (method === "item/started" && params?.["turnId"] === this.deps.turnId()) {
       const item = asObject(params?.["item"]);
       if (typeof item?.["id"] === "string") {
-        this.items.delete(item["id"]);
-        this.oversized.delete(item["id"]);
+        const key = JSON.stringify([params?.["turnId"], item["id"]]);
+        this.items.delete(key);
+        this.oversized.delete(key);
         // Cache only reviewable changes, never an unbounded transcript/tool output.
         const action =
           item["type"] === "fileChange"
@@ -231,8 +232,8 @@ export class CodexApprovals {
               : null;
         if (action) {
           const review = reviewText(action);
-          if (typeof review === "string") this.items.set(item["id"], action);
-          else this.oversized.set(item["id"], review);
+          if (typeof review === "string") this.items.set(key, action);
+          else this.oversized.set(key, review);
         }
       }
     }
@@ -309,8 +310,9 @@ export class CodexApprovals {
       (typeof params["environmentId"] !== "string" || !params["environmentId"].trim())
     )
       return null;
-    const item = this.items.get(params["itemId"]);
-    const oversized = this.oversized.get(params["itemId"]) ?? null;
+    const key = JSON.stringify([params["turnId"], params["itemId"]]);
+    const item = this.items.get(key);
+    const oversized = this.oversized.get(key) ?? null;
     let action: JsonObject;
     if (method === FILE_APPROVAL) {
       if (params["grantRoot"] != null) return null;

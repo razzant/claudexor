@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { EventLog } from "@claudexor/event-log";
-import type { BudgetLedger } from "@claudexor/budget";
+import { isBudgetTerminal, type BudgetLedger } from "@claudexor/budget";
 import { makeOutcomeFacts, type ModeKind, type RunOutcomeFacts } from "@claudexor/schema";
 import type { OrchestratorResult } from "./orchestrator.js";
 import {
@@ -18,6 +18,7 @@ import { publishRunDirectoryCandidate } from "./directoryCandidate.js";
 import * as secretDiff from "./secretDiff.js";
 import { classifyBudgetFailure, budgetFailureRecord, type BudgetDenial } from "./budgetFailure.js";
 import { failTerminally, writeFailure } from "./runTerminalResults.js";
+import { modeRefusalActions } from "./convergenceFailure.js";
 export { convergenceAuthor } from "./convergenceFailure.js";
 import { decisionBudgetSummary } from "./decisionBudget.js";
 import {
@@ -424,6 +425,13 @@ export async function failedCandidatesResult(
   // single one: the first stays the diagnostic link (rawDetailRef), never the
   // attributed attempt, and only a lane they all shared is named.
   const sole = runs.length === 1 ? first : undefined;
+  const modeActions =
+    !budget &&
+    facts.lifecycle === "failed" &&
+    !isBudgetTerminal(facts.reason) &&
+    refusals.length === 0
+      ? modeRefusalActions(first, unanimous)
+      : undefined;
   writeFailure(store, paths, {
     phase,
     category: unanimous?.category ?? (phase === "workspace" ? "project" : "harness_error"),
@@ -445,8 +453,7 @@ export async function failedCandidatesResult(
         ? secretDiff.captureRefusalNextActions(own)
         : phase === "workspace"
           ? ["Check the project folder", "Open diagnostics", "Retry the run"]
-          : // #31: each candidate's own classified cause picks its remedy (auth, billing, ...).
-            failedAttemptsNextActions(runs, runs)),
+          : (modeActions ?? failedAttemptsNextActions(runs, runs))),
       ...refusals.flatMap(secretDiff.captureRefusalNextActions),
     ],
     ...(budget

@@ -245,9 +245,13 @@ export function browserUnused(t: AttemptTelemetry): boolean {
   return t.browser.requested && !t.browser.attempted && t.web.satisfied;
 }
 
-/** On Stop retain context diagnostics and unknown delivery, never accept drained output. */
+/** On Stop retain physical context/effort receipts and unknown delivery, not drained output. */
 export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, stopped = false) {
   if (ev.native_context_window) t.nativeContextWindow = ev.native_context_window;
+  if (ev.effort_resolution) t.effortResolution = ev.effort_resolution;
+  // A rotated try's receipt needs its own profile even if Stop preceded the fold.
+  if (ev.credential_profile_id && (!stopped || ev.effort_resolution))
+    t.profileId = ev.credential_profile_id;
   if (stopped && ev.type === "error" && ev.request_refusal?.kind === "delivery_unknown")
     t.requestRefusal = ev.request_refusal;
   if (stopped) return;
@@ -255,7 +259,6 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, s
   observeProcessing(t, ev);
   observePromptCacheTtl(t, ev);
   observeCommandReport(t, ev);
-  if (ev.effort_resolution) t.effortResolution = ev.effort_resolution;
   routes.observeRouteControls(t, ev);
   evidence.observeBrowserStartup(t.browser, ev);
   if (ev.raw_context) t.rawContext = ev.raw_context;
@@ -285,10 +288,6 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, s
   t.currentAuthMode = observeAttemptUsageEvent(t.usageCost, ev, t.currentAuthMode);
   // First-wins like the route: the source is decided once before spawn.
   if (!t.authSource && ev.credential_source) t.authSource = ev.credential_source;
-  // LAST-wins (unlike the route): W5.4 failover rotates the profile between
-  // native tries of ONE attempt, and the receipt must name the try that
-  // produced the deliverable.
-  if (ev.credential_profile_id) t.profileId = ev.credential_profile_id;
   // The account observer owns the separate, Cursor-specific invoice hold.
   observeFailureTelemetry(t, ev);
   // D-16 context signal: a terminal capacity_exhausted marks the attempt for the

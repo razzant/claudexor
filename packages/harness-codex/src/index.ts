@@ -724,13 +724,11 @@ async function* runCodex(
         );
       }
     }
-    // Probed in THIS run's resolved env, so a credential profile or API-key route
-    // gets its OWN account's catalog, not whichever one landed in the cache first.
-    // INV-105 on the RUN: version-gate snapshot-fallback trust, then ONE result —
-    // the receipt recorded here is the level both arg builders send and the
-    // DROP/CLAMP disclosure describes (preflight only saw the DEFAULT account).
+    // Probe the resolved account's catalog; preflight may have seen the default account.
+    // INV-105: gate snapshot trust by version, then use one resolution for the
+    // native arguments, receipt and omitted/clamped disclosure.
     const effort = await codexRunEffortResolution(spec, runtime, env, abortSignalFromSpec(spec));
-    yield effort.event;
+    if (effort.event) yield effort.event;
     // A consumer that keeps reading after Stop must not resume this preamble
     // into a native process the run was stopped before starting.
     if (abortSignalFromSpec(spec)?.aborted) return;
@@ -789,6 +787,7 @@ async function* runCodex(
         managedSubscription: authRoute === "subscription",
         controller,
         effort: effort.resolution.submitted,
+        ownTurn: (turnId) => void (decoration.ownTurnId = turnId),
       });
       const decorated = (async function* (): AsyncGenerator<HarnessEvent> {
         for await (const event of native) yield decorate(event);

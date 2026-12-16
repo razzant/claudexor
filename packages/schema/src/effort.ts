@@ -79,8 +79,9 @@ export const EFFORT_PREFERENCE_ORDER: readonly EffortHint[] = [
   "ultra",
 ];
 
-/** One receipt for preparation and independent provider observation. Dispatch
- * remains the operation/session lifecycle's fact, never inferred from this. */
+/** One receipt for preparation and independent observation (a provider field, or
+ * a native agent's own record of the turn it ran). Dispatch remains the
+ * operation/session lifecycle's fact, never inferred from this. */
 export const EffortResolution = z
   .object({
     requested: NonBlankString.nullable().describe(
@@ -95,10 +96,10 @@ export const EffortResolution = z
       "Native carrier, such as reasoning.effort, model_reasoning_effort or --effort; null when no separate knob is carried.",
     ),
     observed: NonBlankString.nullable().describe(
-      "Provider-reported effort only; null when unobserved, never copied from submission.",
+      "Effort a provider field or the native agent's own turn record reported; null when unobserved, never copied from submission.",
     ),
     observedSource: NonBlankString.nullable().describe(
-      "Provider event/field that reported observed effort; null when unobserved.",
+      "Where observed effort was reported: a provider field (reasoning.effort) or a local agent turn record (codex.turn_context.effort); null when unobserved.",
     ),
     reason: NonBlankString.optional().describe(
       "Diagnostic explanation; consumers branch on resolution, never prose.",

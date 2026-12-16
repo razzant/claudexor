@@ -854,8 +854,9 @@ The reusable `EffortResolution` schema records `requested` (the original
 preference), `submitted` (native option or explicit null omission), `resolution`
 (`exact`, `downward`, `floor`, `omitted`, `unverifiable`, `rejected`), `source`
 (the resolution authority), and `parameter` (the native carrier, null if absent).
-`observed` and `observedSource` stay null unless a provider field reports effort;
-submission never becomes observation. Existing dispatch/lifecycle evidence still
+`observed` and `observedSource` stay null unless a provider field, or a native
+agent's own record of the turn it ran, reports effort; submission never becomes
+observation. Existing dispatch/lifecycle evidence still
 determines whether the prepared option was physically sent. The receipt is
 optional on historical records. Model operations retain `effortResolution` in the
 existing `ModelCallResult` resource only when creation opted into
@@ -866,7 +867,14 @@ Runs record it as `attempts[].effort_resolution` in
 attempt retains the final native execution's receipt after account rotation.
 Codex model results obtain observation only from Responses' `reasoning.effort`;
 `appliedOptions` keeps its existing provider-echo meaning. Session adapters do
-not claim an observed value. Adaptation disclosures, including an exact effort
+not claim an observed effort, except Codex's exact `reasoningMode` (below). Its
+receipt describes the run's newest own root turn: the one the `turn/start`
+reply named (on a fresh thread, the first), then each root turn started after it.
+Only that turn's rollout `turn_context` with the same turn id, a local agent
+record rather than a provider field, supplies the observation. A newer own turn
+resets it and the adapter's per-event model observation to unknown; the run's
+`observed_model` remains the first model reported in the attempt. Adaptation
+disclosures, including an exact effort
 selection that changes a `--model` id, are status/log events and
 never injected assistant messages. These fields add no operation, generation,
 retry, account-selection or budget authority. A rejected final-route preference
@@ -1008,6 +1016,25 @@ or applying a local fallback model. Existing account rotation within `H`,
 credential pins, native aliases and budget admission still apply. Before
 requiring strict routing, check `GET /v2/agent-capabilities` for `strictModel`
 in `runControlKeys`; absent support is not permission to retry without it.
+On such a strict run, `reasoningMode: "persistent"` (listed in `runControlKeys`;
+a harness declares `reasoningModes`) is Codex's native Persistent mode as the
+whole effort choice: `effort`/`efforts` are refused beside it, and it is never
+ranked, clamped or dropped. The run gate checks only these parameters and the
+transport (exec cannot prove the mode); the serving app-server alone admits it.
+On the resolved subscription route its complete `model/list` must hold exactly
+one entry whose served `model` slug is the requested model, with the mode listed
+(a matching `id` alone proves nothing), and its thread reply must echo model and
+mode before `turn/start`; the started turn then carries the `exact` receipt. A
+refused, malformed or mismatched answer fails the attempt before a task is sent
+(`codex_reasoning_mode_unconfirmed`, a `rejected` receipt that submitted nothing,
+its `source` the adapter or the serving app-server). The refusal is reported
+before waiting for process cleanup; a missing method before `turn/start` keeps its own
+`codex_capability_unsupported` beside such a receipt, while a process failure or
+Stop keeps its own report. Only such a run maps native sleeps, and its sleeps and
+steering reach only its own root turn running where they arrive. Exact Retry
+replays it. A `continueFrom` successor must request the mode again; thread turns
+and deferred messages cannot carry it.
+Raw model operations refuse `persistent`.
 The run receipt separates the request, deciding adapter handoff, and reported
 model. Selection is not handoff; handoff is not vendor acceptance. The engine
 binds a harness change to the dispatched attempt and names its actual predecessor.
@@ -4571,7 +4598,7 @@ not retry automatically.
   An explicit `promptCacheTtl` replaces the inherited lifetime, but the request
   has no spelling for Default, so a successor of a run with a lifetime keeps one;
   going back to Default takes a new run.
-  Nothing else is inherited;
+  Nothing else is inherited (a successor restates `reasoningMode`);
   `prompt` is the
   caller's continuation text — empty only here. The first try of the
   successor's first candidate attempt is planned through the in-run
@@ -9435,7 +9462,16 @@ progress for the window means the vendor CLI is wedged — the stream is aborted
 parking the run in `running` forever. One closed typed policy resets the window
 for non-empty thinking/message deltas, tool calls/results, file or patch
 changes, plan progress, and a completed compaction as a typed `context` event
-(`compaction_completed`; its start does not count). Starts, status/retry/
+(`compaction_completed`; its start does not count). A typed `native_wait` (a
+Codex root `sleep` item, 1 ms to 12 h, that only an exact `reasoningMode` run
+reports; an ordinary run reports none) is not progress either: it delays only
+the current window by the proven pause, from its start until its completion or
+declared expiry, whichever comes first; repeats, foreign or unmatched waits
+change nothing. Such a sleep counts only for the run's own root turn running
+where it arrived (never before that turn's start, nor for an earlier, completed
+or superseded turn; a turn starts once). Completion of the item or turn, a
+newer own turn, root `systemError` or process drain closes it with the length
+its start declared. Starts, status/retry/
 reconnect/keepalive chatter, usage-only updates, transient errors, terminal
 frames, and unknown future event kinds stay observable but do not extend the
 lease. Waiting on a typed user interaction suspends the watchdog under the

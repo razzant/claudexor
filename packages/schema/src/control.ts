@@ -62,6 +62,7 @@ import { RunContinuityReceipt, RunResumable } from "./run-continuity.js";
 import { ContinueCarrierPreference, ControlRetainedEnvelope } from "./run-continuation.js";
 import { ProcessingPreference } from "./processing.js";
 import { PromptCacheTtl } from "./prompt-cache.js";
+import { ReasoningMode } from "./reasoning-mode.js";
 import { TaskGroupId, TaskGroupReceipt } from "./task-group.js";
 export { RunExecution } from "./control-run-execution.js";
 export { ControlTimelineEvent } from "./control-timeline.js";
@@ -144,6 +145,7 @@ export const ControlRunStartRequest = z
     effort: EffortHint.optional().describe("Requested reasoning effort."),
     processingPreference: ProcessingPreference.optional(),
     promptCacheTtl: PromptCacheTtl.optional(),
+    reasoningMode: ReasoningMode.optional(),
     /** Harness-scoped effort map (harness id → effort). Specific beats general:
      * an entry here wins over the scalar `effort` and the per-harness settings
      * default, analogous to `models`. Exact Retry replays the frozen
@@ -265,7 +267,7 @@ export const ControlRunStartRequest = z
       "Server-owned Exact Retry lineage; direct POST /runs rejects it.",
     ),
     continueFrom: Id.optional().describe(
-      "Continue a terminal predecessor run owned by this daemon; one accepted successor per predecessor. Omitted mode, scope, execution, harness, model, strictModel and promptCacheTtl come from the predecessor; prompt is the continuation text and may be empty. An explicit strictModel:false opts out of the predecessor's strict routing.",
+      "Continue a terminal predecessor run owned by this daemon; one accepted successor per predecessor. Omitted mode, scope, execution, harness, model, strictModel and promptCacheTtl come from the predecessor; reasoningMode is never inherited and must be restated; prompt is the continuation text and may be empty. An explicit strictModel:false opts out of the predecessor's strict routing.",
     ),
     continueCarrier: ContinueCarrierPreference.optional().describe(
       "Carrier preference for continueFrom; omitted = auto.",
@@ -318,10 +320,8 @@ export const ControlRunStartRequest = z
       .describe(
         "Explicit per-run credential profile id; null FORCES the engine-default ladder past a thread-sticky profile; unknown/disabled ids refuse, never default.",
       ),
-    /** Per-request credit approval: the enabled consents (by revision) this
-     * NEW request may continue on after the suitable subscriptions of the
-     * same model are exhausted. Part of the request identity, never a
-     * sticky thread or engine default; omission means no paid continuation. */
+    /** Consent revisions for this new request after eligible same-model subscriptions run out.
+     * Binds request identity; never inherited or defaulted. Omission forbids paid continuation. */
     creditApproval: CreditApproval.optional().describe(
       "Enabled account-credit consents (revisions) this request may continue on; omitted or absent means no paid continuation.",
     ),

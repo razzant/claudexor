@@ -49,6 +49,7 @@ import {
   type AttemptTelemetry,
 } from "./attemptTelemetry.js";
 import { settleGrantedAttemptLease } from "./attemptUsageCost.js";
+import { reasoningModeTerminal } from "./continuity-terminal.js";
 import { observeUsageSpend } from "./laneStreamEvents.js";
 import { observeNativeSessionEvent, type ProfilePolicy } from "./credential-profiles.js";
 import type { BudgetDenial } from "./budgetFailure.js";
@@ -335,8 +336,7 @@ export async function runPlannerAttempt(
           shown && !input.signal?.aborted,
         );
         appendHarnessEvent(attemptEventsPath, ev);
-        // After Stop the watchdog drains the cancelled source within its
-        // cleanup bound; keep only its physical context receipt in final telemetry.
+        // The bounded Stop drain retains physical facts, never answer material.
         observeAttemptTelemetry(telemetry, ev, input.signal?.aborted);
         if (input.signal?.aborted) continue;
         if (ev.rate_limit)
@@ -408,6 +408,20 @@ export async function runPlannerAttempt(
       });
   }
 
+  const modeRefusal =
+    input.signal?.aborted ||
+    processingDenial ||
+    telemetry.requestRefusal ||
+    telemetry.billingRefused
+      ? null
+      : reasoningModeTerminal(spec, telemetry.effortResolution);
+  if (modeRefusal) {
+    declared = declaredFailure(modeRefusal);
+    harnessError = redactSecrets(
+      telemetry.effortResolution?.reason ?? harnessError ?? modeRefusal.message,
+    );
+  }
+
   const planUnwrapped = unwrapAttemptAnswer(
     answer.machineText() ?? "",
     harnessError !== null && !answer.hasFinal(),
@@ -417,7 +431,7 @@ export async function runPlannerAttempt(
   const planText = planUnwrapped.deliverable;
   const hasPlanText = planText.trim().length > 0;
   const harnessFailedBeforeReport = harnessError !== null;
-  const webBlocked = webUnsatisfied(telemetry);
+  const webBlocked = !modeRefusal && webUnsatisfied(telemetry);
   if (!harnessError && webBlocked) harnessError = webEvidenceFailure(telemetry.web);
   harnessError ??= unrecoveredToolErrorFailure(unrecoveredToolErrors(telemetry), hasPlanText);
   const finalized = finalizeAttempt({

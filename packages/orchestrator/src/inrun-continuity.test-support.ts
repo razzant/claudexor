@@ -60,6 +60,7 @@ interface Scenario {
   snapshots?: QuotaSnapshot[];
   reviewers?: ReviewerSpec[];
   capabilities?: Partial<HarnessManifest["capabilities"]>;
+  adapterControls?: Pick<HarnessAdapter, "capabilityProfile" | "effortParameter">;
   registryProfiles?: (profiles: CredentialProfile[]) => CredentialProfile[];
   /** The live inventory each account answers (default: `m1` for every account). */
   models?: (profileId: string | null) => Promise<HarnessModel[]>;
@@ -165,6 +166,7 @@ export async function run(scenario: Scenario) {
   const perProfile = new Map<string, number>();
   const adapter: HarnessAdapter = {
     id: "fake",
+    ...scenario.adapterControls,
     ...(scenario.continuity === null
       ? {}
       : { continuity: scenario.continuity ?? fileStoreContinuity() }),

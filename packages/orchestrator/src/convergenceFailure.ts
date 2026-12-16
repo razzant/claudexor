@@ -39,6 +39,18 @@ export function convergenceAuthor(
     : { harnessId: null, attemptId: null };
 }
 
+/** An exact-mode rejection's declared remedy outranks earlier try observations. */
+export function modeRefusalActions(
+  run: CandidateRun | null | undefined,
+  declared: DeclaredFailure | null | undefined,
+): string[] | undefined {
+  if (
+    run?.telemetry.effortResolution?.resolution === "rejected" &&
+    declared?.category === "config_error"
+  )
+    return declared.nextActions;
+}
+
 /** Remediation for the last convergence round; the caller still owns budget
  * and publication overrides. An old refusal never replaces a newer terminal. */
 function convergenceFailureGuidance(
@@ -85,15 +97,19 @@ function convergenceFailureGuidance(
         "Fix the gate or provide a different repair instruction",
       ],
     };
+  const modeActions =
+    facts.lifecycle === "failed" && !isBudgetTerminal(facts.reason) && !budgetSpeaks
+      ? modeRefusalActions(lastRun, lastRun?.declaredFailure)
+      : undefined;
   return {
     billing,
     nextActions: capture
       ? captureRefusalNextActions(capture)
-      : [
+      : (modeActions ?? [
           "Open diagnostics",
           "Inspect latest patch and review findings",
           "Retry with more attempts or a narrower prompt",
-        ],
+        ]),
   };
 }
 

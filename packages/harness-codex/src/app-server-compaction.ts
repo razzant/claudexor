@@ -1,7 +1,9 @@
-import type { HarnessEvent } from "@claudexor/schema";
+import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { asObject, type JsonObject } from "./app-server-protocol.js";
-import { ownsNotification } from "./app-server-threads.js";
+import { CodexExactTurns } from "./app-server-native-wait.js";
+import { observeCodexRootError, ownsNotification } from "./app-server-threads.js";
+import type { CodexParseState } from "./parse.js";
 
 /** Status code of the observed Codex compaction (a disclosure, never a control). */
 const CODEX_CONTEXT_COMPACTION_CODE = "context_compaction_completed";
@@ -69,31 +71,104 @@ function codexCompactionEvents(
  * never saw (a resumed thread's turn already in flight), is not this run's.
  * Root `turn/started` frames are recorded in arrival order, which is the
  * queue order the run drains, so the anchor can be bound after the frames
- * that precede it have arrived.
+ * that precede it have arrived. Only an exact reasoning mode's run also maps
+ * native sleeps; it decides them, its steer target and its newest own turn in
+ * strict arrival order from a turn/start reply or fresh thread that proved its
+ * turn (CodexExactTurns). An ordinary run leaves sleep items unmapped.
  */
 export class CodexCompactionObserver {
   private readonly seen = new Set<string>();
   private readonly started: string[] = [];
   private anchorTurn: string | null = null;
   private readonly sessionId: string;
+  private readonly exact: CodexExactTurns | null;
 
-  constructor(sessionId: string) {
-    this.sessionId = sessionId;
+  constructor(
+    spec: Pick<HarnessRunSpec, "session_id" | "reasoning_mode">,
+    ownTurn?: (turnId: string | null) => void,
+    private readonly parseState?: CodexParseState,
+  ) {
+    this.sessionId = spec.session_id;
+    this.exact = spec.reasoning_mode
+      ? new CodexExactTurns(spec.session_id, ownTurn, parseState)
+      : null;
   }
 
-  /** Records a root `turn/started` on arrival. */
-  turnStarted(turnId: string): void {
-    this.started.push(turnId);
+  /** Records a root notification on arrival. */
+  arrived(notification: JsonObject, rootThreadId: string | null): boolean {
+    const params = asObject(notification["params"]);
+    if (!ownsNotification(params, rootThreadId)) return false;
+    if (this.exact && !this.exact.arrive(notification, params?.["threadId"] === rootThreadId))
+      return false;
+    if (!this.exact && this.parseState)
+      observeCodexRootError(this.parseState, notification["method"], params);
+    if (notification["method"] !== "turn/started") return true;
+    const turnId = nonEmpty(asObject(params?.["turn"])?.["id"]);
+    if (turnId) this.started.push(turnId);
+    return true;
   }
 
-  /** Binds this run's confirmed turn (`native_turn_id` of the started event) and returns the event unchanged. */
-  anchor(started: HarnessEvent): HarnessEvent {
-    this.anchorTurn = nonEmpty(started.payload?.["native_turn_id"]);
+  /** Binds this run's turn (`native_turn_id` of the started event) and returns
+   * the event unchanged; an exact run binds it only when `confirmed` proved it. */
+  anchor(started: HarnessEvent, confirmed: boolean): HarnessEvent {
+    this.anchorTurn =
+      !this.exact || confirmed ? nonEmpty(started.payload?.["native_turn_id"]) : null;
+    this.exact?.bind(this.anchorTurn);
     return started;
   }
 
   /** Maps one drained root notification; null leaves it to the next mapper. */
   events(notification: JsonObject): HarnessEvent[] | null {
+    return this.compactions(notification) ?? this.exact?.waitEvents(notification) ?? null;
+  }
+
+  /** An exact run's waits ended by a drained root turn transition. */
+  drained(notification: JsonObject, rootThreadId: string | null): HarnessEvent[] {
+    return this.exact && ownsNotification(asObject(notification["params"]), rootThreadId)
+      ? this.exact.drained(notification)
+      : [];
+  }
+
+  /** Native control reaches the exact run's running own turn, else the legacy target. */
+  controlTurn(activeTurnId: () => string | null): () => string | null {
+    const exact = this.exact;
+    return exact ? () => exact.current() : activeTurnId;
+  }
+
+  admitFreshApproval(): void {
+    this.exact?.admitFreshApproval();
+  }
+
+  approvalTurn(activeTurnId: () => string | null): string | null {
+    return this.exact ? this.exact.approvalTurn() : activeTurnId();
+  }
+
+  failure(): JsonObject | null {
+    return this.exact?.failure() ?? null;
+  }
+
+  terminalTurn(activeTurnId: () => string | null): string | null {
+    return this.exact ? this.exact.latest() : activeTurnId();
+  }
+
+  acceptsBoundary(notification: JsonObject): boolean {
+    return this.exact?.acceptsBoundary(notification) ?? true;
+  }
+
+  queuedStart(queue: JsonObject[], rootThreadId: string | null): boolean {
+    return queue.some(
+      (item) =>
+        item["method"] === "turn/started" &&
+        ownsNotification(asObject(item["params"]), rootThreadId) &&
+        this.acceptsBoundary(item),
+    );
+  }
+
+  finish(): HarnessEvent[] {
+    return this.exact?.finish() ?? [];
+  }
+
+  private compactions(notification: JsonObject): HarnessEvent[] | null {
     return codexCompactionEvents(notification, this.sessionId, this.seen, (turnId) =>
       this.ownTurn(turnId),
     );
@@ -108,7 +183,7 @@ export class CodexCompactionObserver {
     for (let index = 0; index < queue.length;) {
       const notification = queue[index]!;
       const mapped = ownsNotification(asObject(notification["params"]), rootThreadId)
-        ? this.events(notification)
+        ? this.compactions(notification)
         : null;
       if (mapped) {
         queue.splice(index, 1);

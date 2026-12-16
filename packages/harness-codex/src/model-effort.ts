@@ -1,12 +1,18 @@
 import { effortLadders, resolveEffortEvidence } from "@claudexor/core";
 import type { EffortResolution, ModelCatalogEntry } from "@claudexor/schema";
 
-/** Codex's typed Ultra selector owns automatic delegation in the native agent.
- * It is never a literal Responses effort (ModelInfo::resolve_reasoning_effort,
- * codex-cli 0.156.1). This projection is only for raw model calls; native runs
- * keep the selector and let the CLI implement its complete agent mode. */
+/** Codex's typed Ultra selector owns automatic delegation in the native agent
+ * and is never a literal Responses effort (ModelInfo::resolve_reasoning_effort,
+ * codex-cli 0.156.1); Persistent's effect is the native turn's own budget
+ * instructions and deadline, while its Responses request carries
+ * `reasoning.effort` "disabled" (codex-cli 0.177.1). This projection
+ * is only for raw model calls; native runs keep the selector and let the CLI
+ * implement its complete agent mode. */
+export const codexNativeOnlyEffort = (effort: unknown): boolean =>
+  effort === "ultra" || effort === "persistent";
+
 export function codexModelEfforts(preferenceOrder: string[]) {
-  const reasoningEfforts = preferenceOrder.filter((effort) => effort !== "ultra");
+  const reasoningEfforts = preferenceOrder.filter((effort) => !codexNativeOnlyEffort(effort));
   return {
     reasoningEfforts,
     ...(reasoningEfforts.length !== preferenceOrder.length
@@ -20,6 +26,20 @@ export function codexModelEffortResolution(
   model: ModelCatalogEntry | undefined,
   models: ModelCatalogEntry[],
 ): EffortResolution {
+  // No generation effort stands in for a native run's exact mode, listed or not.
+  if (requested === "persistent")
+    return {
+      requested,
+      submitted: null,
+      resolution: "rejected",
+      source: "adapter",
+      parameter: "reasoning.effort",
+      observed: null,
+      observedSource: null,
+      reason:
+        "Raw model calls cannot execute Codex's Persistent mode; " +
+        "it runs only as the exact reasoningMode of a native Codex run.",
+    };
   if (!model) {
     const base = {
       requested: requested ?? null,

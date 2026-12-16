@@ -16,6 +16,7 @@ import { PaidBudget, RoutingGoal } from "./budget.js";
 import { EffortHint } from "./harness.js";
 import { ProcessingPreference } from "./processing.js";
 import { PromptCacheTtl } from "./prompt-cache.js";
+import { ReasoningMode } from "./reasoning-mode.js";
 import { AuxiliaryWritableRoots } from "./auxiliary-writable-roots.js";
 
 export const TestCommandInvocation = z
@@ -350,6 +351,7 @@ export const TaskContract = z
       ),
     processing_preference: ProcessingPreference.optional(),
     prompt_cache_ttl: PromptCacheTtl.optional(),
+    reasoning_mode: ReasoningMode.optional(),
     strict_model: z
       .boolean()
       .optional()

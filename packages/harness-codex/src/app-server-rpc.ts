@@ -13,11 +13,14 @@ interface PendingRequest {
 export class CodexRpcRequests {
   private readonly pending = new Map<number, PendingRequest>();
   private nextId = 1;
+  /** The optional resume probe may time out before its correlated reply arrives. */
+  optionalThreadReadError?: Error;
 
   constructor(
     private readonly decodeReply: (
       frame: JsonObject,
       method: string,
+      taint: boolean,
     ) => ReturnType<typeof codexAppServerReply>,
   ) {}
 
@@ -47,7 +50,9 @@ export class CodexRpcRequests {
     const request = this.pending.get(id);
     if (!request) return false;
     this.pending.delete(id);
-    const reply = this.decodeReply(frame, request.method);
+    const reply = this.decodeReply(frame, request.method, request.taint);
+    if (request.method === "thread/read" && !request.taint && reply.kind === "rpc_error")
+      this.optionalThreadReadError = reply.error;
     if (reply.kind !== "malformed") request.sent?.();
     if (reply.kind === "result") request.resolve(reply.result);
     else request.reject(reply.error);

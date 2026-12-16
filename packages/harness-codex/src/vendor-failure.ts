@@ -30,10 +30,12 @@ export async function* withCodexVendorFailure(
   let refusalCarried = false;
   for await (const ev of events) {
     refusalCarried ||= ev.rate_limit?.reopening === "unknown";
+    const turnId = ev.payload?.["native_turn_id"];
     if (
       ev.type === "completed" &&
       !ev.aborted &&
       ev.payload?.["harness_reported_error"] === true &&
+      (!spec.reasoning_mode || (typeof turnId === "string" && turnId !== "")) &&
       // Same gate as the other transcript reads: auth-capability smokes and
       // the continuity summariser must not touch the rollout.
       spec.evidence_policy !== "stream_only"
@@ -42,6 +44,7 @@ export async function* withCodexVendorFailure(
         env["CODEX_HOME"],
         threadId(),
         spawnedNotBeforeMs,
+        spec.reasoning_mode && typeof turnId === "string" ? turnId : undefined,
       );
       if (vendor) {
         const refusal = refusalCarried ? null : codexUsageRefusal(vendor.code);

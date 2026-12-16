@@ -17,6 +17,7 @@ import {
   runExecutionWorkspaceRootAllowed,
   runExecutionWorkspaceViolation,
   runStartStrategyViolations,
+  reasoningModeViolation,
   strictModelViolation,
   taskGroupLaunchMetadata,
 } from "@claudexor/schema";
@@ -143,7 +144,7 @@ export function normalizeRunStart(
   // on a mode it does not belong to (e.g. `delegate` on a non-agent mode),
   // rather than accepting a silent no-op knob (INV-023).
   const strategyViolations = runStartStrategyViolations(parsed);
-  const strictViolation = strictModelViolation(parsed);
+  const strictViolation = strictModelViolation(parsed) ?? reasoningModeViolation(parsed);
   if (strictViolation) strategyViolations.push(strictViolation);
   if (strategyViolations.length > 0) {
     throw Object.assign(new Error(strategyViolations.join("; ")), { status: 400 });

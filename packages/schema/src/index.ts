@@ -39,6 +39,7 @@ export * from "./raw.js";
 export * from "./effort.js";
 export * from "./processing.js";
 export * from "./prompt-cache.js";
+export * from "./reasoning-mode.js";
 export * from "./harness.js";
 export * from "./harness-model.js";
 export * from "./model-family.js";
