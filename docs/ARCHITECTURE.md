@@ -9431,7 +9431,10 @@ without upgrading access, and the refused action is not retried (at most 2 per c
 per native try; finite across an attempt's retries). Only when it cannot go on does one
 `permission_denial` leave the adapter; it records
 `capability_refused`/`permission_denied` without upgrading access or retrying.
-A DONE tool without output is diagnostic, not successful read evidence. After progress: a typed vendor limit on an
+A DONE tool without output is diagnostic, not successful read evidence.
+
+<a id="claude-moved-session-custody"></a>
+After progress: a typed vendor limit on an
 unpinned `rotate` route hops to the next eligible account and the next try
 carries the work — `native_moved` when the adapter's `continuity` located the
 session and moved it into the target store (claude: `<sid>.jsonl` + `<sid>/`
@@ -9441,10 +9444,18 @@ exclusively. Profiles in the same physical store change only the holder. The
 source remains the capsule's holder until a matching init followed by positive
 progress (or a successful clean result) and exact staged-prefix growth. Later
 errors or stops do not undo verified progress. Unaccepted moves restore the
-verified source, retain unique target bytes and keep the source's own quota
-evidence. Stop or restart never removes a copy while a writer may remain.
-The per-session record lets the original thread publish an accepted transfer
-again before selecting its next carrier. Unresolved custody uses a packet.
+source holder and its own quota evidence, retaining unique target bytes. Only
+a definite target HTTP 429 before work can hop again, after verifying the
+restored transcript against the original proof. Claude never moves into a
+disposable envelope's store. A completed target turn keeps its result if
+custody is still open, and no further try starts on that evidence.
+Stop or restart never removes a copy while a writer may remain. The
+per-session record lets the original thread publish an accepted transfer again
+before selecting its next carrier. Unresolved custody uses a packet: on macOS
+and Windows an empty process census after an interrupted launch cannot settle
+the move. Named private backups, stages and quarantine files can contain full
+conversation copies and sidecars; retained names are for recovery and their
+cleanup is not inferred from the run terminal.
 The strict receipt is unchanged: `move_outcome`, recovery notes and
 `account_switch_consent` live on the surrounding `run.continuity` payload.
 Codex keeps eager source retirement after capsule write.
@@ -9493,7 +9504,8 @@ successor ends typed. A typed request refusal ends the
 attempt with no retry, continuation or rotation, after its try settles like any
 other: its progress still counts as acted work and its cause is `other`. Any
 other typed refusal after progress also ends it (`other`), except one: when this
-attempt's own hop moved the work to an account whose try ends in the
+attempt's own hop carried the work (outside a pending reversible Claude move)
+to an account whose try ends in the
 adapter-proven account-wide denial (`entitlement_denied`: Claude's
 `verification_required` or the organization's exact refusal) before any work of
 that try (no agent progress, file change or accepted answer, which alone decide

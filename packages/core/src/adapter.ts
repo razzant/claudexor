@@ -4,6 +4,7 @@ import type {
   MovedSubscription,
   MoveLimit,
   SessionMoveBinding,
+  SessionMoveReversal,
   SettledSessionMove,
 } from "./session-move-custody.js";
 import type {
@@ -457,6 +458,10 @@ export interface HarnessRunContext {
   /** Check this invocation and both current registry rows for vendor move consent. */
   mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
   beforeMovedResume?: (env: EnvMap, effectiveStore?: string) => void;
+  /** The bound process did not launch or its writer is proven gone. */
+  movedResumeWriterGone?: () => void;
+  /** The bound process actually launched with vendor consent. */
+  movedResumeConsentPassed?: () => void;
 }
 
 export type ContinuityMoveResult =
@@ -487,9 +492,7 @@ export interface ReversibleSessionMove {
   /** Only after verified acceptance. The note names all kept source material. */
   retire(): string | null | Promise<string | null>;
   /** Only after the target process stopped. Never overwrite or remove changed data. */
-  reverse():
-    | { restored: boolean; targetUsable: boolean; cleanTarget?: boolean; note: string }
-    | Promise<{ restored: boolean; targetUsable: boolean; cleanTarget?: boolean; note: string }>;
+  reverse(): SessionMoveReversal | Promise<SessionMoveReversal>;
 }
 
 /**

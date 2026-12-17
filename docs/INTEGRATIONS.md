@@ -3326,6 +3326,11 @@ move between enabled Claude subscriptions of one pool, and later resumes on
 the recorded holder with the verified accepted transcript prefix intact. API keys,
 environment-only accounts and sessions moved before this feature have no such
 grant. A caller-pinned cross-account move and Plan thread resumes omit the flag.
+Those resumes may stop when the CLI requires account-switch consent. Claude
+Code 2.1.283 or newer supplies the prompt UUID list used to verify an engine
+move when the resumed turn finishes with text only; an older CLI without that
+list and without observed tool or thinking activity leaves the source holder
+in place.
 To omit the flag for all runs, set
 `harnesses.claude.allow_account_switch: false` in `config.yaml` (absent = on).
 This does not disable moves or change the user's `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`.

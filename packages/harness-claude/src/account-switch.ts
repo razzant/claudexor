@@ -13,7 +13,7 @@ import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { acceptedClaudeSubscription, reconcileClaudeMove } from "./session-move.js";
 import { readMove } from "./session-move-record.js";
-import { AmbiguousClaudeTranscript, assertUnambiguousClaudeResume } from "./continuity.js";
+import { assertUnambiguousClaudeResume } from "./continuity.js";
 import { isSuccessResultFrame, isResultFrame } from "./interactive.js";
 import { FOREIGN_RESULT } from "./live-input.js";
 import { claudeRunPatchPath, probeClaudeHelp } from "./effort-probe.js";
@@ -58,14 +58,19 @@ export async function prepareMovedInvocation(
     const note = await reconcileClaudeMove(sid);
     if (note) throw new Error(note);
   }
+  let proofUnavailable = false;
+  const consentAllowed = () => {
+    try {
+      return check?.(spec) === true;
+    } catch {
+      proofUnavailable = true;
+      return false;
+    }
+  };
   const supported =
-    subscription &&
-    spec.resume_session_id &&
-    check?.(spec) &&
-    (await probe(spec, signal)) === "passed";
+    subscription && sid && consentAllowed() && (await probe(spec, signal)) === "passed";
   let flagPassed = false;
   let launched = false;
-  let proofUnavailable = false;
   const status = (payload: Record<string, unknown>): HarnessEvent => ({
     type: "status",
     session_id: spec.session_id,
@@ -88,43 +93,37 @@ export async function prepareMovedInvocation(
         ...(sid
           ? {
               beforeSpawn: () => {
-                if (beforeMovedResume) {
-                  if (!effectiveStore)
-                    throw new Error("Claude moved resume has no verified spawn store");
-                  assertUnambiguousClaudeResume(sid, spec.cwd, effectiveStore);
-                  beforeMovedResume(spec.env ?? {}, effectiveStore);
-                } else {
+                if (beforeMovedResume && !effectiveStore)
+                  throw new Error("Claude moved resume has no verified spawn store");
+                if (!beforeMovedResume) {
                   const record = readMove(sid);
                   if (record && record.state !== "settled")
                     throw new Error(`Native Claude resume has pending move custody: ${sid}`);
                 }
-                if (!supported) return;
-                if (!check?.(spec)) {
-                  proofUnavailable = true;
-                  return;
-                }
-                if (!beforeMovedResume) {
+                if (effectiveStore) assertUnambiguousClaudeResume(sid, spec.cwd, effectiveStore);
+                if (supported && !consentAllowed()) proofUnavailable = true;
+                flagPassed = Boolean(supported) && !proofUnavailable;
+                if (flagPassed && !beforeMovedResume) {
                   try {
-                    if (!effectiveStore) throw new Error("Missing Claude spawn store");
-                    assertUnambiguousClaudeResume(sid, spec.cwd, effectiveStore);
-                    if (!acceptedClaudeSubscription(sid, effectiveStore)) {
-                      proofUnavailable = true;
-                      return;
-                    }
-                  } catch (error) {
-                    if (error instanceof AmbiguousClaudeTranscript) throw error;
-                    proofUnavailable = true;
-                    return;
+                    flagPassed = Boolean(
+                      effectiveStore && acceptedClaudeSubscription(sid, effectiveStore),
+                    );
+                  } catch {
+                    flagPassed = false;
                   }
+                  proofUnavailable = !flagPassed;
                 }
-                args.push(CLAUDE_ACCOUNT_SWITCH_FLAG);
-                flagPassed = true;
+                if (flagPassed) args.push(CLAUDE_ACCOUNT_SWITCH_FLAG);
+                // This last action writes custody before OS dispatch. Never check policy after it.
+                if (beforeMovedResume) beforeMovedResume(spec.env ?? {}, effectiveStore);
               },
               ...(beforeMovedResume || supported
                 ? {
                     onLaunched: () => {
                       launched = true;
+                      if (flagPassed) context?.movedResumeConsentPassed?.();
                     },
+                    onTerminationConfirmed: context?.movedResumeWriterGone,
                     reportObservedExit: true,
                   }
                 : {}),

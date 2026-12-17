@@ -66,7 +66,8 @@ interface Scenario {
   retryDelayMs?: number;
   /** The run's requested model; null = none (the harness default). */
   model?: string | null;
-  input?: Partial<RunInput>;
+  /** Extra run input, or a function of the fixture repository it needs to name. */
+  input?: Partial<RunInput> | ((repoRoot: string) => Partial<RunInput>);
   snapshots?: QuotaSnapshot[];
   reviewers?: ReviewerSpec[];
   capabilities?: Partial<HarnessManifest["capabilities"]>;
@@ -83,6 +84,9 @@ interface Scenario {
    * workspace (`tempStoreRoot`), a session move leaves the captured tree as it
    * was, as production stores do. */
   storeRoot?: string;
+  /** The script itself calls `beforeMovedResume` (or never does), as an adapter
+   * that refuses or fails before its process exists. Default: marked up front. */
+  scriptedLaunch?: boolean;
 }
 
 export const RESET = "2026-10-06T21:00:00.000Z";
@@ -234,7 +238,7 @@ export async function run(scenario: Scenario) {
       return adapter.runWithContext!(spec, {});
     },
     async *runWithContext(spec, context) {
-      context?.beforeMovedResume?.(spec.env ?? {});
+      if (!scenario.scriptedLaunch) context?.beforeMovedResume?.(spec.env ?? {});
       const profile = spec.credential_profile!.profile_id;
       const tryOfProfile = (perProfile.get(profile) ?? 0) + 1;
       perProfile.set(profile, tryOfProfile);
@@ -282,7 +286,7 @@ export async function run(scenario: Scenario) {
     authPreference: "subscription",
     web: "off",
     ...(scenario.pinned ? { credentialProfileId: scenario.pinned } : {}),
-    ...scenario.input,
+    ...(typeof scenario.input === "function" ? scenario.input(root) : scenario.input),
     onEvent: (event) => events.push(event),
   });
   const attemptsDir = join(result.runDir, "attempts");

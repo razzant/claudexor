@@ -44,8 +44,6 @@ import {
   type Fingerprint,
 } from "./session-move-file.js";
 
-const SHARED_RETURN = "Shared store: holder returned; bytes not independently verified.";
-
 function paths(record: MoveRecord) {
   const suffix = `.claudexor-moved-${record.nonce}`;
   const sourceSidecar = join(dirname(record.source), record.sid);
@@ -101,15 +99,16 @@ function moveAside(from: string, to: string): void {
 
 /** Restoration is restartable: A's own inode at the original name proves it
  * was restored. B's changed bytes and all unexpected sidecars are quarantined. */
-function reverse(record: MoveRecord): string | null {
+function reverse(record: MoveRecord): { note: string | null; sourceVerified: boolean } {
   verifyMoveStores(record);
   recordReversalIntent(record);
   if (record.kind === "same_store") {
-    const detail = identical(record.original, fingerprint(record.source))
-      ? SHARED_RETURN
-      : `${SHARED_RETURN} Transcript changed without accepted progress; kept ${record.source}`;
-    settleMoveRecord(record, "reversed", detail);
-    return detail;
+    const sourceVerified = verifiedOwnedFile(fingerprint(record.source), record.original);
+    const note = sourceVerified
+      ? null
+      : `Shared transcript changed without accepted progress; kept ${record.source}`;
+    settleMoveRecord(record, "reversed", note);
+    return { note, sourceVerified };
   }
   const p = paths(record);
   const notes: string[] = [];
@@ -136,13 +135,9 @@ function reverse(record: MoveRecord): string | null {
   if (entry(p.targetSidecar) && (ourTarget || ourSidecars())) {
     moveAside(p.targetSidecar, p.quarantineSidecar);
   }
-  if (ourTarget) {
-    const alreadyParked = entry(p.quarantine);
-    if (!alreadyParked) linkSync(record.target, p.quarantine);
-    else if (!ownsPath(p.quarantine, record.staged, alreadyParked))
-      throw new Error(`Occupied quarantine: ${p.quarantine}`);
-    unlinkSync(record.target);
-  }
+  // Capture whichever inode is actually at B's name in one rename. Only the
+  // staged bytes and inode can be discarded below; a racing replacement stays.
+  if (ourTarget) moveAside(record.target, p.quarantine);
   if (entry(p.backupSidecar)) moveAside(p.backupSidecar, p.sourceSidecar);
   if (entry(p.quarantineSidecar)) {
     const retained: string[] = [];
@@ -156,12 +151,16 @@ function reverse(record: MoveRecord): string | null {
     if (retained.length)
       notes.push(`Quarantined target sidecars ${p.quarantineSidecar}: ${retained.join("; ")}`);
   }
-  if (backed) {
-    if (!entry(record.source)) linkSync(p.backup, record.source);
-    if (!ownsPath(record.source, record.original))
-      throw new Error(`Could not verify restored ${record.source}`);
-    unlinkSync(p.backup);
-  }
+  if (backed && !entry(record.source)) linkSync(p.backup, record.source);
+  const verifyRestored = () => {
+    if (!verifiedOwnedFile(fingerprint(record.source), record.original))
+      throw new Error(
+        `Restored source bytes changed at ${record.source}; retained available copies`,
+      );
+  };
+  // Prove A independently of the discardability of any B transcript or sidecar.
+  verifyRestored();
+  if (backed) unlinkSync(p.backup);
   for (const file of [p.quarantine, p.stage]) {
     if (!entry(file)) continue;
     let checked: Fingerprint;
@@ -182,10 +181,6 @@ function reverse(record: MoveRecord): string | null {
       notes.push(`Retained target evidence at ${file}`);
       continue;
     }
-    // A can change during sidecar cleanup or while re-publishing its name.
-    const restored = fingerprint(record.source);
-    if (!verifiedOwnedFile(restored, record.original))
-      throw new Error(`Restored source bytes changed; retained ${file}`);
     try {
       const now = entry(file);
       if (
@@ -203,9 +198,10 @@ function reverse(record: MoveRecord): string | null {
   if (entry(p.stageSidecar)?.isDirectory() && record.state === "prepared" && !target)
     retireSidecars(p.stageSidecar, p.sourceSidecar, notes);
   if (entry(p.stageSidecar)) notes.push(`Private sidecar stage retained at ${p.stageSidecar}`);
+  verifyRestored();
   const note = notes.join("; ") || null;
   settleMoveRecord(record, "reversed", note);
-  return note;
+  return { note, sourceVerified: true };
 }
 
 function retire(record: MoveRecord): string | null {
@@ -440,11 +436,11 @@ export function moveClaudeSession(
         },
         reverse() {
           try {
-            const note = reverse(held);
+            const { note, sourceVerified } = reverse(held);
             return {
               restored: true,
               targetUsable: false,
-              cleanTarget: note === null || note === SHARED_RETURN,
+              sourceVerified,
               note: note ?? "",
             };
           } catch (e) {
@@ -461,7 +457,10 @@ export function moveClaudeSession(
   } catch (error) {
     if (!record) return { ok: false, reason: detail(error) };
     try {
-      return { ok: false, reason: [detail(error), reverse(record)].filter(Boolean).join("; ") };
+      return {
+        ok: false,
+        reason: [detail(error), reverse(record).note].filter(Boolean).join("; "),
+      };
     } catch (reversal) {
       parkMove(record);
       return {

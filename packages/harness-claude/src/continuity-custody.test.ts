@@ -23,7 +23,11 @@ import {
   symlinkSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { CONTINUITY_PROFILE_KIND_ENV, CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
+import {
+  CONTINUITY_PROFILE_KIND_ENV,
+  CONTINUITY_PROFILE_LOCATOR_ENV,
+  moveReversalEvidencePath,
+} from "@claudexor/core";
 import { claudeContinuity, claudeProjectDirName } from "./continuity.js";
 
 const fault = vi.hoisted(() => ({
@@ -181,23 +185,84 @@ describe("Claude move custody", () => {
     }
   });
 
-  it("retains B's bytes when A changes during reversal's sidecar cleanup", async () => {
-    const f = await setup("late-source-damage");
-    const original = readFileSync(f.target.file);
-    const nonce = readMove(f.sid)!.nonce;
-    fault.beforeUnlink = (path) => {
-      if (path.includes(".unaccepted") && path.endsWith("big.txt"))
-        writeFileSync(f.recoveryPaths.sourceBackup, "damaged\n");
+  it.each(["unchanged", "extended"])(
+    "reports no restoration when A changes while B's %s copy is put aside",
+    async (target) => {
+      const f = await setup(`late-source-damage-${target}`);
+      if (target === "extended") appendFileSync(f.target.file, "B's refused prompt\n");
+      const kept = readFileSync(f.target.file);
+      const nonce = readMove(f.sid)!.nonce;
+      fault.beforeUnlink = (path) => {
+        if (path.includes(".unaccepted") && path.endsWith("big.txt"))
+          writeFileSync(f.recoveryPaths.sourceBackup, "damaged\n");
+      };
+      try {
+        expect(await f.reverse()).toMatchObject({ restored: false, targetUsable: false });
+      } finally {
+        fault.beforeUnlink = undefined;
+      }
+      expect(readFileSync(`${f.target.file}.claudexor-moved-${nonce}.unaccepted`)).toEqual(kept);
+      expect(readFileSync(f.recoveryPaths.sourceBackup, "utf8")).toBe("damaged\n");
+      expect(readMove(f.sid)?.state).not.toBe("settled");
+    },
+  );
+
+  it("keeps a transcript that takes B's name at the quarantine syscall", async () => {
+    const f = await setup("quarantine-race");
+    const original = readFileSync(f.recoveryPaths.sourceBackup);
+    const quarantine = `${f.target.file}.claudexor-moved-${readMove(f.sid)!.nonce}.unaccepted`;
+    const replacement = `${f.target.file}.replacement`;
+    writeFileSync(replacement, "a later B transcript\n");
+    let raced = false;
+    fault.afterLink = fault.beforeRename = (from, to) => {
+      if (raced || from !== f.target.file || to !== quarantine) return;
+      raced = true;
+      renameSync(replacement, f.target.file);
     };
     try {
-      expect(await f.reverse()).toMatchObject({ restored: false, targetUsable: false });
-      expect(readFileSync(`${f.target.file}.claudexor-moved-${nonce}.unaccepted`)).toEqual(
-        original,
-      );
+      expect(await f.reverse()).toMatchObject({
+        restored: true,
+        note: expect.stringContaining(`Retained target evidence at ${quarantine}`),
+      });
     } finally {
-      fault.beforeUnlink = undefined;
+      fault.afterLink = fault.beforeRename = undefined;
     }
+    expect(raced).toBe(true);
+    expect(readFileSync(quarantine, "utf8")).toBe("a later B transcript\n");
+    expect(readFileSync(f.source)).toEqual(original);
   });
+
+  it.each(["present", "removed"])(
+    "records the reversal with its run, never recreating a %s run directory",
+    async (kind) => {
+      const f = await setup(`run-directory-${kind}`);
+      const runDir = join(dirname(f.envA[CONTINUITY_PROFILE_LOCATOR_ENV]!), `run-${kind}`);
+      roots.push(runDir);
+      const capsule = {
+        harness: "claude",
+        nativeSessionId: f.sid,
+        requestedModel: null,
+        file: f.source,
+        mtimeMs: null,
+        sidecars: [],
+        cwd: "/w",
+        holderProfileId: "a",
+      };
+      f.bind?.({
+        attemptId: "a01",
+        runDir,
+        source: capsule,
+        target: { ...capsule, file: f.target.file, holderProfileId: "b" },
+        sourceLimit: null,
+      });
+      f.beforeLaunch?.({}, undefined, "try-b");
+      f.observeExit?.();
+      if (kind === "present") mkdirSync(runDir);
+      expect(await f.reverse()).toMatchObject({ restored: true });
+      expect(existsSync(moveReversalEvidencePath(runDir, "a01", "try-b"))).toBe(kind === "present");
+      expect(existsSync(runDir)).toBe(kind === "present");
+    },
+  );
 
   it("does not trust an old exit-only custody record after restart", async () => {
     const f = await setup("legacy-exit");
@@ -250,15 +315,15 @@ describe("Claude move custody", () => {
 
   it("commits reversal intent before attempting to remove or restore a transcript", async () => {
     const f = await setup("write-ahead-reversal");
-    fault.beforeUnlink = (path) => {
-      if (path === f.target.file) throw new Error("fixture interruption before source restoration");
+    fault.beforeRename = (from) => {
+      if (from === f.target.file) throw new Error("fixture interruption before source restoration");
     };
     try {
       expect(await f.reverse()).toMatchObject({ restored: false });
       expect(readMove(f.sid)).toMatchObject({ outcome: "reversed" });
       expect(existsSync(f.source)).toBe(false);
     } finally {
-      fault.beforeUnlink = undefined;
+      fault.beforeRename = undefined;
     }
     expect(await reconcileClaudeMove(f.sid)).toBeNull();
     expect(existsSync(f.source)).toBe(true);
@@ -302,37 +367,45 @@ describe("Claude move custody", () => {
     expect(readFileSync(backup, "utf8")).toContain("one late write");
   });
 
-  it.each(["changed bytes", "sidecar", "shared store", "same-size rewrite"])(
-    "restores A and quarantines B's %s evidence",
-    async (kind) => {
-      const f = await setup(`reversal-${kind.replaceAll(" ", "-")}`, kind === "shared store");
-      if (kind === "shared store") {
-        expect(readMove(f.sid)?.kind).toBe("same_store");
-        expect(f.target.file).toBe(f.source);
-        const original = readFileSync(f.source, "utf8");
-        expect(await f.reverse()).toMatchObject({ restored: true, cleanTarget: true });
-        expect(readFileSync(f.source, "utf8")).toBe(original);
-        expect(readFileSync(join(f.target.sidecars[0]!, "tool-results", "big.txt"), "utf8")).toBe(
-          "spilled output\n",
-        );
-        expect(readMove(f.sid)).toBeNull();
-        return;
-      }
-      const initial = readFileSync(f.recoveryPaths.sourceBackup, "utf8");
-      if (kind === "changed bytes") appendFileSync(f.target.file, "not accepted\n");
-      if (kind === "same-size rewrite") {
-        writeFileSync(f.target.file, "X".repeat(initial.length));
-        expect(f.targetContinued()).toBe(false);
-      }
-      writeFileSync(join(f.target.sidecars[0]!, "only-at-B"), "B owns these bytes");
-      const result = await f.reverse();
-      expect(result).toMatchObject({ restored: true });
-      expect(result.note).toContain("Quarantined target sidecars");
-      expect(readFileSync(f.source, "utf8")).toBe(initial);
-      expect(existsSync(f.target.file)).toBe(false);
+  it.each([
+    "changed bytes",
+    "sidecar",
+    "shared store",
+    "shared store that B extended",
+    "same-size rewrite",
+  ])("restores A and quarantines B's %s evidence", async (kind) => {
+    const shared = kind.startsWith("shared store");
+    const f = await setup(`reversal-${kind.replaceAll(" ", "-")}`, shared);
+    if (shared) {
+      expect(readMove(f.sid)?.kind).toBe("same_store");
+      expect(f.target.file).toBe(f.source);
+      if (kind !== "shared store") appendFileSync(f.source, "B's refused prompt\n");
+      const original = readFileSync(f.source, "utf8");
+      expect(await f.reverse()).toMatchObject({
+        restored: true,
+        sourceVerified: kind === "shared store",
+      });
+      expect(readFileSync(f.source, "utf8")).toBe(original);
+      expect(readFileSync(join(f.target.sidecars[0]!, "tool-results", "big.txt"), "utf8")).toBe(
+        "spilled output\n",
+      );
       expect(readMove(f.sid)).toBeNull();
-    },
-  );
+      return;
+    }
+    const initial = readFileSync(f.recoveryPaths.sourceBackup, "utf8");
+    if (kind === "changed bytes") appendFileSync(f.target.file, "not accepted\n");
+    if (kind === "same-size rewrite") {
+      writeFileSync(f.target.file, "X".repeat(initial.length));
+      expect(f.targetContinued()).toBe(false);
+    }
+    writeFileSync(join(f.target.sidecars[0]!, "only-at-B"), "B owns these bytes");
+    const result = await f.reverse();
+    expect(result).toMatchObject({ restored: true, sourceVerified: true });
+    expect(result.note).toContain("Quarantined target sidecars");
+    expect(readFileSync(f.source, "utf8")).toBe(initial);
+    expect(existsSync(f.target.file)).toBe(false);
+    expect(readMove(f.sid)).toBeNull();
+  });
 
   it.each(["original copy", "byte-identical replacement"])(
     "reversal discards only its own staged sidecars: %s",
@@ -349,7 +422,8 @@ describe("Claude move custody", () => {
       }
       expect(await f.reverse()).toMatchObject({
         restored: true,
-        cleanTarget: kind === "original copy",
+        sourceVerified: true,
+        note: kind === "original copy" ? "" : expect.stringContaining("Quarantined"),
       });
       expect(existsSync(sidecar)).toBe(false);
       const quarantine = join(sidecar + suffix, "tool-results", "big.txt");
@@ -396,24 +470,28 @@ describe("Claude move custody", () => {
     "launched unknown",
     "launched empty",
     "accepted",
-    "published",
+    "published live",
+    "published after exit",
   ])("reconciles only proven custody: %s", async (phase) => {
     const f = await setup(`crash-${phase.replaceAll(" ", "-")}`);
     const marker = `CLAUDEXOR_RUN_SCOPE_${"a".repeat(32)}`;
     if (phase === "after aside")
       renameSync(f.target.file, `${f.target.file}.claudexor-moved-${readMove(f.sid)!.nonce}.stage`);
     if (phase.startsWith("launched")) f.beforeLaunch?.({ [marker]: "1" });
-    if (phase === "accepted" || phase === "published") {
+    const published = phase.startsWith("published");
+    if (phase === "accepted" || published) {
+      if (published) f.beforeLaunch?.({ [marker]: "1" });
       appendFileSync(f.target.file, "accepted turn\n");
+      if (phase === "published after exit") f.observeExit?.();
       f.accepted?.(null);
     }
     const record = readMove(f.sid)!;
-    if (phase === "published") {
+    if (published) {
       const { updateMove } = await import("./session-move-record.js");
       updateMove(record, { state: "published" });
     }
     parkMove(record);
-    const proof = phase === "launched live" ? [12345] : [];
+    const proof = phase.endsWith("live") ? [12345] : [];
     const note = await reconcileClaudeMove(f.sid, {
       async census() {
         return {
@@ -427,7 +505,7 @@ describe("Claude move custody", () => {
       },
     });
     if (
-      ["launched live", "launched unknown", "accepted"].includes(phase) ||
+      ["launched live", "launched unknown", "accepted", "published live"].includes(phase) ||
       (phase === "launched empty" && process.platform !== "linux")
     ) {
       expect(note).toMatch(/unresolved|awaiting thread publication/);
@@ -436,8 +514,8 @@ describe("Claude move custody", () => {
       return;
     }
     expect(readMove(f.sid)).toBeNull();
-    expect(existsSync(f.target.file)).toBe(phase === "published");
-    expect(existsSync(f.source)).toBe(phase !== "published");
+    expect(existsSync(f.target.file)).toBe(published);
+    expect(existsSync(f.source)).toBe(!published);
     expect(existsSync(f.recoveryPaths.sourceBackup)).toBe(false);
   });
 
@@ -527,7 +605,7 @@ describe("Claude move custody", () => {
       );
       expect(() => move.custody!.beforeLaunch?.({}, shared ? b : a)).toThrow("different store");
       expect(existsSync(source)).toBe(shared);
-      expect(await move.custody.reverse()).toMatchObject({ restored: true, cleanTarget: true });
+      expect(await move.custody.reverse()).toMatchObject({ restored: true, sourceVerified: true });
     },
   );
 

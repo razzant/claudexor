@@ -9,7 +9,6 @@ import type {
 import { sha256 } from "@claudexor/util";
 import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
 import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
-import { TYPED_REFUSALS } from "./rotation-predicate.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { registryProfile, writeSessionCapsule } from "./session-capsule.js";
 
@@ -57,20 +56,51 @@ export function acceptedConsent(
   };
 }
 
+export function moveDispatchContext(
+  deps: InRunContinuityDeps,
+  move: PendingMove | undefined,
+  sessionId: string,
+  onConsent: () => void,
+): HarnessRunContext | undefined {
+  const context = move?.dispatch(deps, sessionId) ?? acceptedConsent(deps, sessionId);
+  return context && { ...context, movedResumeConsentPassed: onConsent };
+}
+
 export class PendingMove {
   outcome?: "accepted" | "reversed" | "kept";
   note?: string;
   publicationFailed = false;
   private possibleLaunch = false;
+  private writerExitProven = false;
   private exitObserved = false;
   private terminationUnconfirmed = false;
   targetUsable = true;
-  cleanTarget = false;
+  sourceVerified = false;
   stopReason?: "carried_state_rejected" | "custody_unresolved";
+
+  mustStopWithError(errored: boolean): boolean {
+    return (
+      this.stopReason !== undefined &&
+      (this.outcome !== "accepted" || errored || this.stopReason === "carried_state_rejected")
+    );
+  }
+
+  /** One terminal 429, no work of B's own, and A's original preimage still present. */
+  canHopAfterQuota(facts: TryFacts, before: string | null | undefined, quotaBeforeWork: boolean) {
+    return (
+      this.outcome === "reversed" &&
+      this.sourceVerified &&
+      facts.sawTypedLimit &&
+      quotaBeforeWork &&
+      facts.workspaceIdentity !== null &&
+      (!facts.workspaceDiffNonEmpty ||
+        (facts.workspaceIdentity !== undefined && facts.workspaceIdentity === before))
+    );
+  }
 
   stoppedError(): Error {
     const message =
-      this.stopReason === "carried_state_rejected"
+      this.outcome === "accepted" && this.stopReason === "carried_state_rejected"
         ? "Claude rejected the carried state after making progress; kept the target holder"
         : this.outcome === "reversed"
           ? "Claude did not accept the moved session; returned its original holder"
@@ -127,6 +157,9 @@ export class PendingMove {
         this.custody.beforeLaunch?.(env, store, sessionId);
         this.possibleLaunch = true;
       },
+      movedResumeWriterGone: () => {
+        this.writerExitProven = true;
+      },
       mayConsentToAccountSwitch: (spec: HarnessRunSpec) => {
         const rows = this.subscriptions(deps);
         if (
@@ -148,8 +181,7 @@ export class PendingMove {
 
   observe(ev: HarnessEvent): void {
     if (ev.type !== "completed") return;
-    if (ev.payload?.["termination_unconfirmed"] || ev.payload?.["output_drain"] === "truncated")
-      this.terminationUnconfirmed = true;
+    if (unconfirmedMoveExit(ev)) this.terminationUnconfirmed = true;
     else if (
       ev.payload?.["process_exit_observed"] === true ||
       typeof ev.payload?.["exit_code"] === "number" ||
@@ -166,11 +198,13 @@ export class PendingMove {
   ): Promise<void> {
     if (this.outcome) return;
     try {
-      if (this.possibleLaunch && this.exitObserved && !this.terminationUnconfirmed)
-        this.custody.observeExit?.();
+      const observedGone =
+        this.writerExitProven || (this.exitObserved && !this.terminationUnconfirmed);
+      if (this.possibleLaunch && observedGone) this.custody.observeExit?.();
       const writerGone =
-        !this.terminationUnconfirmed &&
-        (!this.possibleLaunch || this.exitObserved || (await this.custody.writerGone?.()) === true);
+        observedGone ||
+        (!this.terminationUnconfirmed &&
+          (!this.possibleLaunch || (await this.custody.writerGone?.()) === true));
       if (acceptedByTry && this.custody.targetContinued()) {
         this.custody.accepted?.(targetLimit, thread);
         this.outcome = "accepted";
@@ -188,7 +222,7 @@ export class PendingMove {
         const result = await this.custody.reverse();
         this.outcome = result.restored ? "reversed" : "kept";
         this.targetUsable = result.targetUsable;
-        this.cleanTarget = result.cleanTarget === true;
+        this.sourceVerified = result.sourceVerified === true;
         this.note = result.note || undefined;
         return;
       } else this.note = "Target process termination could not be confirmed; retained both paths.";
@@ -221,24 +255,12 @@ export function vendorReset(limit: LimitEvidenceState | null): LimitEvidenceStat
   return limit?.resetsAt && Number.isFinite(Date.parse(limit.resetsAt)) ? limit : null;
 }
 
-/** A typed 429 prior to work can try a different row after A was restored,
- * even if B wrote a queue record that now lives under a private name. */
-export function afterUnacceptedMove(
-  move: PendingMove,
-  facts: TryFacts,
-  hopRefused: boolean,
-  transport: boolean,
-  quotaBeforeWork: boolean,
-) {
-  const dirtyQuotaHop = move.outcome === "reversed" && facts.sawTypedLimit && quotaBeforeWork;
-  if (!move.cleanTarget && !dirtyQuotaHop) return facts.sawTypedLimit ? "limit_only" : "stop";
-  if (dirtyQuotaHop) return "limit_hop";
-  if (hopRefused || facts.sawTypedLimit) return "normal";
-  if (transport) return facts.newTransients.at(-1)?.retryable === true ? "normal" : "stop";
-  return !facts.markers.sawAgentProgress &&
-    !facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category) || t.accountScoped)
-    ? "structural_hop"
-    : "stop";
+/** A direct exit with a truncated drain alone cannot settle file custody. */
+export function unconfirmedMoveExit(ev: HarnessEvent): boolean {
+  return (
+    ev.type === "completed" &&
+    Boolean(ev.payload?.["termination_unconfirmed"] || ev.payload?.["output_drain"] === "truncated")
+  );
 }
 
 export function observedClaudeLaunch(ev: HarnessEvent): boolean {

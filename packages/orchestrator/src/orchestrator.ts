@@ -2833,7 +2833,7 @@ export class Orchestrator {
       runDir: paths.root,
       attemptDir: join(paths.attemptsDir, attemptId),
       cwd,
-      ...continuityWorkspace(lane.envelope, cwd),
+      ...continuityWorkspace(lane.envelope, cwd, lane.harnessHome),
       workOrder: lane.workOrder,
       firstPrompt: lane.firstPrompt,
       later: lane.later,

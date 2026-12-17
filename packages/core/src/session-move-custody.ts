@@ -52,3 +52,11 @@ export interface SettledSessionMove {
   limit: MoveLimit | null;
   note: string | null;
 }
+
+export interface SessionMoveReversal {
+  restored: boolean;
+  targetUsable: boolean;
+  /** A's named transcript still matches the original move proof. */
+  sourceVerified?: boolean;
+  note: string;
+}

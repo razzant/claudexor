@@ -170,11 +170,21 @@ export function recordReversalIntent(record: MoveRecord): void {
   const { binding, trySessionId } = record;
   if (!binding?.runDir || !trySessionId) return;
   const path = moveReversalEvidencePath(binding.runDir, binding.attemptId, trySessionId);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  // Do not recreate a retired run, even if it went away during reconciliation.
+  for (const dir of [dirname(dirname(path)), dirname(path)]) {
+    try {
+      mkdirSync(dir, { mode: 0o700 });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return;
+      if (code !== "EEXIST") throw error;
+    }
+  }
   try {
     writeFileSync(path, "", { flag: "wx", flush: true, mode: 0o600 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" && code !== "ENOENT") throw error;
   }
 }
 
@@ -255,11 +265,7 @@ export async function recoverMove(
   }
   held.add(sid);
   try {
-    if (
-      (record.state === "launched" || record.state === "accepted") &&
-      !(await moveWriterGone(record, census))
-    )
-      return heldReason;
+    if (!(await moveWriterGone(record, census))) return heldReason;
     if (readMove(sid)?.nonce !== record.nonce) return heldReason;
     return settle(record);
   } catch (error) {

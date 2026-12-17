@@ -13,7 +13,6 @@ export class NativeTry {
   started: HarnessEvent | null = null;
   expected: string | null = null;
   private success = false;
-  retryableTerminal = false;
   terminalQuota = false;
   private explicit429 = false;
   private sawAssistant = false;
@@ -21,24 +20,21 @@ export class NativeTry {
   private cleanExit = false;
   progressedUnderMatch = false;
   consentPassed = false;
-  private sawRejection = false;
+  carriedStateRejected = false;
+  writerUnconfirmed = false;
 
   begin(spec: HarnessRunSpec) {
     this.identity = "not_applicable";
     this.inputTokens = null;
     this.started = null;
-    this.retryableTerminal =
-      this.terminalQuota =
-      this.sawEffects =
-      this.explicit429 =
-      this.sawAssistant =
-        false;
+    this.terminalQuota = this.sawEffects = this.explicit429 = this.sawAssistant = false;
     this.expected = spec.resume_session_id ?? null;
     this.success =
       this.cleanExit =
       this.progressedUnderMatch =
-      this.sawRejection =
+      this.carriedStateRejected =
       this.consentPassed =
+      this.writerUnconfirmed =
         false;
     this.models.begin(spec.model_hint ?? null);
   }
@@ -51,13 +47,16 @@ export class NativeTry {
     move: PendingMove | undefined,
   ): { rejected?: boolean; mismatch?: string } {
     this.models.observe(ev);
-    if (ev.transient) this.retryableTerminal = true;
     if (ev.type === "error") {
       this.terminalQuota = ev.rate_limit != null || ev.payload?.["api_error_status"] === 429;
       this.explicit429 = ev.payload?.["api_error_status"] === 429;
     }
-    this.sawAssistant ||= ev.type === "message" && ev.payload?.["auth_switched"] !== true;
-    this.sawEffects ||= marksAgentProgress(ev) || (ev.type === "message" && ev.final === true);
+    const assistant =
+      ev.type === "message" &&
+      ev.payload?.["auth_switched"] !== true &&
+      ev.payload?.["api_error_message"] !== true;
+    this.sawAssistant ||= assistant;
+    this.sawEffects ||= marksAgentProgress(ev) || (assistant && ev.final === true);
     if (this.expected && ev.type === "usage" && this.inputTokens === null)
       this.inputTokens =
         ev.usage?.input_token_usage?.total_tokens ?? ev.usage?.input_tokens ?? null;
@@ -75,7 +74,7 @@ export class NativeTry {
     const rejected =
       this.expected !== null && (deps.adapter.continuity?.rejectsCarriedState?.(ev) ?? false);
     if (move) {
-      this.sawRejection ||= rejected;
+      this.carriedStateRejected ||= rejected;
       if (this.identity === "matched_before_effects") {
         if (ev.type === "status" && typeof ev.payload?.["claude_result_success"] === "boolean")
           this.success = ev.payload["claude_result_success"] === true;
@@ -123,7 +122,7 @@ export class NativeTry {
   }
 
   quotaRefusalBeforeWork(): boolean {
-    return this.explicit429 && !this.sawEffects && !this.sawAssistant;
+    return this.explicit429 && !this.carriedStateRejected && !this.sawEffects && !this.sawAssistant;
   }
 
   acceptsMove(facts: TryFacts | undefined): boolean {
@@ -132,7 +131,7 @@ export class NativeTry {
     return (
       this.success &&
       this.cleanExit &&
-      !this.sawRejection &&
+      !this.carriedStateRejected &&
       (!facts ||
         !(facts.aborted || facts.budgetStopped || facts.requestRefused || facts.harnessErrored))
     );

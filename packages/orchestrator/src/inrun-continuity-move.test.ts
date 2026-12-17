@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -16,14 +17,19 @@ import {
   reconcileClaudeMove,
   settledClaudeMove,
 } from "../../harness-claude/src/session-move.js";
-import { RunContinuityReceipt, type QuotaSnapshot } from "@claudexor/schema";
+import { RunContinuityReceipt, type HarnessEvent, type QuotaSnapshot } from "@claudexor/schema";
 import {
+  effortResolutionEvent,
   isRunScopeMarkerName,
   ModelSelectionRequiredError,
+  throwIfEffortRejected,
   type ReversibleSessionMove,
 } from "@claudexor/core";
 import { runExecutionFacts, continuedTryStarted } from "@claudexor/workspace";
+import { claudeContinuity, claudeProjectDirName } from "../../harness-claude/src/continuity.js";
+import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import { claudeApiRetryEvents } from "../../harness-claude/src/retry-signals.js";
+import { withClaudeApiFailureParser } from "../../harness-claude/src/vendor-failure.js";
 import {
   fileStoreContinuity,
   limit,
@@ -56,11 +62,25 @@ const continuity = (afterMove?: () => void) =>
       afterMove?.();
       return moved;
     },
-    rejectsCarriedState: (ev) => ev.payload?.["api_error_status"] === 400,
+    rejectsCarriedState: claudeContinuity.rejectsCarriedState,
   });
+/** Custody as macOS and Windows have it: no census can prove that the writer is
+ * gone, only the adapter's own observation of this process. */
+const withoutCensus = (over: Partial<ReversibleSessionMove> = {}) => {
+  const base = continuity();
+  return fileStoreContinuity({
+    ...base,
+    async move(...args) {
+      const result = await base.move(...args);
+      if (result.ok && result.custody)
+        Object.assign(result.custody, { writerGone: async () => false }, over);
+      return result;
+    },
+  });
+};
 const receiptsOf = (o: Awaited<ReturnType<typeof run>>) =>
   o.events.filter((e) => e.type === "run.continuity");
-function* prior({ emit }: Ctx, resetsAt = RESET) {
+function* prior({ emit }: Ctx, resetsAt: string | null = RESET) {
   seedSession(storeRoot(), "a", SID);
   appendFileSync(transcript("a"), `${DECISION}\n`);
   yield emit({ type: "started", payload: { native_session_id: SID } });
@@ -71,6 +91,79 @@ const init = (emit: Ctx["emit"], id = SID) =>
   emit({ type: "started", payload: { native_session_id: id } });
 const completed = (emit: Ctx["emit"], exit_code = 0) =>
   emit({ type: "completed", payload: { exit_code } });
+const fixtureRows = (path: string) =>
+  readFileSync(new URL(`../../harness-claude/fixtures/${path}`, import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+/** A refused turn as Claude reports it: the recorded init, the limit, the CLI's
+ * own API-error message and the result, read by the production parser. */
+function* refusedTurn({ emit, spec }: Ctx, status = 429): Generator<HarnessEvent> {
+  const parse = withClaudeApiFailureParser(createClaudeParser(), null);
+  for (const { frame } of fixtureRows("stream-json/scripted-quota-refusal.jsonl").slice(-4)) {
+    if (status !== 429 && frame.type === "rate_limit_event") continue;
+    if (frame.type === "system") frame.model = "m1";
+    if (frame.type === "assistant" && status !== 429) frame.error = "invalid_request";
+    if (frame.type === "result") frame.api_error_status = status;
+    for (const ev of parse({ ...frame, session_id: SID }, spec.session_id) ?? []) yield emit(ev);
+  }
+  yield emit({ type: "completed", payload: { exit_code: 1, harness_reported_error: true } });
+}
+/** A finished turn of the profile that holds the moved session. */
+function* finishedTurn({ emit, profile }: Ctx, exit: Record<string, unknown> = {}) {
+  yield init(emit);
+  appendFileSync(transcript(profile), `${profile} finished the work\n`);
+  yield emit({ type: "status", payload: { claude_result_success: true } });
+  yield emit({ type: "message", final: true, text: "finished" });
+  yield emit({ type: "completed", payload: { exit_code: 0, ...exit } });
+}
+const spawnsOf = (o: Awaited<ReturnType<typeof run>>) => o.spawns.map((s) => [s.profile, s.resume]);
+
+it("keeps A's history in place if its own quota exit left the writer unproven", async () => {
+  const o = await run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    script: function* (ctx) {
+      if (ctx.profile === "b") return yield* finishedTurn(ctx);
+      for (const frame of prior(ctx))
+        yield frame.type === "completed"
+          ? { ...frame, payload: { ...frame.payload, output_drain: "truncated" } }
+          : frame;
+    },
+  });
+  expect(spawnsOf(o)).toEqual([["a", null]]);
+  expect(o.capsule).toMatchObject({ holderProfileId: "a", nativeSessionId: SID });
+  expect(o.resumable).toMatchObject({ cause: "vendor_limit", resetsAt: RESET, session: null });
+  expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
+});
+
+it("does not hop after a typed 429 when B also left an unreported workspace change", async () => {
+  const o = await run({
+    mode: "agent",
+    harnessId: "claude",
+    profiles: ["a", "b", "c"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    script: function* (ctx) {
+      if (ctx.profile === "a") return yield* prior(ctx);
+      if (ctx.profile === "c") return yield* finishedTurn(ctx);
+      writeFileSync(join(ctx.spec.cwd, "B-effect"), "fixture write with no tool receipt\n");
+      yield* refusedTurn(ctx);
+    },
+  });
+  expect(spawnsOf(o)).toEqual([
+    ["a", null],
+    ["b", SID],
+  ]);
+  expect(o.resumable).toMatchObject({
+    cause: "vendor_limit",
+    resetsAt: RESET,
+    session: { holderProfileId: "a", nativeSessionId: SID },
+  });
+});
 
 it.each(["agent", "ask"] as const)(
   "%s retains custody on a request refusal and never sends to C",
@@ -436,49 +529,32 @@ it("after acceptance uses the real pool's earliest reset, not B's own limit", as
   expect(readFileSync(join(o.result.runDir, "final", "failure.yaml"), "utf8")).toContain(aReset);
 });
 
-it("reverses a second prepared move when Stop arrives during an evidenced transport retry delay", async () => {
+it("reverses a second prepared move when Stop arrives before C starts", async () => {
   const stop = new AbortController();
   let moves = 0;
-  let stoppedWithBPrepared = false;
+  let stoppedWithCPrepared = false;
   const o = await run({
     mode: "ask",
     harnessId: "claude",
-    profiles: ["a", "b"],
+    profiles: ["a", "b", "c"],
     storeRoot: storeRoot(),
-    retryDelayMs: 350,
     input: { signal: stop.signal },
     continuity: continuity(() => {
-      if (++moves === 2)
-        setTimeout(() => {
-          stoppedWithBPrepared = !existsSync(transcript("a")) && existsSync(transcript("b"));
-          stop.abort();
-        }, 30);
+      if (++moves !== 2) return;
+      stoppedWithCPrepared = !existsSync(transcript("a")) && existsSync(transcript("c"));
+      stop.abort();
     }),
     script: function* (ctx) {
-      if (ctx.profile === "a") {
-        yield* prior(ctx);
-        return;
-      }
-      yield init(ctx.emit);
-      yield* claudeApiRetryEvents(
-        { error: "overloaded", retry_delay_ms: 350 },
-        ctx.spec.session_id,
-        new Date().toISOString(),
-      );
-      yield ctx.emit({
-        type: "error",
-        error: "fixture transport failure",
-        payload: { api_error_status: 529 },
-      });
-      yield completed(ctx.emit);
+      if (ctx.profile === "a") return yield* prior(ctx);
+      yield* refusedTurn(ctx);
     },
   });
   expect(moves).toBe(2);
-  expect(stoppedWithBPrepared).toBe(true);
+  expect(stoppedWithCPrepared).toBe(true);
   expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
   expect(o.rotated.map((ev) => ev.to_profile_id)).toEqual(["b"]);
-  expect(existsSync(transcript("a"))).toBe(true);
-  expect(existsSync(transcript("b"))).toBe(false);
+  expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
+  expect(existsSync(transcript("c"))).toBe(false);
   expect(receiptsOf(o).map((e) => e.payload.move_outcome)).toEqual(["reversed", "reversed"]);
 });
 
@@ -690,9 +766,9 @@ it.each(["HTTP 400", "truncated drain"])(
   },
 );
 
-it.each(["clean structural refusal", "429 with a written queue record"])(
-  "lets the existing rotation evidence select C after %s",
-  async (reason) => {
+it.each(["left unchanged", "extended by the prompt and the refusal"])(
+  "goes on to C after B's own quota refusal with B's transcript %s",
+  async (state) => {
     const o = await run({
       mode: "ask",
       harnessId: "claude",
@@ -701,28 +777,15 @@ it.each(["clean structural refusal", "429 with a written queue record"])(
       continuity: continuity(),
       script: function* (ctx) {
         if (ctx.profile === "a") return yield* prior(ctx);
-        yield init(ctx.emit);
-        if (ctx.profile === "b") {
-          if (reason.startsWith("429")) {
-            appendFileSync(transcript("b"), "B saved a queue operation\n");
-            yield ctx.emit({
-              type: "error",
-              error: "fixture quota refusal",
-              payload: { api_error_status: 429 },
-              rate_limit: { resets_at: RESET, retry_delay_ms: null, constraint_id: "five_hour" },
-            });
-          } else yield ctx.emit({ type: "error", error: "fixture structural refusal" });
-          yield completed(ctx.emit, 1);
-        } else {
+        if (ctx.profile === "c") {
           expect(readFileSync(transcript("c"), "utf8")).toContain(DECISION);
-          appendFileSync(transcript("c"), "C's verified response\n");
-          yield ctx.emit({ type: "status", payload: { claude_result_success: true } });
-          yield ctx.emit({ type: "message", final: true, text: "continued" });
-          yield completed(ctx.emit);
+          return yield* finishedTurn(ctx);
         }
+        if (state !== "left unchanged") appendFileSync(transcript("b"), "B's refused prompt\n");
+        yield* refusedTurn(ctx);
       },
     });
-    expect(o.spawns.map((s) => [s.profile, s.resume])).toEqual([
+    expect(spawnsOf(o)).toEqual([
       ["a", null],
       ["b", SID],
       ["c", SID],
@@ -730,15 +793,174 @@ it.each(["clean structural refusal", "429 with a written queue record"])(
     expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
     expect(receiptsOf(o).map((e) => e.payload.move_outcome)).toEqual(["reversed", "accepted"]);
     expect(o.rotated.map((ev) => ev.to_profile_id)).toEqual(["b", "c"]);
-    expect(existsSync(transcript("b"))).toBe(false);
-    if (reason.startsWith("429")) {
-      const dir = dirname(transcript("b"));
-      const kept = readdirSync(dir).find((name) => name.endsWith(".unaccepted"));
-      expect(kept).toBeDefined();
-      expect(readFileSync(join(dir, kept!), "utf8")).toContain("B saved a queue operation");
-    }
+    const left = readdirSync(dirname(transcript("b")));
+    if (state === "left unchanged") return expect(left).toEqual([]);
+    expect(left).toEqual([expect.stringMatching(/\.unaccepted$/)]);
+    expect(readFileSync(join(dirname(transcript("b")), left[0]!), "utf8")).toContain(
+      "B's refused prompt",
+    );
   },
 );
+
+const REJECTED_EFFORT = {
+  requested: "future-unplaced",
+  submitted: null,
+  resolution: "rejected" as const,
+  source: "versioned_snapshot" as const,
+  parameter: "--effort",
+  observed: null,
+  observedSource: null,
+  reason: "fixture: this Claude has no such effort",
+};
+/** Everything B can end with before any work that is not its own typed quota refusal. */
+const OTHER_REFUSALS: Record<string, (ctx: Ctx) => Generator<HarnessEvent>> = {
+  "typed HTTP 400": (ctx) => refusedTurn(ctx, 400),
+  "missing native session": function* ({ emit, spec }) {
+    for (const row of fixtureRows("signals/missing-resume-session.jsonl"))
+      yield emit({ ...row, session_id: spec.session_id });
+  },
+  "overload (529)": function* ({ emit, spec }) {
+    yield init(emit);
+    const at = new Date().toISOString();
+    yield* claudeApiRetryEvents({ error: "overloaded", retry_delay_ms: 1 }, spec.session_id, at);
+    yield emit({ type: "error", error: "overloaded", payload: { api_error_status: 529 } });
+    yield completed(emit);
+  },
+  "unexplained error": function* ({ emit }) {
+    yield init(emit);
+    yield emit({ type: "error", error: "fixture structural refusal" });
+    yield completed(emit, 1);
+  },
+  "rejected effort": function* ({ emit, spec }) {
+    yield emit(effortResolutionEvent(spec.session_id, REJECTED_EFFORT, spec));
+    throwIfEffortRejected(REJECTED_EFFORT);
+  },
+};
+it.each(
+  Object.keys(OTHER_REFUSALS).flatMap((refusal) =>
+    (["ask", "agent"] as const).map((mode) => [mode, refusal] as const),
+  ),
+)("%s returns to A and never tries ready C after B's %s", async (mode, refusal) => {
+  const o = await run({
+    mode,
+    harnessId: "claude",
+    profiles: ["a", "b", "c"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    scriptedLaunch: true,
+    script: function* (ctx) {
+      if (ctx.profile === "a") return yield* prior(ctx);
+      if (refusal !== "rejected effort") ctx.context?.beforeMovedResume?.(ctx.spec.env ?? {});
+      yield* OTHER_REFUSALS[refusal]!(ctx);
+    },
+  });
+  expect(spawnsOf(o)).toEqual([
+    ["a", null],
+    ["b", SID],
+  ]);
+  expect(o.result.lifecycle).toBe("failed");
+  expect(receiptsOf(o).map((e) => e.payload.move_outcome)).toEqual(["reversed"]);
+  expect(o.resumable).toMatchObject({
+    cause: "other",
+    limitCode: null,
+    resetsAt: RESET,
+    session: { holderProfileId: "a", nativeSessionId: SID },
+  });
+  expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
+  expect(existsSync(transcript("b"))).toBe(false);
+  expect(existsSync(transcript("c"))).toBe(false);
+  expect(o.events.map((e) => e.type)).not.toContain("route.transient.exhausted");
+  if (refusal !== "rejected effort") return;
+  expect(o.rotated).toEqual([]);
+  const telemetry = readFileSync(join(o.result.runDir, "final", "telemetry.yaml"), "utf8");
+  expect(telemetry).toContain("resolution: rejected");
+  expect(readFileSync(join(o.result.runDir, "final", "failure.yaml"), "utf8")).toContain(
+    REJECTED_EFFORT.reason,
+  );
+});
+
+it.each(["A's bytes unproven", "the shared transcript changed"])(
+  "keeps A's reset and sends nothing to C when B's quota refusal left %s",
+  async (gap) => {
+    const shared = gap === "the shared transcript changed";
+    const base = continuity();
+    // Token accounts of one HOME share a store: each row then resolves to A's file.
+    const inA = { CLAUDEXOR_PROFILE_LOCATOR: join(storeRoot(), "store-a") };
+    const o = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a", "b", "c"],
+      storeRoot: storeRoot(),
+      continuity: fileStoreContinuity({
+        ...base,
+        ...(shared ? { locate: (ref) => base.locate(ref, inA) } : {}),
+        async move(located, from, to, ...rest) {
+          const result = await base.move(located, from, shared ? inA : to, ...rest);
+          const custody = result.ok && !shared ? result.custody : undefined;
+          const reverse = custody?.reverse.bind(custody);
+          if (custody && reverse)
+            custody.reverse = async () => ({ ...(await reverse()), sourceVerified: false });
+          return result;
+        },
+      }),
+      script: function* (ctx) {
+        if (ctx.profile === "a") return yield* prior(ctx);
+        appendFileSync(transcript(shared ? "a" : ctx.profile), "B's refused prompt\n");
+        yield init(ctx.emit);
+        yield ctx.emit({
+          type: "error",
+          error: "fixture quota refusal",
+          payload: { api_error_status: 429 },
+          rate_limit: { resets_at: null, retry_delay_ms: null, constraint_id: "five_hour" },
+        });
+        yield completed(ctx.emit, 1);
+      },
+    });
+    expect(spawnsOf(o)).toEqual([
+      ["a", null],
+      ["b", SID],
+    ]);
+    expect(o.resumable).toMatchObject({
+      cause: "vendor_limit",
+      resetsAt: RESET,
+      session: { holderProfileId: "a", nativeSessionId: SID },
+    });
+    const kept = readFileSync(transcript("a"), "utf8");
+    expect(kept).toContain(DECISION);
+    expect(kept.includes("B's refused prompt")).toBe(shared);
+  },
+);
+
+it("never gives A the reset of the limit that stopped B", async () => {
+  const o = await run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a", "b", "c"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    script: function* (ctx) {
+      if (ctx.profile === "a") return yield* prior(ctx, null); // A's limit names no reopening time
+      yield init(ctx.emit);
+      appendFileSync(transcript("b"), "B's unaccepted answer\n");
+      yield ctx.emit({ type: "message", text: "B had started to answer" });
+      yield ctx.emit({
+        type: "error",
+        error: "fixture quota refusal",
+        payload: { api_error_status: 429 },
+        rate_limit: { resets_at: RESET, retry_delay_ms: null, constraint_id: "seven_day" },
+      });
+      yield completed(ctx.emit, 1);
+    },
+  });
+  expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "reversed" });
+  expect(o.resumable).toMatchObject({
+    cause: "vendor_limit",
+    resetsAt: null,
+    limitWindow: null,
+    session: { holderProfileId: "a", nativeSessionId: SID },
+  });
+});
 
 it("does not preserve a transport backoff ahead of the same holder's later vendor reset", async () => {
   const reset = new Date(Date.now() + 3_600_000).toISOString();
@@ -872,3 +1094,194 @@ it("stops Agent convergence before round two while the moved writer may still be
   );
   expect(existsSync(transcript("b"))).toBe(true);
 });
+
+const FAILING_GATE = {
+  attempts: 2,
+  tests: [{ program: process.execPath, args: ["-e", "process.exit(1)"], envAllowlist: [] }],
+};
+it.each([
+  ["ask", "a pipe its child kept open"],
+  ["agent", "a pipe its child kept open"],
+  ["agent", "an unconfirmed thread publication"],
+] as const)("%s counts B's finished turn despite %s", async (mode, cause) => {
+  const unpublished = cause === "an unconfirmed thread publication";
+  const o = await run({
+    mode,
+    harnessId: "claude",
+    profiles: ["a", "b", "c"],
+    storeRoot: storeRoot(),
+    continuity: withoutCensus(),
+    ...(unpublished
+      ? {
+          input: {
+            threadId: "thread-claude",
+            threadTurnBinding: { turnId: "turn-claude" },
+            onSessionObserved: (...args) => {
+              if (args[4] !== undefined) throw new Error("fixture: thread store is down");
+            },
+          },
+        }
+      : {}),
+    script: function* (ctx) {
+      if (ctx.profile === "a") return yield* prior(ctx);
+      yield* finishedTurn(ctx, unpublished ? {} : { output_drain: "truncated" });
+    },
+  });
+  expect(spawnsOf(o)).toEqual([
+    ["a", null],
+    ["b", SID],
+  ]);
+  expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({
+    move_outcome: "accepted",
+    move_stop_reason: "custody_unresolved",
+  });
+  // Custody stays open: A's own copy is kept beside the accepted B.
+  const source = dirname(transcript("a"));
+  expect(readdirSync(source)).toEqual([expect.stringContaining(".claudexor-moved-")]);
+  expect(readFileSync(join(source, readdirSync(source)[0]!), "utf8")).toContain(DECISION);
+  expect(readFileSync(transcript("b"), "utf8")).toContain("b finished the work");
+});
+
+it("starts no repair round over a finished B whose custody is open", async () => {
+  const o = await run({
+    mode: "agent",
+    harnessId: "claude",
+    profiles: ["a", "b", "c"],
+    storeRoot: storeRoot(),
+    continuity: withoutCensus(),
+    input: FAILING_GATE,
+    script: function* (ctx) {
+      if (ctx.profile === "a" && ctx.tryOfProfile === 1) return yield* prior(ctx);
+      writeFileSync(join(ctx.spec.cwd, "B-work.txt"), "work delivered before the gate failed\n");
+      yield* finishedTurn(ctx, { output_drain: "truncated" });
+    },
+  });
+  expect(spawnsOf(o)).toEqual([
+    ["a", null],
+    ["b", SID],
+  ]);
+  expect(o.result.lifecycle).toBe("succeeded");
+  expect(o.result.facts).toMatchObject({ checks: "failed", reason: "checks_failed" });
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
+});
+
+it.each([
+  ["ask", "never started"],
+  ["agent", "never started"],
+  ["ask", "was reaped after another session answered"],
+  ["agent", "was reaped after another session answered"],
+] as const)("%s gives A its session back when B's process %s", async (mode, gone) => {
+  const o = await run({
+    mode,
+    harnessId: "claude",
+    profiles: ["a", "b", "c"],
+    storeRoot: storeRoot(),
+    continuity: withoutCensus(),
+    scriptedLaunch: true,
+    script: function* (ctx) {
+      if (ctx.profile === "a") return yield* prior(ctx);
+      const { context, emit, spec } = ctx;
+      context?.beforeMovedResume?.(spec.env ?? {});
+      try {
+        if (gone === "never started") {
+          yield emit({ type: "error", error: "claude failed to start: spawn claude ENOENT" });
+          yield emit({ type: "completed", payload: { spawn_failed: true } });
+        } else {
+          yield init(emit, "another-session"); // the engine stops reading here
+          yield emit({ type: "message", final: true, text: "unexpected read" });
+        }
+      } finally {
+        context?.movedResumeWriterGone?.();
+      }
+    },
+  });
+  expect(spawnsOf(o)).toEqual([
+    ["a", null],
+    ["b", SID],
+  ]);
+  expect(o.result.lifecycle).toBe("failed");
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "reversed" });
+  expect(o.resumable).toMatchObject({
+    cause: "other",
+    resetsAt: RESET,
+    session: { holderProfileId: "a", nativeSessionId: SID },
+  });
+  expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
+  expect(existsSync(transcript("b"))).toBe(false);
+});
+
+it.each(["agent", "ask"] as const)(
+  "a one-shot %s never moves A's conversation into the HOME it deletes",
+  async (mode) => {
+    let source = "";
+    const first = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a"],
+      storeRoot: storeRoot(),
+      continuity: claudeContinuity,
+      script: function* ({ emit, spec }) {
+        const store = join(storeRoot(), "store-a", "projects", claudeProjectDirName(spec.cwd));
+        source = join(store, `${SID}.jsonl`);
+        mkdirSync(store, { recursive: true });
+        writeFileSync(source, `${DECISION}\n`);
+        yield init(emit);
+        yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+        yield* limit(emit);
+      },
+    });
+    expect(first.resumable).toMatchObject({ session: { nativeSessionId: SID } });
+    let targetStore = "";
+    const next = await run({
+      mode,
+      harnessId: "claude",
+      profiles: ["a", "b"],
+      pinned: "b",
+      storeRoot: storeRoot(),
+      continuity: claudeContinuity,
+      // B logs in by token: its Claude store hangs off the HOME this run gives it.
+      registryProfiles: ([a, b]) => [
+        a!,
+        {
+          ...b!,
+          credential_kind: "oauth_token",
+          secret_ref: "claude_oauth:b",
+          isolation_locator: null,
+        },
+      ],
+      input: (repoRoot) => ({
+        ...(mode === "agent" ? { delegated: true, executionRoot: repoRoot } : {}),
+        continuation: {
+          retain: false,
+          from: {
+            runDir: first.result.runDir,
+            runId: first.result.runId,
+            state: "failed",
+            workOrder: "restore this work",
+            preference: "auto",
+          },
+        },
+      }),
+      script: function* ({ emit, spec, resume }) {
+        targetStore = spec.env!.CLAUDE_CONFIG_DIR!;
+        const project = join(targetStore, "projects", claudeProjectDirName(spec.cwd));
+        if (resume) appendFileSync(join(project, `${SID}.jsonl`), "B continued\n");
+        yield init(emit, resume ?? "fresh-after-packet");
+        yield emit({ type: "status", payload: { claude_result_success: true } });
+        yield emit({ type: "message", final: true, text: "finished" });
+        yield completed(emit);
+      },
+    });
+    expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+    expect(targetStore).not.toBe("");
+    expect(existsSync(targetStore)).toBe(false); // the run deleted B's whole store
+    expect(existsSync(source) && readFileSync(source, "utf8")).toContain(DECISION);
+    expect(spawnsOf(next)).toEqual([["b", null]]);
+    expect(next.receipts[0]).toMatchObject({ carrier: "packet" });
+    // Ask's throwaway HOME is already outside the stores the adapter may own.
+    expect(receiptsOf(next)[0]?.payload["move_note"]).toContain(
+      mode === "agent" ? "disposable envelope" : "must live under",
+    );
+  },
+);

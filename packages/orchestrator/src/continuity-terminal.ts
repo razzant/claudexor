@@ -20,17 +20,22 @@ import {
   type WorkState,
 } from "@claudexor/schema";
 import { runExecutionFacts } from "@claudexor/workspace";
+import type { ScopedHarnessHome } from "./delegatedHome.js";
 
 /** A stream receipt can refuse a mode before the task was sent. This is a
  * terminal request fact, not an unavailable account or a spent retry budget. */
 export function reasoningModeTerminal(
   spec: Pick<HarnessRunSpec, "reasoning_mode">,
   effort: EffortResolution | undefined,
+  moved = false,
 ): Error | null {
-  if (!spec.reasoning_mode || effort?.resolution !== "rejected") return null;
+  if ((!spec.reasoning_mode && !moved) || effort?.resolution !== "rejected") return null;
   return Object.assign(
     new EffortPreferenceRejectedError(
-      `The requested reasoning mode ${spec.reasoning_mode} could not be confirmed; no further try was started`,
+      spec.reasoning_mode
+        ? `The requested reasoning mode ${spec.reasoning_mode} could not be confirmed; no further try was started`
+        : (effort.reason ??
+            "Claude could not place the requested effort; no further try was started"),
     ),
     {
       category: "config_error",
@@ -56,10 +61,16 @@ export interface ContinuityTerminalFacts {
 export function continuityWorkspace(
   envelope: { worktree_path: string; repo_root: string; home_dir: string } | null,
   cwd: string,
+  home: Pick<ScopedHarnessHome, "homeDir" | "laneHomeFor"> | null,
 ): { workspace: RunResumable["workspace"]; disposableRoot?: string } {
-  return !envelope || envelope.worktree_path === envelope.repo_root
-    ? { workspace: { kind: "in_place", root: cwd } }
-    : { workspace: { kind: "none", root: null }, disposableRoot: dirname(envelope.home_dir) };
+  if (!envelope) return { workspace: { kind: "in_place", root: cwd } };
+  const disposableRoot = dirname(envelope.home_dir);
+  if (envelope.worktree_path !== envelope.repo_root)
+    return { workspace: { kind: "none", root: null }, disposableRoot };
+  return {
+    workspace: { kind: "in_place", root: cwd },
+    ...(home?.homeDir && !home.laneHomeFor ? { disposableRoot } : {}),
+  };
 }
 
 /**

@@ -117,6 +117,8 @@ export interface CliRunLoopOptions {
    * callers never set this. */
   reap?: (opts: ReapProcessTreeOptions) => Promise<ProcessTreeTerminationOutcome>;
   onLaunched?: () => void;
+  /** The child never launched, closed after a complete drain, or was confirmed reaped. */
+  onTerminationConfirmed?: () => void;
   /** Distinguish an observed exit from a mere end of the adapter stream. */
   reportObservedExit?: boolean;
 }
@@ -177,6 +179,7 @@ async function* runCliHarnessObserved(
   // termination, a stderr-only failure, or the loop's synthesized exit error.
   let harnessReportedError = false;
   let spawnFailed = false;
+  let launched = false;
   let launchAdvisory: string | null = null;
   const takeLaunchAdvisory = (): HarnessEvent | null => {
     if (!launchAdvisory) return null;
@@ -236,7 +239,15 @@ async function* runCliHarnessObserved(
       ...(opts.windowsConsole ? { windowsConsole: opts.windowsConsole } : {}),
       ...(opts.input !== undefined ? { input: opts.input } : {}),
       ...(opts.reap ? { reap: opts.reap } : {}),
-      ...(opts.onLaunched ? { onLaunched: opts.onLaunched } : {}),
+      ...(opts.onLaunched || opts.onTerminationConfirmed
+        ? {
+            onLaunched: () => {
+              launched = true;
+              opts.onLaunched?.();
+            },
+            onTerminationConfirmed: opts.onTerminationConfirmed,
+          }
+        : {}),
       onTerminationUnconfirmed: (info) => {
         terminationUnconfirmed = { survivors: info.survivors, unresolved: info.unresolved };
         sawError = true;
@@ -332,6 +343,7 @@ async function* runCliHarnessObserved(
   } catch (err) {
     sawError = true;
     spawnFailed = true;
+    if (!launched) opts.onTerminationConfirmed?.();
     yield {
       type: "error",
       session_id: spec.session_id,

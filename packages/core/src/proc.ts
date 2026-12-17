@@ -85,6 +85,8 @@ export interface SpawnOptions {
     survivors: number[];
     unresolved: Array<{ pgid: number; reason: string }>;
   }) => void;
+  /** Report a complete close or confirmed reap even if the stream reader returned early. */
+  onTerminationConfirmed?: () => void;
   /**
    * Injection seam for the whole-tree death proof (deterministic tests of the
    * termination_unconfirmed disclosure). Defaults to the real `reapProcessTree`.
@@ -199,7 +201,7 @@ export async function* spawnProcess(
       // console the child's console programs inherit; the tree kill is taskkill /T.
       ...backgroundSpawnShape(process.platform, opts.windowsConsole),
     },
-    { register: cmd },
+    { register: cmd, onLaunched: opts.onLaunched },
   );
   // Bounded post-exit output drain (#449 item 2): see `process-drain.ts`.
   // The reader is told to stop (never to discard) before the pipes are ended.
@@ -246,7 +248,6 @@ export async function* spawnProcess(
   }
 
   recordChildLaunch(performance.now() - launchStarted);
-  if (opts.onLaunched) child.once("spawn", opts.onLaunched);
 
   // Identity-proven-only direct-group belt (round-4 #1). A raw
   // `process.kill(-child.pid, signal)` — including the delayed SIGKILL fallback —
@@ -465,11 +466,8 @@ export async function* spawnProcess(
     else abortSignal.addEventListener("abort", onAbort, { once: true });
   }
 
-  // Memoized whole-tree death proof: `cancelReap` is assigned inside the
-  // requestCancel closure, so narrow it through an explicitly-typed read (CFA
-  // otherwise collapses it to null). Awaited exactly once — from the normal
-  // completion path (so the typed event can be yielded to an active consumer) or
-  // the early-break finally (consumer gone → the optional callback fallback).
+  // Read the closure-assigned reap once. A live reader gets the typed event;
+  // an early reader gets the optional callback below.
   let reapSettled = false;
   let reapOutcome: ProcessTreeTerminationOutcome | null = null;
   let disclosedUnconfirmed = false;
@@ -527,10 +525,16 @@ export async function* spawnProcess(
       requestCancel();
     }
     if (finished && killTimer) clearTimeout(killTimer);
-    // Early-break path: the consumer is no longer iterating, so the typed
-    // termination_unconfirmed event above could not be delivered — fall back to
-    // the optional disclosure callback (only when it was not already yielded).
     const outcome = await settleReap();
+    if (
+      outcome?.state === "confirmed" ||
+      (!cancelReap &&
+        childClosed &&
+        !drain.truncated &&
+        !releasedRead &&
+        (child.exitCode !== null || child.signalCode !== null))
+    )
+      opts.onTerminationConfirmed?.();
     if (
       !disclosedUnconfirmed &&
       outcome?.state === "unconfirmed" &&

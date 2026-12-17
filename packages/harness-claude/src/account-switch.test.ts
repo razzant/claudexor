@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { runCliHarness, type CliRunLoopOptions } from "@claudexor/core";
 import {
   GlobalConfig,
   HarnessRunSpec,
@@ -213,6 +214,140 @@ describe("Claude Code account-switch consent", () => {
       GlobalConfig.safeParse({ harnesses: { codex: { allow_account_switch: true } } }).success,
     ).toBe(false);
   });
+
+  const movedSpec = () =>
+    HarnessRunSpec.parse({
+      session_id: "moved-try",
+      intent: "implement",
+      prompt: "do it",
+      cwd: process.env.CLAUDEXOR_CONFIG_DIR!,
+      access: "workspace_write",
+      auth_preference: "subscription",
+      resume_session_id: "moved-session",
+      env: { CLAUDE_CONFIG_DIR: join(process.env.CLAUDEXOR_CONFIG_DIR!, "profiles", "claude-b") },
+    });
+
+  /** The real run loop; `spawn` stands in for a process and its termination proof. */
+  async function movedRun(run: Partial<CliRunLoopOptions>, stopAt?: HarnessEvent["type"]) {
+    const custody: string[] = [];
+    const adapter = createClaudeAdapter({
+      probeEffortLevels: async () => ({ levels: [], live: true }),
+      probeAuthStatus: async () => ({
+        authed: true,
+        loggedIn: true,
+        authMethod: "oauth",
+        probeError: null,
+      }),
+      probeAccountSwitch: async () => "passed",
+      runCliHarness: (opts) => runCliHarness({ ...opts, program: undefined, ...run }),
+    });
+    const events: HarnessEvent[] = [];
+    for await (const event of adapter.runWithContext!(movedSpec(), {
+      mayConsentToAccountSwitch: () => true,
+      beforeMovedResume: () => custody.push("launched"),
+      movedResumeWriterGone: () => custody.push("writer gone"),
+      movedResumeConsentPassed: () => custody.push("consent"),
+    })) {
+      events.push(event);
+      if (event.type === stopAt) break;
+    }
+    return { custody, events };
+  }
+
+  const initFrame = JSON.stringify({
+    type: "system",
+    subtype: "init",
+    session_id: "moved-session",
+  });
+
+  it("tells custody that no process holds the session when Claude could not be started", async () => {
+    const { custody, events } = await movedRun({
+      bin: join(process.env.CLAUDEXOR_CONFIG_DIR!, "no-such-claude"),
+    });
+    expect(events.at(-1)?.payload).toMatchObject({ spawn_failed: true });
+    expect(custody).toEqual(["launched", "writer gone"]);
+    expect(events.some((e) => e.payload?.["account_switch_consent"] === "passed")).toBe(false);
+  });
+
+  it("records consent at actual launch and never treats a later stream throw as no spawn", async () => {
+    const { custody, events } = await movedRun({
+      spawn: async function* (_bin, _args, opts) {
+        opts?.onLaunched?.();
+        throw new Error("fixture: output reader failed after OS launch");
+      },
+    });
+    expect(events.at(-1)?.payload).toMatchObject({ spawn_failed: true });
+    expect(custody).toEqual(["launched", "consent"]);
+    expect(events.filter((e) => e.payload?.["account_switch_consent"] === "passed")).toHaveLength(
+      1,
+    );
+  });
+
+  it.each([
+    ["confirmed", ["launched", "consent", "writer gone"]],
+    ["unconfirmed", ["launched", "consent"]],
+  ])(
+    "after an early end of the stream, %s termination reaches custody",
+    async (proof, expected) => {
+      const { custody } = await movedRun(
+        {
+          spawn: async function* (_bin, _args, opts) {
+            opts?.onLaunched?.();
+            try {
+              yield { type: "stdout", line: initFrame };
+              yield { type: "stdout", line: initFrame };
+            } finally {
+              if (proof === "confirmed") opts?.onTerminationConfirmed?.();
+              else opts?.onTerminationUnconfirmed?.({ rootPid: 1, survivors: [1], unresolved: [] });
+            }
+          },
+        },
+        "started",
+      );
+      expect(custody).toEqual(expected);
+    },
+  );
+
+  it.each(["first", "second"])(
+    "launches without consent when the policy is unreadable at the %s check, never after the launch mark",
+    async (failing) => {
+      const order: string[] = [];
+      const invocation = await prepareMovedInvocation(
+        movedSpec(),
+        {
+          mayConsentToAccountSwitch: vi
+            .fn(() => {
+              order.push("policy");
+              return true;
+            })
+            .mockImplementationOnce(() => {
+              order.push("policy");
+              if (failing === "first") throw new Error("fixture: unreadable config");
+              return true;
+            })
+            .mockImplementationOnce(() => {
+              order.push("policy");
+              throw new Error("fixture: unreadable config");
+            }),
+          beforeMovedResume: () => order.push("launched"),
+        },
+        true,
+        async () => "passed",
+        "prompt-id",
+      );
+      const launch = invocation.launch(["-p"], process.env.CLAUDEXOR_CONFIG_DIR!);
+      expect(() => launch.beforeSpawn?.()).not.toThrow();
+      expect(launch.args).toEqual(["-p"]);
+      expect(order).toEqual(
+        failing === "first" ? ["policy", "launched"] : ["policy", "policy", "launched"],
+      );
+      const events: HarnessEvent[] = [];
+      for await (const event of invocation.disclose((async function* () {})())) events.push(event);
+      expect(events).toMatchObject([
+        { payload: { code: "claude_move_proof_unavailable", account_switch_consent: "omitted" } },
+      ]);
+    },
+  );
 
   it("reports an unavailable later grant and leaves the ordinary dispatch intact", async () => {
     const spec = HarnessRunSpec.parse({
