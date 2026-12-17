@@ -241,6 +241,8 @@ export interface HarnessAdapter {
 
   /** Run a task, streaming normalized events. */
   run(spec: HarnessRunSpec): AsyncIterable<HarnessEvent>;
+  /** Opt-in invocation-only context for an adapter that owns a reversible move. */
+  runWithContext?(spec: HarnessRunSpec, context: HarnessRunContext): AsyncIterable<HarnessEvent>;
 
   /** Optional dedicated review path (defaults to run with intent=review). */
   review?(spec: HarnessRunSpec): AsyncIterable<HarnessEvent>;
@@ -442,9 +444,40 @@ export interface LocatedNativeSession {
 
 export type ContinuityLocateResult = LocatedNativeSession | { found: false };
 
+/** Invocation-only facts supplied by the engine, never deserialized from a run spec. */
+export interface HarnessRunContext {
+  /** Check this invocation and both current registry rows for vendor move consent. */
+  mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
+  beforeMovedResume?: (env: EnvMap) => void;
+}
+
 export type ContinuityMoveResult =
-  | { ok: true; resumeRef: { nativeSessionId: string }; retire?: () => void | Promise<void> }
+  | {
+      ok: true;
+      resumeRef: { nativeSessionId: string };
+      /** Legacy adapters retire as soon as the new capsule is published. */
+      retire?: () => void | Promise<void>;
+      /** An adapter that set the source aside and can settle the move after the target try. */
+      custody?: ReversibleSessionMove;
+    }
   | { ok: false; reason: string };
+
+export interface ReversibleSessionMove {
+  target: LocatedNativeSession;
+  /** Truthful even on abrupt Stop, before settlement is available. */
+  recoveryPaths: { sourceBackup: string; target: string };
+  beforeLaunch?(env: EnvMap): void;
+  accepted?(): void;
+  retain?(): void;
+  /** Verify the exact staged byte prefix AND growth at the destination. */
+  targetContinued(): boolean;
+  /** Only after verified acceptance. The note names all kept source material. */
+  retire(): string | null | Promise<string | null>;
+  /** Only after the target process stopped. Never overwrite or remove changed data. */
+  reverse():
+    | { restored: boolean; targetUsable: boolean; cleanTarget?: boolean; note: string }
+    | Promise<{ restored: boolean; targetUsable: boolean; cleanTarget?: boolean; note: string }>;
+}
 
 /**
  * Optional per-adapter continuity capability (session carriers across
@@ -455,12 +488,15 @@ export type ContinuityMoveResult =
  * `<target locator>/projects/<enc(targetCwd)>/<sid>.jsonl` + `<sid>/`; codex:
  * the same relative `sessions/` path under the target `CODEX_HOME`, every
  * part), so resume by id works and `HarnessRunSpec` needs no path field.
- * Order: copy → verify destination → the engine publishes the new holder in
- * the capsule → invokes the returned `retire` step. Failed moves remove their
- * destination copies and preserve the source. A failed destination never destroys the
- * only history. Never credentials: no `auth.json`, no claude credential files.
+ * The engine records the target as holder after the move. A reversible adapter
+ * has already set the source aside and returns custody for settling that backup
+ * after the target try; older adapters retire immediately. Never credentials:
+ * no `auth.json`, no Claude credential files.
  */
 export interface HarnessContinuityCapability {
+  /** Reconcile this exact id before an already-bound thread chooses its carrier.
+   * Returns a diagnostic when native resume must give way to the thread packet. */
+  resumeBlocked?(nativeSessionId: string): Promise<string | null>;
   locate(
     ref: { nativeSessionId: string; cwd: string },
     env: EnvMap,
@@ -470,6 +506,7 @@ export interface HarnessContinuityCapability {
     fromEnv: EnvMap,
     toEnv: EnvMap,
     targetCwd: string,
+    runId?: string,
   ): Promise<ContinuityMoveResult>;
   /** Adapter-internal typing of its vendor's own rejection of carried state
    * (claude: an API 400 on a thinking signature; codex: `invalid_encrypted_content`).

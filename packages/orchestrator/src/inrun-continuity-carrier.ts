@@ -21,7 +21,10 @@ import {
   type RunResumable,
   type SessionCapsule,
 } from "@claudexor/schema";
+import { redactSecrets } from "@claudexor/util";
 import { decideCarrier, prepareCarrier, type CarrierFacts } from "./carrier-planner.js";
+import { PendingMove, prepareMovedSpec } from "./moved-session.js";
+import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { readlessWorkOrder } from "./continuation-evidence.js";
 import {
   diffStatFromPatch,
@@ -63,10 +66,15 @@ export interface ContinuedTry {
   summarized: boolean;
   /** Set only when a native_moved carrier invoked the source's retirement. */
   sourceRetirement?: RunContinuityReceipt["sourceRetirement"];
+  /** A native_moved try whose target has not accepted the session yet. */
+  pendingMove?: PendingMove;
+  /** Why a native move was abandoned (the ladder went on to its next rung). */
+  moveNote?: string;
 }
 
-/** Retire a moved session's source only after its new holder was published:
- * removal that fails, possibly part-way, is not a confirmed retirement. */
+/** Retire a moved session's source only after the target accepted the session
+ * and its new holder was published: removal that fails, possibly part-way, is
+ * not a confirmed retirement. */
 export async function retireMovedSource(
   retire: (() => void | Promise<void>) | undefined,
 ): Promise<Pick<ContinuedTry, "sourceRetirement">> {
@@ -109,6 +117,9 @@ export interface ContinuedTryContext {
   retainedOutput: () => string;
   /** History quality of the capsule's session (a packet-born session stays partial). */
   sessionMemory: RunContinuityReceipt["memory"];
+  /** The source profile's own limit when the hop was planned; restored if the
+   * target does not accept the session. */
+  sourceLimit?: LimitEvidenceState | null;
 }
 
 export interface ComposedContinuedTry {
@@ -169,6 +180,7 @@ export async function composeContinuedTry(
       predecessors: deps.seed?.evidenceSources,
     },
     targetCwd: base.cwd,
+    runId: deps.runId,
     retainedOutput: ctx.retainedOutput,
     // The whole projection the packet's bounded section cuts, beside its index.
     retainedOutputFile: join(
@@ -179,72 +191,95 @@ export async function composeContinuedTry(
     diffStat: facts.currentDiff ? diffStatFromPatch(facts.currentDiff) : null,
     completed,
   });
-  if (prepared.carrier === "fresh") {
-    return {
-      verdict: { kind: "continue", spec: base, delayMs },
-      continued: null,
-      capsule: null,
+  const move =
+    "move" in prepared && prepared.move
+      ? new PendingMove(
+          prepared.move.source,
+          prepared.capsule,
+          prepared.move.custody,
+          ctx.sourceLimit ?? null,
+        )
+      : undefined;
+  return prepareMovedSpec(deps, move, async () => {
+    if (prepared.carrier === "fresh") {
+      if (prepared.moveNote)
+        emitMoveCustodyStatus(
+          deps.emit,
+          deps.adapter.id,
+          prepared.moveNote,
+          {
+            native_session_move: "refused",
+          },
+          deps.attemptId,
+        );
+      return {
+        verdict: { kind: "continue", spec: base, delayMs },
+        continued: null,
+        capsule: null,
+      };
+    }
+    const notice = continuationNotice({
+      cause,
+      completed,
+      uncertainInput: ctx.uncertainInput,
+      callerText: null,
+    });
+    // A null hint must not re-resolve to another default on any continued try:
+    // native and packet carriers pin the attested model, but only an id the route itself
+    // lists — an observed display label is never sent as a model id.
+    const attested = facts.telemetry.observedModel;
+    const pinned =
+      base.model_hint == null && attested
+        ? !!deps.route && (await routeListsModel(deps.route, base, attested))
+        : false;
+    const modelHint = base.model_hint ?? (pinned ? attested : null);
+    const continued: ContinuedTry = {
+      carrier: prepared.carrier,
+      summarized: prepared.carrier === "packet" && prepared.packet.summarized,
+      cause,
+      fromProfileId: move ? move.source.holderProfileId : from,
+      toProfileId: to,
+      memory: prepared.carrier === "packet" ? "partial" : ctx.sessionMemory,
+      inputDelivery: ctx.uncertainInput === null ? "confirmed" : "uncertain",
+      ...(move ? { pendingMove: move } : {}),
+      ...("moveNote" in prepared && prepared.moveNote ? { moveNote: prepared.moveNote } : {}),
     };
-  }
-  const notice = continuationNotice({
-    cause,
-    completed,
-    uncertainInput: ctx.uncertainInput,
-    callerText: null,
-  });
-  // A null hint must not re-resolve to another default on any continued try:
-  // native and packet carriers pin the attested model, but only an id the route itself
-  // lists — an observed display label is never sent as a model id.
-  const attested = facts.telemetry.observedModel;
-  const pinned =
-    base.model_hint == null && attested
-      ? !!deps.route && (await routeListsModel(deps.route, base, attested))
-      : false;
-  const modelHint = base.model_hint ?? (pinned ? attested : null);
-  const continued: ContinuedTry = {
-    carrier: prepared.carrier,
-    summarized: prepared.carrier === "packet" && prepared.packet.summarized,
-    cause,
-    fromProfileId: from,
-    toProfileId: to,
-    memory: prepared.carrier === "packet" ? "partial" : ctx.sessionMemory,
-    inputDelivery: ctx.uncertainInput === null ? "confirmed" : "uncertain",
-  };
-  if (prepared.carrier === "packet") {
-    const dir = join(deps.attemptDir, "continuation");
-    mkdirSync(dir, { recursive: true });
-    const evidencePath = join(dir, `evidence-index-try${ctx.tryIndex + 1}.md`);
-    writeFileSync(evidencePath, prepared.packet.markdown);
+    if (prepared.carrier === "packet") {
+      const dir = join(deps.attemptDir, "continuation");
+      mkdirSync(dir, { recursive: true });
+      const evidencePath = join(dir, `evidence-index-try${ctx.tryIndex + 1}.md`);
+      writeFileSync(evidencePath, prepared.packet.markdown);
+      const spec = HarnessRunSpecSchema.parse({
+        ...base,
+        model_hint: modelHint,
+        resume_session_id: null,
+        prompt: packetContinuationPrompt({
+          originalPrompt: deps.firstPrompt,
+          notice,
+          evidencePath,
+          evidenceMarkdown: prepared.packet.markdown,
+          completed,
+          workOrder: wholeWorkOrder,
+        }),
+      });
+      return { verdict: { kind: "continue", spec, delayMs }, continued, capsule: null };
+    }
     const spec = HarnessRunSpecSchema.parse({
       ...base,
       model_hint: modelHint,
-      resume_session_id: null,
-      prompt: packetContinuationPrompt({
-        originalPrompt: deps.firstPrompt,
-        notice,
-        evidencePath,
-        evidenceMarkdown: prepared.packet.markdown,
-        completed,
-        workOrder: wholeWorkOrder,
-      }),
+      resume_session_id: prepared.resumeRef.nativeSessionId,
+      prompt: notice,
     });
-    return { verdict: { kind: "continue", spec, delayMs }, continued, capsule: null };
-  }
-  writeSessionCapsule(deps.attemptDir, prepared.capsule);
-  // The capsule names the new holder; a source that cannot be retired (a held
-  // file handle, a read-only store) leaves a stale copy, never a failed attempt.
-  Object.assign(continued, await retireMovedSource(prepared.retire));
-  const spec = HarnessRunSpecSchema.parse({
-    ...base,
-    model_hint: modelHint,
-    resume_session_id: prepared.resumeRef.nativeSessionId,
-    prompt: notice,
+    if (!move) {
+      writeSessionCapsule(deps.attemptDir, prepared.capsule);
+      Object.assign(continued, await retireMovedSource(prepared.retire));
+    }
+    return {
+      verdict: { kind: "continue", spec, delayMs },
+      continued,
+      capsule: prepared.capsule,
+    };
   });
-  return {
-    verdict: { kind: "continue", spec, delayMs },
-    continued,
-    capsule: prepared.capsule,
-  };
 }
 
 /** The predecessor's input that may not be in the vendor history: the last
@@ -374,7 +409,10 @@ export function continuityReceipt(input: {
           ? requested !== (input.observedCatalogId ?? observed)
           : null,
     identityCheck: continued.carrier === "packet" ? "not_applicable" : input.identity,
-    inputDelivery: continued.inputDelivery,
+    inputDelivery:
+      continued.pendingMove && continued.pendingMove.outcome !== "accepted"
+        ? "uncertain"
+        : continued.inputDelivery,
     ...(continued.sourceRetirement ? { sourceRetirement: continued.sourceRetirement } : {}),
   });
 }
@@ -387,12 +425,13 @@ export function resumableBlock(input: {
   nativeRejected: boolean;
   acted: boolean;
   limit: LimitEvidenceState | null;
+  holderLimit?: LimitEvidenceState | null;
   terminalCode: string | null;
   workspace: RunResumable["workspace"];
 }): RunResumable {
   const { deps } = input;
   const limitCause = ["vendor_limit", "pinned_limit", "pool_exhausted"].includes(input.cause);
-  const limit = limitCause ? input.limit : null;
+  const limit = input.holderLimit ?? (limitCause ? input.limit : null);
   const session = input.capsule && !input.nativeRejected ? input.capsule : null;
   const carriers: RunResumable["carriers"] = [];
   if (session) {
@@ -493,5 +532,55 @@ export async function rotateAttemptProfile(input: {
     newSessionId: deps.newSessionId,
     defaultRouteWasVendorNative: deps.defaultRouteWasVendorNative,
     pinned: deps.pinned,
+  });
+}
+
+/** Keep the strict nested receipt wire-compatible; engine move disclosures
+ * ride the existing open event payload, as do other run diagnostics. */
+export function emitContinuedReceipt(
+  deps: InRunContinuityDeps,
+  continued: ContinuedTry,
+  nativeTry: Pick<import("./inrun-native-try.js").NativeTry, "identity" | "inputTokens" | "models">,
+  attempt: { tryIndex: number; sessionId: string; nativeRejected: boolean },
+): void {
+  const move = continued.pendingMove;
+  const note = move?.note ?? continued.moveNote;
+  deps.emit("run.continuity", {
+    harness_id: deps.adapter.id,
+    attempt_id: deps.attemptId,
+    // The settled try's own process session joins this receipt to its start.
+    session_id: attempt.sessionId,
+    ...(move
+      ? {
+          move_outcome: move.outcome,
+          ...(move.note || move.outcome !== "accepted"
+            ? {
+                move_paths: {
+                  sourceBackup: redactSecrets(move.paths.sourceBackup),
+                  target: redactSecrets(move.paths.target),
+                },
+              }
+            : {}),
+          ...(move.consentPassed ? { account_switch_consent: "passed" } : {}),
+        }
+      : {}),
+    ...(note
+      ? {
+          move_note: redactSecrets(note),
+          ...(!move ? { move_outcome: "refused" } : {}),
+        }
+      : {}),
+    receipt: continuityReceipt({
+      deps: deps,
+      continued,
+      tryIndex: attempt.tryIndex,
+      requestedModel: nativeTry.models.compared,
+      observedModel: nativeTry.models.observed,
+      observedCatalogId: nativeTry.models.observedCatalogId,
+      composed: nativeTry.models.composed,
+      nativeRejected: attempt.nativeRejected,
+      identity: nativeTry.identity,
+      reingestedTokens: nativeTry.inputTokens,
+    }),
   });
 }

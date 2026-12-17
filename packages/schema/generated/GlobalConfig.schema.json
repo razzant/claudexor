@@ -531,6 +531,9 @@
                 "$ref": "#/definitions/GlobalConfig/properties/routing/properties/auth_preference",
                 "default": "auto",
                 "description": "Preferred auth route: subscription (native/OAuth session), api_key (a stored API key), or auto (engine picks subscription-first with policy fallback). A preference, not a secret."
+              },
+              "allow_account_switch": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false,

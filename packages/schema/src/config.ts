@@ -448,6 +448,16 @@ export const GlobalConfig = z
             ),
             /** Per-harness auth route preference; overrides routing.auth_preference. */
             auth_preference: AuthPreference.default("auto"),
+            /** Claude Code only. Claude Code 2.1.341+ stops a resumed session
+             * that another account or an API key started. When on (default),
+             * Claudexor passes the vendor's `--allow-account-switch` flag on the
+             * resumes it performs itself between two subscription profiles of
+             * one pool (never onto an API-key profile, never on a same-account
+             * resume), and records it in the run's continuity receipt. Turn it
+             * off when one pool mixes personal and work accounts of different
+             * organizations: with it on, the whole conversation history,
+             * including files the agent read, continues under the other account. */
+            allow_account_switch: z.boolean().optional(),
           })
           .strict()
           .describe("Per-harness settings."),

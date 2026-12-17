@@ -19,7 +19,12 @@
  * the adapter's `continuity`. `fresh` never follows `acted`: a partially
  * acted attempt never replays its original prompt (INV-046 as amended).
  */
-import type { ContinuityMoveResult, EnvMap, HarnessAdapter } from "@claudexor/core";
+import type {
+  ContinuityMoveResult,
+  EnvMap,
+  HarnessAdapter,
+  ReversibleSessionMove,
+} from "@claudexor/core";
 import type { ContinuityCarrier, ResumableCause, SessionCapsule } from "@claudexor/schema";
 import {
   buildEvidenceIndex,
@@ -79,6 +84,7 @@ export interface CarrierIo {
   /** Sources of the evidence index (the run dir, the work order, admitted steering). */
   evidence: EvidenceIndexSources;
   targetCwd: string;
+  runId?: string;
   /** In-memory facts the loop already holds (the collector reads the rest from the run dir);
    * a reader is called only when the ladder reaches the packet rung. */
   retainedOutput?: string | (() => string);
@@ -96,9 +102,11 @@ export type CarrierPrepared =
       capsule: SessionCapsule;
       /** Invoke only AFTER persisting the capsule naming the new holder. */
       retire?: () => void | Promise<void>;
+      move?: { source: SessionCapsule; custody: ReversibleSessionMove };
     }
-  | { carrier: "packet"; packet: EvidenceIndex }
-  | { carrier: "fresh" };
+  /** `moveNote`: why the native move was abandoned, when the ladder went on. */
+  | { carrier: "packet"; packet: EvidenceIndex; moveNote?: string }
+  | { carrier: "fresh"; moveNote?: string };
 
 /** Pure: the ordered ladder of carriers for these facts. */
 export function decideCarrier(facts: CarrierFacts): CarrierDecision {
@@ -131,10 +139,14 @@ export async function prepareCarrier(
 ): Promise<CarrierPrepared> {
   const { facts } = io;
   const continuity = facts.adapter.continuity;
+  let moveNote: string | undefined;
   for (const rung of decision.ladder) {
     if (rung === "native" && facts.capsule) {
       const located = await locateSafe(continuity, facts.capsule, facts.sourceProfile.env);
-      if (located === "miss") continue;
+      if (typeof located === "object" && "miss" in located) {
+        moveNote = located.miss;
+        continue;
+      }
       const capsule = located === "unverified" ? facts.capsule : located;
       return {
         carrier: "native",
@@ -147,38 +159,65 @@ export async function prepareCarrier(
     }
     if (rung === "native_moved" && facts.capsule && continuity) {
       const source = await locateSafe(continuity, facts.capsule, facts.sourceProfile.env);
-      if (source === "miss" || source === "unverified") continue;
-      const moved = await moveSafe(continuity, source, facts, io.targetCwd);
-      if (!moved) continue;
-      // The holder is the file the TARGET resume looks at: re-locate there so
-      // the capsule names the new holder. The caller must publish it before
-      // invoking the returned retirement step (copy → verify → publish → retire).
-      const target = await locateSafe(
-        continuity,
-        { ...source, holderProfileId: facts.targetProfile.profileId, cwd: io.targetCwd },
-        facts.targetProfile.env,
-      );
-      const capsule: SessionCapsule =
-        target === "miss" || target === "unverified"
-          ? { ...source, holderProfileId: facts.targetProfile.profileId, cwd: io.targetCwd }
-          : target;
+      if (source === "unverified") continue;
+      if ("miss" in source) {
+        moveNote = source.miss;
+        continue;
+      }
+      const moved = await moveSafe(continuity, source, facts, io.targetCwd, io.runId);
+      if (!moved) {
+        moveNote = "move_failed";
+        continue;
+      }
+      if (!moved.ok) {
+        moveNote = moved.reason;
+        continue;
+      }
+      const holder = {
+        ...source,
+        holderProfileId: facts.targetProfile.profileId,
+        cwd: io.targetCwd,
+      };
+      // The reversible adapter already verified the exact pathname it installed.
+      // Legacy adapters keep their previous locate/retire behavior.
+      const located = moved.custody
+        ? {
+            ...holder,
+            file: moved.custody.target.file,
+            mtimeMs: moved.custody.target.mtimeMs,
+            sidecars: moved.custody.target.sidecars,
+          }
+        : await locateSafe(continuity, holder, facts.targetProfile.env);
+      const target = typeof located === "string" || "miss" in located ? holder : located;
       return {
         carrier: "native_moved",
         retire: moved.retire,
+        ...(moved.custody ? { move: { source, custody: moved.custody } } : {}),
         resumeRef: {
           nativeSessionId: moved.resumeRef.nativeSessionId,
-          ...(capsule.file ? { path: capsule.file } : {}),
+          ...(target.file ? { path: target.file } : {}),
         },
-        capsule,
+        capsule: target,
       };
     }
-    if (rung === "packet") return preparePacket(io);
-    if (rung === "fresh") return { carrier: "fresh" };
+    if (rung === "packet") return withMoveNote(preparePacket(io), moveNote);
+    if (rung === "fresh") return withMoveNote({ carrier: "fresh" }, moveNote);
   }
-  return facts.acted ? preparePacket(io) : { carrier: "fresh" };
+  return withMoveNote(facts.acted ? preparePacket(io) : { carrier: "fresh" }, moveNote);
 }
 
-function preparePacket(io: CarrierIo): CarrierPrepared {
+/** The ladder's last rung carries why the native move before it was abandoned. */
+function withMoveNote<
+  T extends { carrier: "packet"; packet: EvidenceIndex } | { carrier: "fresh" },
+>(prepared: T, moveNote: string | undefined): T {
+  return moveNote ? { ...prepared, moveNote } : prepared;
+}
+
+function preparePacket(io: CarrierIo): {
+  carrier: "packet";
+  packet: EvidenceIndex;
+  moveNote?: string;
+} {
   const input = collectEvidenceIndexInput(io.evidence, {
     cause: io.facts.cause,
     retainedOutput:
@@ -198,26 +237,28 @@ async function locateSafe(
   continuity: HarnessAdapter["continuity"],
   capsule: SessionCapsule,
   env: EnvMap,
-): Promise<SessionCapsule | "miss" | "unverified"> {
+): Promise<SessionCapsule | { miss: string } | "unverified"> {
   if (!continuity) return "unverified";
   try {
     const found = await continuity.locate(
       { nativeSessionId: capsule.nativeSessionId, cwd: capsule.cwd },
       env,
     );
-    if (!found.found) return "miss";
+    if (!found.found) return { miss: "native session not found in its holder store" };
     return { ...capsule, file: found.file, mtimeMs: found.mtimeMs, sidecars: found.sidecars };
-  } catch {
-    return "miss";
+  } catch (e) {
+    return { miss: e instanceof Error ? e.message : String(e) };
   }
 }
 
+/** The adapter's move result, or null when the adapter threw. */
 async function moveSafe(
   continuity: NonNullable<HarnessAdapter["continuity"]>,
   source: SessionCapsule,
   facts: CarrierFacts,
   targetCwd: string,
-): Promise<Extract<ContinuityMoveResult, { ok: true }> | null> {
+  runId?: string,
+): Promise<ContinuityMoveResult | null> {
   if (!source.file) return null;
   try {
     const moved = await continuity.move(
@@ -225,8 +266,9 @@ async function moveSafe(
       facts.sourceProfile.env,
       facts.targetProfile.env,
       targetCwd,
+      runId,
     );
-    return moved.ok ? moved : null;
+    return moved;
   } catch {
     return null;
   }

@@ -3320,7 +3320,13 @@ the Q00 MIT notice is retained in `packages/harness-acp/NOTICE`.
 **Claude Code** — wire: `claude -p … --output-format stream-json --verbose`
 (one-shot prompt uses `--input-format text` and stdin; interactive runs keep
 `stream-json` stdin with their `initialize` handshake). System additions use
-`--append-system-prompt-file`, preserving their role without argv payloads.
+`--append-system-prompt-file`, preserving their role without argv payloads. For an engine-selected continuation
+between different enabled subscription profiles, `--allow-account-switch`
+is used only if the CLI advertises it. Set `harnesses.claude.allow_account_switch`
+to `false` in `config.yaml` to omit it (absent = on). This does not disable
+staging, moves or startup hooks. The user's `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`
+is inherited unchanged. The typed launch status and the surrounding
+`run.continuity` event record consent after launch, never as answer text.
 Events: `system/init` → `started` (carries `native_session_id` for
 `--resume`); `system/api_retry` → typed `status` (kind `api_retry`, typed
 `rate_limit`/`transient` enrichment); `assistant` content blocks → `message` /

@@ -9435,17 +9435,19 @@ A DONE tool without output is diagnostic, not successful read evidence. After pr
 unpinned `rotate` route hops to the next eligible account and the next try
 carries the work — `native_moved` when the adapter's `continuity` located the
 session and moved it into the target store (claude: `<sid>.jsonl` + `<sid>/`
-sidecars; codex: every rollout part, copied without following a link; a linked
-part is still located and its move fails with a reason; two spellings of one
-home are the same store and the move copies nothing). The capsule's holder is the source, even
-if another account's packet try failed before starting. A move copies and
-verifies all parts, then the engine writes the target capsule and invokes the
-adapter's retirement callback; a failed move removes its destination copies.
-The try's receipt records `sourceRetirement: retired` when that callback
-completed and `not_confirmed` when it failed, possibly part-way; the field is
-absent when no move retired a source. It reaches Control API and MCP
-continuation facts verbatim; a long-lived strict reader of an older version
-drops such receipts (MCP: the whole `continuity` list) until it is updated.
+sidecars; codex: every rollout part, copied without following a link). Claude alone stages verified bytes under
+private names, sets aside the source, then installs the destination without
+replacing an existing file. The capsule names the destination at the move;
+its thread checkpoint advances only after an ordered matching init, positive
+progress or successful result, and verified prefix growth. An unaccepted move
+restores the source when safe, quarantines unique target bytes, and preserves
+the source's quota evidence. The private move record is exclusive per session;
+recovery before a later native carrier never mutates a live or unproven run.
+Unresolved custody uses a packet, including when a later thread turn already
+has a native binding: it checks before building the turn's input. The original strict continuity
+receipt is unchanged; custody, diagnostic paths and sent consent appear in
+the containing `run.continuity` event, while `sourceRetirement` retains its
+existing vocabulary. Codex keeps eager source retirement after capsule write.
 When moving is unavailable, the carrier is `packet` (a fresh session whose
 prompt is the original prompt plus the bounded evidence index; owner answer
 1B) — never a fresh replay; an untyped error (`transport`: errored, not

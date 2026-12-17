@@ -281,8 +281,18 @@ export class SqlProjectRouter {
     nativeId: string,
     observed?: string | null,
     profileId: string | null = null,
+    movedFrom?: string | null,
+    checkpointTurnId?: string | null,
   ): void {
-    this.requireThread(id).recordSession(id, harnessId, nativeId, observed, profileId);
+    this.requireThread(id).recordSession(
+      id,
+      harnessId,
+      nativeId,
+      observed,
+      profileId,
+      movedFrom,
+      checkpointTurnId,
+    );
   }
   recordLaneCheckpoint(
     id: string,

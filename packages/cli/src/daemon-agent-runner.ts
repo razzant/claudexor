@@ -239,7 +239,7 @@ export function createDaemonAgentRunner(deps: {
         projectGitInitialization,
         ...threadRunResumeInputs(threads, threadId, requestedProfileId),
         onSessionObserved: threadId
-          ? (harnessId, nativeSessionId, observedModel, profileId) => {
+          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom) => {
               // The EVENT's profile is the cache truth (INV-135): the
               // effective account can differ from the requested one.
               threads.recordSession(
@@ -248,11 +248,9 @@ export function createDaemonAgentRunner(deps: {
                 nativeSessionId,
                 observedModel,
                 profileId ?? null,
+                movedFrom,
+                turnId,
               );
-              // The lane (thread, harness, effective profile) has SEEN
-              // this turn (INV-137); same key as the session record.
-              if (turnId)
-                threads.recordLaneCheckpoint(threadId, harnessId, profileId ?? null, turnId);
             }
           : undefined,
         // Continuity facts (INV-137): cheap thread-store data; the engine

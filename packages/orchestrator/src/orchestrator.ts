@@ -61,8 +61,7 @@ import {
 import {
   effectiveAuthPreference,
   laneSendAuthPreference,
-  observeNativeSessionEvent,
-  resumeSessionForProfile,
+  resumeReadySessionForProfile,
 } from "./credential-profiles.js";
 import {
   AdmissionProfileProbes,
@@ -73,6 +72,7 @@ import {
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import type { InRunContinuity } from "./inrun-continuity.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
+import { continuityThreadServices } from "./inrun-continuity-thread.js";
 import {
   continuityWorkspace,
   carryingAttempts,
@@ -645,6 +645,7 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
     nativeSessionId: string,
     observedModel?: string | null,
     profileId?: string | null,
+    movedFrom?: string | null,
   ) => void;
   /**
    * Continuity facts for this thread turn (INV-137), supplied by the daemon
@@ -1075,13 +1076,6 @@ export class Orchestrator {
     return input.create === true ? "create_from_scratch" : "implement";
   }
 
-  /**
-   * Session fields for a route's run spec: auth route preference + native
-   * resume id. Preference precedence: explicit per-run > per-harness
-   * config > global routing config > auto.
-   */
-  /** The tree the harness reads/operates in: the thread worktree for an isolated
-   * thread, else the project. Config/artifacts/contract stay anchored to repoRoot. */
   /** Per-candidate reservation floor from user config. */
   private estimateUsdFloor(repoRoot: string): number {
     return this.config(repoRoot)?.global.budget.estimate_usd_floor ?? 0.05;
@@ -1130,7 +1124,12 @@ export class Orchestrator {
         cfg,
         harnessId,
       ),
-      resume_session_id: resumeSessionForProfile(input.resumeSessions?.[harnessId], profile),
+      resume_session_id: await resumeReadySessionForProfile(
+        input.resumeSessions?.[harnessId],
+        profile,
+        this.deps.registry.get(harnessId),
+        log,
+      ),
       credential_profile: profile,
     };
   }
@@ -2374,6 +2373,7 @@ export class Orchestrator {
         workOrder: prompt,
         firstPrompt: spec.prompt,
         poolEvidence,
+        publish: inPlaceEnvelope,
         later: continuationPointer ? "checkpoint" : undefined, // repair/synthesis never re-plan
         explicitModel: modelHint !== undefined,
       }),
@@ -2414,6 +2414,7 @@ export class Orchestrator {
               fallbackFrom: knobs.fallbackFrom,
               onHandoff: modelHandoff(telemetry),
               telemetry,
+              context: continuity.dispatchContext(),
             }),
             {
               timeoutMs: inactivityMs,
@@ -2448,6 +2449,7 @@ export class Orchestrator {
             );
             if (display && !signal?.aborted) safeInvoke(onHarnessEvent, ev);
             observeAttemptTelemetry(telemetry, ev, signal?.aborted);
+            continuity.observeCustody(ev);
             if (signal?.aborted) continue;
             observeAuthSwitch(log, adapter.id, attemptId, ev);
             const mismatch = continuity.observe(ev, runSpec, telemetry.outputMarkers);
@@ -2456,8 +2458,6 @@ export class Orchestrator {
               errors.push(mismatch);
               break;
             }
-            if (inPlaceEnvelope && continuity.mayPublishSession)
-              observeNativeSessionEvent(runInput, adapter.id, ev);
             // QA-024: the injected delegation belt's MCP server reported a
             // terminal startup failure. Disclose it ONCE while live; recoverable
             // exact tool-result failures are evaluated at attempt finalization.
@@ -2578,7 +2578,6 @@ export class Orchestrator {
         }
         if (verdict.kind === "break") break;
         spec = verdict.spec;
-        // The next try is judged by its own dispatch, not this account's refusal.
         processingRefusal = null;
         applied = appliedNow();
         errors.length = 0;
@@ -2588,6 +2587,7 @@ export class Orchestrator {
     } finally {
       live.release();
       signal?.removeEventListener("abort", onAbort);
+      await continuity.cleanupMove(spec);
     }
     // A typed terminal or Stop does not exhaust the transient retry budget.
     if (
@@ -2819,6 +2819,7 @@ export class Orchestrator {
       envelope: WorkspaceEnvelope | null;
       harnessHome: ScopedHarnessHome | null;
       poolEvidence?: PoolAttemptEvidence;
+      publish: boolean;
     },
   ): InRunContinuityDeps {
     const repoRoot = contract.repo.root;
@@ -2862,14 +2863,12 @@ export class Orchestrator {
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
-      thread: runInput?.threadId
-        ? {
-            threadId: runInput.threadId,
-            turnId: runInput.threadContinuity?.turnId ?? null,
-            onSessionObserved: runInput.onSessionObserved,
-            onContinuityResolved: runInput.onContinuityResolved,
-          }
-        : null,
+      ...continuityThreadServices(
+        runInput,
+        adapter.id,
+        lane.publish,
+        () => this.config(repoRoot)?.global,
+      ),
     };
   }
 
@@ -6596,6 +6595,7 @@ export class Orchestrator {
           workOrder: input.prompt,
           firstPrompt: spec.prompt,
           poolEvidence: tried,
+          publish: laneRun,
           later: continuationPointer ? "checkpoint" : "fallback",
           explicitModel: modelOverride !== undefined,
         }),
@@ -6652,6 +6652,7 @@ export class Orchestrator {
                 fallbackFrom: knobs.fallbackFrom,
                 onHandoff: modelHandoff(telemetry),
                 telemetry,
+                context: continuity.dispatchContext(),
               }),
               {
                 timeoutMs: harnessInactivityTimeoutMs(this.config(input.repoRoot)),
@@ -6677,14 +6678,13 @@ export class Orchestrator {
               );
               appendHarnessEvent(attemptEventsPath, ev);
               observeAttemptTelemetry(telemetry, ev, input.signal?.aborted);
+              continuity.observeCustody(ev);
               if (input.signal?.aborted) continue;
               const mismatch = continuity.observe(ev, runSpec, telemetry.outputMarkers);
               if (mismatch) {
                 harnessError = mismatch;
                 break;
               }
-              if (laneRun && continuity.mayPublishSession)
-                observeNativeSessionEvent(input, adapter.id, ev);
               emitPlanProgress((t, p) => log.emit(t, p), adapter.id, attemptId, ev);
               // Read-only routes, including the planner, share the agent loop's quota accounting.
               observeBudgetSignals(ledger, log, adapter.id, attemptId, ev, budgetSignalState);
@@ -6763,7 +6763,6 @@ export class Orchestrator {
           }
           if (verdict.kind === "break") break;
           spec = verdict.spec;
-          // The next try is judged by its own dispatch, not this account's refusal.
           processingRefusal = null;
           harnessError = null;
           await sleep(verdict.delayMs);
@@ -6782,6 +6781,7 @@ export class Orchestrator {
           usageCost: telemetry.usageCost,
           preStreamFailureSource: "readonly-pre-stream",
         });
+        await continuity.cleanupMove(spec);
       }
       if (harnessError && !tryTerminalError && !processingRefusal && !telemetry.requestRefusal) {
         emitTransientExhausted(
@@ -6798,8 +6798,6 @@ export class Orchestrator {
         telemetry,
         harnessFallbackFrom: replacedHarness(priorHarness, adapter.id),
       });
-      // D-16: the deliverable is the report. A3: an errored attempt with no
-      // typed final contributes no report material (acceptedTryOutput).
       const roUnwrapped = unwrapAttemptAnswer(
         acceptedTryOutput(answer, harnessError !== null),
         harnessError !== null && !answer.hasFinal(),

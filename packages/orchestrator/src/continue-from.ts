@@ -71,6 +71,7 @@ import {
   uncertainInputFor,
   type ContinuedTry,
 } from "./inrun-continuity-carrier.js";
+import { PendingMove, prepareMovedSpec } from "./moved-session.js";
 import { openLaterAttempt } from "./continuation-later.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import { registryProfile, storeEnvFor, writeSessionCapsule } from "./session-capsule.js";
@@ -295,134 +296,148 @@ export async function openContinuity(
     facts,
     evidence,
     targetCwd: deps.cwd,
+    runId: deps.runId,
     retainedOutput: pred.output,
     diffStat: pred.diffStat,
     completed,
   });
-  const uncertainInput = uncertainInputFor(
-    pred.runDir,
-    unconfirmedContinuationInputs([from, ...(from.ancestors ?? [])]),
-    undefined,
-    deps.runDir,
-  );
-  const retainedRoot =
-    continuation.adopt?.envelope.worktree_path ??
-    retainedEnvelopeInChain([from, ...(from.ancestors ?? [])])?.envelope.worktree_path ??
-    null;
-  const sameRoot = samePath(retainedRoot, deps.cwd) || samePath(pred.root, deps.cwd);
-  // The notice says the workspace is as it was left; in another tree that is
-  // not known, so the child is told to check before relying on it.
-  const patchPath = join(pred.runDir, "final", "patch.diff");
-  const treeNote = sameRoot
-    ? ""
-    : [
-        DIFFERENT_ROOT_NOTE,
-        existsSync(patchPath) ? `The predecessor's saved patch is at: ${patchPath}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-  const expiredNote = from.expiredAncestors?.length
-    ? `Earlier continuation evidence expired by retention: ${from.expiredAncestors.join(", ")}. Continue using the intact predecessor's evidence; the expired trees are unavailable.`
-    : "";
-  const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
-  // Work of the predecessor's other attempts that the resumed session never
-  // received arrives as labelled evidence; a packet already carries them all.
-  const outside = native
-    ? uncoveredWorkSection(
-        uncoveredWork(
-          pred.runDir,
-          pred.uncovered,
-          pred.attempts.filter((id) => !pred.uncovered.includes(id)),
-        ),
-      )
-    : "";
-  const withNote = (text: string) =>
-    [expiredNote, treeNote, outside, text.trim()].filter(Boolean).join("\n\n");
-  let composed: HarnessRunSpec;
-  let retirement: Pick<ContinuedTry, "sourceRetirement"> = {};
-  if (prepared.carrier === "native" || prepared.carrier === "native_moved") {
-    writeSessionCapsule(deps.attemptDir, prepared.capsule);
-    // The published capsule is authoritative even if a stale source copy remains.
-    retirement = await retireMovedSource(prepared.retire);
-    // A follow-up on finished work is the caller's text alone; unfinished
-    // work, or work its session never received, gets the continuation notice
-    // (cause, undelivered input, that work) first.
-    const followUp = completed && callerText.trim() && uncertainInput === null && !outside;
-    composed = HarnessRunSpecSchema.parse({
-      ...spec,
-      model_hint: model,
-      resume_session_id: prepared.resumeRef.nativeSessionId,
-      prompt: followUp
-        ? withNote(callerText)
-        : continuationNotice({
+  const limit =
+    pred.resumable?.limitEvidence || pred.resumable?.resetsAt
+      ? {
+          resetsAt: pred.resumable.resetsAt,
+          retryDelayMs: null,
+          constraintId: pred.resumable.limitWindow ?? null,
+        }
+      : null;
+  const move =
+    "move" in prepared && prepared.move
+      ? new PendingMove(prepared.move.source, prepared.capsule, prepared.move.custody, limit)
+      : undefined;
+  return prepareMovedSpec(deps, move, async () => {
+    const uncertainInput = uncertainInputFor(
+      pred.runDir,
+      unconfirmedContinuationInputs([from, ...(from.ancestors ?? [])]),
+      undefined,
+      deps.runDir,
+    );
+    const retainedRoot =
+      continuation.adopt?.envelope.worktree_path ??
+      retainedEnvelopeInChain([from, ...(from.ancestors ?? [])])?.envelope.worktree_path ??
+      null;
+    const sameRoot = samePath(retainedRoot, deps.cwd) || samePath(pred.root, deps.cwd);
+    // The notice says the workspace is as it was left; in another tree that is
+    // not known, so the child is told to check before relying on it.
+    const patchPath = join(pred.runDir, "final", "patch.diff");
+    const treeNote = sameRoot
+      ? ""
+      : [
+          DIFFERENT_ROOT_NOTE,
+          existsSync(patchPath) ? `The predecessor's saved patch is at: ${patchPath}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+    const expiredNote = from.expiredAncestors?.length
+      ? `Earlier continuation evidence expired by retention: ${from.expiredAncestors.join(", ")}. Continue using the intact predecessor's evidence; the expired trees are unavailable.`
+      : "";
+    const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
+    // Work of the predecessor's other attempts that the resumed session never
+    // received arrives as labelled evidence; a packet already carries them all.
+    const outside = native
+      ? uncoveredWorkSection(
+          uncoveredWork(
+            pred.runDir,
+            pred.uncovered,
+            pred.attempts.filter((id) => !pred.uncovered.includes(id)),
+          ),
+        )
+      : "";
+    const withNote = (text: string) =>
+      [expiredNote, treeNote, outside, text.trim()].filter(Boolean).join("\n\n");
+    let composed: HarnessRunSpec;
+    if (prepared.carrier === "native" || prepared.carrier === "native_moved") {
+      if (!move) writeSessionCapsule(deps.attemptDir, prepared.capsule);
+      // A follow-up on finished work is the caller's text alone; unfinished
+      // work, or work its session never received, gets the continuation notice
+      // (cause, undelivered input, that work) first.
+      const followUp = completed && callerText.trim() && uncertainInput === null && !outside;
+      composed = HarnessRunSpecSchema.parse({
+        ...spec,
+        model_hint: model,
+        resume_session_id: prepared.resumeRef.nativeSessionId,
+        prompt: followUp
+          ? withNote(callerText)
+          : continuationNotice({
+              cause: pred.cause,
+              completed,
+              uncertainInput,
+              callerText: withNote(callerText),
+            }),
+      });
+    } else {
+      // `fresh` (the predecessor did not act) still needs the work order: the
+      // same index is the brief, it simply carries no work.
+      const index =
+        prepared.carrier === "packet"
+          ? prepared.packet
+          : buildEvidenceIndex(collectEvidenceIndexInput(evidence, extras));
+      const dir = join(deps.attemptDir, "continuation");
+      mkdirSync(dir, { recursive: true });
+      const evidencePath = join(dir, "evidence-index-try0.md");
+      writeFileSync(evidencePath, index.markdown);
+      composed = HarnessRunSpecSchema.parse({
+        ...spec,
+        resume_session_id: null,
+        model_hint: model,
+        prompt: packetContinuationPrompt({
+          originalPrompt: spec.prompt,
+          notice: continuationNotice({
             cause: pred.cause,
             completed,
             uncertainInput,
-            callerText: withNote(callerText),
+            callerText: withNote(""),
           }),
-    });
-  } else {
-    // `fresh` (the predecessor did not act) still needs the work order: the
-    // same index is the brief, it simply carries no work.
-    const index =
-      prepared.carrier === "packet"
-        ? prepared.packet
-        : buildEvidenceIndex(collectEvidenceIndexInput(evidence, extras));
-    const dir = join(deps.attemptDir, "continuation");
-    mkdirSync(dir, { recursive: true });
-    const evidencePath = join(dir, "evidence-index-try0.md");
-    writeFileSync(evidencePath, index.markdown);
-    composed = HarnessRunSpecSchema.parse({
-      ...spec,
-      resume_session_id: null,
-      model_hint: model,
-      prompt: packetContinuationPrompt({
-        originalPrompt: spec.prompt,
-        notice: continuationNotice({
-          cause: pred.cause,
+          evidencePath,
+          evidenceMarkdown: index.markdown,
           completed,
-          uncertainInput,
-          callerText: withNote(""),
+          workOrder: wholeWorkOrder,
         }),
-        evidencePath,
-        evidenceMarkdown: index.markdown,
-        completed,
-        workOrder: wholeWorkOrder,
-      }),
-    });
-  }
-  const continued: ContinuedTry = {
-    carrier: prepared.carrier,
-    summarized: prepared.carrier === "packet" && prepared.packet.summarized,
-    cause: pred.cause,
-    fromProfileId: capsule ? capsule.holderProfileId : pred.profileId,
-    toProfileId: targetId,
-    // History quality follows the chosen session's own record, never the carrier word.
-    memory: native ? (pred.sessionMemory ?? "unknown") : "partial",
-    inputDelivery: uncertainInput === null ? "confirmed" : "uncertain",
-    from: { runId: pred.runId, attemptId: pred.attemptId },
-    workspace: sameRoot ? "same_root" : "different_root",
-    ...retirement,
-  };
-  first.telemetry.requestedModel = composed.model_hint ?? null;
-  continuation.planned = {
-    workOrder,
-    evidenceSources,
-    acted: pred.acted,
-    cause: pred.cause,
-    completed,
-    from: continued.from!,
-    fromProfileId: continued.fromProfileId,
-    workspace: continued.workspace!,
-  };
-  return {
-    continuity: new InRunContinuity({
-      ...deps,
+      });
+    }
+    const continued: ContinuedTry = {
+      carrier: prepared.carrier,
+      summarized: prepared.carrier === "packet" && prepared.packet.summarized,
+      cause: pred.cause,
+      fromProfileId: capsule ? capsule.holderProfileId : pred.profileId,
+      toProfileId: targetId,
+      // History quality follows the chosen session's own record, never the carrier word.
+      memory: native ? (pred.sessionMemory ?? "unknown") : "partial",
+      inputDelivery: uncertainInput === null ? "confirmed" : "uncertain",
+      from: { runId: pred.runId, attemptId: pred.attemptId },
+      workspace: sameRoot ? "same_root" : "different_root",
+      ...("moveNote" in prepared && prepared.moveNote ? { moveNote: prepared.moveNote } : {}),
+      ...(move ? { pendingMove: move } : {}),
+      ...("retire" in prepared ? await retireMovedSource(prepared.retire) : {}),
+    };
+    first.telemetry.requestedModel = composed.model_hint ?? null;
+    continuation.planned = {
       workOrder,
-      seed: { acted: pred.acted, completed, continued, evidenceSources },
-    }),
-    spec: composed,
-  };
+      evidenceSources,
+      acted: pred.acted,
+      cause: pred.cause,
+      completed,
+      from: continued.from!,
+      fromProfileId: continued.fromProfileId,
+      workspace: continued.workspace!,
+    };
+    return {
+      continuity: new InRunContinuity({
+        ...deps,
+        workOrder,
+        seed: { acted: pred.acted, completed, continued, evidenceSources },
+      }),
+      spec: composed,
+    };
+  });
 }
 
 /**

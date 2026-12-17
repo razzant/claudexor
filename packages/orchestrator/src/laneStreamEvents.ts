@@ -6,11 +6,34 @@
  */
 import { reportedUsageCostUsd } from "@claudexor/budget";
 import type { RunEventType } from "@claudexor/schema";
+import { redactSecrets } from "@claudexor/util";
 import { transientRetryDelayMs, type TransientRetryPolicy } from "./runSupport.js";
 import { classifyAdapterThrow, type AttemptTelemetry } from "./attemptTelemetry.js";
 import type { AttemptUsageCost } from "./attemptUsageCost.js";
 
 type Emit = (type: RunEventType, payload: Record<string, unknown>) => void;
+
+/** An engine decision before spawn has no vendor session id. Mask its own
+ * diagnostic here, without manufacturing a harness lifecycle event. */
+export function emitMoveCustodyStatus(
+  emit: Emit,
+  harnessId: string,
+  text: string,
+  payload: Record<string, string | undefined>,
+  attemptId?: string,
+): void {
+  const safeText = redactSecrets(text);
+  emit("harness.event", {
+    harness_id: harnessId,
+    ...(attemptId === undefined ? {} : { attempt_id: attemptId }),
+    type: "status",
+    title: safeText.slice(0, 500),
+    text: safeText,
+    payload: Object.fromEntries(
+      Object.entries(payload).map(([k, v]) => [k, v === undefined ? v : redactSecrets(v)]),
+    ),
+  });
+}
 
 /** Live plan checklist: forward the adapter's typed plan progress as a run
  * event (LAST WINS; the UI renders the latest). No-op without plan_progress. */

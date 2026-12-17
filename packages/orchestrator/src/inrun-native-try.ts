@@ -1,0 +1,120 @@
+/** Stream identity and positive completion evidence of one physical try. */
+import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
+import type { ContinuityIdentityCheck, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+import { marksAgentProgress, type AttemptOutputMarkers } from "./attemptOutputMarkers.js";
+import { TryModels } from "./inrun-continuity-carrier.js";
+import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
+import type { PendingMove } from "./moved-session.js";
+
+export class NativeTry {
+  readonly models = new TryModels();
+  identity: ContinuityIdentityCheck = "not_applicable";
+  inputTokens: number | null = null;
+  started: HarnessEvent | null = null;
+  expected: string | null = null;
+  private success = false;
+  retryableTerminal = false;
+  private sawEffects = false;
+  private cleanExit = false;
+  private progressedUnderMatch = false;
+  private sawRejection = false;
+
+  begin(spec: HarnessRunSpec) {
+    this.identity = "not_applicable";
+    this.inputTokens = null;
+    this.started = null;
+    this.retryableTerminal = this.sawEffects = false;
+    this.expected = spec.resume_session_id ?? null;
+    this.success = this.cleanExit = this.progressedUnderMatch = this.sawRejection = false;
+    this.models.begin(spec.model_hint ?? null);
+  }
+
+  observe(
+    ev: HarnessEvent,
+    spec: HarnessRunSpec,
+    deps: InRunContinuityDeps,
+    markers: AttemptOutputMarkers,
+    move: PendingMove | undefined,
+  ): { rejected?: boolean; mismatch?: string } {
+    this.models.observe(ev);
+    if (ev.type === "error") this.retryableTerminal = ev.transient != null;
+    this.sawEffects ||= marksAgentProgress(ev) || (ev.type === "message" && ev.final === true);
+    if (this.expected && ev.type === "usage" && this.inputTokens === null)
+      this.inputTokens =
+        ev.usage?.input_token_usage?.total_tokens ?? ev.usage?.input_tokens ?? null;
+    if (
+      this.expected &&
+      ev.type === "error" &&
+      ev.payload?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE
+    ) {
+      this.identity = "mismatch_before_effects";
+      return {
+        rejected: true,
+        mismatch: ev.error ?? "recovered native session differs from the requested session",
+      };
+    }
+    const rejected =
+      this.expected !== null && (deps.adapter.continuity?.rejectsCarriedState?.(ev) ?? false);
+    if (move) {
+      this.sawRejection ||= rejected;
+      if (ev.type === "status" && ev.payload?.["account_switch_consent"] === "passed")
+        move.consentPassed = true;
+      if (this.identity === "matched_before_effects") {
+        if (ev.type === "status" && typeof ev.payload?.["claude_result_success"] === "boolean")
+          this.success = ev.payload["claude_result_success"] === true;
+        this.progressedUnderMatch ||=
+          marksAgentProgress(ev) && ev.payload?.["structured_output_retries_exhausted"] !== true;
+      }
+      if (ev.type === "completed")
+        this.cleanExit =
+          ev.payload?.["exit_code"] === 0 &&
+          !ev.aborted &&
+          ev.payload?.["harness_reported_error"] !== true;
+    }
+    if (ev.type !== "started") return { rejected };
+    const nid = ev.payload?.["native_session_id"];
+    if (
+      typeof nid === "string" &&
+      nid &&
+      this.expected &&
+      nid !== this.expected &&
+      deps.adapter.continuity
+    ) {
+      this.identity = markers.sawAgentProgress
+        ? "mismatch_after_possible_effects"
+        : "mismatch_before_effects";
+      void deps.adapter.cancel?.(spec.session_id)?.catch(() => {});
+      return {
+        rejected: true,
+        mismatch: `resumed native session ${nid} is not the requested ${this.expected}; the try was stopped${markers.sawAgentProgress ? " (effects may have occurred)" : " before any effect"}`,
+      };
+    }
+    if (
+      this.expected &&
+      nid === this.expected &&
+      (!move ||
+        (!this.sawEffects &&
+          !markers.sawAgentProgress &&
+          (ev.credential_profile_id ?? spec.credential_profile?.profile_id ?? null) ===
+            move.target.holderProfileId))
+    )
+      this.identity = "matched_before_effects";
+    // Do not replace the first matching init with a later, content-free startup event.
+    if (!move) this.started = ev;
+    else if (this.started === null && this.identity === "matched_before_effects") this.started = ev;
+    return { rejected };
+  }
+
+  acceptsMove(facts: TryFacts | undefined): boolean {
+    return Boolean(
+      facts &&
+      this.identity === "matched_before_effects" &&
+      !this.sawRejection &&
+      !facts.aborted &&
+      !facts.stopped &&
+      !facts.budgetStopped &&
+      !facts.requestRefused &&
+      ((!facts.harnessErrored && this.success && this.cleanExit) || this.progressedUnderMatch),
+    );
+  }
+}

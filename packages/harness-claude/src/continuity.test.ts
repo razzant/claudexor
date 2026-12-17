@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
 import { HarnessEvent } from "@claudexor/schema";
@@ -77,9 +85,12 @@ describe("claude continuity", () => {
       "/w2",
     );
     expect(moved).toMatchObject({ ok: true, resumeRef: { nativeSessionId: "sid-2" } });
-    expect(existsSync(file)).toBe(true);
-    if (!moved.ok) throw new Error(moved.reason);
-    await moved.retire?.();
+    expect(existsSync(file)).toBe(false);
+    if (!moved.ok || !moved.custody) throw new Error("missing move custody");
+    expect(existsSync(moved.custody.recoveryPaths.sourceBackup)).toBe(true);
+    appendFileSync(moved.custody.target.file, '{"type":"assistant"}\n');
+    expect(moved.custody.targetContinued()).toBe(true);
+    expect(await moved.custody.retire()).toBeNull();
     const targetDir = join(b, "projects", claudeProjectDirName("/w2"));
     expect(readFileSync(join(targetDir, "sid-2.jsonl"), "utf8")).toContain("sid-2");
     expect(readFileSync(join(targetDir, "sid-2", "tool-results", "big.txt"), "utf8")).toBe(

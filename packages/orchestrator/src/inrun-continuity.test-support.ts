@@ -9,7 +9,11 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HarnessAdapter, HarnessContinuityCapability } from "@claudexor/core";
+import type {
+  HarnessAdapter,
+  HarnessContinuityCapability,
+  HarnessRunContext,
+} from "@claudexor/core";
 import {
   ConformanceReport,
   CredentialProfile,
@@ -39,12 +43,17 @@ interface Spawn {
 }
 
 type Script = (
-  ctx: Spawn & { spec: HarnessRunSpec; emit: (ev: Partial<HarnessEvent>) => HarnessEvent },
+  ctx: Spawn & {
+    spec: HarnessRunSpec;
+    context?: HarnessRunContext;
+    emit: (ev: Partial<HarnessEvent>) => HarnessEvent;
+  },
 ) => Generator<HarnessEvent>;
 
 interface Scenario {
   mode: "agent" | "ask" | "plan";
   profiles: string[];
+  harnessId?: string;
   script: Script;
   continuity?: HarnessContinuityCapability | null;
   pinned?: string;
@@ -54,6 +63,7 @@ interface Scenario {
   /** Extra settings of the fake harness entry (e.g. `fallback_model`). */
   harnessSettings?: Record<string, unknown>;
   maxRetries?: number;
+  retryDelayMs?: number;
   /** The run's requested model; null = none (the harness default). */
   model?: string | null;
   input?: Partial<RunInput>;
@@ -109,7 +119,11 @@ export function fileStoreContinuity(
       const target = fileFor(toEnv, sid);
       execFileSync("mkdir", ["-p", join(target, "..")]);
       writeFileSync(target, readFileSync(located.file));
-      return { ok: true, resumeRef: { nativeSessionId: sid }, retire: () => rmSync(located.file) };
+      return {
+        ok: true,
+        resumeRef: { nativeSessionId: sid },
+        retire: () => rmSync(located.file),
+      };
     },
     ...over,
   };
@@ -124,6 +138,7 @@ export function tempStoreRoot(): string {
 
 export async function run(scenario: Scenario) {
   const root = gitRepo();
+  const harnessId = scenario.harnessId ?? "fake";
   const configDir = process.env.CLAUDEXOR_CONFIG_DIR!;
   const storeRoot = scenario.storeRoot ?? root;
   const stores = Object.fromEntries(
@@ -132,7 +147,7 @@ export async function run(scenario: Scenario) {
   const profiles = scenario.profiles.map((id) =>
     CredentialProfile.parse({
       profile_id: id,
-      harness_id: "fake",
+      harness_id: harnessId,
       display_name: id,
       credential_kind: "config_dir_login",
       isolation_locator: stores[id],
@@ -144,13 +159,13 @@ export async function run(scenario: Scenario) {
       runtime: {
         transient_retry: {
           max_retries: scenario.maxRetries ?? 2,
-          initial_delay_ms: 1,
-          max_delay_ms: 2,
+          initial_delay_ms: scenario.retryDelayMs ?? 1,
+          max_delay_ms: scenario.retryDelayMs ?? 2,
         },
       },
       credential_profiles: scenario.registryProfiles?.(profiles) ?? profiles,
       harnesses: {
-        fake: {
+        [harnessId]: {
           ...scenario.harnessSettings,
           profile_policy: {
             limit_action: scenario.limitAction ?? "rotate",
@@ -165,14 +180,14 @@ export async function run(scenario: Scenario) {
   const spawns: Spawn[] = [];
   const perProfile = new Map<string, number>();
   const adapter: HarnessAdapter = {
-    id: "fake",
+    id: harnessId,
     ...scenario.adapterControls,
     ...(scenario.continuity === null
       ? {}
       : { continuity: scenario.continuity ?? fileStoreContinuity() }),
     async discover() {
       return HarnessManifest.parse({
-        id: "fake",
+        id: harnessId,
         display_name: "fake",
         kind: "local_cli",
         provider_family: "local",
@@ -192,7 +207,7 @@ export async function run(scenario: Scenario) {
     },
     async doctor() {
       return ConformanceReport.parse({
-        harness_id: "fake",
+        harness_id: harnessId,
         status: "ok",
         enabled_intents: ["implement", "repair", "explain", "audit", "plan"],
         auth_sources: [
@@ -204,7 +219,7 @@ export async function run(scenario: Scenario) {
       await scenario.onProbe?.(profile.profile_id);
       return {
         profile_id: profile.profile_id,
-        harness_id: "fake",
+        harness_id: harnessId,
         availability: "available",
         verification: "passed",
         verification_source: "local_store",
@@ -215,7 +230,11 @@ export async function run(scenario: Scenario) {
       if (scenario.models) return scenario.models(query?.credentialProfile?.profile_id ?? null);
       return [{ id: "m1", label: null, context_window: null, routes: null }];
     },
-    async *run(spec) {
+    run(spec) {
+      return adapter.runWithContext!(spec, {});
+    },
+    async *runWithContext(spec, context) {
+      context?.beforeMovedResume?.(spec.env ?? {});
       const profile = spec.credential_profile!.profile_id;
       const tryOfProfile = (perProfile.get(profile) ?? 0) + 1;
       perProfile.set(profile, tryOfProfile);
@@ -235,12 +254,17 @@ export async function run(scenario: Scenario) {
           credential_profile_id: profile,
           ...ev,
         }) as HarnessEvent;
-      yield* scenario.script({ ...ctx, spec, emit });
+      yield* scenario.script({
+        ...ctx,
+        spec,
+        emit,
+        context: context.beforeMovedResume ? context : undefined,
+      });
     },
   };
   const events: RunEvent[] = [];
   const result = await new Orchestrator({
-    registry: new Map([["fake", adapter]]),
+    registry: new Map([[harnessId, adapter]]),
     reviewers: scenario.reviewers ?? [],
     quotaSnapshots: () => scenario.snapshots ?? [],
     ...(scenario.deps?.accountCredits ? { accountCreditHarnesses: [adapter.id] } : {}),
@@ -250,9 +274,9 @@ export async function run(scenario: Scenario) {
     ...(scenario.mode === "agent" ? { inPlace: true } : {}),
     mode: scenario.mode,
     prompt: "WORK-ORDER-7f3a: build the dashboard",
-    harnesses: ["fake"],
+    harnesses: [harnessId],
     review: false,
-    ...(scenario.model === null ? {} : { models: { fake: scenario.model ?? "m1" } }),
+    ...(scenario.model === null ? {} : { models: { [harnessId]: scenario.model ?? "m1" } }),
     effort: "high",
     authPreference: "subscription",
     web: "off",

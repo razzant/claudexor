@@ -1,0 +1,54 @@
+/** Carrier-neutral retry specs. A fresh replay and a carried try use different evidence gates. */
+import { HarnessRunSpec as HarnessRunSpecSchema } from "@claudexor/schema";
+import { emitTransientRetryPlan } from "./laneStreamEvents.js";
+import { transientRetryDelayMs } from "./runSupport.js";
+import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
+import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
+
+export function legacyTransientRetry(
+  deps: InRunContinuityDeps,
+  facts: TryFacts,
+  limit: LimitEvidenceState | null,
+): AfterTryVerdict {
+  if (
+    !facts.sawRetryable ||
+    !facts.rawDeliverableEmpty ||
+    limit?.reopening === "unknown" ||
+    facts.nativeTry >= deps.retryPolicy.maxRetries
+  )
+    return { kind: "break" };
+  const delayMs = emitTransientRetryPlan(
+    (t, p) => deps.emit(t, p),
+    deps.adapter.id,
+    deps.attemptId,
+    facts.telemetry,
+    facts.nativeTry,
+    deps.retryPolicy,
+  );
+  const spec = HarnessRunSpecSchema.parse({
+    ...facts.runSpec,
+    session_id: deps.newSessionId(),
+    resume_session_id: facts.runSpec.resume_session_id ?? null,
+    extra: { ...facts.runSpec.extra },
+  });
+  return { kind: "continue", spec, delayMs };
+}
+
+export function transportRetry(
+  deps: InRunContinuityDeps,
+  facts: TryFacts,
+  limit: LimitEvidenceState | null,
+  retryIndex: number,
+) {
+  const spec = HarnessRunSpecSchema.parse({
+    ...facts.runSpec,
+    session_id: deps.newSessionId(),
+    extra: { ...facts.runSpec.extra },
+  });
+  const delayMs = transientRetryDelayMs(
+    facts.newTransients.at(-1)?.retryDelayMs ?? limit?.retryDelayMs ?? null,
+    deps.retryPolicy,
+    retryIndex,
+  );
+  return { spec, delayMs };
+}

@@ -2,6 +2,7 @@
 import type { AnswerAssembly, HarnessAdapter } from "@claudexor/core";
 import type {
   CredentialProfile,
+  HarnessEvent,
   HarnessRunSpec,
   QuotaSnapshot,
   RunEventType,
@@ -70,6 +71,10 @@ export interface InRunContinuityDeps {
     "probeCurrentSubject" | "liveUnusable" | "notePreProgressRefusal"
   >;
   emit: ContinuityEmit;
+  /** Reads current consent and profile bindings at the vendor spawn boundary. */
+  claudeMovePolicy?: () => { allowed: boolean; registry: readonly CredentialProfile[] };
+  /** The same native-thread publication path as the lane's ordinary started event. */
+  publishThreadSession?: (event: HarnessEvent, movedFrom?: string | null) => boolean;
   /** The model-governed route: an attested model is pinned only if it lists the id;
    * its manifest transport tells whether its process can read a file path. */
   route?: ModelGovernedRoute & Partial<Pick<RoutedAdapter, "implementationTransport">>;
@@ -88,12 +93,6 @@ export interface InRunContinuityDeps {
   thread: {
     threadId: string;
     turnId: string | null;
-    onSessionObserved?: (
-      harnessId: string,
-      nativeSessionId: string,
-      observedModel?: string | null,
-      profileId?: string | null,
-    ) => void;
     onContinuityResolved?: (
       turnId: string,
       disclosure: {

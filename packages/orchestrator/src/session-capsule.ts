@@ -10,7 +10,8 @@
  * session has one holder at a time. Readers: the in-run continuation loop,
  * the `continueFrom` run chain and the thread store's projection.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { SessionCapsule, type CredentialProfile } from "@claudexor/schema";
 import {
@@ -25,12 +26,20 @@ export function sessionCapsulePath(attemptDir: string): string {
   return join(attemptDir, SESSION_CAPSULE_FILE);
 }
 
-/** Atomic-enough write (temp + rename is overkill for a one-line JSON; a torn
- * write fails `readSessionCapsule`'s parse and reads as "no capsule"). */
+/** Atomic write (temp + rename in the same directory): a process that dies
+ * mid-write leaves the previous capsule in place, never a torn file that
+ * reads as "no capsule" while the session itself is intact. */
 export function writeSessionCapsule(attemptDir: string, capsule: SessionCapsule): void {
   const path = sessionCapsulePath(attemptDir);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(SessionCapsule.parse(capsule), null, 2) + "\n");
+  const temp = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(SessionCapsule.parse(capsule), null, 2) + "\n");
+    renameSync(temp, path);
+  } catch (err) {
+    rmSync(temp, { force: true });
+    throw err;
+  }
 }
 
 export { readSessionCapsule } from "@claudexor/workspace";

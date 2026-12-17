@@ -6,20 +6,15 @@
  * The store is the Claudexor-owned `CLAUDE_CONFIG_DIR`: a registered profile's
  * `isolation_locator` (named by the engine under the neutral
  * `CLAUDEXOR_PROFILE_LOCATOR` key) or the default native store. Transcripts
- * carry no account binding, so a move is a verified copy into the target
- * account's store at the project dir of the cwd the child will use, then the
- * retirement of the source — never `.claude.json`, never credentials.
+ * carry no account binding, but Claude Code 2.1.341+ stops a `-p --resume` of a
+ * session started under another account unless it is allowed to continue (the
+ * engine passes that consent for its own moves). A move is a verified copy into
+ * the target account's store at the project dir of the cwd the child will use;
+ * the source is set aside before the target receives its resumable name. A
+ * failed launch can reverse that move. Credentials are outside this closure.
  */
-import {
-  copyFileSync,
-  cpSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  rmSync,
-  statSync,
-} from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import {
   CONTINUITY_PROFILE_LOCATOR_ENV,
   type EnvMap,
@@ -28,6 +23,7 @@ import {
 } from "@claudexor/core";
 import { claudeNativeEnv } from "./index.js";
 import { canonicalProfileConfigDir } from "./profile.js";
+import { moveClaudeSession, reconcileClaudeMove } from "./session-move.js";
 
 /** Claude Code's project-dir encoding of a working directory (every non-alphanumeric → `-`). */
 export function claudeProjectDirName(cwd: string): string {
@@ -54,10 +50,35 @@ function transcriptCandidates(store: string, sid: string, cwd: string): string[]
   return out;
 }
 
+/** The same file on a case-insensitive or aliased file system. */
+function samePath(a: string, b: string): boolean {
+  const canonical = (path: string): string => {
+    try {
+      return realpathSync.native(path);
+    } catch {
+      return path;
+    }
+  };
+  const x = canonical(a);
+  const y = canonical(b);
+  if (x === y) return true;
+  return (
+    (process.platform === "darwin" || process.platform === "win32") &&
+    x.toLowerCase() === y.toLowerCase()
+  );
+}
+
 export const claudeContinuity: HarnessContinuityCapability = {
+  resumeBlocked: reconcileClaudeMove,
   async locate(ref, env) {
+    if (!/^[A-Za-z0-9_-]+$/.test(ref.nativeSessionId)) return { found: false };
+    const note = await reconcileClaudeMove(ref.nativeSessionId);
+    if (note) throw new Error(note);
     const found = transcriptCandidates(claudeStoreDir(env), ref.nativeSessionId, ref.cwd)
-      .map((file) => ({ file, mtimeMs: statSync(file).mtimeMs }))
+      .flatMap((file) => {
+        const stat = lstatSync(file);
+        return stat.isFile() ? [{ file, mtimeMs: stat.mtimeMs }] : [];
+      })
       // Newest wins on a tie (a session resumed under another cwd writes there).
       .sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
     if (!found) return { found: false };
@@ -70,37 +91,32 @@ export const claudeContinuity: HarnessContinuityCapability = {
     };
   },
 
-  async move(located, _fromEnv, toEnv, targetCwd) {
+  async move(located, fromEnv, toEnv, targetCwd, runId) {
     const sid = located.nativeSessionId ?? basename(located.file, ".jsonl");
-    const targetDir = join(claudeStoreDir(toEnv), "projects", claudeProjectDirName(targetCwd));
-    const dest = join(targetDir, `${sid}.jsonl`);
-    if (dest === located.file) return { ok: true, resumeRef: { nativeSessionId: sid } };
-    const copied: string[] = [];
-    try {
-      mkdirSync(targetDir, { recursive: true });
-      copied.push(dest);
-      copyFileSync(located.file, dest);
-      if (statSync(dest).size !== statSync(located.file).size)
-        throw new Error("transcript copy size mismatch");
-      for (const sidecar of located.sidecars) {
-        const destDir = join(targetDir, basename(sidecar));
-        copied.push(destDir);
-        cpSync(sidecar, destDir, { recursive: true });
-        if (!existsSync(destDir)) throw new Error("sidecar copy missing");
-      }
-    } catch (err) {
-      for (const dest of copied) rmSync(dest, { recursive: true, force: true });
-      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
-    // The engine publishes the destination holder before invoking retirement.
-    return {
-      ok: true,
-      resumeRef: { nativeSessionId: sid },
-      retire() {
-        rmSync(located.file, { force: true });
-        for (const sidecar of located.sidecars) rmSync(sidecar, { recursive: true, force: true });
-      },
-    };
+    if (!/^[A-Za-z0-9_-]+$/.test(sid)) return { ok: false, reason: "invalid native session id" };
+    const note = await reconcileClaudeMove(sid);
+    if (note) return { ok: false, reason: note };
+    const store = claudeStoreDir(toEnv);
+    const from = claudeStoreDir(fromEnv);
+    const source = transcriptCandidates(from, sid, targetCwd);
+    if (source.length !== 1 || !samePath(source[0]!, located.file))
+      return {
+        ok: false,
+        reason: `Expected one source transcript for ${sid}; found ${source.length}`,
+      };
+    const sourceSidecar = join(dirname(source[0]!), sid);
+    if (located.sidecars.some((path) => !samePath(path, sourceSidecar) || !existsSync(path)))
+      return { ok: false, reason: `The located Claude sidecar no longer matches ${sourceSidecar}` };
+    const sameStore = samePath(from, store);
+    const prior = sameStore ? null : transcriptCandidates(store, sid, targetCwd)[0];
+    if (prior)
+      return { ok: false, reason: `destination already contains ${prior}; left unchanged` };
+    return moveClaudeSession(
+      source[0]!,
+      sid,
+      sameStore ? dirname(source[0]!) : join(store, "projects", claudeProjectDirName(targetCwd)),
+      runId,
+    );
   },
 
   /** Only asked on a resumed try. API 400 rejects the carried request;
