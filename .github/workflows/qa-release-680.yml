@@ -1,0 +1,341 @@
+name: qa release 680 transport v12
+
+# TEST-ONLY, one-use transport for the Claudexor 6.8.0 release candidate. Not a
+# product gate and not a release. It starts only on a push to qa/release-680-10
+# whose head is a transport commit carrying ONLY this file and whose parent
+# (HEAD~1) is the candidate.
+# Results are counted from the vitest JSON reporter, never from an exit code or
+# a JUnit total: vitest.config.ts has passWithNoTests, so an empty filter passes.
+#
+# The prior hosted run covered the cumulative controls on their exact trees.
+# Here, run the full release check on the new tree and recheck affected suites,
+# comparing only the newly corrected paths with the previously hosted candidate.
+
+on:
+  push:
+    branches: [qa/release-680-10]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-release-680-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CANDIDATE_SHA: 4a513963f6f70e5a163c00a042a325b61194ba6c
+  CANDIDATE_TREE: bd631451eb364443c477fd789d5fb5c28be2a65f
+  CONTROL_SHA: 1b15ebd2821f8e2c5efab106b4a62178d5b84737
+  SELECTED_TESTS: |-
+    packages/cli/src/codex-usage-refusal.integration.test.ts
+    packages/cli/src/credit-admission.test.ts
+    packages/daemon/src/quota-window-supersession.test.ts
+    packages/harness-codex/src/app-server-approvals.test.ts
+    packages/harness-codex/src/app-server-cleanup.test.ts
+    packages/harness-codex/src/app-server-mcp-startup.test.ts
+    packages/harness-codex/src/app-server-native-wait.test.ts
+    packages/harness-codex/src/app-server-persistent.test.ts
+    packages/harness-codex/src/app-server-run.test.ts
+    packages/harness-codex/src/app-server-threads.test.ts
+    packages/harness-codex/src/conformance.test.ts
+    packages/harness-codex/src/continuity.test.ts
+    packages/harness-codex/src/parse.test.ts
+    packages/harness-codex/src/usage-refusal.test.ts
+    packages/orchestrator/src/account-credit-continuity.integration.test.ts
+    packages/orchestrator/src/codex-exact-retry-processing.integration.test.ts
+    packages/orchestrator/src/codex-processing-rotation.integration.test.ts
+  SUPPORT_FILES: |-
+    packages/harness-codex/fixtures/app-server/synthetic-persistent-turn-finality-0.177.1.jsonl
+    packages/harness-codex/fixtures/manifest.yaml
+    packages/harness-codex/src/test-support/usage-refusal-wire.ts
+  SUMMARY_JS: |
+    const fs = require('node:fs');
+    const [report, list, mode, rendering, witness] = process.argv.slice(2);
+    if (!['pass', 'prior'].includes(mode)) throw Error('unknown check mode');
+    const remaining = new Set(fs.readFileSync(list,'utf8').replace(/^\uFEFF/,'').trim().split(/\r?\n/));
+    const tests = [];
+    for (const row of JSON.parse(fs.readFileSync(report,'utf8')).testResults) {
+      const name = row.name.replaceAll('\\','/');
+      const key = [...remaining].find(k => name === k || name.endsWith('/'+k));
+      if (!key || !row.assertionResults.some(t => ['passed','failed'].includes(t.status)))
+        throw Error('unexpected, duplicated, empty or unloaded test file: '+name);
+      remaining.delete(key);
+      tests.push(...row.assertionResults.map(t => ({...t, file:key})));
+    }
+    if (remaining.size) throw Error('missing test files: '+[...remaining].join(', '));
+    const failed = tests.filter(t => t.status === 'failed');
+    const passed = tests.filter(t => t.status === 'passed');
+    const ending = suffix => t => t.file.endsWith('/'+suffix);
+    const named = (file,re) => t => ending(file)(t) && re.test(t.fullName);
+    const requireCases = (choose,n,status='passed') => {
+      const rows = tests.filter(choose);
+      if (rows.length !== n || rows.some(t => t.status !== status))
+        throw Error('wrong case coverage: '+choose+' '+rows.map(t => [t.fullName,t.status]));
+      return rows;
+    };
+    const approvalFailures = t => ending('app-server-approvals.test.ts')(t) && (
+      /^.*S3 wire: a confirmed retry.s standalone refusal /.test(t.fullName) ||
+      /(?:an idle notification after stale completion settles the confirmed retry|an unrelated warning cannot stall idle retry settlement|a stale completion wakes settlement despite an already queued warning|a delayed start of the reply-proven retry cannot reclaim its successor|a buffered retry start cannot reclaim its successor).*exact: fresh/.test(t.fullName));
+    const backgroundFailure = named('app-server-run.test.ts',/waits for owned background before terminalizing a native system error/);
+    const text = t => t.failureMessages.join('\n').replace(/\x1b\[[0-9;]*m/g,'');
+    if (mode === 'prior') {
+      for (const t of requireCases(approvalFailures,9,'failed')) {
+        if (!/expected null not to be null/i.test(text(t)) || !/observedRequest/.test(text(t)))
+          throw Error('not the earlier approval failure: '+t.fullName);
+      }
+      const [t] = requireCases(backgroundFailure,1,'failed');
+      if (!/to deep equally contain ObjectContaining/.test(text(t)) || !/app-server-run\.test\.ts:829:20\b/.test(text(t)))
+        throw Error('not the diagnostic assertion in the prior JSON');
+      // Vitest 4.1.12 emits the assertion diff in the terminal reporter, not its JSON.
+      const log = fs.readFileSync(rendering,'utf8').replace(/\x1b\[[0-9;]*m/g, '');
+      const blocks = log.split(/^\s*FAIL[ \t]+/m).slice(1).filter(block =>
+        /^packages\/harness-codex\/src\/app-server-run\.test\.ts > Codex app-server transport > waits for owned background before terminalizing a native system error\s*\r?\n/.test(block));
+      const diff = blocks.length === 1 && blocks[0].match(/^ *- Expected:\s*\n([\s\S]*?)^ *\+ Received:\s*\n([\s\S]*?)^\s*❯ /m);
+      if (!diff || !/"error": "native failed"/.test(diff[1]) || !/"error": "Codex app-server thread settled in systemError"/.test(diff[2]))
+        throw Error('prior terminal reporter did not show the same diagnostic difference');
+      fs.writeFileSync(witness, JSON.stringify({case:t.fullName,file:t.file,assertion:'829:20',expected:'native failed',received:'Codex app-server thread settled in systemError'})+'\n',{flag:'wx'});
+      if (failed.length !== 10) throw Error('unexplained additional prior failure');
+    } else {
+      if (failed.length) throw Error('failed candidate: '+failed.map(t=>t.fullName));
+      if (list.endsWith('candidate.txt')) {
+        requireCases(approvalFailures,9);
+        requireCases(backgroundFailure,1);
+        requireCases(named('app-server-approvals.test.ts',/early guardian denial from an unowned root/),2);
+        requireCases(named('app-server-native-wait.test.ts',/buffered review material only in its original owned turn/),2);
+        requireCases(named('app-server-threads.test.ts',/legacy failure diagnostic when the poll is its only companion/),3);
+        requireCases(named('codex-usage-refusal.integration.test.ts',/C7 CLI:/),2);
+        requireCases(named('usage-refusal.test.ts',/C7 (wire|rollout):/),7);
+        requireCases(named('app-server-persistent.test.ts',/binds the first start after dispatch when a fresh thread.s reply names no turn/),2);
+        requireCases(named('app-server-run.test.ts',/keeps the generic status when the pushed systemError lands during teardown/),1);
+      }
+      if (list.endsWith('login.txt')) {
+        if (passed.length !== 3 || passed.some(t=>!t.fullName.includes("Cursor's Windows package at login"))) throw Error('incomplete login filter');
+      }
+      if (list.endsWith('proof.txt')) {
+        if (passed.length !== 7 || passed.some(t=>!t.fullName.includes('Codex admission refusal versus a Windows death-proof limit'))) throw Error('incomplete proof filter');
+      }
+    }
+    console.log(mode, 'passed', passed.length, 'failed', failed.length,
+                'other', tests.length-passed.length-failed.length);
+
+jobs:
+  release-verify:
+    name: Ubuntu release:verify + Codex fixture drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the pushed history to the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~1)" = "$CANDIDATE_SHA"
+          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/qa-release-680.yml"
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain)"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      # As in ci.yml: some tests exercise the pinned publication scanner.
+      - name: Provision publication scanner (pinned Betterleaks)
+        run: |
+          set -euo pipefail
+          node scripts/provision-betterleaks.mjs --dest "$RUNNER_TEMP/betterleaks/betterleaks"
+          echo "CLAUDEXOR_BETTERLEAKS_PATH=$RUNNER_TEMP/betterleaks/betterleaks" >> "$GITHUB_ENV"
+
+      - run: node scripts/publication-scan.mjs --repo . --range "v6.7.0..HEAD" --tree HEAD
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm release:verify
+      - run: node scripts/gen-codex-failure-fixtures.mjs --check
+
+  selected-tests:
+    name: Release correction controls on Ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the pushed history to the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~1)" = "$CANDIDATE_SHA"
+          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/qa-release-680.yml"
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/qa"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install and build the candidate
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Check the candidate suites and exact original failure names
+        shell: bash
+        run: |
+          set -euo pipefail
+          qa="$RUNNER_TEMP/qa"
+          printf '%s\n' "$SUMMARY_JS" > "$qa/summarize.cjs"
+          printf '%s\n' "$SELECTED_TESTS" packages/harness-codex/src/app-server-cleanup-native.test.ts | sort -u > "$qa/candidate.txt"
+          git rev-parse HEAD > "$qa/candidate-head.txt"
+          mapfile -t tests < "$qa/candidate.txt"
+          pnpm vitest run "${tests[@]}" --reporter=json --outputFile="$qa/candidate.json"
+          node "$qa/summarize.cjs" "$qa/candidate.json" "$qa/candidate.txt" pass
+
+      - name: Recheck the previous candidate's exact failure surface
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          qa="$RUNNER_TEMP/qa"
+          git rev-parse "$CANDIDATE_SHA^^" > "$qa/previous-head.txt"
+          test "$(cat "$qa/previous-head.txt")" = "$CONTROL_SHA"
+          printf '%s\n' packages/harness-codex/src/app-server-{approvals,run}.test.ts > "$qa/previous.txt"
+          mapfile -t tests < "$qa/previous.txt"
+          # Use the exact previous tree and unmodified prior tests. It was already
+          # hosted and saw these ten failures; this single replay is the paired check.
+          git worktree add --detach "$RUNNER_TEMP/previous" "$CONTROL_SHA"
+          cd "$RUNNER_TEMP/previous"
+          test "$(git rev-parse HEAD)" = "$CONTROL_SHA"
+          test -z "$(git status --porcelain)"
+          pnpm install --frozen-lockfile
+          pnpm build
+          # Keep terminal diagnostics outside the uploaded evidence directory.
+          pnpm vitest run "${tests[@]}" --reporter=default --reporter=json --outputFile="$qa/previous.json" > "$RUNNER_TEMP/previous-rendering.txt" 2>&1 || code=$?
+          test "${code:-0}" -eq 1
+          node "$qa/summarize.cjs" "$qa/previous.json" "$qa/previous.txt" prior "$RUNNER_TEMP/previous-rendering.txt" "$qa/previous-diagnostic.json"
+
+      - name: Upload JSON evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-release-680-selected
+          path: ${{ runner.temp }}/qa
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-native:
+    name: Windows release correction and pre-send refusal proof
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the pushed history to the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~1)" = "$CANDIDATE_SHA"
+          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/qa-release-680.yml"
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/qa"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Initialize pinned x64 MSVC environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw "vswhere.exe is unavailable on the hosted Windows image"
+          }
+          $installation = (& $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath | Select-Object -First 1).Trim()
+          if (-not $installation) { throw "x64 MSVC build tools are unavailable" }
+          $devCmd = Join-Path $installation "Common7\Tools\VsDevCmd.bat"
+          if (-not (Test-Path -LiteralPath $devCmd -PathType Leaf)) {
+            throw "VsDevCmd.bat is unavailable at $devCmd"
+          }
+          $setup = Join-Path $env:RUNNER_TEMP "claudexor-msvc-env.cmd"
+          "@call `"$devCmd`" -no_logo -arch=x64 -host_arch=x64`r`n@set`r`n" |
+            Set-Content -LiteralPath $setup -Encoding ascii
+          $developer = @{}
+          & $env:ComSpec /d /s /c "`"$setup`"" | ForEach-Object {
+            $separator = $_.IndexOf("=")
+            if ($separator -gt 0) {
+              $developer[$_.Substring(0, $separator)] = $_.Substring($separator + 1)
+            }
+          }
+          foreach ($name in @("Path", "INCLUDE", "LIB", "LIBPATH", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "UCRTVersion")) {
+            if ($developer.ContainsKey($name)) {
+              Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$($developer[$name])" -Encoding utf8
+            }
+          }
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      # Same script as in the Ubuntu job; bash exists on the Windows runner.
+      - name: Write the JSON summarizer
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SUMMARY_JS" > "$RUNNER_TEMP/qa/summarize.cjs"
+
+      - name: Recheck the modified Codex lifecycle suites on this Windows artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $qa = Join-Path $env:RUNNER_TEMP "qa"
+          $suites = @(
+            "packages/harness-codex/src/app-server-approvals.test.ts",
+            "packages/harness-codex/src/app-server-run.test.ts",
+            "packages/cli/src/codex-usage-refusal.integration.test.ts"
+          )
+          git rev-parse HEAD | Set-Content (Join-Path $qa "head.txt")
+          $vitest = @("node_modules/vitest/vitest.mjs", "run", "--maxWorkers=2", "--reporter=json")
+          $suites | Set-Content (Join-Path $qa "win-suites.txt")
+          & node @vitest @suites "--outputFile=$(Join-Path $qa 'win-suites.json')"
+          if ($LASTEXITCODE -ne 0) { throw "Windows suites exited $LASTEXITCODE" }
+          node (Join-Path $qa "summarize.cjs") (Join-Path $qa "win-suites.json") (Join-Path $qa "win-suites.txt") pass
+          if ($LASTEXITCODE -ne 0) { throw "Windows selection incomplete" }
+
+          $proof = "packages/harness-codex/src/app-server-mcp-startup.test.ts"
+          $proof | Set-Content (Join-Path $qa "proof.txt")
+          & node @vitest $proof -t "Codex admission refusal versus a Windows death-proof limit" "--outputFile=$(Join-Path $qa 'proof.json')"
+          if ($LASTEXITCODE -ne 0) { throw "admission control exited $LASTEXITCODE" }
+          node (Join-Path $qa "summarize.cjs") (Join-Path $qa "proof.json") (Join-Path $qa "proof.txt") pass
+          if ($LASTEXITCODE -ne 0) { throw "admission selection incomplete" }
+
+      - name: Upload JSON evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-release-680-windows
+          path: ${{ runner.temp }}/qa
+          if-no-files-found: error
+          retention-days: 30
