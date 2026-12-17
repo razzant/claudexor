@@ -16,6 +16,8 @@ import { dirname, join } from "node:path";
 import { SessionCapsule, type CredentialProfile } from "@claudexor/schema";
 import {
   CONTINUITY_PROFILE_LOCATOR_ENV,
+  CONTINUITY_PROFILE_KIND_ENV,
+  CONTINUITY_HELD_FILE_ENV,
   type EnvMap,
   type HarnessContinuityCapability,
 } from "@claudexor/core";
@@ -52,12 +54,19 @@ export { readSessionCapsule } from "@claudexor/workspace";
  */
 export function storeEnvFor(
   specEnv: Record<string, string> | undefined,
-  profile: Pick<CredentialProfile, "isolation_locator"> | null | undefined,
+  profile:
+    | (Pick<CredentialProfile, "isolation_locator"> &
+        Partial<Pick<CredentialProfile, "credential_kind">>)
+    | null
+    | undefined,
+  heldFile?: string | null,
 ): EnvMap {
   const locator = profile?.isolation_locator ?? null;
   return {
     ...(specEnv ?? {}),
     ...(locator ? { [CONTINUITY_PROFILE_LOCATOR_ENV]: locator } : {}),
+    ...(profile?.credential_kind ? { [CONTINUITY_PROFILE_KIND_ENV]: profile.credential_kind } : {}),
+    ...(heldFile ? { [CONTINUITY_HELD_FILE_ENV]: heldFile } : {}),
   };
 }
 

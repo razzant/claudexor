@@ -148,6 +148,16 @@ export async function prepareCarrier(
         continue;
       }
       const capsule = located === "unverified" ? facts.capsule : located;
+      if (facts.adapter.id === "claude") {
+        const target = await locateSafe(continuity, capsule, facts.targetProfile.env);
+        if (target === "unverified" || "miss" in target || target.file !== capsule.file) {
+          moveNote =
+            typeof target === "object" && "miss" in target
+              ? target.miss
+              : "Claude resume resolved to a different store";
+          continue;
+        }
+      }
       return {
         carrier: "native",
         resumeRef: {

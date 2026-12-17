@@ -99,5 +99,5 @@ export function rotatedSpecInLaneHome(
   const previousLane = laneEnvFor(previous.credential_profile?.profile_id ?? requestedProfileId);
   if (!previousLane || previous.env?.["HOME"] !== previousLane["HOME"]) return rotated;
   const rotatedLane = laneEnvFor(rotated.credential_profile?.profile_id ?? null);
-  return rotatedLane ? { ...rotated, env: rotatedLane } : rotated;
+  return rotatedLane ? { ...rotated, env: { ...rotated.env, ...rotatedLane } } : rotated;
 }

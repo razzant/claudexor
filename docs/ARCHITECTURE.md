@@ -9435,19 +9435,19 @@ A DONE tool without output is diagnostic, not successful read evidence. After pr
 unpinned `rotate` route hops to the next eligible account and the next try
 carries the work — `native_moved` when the adapter's `continuity` located the
 session and moved it into the target store (claude: `<sid>.jsonl` + `<sid>/`
-sidecars; codex: every rollout part, copied without following a link). Claude alone stages verified bytes under
-private names, sets aside the source, then installs the destination without
-replacing an existing file. The capsule names the destination at the move;
-its thread checkpoint advances only after an ordered matching init, positive
-progress or successful result, and verified prefix growth. An unaccepted move
-restores the source when safe, quarantines unique target bytes, and preserves
-the source's quota evidence. The private move record is exclusive per session;
-recovery before a later native carrier never mutates a live or unproven run.
-Unresolved custody uses a packet, including when a later thread turn already
-has a native binding: it checks before building the turn's input. The original strict continuity
-receipt is unchanged; custody, diagnostic paths and sent consent appear in
-the containing `run.continuity` event, while `sourceRetirement` retains its
-existing vocabulary. Codex keeps eager source retirement after capsule write.
+sidecars; codex: every rollout part, copied without following a link). Claude
+stages verified bytes, sets aside the source, then installs the destination
+exclusively. Profiles in the same physical store change only the holder. The
+source remains the capsule's holder until a matching init followed by positive
+progress (or a successful clean result) and exact staged-prefix growth. Later
+errors or stops do not undo verified progress. Unaccepted moves restore the
+verified source, retain unique target bytes and keep the source's own quota
+evidence. Stop or restart never removes a copy while a writer may remain.
+The per-session record lets the original thread publish an accepted transfer
+again before selecting its next carrier. Unresolved custody uses a packet.
+The strict receipt is unchanged: `move_outcome`, recovery notes and
+`account_switch_consent` live on the surrounding `run.continuity` payload.
+Codex keeps eager source retirement after capsule write.
 When moving is unavailable, the carrier is `packet` (a fresh session whose
 prompt is the original prompt plus the bounded evidence index; owner answer
 1B) — never a fresh replay; an untyped error (`transport`: errored, not
@@ -9550,10 +9550,12 @@ decided by the work outcome, never by the lifecycle word. Completed harness trie
 also retain continuation facts when gates, review or arbitration leave acted work
 unfinished (`cause: other`). Cancellation includes these facts for Ask as well as
 Agent. An in-place or read-only execution root is `workspace: in_place`; an
-isolated envelope is `none` in this release. Limit fields belong only to the
-terminal limit cause and its try; pool exhaustion uses the pool's earliest typed
-reset. A mid-stream hard budget cap ends the attempt without preparing another
-try. The separate Plan pipeline keeps today's behavior: it does not use this
+isolated envelope is `none` in this release. Ordinary pool exhaustion uses the
+pool's earliest typed reset. A reversed Claude move keeps the restored holder's
+own limit, even when the next carrier is a packet. Steering and tool activity
+from an unaccepted try are reconciliation evidence, not proof that the restored
+history covers them. A mid-stream hard budget cap prepares no further try.
+The separate Plan pipeline keeps today's behavior: it does not use this
 controller and does not emit these in-run `resumable` facts. Live plan checklists
 ride typed
 `HarnessEvent.plan_progress` (codex `todo_list` items; claude

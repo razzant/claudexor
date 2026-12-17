@@ -340,7 +340,7 @@ describe("no eligible account left", () => {
       limitCode: "credential_pool_exhausted",
       resetsAt: null,
       carriers: ["native", "native_moved", "packet"],
-      session: { harness: "fake", nativeSessionId: "sid-A", holderProfileId: "a" },
+      session: { harness: "fake", nativeSessionId: "sid-A", holderProfileId: "b" },
       workspace: { kind: "in_place", root: o.root },
     });
     expect(readFileSync(join(o.root, "part1.txt"), "utf8")).toBe("first half\n");
@@ -512,7 +512,7 @@ describe("everything else keeps its existing stop", () => {
         expect(o.rotated).toHaveLength(1);
         expect(o.resumable).toMatchObject({
           cause: "other",
-          session: { nativeSessionId: "sid-A", holderProfileId: "a" },
+          session: { nativeSessionId: "sid-A", holderProfileId: "b" },
           workspace: { kind: "in_place", root: folder },
         });
         expect(readFileSync(binary)).toEqual(bBytes);

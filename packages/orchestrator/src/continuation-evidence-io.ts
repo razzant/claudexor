@@ -163,6 +163,44 @@ export function toolCallIndex(events: readonly Row[]): EvidenceToolCall[] {
   return entries.map((entry) => entry.call);
 }
 
+function unacceptedMoveSessions(rows: readonly Row[]): Map<string, string> {
+  const sessions = new Map<string, string>();
+  for (const row of rows) {
+    const payload = asRow(row["payload"]);
+    if (
+      row["type"] === "run.continuity" &&
+      payload?.["harness_id"] === "claude" &&
+      (payload["move_outcome"] === "reversed" || payload["move_outcome"] === "kept") &&
+      typeof payload["session_id"] === "string" &&
+      typeof payload["attempt_id"] === "string"
+    )
+      sessions.set(payload["session_id"], payload["attempt_id"]);
+  }
+  return sessions;
+}
+
+/** Old attempt IDs alone cannot distinguish the discarded try from its restored holder. */
+export function unacceptedMoveWork(runDir: string, applicable?: ReadonlySet<string>): string {
+  const eventsLog = join(runDir, "events.jsonl");
+  const rows = readRows(eventsLog);
+  const sessions = unacceptedMoveSessions(rows);
+  const tools = toolCallIndex(
+    rows.flatMap((row) => {
+      const event = asRow(row["payload"]);
+      const attempt = sessions.get(String(event?.["session_id"]));
+      return row["type"] === "harness.event" &&
+        event &&
+        attempt &&
+        (!applicable || applicable.has(attempt))
+        ? [event]
+        : [];
+    }),
+  );
+  return tools.length
+    ? `An unaccepted Claude transfer started ${tools.length} recorded tool action(s). The restored native history does not cover them. Check the workspace and the activity in ${eventsLog} before repeating an action.`
+    : "";
+}
+
 /**
  * Admitted steering messages of a run, once each, with delivery status, in
  * admission order. A message is delivered when any applicable attempt (all of
@@ -174,7 +212,25 @@ export function steeringFromRunLog(
   applicable?: ReadonlySet<string>,
 ): EvidenceSteering[] {
   const byId = new Map<string, EvidenceSteering & { refused: boolean }>();
-  for (const row of readRows(join(runDir, "events.jsonl"))) {
+  const rows = readRows(join(runDir, "events.jsonl"));
+  const discarded = unacceptedMoveSessions(rows);
+  const affected = new Set(discarded.values());
+  const received = new Set<string>();
+  if (affected.size)
+    for (const row of rows) {
+      const event = asRow(row["payload"]);
+      const status = asRow(event?.["payload"]);
+      if (
+        row["type"] === "harness.event" &&
+        status?.["code"] === "live_input_delivered" &&
+        typeof event?.["session_id"] === "string" &&
+        !discarded.has(event["session_id"]) &&
+        typeof event["attempt_id"] === "string" &&
+        typeof status["message_id"] === "string"
+      )
+        received.add(`${event["attempt_id"]}:${status["message_id"]}`);
+    }
+  for (const row of rows) {
     const payload = asRow(row["payload"]);
     const rowAttempt = payload?.["attempt_id"] ?? row["attempt_id"];
     if (applicable !== undefined && typeof rowAttempt === "string" && !applicable.has(rowAttempt))
@@ -184,8 +240,11 @@ export function steeringFromRunLog(
     if (!id || text === null) continue;
     const entry = byId.get(id) ?? { text, delivery: "uncertain" as const, refused: false };
     if (row["type"] === "message.accepted") byId.set(id, entry);
-    else if (row["type"] === "message.delivered") byId.set(id, { ...entry, delivery: "confirmed" });
-    else if (row["type"] === "message.refused") byId.set(id, { ...entry, refused: true });
+    else if (row["type"] === "message.delivered") {
+      const restsInCarriedHistory =
+        !affected.has(String(rowAttempt)) || received.has(`${rowAttempt}:${id}`);
+      byId.set(id, restsInCarriedHistory ? { ...entry, delivery: "confirmed" } : entry);
+    } else if (row["type"] === "message.refused") byId.set(id, { ...entry, refused: true });
   }
   return [...byId.values()]
     .filter((entry) => !entry.refused)

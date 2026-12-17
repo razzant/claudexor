@@ -1,22 +1,39 @@
 /** Private, exclusive custody journal. Reconciliation only observes processes. */
 import { randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   compareProcessBirth,
   createScopeCensusReader,
   defaultProcessIdentityService,
   isRunScopeMarkerName,
+  normalizeThroughExistingAncestor,
   type ProcessIdentity,
   type ScopeCensusReader,
+  type MoveLimit,
+  type MovedSubscription,
+  type SessionMoveBinding,
 } from "@claudexor/core";
 import { claudexorOwnedRoot } from "@claudexor/util";
+import {
+  sameStore,
+  sessionPathInStore,
+  storeIdentity,
+  type StoreIdentity,
+} from "./session-store-path.js";
 
 export interface FileProof {
   dev: number;
   ino: number;
   size: number;
   hash: string;
+}
+
+export interface HolderGrant {
+  subscription: MovedSubscription;
+  file: string;
+  store: StoreIdentity;
+  prefix: FileProof;
 }
 
 export interface MoveRecord {
@@ -26,65 +43,85 @@ export interface MoveRecord {
   owner: ProcessIdentity;
   runId: string | null;
   marker: string | null;
-  state: "prepared" | "launched" | "accepted" | "published" | "reverted";
+  state: "prepared" | "launched" | "accepted" | "published" | "settled";
+  kind: "same_store" | "transfer";
+  stores: { source: StoreIdentity; target: StoreIdentity };
+  terminated?: true;
+  progressed?: true;
   source: string;
   target: string;
   original: FileProof;
   staged?: FileProof;
   stagedSidecars?: string;
+  binding?: SessionMoveBinding;
+  targetLimit?: MoveLimit | null;
+  thread?: { threadId: string; turnId: string };
+  outcome?: "accepted" | "reversed";
+  note?: string | null;
+  grant?: HolderGrant;
 }
 const held = new Set<string>();
-const pathFor = (sid: string) => join(claudexorOwnedRoot(), "claude-session-moves", `${sid}.json`);
+const ownedRoot = () => normalizeThroughExistingAncestor(claudexorOwnedRoot());
+const pathFor = (sid: string) => {
+  if (!/^[A-Za-z0-9_-]+$/.test(sid)) throw new Error("Invalid Claude session id");
+  const root = ownedRoot();
+  return sessionPathInStore(root, join(root, "claude-session-moves", `${sid}.json`));
+};
+
+export function verifyMoveStores(record: MoveRecord): void {
+  for (const side of ["source", "target"] as const) {
+    const expected = record.stores[side];
+    if (!sameStore(expected, storeIdentity(expected.path)))
+      throw new Error(`Claude session store identity changed: ${expected.path}`);
+    const parent = dirname(record[side]);
+    if (sessionPathInStore(expected.path, parent) !== parent)
+      throw new Error(`Claude move contains a noncanonical path: ${record[side]}`);
+  }
+}
 
 export function readMove(sid: string): MoveRecord | null {
-  if (!/^[A-Za-z0-9_-]+$/.test(sid)) throw new Error("Invalid Claude session id");
+  const path = pathFor(sid);
   let record: MoveRecord;
   try {
-    record = JSON.parse(readFileSync(pathFor(sid), "utf8")) as MoveRecord;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw e;
+    record = JSON.parse(readFileSync(path, "utf8")) as MoveRecord;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
-  const owned = (file: string) => {
-    const rel = relative(claudexorOwnedRoot(), file);
-    return (
-      isAbsolute(file) &&
-      !isAbsolute(rel) &&
-      !rel.startsWith("..") &&
-      file.endsWith(`/${sid}.jsonl`.replaceAll("/", process.platform === "win32" ? "\\" : "/"))
-    );
-  };
   if (
     record.version !== 1 ||
     record.sid !== sid ||
-    !["prepared", "launched", "accepted", "published", "reverted"].includes(record.state) ||
+    !["prepared", "launched", "accepted", "published", "settled"].includes(record.state) ||
     !/^[\da-f-]{36}$/.test(record.nonce) ||
-    !owned(record.source) ||
-    !owned(record.target) ||
+    !record.stores ||
+    !["same_store", "transfer"].includes(record.kind) ||
+    basename(record.source) !== `${sid}.jsonl` ||
+    basename(record.target) !== `${sid}.jsonl` ||
     !Number.isSafeInteger(record.owner?.pid) ||
     record.owner.pid <= 0
   )
-    throw new Error(`Unreadable Claude move custody record: ${pathFor(sid)}`);
+    throw new Error(`Unreadable Claude move custody record: ${path}`);
+  if (record.state !== "settled") verifyMoveStores(record);
   return record;
 }
 
-function write(record: MoveRecord, exclusive: boolean): void {
+function write(record: MoveRecord, previousNonce?: string): void {
   const path = pathFor(record.sid);
   const temp = `${path}.write-${randomUUID()}`;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeFileSync(temp, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true });
   try {
-    if (exclusive) linkSync(temp, path);
+    if (previousNonce === undefined) linkSync(temp, path);
     else {
-      if (readMove(record.sid)?.nonce !== record.nonce) throw new Error("Claude move lost custody");
+      if (readMove(record.sid)?.nonce !== previousNonce)
+        throw new Error("Claude move lost custody");
       renameSync(temp, path);
-      return;
     }
   } finally {
     try {
       unlinkSync(temp);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
 }
@@ -92,23 +129,28 @@ function write(record: MoveRecord, exclusive: boolean): void {
 export function openMove(
   input: Omit<MoveRecord, "version" | "nonce" | "owner" | "state">,
 ): MoveRecord {
+  const previous = readMove(input.sid);
+  if (held.has(input.sid) || (previous && previous.state !== "settled"))
+    throw new Error(`Claude move is already in custody: ${input.sid}`);
   const record: MoveRecord = {
     ...input,
+    ...(previous?.grant?.file === input.source ? { grant: previous.grant } : {}),
     version: 1,
     nonce: randomUUID(),
     owner: defaultProcessIdentityService.self(),
     state: "prepared",
   };
-  write(record, true);
+  verifyMoveStores(record);
+  write(record, previous?.nonce);
   held.add(record.sid);
   return record;
 }
 
 export function updateMove(
   record: MoveRecord,
-  next: Partial<Pick<MoveRecord, "state" | "staged" | "stagedSidecars" | "marker">>,
+  next: Partial<Omit<MoveRecord, "owner" | "sid" | "nonce" | "version">>,
 ): void {
-  write({ ...record, ...next }, false);
+  write({ ...record, ...next }, record.nonce);
   Object.assign(record, next);
 }
 
@@ -121,17 +163,52 @@ export function closeMove(record: MoveRecord): void {
   parkMove(record);
 }
 
+export function settleMoveRecord(
+  record: MoveRecord,
+  outcome: "accepted" | "reversed",
+  note: string | null,
+): void {
+  const subscription = record.binding?.subscriptions?.[1];
+  const grant =
+    outcome === "reversed"
+      ? record.grant
+      : subscription && record.staged
+        ? { subscription, file: record.target, store: record.stores.target, prefix: record.staged }
+        : undefined;
+  if (record.binding || grant) {
+    updateMove(record, { state: "settled", outcome, note, grant });
+    parkMove(record);
+  } else closeMove(record);
+}
+
+export async function moveWriterGone(
+  record: MoveRecord,
+  census: ScopeCensusReader | null = createScopeCensusReader(process.platform),
+): Promise<boolean> {
+  if (record.state === "prepared" || record.terminated) return true;
+  if (!census || !record.marker || !isRunScopeMarkerName(record.marker)) return false;
+  const result = await census.census([record.marker]);
+  return (
+    result.status === "ok" && !result.unreadable && result.members.get(record.marker)?.length === 0
+  );
+}
+
 /** The daemon's writer lease serializes daemon generations; this set excludes
  * concurrent moves/reconciles on the current writer. Never infer vendor death
- * from the daemon's death: launched records need a complete scoped census. */
+ * from the daemon's death: launched records need positive scoped evidence. */
 export async function recoverMove(
   sid: string,
   settle: (record: MoveRecord) => string | null,
-  census: ScopeCensusReader | null = createScopeCensusReader(process.platform),
+  census?: ScopeCensusReader | null,
 ): Promise<string | null> {
-  const record = readMove(sid);
-  if (!record) return null;
-  const heldReason = `Claude native move is unresolved for ${sid}; kept ${record.source}.claudexor-moved-${record.nonce} and ${record.target}`;
+  let record: MoveRecord | null;
+  try {
+    record = readMove(sid);
+  } catch (error) {
+    return `Claude native move is unresolved for ${sid}: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (!record || record.state === "settled") return null;
+  const heldReason = `Claude native move is unresolved for ${sid}; retained custody at ${record.source} and ${record.target}`;
   if (held.has(sid)) return heldReason;
   if (record.owner.pid !== process.pid) {
     const current = defaultProcessIdentityService.read(record.owner.pid);
@@ -144,20 +221,15 @@ export async function recoverMove(
   }
   held.add(sid);
   try {
-    if (record.state === "launched" || record.state === "accepted") {
-      if (!census || !record.marker || !isRunScopeMarkerName(record.marker)) return heldReason;
-      const result = await census.census([record.marker]);
-      if (
-        result.status !== "ok" ||
-        result.unreadable ||
-        result.members.get(record.marker)?.length !== 0
-      )
-        return heldReason;
-    }
+    if (
+      (record.state === "launched" || record.state === "accepted") &&
+      !(await moveWriterGone(record, census))
+    )
+      return heldReason;
     if (readMove(sid)?.nonce !== record.nonce) return heldReason;
     return settle(record);
-  } catch (e) {
-    return `${heldReason}: ${e instanceof Error ? e.message : String(e)}`;
+  } catch (error) {
+    return `${heldReason}: ${error instanceof Error ? error.message : String(error)}`;
   } finally {
     held.delete(sid);
   }

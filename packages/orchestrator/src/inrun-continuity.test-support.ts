@@ -258,7 +258,8 @@ export async function run(scenario: Scenario) {
         ...ctx,
         spec,
         emit,
-        context: context.beforeMovedResume ? context : undefined,
+        context:
+          context.beforeMovedResume || context.mayConsentToAccountSwitch ? context : undefined,
       });
     },
   };

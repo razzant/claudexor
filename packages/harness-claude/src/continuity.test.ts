@@ -46,7 +46,7 @@ describe("claude continuity", () => {
     expect(claudeStoreDir({ [CONTINUITY_PROFILE_LOCATOR_ENV]: a })).toBe(a);
   });
 
-  it("locates the transcript under the cwd's project dir, with its tool-results sidecar; newest wins elsewhere", async () => {
+  it("locates the unique transcript and its tool-results even after a change of cwd", async () => {
     const root = process.env.CLAUDEXOR_CONFIG_DIR!;
     const a = store(root, "a");
     const env = { [CONTINUITY_PROFILE_LOCATOR_ENV]: a };
@@ -66,6 +66,18 @@ describe("claude continuity", () => {
       env,
     );
     expect(other).toMatchObject({ found: true, file });
+  });
+
+  it("refuses to choose between two ordinary resume histories with the same id", async () => {
+    const a = store(process.env.CLAUDEXOR_CONFIG_DIR!, "ambiguous");
+    seed(a, "/w", "ambiguous", false);
+    seed(a, "/other", "ambiguous", false);
+    await expect(
+      claudeContinuity.locate(
+        { nativeSessionId: "ambiguous", cwd: "/w" },
+        { [CONTINUITY_PROFILE_LOCATOR_ENV]: a },
+      ),
+    ).rejects.toThrow("Ambiguous Claude transcript");
   });
 
   it("moves the transcript and its sidecar into the target store at the target cwd, then retires the source", async () => {

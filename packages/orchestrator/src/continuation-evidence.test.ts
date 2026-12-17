@@ -14,6 +14,7 @@ import {
   diffStatFromPatch,
   steeringFromRunLog,
   toolCallIndex,
+  unacceptedMoveWork,
 } from "./continuation-evidence-io.js";
 
 const roots: string[] = [];
@@ -223,6 +224,54 @@ describe("evidence collector (I/O)", () => {
     expect(toolCallIndex([{ type: "tool_call", text: "Grep for x\nmore" }])).toEqual([
       { name: "Grep for x", target: null, resolved: false },
     ]);
+  });
+
+  it("retains steering and tools from a reversed physical try as reconciliation evidence, not part of the restored history", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cx-reversed-evidence-"));
+    roots.push(dir);
+    const row = (type: string, payload: Record<string, unknown>) =>
+      JSON.stringify({ type, payload });
+    const delivered = (id: string, nativeTry: string) => [
+      row("message.accepted", { message_id: id, text: id }),
+      row("harness.event", {
+        attempt_id: "a01",
+        session_id: nativeTry,
+        type: "status",
+        payload: { code: "live_input_delivered", message_id: id },
+      }),
+      row("message.delivered", { attempt_id: "a01", message_id: id, text: id }),
+    ];
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      [
+        ...delivered("A correction", "try-a"),
+        ...delivered("B correction", "try-b"),
+        row("harness.event", {
+          attempt_id: "a01",
+          session_id: "try-a",
+          type: "tool_call",
+          tool: { name: "Read" },
+        }),
+        row("harness.event", {
+          attempt_id: "a01",
+          session_id: "try-b",
+          type: "tool_call",
+          tool: { name: "Edit" },
+        }),
+        row("run.continuity", {
+          harness_id: "claude",
+          attempt_id: "a01",
+          session_id: "try-b",
+          move_outcome: "reversed",
+        }),
+      ].join("\n"),
+    );
+    expect(steeringFromRunLog(dir)).toEqual([
+      { text: "A correction", delivery: "confirmed" },
+      { text: "B correction", delivery: "uncertain" },
+    ]);
+    expect(unacceptedMoveWork(dir, new Set(["a01"]))).toContain("1 recorded tool action(s)");
+    expect(unacceptedMoveWork(dir, new Set(["other"]))).toBe("");
   });
 
   it("a repeated untyped edit frame (pre-#410 codex log) is one call whose completion is not confirmed", () => {

@@ -29,6 +29,7 @@ import { readlessWorkOrder } from "./continuation-evidence.js";
 import {
   diffStatFromPatch,
   steeringFromRunLog,
+  unacceptedMoveWork,
   workOrderFile,
 } from "./continuation-evidence-io.js";
 import { completeInputPath, type UncertainInput } from "./continuation-input.js";
@@ -130,11 +131,16 @@ export interface ComposedContinuedTry {
   capsule: SessionCapsule | null;
 }
 
-function profileRef(deps: InRunContinuityDeps, spec: HarnessRunSpec, profileId: string | null) {
+function profileRef(
+  deps: InRunContinuityDeps,
+  spec: HarnessRunSpec,
+  profileId: string | null,
+  heldFile?: string | null,
+) {
   const row = registryProfile(deps.registry, profileId, deps.adapter.id);
   return {
     profileId,
-    env: storeEnvFor(spec.env, row),
+    env: storeEnvFor(spec.env, row, heldFile),
     storeLocator: row?.isolation_locator ?? null,
   };
 }
@@ -160,6 +166,7 @@ export async function composeContinuedTry(
       deps,
       facts.runSpec,
       ctx.capsule ? ctx.capsule.holderProfileId : from,
+      ctx.capsule?.file,
     ),
     targetProfile: profileRef(deps, base, to),
     effectiveModel,
@@ -222,7 +229,10 @@ export async function composeContinuedTry(
       cause,
       completed,
       uncertainInput: ctx.uncertainInput,
-      callerText: null,
+      callerText:
+        deps.adapter.id === "claude"
+          ? unacceptedMoveWork(deps.runDir, carriedRunAttempts(deps))
+          : null,
     });
     // A null hint must not re-resolve to another default on any continued try:
     // native and packet carriers pin the attested model, but only an id the route itself
@@ -467,7 +477,7 @@ export async function relocateCapsule(
   const located = await relocateSessionCapsule(
     capsule,
     deps.adapter.continuity,
-    storeEnvFor(runSpec.env, holder),
+    storeEnvFor(runSpec.env, holder, capsule.file),
   );
   if (located.located !== true) return capsule;
   writeSessionCapsule(deps.attemptDir, located.capsule);

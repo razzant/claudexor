@@ -14,16 +14,17 @@ export class NativeTry {
   expected: string | null = null;
   private success = false;
   retryableTerminal = false;
+  terminalQuota = false;
   private sawEffects = false;
   private cleanExit = false;
-  private progressedUnderMatch = false;
+  progressedUnderMatch = false;
   private sawRejection = false;
 
   begin(spec: HarnessRunSpec) {
     this.identity = "not_applicable";
     this.inputTokens = null;
     this.started = null;
-    this.retryableTerminal = this.sawEffects = false;
+    this.retryableTerminal = this.terminalQuota = this.sawEffects = false;
     this.expected = spec.resume_session_id ?? null;
     this.success = this.cleanExit = this.progressedUnderMatch = this.sawRejection = false;
     this.models.begin(spec.model_hint ?? null);
@@ -37,7 +38,10 @@ export class NativeTry {
     move: PendingMove | undefined,
   ): { rejected?: boolean; mismatch?: string } {
     this.models.observe(ev);
-    if (ev.type === "error") this.retryableTerminal = ev.transient != null;
+    if (ev.type === "error") {
+      this.retryableTerminal = ev.transient != null;
+      this.terminalQuota = ev.rate_limit != null || ev.payload?.["api_error_status"] === 429;
+    }
     this.sawEffects ||= marksAgentProgress(ev) || (ev.type === "message" && ev.final === true);
     if (this.expected && ev.type === "usage" && this.inputTokens === null)
       this.inputTokens =
@@ -57,8 +61,6 @@ export class NativeTry {
       this.expected !== null && (deps.adapter.continuity?.rejectsCarriedState?.(ev) ?? false);
     if (move) {
       this.sawRejection ||= rejected;
-      if (ev.type === "status" && ev.payload?.["account_switch_consent"] === "passed")
-        move.consentPassed = true;
       if (this.identity === "matched_before_effects") {
         if (ev.type === "status" && typeof ev.payload?.["claude_result_success"] === "boolean")
           this.success = ev.payload["claude_result_success"] === true;
@@ -106,15 +108,14 @@ export class NativeTry {
   }
 
   acceptsMove(facts: TryFacts | undefined): boolean {
-    return Boolean(
-      facts &&
-      this.identity === "matched_before_effects" &&
+    if (this.identity !== "matched_before_effects") return false;
+    if (this.progressedUnderMatch) return true;
+    return (
+      this.success &&
+      this.cleanExit &&
       !this.sawRejection &&
-      !facts.aborted &&
-      !facts.stopped &&
-      !facts.budgetStopped &&
-      !facts.requestRefused &&
-      ((!facts.harnessErrored && this.success && this.cleanExit) || this.progressedUnderMatch),
+      (!facts ||
+        !(facts.aborted || facts.budgetStopped || facts.requestRefused || facts.harnessErrored))
     );
   }
 }

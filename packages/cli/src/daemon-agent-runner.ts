@@ -31,7 +31,11 @@ import {
   resolveThreadExecutionWorkspace,
   threadRunStartRequiresGit,
 } from "./thread-execution-workspace.js";
-import { threadRunResumeInputs, threadContinuityContext } from "./thread-continuity-context.js";
+import {
+  reconcileClaudeThread,
+  threadRunResumeInputs,
+  threadContinuityContext,
+} from "./thread-continuity-context.js";
 import { continuationForRun } from "./continue-from-run.js";
 import { createRunTimeLimit } from "./run-time-limit.js";
 import { daemonRunScopeIndex } from "./run-scope-index.js";
@@ -194,6 +198,7 @@ export function createDaemonAgentRunner(deps: {
     };
     // INV-135 precedence: explicit per-turn profile > thread sticky >
     // unpinned; an explicit NULL forces unpinned (release wave round-11).
+    if (p.harnesses?.includes("claude") !== false) await reconcileClaudeThread(threads, threadId);
     const requestedProfileId = runCredentialProfileId(
       p,
       (id) => threads.getThread(id)?.credential_profile_id,

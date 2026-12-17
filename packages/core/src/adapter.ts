@@ -1,6 +1,12 @@
 import type { NativeHomeLifetime } from "./native-home-lifetime.js";
 import type { CredentialProfileProbeOptions } from "./credential-selection.js";
 import type {
+  MovedSubscription,
+  MoveLimit,
+  SessionMoveBinding,
+  SettledSessionMove,
+} from "./session-move-custody.js";
+import type {
   AccountIdentity,
   AuthPreference,
   AuthSourceKind,
@@ -422,6 +428,8 @@ export type EnvMap = Record<string, string | null | undefined>;
  * `CODEX_HOME`), so the engine never spells a vendor variable (INV-135).
  */
 export const CONTINUITY_PROFILE_LOCATOR_ENV = "CLAUDEXOR_PROFILE_LOCATOR";
+export const CONTINUITY_PROFILE_KIND_ENV = "CLAUDEXOR_CONTINUITY_PROFILE_KIND";
+export const CONTINUITY_HELD_FILE_ENV = "CLAUDEXOR_CONTINUITY_HELD_FILE";
 
 /**
  * The typed `payload.code` of the error event an adapter yields when the
@@ -448,7 +456,7 @@ export type ContinuityLocateResult = LocatedNativeSession | { found: false };
 export interface HarnessRunContext {
   /** Check this invocation and both current registry rows for vendor move consent. */
   mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
-  beforeMovedResume?: (env: EnvMap) => void;
+  beforeMovedResume?: (env: EnvMap, effectiveStore?: string) => void;
 }
 
 export type ContinuityMoveResult =
@@ -464,10 +472,15 @@ export type ContinuityMoveResult =
 
 export interface ReversibleSessionMove {
   target: LocatedNativeSession;
+  kind?: "same_store" | "transfer";
   /** Truthful even on abrupt Stop, before settlement is available. */
   recoveryPaths: { sourceBackup: string; target: string };
-  beforeLaunch?(env: EnvMap): void;
-  accepted?(): void;
+  bind?(binding: SessionMoveBinding): void;
+  beforeLaunch?(env: EnvMap, effectiveStore?: string): void;
+  observeExit?(): void;
+  observeProgress?(thread?: { threadId: string; turnId: string }): void;
+  writerGone?(): Promise<boolean>;
+  accepted?(limit: MoveLimit | null, thread?: { threadId: string; turnId: string }): void;
   retain?(): void;
   /** Verify the exact staged byte prefix AND growth at the destination. */
   targetContinued(): boolean;
@@ -496,7 +509,16 @@ export interface ReversibleSessionMove {
 export interface HarnessContinuityCapability {
   /** Reconcile this exact id before an already-bound thread chooses its carrier.
    * Returns a diagnostic when native resume must give way to the thread packet. */
-  resumeBlocked?(nativeSessionId: string): Promise<string | null>;
+  resumeBlocked?(
+    nativeSessionId: string,
+    scope?: { cwd: string; env: EnvMap },
+  ): Promise<string | null>;
+  acceptedSubscription?(nativeSessionId: string): MovedSubscription | null;
+  settledMove?(ref: {
+    nativeSessionId: string;
+    runId: string;
+    attemptId: string;
+  }): Promise<SettledSessionMove | null>;
   locate(
     ref: { nativeSessionId: string; cwd: string },
     env: EnvMap,

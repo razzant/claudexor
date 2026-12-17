@@ -27,7 +27,7 @@ export function executionRunConfig(root: string, snapshot?: RunDefaultsSnapshot)
   for (const id of new Set([...Object.keys(harnesses), ...Object.keys(defaults.harnesses)])) {
     const frozen = defaults.harnesses[id] ?? empty;
     harnesses[id] = {
-      ...(harnesses[id] ?? GlobalConfig.shape.harnesses.removeDefault().valueSchema.parse({})),
+      ...(harnesses[id] ?? GlobalConfig.shape.harnesses.parse({ [id]: {} })[id]!),
       ...frozen,
     };
   }

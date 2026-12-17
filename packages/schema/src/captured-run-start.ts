@@ -7,6 +7,7 @@ import { AuthPreference, NonBlankString } from "./primitives.js";
  * trust, quotas, capabilities and paid-fallback policy are read afresh. */
 const HarnessDefaults = GlobalConfig.shape.harnesses
   .removeDefault()
+  .innerType()
   .valueSchema.pick({
     default_model: true,
     effort: true,

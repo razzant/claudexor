@@ -16,6 +16,7 @@ import { redactSecrets } from "@claudexor/util";
 import type { CredentialHonoredObservation, HarnessAdapter } from "@claudexor/core";
 import type { EventLog } from "@claudexor/event-log";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
+import { storeEnvFor } from "./session-capsule.js";
 import {
   applicableCredentialUnusable,
   composeCredentialProfileEvidence,
@@ -415,11 +416,15 @@ export async function resumeReadySessionForProfile(
   profile: CredentialProfile | null,
   adapter: HarnessAdapter | undefined,
   log: Pick<EventLog, "emit"> | undefined,
+  scope?: { cwd: string; env: Record<string, string> | null },
 ): Promise<string | null> {
   const id = resumeSessionForProfile(cached, profile);
   if (!id || !adapter?.continuity?.resumeBlocked) return id;
   const reason = await adapter.continuity
-    .resumeBlocked(id)
+    .resumeBlocked(
+      id,
+      scope ? { cwd: scope.cwd, env: storeEnvFor(scope.env ?? undefined, profile) } : undefined,
+    )
     .catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
   if (!reason) return id;
   if (log)

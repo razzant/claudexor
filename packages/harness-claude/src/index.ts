@@ -41,7 +41,11 @@ import {
 export { CLAUDE_MANAGED_LOGIN } from "./capability-profile.js";
 import { claudeInstallation, claudeMissingDetail } from "./doctor-remedy.js";
 import { claudeDoctor } from "./doctor.js";
-import { claudeNativeEnv, defaultNativeClaudeConfigDir } from "./native-home.js";
+import {
+  claudeNativeEnv,
+  claudeOAuthConfigDir,
+  defaultNativeClaudeConfigDir,
+} from "./native-home.js";
 export {
   claudeAccountIdentity,
   defaultNativeClaudeConfigDir,
@@ -438,7 +442,10 @@ async function* runClaude(
   // Images ride ONLY the stdin stream-json transport, so an attachment forces
   // the interactive path even with no interaction channel (control frames then
   // auto-decline). claudeArgsForSpec(interactive) selects --input-format stream-json.
-  const interactive = channel !== undefined || attachmentBlocks.length > 0;
+  // A moved resume also sends a prompt UUID, so an earlier turn's result
+  // cannot certify acceptance of the new holder.
+  const interactive =
+    channel !== undefined || attachmentBlocks.length > 0 || Boolean(context?.beforeMovedResume);
   // The prompt frame's uuid: live input tells this prompt's own result from
   // a resumed session's earlier one by it (#536).
   const promptUuid = randomUUID();
@@ -599,6 +606,9 @@ async function* runClaude(
           effort.resolution.submitted,
           instructionsPath,
         ),
+        subscriptionSource === "oauth_token_env"
+          ? claudeOAuthConfigDir(env)
+          : (env.CLAUDE_CONFIG_DIR ?? undefined),
       ),
       spec,
       env,
@@ -609,7 +619,12 @@ async function* runClaude(
         const processed = observeProcessing ? observeProcessing(obj, parsed, sessionId) : parsed;
         const out = moved.observe(
           obj,
-          live.observe(obj, observePromptCache(obj, processed, sessionId), sessionId),
+          live.observe(
+            obj,
+            observePromptCache(obj, processed, sessionId),
+            sessionId,
+            Boolean(context?.beforeMovedResume),
+          ),
         );
         if (out) {
           for (const ev of out) {
@@ -642,3 +657,4 @@ async function* runClaude(
   yield* moved.disclose(live.stream(spec.session_id, promptUuid, withClaudeVendorFailure(events)));
 }
 export { claudeResourceReason, claudeResetDescription } from "./account-resources.js";
+export { reconcileClaudeMove } from "./session-move.js";

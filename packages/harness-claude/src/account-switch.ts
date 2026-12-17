@@ -11,9 +11,10 @@
 import type { HarnessRunContext } from "@claudexor/core";
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
-import { reconcileClaudeMove } from "./session-move.js";
+import { acceptedClaudeSubscription, reconcileClaudeMove } from "./session-move.js";
 import { readMove } from "./session-move-record.js";
 import { isSuccessResultFrame, isResultFrame } from "./interactive.js";
+import { FOREIGN_RESULT } from "./live-input.js";
 import { claudeRunPatchPath, probeClaudeHelp } from "./effort-probe.js";
 
 export const CLAUDE_ACCOUNT_SWITCH_FLAG = "--allow-account-switch";
@@ -69,20 +70,39 @@ export async function prepareMovedInvocation(
     payload,
   });
   return {
-    launch(args: string[]) {
+    launch(args: string[], effectiveStore?: string) {
       return {
         args,
         ...(sid
           ? {
               beforeSpawn: () => {
-                if (beforeMovedResume) beforeMovedResume(spec.env ?? {});
-                else if (readMove(sid))
-                  throw new Error(`Native Claude resume has pending move custody: ${sid}`);
-                if (supported && check?.(spec)) {
+                if (beforeMovedResume) {
+                  if (!effectiveStore)
+                    throw new Error("Claude moved resume has no verified spawn store");
+                  beforeMovedResume(spec.env ?? {}, effectiveStore);
+                } else {
+                  const record = readMove(sid);
+                  if (record && record.state !== "settled")
+                    throw new Error(`Native Claude resume has pending move custody: ${sid}`);
+                }
+                if (
+                  supported &&
+                  check?.(spec) &&
+                  (beforeMovedResume ||
+                    (effectiveStore && acceptedClaudeSubscription(sid, effectiveStore)))
+                ) {
                   args.push(CLAUDE_ACCOUNT_SWITCH_FLAG);
                   flagPassed = true;
                 }
               },
+              ...(beforeMovedResume || supported
+                ? {
+                    onLaunched: () => {
+                      nativeOutput = true;
+                    },
+                    reportObservedExit: true,
+                  }
+                : {}),
             }
           : {}),
       };
@@ -93,12 +113,19 @@ export async function prepareMovedInvocation(
         !beforeMovedResume ||
         !raw ||
         typeof raw !== "object" ||
+        !events?.some((event) => event.type !== "usage") ||
+        events.some((event) => event.payload?.["code"] === FOREIGN_RESULT) ||
         !isResultFrame(raw as Record<string, unknown>)
       )
         return events;
+      const frame = raw as Record<string, unknown>;
       return [
         ...(events ?? []),
-        status({ claude_result_success: isSuccessResultFrame(raw as Record<string, unknown>) }),
+        status({
+          claude_result_success:
+            isSuccessResultFrame(frame) &&
+            (frame.subtype === "success" || frame.is_error === false),
+        }),
       ];
     },
     async *disclose(events: AsyncIterable<HarnessEvent>) {

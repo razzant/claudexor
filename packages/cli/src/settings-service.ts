@@ -514,7 +514,7 @@ export function applyHarnessSettingsPatches(
         { status: 400, code: "invalid_request" },
       );
     }
-    const base = next[id] ?? GlobalConfig.shape.harnesses.removeDefault().valueSchema.parse({});
+    const base = next[id] ?? GlobalConfig.shape.harnesses.parse({ [id]: {} })[id]!;
     next[id] = {
       ...base,
       enabled: patch.enabled ?? base.enabled,

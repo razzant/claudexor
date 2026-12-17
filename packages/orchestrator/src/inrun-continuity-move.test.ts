@@ -1,5 +1,5 @@
 /** Agent/Ask using real Claude custody on scripted native attempts. */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
 import {
   appendFileSync,
   existsSync,
@@ -8,9 +8,15 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { moveClaudeSession, reconcileClaudeMove } from "../../harness-claude/src/session-move.js";
+import { basename, dirname, join } from "node:path";
+import {
+  acceptedClaudeSubscription,
+  moveClaudeSession,
+  reconcileClaudeMove,
+  settledClaudeMove,
+} from "../../harness-claude/src/session-move.js";
 import { RunContinuityReceipt, type QuotaSnapshot } from "@claudexor/schema";
+import { isRunScopeMarkerName } from "@claudexor/core";
 import { runExecutionFacts, continuedTryStarted } from "@claudexor/workspace";
 import {
   fileStoreContinuity,
@@ -21,11 +27,12 @@ import {
 } from "./inrun-continuity.test-support.js";
 
 type Ctx = Parameters<Parameters<typeof run>[0]["script"]>[0];
-const SID = "v3-custody";
+let SID: string;
 const DECISION = "A-ONLY-DECISION";
 let testStore: string;
 beforeEach(() => {
   testStore = mkdtempSync(join(process.env.CLAUDEXOR_CONFIG_DIR!, "moved-test-"));
+  SID = basename(testStore);
 });
 afterEach(() => {
   rmSync(testStore, { recursive: true, force: true });
@@ -35,6 +42,8 @@ const transcript = (profile: string) =>
   join(storeRoot(), `store-${profile}`, "sessions", `${SID}.jsonl`);
 const continuity = (afterMove?: () => void) =>
   fileStoreContinuity({
+    acceptedSubscription: acceptedClaudeSubscription,
+    settledMove: settledClaudeMove,
     async move(located, _from, env, _cwd, runId) {
       const target = join(String(env.CLAUDEXOR_PROFILE_LOCATOR), "sessions");
       const moved = moveClaudeSession(located.file, SID, target, runId);
@@ -60,7 +69,7 @@ const completed = (emit: Ctx["emit"], exit_code = 0) =>
 for (const stop of [
   "typed rejection",
   "unknown error",
-  "no events after init",
+  "init-only clean exit",
   "false success",
   "late init",
   "B appended then died",
@@ -84,7 +93,10 @@ for (const stop of [
           yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
         }
         yield init(emit);
-        if (stop === "no events after init") return;
+        if (stop === "init-only clean exit") {
+          yield completed(emit);
+          return;
+        }
         if (stop === "false success") {
           yield emit({ type: "status", payload: { claude_result_success: false } });
           yield completed(emit);
@@ -110,7 +122,8 @@ for (const stop of [
     ]);
     expect(o.capsule).toMatchObject({ holderProfileId: "a", nativeSessionId: SID });
     expect(o.resumable).toMatchObject({
-      cause: "other",
+      cause: "pool_exhausted",
+      limitCode: "credential_pool_exhausted",
       resetsAt: RESET,
       session: { holderProfileId: "a", nativeSessionId: SID },
     });
@@ -138,6 +151,9 @@ it("accepts B only with ordered evidence and verified growth, then publishes its
         return;
       }
       expect(context?.mayConsentToAccountSwitch?.(spec)).toBe(true);
+      expect(
+        Object.entries(spec.env).some(([key, value]) => isRunScopeMarkerName(key) && value === "1"),
+      ).toBe(true);
       yield emit({ type: "status", payload: { account_switch_consent: "passed" } });
       yield init(emit);
       expect(observed.map((row) => row[3])).toEqual(["a"]);
@@ -162,6 +178,29 @@ it("accepts B only with ordered evidence and verified growth, then publishes its
   expect(o.receipts[0]).toMatchObject({ sourceRetirement: "retired" });
   expect(RunContinuityReceipt.parse(o.receipts[0])).toEqual(o.receipts[0]);
   expect(readFileSync(transcript("b"), "utf8")).toContain("B accepted");
+  for (const allow of [true, false]) {
+    const next = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["b"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      pinned: "b",
+      harnessSettings: { allow_account_switch: allow },
+      input: {
+        threadId: "thread-claude",
+        resumeSessions: { claude: { sessionId: SID, profileId: "b" } },
+      },
+      script: function* ({ emit, resume, spec, context }) {
+        expect(resume).toBe(SID);
+        expect(context?.mayConsentToAccountSwitch?.(spec)).toBe(allow);
+        yield init(emit);
+        yield emit({ type: "message", final: true, text: "continued" });
+        yield completed(emit);
+      },
+    });
+    expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+  }
 });
 
 it("continues by packet when a target exists; fails neither the run nor the target's data", async () => {
@@ -257,7 +296,13 @@ it.each(["a", "b", "pinned-b"])(
         }
         snapshots.push(quota("b", bReset, 1));
         yield init(ctx.emit);
-        yield* limit(ctx.emit, bReset);
+        yield ctx.emit({
+          type: "error",
+          error: "fixture quota refusal",
+          payload: { api_error_status: 429 },
+          rate_limit: { resets_at: bReset, retry_delay_ms: null, constraint_id: "five_hour" },
+        });
+        yield completed(ctx.emit, 1);
       },
     });
     expect(first.result.lifecycle, first.result.summary).toBe("failed");
@@ -278,7 +323,6 @@ it.each(["a", "b", "pinned-b"])(
       storeRoot: storeRoot(),
       continuity: continuity(),
       input: {
-        continueFrom: first.result.runId,
         continuation: {
           retain: false,
           from: {
@@ -366,7 +410,7 @@ it("re-briefs an already bound Claude thread while its recorded move is unresolv
       harnessId: "claude",
       profiles: ["a"],
       storeRoot: storeRoot(),
-      continuity: fileStoreContinuity({ resumeBlocked: reconcileClaudeMove }),
+      continuity: fileStoreContinuity({ resumeBlocked: (id) => reconcileClaudeMove(id) }),
       input: {
         threadId: "thread-fixture",
         resumeSessions: { claude: { sessionId: SID, profileId: "a" } },
@@ -406,4 +450,101 @@ it("re-briefs an already bound Claude thread while its recorded move is unresolv
   } finally {
     await move.reverse();
   }
+});
+
+it.each(["agent", "ask"] as const)(
+  "%s: a clean target exit without accepted work fails, with A's own limit",
+  async (mode) => {
+    const o = await run({
+      mode,
+      harnessId: "claude",
+      profiles: ["a", "b"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      script: function* (ctx) {
+        if (ctx.profile === "a") {
+          if (mode === "agent") writeFileSync(join(ctx.spec.cwd, "unfinished.txt"), "first part\n");
+          yield* prior(ctx);
+          return;
+        }
+        yield init(ctx.emit);
+        yield completed(ctx.emit);
+      },
+    });
+    expect(o.result.lifecycle).toBe("failed");
+    expect(o.resumable).toMatchObject({
+      cause: "pool_exhausted",
+      limitCode: "credential_pool_exhausted",
+      resetsAt: RESET,
+      session: { holderProfileId: "a", nativeSessionId: SID },
+    });
+    expect(existsSync(join(o.result.runDir, "final", "resumable.yaml"))).toBe(true);
+    expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
+    expect(existsSync(transcript("b"))).toBe(false);
+  },
+);
+
+it("keeps an unaccepted moved transcript when the terminal event cannot prove the writer stopped", async () => {
+  const base = continuity();
+  const unresolved = fileStoreContinuity({
+    ...base,
+    async move(...args) {
+      const move = await base.move(...args);
+      if (move.ok && move.custody) move.custody.writerGone = async () => false;
+      return move;
+    },
+  });
+  const o = await run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: storeRoot(),
+    continuity: unresolved,
+    script: function* (ctx) {
+      if (ctx.profile === "a") {
+        yield* prior(ctx);
+        return;
+      }
+      yield init(ctx.emit);
+    },
+  });
+  expect(o.result.lifecycle).toBe("failed");
+  expect(o.spawns).toHaveLength(2);
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "kept" });
+  expect(readFileSync(transcript("b"), "utf8")).toContain(DECISION);
+  expect(existsSync(transcript("a"))).toBe(false);
+});
+
+it("holds B after verified growth and matched tool progress followed by a non-quota API error", async () => {
+  const o = await run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    maxRetries: 0,
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    script: function* (ctx) {
+      if (ctx.profile === "a") {
+        yield* prior(ctx);
+        return;
+      }
+      yield init(ctx.emit);
+      appendFileSync(transcript("b"), "B acted\n");
+      yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield ctx.emit({
+        type: "error",
+        error: "fixture overload",
+        payload: { api_error_status: 529 },
+      });
+      yield completed(ctx.emit, 1);
+    },
+  });
+  expect(o.result.lifecycle).toBe("failed");
+  expect(o.resumable).toMatchObject({
+    resetsAt: null,
+    session: { holderProfileId: "b", nativeSessionId: SID },
+  });
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
+  expect(readFileSync(transcript("b"), "utf8")).toContain("B acted");
+  expect(existsSync(transcript("a"))).toBe(false);
 });

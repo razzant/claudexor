@@ -3,8 +3,12 @@
  * and a target that did not accept the session gets its staged copy rolled back.
  */
 import { readMove, parkMove } from "./session-move-record.js";
-import { reconcileClaudeMove } from "./session-move.js";
-import { afterEach, describe, expect, it } from "vitest";
+import {
+  acceptedClaudeSubscription,
+  reconcileClaudeMove,
+  settledClaudeMove,
+} from "./session-move.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   appendFileSync,
   existsSync,
@@ -18,8 +22,22 @@ import {
   readFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
+import { CONTINUITY_PROFILE_KIND_ENV, CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
 import { claudeContinuity, claudeProjectDirName } from "./continuity.js";
+
+const fault = vi.hoisted(() => ({
+  beforeLink: undefined as ((from: string, to: string) => void) | undefined,
+}));
+vi.mock("node:fs", async (load) => {
+  const fs = await load<typeof import("node:fs")>();
+  return {
+    ...fs,
+    linkSync(from: string, to: string) {
+      fault.beforeLink?.(from, to);
+      fs.linkSync(from, to);
+    },
+  };
+});
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((r) => rmSync(r, { recursive: true, force: true })), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
@@ -144,9 +162,20 @@ describe("Claude move custody", () => {
     "restores A and quarantines B's %s evidence",
     async (kind) => {
       const f = await setup(`reversal-${kind.replaceAll(" ", "-")}`, kind === "shared store");
+      if (kind === "shared store") {
+        expect(readMove(f.sid)?.kind).toBe("same_store");
+        expect(f.target.file).toBe(f.source);
+        const original = readFileSync(f.source, "utf8");
+        expect(await f.reverse()).toMatchObject({ restored: true, cleanTarget: true });
+        expect(readFileSync(f.source, "utf8")).toBe(original);
+        expect(readFileSync(join(f.target.sidecars[0]!, "tool-results", "big.txt"), "utf8")).toBe(
+          "spilled output\n",
+        );
+        expect(readMove(f.sid)).toBeNull();
+        return;
+      }
       const initial = readFileSync(f.recoveryPaths.sourceBackup, "utf8");
-      if (kind === "changed bytes" || kind === "shared store")
-        appendFileSync(f.target.file, "not accepted\n");
+      if (kind === "changed bytes") appendFileSync(f.target.file, "not accepted\n");
       if (kind === "same-size rewrite") {
         writeFileSync(f.target.file, "X".repeat(initial.length));
         expect(f.targetContinued()).toBe(false);
@@ -156,7 +185,7 @@ describe("Claude move custody", () => {
       expect(result).toMatchObject({ restored: true });
       expect(result.note).toContain("Quarantined target sidecars");
       expect(readFileSync(f.source, "utf8")).toBe(initial);
-      if (kind !== "shared store") expect(existsSync(f.target.file)).toBe(false);
+      expect(existsSync(f.target.file)).toBe(false);
       expect(readMove(f.sid)).toBeNull();
     },
   );
@@ -183,6 +212,23 @@ describe("Claude move custody", () => {
       if (kind === "byte-identical replacement")
         expect(readFileSync(quarantine, "utf8")).toBe(original);
       else expect(existsSync(quarantine)).toBe(false);
+    },
+  );
+
+  it.each(["truncate", "same-size rewrite"])(
+    "retains the intact staged transcript when A's inode is damaged: %s",
+    async (change) => {
+      const f = await setup(`damaged-${change.replaceAll(" ", "-")}`);
+      const original = readFileSync(f.target.file, "utf8");
+      const damage = change === "truncate" ? "" : "x".repeat(original.length);
+      writeFileSync(f.recoveryPaths.sourceBackup, damage);
+      expect(await f.reverse()).toMatchObject({
+        restored: false,
+        note: expect.stringContaining("Source transcript bytes changed"),
+      });
+      expect(readFileSync(f.target.file, "utf8")).toBe(original);
+      expect(readFileSync(f.recoveryPaths.sourceBackup, "utf8")).toBe(damage);
+      expect(readMove(f.sid)).not.toBeNull();
     },
   );
 
@@ -215,7 +261,7 @@ describe("Claude move custody", () => {
     if (phase.startsWith("launched")) f.beforeLaunch?.({ [marker]: "1" });
     if (phase === "accepted" || phase === "published") {
       appendFileSync(f.target.file, "accepted turn\n");
-      f.accepted?.();
+      f.accepted?.(null);
     }
     const record = readMove(f.sid)!;
     if (phase === "published") {
@@ -258,5 +304,152 @@ describe("Claude move custody", () => {
     );
     expect(second).toMatchObject({ ok: false, reason: expect.stringContaining("unresolved") });
     expect((await f.reverse()).restored).toBe(true);
+  });
+
+  it("restores A's transcript and spill when a foreign B appears after A is set aside", async () => {
+    const { a, b, envA, envB } = pair("foreign-at-install");
+    const sid = "foreign-at-install";
+    const source = seed(a, "/w", sid, true);
+    const original = readFileSync(source);
+    const target = join(b, "projects", claudeProjectDirName("/target"), `${sid}.jsonl`);
+    let raced = false;
+    fault.beforeLink = (_from, to) => {
+      if (to === target) {
+        expect(existsSync(source)).toBe(false);
+        writeFileSync(target, "foreign session\n", { flag: "wx" });
+        raced = true;
+      }
+    };
+    try {
+      const result = await claudeContinuity.move(
+        { file: source, sidecars: [], nativeSessionId: sid },
+        envA,
+        envB,
+        "/target",
+      );
+      expect(result).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining("Kept foreign target"),
+      });
+      expect(raced).toBe(true);
+      expect(readFileSync(source)).toEqual(original);
+      expect(readFileSync(join(dirname(source), sid, "tool-results", "big.txt"), "utf8")).toBe(
+        "spilled output\n",
+      );
+      expect(readFileSync(target, "utf8")).toBe("foreign session\n");
+      expect(readMove(sid)).toBeNull();
+    } finally {
+      fault.beforeLink = undefined;
+    }
+  });
+
+  it.each([
+    [true, true, false],
+    [true, true, true],
+    [false, true, false],
+    [true, false, false],
+  ])(
+    "locates and stages in the exact scoped OAuth/native stores (source:%s, target:%s, shared:%s)",
+    async (sourceOAuth, targetOAuth, shared) => {
+      const sid = `routes-${sourceOAuth}-${targetOAuth}-${shared}`;
+      const { a, b, envA, envB } = pair(sid);
+      const oauth = (dir: string) => ({
+        CLAUDE_CONFIG_DIR: dir,
+        [CONTINUITY_PROFILE_KIND_ENV]: "oauth_token",
+      });
+      const from = sourceOAuth ? oauth(a) : envA;
+      const to = targetOAuth ? oauth(shared ? a : b) : envB;
+      const source = seed(a, "/w", sid);
+      expect(
+        await claudeContinuity.locate({ nativeSessionId: sid, cwd: "/w" }, from),
+      ).toMatchObject({ found: true, file: source });
+      const move = await claudeContinuity.move(
+        { file: source, sidecars: [], nativeSessionId: sid },
+        from,
+        to,
+        "/target",
+      );
+      expect(move).toMatchObject({
+        ok: true,
+        custody: { kind: shared ? "same_store" : "transfer" },
+      });
+      if (!move.ok || !move.custody) throw new Error("custody missing");
+      const target = move.custody.target.file;
+      expect(target).toBe(
+        shared ? source : join(b, "projects", claudeProjectDirName("/target"), `${sid}.jsonl`),
+      );
+      expect(() => move.custody!.beforeLaunch?.({}, shared ? b : a)).toThrow("different store");
+      expect(existsSync(source)).toBe(shared);
+      expect(await move.custody.reverse()).toMatchObject({ restored: true, cleanTarget: true });
+    },
+  );
+
+  it("recovers scoped progress and retries verified thread publication once after interruption", async () => {
+    const { a, b, envA, envB } = pair("reconcile-progress");
+    const sid = "reconcile-progress";
+    const source = seed(a, "/w", sid);
+    const move = await claudeContinuity.move(
+      { file: source, sidecars: [], nativeSessionId: sid },
+      envA,
+      envB,
+      "/target",
+      "r1",
+    );
+    if (!move.ok || !move.custody) throw new Error("custody missing");
+    const c = move.custody;
+    const capsule = {
+      harness: "claude",
+      nativeSessionId: sid,
+      requestedModel: "m",
+      file: source,
+      mtimeMs: c.target.mtimeMs,
+      sidecars: [],
+      cwd: "/w",
+      holderProfileId: "a",
+    };
+    c.bind?.({
+      attemptId: "a01",
+      source: capsule,
+      target: { ...capsule, file: c.target.file, holderProfileId: "b" },
+      sourceLimit: {
+        resetsAt: "2300-01-01T00:00:00Z",
+        retryDelayMs: null,
+        constraintId: "five_hour",
+      },
+      subscriptions: [
+        { id: "a", binding: "a-binding" },
+        { id: "b", binding: "b-binding" },
+      ],
+    });
+    c.beforeLaunch?.({}, b);
+    c.observeProgress?.({ threadId: "th1", turnId: "t1" });
+    const tmp = `${c.target.file}.fixture-replacement`;
+    writeFileSync(tmp, readFileSync(c.target.file, "utf8") + "matched tool progress\n");
+    renameSync(tmp, c.target.file);
+    expect(c.targetContinued()).toBe(true);
+    c.observeExit?.();
+    c.retain?.();
+    const publish = vi.fn(() => true);
+    const refusal = await reconcileClaudeMove(sid);
+    expect(refusal).toContain("matching thread publication");
+    expect(existsSync(c.recoveryPaths.sourceBackup)).toBe(true);
+    expect(await reconcileClaudeMove(sid, undefined, publish)).toBeNull();
+    expect(await reconcileClaudeMove(sid, undefined, publish)).toBeNull();
+    expect(publish).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ threadId: "th1", turnId: "t1", runId: "r1" }),
+    );
+    expect(existsSync(c.recoveryPaths.sourceBackup)).toBe(false);
+    expect(
+      await settledClaudeMove({ nativeSessionId: sid, runId: "r1", attemptId: "a01" }),
+    ).toMatchObject({
+      outcome: "accepted",
+      capsule: { holderProfileId: "b", file: c.target.file },
+      limit: null,
+    });
+    expect(
+      await settledClaudeMove({ nativeSessionId: sid, runId: "other", attemptId: "a01" }),
+    ).toBeNull();
+    expect(acceptedClaudeSubscription(sid, b)).toEqual({ id: "b", binding: "b-binding" });
+    expect(acceptedClaudeSubscription(sid, a)).toBeNull();
   });
 });

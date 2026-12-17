@@ -1129,20 +1129,18 @@ export class Orchestrator {
         profile,
         this.deps.registry.get(harnessId),
         log,
+        harnessId === "claude"
+          ? {
+              cwd: input.executionRoot ?? input.repoRoot,
+              env: this.laneHomeEnvFor(input, harnessId, profile?.profile_id ?? null),
+            }
+          : undefined,
       ),
       credential_profile: profile,
     };
   }
 
-  /**
-   * The DURABLE per-lane read-only HOME env for a THREAD turn (INV-034), or
-   * null for a non-thread one-shot (which keeps the disposable route-context
-   * home). Anchored to the PROJECT partition (`input.repoRoot`), not the
-   * per-turn execution root, so the home is the SAME across turns of the same
-   * lane and the lifecycle owners (which key off `thread.repo.root`) reach it.
-   * Keyed by the run's REQUESTED credential profile — the same key the daemon's
-   * `resumeMap` lookup uses (INV-135), so record and resume land in one home.
-   */
+  /** Durable thread HOME lives under the project partition, not the turn's worktree. */
   private laneHomeEnvFor(
     input: RunInput,
     harnessId: string,
@@ -2550,7 +2548,6 @@ export class Orchestrator {
           : secretDiff.captureUnchanged(currentCapture);
         const deliverableEmpty = workspaceUnchanged && answer.text().length === 0;
         const delivered = !harnessErrored && !deliverableEmpty && !signal?.aborted;
-        this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
         const verdict = await continuity.afterTry({
           ...tryFacts,
           // A refused patch is its account row above, but no retry or rotation repairs it.
@@ -2571,7 +2568,10 @@ export class Orchestrator {
           refusal,
           telemetry,
         });
+        if (!continuity.moveUnaccepted)
+          this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
         if (verdict.kind === "terminal") {
+          if (continuity.moveUnaccepted) harnessErrored = true;
           tryTerminalError = verdict.error;
           errors.push(safeErrorMessage(tryTerminalError));
           break;
@@ -6725,7 +6725,7 @@ export class Orchestrator {
               processingRefusal = err; // an account-scoped one may still move on below
               if (!familyAccount.recordAccountRefusal(telemetry, err)) break;
               // #31: classify any other throw (watchdog timeout vs process crash) as typed.
-            } else if (!recordAdapterThrow(telemetry, err)) break;
+            } else if (!recordAdapterThrow(telemetry, err) && !continuity.hasPendingMove()) break;
           }
 
           const newTransients = telemetry.transientFailures.slice(transientStart);
@@ -6733,14 +6733,12 @@ export class Orchestrator {
           const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
           const reportSoFar = answer.text();
           const delivered = !harnessError && reportSoFar.length > 0 && !input.signal?.aborted;
-          this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
-          // A budget stop ends the attempt; typed progress before it still served the account.
-          if (streamBudgetDenied) break;
           const verdict = await continuity.afterTry({
             runSpec,
             nativeTry,
             harnessErrored: harnessError !== null,
             originalError: harnessError,
+            budgetStopped: streamBudgetDenied,
             aborted: input.signal?.aborted === true,
             requestRefused: Boolean(telemetry.requestRefusal),
             newTransients,
@@ -6754,6 +6752,8 @@ export class Orchestrator {
             telemetry,
             singleNativeTry: routed.quotaAdmission.recentTimeout,
           });
+          if (!continuity.moveUnaccepted)
+            this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
           if (verdict.kind === "terminal") {
             tryTerminalError = verdict.error;
             harnessError = harnessError
@@ -6770,6 +6770,7 @@ export class Orchestrator {
       } finally {
         live.release();
         input.signal?.removeEventListener("abort", onAbort);
+        await continuity.cleanupMove(spec);
         AC.settleGrantedAttemptLease({
           ledger,
           leaseId: lease.lease!.lease_id,
@@ -6781,7 +6782,6 @@ export class Orchestrator {
           usageCost: telemetry.usageCost,
           preStreamFailureSource: "readonly-pre-stream",
         });
-        await continuity.cleanupMove(spec);
       }
       if (harnessError && !tryTerminalError && !processingRefusal && !telemetry.requestRefusal) {
         emitTransientExhausted(
@@ -6875,6 +6875,7 @@ export class Orchestrator {
           ...(processingRefusal instanceof AskReadinessRefusal
             ? { askRefusalReason: processingRefusal.fallbackReason }
             : {}),
+          ...(continuity.moveStopped ? { moveStopped: true } : {}),
           ...(roFinish.error !== null
             ? { finishFailed: true }
             : telemetry.requestRefusal
@@ -7014,7 +7015,8 @@ export class Orchestrator {
           if (
             last?.telemetry.effortResolution?.resolution === "rejected" ||
             last?.telemetry.billingRefused ||
-            last?.telemetry.creditContinuationStopped
+            last?.telemetry.creditContinuationStopped ||
+            last?.moveStopped
           )
             break;
           // fallback_model: one same-harness retry on FAILURE (not blocks or max-turns, #299).

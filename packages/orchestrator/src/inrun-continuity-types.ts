@@ -72,7 +72,11 @@ export interface InRunContinuityDeps {
   >;
   emit: ContinuityEmit;
   /** Reads current consent and profile bindings at the vendor spawn boundary. */
-  claudeMovePolicy?: () => { allowed: boolean; registry: readonly CredentialProfile[] };
+  claudeMovePolicy?: () => {
+    allowed: boolean;
+    registry: readonly CredentialProfile[];
+    eligible?: readonly string[];
+  };
   /** The same native-thread publication path as the lane's ordinary started event. */
   publishThreadSession?: (event: HarnessEvent, movedFrom?: string | null) => boolean;
   /** The model-governed route: an attested model is pinned only if it lists the id;

@@ -1129,7 +1129,7 @@ describe("the real Orchestrator's account path (#609)", () => {
         cause: "pool_exhausted",
         limitCode: "credential_pool_exhausted",
         resetsAt: null,
-        session: { nativeSessionId: "sid-A", holderProfileId: "a" },
+        session: { nativeSessionId: "sid-A", holderProfileId: "b" },
       });
       const failed = JSON.stringify(o.events.find((event) => event.type === "run.failed"));
       expect(failed).toContain(words);

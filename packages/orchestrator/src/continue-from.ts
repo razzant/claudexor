@@ -59,6 +59,7 @@ import {
 import {
   collectEvidenceIndexInput,
   diffStatFromPatch,
+  unacceptedMoveWork,
   uncoveredWork,
 } from "./continuation-evidence-io.js";
 import { continuationNotice, packetContinuationPrompt } from "./continuity-notice.js";
@@ -72,6 +73,7 @@ import {
   type ContinuedTry,
 } from "./inrun-continuity-carrier.js";
 import { PendingMove, prepareMovedSpec } from "./moved-session.js";
+import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { openLaterAttempt } from "./continuation-later.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import { registryProfile, storeEnvFor, writeSessionCapsule } from "./session-capsule.js";
@@ -195,11 +197,16 @@ function samePath(a: string | null, b: string): boolean {
   return canonical(a) === canonical(b);
 }
 
-function profileRef(deps: InRunContinuityDeps, spec: HarnessRunSpec, profileId: string | null) {
+function profileRef(
+  deps: InRunContinuityDeps,
+  spec: HarnessRunSpec,
+  profileId: string | null,
+  heldFile?: string | null,
+) {
   const row = registryProfile(deps.registry, profileId, deps.adapter.id);
   return {
     profileId,
-    env: storeEnvFor(spec.env, row),
+    env: storeEnvFor(spec.env, row, heldFile),
     storeLocator: row?.isolation_locator ?? null,
   };
 }
@@ -259,14 +266,30 @@ export async function openContinuity(
   const workOrder = [pred.workOrder.trim(), callerText.trim()].filter(Boolean).join("\n\n");
   await store.writeTextAsync(join(deps.runDir, WORK_ORDER_FILE), `${workOrder}\n`);
   // Another harness cannot resume this session: the evidence index carries it.
-  const capsule = pred.capsule?.harness === deps.adapter.id ? pred.capsule : null;
+  const priorCapsule = pred.capsule?.harness === deps.adapter.id ? pred.capsule : null;
+  const handover =
+    priorCapsule &&
+    (await deps.adapter.continuity?.settledMove?.({
+      nativeSessionId: priorCapsule.nativeSessionId,
+      runId: pred.runId,
+      attemptId: pred.attemptId,
+    }));
+  const capsule = handover?.capsule ?? priorCapsule;
+  if (handover?.note)
+    emitMoveCustodyStatus(
+      deps.emit,
+      "claude",
+      handover.note,
+      { code: "claude_custody_reconciled" },
+      deps.attemptId,
+    );
   const targetId = spec.credential_profile?.profile_id ?? null;
   const sourceId = capsule ? capsule.holderProfileId : targetId;
   const facts: CarrierFacts = {
     capsule,
     acted: pred.acted,
     cause: pred.cause,
-    sourceProfile: profileRef(deps, spec, sourceId),
+    sourceProfile: profileRef(deps, spec, sourceId, capsule?.file),
     targetProfile: profileRef(deps, spec, targetId),
     effectiveModel: pred.observedModel ?? spec.model_hint ?? null,
     preference: from.preference,
@@ -301,13 +324,18 @@ export async function openContinuity(
     diffStat: pred.diffStat,
     completed,
   });
-  const limit =
-    pred.resumable?.limitEvidence || pred.resumable?.resetsAt
+  const priorLimit = handover
+    ? handover.limit
+    : pred.resumable && (pred.resumable.limitEvidence || pred.resumable.resetsAt)
       ? {
           resetsAt: pred.resumable.resetsAt,
           retryDelayMs: null,
           constraintId: pred.resumable.limitWindow ?? null,
         }
+      : null;
+  const limit =
+    priorLimit && (!priorLimit.resetsAt || Date.parse(priorLimit.resetsAt) > Date.now())
+      ? priorLimit
       : null;
   const move =
     "move" in prepared && prepared.move
@@ -343,13 +371,18 @@ export async function openContinuity(
     // Work of the predecessor's other attempts that the resumed session never
     // received arrives as labelled evidence; a packet already carries them all.
     const outside = native
-      ? uncoveredWorkSection(
-          uncoveredWork(
-            pred.runDir,
-            pred.uncovered,
-            pred.attempts.filter((id) => !pred.uncovered.includes(id)),
+      ? [
+          unacceptedMoveWork(pred.runDir, new Set(pred.attempts)),
+          uncoveredWorkSection(
+            uncoveredWork(
+              pred.runDir,
+              pred.uncovered,
+              pred.attempts.filter((id) => !pred.uncovered.includes(id)),
+            ),
           ),
-        )
+        ]
+          .filter(Boolean)
+          .join("\n\n")
       : "";
     const withNote = (text: string) =>
       [expiredNote, treeNote, outside, text.trim()].filter(Boolean).join("\n\n");

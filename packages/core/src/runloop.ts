@@ -116,6 +116,9 @@ export interface CliRunLoopOptions {
    * termination_unconfirmed terminal fact). Forwarded to spawnProcess; production
    * callers never set this. */
   reap?: (opts: ReapProcessTreeOptions) => Promise<ProcessTreeTerminationOutcome>;
+  onLaunched?: () => void;
+  /** Distinguish an observed exit from a mere end of the adapter stream. */
+  reportObservedExit?: boolean;
 }
 
 function preSpawnAbortedCompleted(sessionId: string): HarnessEvent {
@@ -233,6 +236,7 @@ async function* runCliHarnessObserved(
       ...(opts.windowsConsole ? { windowsConsole: opts.windowsConsole } : {}),
       ...(opts.input !== undefined ? { input: opts.input } : {}),
       ...(opts.reap ? { reap: opts.reap } : {}),
+      ...(opts.onLaunched ? { onLaunched: opts.onLaunched } : {}),
       onTerminationUnconfirmed: (info) => {
         terminationUnconfirmed = { survivors: info.survivors, unresolved: info.unresolved };
         sawError = true;
@@ -382,6 +386,8 @@ async function* runCliHarnessObserved(
     payload["dropped_unrecognized_events"] = droppedUnrecognizedEvents;
   if (aborted) payload["aborted"] = true;
   if (exitCode !== null) payload["exit_code"] = exitCode;
+  if (opts.reportObservedExit && (exitCode !== null || exitSignal !== null))
+    payload["process_exit_observed"] = true;
   if (outputDrainTruncated) payload["output_drain"] = "truncated";
   // Typed unconfirmed-death terminal fact (QA-027): the run cannot read as a clean
   // cancel/success while a proven survivor lives — the disclosure rides the

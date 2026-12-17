@@ -4,6 +4,7 @@ import { observeNativeSessionEvent } from "./credential-profiles.js";
 import type { RunInput } from "./orchestrator.js";
 import type { ContinuedTry } from "./inrun-continuity-carrier.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
+import { writeSessionCapsule } from "./session-capsule.js";
 
 export function discloseContinuedTry(
   deps: InRunContinuityDeps,
@@ -49,6 +50,7 @@ export function continuityThreadServices(
       return {
         allowed: global?.harnesses?.claude?.allow_account_switch !== false,
         registry: global?.credential_profiles ?? [],
+        eligible: global?.harnesses?.claude?.profile_policy?.rotation_eligible,
       };
     },
     thread: input?.threadId
@@ -69,6 +71,8 @@ export async function settleThreadMove(
   native: import("./inrun-native-try.js").NativeTry,
   state: {
     accepted: boolean;
+    limit: import("./inrun-continuity-carrier.js").LimitEvidenceState | null;
+    thread?: { threadId: string; turnId: string };
     full: boolean;
     laneSwitch: { harness: string; profileId: string | null } | null;
   },
@@ -76,20 +80,26 @@ export async function settleThreadMove(
   const publish = state.full ? deps.publishThreadSession : undefined;
   await move.settle(
     state.accepted,
-    publish
-      ? () =>
-          native.started !== null &&
+    () => {
+      writeSessionCapsule(deps.attemptDir, move.target);
+      return (
+        !publish ||
+        (native.started !== null &&
           publish(
             {
               ...native.started,
               credential_profile_id: move.target.holderProfileId ?? undefined,
             },
             move.source.holderProfileId,
-          )
-      : undefined,
+          ))
+      );
+    },
+    state.limit,
+    state.thread,
   );
-  if (move.outcome === "accepted" && publish && !move.publicationFailed)
+  if (move.outcome === "accepted") {
     discloseContinuedTry(deps, continued, state.laneSwitch);
-  continued.sourceRetirement =
-    move.outcome === "accepted" && !move.note ? "retired" : "not_confirmed";
+    if (move.custody.kind !== "same_store")
+      continued.sourceRetirement = move.note ? "not_confirmed" : "retired";
+  }
 }

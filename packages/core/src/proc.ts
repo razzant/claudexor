@@ -108,6 +108,8 @@ export interface SpawnOptions {
   keepStdinOpen?: boolean;
   /** Called once after spawn with a live stdin handle (see keepStdinOpen). */
   onSpawn?: (io: ChildStdin) => void;
+  /** OS spawn confirmation, including one-shot stdin and silent children. */
+  onLaunched?: () => void;
   /** Native child exit observed before stdio close/drain; does not complete capture. */
   onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
 }
@@ -244,6 +246,7 @@ export async function* spawnProcess(
   }
 
   recordChildLaunch(performance.now() - launchStarted);
+  if (opts.onLaunched) child.once("spawn", opts.onLaunched);
 
   // Identity-proven-only direct-group belt (round-4 #1). A raw
   // `process.kill(-child.pid, signal)` — including the delayed SIGKILL fallback —
