@@ -54,9 +54,9 @@ export function codexUsageRefusal(info: unknown): NonNullable<HarnessEvent["rate
   };
 }
 
-export function applyCodexTransient(event: HarnessEvent, message: string): void {
-  if (!CODEX_TRANSIENT_RE.test(message)) return;
-  event.transient = {
+export function classifyCodexTransient(message: string): HarnessEvent["transient"] {
+  if (!CODEX_TRANSIENT_RE.test(message)) return undefined;
+  return {
     kind: /stream disconnected/i.test(message)
       ? "stream_disconnect"
       : /request timed out|etimedout/i.test(message)
@@ -64,4 +64,9 @@ export function applyCodexTransient(event: HarnessEvent, message: string): void 
         : "network",
     retry_delay_ms: null,
   };
+}
+
+export function applyCodexTransient(event: HarnessEvent, message: string): void {
+  const transient = classifyCodexTransient(message);
+  if (transient) event.transient = transient;
 }

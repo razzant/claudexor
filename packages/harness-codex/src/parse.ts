@@ -50,7 +50,11 @@ export interface CodexParseState {
   envelopeActive?: boolean;
   /** The current root turn's own failure record as the app-server wire carried
    * it, kept on arrival by the turn tracker; the only wire source for #558. */
-  rootFailure?: { vendor: VendorFailureEvidence | undefined; retryBlocked: boolean };
+  rootFailure?: {
+    vendor: VendorFailureEvidence | undefined;
+    retryBlocked: boolean;
+    transient: HarnessEvent["transient"];
+  };
 }
 
 /**

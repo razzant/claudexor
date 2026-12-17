@@ -2,10 +2,16 @@ import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { codexUsageRefusal } from "./retry-signals.js";
 import { codexTranscriptVendorFailure } from "./transcript.js";
 
+function wireDiagnostic(event: HarnessEvent, appServer: boolean): HarnessEvent {
+  const { rate_limit: _limit, ...diagnostic } = event;
+  if (appServer) delete diagnostic.transient;
+  return diagnostic;
+}
+
 /**
  * Reconcile evidence once at the terminal, after the process drained. An
- * app-server error can carry a wire limit, but a typed same-turn rollout may
- * contradict it. Do not yield that limit to retry/rotation before comparing.
+ * app-server terminal error can carry a wire limit or transport retry signal,
+ * but a typed same-turn rollout may contradict it. Compare before yielding.
  * Legacy `exec --json` has no reliable native turn ID: keep its rollout
  * diagnostic, but its spawn-second fence alone cannot authorize a limit.
  */
@@ -14,10 +20,11 @@ export async function* withCodexVendorFailure(
   spec: HarnessRunSpec,
   env: Record<string, string | null | undefined>,
   threadId: () => string | undefined,
+  { appServer = false } = {},
 ): AsyncGenerator<HarnessEvent> {
   // `events` is lazy: take the cutoff before its first pull starts the child.
   const spawnedNotBeforeMs = Date.now();
-  let wireRefusal: HarnessEvent | undefined;
+  let wireError: HarnessEvent | undefined;
   try {
     for await (const ev of events) {
       const turnId = ev.payload?.["native_turn_id"];
@@ -46,21 +53,32 @@ export async function* withCodexVendorFailure(
         typeof wire?.code === "string" &&
         !!wireLimit !== !!rolloutRefusal;
 
-      // The runner yields a wire refusal immediately before its completion. A
-      // stream ending without that boundary does not authorize another send.
-      const carried = wireRefusal !== undefined;
-      if (wireRefusal) {
-        const { rate_limit: _limit, ...diagnostic } = wireRefusal;
-        const settled = failed && bound && !conflict ? wireRefusal : diagnostic;
-        wireRefusal = undefined;
+      // These terminal errors immediately precede completion; a stream ending
+      // without that boundary does not authorize another send.
+      const carriedLimit = wireError?.rate_limit?.reopening === "unknown";
+      if (wireError) {
+        let settled = wireError;
+        if (!failed || !bound || conflict) settled = wireDiagnostic(wireError, appServer);
+        else if (
+          appServer &&
+          wireError.transient &&
+          (wireLimit || rolloutRefusal || carriedLimit)
+        ) {
+          const { transient: _retry, ...withoutRetry } = wireError;
+          settled = withoutRetry;
+        }
+        wireError = undefined;
         yield settled;
       }
-      if (ev.type === "error" && ev.rate_limit?.reopening === "unknown") {
-        wireRefusal = ev;
+      if (
+        ev.type === "error" &&
+        (ev.rate_limit?.reopening === "unknown" || (appServer && ev.transient))
+      ) {
+        wireError = ev;
         continue;
       }
       if (vendor && (!conflict || wireLimit) && (vendor.code || !wire?.code)) {
-        const refusal = bound && !carried && !conflict ? rolloutRefusal : null;
+        const refusal = bound && !carriedLimit && !conflict ? rolloutRefusal : null;
         yield {
           ...ev,
           ...(refusal ? { rate_limit: refusal } : {}),
@@ -69,9 +87,6 @@ export async function* withCodexVendorFailure(
       } else yield ev;
     }
   } finally {
-    if (wireRefusal) {
-      const { rate_limit: _limit, ...diagnostic } = wireRefusal;
-      yield diagnostic;
-    }
+    if (wireError) yield wireDiagnostic(wireError, appServer);
   }
 }

@@ -9067,8 +9067,10 @@ After a complete drain, an ordinary non-credit attempt can report a transient
 transport failure of the same settled turn. A companion frame without a code
 or a confirming thread status does not erase the diagnosis. Uncoded network
 errors and connection or stream failures without an HTTP reply qualify;
-HTTP denials, typed usage refusals and conflicting codes do not. The signal
-is not a retry authorization. On a handback an earlier completion can prompt
+HTTP denials, typed usage refusals and conflicting codes do not. The
+transport observation is independent of the displayed diagnostic. Reconcile
+the terminal signal with a same-turn rollout before forwarding: a conflicting
+typed quota refusal permits neither signal. A signal is not a retry authorization. On a handback an earlier completion can prompt
 another status check, never supply its result.
 An answerless completion can identify its turn without proving a native
 failure (`native_failure_unproven`); it cannot trigger a rollout-based retry.

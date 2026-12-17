@@ -13,7 +13,7 @@ import {
 import { codexNativeWarningEvents, isCodexNativeWarningMethod } from "./app-server-warnings.js";
 import { CODEX_INVALID_REQUEST } from "./missing-capability.js";
 import { parseCodexEvent, parseCodexStderrFailure, type CodexParseState } from "./parse.js";
-import { applyCodexTransient, codexErrorCode, codexUsageRefusal } from "./retry-signals.js";
+import { classifyCodexTransient, codexErrorCode, codexUsageRefusal } from "./retry-signals.js";
 
 /** The shared completed-event shape for normal, cancelled and failed teardown. */
 export function codexCompletedEvent(
@@ -382,7 +382,12 @@ export function observeCodexRootError(
     previous?.code && (!code || (codexUsageRefusal(code) && !codexUsageRefusal(previous.code)));
   const vendor =
     !keep && (code || message) ? { code, message, source: "codex_app_server" } : previous;
-  if (vendor || retryBlocked) state.rootFailure = { vendor, retryBlocked };
+  // A compatible companion frame may carry the only transport detail. Keep
+  // that evidence independently of which diagnostic is shown to the reader.
+  const transient = retryBlocked
+    ? undefined
+    : ((message ? classifyCodexTransient(message) : undefined) ?? state.rootFailure?.transient);
+  if (vendor || retryBlocked) state.rootFailure = { vendor, retryBlocked, transient };
 }
 
 /** Projects actionable evidence only after the turn and process have settled. */
@@ -391,12 +396,11 @@ export function codexSettledTerminal(
   failure: CodexParseState["rootFailure"],
   retry: boolean,
 ): HarnessEvent[] {
-  const message = failure?.vendor?.message;
-  if (retry && !failure?.retryBlocked && message) {
+  if (retry && failure?.transient) {
     const error = events.find(
       (ev) => ev.type === "error" && ev.payload?.["code"] !== "required_mcp_startup_failed",
     );
-    if (error) applyCodexTransient(error, message);
+    if (error) error.transient = failure.transient;
   }
   const refusal = codexUsageRefusal(failure?.vendor?.code);
   if (!refusal) return events;

@@ -392,6 +392,9 @@ describe("Codex usage refusal on the app-server wire (#558)", () => {
             closing: split ? [] : [systemError],
           }),
         );
+        expect(errors(events)[0]?.transient?.kind, "C6 missing transport signal").toBe(
+          "stream_disconnect",
+        );
         expect(errors(events)).toMatchObject([
           { error: "Codex app-server thread settled in systemError", transient },
         ]);
@@ -449,6 +452,70 @@ describe("Codex usage refusal on the app-server wire (#558)", () => {
         message: nextWords,
         source: "codex_app_server",
       });
+    });
+  });
+
+  it("C7 wire: a typed diagnostic does not hide a disconnect reported by completion", async () => {
+    const generic = "error sending request";
+    const disconnect = "stream disconnected before completion";
+    const events = await wire(
+      vendor({
+        afterTurn: [
+          errorFrame(turnError(generic, { httpConnectionFailed: { httpStatusCode: null } })),
+          failedTurn(turnError(disconnect)),
+        ],
+        status: "idle",
+      }),
+    );
+    expect(errors(events)[0]?.transient?.kind, "C7 missing transport signal").toBe(
+      "stream_disconnect",
+    );
+    expect(errors(events)).toHaveLength(1);
+    expect(errors(events)[0]?.error).toBe(disconnect);
+    expect(limits(events)).toHaveLength(0);
+    expect(events.at(-1)?.payload).toMatchObject({
+      native_turn_id: TURN,
+      vendor_failure: { code: "httpConnectionFailed", message: generic },
+    });
+  });
+
+  it("C7 wire: a late generic diagnostic does not erase the settled disconnect", async () => {
+    const generic = "error sending request";
+    const events = await wire(
+      vendor({
+        afterTurn: [failedTurn(turnError("stream disconnected"))],
+        closing: [errorFrame(turnError(generic))],
+        status: "idle",
+      }),
+    );
+    expect(errors(events)[0]?.transient?.kind, "C7 missing transport signal").toBe(
+      "stream_disconnect",
+    );
+    expect(errors(events)).toHaveLength(1);
+    expect(limits(events)).toHaveLength(0);
+    expect(events.at(-1)?.payload).toMatchObject({
+      native_turn_id: TURN,
+      vendor_failure: { code: null, message: generic },
+    });
+  });
+
+  it("C7 wire: closing HTTP evidence vetoes an earlier settled disconnect", async () => {
+    const events = await wire(
+      vendor({
+        afterTurn: [failedTurn(turnError("stream disconnected"))],
+        closing: [
+          errorFrame(
+            turnError("error sending request", { httpConnectionFailed: { httpStatusCode: 403 } }),
+          ),
+        ],
+        status: "idle",
+      }),
+    );
+    expect(errors(events)).toHaveLength(1);
+    expect(errors(events)[0]?.transient).toBeUndefined();
+    expect(limits(events)).toHaveLength(0);
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toMatchObject({
+      code: "httpConnectionFailed",
     });
   });
 
@@ -682,9 +749,13 @@ const appServerCompletion = ev({
   },
 });
 
-async function rollout(events: HarnessEvent[], name: string): Promise<HarnessEvent[]> {
+async function rollout(
+  events: HarnessEvent[],
+  name: string,
+  { appServer = false } = {},
+): Promise<HarnessEvent[]> {
   vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(1789198058_100); // spawned in the recorded turn's second
+  vi.setSystemTime(1789198058_100); // spawned in the usage-limit recording’s second
   const out: HarnessEvent[] = [];
   async function* stream() {
     yield* events;
@@ -694,12 +765,80 @@ async function rollout(events: HarnessEvent[], name: string): Promise<HarnessEve
     HarnessRunSpec.parse({ session_id: "ses-usage", intent: "explain", prompt: "hi", cwd: "/" }),
     { CODEX_HOME: codexHome(name) },
     () => ROLLOUT_THREAD,
+    { appServer },
   ))
     out.push(event);
   return out;
 }
 
 describe("Codex usage refusal from the rollout record (#558, #414)", () => {
+  const c7TransportError = ev({
+    type: "error",
+    error: "stream disconnected before completion",
+    transient: { kind: "stream_disconnect", retry_delay_ms: null },
+  });
+  const c7Completion = (code: string | null) => ({
+    ...appServerCompletion,
+    payload: {
+      ...appServerCompletion.payload,
+      vendor_failure: { code, message: c7TransportError.error, source: "codex_app_server" },
+    },
+  });
+
+  it("C7 rollout: a typed same-turn conflict strips the wire transient without asserting quota", async () => {
+    const out = await rollout(
+      [c7TransportError, c7Completion("httpConnectionFailed")],
+      "recorded-usage-limit-exceeded-0.153.3.jsonl",
+      { appServer: true },
+    );
+    expect(errors(out)[0]?.transient?.kind, "C7 conflicting transport signal").toBeUndefined();
+    expect(errors(out)[0]?.error).toBe(c7TransportError.error);
+    expect(limits(out)).toHaveLength(0);
+    expect(out.at(-1)?.payload?.["vendor_failure"]).toMatchObject({
+      code: "httpConnectionFailed",
+    });
+  });
+
+  it("C7 rollout: a held words-only transient does not consume a typed quota refusal", async () => {
+    const out = await rollout(
+      [c7TransportError, c7Completion(null)],
+      "recorded-usage-limit-exceeded-0.153.3.jsonl",
+      { appServer: true },
+    );
+    expect(errors(out)[0]?.transient?.kind, "C7 transport signal alongside quota").toBeUndefined();
+    expect(errors(out)[0]?.error).toBe(c7TransportError.error);
+    expect(limits(out)).toEqual([out.at(-1)]);
+    expect(out.at(-1)).toMatchObject({
+      rate_limit: USAGE_REFUSAL,
+      payload: { vendor_failure: { code: "usage_limit_exceeded" } },
+    });
+  });
+
+  it("C7 rollout: a settled transport transient survives a same-turn non-quota record", async () => {
+    const live = ev({ type: "status", status: { kind: "api_retry" } });
+    const out = await rollout(
+      [live, c7TransportError, c7Completion("httpConnectionFailed")],
+      "recorded-other-0.153.3.jsonl",
+      { appServer: true },
+    );
+    expect(out[0]).toEqual(live);
+    expect(errors(out)).toEqual([c7TransportError]);
+    expect(limits(out)).toHaveLength(0);
+    expect(out.at(-1)?.payload?.["vendor_failure"]).toMatchObject({ code: "other" });
+  });
+
+  it("C7 rollout: an unclosed app-server stream releases only the diagnostic", async () => {
+    const out = await rollout([c7TransportError], "recorded-other-0.153.3.jsonl", {
+      appServer: true,
+    });
+    expect(
+      errors(out)[0]?.transient?.kind,
+      "C7 transport signal without completion",
+    ).toBeUndefined();
+    expect(errors(out)[0]?.error).toBe(c7TransportError.error);
+    expect(limits(out)).toHaveLength(0);
+  });
+
   it("D1 rollout: preserves the wire diagnostic without a limit if the stream throws", async () => {
     const stopped = new Error("fixture stream threw before its terminal");
     async function* stream() {
