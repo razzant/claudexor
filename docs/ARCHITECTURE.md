@@ -9450,7 +9450,12 @@ definite target HTTP 429 before work can hop again: the before/after writable
 trees must match, and the restored transcript is rechecked after account
 readiness reads when acquiring the next move.
 An unaccepted move vetoes further dispatch on context exhaustion as well.
-The original writer needs positive exit evidence before transfer. A completed
+An in-run Claude transfer needs positive exit evidence for the original writer;
+a same-account retry keeps the ordinary retry rules. Explicit Continue across
+profiles uses the evidence packet when the offered session lacks a verified
+handover, its writer's recorded exit, or a complete settlement of the writer's
+run scope. The source stays in place. An explicit packet request reports a
+packet carrier; a later native retry keeps its partial history. A completed
 target turn with unsettled custody keeps its result and runs the policy and
 review gates, but no further repair launches. Uncertain steering from an
 unaccepted try travels as a reference for reconciliation, never as a resent

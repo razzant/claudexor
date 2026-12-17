@@ -2826,6 +2826,7 @@ export class Orchestrator {
   ): InRunContinuityDeps {
     const repoRoot = contract.repo.root;
     const cwd = lane.envelope?.worktree_path ?? (runInput ? this.execRootOf(runInput) : repoRoot);
+    const liveConfig = () => this.config(repoRoot)?.global;
     return {
       adapter,
       runId: paths.runId,
@@ -2865,10 +2866,7 @@ export class Orchestrator {
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
-      ...continuityThreadServices(runInput, adapter.id, lane.publish, {
-        config: () => this.config(repoRoot)?.global,
-        store: (input) => this.artifactStore(input),
-      }),
+      ...continuityThreadServices(runInput, adapter.id, lane.publish, liveConfig),
     };
   }
 

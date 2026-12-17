@@ -13,7 +13,8 @@
  * The ladder (owner answers 1B + 2A):
  *   hop (target account ≠ source):  native_moved → (acted ? packet : fresh)
  *   same account:                   native       → (acted ? packet : fresh)
- *   packet preference (re-brief):   acted ? packet : fresh
+ *   packet-only preference:         acted ? packet : fresh
+ *   explicit packet request:        packet
  * A native rung needs a capsule that no typed fact has rejected (identity
  * mismatch, adapter rejection of carried state); `native_moved` also needs
  * the adapter's `continuity`. `fresh` never follows `acted`: a partially
@@ -61,7 +62,7 @@ export interface CarrierFacts {
   targetProfile: CarrierProfileRef;
   /** The attested model to keep (a null `model_hint` must not re-resolve to another default). */
   effectiveModel: string | null;
-  preference: CarrierPreference;
+  preference: CarrierPreference | "explicit_packet";
   adapter: Pick<HarnessAdapter, "id" | "continuity">;
   /** A TYPED fact already proved the native carrier unusable on this session
    * (identity mismatch at the handshake, or the adapter's typed rejection of
@@ -122,8 +123,12 @@ export function decideCarrier(facts: CarrierFacts): CarrierDecision {
   const hop = (facts.sourceProfile.profileId ?? null) !== (facts.targetProfile.profileId ?? null);
   const floor: ContinuityCarrier = facts.acted ? "packet" : "fresh";
   const base = { hop, effectiveModel: facts.effectiveModel };
-  if (facts.preference === "packet") {
-    return { ...base, ladder: [floor], reason: "packet_preference" };
+  if (facts.preference !== "auto") {
+    return {
+      ...base,
+      ladder: [facts.preference === "explicit_packet" ? "packet" : floor],
+      reason: "packet_preference",
+    };
   }
   const nativeUsable = facts.capsule !== null && !facts.nativeRejected;
   if (!nativeUsable) {

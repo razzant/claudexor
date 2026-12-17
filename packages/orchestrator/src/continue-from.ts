@@ -72,7 +72,13 @@ import {
   uncertainInputFor,
   type ContinuedTry,
 } from "./inrun-continuity-carrier.js";
-import { claudeMovePreference, PendingMove, prepareMovedSpec } from "./moved-session.js";
+import {
+  claudeMovePreference,
+  PendingMove,
+  prepareMovedSpec,
+  recordedClaudeWriterGone,
+  UNCONFIRMED_WRITER_NOTE,
+} from "./moved-session.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { openLaterAttempt } from "./continuation-later.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
@@ -321,7 +327,10 @@ export async function openContinuity(
     sourceProfile: profileRef(deps, spec, sourceId, capsule?.file),
     targetProfile: profileRef(deps, spec, targetId),
     effectiveModel: pred.observedModel ?? spec.model_hint ?? null,
-    preference: claudeMovePreference(deps, capsule, targetId, from.preference),
+    preference:
+      from.preference === "packet"
+        ? "explicit_packet"
+        : claudeMovePreference(deps, capsule, targetId, "auto"),
     adapter: deps.adapter,
     nativeRejected: unverified,
   };
@@ -343,17 +352,40 @@ export async function openContinuity(
     diffStat: pred.diffStat,
     completed,
   };
-  const prepared = await prepareCarrier(decideCarrier(facts), {
-    facts,
-    evidence,
-    targetCwd: deps.cwd,
-    disposableRoot: deps.disposableRoot,
-    runId: deps.runId,
-    expectedMoveSource: handover?.sourceProof,
-    retainedOutput: pred.output,
-    diffStat: pred.diffStat,
-    completed,
-  });
+  const decision = decideCarrier(facts);
+  const writerUnconfirmed =
+    deps.adapter.id === "claude" &&
+    decision.ladder[0] === "native_moved" &&
+    capsule !== null &&
+    !handover &&
+    !recordedClaudeWriterGone(store, pred.runDir, pred.attemptId, capsule.nativeSessionId);
+  if (writerUnconfirmed)
+    emitMoveCustodyStatus(
+      deps.emit,
+      "claude",
+      UNCONFIRMED_WRITER_NOTE,
+      {
+        code: "native_session_writer_unconfirmed",
+      },
+      deps.attemptId,
+    );
+  const prepared = await prepareCarrier(
+    writerUnconfirmed ? { ...decision, ladder: ["packet"] } : decision,
+    {
+      facts,
+      evidence,
+      targetCwd: deps.cwd,
+      disposableRoot: deps.disposableRoot,
+      runId: deps.runId,
+      expectedMoveSource:
+        decision.ladder.includes("native_moved") && !writerUnconfirmed
+          ? handover?.sourceProof
+          : undefined,
+      retainedOutput: pred.output,
+      diffStat: pred.diffStat,
+      completed,
+    },
+  );
   const priorLimit = handover
     ? handover.limit
     : pred.resumable && (pred.resumable.limitEvidence || pred.resumable.resetsAt)
@@ -481,9 +513,11 @@ export async function openContinuity(
       inputDelivery: uncertainInput === null ? "confirmed" : "uncertain",
       from: { runId: pred.runId, attemptId: pred.attemptId },
       workspace: sameRoot ? "same_root" : "different_root",
-      ...("moveNote" in prepared
-        ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
-        : {}),
+      ...(writerUnconfirmed
+        ? { moveNote: UNCONFIRMED_WRITER_NOTE }
+        : "moveNote" in prepared
+          ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
+          : {}),
       ...(move ? { pendingMove: move } : {}),
       ...("retire" in prepared ? await retireMovedSource(prepared.retire) : {}),
     };

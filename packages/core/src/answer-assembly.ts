@@ -30,8 +30,7 @@ export class AnswerAssembly {
     payload?: Record<string, unknown>;
   }): void {
     if (ev.type !== "message") return;
-    if (ev.payload?.["auth_switched"] === true || ev.payload?.["api_error_message"] === true)
-      return;
+    if (ev.payload?.["auth_switched"] === true) return;
     if (ev.payload?.["delivery"] === "async") return;
     // Fragments and buffered snapshots are retained evidence, not finality or
     // retry inputs. A final flush may never arrive on an interrupted stream.

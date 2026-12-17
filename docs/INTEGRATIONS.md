@@ -3331,8 +3331,10 @@ Code 2.1.283 or newer supplies the prompt UUID list used to verify an engine
 move when the resumed turn finishes with text only; an older CLI without that
 list and without observed tool or thinking activity leaves the source holder
 in place.
-On macOS and Windows, native recovery after an unproved launch can remain
-unavailable indefinitely; use the retained evidence packet while custody is open.
+On macOS and Windows, native recovery after an unproved moved-session launch can
+remain unavailable indefinitely; use the retained evidence packet while custody is open.
+On any OS, older runs whose records cannot prove writer exit also use a packet
+on Continue to another profile. Same-profile resume keeps its usual behavior.
 To omit the flag for all runs, set
 `harnesses.claude.allow_account_switch: false` in `config.yaml` (absent = on).
 This does not disable moves or change the user's `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`.

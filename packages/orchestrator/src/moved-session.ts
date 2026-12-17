@@ -1,4 +1,7 @@
 /** Runtime custody: A remains the durable holder until B proves acceptance. */
+import { join } from "node:path";
+import type { ArtifactStore } from "@claudexor/artifact-store";
+import { readRunEvents } from "@claudexor/event-log";
 import type {
   HarnessRunContext,
   MovedSubscription,
@@ -11,6 +14,7 @@ import type {
   HarnessRunSpec,
   SessionCapsule,
 } from "@claudexor/schema";
+import { RunProcessScopeLater, RunProcessScopeOutcome } from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
 import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
 import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
@@ -262,9 +266,7 @@ export function vendorReset(limit: LimitEvidenceState | null): LimitEvidenceStat
 }
 
 export function unprovedWriterError(deps: InRunContinuityDeps): Error {
-  const error = new Error(
-    "Claude writer termination is unconfirmed; retained the original session holder",
-  );
+  const error = new Error(UNCONFIRMED_WRITER_NOTE);
   emitMoveCustodyStatus(
     deps.emit,
     deps.adapter.id,
@@ -277,8 +279,66 @@ export function unprovedWriterError(deps: InRunContinuityDeps): Error {
   return error;
 }
 
+export const UNCONFIRMED_WRITER_NOTE =
+  "Claude writer termination is unconfirmed; retained the original session holder";
+
+/** Continue may transfer a predecessor's transcript only on retained evidence
+ * of the writer's exit. A capsule names a file, not the process that wrote it. */
+export function recordedClaudeWriterGone(
+  store: ArtifactStore,
+  runDir: string,
+  attemptId: string,
+  nativeSessionId: string,
+): boolean {
+  const { events, malformed } = readRunEvents(join(runDir, "events.jsonl"));
+  if (malformed !== 0) return false;
+  let bound = false;
+  let writer: string | null = null;
+  let exited = false;
+  let unconfirmed = false;
+  for (const { type, payload } of events) {
+    if (type !== "harness.event" || payload["harness_id"] !== "claude") continue;
+    const session = payload["session_id"];
+    const kind = payload["type"];
+    const frame = payload["payload"] as HarnessEvent["payload"];
+    if (typeof session !== "string" || !session || typeof kind !== "string") continue;
+    if (kind === "started" && frame?.["native_session_id"] === nativeSessionId) {
+      // A subsequent writer of this same transcript can't borrow the earlier
+      // exit, including a later attempt that didn't become the held attempt.
+      writer = payload["attempt_id"] === attemptId ? session : null;
+      bound ||= writer !== null;
+      exited = unconfirmed = false;
+    } else if (writer && session !== writer) {
+      // Another try could have resumed it before reporting its own init.
+      writer = null;
+    } else if (writer && kind === "completed" && payload["attempt_id"] === attemptId) {
+      exited ||= observedWriterExit({ type: "completed", payload: frame });
+      unconfirmed ||= unconfirmedMoveExit({ type: "completed", payload: frame });
+    }
+  }
+  if (writer && exited && !unconfirmed) return true;
+  // Only a writer actually seen using the offered id belongs to this run's
+  // scope. An inherited capsule from a pre-launch failure proves no such tie.
+  if (!bound) return false;
+  for (const [file, parse] of [
+    ["process_scope.yaml", (value: unknown) => RunProcessScopeOutcome.safeParse(value).data],
+    [
+      "process_scope_later.yaml",
+      (value: unknown) => RunProcessScopeLater.safeParse(value).data?.outcome,
+    ],
+  ] as const) {
+    try {
+      const scope = parse(store.readYaml(join(runDir, "final", file)));
+      if (scope?.settled && !scope.incomplete && scope.completeness === "complete") return true;
+    } catch {
+      // Missing or unreadable settlement evidence proves nothing.
+    }
+  }
+  return false;
+}
+
 /** A direct exit with a truncated drain alone cannot settle file custody. */
-export function unconfirmedMoveExit(ev: HarnessEvent): boolean {
+export function unconfirmedMoveExit(ev: Pick<HarnessEvent, "type" | "payload">): boolean {
   return (
     ev.type === "completed" &&
     Boolean(ev.payload?.["termination_unconfirmed"] || ev.payload?.["output_drain"] === "truncated")
@@ -289,7 +349,7 @@ export function observedClaudeLaunch(ev: HarnessEvent): boolean {
   return ev.type === "started" || observedWriterExit(ev);
 }
 
-export function observedWriterExit(ev: HarnessEvent): boolean {
+export function observedWriterExit(ev: Pick<HarnessEvent, "type" | "payload">): boolean {
   return (
     ev.type === "completed" &&
     ev.payload?.["spawn_failed"] !== true &&

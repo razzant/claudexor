@@ -60,6 +60,7 @@ interface Scenario {
   limitAction?: "rotate" | "fail" | "ask";
   /** The saved quota reserve (`profile_policy.headroom_threshold`; default 1). */
   headroomThreshold?: number;
+  rotationEligible?: string[];
   /** Extra settings of the fake harness entry (e.g. `fallback_model`). */
   harnessSettings?: Record<string, unknown>;
   maxRetries?: number;
@@ -177,6 +178,7 @@ export async function run(scenario: Scenario) {
           ...scenario.harnessSettings,
           profile_policy: {
             limit_action: scenario.limitAction ?? "rotate",
+            ...(scenario.rotationEligible ? { rotation_eligible: scenario.rotationEligible } : {}),
             ...(scenario.headroomThreshold
               ? { headroom_threshold: scenario.headroomThreshold }
               : {}),

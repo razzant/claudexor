@@ -1,9 +1,6 @@
 /** Thread disclosure is separate from publishing a session/checkpoint. */
-import type { ArtifactStore } from "@claudexor/artifact-store";
 import type { GlobalConfig } from "@claudexor/schema";
 import { observeNativeSessionEvent } from "./credential-profiles.js";
-import { threadContinuityRequest } from "./continuity-facts.js";
-import { buildContinuation } from "./continuity.js";
 import type { RunInput } from "./orchestrator.js";
 import type { ContinuedTry } from "./inrun-continuity-carrier.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
@@ -17,12 +14,11 @@ export function discloseContinuedTry(
   const thread = deps.thread;
   if (!thread || (continued.carrier !== "packet" && continued.carrier !== "native_moved")) return;
   const kind = continued.carrier === "packet" ? "packet" : "native_resume";
-  const packetTurns = continued.packetTurns ?? 0;
   deps.emit("session.continuity", {
     thread_id: thread.threadId,
     harness_id: deps.adapter.id,
     kind,
-    packet_turns: packetTurns,
+    packet_turns: 0,
     summarized: continued.summarized,
     ...(laneSwitch ? { lane_switched_from: laneSwitch } : {}),
     ...(continued.carrier === "native_moved" ? { moved: true } : {}),
@@ -30,7 +26,7 @@ export function discloseContinuedTry(
   if (thread.turnId)
     thread.onContinuityResolved?.(thread.turnId, {
       kind,
-      packetTurns,
+      packetTurns: 0,
       summarized: continued.summarized,
       laneSwitchedFrom: laneSwitch,
     });
@@ -40,43 +36,22 @@ export function continuityThreadServices(
   input: RunInput | undefined,
   harness: string,
   publish: boolean,
-  resources: {
-    config: () => Pick<GlobalConfig, "harnesses" | "credential_profiles"> | undefined;
-    store: (input: RunInput) => ArtifactStore;
-  },
+  config: () => Pick<GlobalConfig, "harnesses" | "credential_profiles"> | undefined,
 ): Pick<
   InRunContinuityDeps,
-  | "publishThreadSession"
-  | "claudeMovePolicy"
-  | "thread"
-  | "withholdNativeSession"
-  | "readThreadPacket"
+  "publishThreadSession" | "claudeMovePolicy" | "thread" | "withholdNativeSession"
 > {
   const bindings = input?.resumeSessions;
-  const context = input?.threadContinuity;
   return {
     withholdNativeSession: (sid) => {
       if (bindings?.[harness]?.sessionId === sid) delete bindings[harness];
     },
-    readThreadPacket:
-      context && input?.threadId
-        ? async (spec) =>
-            buildContinuation(
-              await threadContinuityRequest(
-                context,
-                { harness, profileId: spec.credential_profile?.profile_id ?? null },
-                false,
-                resources.store(input),
-                spec.cwd,
-              ),
-            )
-        : undefined,
     publishThreadSession:
       publish && input?.onSessionObserved
         ? (event, movedFrom) => observeNativeSessionEvent(input, harness, event, movedFrom)
         : undefined,
     claudeMovePolicy: () => {
-      const global = resources.config();
+      const global = config();
       return {
         allowed: global?.harnesses?.claude?.allow_account_switch !== false,
         registry: global?.credential_profiles ?? [],

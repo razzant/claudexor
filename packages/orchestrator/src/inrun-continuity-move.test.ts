@@ -683,10 +683,11 @@ function quota(row: string, resets_at: string, used_ratio: number): QuotaSnapsho
   } as QuotaSnapshot;
 }
 
-it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b"])(
+it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b", "packet-a"])(
   "R1: actual pool exhaustion keeps A's window; later continueFrom uses %s",
   async (nextHolder) => {
     const unverified = nextHolder.startsWith("unverified-");
+    const packet = nextHolder === "packet-a";
     const aReset = new Date(Date.now() + 7_200_000).toISOString();
     const bReset = new Date(Date.now() + 3_600_000).toISOString();
     const snapshots: QuotaSnapshot[] = [];
@@ -755,11 +756,29 @@ it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b"])(
             runId: first.result.runId,
             state: "failed",
             workOrder: "restore this work",
-            preference: "auto",
+            preference: packet ? "packet" : "auto",
           },
         },
       },
       script: function* (ctx) {
+        if (packet) {
+          const packetSid = "packet-born-fixture";
+          expect(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec) ?? false).toBe(false);
+          if (ctx.tryOfProfile === 1) {
+            expect(ctx.resume).toBeNull();
+            expect(ctx.spec.prompt).toContain("evidence-index-try0.md");
+            seedSession(storeRoot(), "a", packetSid);
+            yield init(ctx.emit, packetSid);
+            yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+            yield ctx.emit({ type: "error", error: "fixture interrupted the packet-born try" });
+            yield completed(ctx.emit, 1);
+          } else {
+            yield init(ctx.emit, packetSid);
+            yield ctx.emit({ type: "message", final: true, text: "continued from the packet" });
+            yield completed(ctx.emit);
+          }
+          return;
+        }
         if (unverified) {
           dispatches.push({
             profile: ctx.profile,
@@ -788,6 +807,20 @@ it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b"])(
         yield completed(ctx.emit);
       },
     });
+    if (packet) {
+      expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+      expect(spawnsOf(next)).toEqual([
+        ["a", null],
+        ["a", "packet-born-fixture"],
+      ]);
+      expect(next.receipts).toEqual([
+        expect.objectContaining({ carrier: "packet", memory: "partial" }),
+        expect.objectContaining({ carrier: "native", memory: "partial" }),
+      ]);
+      expect(readFileSync(transcript("a"), "utf8")).toBe(original);
+      expect(existsSync(transcript("b"))).toBe(false);
+      return;
+    }
     if (unverified) {
       expect(dispatches).toEqual([{ profile: holder, resume: null, consent: false }]);
       expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
@@ -811,6 +844,63 @@ it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b"])(
       carrier: holder === "a" ? "native" : "native_moved",
       to: { profileId: holder },
     });
+  },
+);
+
+it.each([true, false])(
+  "Continue moves a legacy-writer transcript with recorded exit (consent=%s)",
+  async (allow) => {
+    const first = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      maxRetries: 0,
+      script: function* (ctx) {
+        yield* prior(ctx);
+      },
+    });
+    const original = readFileSync(transcript("a"), "utf8");
+    expect(first.resumable?.session).toMatchObject({ nativeSessionId: SID, holderProfileId: "a" });
+    expect(first.capsule).not.toHaveProperty("writerExit"); // same capsule schema as before the feature
+    const consent: boolean[] = [];
+    const next = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a", "b"],
+      storeRoot: storeRoot(),
+      snapshots: [quota("a", new Date(Date.now() + 60_000).toISOString(), 1)],
+      harnessSettings: { allow_account_switch: allow },
+      continuity: continuity(),
+      input: {
+        continuation: {
+          retain: false,
+          from: {
+            runDir: first.result.runDir,
+            runId: first.result.runId,
+            state: "failed",
+            preference: "auto",
+            workOrder: "continue on B",
+          },
+        },
+      },
+      script: function* (ctx) {
+        const flag = ctx.context?.mayConsentToAccountSwitch?.(ctx.spec) ?? false;
+        consent.push(flag);
+        if (flag) yield ctx.emit({ type: "status", payload: { account_switch_consent: "passed" } });
+        yield* finishedTurn(ctx);
+      },
+    });
+    expect(spawnsOf(next)).toEqual([["b", SID]]);
+    expect(consent).toEqual([allow]);
+    expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+    expect(next.receipts[0]).toMatchObject({ carrier: "native_moved", to: { profileId: "b" } });
+    expect(receiptsOf(next)[0]?.payload["account_switch_consent"]).toBe(
+      allow ? "passed" : undefined,
+    );
+    expect(readFileSync(transcript("b"), "utf8")).toBe(`${original}b finished the work\n`);
+    expect(existsSync(transcript("a"))).toBe(false);
   },
 );
 
@@ -1422,111 +1512,6 @@ const FAILING_GATE = {
   tests: [{ program: process.execPath, args: ["-e", "process.exit(1)"], envAllowlist: [] }],
 };
 
-it.each(["fresh truncated", "bound truncated", "bound confirmed"])(
-  "R2 repair / MUST / NR5-B2: %s evaluates and repairs without an unproved SID",
-  async (kind) => {
-    const bound = kind.startsWith("bound");
-    const truncated = kind.endsWith("truncated");
-    seedSession(storeRoot(), "a", SID);
-    const o = await run({
-      mode: "agent",
-      harnessId: "claude",
-      profiles: ["a"],
-      storeRoot: storeRoot(),
-      continuity: continuity(),
-      input: {
-        ...FAILING_GATE,
-        ...(bound ? { resumeSessions: { claude: { sessionId: SID, profileId: "a" } } } : {}),
-      },
-      script: function* (ctx) {
-        writeFileSync(join(ctx.spec.cwd, "answer.txt"), `edit ${ctx.tryOfProfile}\n`);
-        if (ctx.tryOfProfile === 1)
-          return yield* finishedTurn(ctx, truncated ? { output_drain: "truncated" } : {});
-        yield init(ctx.emit, ctx.resume ?? "fresh-repair");
-        yield ctx.emit({ type: "message", text: "repaired", final: true });
-        yield completed(ctx.emit);
-      },
-    });
-    expect(o.spawns.map((s) => s.resume)).toEqual([
-      bound ? SID : null,
-      bound && !truncated ? SID : null,
-    ]);
-    expect(o.result.facts).toMatchObject({ checks: "failed", reason: "checks_failed" });
-  },
-);
-
-it.each(["pinned quota", "context", "permission", "turn limit", "fallback"])(
-  "NR5-B2: an ordinary truncated drain preserves the %s path",
-  async (terminal) => {
-    const o = await run({
-      ...FALLBACK,
-      mode: "ask",
-      harnessId: "claude",
-      profiles: ["a"],
-      storeRoot: storeRoot(),
-      continuity: continuity(),
-      ...(terminal === "pinned quota" ? { pinned: "a" } : {}),
-      script: async function* (ctx) {
-        if (ctx.model === "m2") return yield* finishedTurn(ctx);
-        if (terminal === "pinned quota") {
-          for (const frame of prior(ctx))
-            yield frame.type === "completed"
-              ? { ...frame, payload: { exit_code: 1, output_drain: "truncated" } }
-              : frame;
-          return;
-        }
-        seedSession(storeRoot(), "a", SID);
-        if (terminal === "context") {
-          for await (const frame of contextExit(ctx, "truncated")) yield ctx.emit(frame);
-          return;
-        }
-        yield init(ctx.emit);
-        if (terminal === "permission")
-          yield ctx.emit({
-            type: "status",
-            permission_denial: { permission: "Bash", source: "fixture" },
-          });
-        if (terminal === "turn limit") {
-          const parse = createClaudeParser();
-          for (const frame of parse(
-            { type: "result", subtype: "error_max_turns", is_error: true, num_turns: 1 },
-            ctx.spec.session_id,
-          ) ?? [])
-            yield ctx.emit(frame);
-        }
-        yield ctx.emit({ type: "error", error: "fixture failure" });
-        yield ctx.emit({ type: "completed", payload: { exit_code: 1, output_drain: "truncated" } });
-      },
-      ...(terminal === "fallback" ? { maxRetries: 0 } : { input: { strictModel: true } }),
-    });
-    if (terminal === "fallback") {
-      expect(o.spawns.map((s) => [s.model, s.resume])).toEqual([
-        ["m1", null],
-        ["m2", null],
-      ]);
-      expect(o.result.lifecycle).toBe("succeeded");
-      return;
-    }
-    expect(o.spawns).toHaveLength(1);
-    if (terminal === "pinned quota") {
-      expect(o.resumable).toMatchObject({
-        cause: "pinned_limit",
-        resetsAt: RESET,
-        limitCode: "subscription_window_exhausted",
-        session: null,
-      });
-      expect(o.events.map((e) => e.type)).not.toContain("route.transient.exhausted");
-    } else
-      expect(o.resumable?.cause).toBe(
-        {
-          context: "context_exhausted",
-          permission: "permission_denied",
-          "turn limit": "turn_limit",
-        }[terminal],
-      );
-  },
-);
-
 it.each(["deny path", "Git capture refusal", "requested review"])(
   "NR5-B1: a finished B with open custody still runs %s and never repairs",
   async (gate) => {
@@ -1634,137 +1619,6 @@ it.each(["deny path", "Git capture refusal", "requested review"])(
   },
 );
 
-it.each(["truncated", "confirmed", "missing context", "no init"])(
-  "R2 transient: %s writer exit on an ordinary resume",
-  async (exit) => {
-    seedSession(storeRoot(), "a", SID);
-    const priorPrompt = "A retained thread decision is needed for this turn.";
-    const o = await run({
-      mode: "ask",
-      harnessId: "claude",
-      profiles: ["a"],
-      storeRoot: storeRoot(),
-      continuity: continuity(),
-      maxRetries: 1,
-      input: {
-        resumeSessions: { claude: { sessionId: SID, profileId: "a" } },
-        ...(exit === "missing context"
-          ? {}
-          : {
-              threadId: "writer-fixture",
-              threadContinuity: {
-                turnId: "current-turn",
-                profileId: "a",
-                priorTurns: [{ id: "prior-turn", prompt: priorPrompt, runId: null }],
-                laneCheckpoints: [{ harness: "claude", profileId: "a", turnId: "prior-turn" }],
-              },
-            }),
-      },
-      script: function* (ctx) {
-        if (ctx.tryOfProfile === 2) {
-          yield init(ctx.emit, ctx.resume ?? "fresh-retry");
-          yield ctx.emit({ type: "message", text: "completed after transient", final: true });
-          yield completed(ctx.emit);
-          return;
-        }
-        if (exit !== "no init") yield init(ctx.emit);
-        yield* claudeApiRetryEvents(
-          { error: "fixture network interruption", retry_delay_ms: 1 },
-          ctx.spec.session_id,
-          new Date().toISOString(),
-        );
-        yield ctx.emit({ type: "error", error: "fixture network interruption" });
-        yield ctx.emit({
-          type: "completed",
-          payload: { exit_code: 1, ...(exit === "confirmed" ? {} : { output_drain: "truncated" }) },
-        });
-      },
-    });
-    if (exit === "missing context") {
-      expect(spawnsOf(o)).toEqual([["a", SID]]);
-      expect(o.result.summary).toContain("writer termination is unconfirmed");
-      expect(o.resumable?.session).toBeNull();
-      return;
-    }
-    expect(spawnsOf(o)).toEqual([
-      ["a", SID],
-      ["a", exit === "confirmed" ? SID : null],
-    ]);
-    expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
-    if (exit !== "confirmed") {
-      expect(o.spawns[1]?.prompt).toContain(priorPrompt);
-      expect(o.receipts[0]).toMatchObject({ carrier: "packet", memory: "partial" });
-    }
-  },
-);
-
-it.each(["unconfirmed", "confirmed"])(
-  "R2 structural: %s writer exit on an ordinary resume",
-  async (exit) => {
-    seedSession(storeRoot(), "a", SID);
-    const o = await run({
-      mode: "ask",
-      harnessId: "claude",
-      profiles: ["a", "b"],
-      storeRoot: storeRoot(),
-      continuity: continuity(),
-      input: { resumeSessions: { claude: { sessionId: SID, profileId: "a" } } },
-      script: function* (ctx) {
-        if (ctx.profile === "b") {
-          yield init(ctx.emit, "fresh-rotation");
-          yield ctx.emit({ type: "message", text: "structural replay", final: true });
-          yield completed(ctx.emit);
-          return;
-        }
-        yield init(ctx.emit);
-        yield ctx.emit({ type: "error", error: "fixture terminal failure" });
-        yield ctx.emit({
-          type: "completed",
-          payload: {
-            exit_code: 1,
-            ...(exit === "unconfirmed" ? { termination_unconfirmed: true } : {}),
-          },
-        });
-      },
-    });
-    if (exit === "unconfirmed") {
-      expect(spawnsOf(o)).toEqual([["a", SID]]);
-      expect(o.resumable?.session).toBeNull();
-    } else {
-      expect(spawnsOf(o)).toEqual([
-        ["a", SID],
-        ["b", null],
-      ]);
-      expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
-    }
-  },
-);
-
-it("R3: a definitive 400 on the carried state vetoes a previous transient", async () => {
-  seedSession(storeRoot(), "a", SID);
-  const o = await run({
-    mode: "ask",
-    harnessId: "claude",
-    profiles: ["a"],
-    storeRoot: storeRoot(),
-    continuity: continuity(),
-    maxRetries: 1,
-    input: { resumeSessions: { claude: { sessionId: SID, profileId: "a" } } },
-    script: function* (ctx) {
-      yield init(ctx.emit);
-      yield* claudeApiRetryEvents(
-        { error: "fixture network interruption", retry_delay_ms: 1 },
-        ctx.spec.session_id,
-        new Date().toISOString(),
-      );
-      yield* refusedTurn(ctx, 400);
-    },
-  });
-  expect(spawnsOf(o)).toEqual([["a", SID]]);
-  expect(o.result.lifecycle).toBe("failed");
-  expect(o.resumable?.session).toBeNull();
-});
-
 it.each(["ask", "agent"] as const)(
   "Neon D-16d: %s does not start a one-shot continuation over unresolved moved custody",
   async (mode) => {
@@ -1812,42 +1666,6 @@ it.each(["ask", "agent"] as const)(
     expect(readFileSync(transcript("b"), "utf8")).toContain("verified partial work");
   },
 );
-
-it("NR5-A1: a synthetic 529 message cannot disable the ordinary transient retry", async () => {
-  const o = await run({
-    mode: "ask",
-    harnessId: "claude",
-    profiles: ["a"],
-    storeRoot: storeRoot(),
-    continuity: continuity(),
-    maxRetries: 1,
-    script: function* ({ emit, spec }) {
-      yield emit({
-        type: "message",
-        text: "fixture upstream overloaded",
-        payload: { api_error_message: true },
-      });
-      yield* claudeApiRetryEvents(
-        { error: "overloaded", retry_delay_ms: 1 },
-        spec.session_id,
-        new Date().toISOString(),
-      );
-      yield emit({
-        type: "error",
-        error: "fixture upstream overloaded",
-        payload: { api_error_status: 529 },
-      });
-      yield completed(emit, 1);
-    },
-  });
-  expect(o.spawns.map((s) => [s.profile, s.resume])).toEqual([
-    ["a", null],
-    ["a", null],
-  ]);
-  expect(readFileSync(join(o.result.runDir, "final", "failure.yaml"), "utf8")).toContain(
-    "fixture upstream overloaded",
-  );
-});
 
 it.each([
   ["ask", "a pipe its child kept open"],
