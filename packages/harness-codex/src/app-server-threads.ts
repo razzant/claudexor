@@ -284,18 +284,26 @@ export function codexSystemError(frame: JsonObject): boolean {
 export function codexTerminalEvents(input: {
   pendingTerminal: JsonObject | null;
   systemError: boolean;
+  pushedSystemError?: boolean;
   sessionId: string;
   parseState: CodexParseState;
   exact?: boolean;
   requireAnswer?: boolean;
 }): { events: HarnessEvent[]; reportedError: boolean | null } {
   const status = input.pendingTerminal?.["status"];
-  // Ordinary runs keep the durable thread diagnostic. Exact mode keeps its
-  // explicit negative terminal's detail; actionable evidence is separate.
-  if (status === "failed" && (!input.systemError || input.exact)) {
-    const error = asObject(input.pendingTerminal?.["error"]);
+  const message = asObject(input.pendingTerminal?.["error"])?.["message"];
+  // A poll alone shouldn't hide the only available failure detail on ordinary
+  // runs. Keep the generic diagnostic for a pushed fatal status or when the
+  // run can report the attributable failure separately as vendor evidence.
+  const pollConfirmedFailure =
+    input.pushedSystemError === false &&
+    !input.requireAnswer &&
+    !input.parseState.rootFailure?.vendor?.message &&
+    typeof message === "string" &&
+    message.trim().length > 0;
+  if (status === "failed" && (!input.systemError || input.exact || pollConfirmedFailure)) {
     const failed = parseCodexEvent(
-      { type: "turn.failed", error: { message: error?.["message"] ?? "turn failed" } },
+      { type: "turn.failed", error: { message: message ?? "turn failed" } },
       input.sessionId,
       input.parseState,
       input.exact === true,

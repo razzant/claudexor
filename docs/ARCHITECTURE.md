@@ -9070,8 +9070,16 @@ errors and connection or stream failures without an HTTP reply qualify;
 HTTP denials, typed usage refusals and conflicting codes do not. The
 transport observation is independent of the displayed diagnostic. Reconcile
 the terminal signal with a same-turn rollout before forwarding: a conflicting
-typed quota refusal permits neither signal. A signal is not a retry authorization. On a handback an earlier completion can prompt
-another status check, never supply its result.
+typed quota refusal permits neither signal. A signal is not a retry authorization.
+On a handback an earlier completion can prompt another status check, never
+supply its result. Before an exact turn is confirmed, guardian review notices
+and their call details remain in the turn's existing arrival buffer. Binding
+records them only in the owned turn that was active when each arrived; it
+neither offers access early nor changes which actions can be authorized.
+If a lifecycle poll is the only fatal status and no separate vendor detail
+was recorded for an ordinary run, keep the failed completion's diagnostic
+after owned background work ends. That text alone cannot establish a turn ID
+or authorize a retry.
 An answerless completion can identify its turn without proving a native
 failure (`native_failure_unproven`); it cannot trigger a rollout-based retry.
 The terminal reads

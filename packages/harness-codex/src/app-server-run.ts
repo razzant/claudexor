@@ -150,7 +150,7 @@ export async function* runCodexAppServer(
   const observeOwnFrame = (notification: JsonObject): void => {
     const method = notification["method"];
     const params = asObject(notification["params"]);
-    if (compaction.handedBack) autoReview.observe(notification);
+    if (exact || compaction.handedBack) autoReview.observe(notification);
     asyncQuestions.observe(method, params);
     if (method === "turn/started") {
       const id = asObject(params?.["turn"])?.["id"];
@@ -180,14 +180,12 @@ export async function* runCodexAppServer(
         requiredMcpFailed = harnessReportedError = true;
     }
   };
-  const observeOwnNotification = (frame: JsonObject): void => {
-    if (!compaction.arrived(frame, nativeThreadId)) return;
-    if (compaction.acceptsBoundary(frame) || codexSystemError(frame)) observeOwnFrame(frame);
-  };
+  const observeOwnNotification = (frame: JsonObject): void =>
+    compaction.observeArrival(frame, nativeThreadId, observeOwnFrame);
   const onMessage = (message: unknown): void => {
     const object = asObject(message);
     if (!object) throw new Error("Codex app-server sent a non-object JSON-RPC frame");
-    if (!compaction.handedBack) autoReview.observe(object);
+    if (!exact && !compaction.handedBack) autoReview.observe(object);
     if (approvals.observe(object)) return;
     if (typeof object["id"] === "number") {
       if (rpc.receive(object["id"], object)) harnessReportedError = true;
@@ -399,7 +397,8 @@ export async function* runCodexAppServer(
       nextNotification,
       preTurnReadError: rpc.optionalThreadReadError,
     });
-    yield program.event(contextWindow.start(compaction.anchor(started, proven), proven));
+    const anchored = compaction.anchor(started, proven, (frame) => autoReview.observe(frame));
+    yield program.event(contextWindow.start(anchored, proven));
     yield* browserStartup.takeEvents(sessionId);
     if (launchAdvisory) {
       yield codexLaunchAdvisory(sessionId, launchAdvisory);
@@ -472,7 +471,7 @@ export async function* runCodexAppServer(
         pendingTerminal = compaction.failure() ?? pendingTerminal ?? null;
         const status = pendingTerminal?.["status"];
         const finalAnswer = parseState.lastAgentMessage ?? ""; // terminal parsing consumes it
-        const terminal = compaction.terminalEvents(pendingTerminal, systemError);
+        const terminal = compaction.terminalEvents(pendingTerminal, systemError, nativeSystemError);
         const handback =
           status === "completed" &&
           !(systemError || harnessReportedError || terminal.reportedError === true) &&
@@ -517,7 +516,7 @@ export async function* runCodexAppServer(
         const settledTurn = late ?? pendingTerminal;
         const settled =
           (late && late !== pendingTerminal) || (nativeSystemError && !systemError)
-            ? compaction.terminalEvents(settledTurn, fatal)
+            ? compaction.terminalEvents(settledTurn, fatal, nativeSystemError)
             : terminal;
         harnessReportedError = settled.reportedError ?? harnessReportedError;
         const aborted =

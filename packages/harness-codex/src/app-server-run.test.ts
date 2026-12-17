@@ -830,6 +830,10 @@ describe("Codex app-server transport", () => {
       expect.objectContaining({ type: "error", error: "native failed" }),
     );
     expect(events.at(-1)?.type).toBe("completed");
+    // An unkeyed legacy failure supplies a diagnostic, not retry evidence.
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+    expect(events.some((event) => event.transient || event.rate_limit)).toBe(false);
   });
 
   it("Stop pauses the goal, interrupts the exact turn, and terminates only owned terminals", async () => {

@@ -103,10 +103,14 @@ export class CodexCompactionObserver {
     this.exact = spec.reasoning_mode ? this.turns : null;
   }
 
-  /** Records a root notification on arrival. */
-  arrived(notification: JsonObject, rootThreadId: string | null): boolean {
+  /** Records a root notification, then visits its live consumers if applicable. */
+  observeArrival(
+    notification: JsonObject,
+    rootThreadId: string | null,
+    visit: (notification: JsonObject) => void,
+  ): void {
     const params = asObject(notification["params"]);
-    if (!ownsNotification(params, rootThreadId)) return false;
+    if (!ownsNotification(params, rootThreadId)) return;
     const method = notification["method"];
     if (
       this.exact ||
@@ -117,20 +121,25 @@ export class CodexCompactionObserver {
       method === "thread/status/changed"
     ) {
       const accepted = this.turns.arrive(notification, params?.["threadId"] === rootThreadId);
-      if ((this.exact || this.handedBack) && !accepted) return false;
+      if ((this.exact || this.handedBack) && !accepted) return;
     }
-    if (method !== "turn/started") return true;
-    const turnId = nonEmpty(asObject(params?.["turn"])?.["id"]);
-    if (turnId) this.started.push(turnId);
-    return true;
+    if (method === "turn/started") {
+      const turnId = nonEmpty(asObject(params?.["turn"])?.["id"]);
+      if (turnId) this.started.push(turnId);
+    }
+    if (this.acceptsBoundary(notification) || codexSystemError(notification)) visit(notification);
   }
 
   /** Binds this run's turn (`native_turn_id` of the started event) and returns
    * the event unchanged; an exact run binds it only when `confirmed` proved it. */
-  anchor(started: HarnessEvent, confirmed: boolean): HarnessEvent {
+  anchor(
+    started: HarnessEvent,
+    confirmed: boolean,
+    review: (notification: JsonObject) => void,
+  ): HarnessEvent {
     this.anchorTurn =
       !this.exact || confirmed ? nonEmpty(started.payload?.["native_turn_id"]) : null;
-    this.turns.bind(confirmed ? this.anchorTurn : null);
+    this.turns.bind(confirmed ? this.anchorTurn : null, this.exact ? review : undefined);
     return started;
   }
 
@@ -187,10 +196,15 @@ export class CodexCompactionObserver {
     return result;
   }
 
-  terminalEvents(pendingTerminal: JsonObject | null, systemError: boolean) {
+  terminalEvents(
+    pendingTerminal: JsonObject | null,
+    systemError: boolean,
+    pushedSystemError: boolean,
+  ) {
     return codexTerminalEvents({
       pendingTerminal,
       systemError,
+      pushedSystemError,
       sessionId: this.sessionId,
       parseState: this.parseState,
       exact: this.exact !== null,

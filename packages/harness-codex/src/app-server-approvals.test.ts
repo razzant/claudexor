@@ -1354,6 +1354,20 @@ describe("Codex app-server approval relay", () => {
     expect(events.filter((event) => event.final).at(-1)?.text).toBe("Blocked by policy");
   });
 
+  it.each([{ turnId: "earlier-turn" }, { threadId: "other-thread" }])(
+    "does not offer an early guardian denial from an unowned root (%j)",
+    async (foreign) => {
+      const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {}, foreign);
+      const run = startApprovalRun(peer, undefined, "workspace_write", undefined, {
+        exact: "fresh",
+      });
+      expect(await bounded(Promise.race([run.asked, run.done.then(() => null)]))).toBeNull();
+      const events = await bounded(run.done);
+      expect(events.filter((event) => event.final).at(-1)?.text).toBe("Blocked by policy");
+      expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
+    },
+  );
+
   it("maps Decline to native cancel when cancel is offered without decline", async () => {
     const peer = approvalPeer(
       "item/commandExecution/requestApproval",

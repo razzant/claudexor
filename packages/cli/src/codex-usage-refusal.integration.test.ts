@@ -68,6 +68,8 @@ type Behavior =
   | "transport_coded"
   | "transport_disconnect"
   | "transport_http_denial"
+  | "transport_split"
+  | "transport_split_quota"
   | "review_clean"
   | "succeed"
   | "overloaded_wire"
@@ -124,6 +126,7 @@ function vendor(
       wake = undefined;
     };
     const failed = behavior !== "succeed" && behavior !== "review_clean";
+    const splitTransport = behavior === "transport_split" || behavior === "transport_split_quota";
     const rollout = (
       error: Frame = { message: CREDITS, codex_error_info: "usage_limit_exceeded" },
     ): void => {
@@ -193,6 +196,38 @@ function vendor(
               method: "turn/completed",
               params: { threadId: thread, turn: { id: turn, status: "completed", items: [] } },
             });
+            return;
+          }
+          if (splitTransport) {
+            if (behavior === "transport_split_quota") rollout();
+            // Only the companion completion describes the disconnect. The typed
+            // error keeps the non-quota diagnostic for the very same turn.
+            push(
+              {
+                method: "error",
+                params: {
+                  threadId: thread,
+                  turnId: turn,
+                  willRetry: false,
+                  error: {
+                    message: "error sending request",
+                    codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } },
+                  },
+                },
+              },
+              {
+                method: "turn/completed",
+                params: {
+                  threadId: thread,
+                  turn: {
+                    id: turn,
+                    status: "failed",
+                    error: { message: TRANSPORT_WORDS },
+                    items: [],
+                  },
+                },
+              },
+            );
             return;
           }
           if (behavior === "refuse_transport" || behavior.startsWith("transport")) {
@@ -304,7 +339,9 @@ function vendor(
           }
         }
         if (request.method === "thread/read")
-          reply({ thread: { status: { type: failed ? "systemError" : "idle" } } });
+          reply({
+            thread: { status: { type: failed && !splitTransport ? "systemError" : "idle" } },
+          });
         if (request.method === "thread/goal/get") reply({ goal: null });
         if (request.method === "thread/backgroundTerminals/list") reply({ data: [] });
       },
@@ -391,7 +428,9 @@ function fixture(
       const decorated = (async function* (): AsyncGenerator<HarnessEvent> {
         for await (const event of native) yield decorateCodexEvent(event, decoration);
       })();
-      yield* withCodexVendorFailure(decorated, spec, env, () => decoration.nativeThreadId);
+      yield* withCodexVendorFailure(decorated, spec, env, () => decoration.nativeThreadId, {
+        appServer: true,
+      });
     },
     discover: async () =>
       HarnessManifest.parse({
@@ -966,6 +1005,27 @@ describe("an ordinary Codex reviewer and the typed usage refusal (#558)", () => 
       expect(f.cooldown("a")).toEqual([]);
     },
   );
+
+  it("C7 CLI: a split disconnect conflicting with same-turn rollout quota neither retries nor cools", async () => {
+    const f = fixture({ a: (spawn) => (spawn === 0 ? "transport_split_quota" : "review_clean") });
+    const { metadata, spawns } = await review(f);
+    expect(metadata["transient_retry"], "C7 CLI conflict transient_retry").toBeUndefined();
+    expect(spawns).toEqual([{ profile: "a", resume: null }]);
+    expect(metadata["status"]).toBe("failed");
+    expect(f.cooldown("a")).toHaveLength(0);
+  });
+
+  it("C7 CLI: the same split disconnect without rollout conflict retries on the same account", async () => {
+    const f = fixture({ a: (spawn) => (spawn === 0 ? "transport_split" : "review_clean") });
+    const { metadata, spawns } = await review(f);
+    expect(metadata["transient_retry"], "C7 CLI control transient_retry").toBe(1);
+    expect(spawns).toEqual([
+      { profile: "a", resume: null },
+      { profile: "a", resume: null },
+    ]);
+    expect(metadata["status"]).toBe("completed");
+    expect(f.cooldown("a")).toHaveLength(0);
+  });
 
   it("C5 CLI: a native HTTP denial does not replay despite broken-stream wording", async () => {
     const f = fixture({ a: (spawn) => (spawn === 0 ? "transport_http_denial" : "review_clean") });

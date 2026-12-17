@@ -23,7 +23,8 @@ on GitHub Releases.
      serves the run confirms the mode for that model before any task is sent.
      Without confirmation the attempt stops before sending the task, with no
      fallback to Max. The mode requires a subscription and may take more time
-     and quota than an ordinary run.
+     and quota than an ordinary run. Early native access refusals from an owned
+     turn still reach the existing approval flow, after the turn is confirmed.
      Exact Retry repeats it; a continuation must state it again. Ordinary
      `effort` requests retain their existing behavior. A late answer from
      an earlier turn cannot supply the final answer for a new exact turn.

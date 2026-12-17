@@ -209,12 +209,16 @@ export class CodexExactTurns {
     this.frames.set(notification, this.currentTurns);
   }
 
-  /** Binds the proven turn (null when none is) once its start arrived; later
-   * own turns are told as the run drains their starts, so telling never runs ahead. */
-  bind(turnId: string | null): void {
+  /** Binds the proven turn (null when none is) once its start arrived. An
+   * observer sees owned material at its original position, before later
+   * completion or another turn advances the current identity. */
+  bind(turnId: string | null, visit?: (notification: JsonObject) => void): void {
     this.anchor = turnId;
     this.freshApproval = undefined;
-    for (const notification of this.pending ?? []) this.record(notification);
+    for (const notification of this.pending ?? []) {
+      this.record(notification);
+      if (visit && this.acceptsAnswer(notification)) visit(notification);
+    }
     this.pending = null;
     this.tell(turnId ?? undefined);
   }
