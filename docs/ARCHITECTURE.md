@@ -1099,7 +1099,8 @@ before waiting for process cleanup; a missing method before `turn/start` keeps i
 Stop keeps its own report. Only such a run maps native sleeps, and its sleeps and
 steering reach only its own root turn running where they arrive. A final answer
 must come from that turn too. If `turn/start` names no turn, an exact fresh
-run takes its anchor only from starts received after dispatch; a resumed run
+run takes its anchor only from starts accepted by the tracker after dispatch,
+excluding rejected repeats of earlier starts. In the same case a resumed run
 records the mode but no turn ID. An exact turn that completes
 without an attributable answer reports an error instead of earlier narration. Exact Retry
 replays it. A `continueFrom` successor must request the mode again; thread turns

@@ -17,7 +17,8 @@ import {
 
 /** Start under the run's policy and bind the receipt to the root turn, not a child.
  * Without a reply naming the turn (a non-empty id), the first root `turn/started`
- * stands in. An unnamed exact fresh start only considers frames since dispatch.
+ * stands in. An unnamed exact fresh start only considers the starts the tracker
+ * admitted since dispatch; a refused repeat of an earlier start is none.
  * A resumed fallback does not prove ownership. An exact run's receipt means
  * that its thread echoed the mode. */
 export async function startCodexTurn(input: {
@@ -29,13 +30,10 @@ export async function startCodexTurn(input: {
   preTurnReadError?: Error;
   /** Read the queue boundary set immediately before the physical first send. */
   firstSendBoundary?(): number;
+  /** Whether the tracker admitted a root start; only the windowed fallback consults it. */
+  admittedStart?(notification: JsonObject): boolean;
   request(method: string, params: JsonObject): Promise<JsonObject>;
-  nextNotification(
-    method: string,
-    accept: (params: JsonObject | null) => boolean,
-    consume: boolean,
-    from?: number,
-  ): Promise<JsonObject>;
+  nextNotification: ReturnType<typeof codexNotificationReaders>["nextNotification"];
 }): Promise<{ event: HarnessEvent; proven: boolean }> {
   const { spec, threadId, request, nextNotification } = input;
   // A known missing required method before this first write still refuses the mode.
@@ -63,6 +61,7 @@ export async function startCodexTurn(input: {
     // Preserve arrival order so an earlier completion sees the new start queued.
     false,
     from,
+    from === undefined ? undefined : input.admittedStart,
   );
   const turnId = requestedTurnId ?? asObject(asObject(started["params"])?.["turn"])?.["id"];
   if (typeof turnId !== "string") throw new Error("Codex app-server omitted active turn id");
@@ -135,11 +134,16 @@ export function codexNotificationReaders(
     consume = true,
     /** Frames queued before this index are invisible to this reader. */
     from = 0,
+    /** Frames it must not take even inside its window. */
+    admitted?: (frame: JsonObject) => boolean,
   ): Promise<JsonObject> => {
     for (;;) {
       const index = notifications.findIndex(
         (item, index) =>
-          index >= from && item["method"] === method && accept(asObject(item["params"])),
+          index >= from &&
+          item["method"] === method &&
+          accept(asObject(item["params"])) &&
+          (admitted === undefined || admitted(item)),
       );
       if (index >= 0) return consume ? notifications.splice(index, 1)[0]! : notifications[index]!;
       assertLive();

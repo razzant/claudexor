@@ -109,6 +109,8 @@ interface Script {
   onStop?: Frame[];
   /** The `turn/start` reply names no turn. */
   unnamedTurn?: boolean;
+  /** Frames the server reports first once `turn/start` arrived, before this run's start. */
+  afterDispatch?: Frame[];
   /** Send the optional thread/read error only when this next request arrives. */
   delayedWindowRefusal?: "thread/resume" | "turn/start";
 }
@@ -160,7 +162,11 @@ function scriptedCodex(script: Script, requests: Request[]): typeof spawnProcess
           );
         } else if (method === "turn/start") {
           const turnReply = { id, result: { turn: script.unnamedTurn ? {} : { id: "turn-1" } } };
-          const turn = [turnStarted("turn-1"), ...(script.inTurn ?? [])];
+          const turn = [
+            ...(script.afterDispatch ?? []),
+            turnStarted("turn-1"),
+            ...(script.inTurn ?? []),
+          ];
           push(...(script.earlyTurn ? [...turn, turnReply] : [turnReply, ...turn]));
           const end: Frame = script.endWithSystemError
             ? {
@@ -880,6 +886,35 @@ describe("an exact run's own root turns", () => {
         native_turn_id: "turn-1",
       });
       expect(told).toEqual(["turn-1"]);
+      expect(events.filter((event) => event.final).map((event) => event.text)).toEqual(["Done."]);
+      expect(completedPayload(events)).toMatchObject({ native_turn_id: "turn-1" });
+    },
+  );
+
+  it.each([false, true])(
+    "skips a refused repeat of an old start when binding the first start after dispatch (early: %s)",
+    async (earlyTurn) => {
+      // An old turn started and failed before this run's first send. The server
+      // repeats that start after dispatch, ahead of this run's own start.
+      const turnFailed = (turnId: string): Frame => ({
+        method: "turn/completed",
+        params: {
+          threadId: "thread-1",
+          turn: { id: turnId, status: "failed", error: { message: "stale failure" }, items: [] },
+        },
+      });
+      const { events, told } = await collect({
+        unnamedTurn: true,
+        beforeThreadReply: [turnStarted("turn-old"), turnFailed("turn-old")],
+        afterDispatch: [turnStarted("turn-old")],
+        earlyTurn,
+      });
+      expect(startedEvent(events)?.payload?.["native_turn_id"]).toBe("turn-1");
+      expect(startedEvent(events)?.payload).toMatchObject({
+        native_session_id: "thread-1",
+      });
+      expect(told).toEqual(["turn-1"]);
+      expect(failure(events)).toBeUndefined();
       expect(events.filter((event) => event.final).map((event) => event.text)).toEqual(["Done."]);
       expect(completedPayload(events)).toMatchObject({ native_turn_id: "turn-1" });
     },

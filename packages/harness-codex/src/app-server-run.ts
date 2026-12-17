@@ -52,9 +52,8 @@ import { CodexRpcRequests } from "./app-server-rpc.js";
 import { CodexCompactionObserver } from "./app-server-compaction.js";
 import { CodexReasoningModeRefusal, codexReasoningModeRefusalEvent } from "./reasoning-mode.js";
 import { codexResumeIdentityMismatch } from "./resume-identity.js";
-export { CodexAppServerController } from "./app-server-protocol.js";
-export { codexAppServerEvents, codexAppServerThreadParams } from "./app-server-protocol.js";
-export type { CodexAppServerRunInput } from "./app-server-protocol.js";
+export { CodexAppServerController, codexAppServerEvents } from "./app-server-protocol.js";
+export { codexAppServerThreadParams, type CodexAppServerRunInput } from "./app-server-protocol.js";
 export async function* runCodexAppServer(
   input: CodexAppServerRunInput,
 ): AsyncGenerator<HarnessEvent> {
@@ -394,6 +393,7 @@ export async function* runCodexAppServer(
       requiredMcpServers: parseState.requiredMcpServers ?? [],
       request,
       firstSendBoundary: () => turnStartBoundary ?? 0,
+      admittedStart: (frame) => compaction.acceptsBoundary(frame),
       nextNotification,
       preTurnReadError: rpc.optionalThreadReadError,
     });

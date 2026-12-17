@@ -1257,8 +1257,9 @@ describe("Codex app-server approval relay", () => {
     );
     const run = startApprovalRun(peer);
     const request = await observedRequest(run);
-    expect(request.questions[0]!.question).toContain("pwd");
-    expect(request.questions[0]!.question).toContain(process.cwd());
+    const question = request.questions[0]!.question;
+    expect(question).toContain('"command": "pwd"');
+    expect(question).toContain(`"cwd": ${JSON.stringify(process.cwd())}`);
     run.reply(answer(request, ["Approve once"]));
     expect(await bounded(peer.wroteApproval)).toEqual({
       id: "approval-command-fallback",
