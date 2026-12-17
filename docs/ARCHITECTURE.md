@@ -9062,12 +9062,14 @@ A queued active status is not a subsequent `systemError`. The error belongs
 to the turn at arrival, even if the adapter has to wait for its start reply.
 A lifecycle read can confirm failure only for a proven turn that stays current
 through that read; a typed refusal still needs its own matching evidence.
-Ordinary runs keep the thread diagnostic separate from the vendor cause. A
-polled system error does not hide the failed turn's transport signal for a
-fully drained, non-credit attempt: the diagnostic can be uncoded or identify
-a connection failure or stream disconnect with no HTTP response. A usage
-refusal or HTTP denial does not give that retry signal. An earlier completion
-can prompt another status check on a handback, never supply its result.
+Ordinary runs keep the thread diagnostic separate from the vendor cause.
+After a complete drain, an ordinary non-credit attempt can report a transient
+transport failure of the same settled turn. A companion frame without a code
+or a confirming thread status does not erase the diagnosis. Uncoded network
+errors and connection or stream failures without an HTTP reply qualify;
+HTTP denials, typed usage refusals and conflicting codes do not. The signal
+is not a retry authorization. On a handback an earlier completion can prompt
+another status check, never supply its result.
 An answerless completion can identify its turn without proving a native
 failure (`native_failure_unproven`); it cannot trigger a rollout-based retry.
 The terminal reads

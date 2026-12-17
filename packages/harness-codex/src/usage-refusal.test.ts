@@ -372,6 +372,86 @@ describe("Codex usage refusal on the app-server wire (#558)", () => {
     expect(events.at(-1)?.type).toBe("completed");
   });
 
+  describe("C6 wire: ordinary transport retry", () => {
+    const words = "stream disconnected before completion: error sending request";
+    const connection = (httpStatusCode: number | null) =>
+      turnError(words, { httpConnectionFailed: { httpStatusCode } });
+    const transient = { kind: "stream_disconnect", retry_delay_ms: null };
+
+    it.each(["split failure frames", "confirming status during shutdown"])(
+      "emits one retry signal for %s on the settled turn",
+      async (order) => {
+        const split = order === "split failure frames";
+        const broken = connection(null);
+        const events = await wire(
+          vendor({
+            afterTurn: split
+              ? [errorFrame(broken), failedTurn(turnError(words))]
+              : [failedTurn(broken)],
+            status: "systemError",
+            closing: split ? [] : [systemError],
+          }),
+        );
+        expect(errors(events)).toMatchObject([
+          { error: "Codex app-server thread settled in systemError", transient },
+        ]);
+        expect(events.filter((event) => event.transient)).toHaveLength(1);
+        expect(limits(events)).toEqual([]);
+        expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(TURN);
+        expect(events.at(-1)?.payload?.["vendor_failure"]).toEqual({
+          code: "httpConnectionFailed",
+          message: words,
+          source: "codex_app_server",
+        });
+      },
+    );
+
+    it.each([
+      ["split 403", [errorFrame(connection(403)), failedTurn(turnError(words))], "systemError"],
+      [
+        "HTTP 409 contradicting a disconnect",
+        [errorFrame(connection(409)), failedTurn(connection(null))],
+        "systemError",
+      ],
+      ["idle with HTTP 403", [failedTurn(connection(403))], "idle"],
+      [
+        "typed quota contradicting a disconnect",
+        [errorFrame(connection(null)), failedTurn(turnError(words, "usageLimitExceeded"))],
+        "systemError",
+      ],
+      ["no completed turn", [errorFrame(connection(null)), systemError], "systemError"],
+    ] as const)("does not propose retry for %s", async (_case, afterTurn, status) => {
+      const events = await wire(vendor({ afterTurn: [...afterTurn], status }));
+      expect(errors(events)).toHaveLength(1);
+      expect(events.filter((event) => event.transient)).toEqual([]);
+      expect(events.at(-1)?.type).toBe("completed");
+    });
+
+    it("does not carry retry evidence through a turn change during shutdown", async () => {
+      const next = "turn-next";
+      const nextWords = `next turn: ${words}`;
+      const events = await wire(
+        vendor({
+          afterTurn: [failedTurn(connection(null))],
+          status: "systemError",
+          closing: [
+            { method: "turn/started", params: { threadId: THREAD, turn: { id: next } } },
+            failedTurn(turnError(nextWords), next),
+            systemError,
+          ],
+        }),
+      );
+      expect(errors(events)).toHaveLength(1);
+      expect(events.filter((event) => event.transient)).toEqual([]);
+      expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(next);
+      expect(events.at(-1)?.payload?.["vendor_failure"]).toEqual({
+        code: null,
+        message: nextWords,
+        source: "codex_app_server",
+      });
+    });
+  });
+
   it("still terminates a systemError that never gets a later terminal frame, with no invented limit", async () => {
     const events = await wire(vendor({ afterTurn: [systemError], status: "systemError" }));
     expect(errors(events)).toEqual([

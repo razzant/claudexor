@@ -298,6 +298,7 @@ export function codexTerminalEvents(input: {
       { type: "turn.failed", error: { message: error?.["message"] ?? "turn failed" } },
       input.sessionId,
       input.parseState,
+      input.exact === true,
     );
     if (!failed) return { events: [], reportedError: null };
     return { events: failed, reportedError: failed.some((event) => event.type === "error") };
@@ -361,47 +362,43 @@ export function observeCodexRootError(
       : method === "turn/completed" && turn?.["status"] === "failed"
         ? asObject(turn["error"])
         : null;
-  const code = codexErrorCode(error?.["codexErrorInfo"])?.slice(0, 128) ?? null;
-  const words = error?.["message"];
+  if (!error) return;
+  const info = error["codexErrorInfo"];
+  const code = codexErrorCode(info)?.slice(0, 128) ?? null;
+  const words = error["message"];
   // A vendor diagnostic, masked where it is created (INV-146).
   const message =
     typeof words === "string" && words.trim() ? redactSecrets(words).slice(0, 4000) : null;
-  if (
-    codexUsageRefusal(code) &&
-    state.rootFailure?.code &&
-    !codexUsageRefusal(state.rootFailure.code)
-  )
-    return;
-  if ((code || message) && (code || !state.rootFailure?.code))
-    state.rootFailure = { code, message, source: "codex_app_server" };
+  const previous = state.rootFailure?.vendor;
+  const noHttpReply =
+    (code === "httpConnectionFailed" || code === "responseStreamDisconnected") &&
+    asObject(asObject(info)?.[code])?.["httpStatusCode"] === null;
+  // Missing info on a companion frame is neutral. Typed denial or disagreement
+  // stays disqualifying for this turn, even if a later diagnostic replaces it.
+  const retryBlocked =
+    state.rootFailure?.retryBlocked === true ||
+    (info != null && (!noHttpReply || (!!previous?.code && code !== previous.code)));
+  const keep =
+    previous?.code && (!code || (codexUsageRefusal(code) && !codexUsageRefusal(previous.code)));
+  const vendor =
+    !keep && (code || message) ? { code, message, source: "codex_app_server" } : previous;
+  if (vendor || retryBlocked) state.rootFailure = { vendor, retryBlocked };
 }
 
-/**
- * The settled terminal's events as yielded once the process stopped, so every
- * frame it wrote has been observed and nothing waits for one that may never
- * come: only the root turn's typed usage refusal joins the terminal error.
- * A completed turn has no error event to carry it.
- */
+/** Projects actionable evidence only after the turn and process have settled. */
 export function codexSettledTerminal(
   events: HarnessEvent[],
   failure: CodexParseState["rootFailure"],
-  retryTurn: JsonObject | null,
+  retry: boolean,
 ): HarnessEvent[] {
-  // The lifecycle diagnostic can mask the ordinary failed-turn parser signal.
-  // Only reinstate it for an uncoded failure or a matching connection failure
-  // without an HTTP reply; an HTTP denial or other typed cause is not that signal.
-  const info = asObject(retryTurn?.["error"])?.["codexErrorInfo"];
-  const code = codexErrorCode(info);
-  const connectionLost =
-    (code === "httpConnectionFailed" || code === "responseStreamDisconnected") &&
-    code === failure?.code &&
-    asObject(asObject(info)?.[code])?.["httpStatusCode"] === null;
-  const untyped = failure?.code === null && info == null;
-  if (retryTurn && failure?.message && (untyped || connectionLost)) {
-    const error = events.find((event) => event.type === "error");
-    if (error) applyCodexTransient(error, failure.message);
+  const message = failure?.vendor?.message;
+  if (retry && !failure?.retryBlocked && message) {
+    const error = events.find(
+      (ev) => ev.type === "error" && ev.payload?.["code"] !== "required_mcp_startup_failed",
+    );
+    if (error) applyCodexTransient(error, message);
   }
-  const refusal = codexUsageRefusal(failure?.code);
+  const refusal = codexUsageRefusal(failure?.vendor?.code);
   if (!refusal) return events;
   return events.map((event) =>
     event.type === "error" && event.payload?.["code"] !== "required_mcp_startup_failed"
@@ -436,8 +433,9 @@ export function codexFailedTerminal(input: {
   // Do not turn a request refusal or a lost process into a retryable quota outcome.
   const owned =
     input.exact && !input.controlLost && !invalidRequest && !serverRefusal && !requestRefusal;
-  const ownsFailure = !!(owned && !nativeError && input.parseState.rootFailure);
-  const refusal = ownsFailure ? codexUsageRefusal(input.parseState.rootFailure?.code) : null;
+  const vendor = input.parseState.rootFailure?.vendor;
+  const ownsFailure = !!(owned && !nativeError && vendor);
+  const refusal = ownsFailure ? codexUsageRefusal(vendor?.code) : null;
   const event: HarnessEvent = nativeError ?? {
     type: "error",
     session_id: sessionId,

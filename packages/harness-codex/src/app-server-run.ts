@@ -6,7 +6,7 @@ import {
 } from "@claudexor/core";
 import { CODEX_PROGRAM } from "./program.js";
 import { verifyCodexAttachments } from "./attachments.js";
-import type { HarnessEvent, VendorFailureEvidence } from "@claudexor/schema";
+import type { HarnessEvent } from "@claudexor/schema";
 import { measureWork, redactSecrets } from "@claudexor/util";
 import {
   asObject,
@@ -321,7 +321,7 @@ export async function* runCodexAppServer(
     yield* asyncQuestions.takeEvents(notifications);
     yield* compaction.takeQueued(notifications, nativeThreadId);
   }
-  const terminalPayload = (extra: JsonObject, failure?: VendorFailureEvidence): JsonObject => {
+  const terminalPayload = (extra: JsonObject, failure?: typeof parseState.rootFailure) => {
     const requests = autoReview.authorizationSubmissions;
     const stderrTail = redactSecrets(stderrRing.join("\n")).slice(-1_000).trim();
     return {
@@ -331,7 +331,7 @@ export async function* runCodexAppServer(
         ? { launch_advisory: redactSecrets(launchAdvisory) }
         : {}),
       ...(harnessReportedError ? { harness_reported_error: true } : {}),
-      ...(failure ? { vendor_failure: failure } : {}),
+      ...(failure?.vendor ? { vendor_failure: failure.vendor } : {}),
       ...(stderrTail ? { stderr_tail: stderrTail } : {}),
       ...(unmappedCount ? { dropped_unrecognized_events: unmappedCount } : {}),
       ...cleanup.payload(),
@@ -405,7 +405,6 @@ export async function* runCodexAppServer(
       yield codexLaunchAdvisory(sessionId, launchAdvisory);
       launchAdvisoryShown = true;
     }
-    // null requests settlement without a completion; undefined waits for a trigger.
     let pendingTerminal: JsonObject | null | undefined;
     for (;;) {
       const notification = await takeNotification(
@@ -526,12 +525,13 @@ export async function* runCodexAppServer(
         const failedTurn = compaction.attributeFailure(settledTurn, aborted, fatal);
         const failure = harnessReportedError && failedTurn ? parseState.rootFailure : undefined;
         yield* drainLate();
-        const polled = systemError && !nativeSystemError && !exact && !compaction.handedBack;
-        const drained = !cleanup.unconfirmed && !outputDrainTruncated;
+        const drained = !cleanup.unconfirmed && !outputDrainTruncated && !cancellation.requested;
         const owns = settledTurn?.["status"] === "failed" && settledTurn["id"] === failedTurn;
-        const retry = polled && drained && owns && !input.spec.extra["beforeAccountCreditSend"];
+        const same = failedTurn === observedTurn && current.threadSettled;
+        const blocked = requiredMcpFailed || input.spec.extra["beforeAccountCreditSend"];
+        const retry = !exact && !compaction.handedBack && drained && owns && same && !blocked;
         if (!handback || settled !== terminal)
-          yield* codexSettledTerminal(settled.events, failure, retry ? settledTurn : null);
+          yield* codexSettledTerminal(settled.events, failure, retry);
         const ids = compaction.identity(settledTurn, harnessReportedError, failedTurn, legacyTurn);
         const payload: JsonObject = { native_session_id: threadId, ...ids };
         if (subagents.count) payload["subagent_threads"] = subagents.count;

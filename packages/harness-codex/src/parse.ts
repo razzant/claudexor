@@ -50,7 +50,7 @@ export interface CodexParseState {
   envelopeActive?: boolean;
   /** The current root turn's own failure record as the app-server wire carried
    * it, kept on arrival by the turn tracker; the only wire source for #558. */
-  rootFailure?: VendorFailureEvidence;
+  rootFailure?: { vendor: VendorFailureEvidence | undefined; retryBlocked: boolean };
 }
 
 /**
@@ -100,6 +100,7 @@ export function parseCodexEvent(
   obj: Json,
   sessionId: string,
   state?: CodexParseState,
+  classifyFailedTurnTransient = true,
 ): HarnessEvent[] | null {
   const ts = nowIso();
   const type = obj?.type;
@@ -200,7 +201,7 @@ export function parseCodexEvent(
       payload: obj,
     };
     applyRequiredMcpFailure(ev, message, state);
-    applyCodexTransient(ev, message);
+    if (classifyFailedTurnTransient) applyCodexTransient(ev, message);
     return [ev];
   }
   if (type === "turn.started") {
