@@ -4,13 +4,19 @@ import type { ContinuityIdentityCheck, HarnessEvent, HarnessRunSpec } from "@cla
 import { marksAgentProgress, type AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { TryModels } from "./inrun-continuity-receipt.js";
 import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
-import type { PendingMove } from "./moved-session.js";
+import {
+  moveDispatchContext,
+  observedWriterExit,
+  unconfirmedMoveExit,
+  type PendingMove,
+} from "./moved-session.js";
 
 export class NativeTry {
   readonly models = new TryModels();
   identity: ContinuityIdentityCheck = "not_applicable";
   inputTokens: number | null = null;
   started: HarnessEvent | null = null;
+  sessionId: string | null = null;
   expected: string | null = null;
   private success = false;
   terminalQuota = false;
@@ -22,11 +28,45 @@ export class NativeTry {
   consentPassed = false;
   carriedStateRejected = false;
   writerUnconfirmed = false;
+  private writerExitObserved = false;
+  writerReaped = false;
+
+  get writerGone(): boolean {
+    return this.writerReaped || (this.writerExitObserved && !this.writerUnconfirmed);
+  }
+
+  dispatchContext(deps: InRunContinuityDeps, move?: PendingMove) {
+    const sessionId = this.sessionId;
+    if (!sessionId) return undefined;
+    return moveDispatchContext(
+      deps,
+      move,
+      sessionId,
+      !!this.expected,
+      () => {
+        if (this.sessionId === sessionId) this.consentPassed = true;
+      },
+      () => {
+        if (this.sessionId === sessionId) this.writerReaped = true;
+      },
+    );
+  }
+
+  observeCustody(ev: HarnessEvent, deps: InRunContinuityDeps, move?: PendingMove): void {
+    this.consentPassed ||=
+      ev.type === "status" && ev.payload?.["account_switch_consent"] === "passed";
+    move?.observe(ev);
+    if (deps.adapter.id !== "claude") return;
+    this.writerUnconfirmed ||= unconfirmedMoveExit(ev);
+    this.writerExitObserved ||= observedWriterExit(ev);
+  }
 
   begin(spec: HarnessRunSpec) {
+    this.sessionId = spec.session_id;
     this.identity = "not_applicable";
     this.inputTokens = null;
     this.started = null;
+    this.writerExitObserved = this.writerReaped = false;
     this.terminalQuota = this.sawEffects = this.explicit429 = this.sawAssistant = false;
     this.expected = spec.resume_session_id ?? null;
     this.success =

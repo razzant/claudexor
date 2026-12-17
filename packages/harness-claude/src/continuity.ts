@@ -176,6 +176,7 @@ export const claudeContinuity: HarnessContinuityCapability = {
           : join(store.path, "projects", claudeProjectDirName(targetCwd)),
         runId,
         { source: from, target: store },
+        located.expectedSource,
       );
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : String(error) };

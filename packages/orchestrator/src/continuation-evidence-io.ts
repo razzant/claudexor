@@ -7,8 +7,8 @@
  * results without an id close the oldest open call) per attempt, admitted
  * steering messages once per run with their delivery status
  * (`message.delivered` by an applicable attempt = confirmed; an `accepted` row
- * with no closing = uncertain; refused = not sent), and the absolute artifact
- * paths. Never throws: unreadable evidence yields an empty index section,
+ * with no closing or `delivery_unknown` = uncertain; definite refusal = not sent),
+ * and the absolute artifact paths. Unreadable evidence yields an empty index section,
  * never a failed continuation.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -225,10 +225,9 @@ export function steeringFromRunLog(
   return steeringOf(rows, unacceptedMoveSessions(runDir, rows), applicable);
 }
 
-/** A reversal can leave input outside a thread checkpoint that already covers
- * the ordinary prompt. Consult only runs with evidence of a reversal. */
+/** A reversed or kept move can leave input outside a thread checkpoint.
+ * The terminal receipt may be the only evidence (kept moves never reverse). */
 export function threadReversalCorrections(runDir: string): EvidenceSteering[] {
-  if (!existsSync(moveReversalEvidencePath(runDir))) return [];
   const rows = readRows(join(runDir, "events.jsonl"));
   const discarded = unacceptedMoveSessions(runDir, rows);
   return discarded.size
@@ -272,7 +271,12 @@ function steeringOf(
       const restsInCarriedHistory =
         !affected.has(String(rowAttempt)) || received.has(`${rowAttempt}:${id}`);
       byId.set(id, restsInCarriedHistory ? { ...entry, delivery: "confirmed" } : entry);
-    } else if (row["type"] === "message.refused") byId.set(id, { ...entry, refused: true });
+    } else if (row["type"] === "message.refused") {
+      // A timeout is a receipt about our observation, not proof that Claude
+      // did not receive the input. A later echo on discarded B also cannot
+      // prove that A's retained history covers this message.
+      byId.set(id, { ...entry, refused: payload?.["outcome"] !== "delivery_unknown" });
+    }
   }
   return [...byId.values()]
     .filter((entry) => !entry.refused)

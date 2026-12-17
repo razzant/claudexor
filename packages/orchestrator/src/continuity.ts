@@ -461,7 +461,7 @@ export function buildContinuation(req: ContinuityRequest, includeInline = true):
     const items = req.correctionEvidence ?? [];
     if (!items.length) return "";
     const body = items.map(({ text, source }) => `Source: ${source}\n\n${text}`).join("\n\n");
-    return `\n\n## User messages outside the restored history\n\nThese messages have uncertain delivery after a Claude session reversal. Read them before acting; check the workspace before repeating any previous action.\n\n${inline ? boundBytes(body, PER_TURN_BUDGET_BYTES, "\n[more in the complete thread packet]") : body}\n`;
+    return `\n\n## User messages possibly missing from the retained history\n\nThese messages have uncertain delivery after a Claude session transfer. Reconcile them against the retained history and workspace before acting. Do not replay them automatically.\n\n${inline ? boundBytes(body, PER_TURN_BUDGET_BYTES, "\n[more in the complete thread packet]") : body}\n`;
   };
   const laneSwitchedFrom =
     req.priorHeadLane &&

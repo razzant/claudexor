@@ -33,6 +33,7 @@ describe("Claude Code account-switch consent", () => {
     "unnamed success with identified prompt queued",
     "current prompt's own success",
     "late duplicate transcript",
+    "late ordinary duplicate with consent off",
     "OAuth",
   ])("actual adapter argv and typed launch receipt: %s", async (kind) => {
     const root = process.env.CLAUDEXOR_CONFIG_DIR!;
@@ -62,7 +63,7 @@ describe("Claude Code account-switch consent", () => {
       probeAccountSwitch: async () => (kind === "old CLI" ? "omitted" : "passed"),
       resolveProfileSecret: () => "fixture-credential",
       runCliHarness: async function* (opts) {
-        if (kind === "late duplicate transcript") {
+        if (kind.startsWith("late ")) {
           for (const project of ["first", "second"]) {
             const transcript = join(
               String(opts.env?.CLAUDE_CONFIG_DIR),
@@ -160,15 +161,17 @@ describe("Claude Code account-switch consent", () => {
         spec,
         kind === "no move context"
           ? {}
-          : {
-              mayConsentToAccountSwitch: () => kind !== "disabled",
-              beforeMovedResume: () => {},
-            },
+          : kind === "late ordinary duplicate with consent off"
+            ? { mayConsentToAccountSwitch: () => false }
+            : {
+                mayConsentToAccountSwitch: () => kind !== "disabled",
+                beforeMovedResume: () => {},
+              },
       ))
         events.push(event);
       return events;
     };
-    if (kind === "late duplicate transcript") {
+    if (kind.startsWith("late ")) {
       await expect(collect()).rejects.toThrow("Ambiguous Claude transcript");
       expect(launched).toEqual([]);
       return;

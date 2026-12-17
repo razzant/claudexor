@@ -58,5 +58,22 @@ export interface SessionMoveReversal {
   targetUsable: boolean;
   /** A's named transcript still matches the original move proof. */
   sourceVerified?: boolean;
+  /** The verified version at A's public name, held through another pool decision. */
+  sourceProof?: SessionMoveSourceProof;
   note: string;
+}
+
+export interface SessionMoveSourceProof {
+  file: string;
+  dev: number;
+  ino: number;
+  size: number;
+  hash: string;
+}
+
+export interface SessionMoveSource {
+  file: string;
+  sidecars: string[];
+  nativeSessionId?: string;
+  expectedSource?: SessionMoveSourceProof;
 }

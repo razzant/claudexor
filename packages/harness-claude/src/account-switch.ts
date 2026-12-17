@@ -53,6 +53,7 @@ export async function prepareMovedInvocation(
 ) {
   const check = context?.mayConsentToAccountSwitch;
   const beforeMovedResume = context?.beforeMovedResume;
+  const writerGone = context?.movedResumeWriterGone;
   const sid = spec.resume_session_id;
   if (sid && !beforeMovedResume) {
     const note = await reconcileClaudeMove(sid);
@@ -90,6 +91,7 @@ export async function prepareMovedInvocation(
     launch(args: string[], effectiveStore?: string) {
       return {
         args,
+        ...(writerGone ? { onTerminationConfirmed: writerGone, reportObservedExit: true } : {}),
         ...(sid
           ? {
               beforeSpawn: () => {
@@ -123,7 +125,6 @@ export async function prepareMovedInvocation(
                       launched = true;
                       if (flagPassed) context?.movedResumeConsentPassed?.();
                     },
-                    onTerminationConfirmed: context?.movedResumeWriterGone,
                     reportObservedExit: true,
                   }
                 : {}),

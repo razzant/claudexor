@@ -24,6 +24,7 @@ import type {
   EnvMap,
   HarnessAdapter,
   ReversibleSessionMove,
+  SessionMoveSourceProof,
 } from "@claudexor/core";
 import type { ContinuityCarrier, ResumableCause, SessionCapsule } from "@claudexor/schema";
 import {
@@ -86,6 +87,8 @@ export interface CarrierIo {
   targetCwd: string;
   disposableRoot?: string;
   runId?: string;
+  /** A subsequent hop from a reversed move requires this version, never a new preimage. */
+  expectedMoveSource?: SessionMoveSourceProof;
   /** In-memory facts the loop already holds (the collector reads the rest from the run dir);
    * a reader is called only when the ladder reaches the packet rung. */
   retainedOutput?: string | (() => string);
@@ -218,11 +221,12 @@ export async function prepareCarrier(
         capsule: target,
       };
     }
+    if (io.expectedMoveSource) break; // caller terminates rather than sending a fallback
     if (rung === "packet") return { ...preparePacket(io), moveNote, moveCode };
     if (rung === "fresh") return { carrier: "fresh", moveNote, moveCode };
   }
   return {
-    ...(facts.acted ? preparePacket(io) : { carrier: "fresh" as const }),
+    ...(facts.acted && !io.expectedMoveSource ? preparePacket(io) : { carrier: "fresh" as const }),
     moveNote,
     moveCode,
   };
@@ -270,12 +274,17 @@ async function locateSafe(
 async function moveSafe(
   continuity: NonNullable<HarnessAdapter["continuity"]>,
   source: SessionCapsule,
-  { facts, targetCwd, runId, disposableRoot }: CarrierIo,
+  { facts, targetCwd, runId, disposableRoot, expectedMoveSource }: CarrierIo,
 ): Promise<ContinuityMoveResult | null> {
   if (!source.file) return null;
   try {
     const moved = await continuity.move(
-      { file: source.file, sidecars: source.sidecars, nativeSessionId: source.nativeSessionId },
+      {
+        file: source.file,
+        sidecars: source.sidecars,
+        nativeSessionId: source.nativeSessionId,
+        expectedSource: expectedMoveSource,
+      },
       facts.sourceProfile.env,
       facts.targetProfile.env,
       targetCwd,

@@ -7,6 +7,8 @@ import {
   type ContinuityMoveResult,
   type EnvMap,
   type MovedThreadHandover,
+  type SessionMoveReversal,
+  type SessionMoveSourceProof,
   type SettledSessionMove,
 } from "@claudexor/core";
 import { SessionCapsule } from "@claudexor/schema";
@@ -50,6 +52,7 @@ function paths(record: MoveRecord) {
   const targetSidecar = join(dirname(record.target), record.sid);
   return {
     backup: record.source + suffix,
+    restoration: record.source + suffix + ".restore",
     stage: record.target + suffix + ".stage",
     quarantine: record.target + suffix + ".unaccepted",
     sourceSidecar,
@@ -97,29 +100,98 @@ function moveAside(from: string, to: string): void {
   renameSync(from, to);
 }
 
-/** Restoration is restartable: A's own inode at the original name proves it
- * was restored. B's changed bytes and all unexpected sidecars are quarantined. */
-function reverse(record: MoveRecord): { note: string | null; sourceVerified: boolean } {
+function unlinkUnchanged(path: string, checked: Fingerprint): boolean {
+  const now = entry(path);
+  if (
+    !now ||
+    !sameFile(checked.file, now) ||
+    now.ctimeMs !== checked.file.ctimeMs ||
+    now.mtimeMs !== checked.file.mtimeMs ||
+    now.size !== checked.file.size
+  )
+    return false;
+  unlinkSync(path);
+  return true;
+}
+
+/** Publish an independent A inode: a truncate through its public name must not
+ * truncate the original backup. Journal the staged identity before publishing. */
+function restoreSource(record: MoveRecord, p: ReturnType<typeof paths>): void {
+  if (entry(record.source)) return;
+  if (!record.restored) {
+    const copy = copyVerified(p.backup, p.restoration);
+    if (!identical(record.original, copy)) throw new Error(`Source backup changed: ${p.backup}`);
+    updateMove(record, { restored: proof(copy) });
+  }
+  if (!verifiedOwnedFile(fingerprint(p.restoration), record.restored!))
+    throw new Error(`Staged A restoration changed: ${p.restoration}`);
+  linkSync(p.restoration, record.source);
+}
+
+function reversalFailure(record: MoveRecord, error: unknown): SessionMoveReversal {
+  parkMove(record);
+  const p = paths(record);
+  const remaining = [
+    record.source,
+    p.backup,
+    p.restoration,
+    record.target,
+    p.quarantine,
+    p.stage,
+  ].flatMap((path) => {
+    try {
+      return entry(path) ? [path] : [];
+    } catch {
+      return [`${path} (presence unverified)`];
+    }
+  });
+  return {
+    restored: false,
+    targetUsable: false,
+    sourceVerified: false,
+    note: `A's restoration is unverified: ${detail(error)}; remaining paths: ${remaining.join(", ") || "none observed"}`,
+  };
+}
+
+function sharedSourcePrefix(record: MoveRecord): Fingerprint {
+  const current = fingerprint(record.source, record.original.size);
+  if (current.file.ino !== record.original.ino || current.hash !== record.original.hash)
+    throw new Error(`Shared transcript replaced or rewritten at ${record.source}`);
+  return current;
+}
+
+/** Reversal preserves B's changed bytes, and measures A again at every discard boundary. */
+function reverse(record: MoveRecord): SessionMoveReversal {
   verifyMoveStores(record);
   recordReversalIntent(record);
   if (record.kind === "same_store") {
-    const sourceVerified = verifiedOwnedFile(fingerprint(record.source), record.original);
-    const note = sourceVerified
+    const current = sharedSourcePrefix(record);
+    const exact = current.file.size === record.original.size;
+    const note = exact
       ? null
-      : `Shared transcript changed without accepted progress; kept ${record.source}`;
+      : `Shared transcript grew without accepted progress; kept ${record.source}`;
     settleMoveRecord(record, "reversed", note);
-    return { note, sourceVerified };
+    return {
+      restored: true,
+      targetUsable: false,
+      sourceVerified: exact,
+      note: note ?? "",
+      ...(exact ? { sourceProof: { file: record.source, ...proof(current) } } : {}),
+    };
   }
   const p = paths(record);
   const notes: string[] = [];
   const source = entry(record.source);
   const backed = ownsPath(p.backup, record.original);
-  const ownsSource = ownsPath(record.source, record.original, source);
+  const ownsSource = ownsPath(record.source, record.restored ?? record.original, source);
   if (source && !ownsSource) throw new Error(`Source name is occupied: ${record.source}`);
   if (!backed && !ownsSource) throw new Error(`Source backup cannot be verified: ${p.backup}`);
   const originalPath = backed ? p.backup : record.source;
   if (!identical(record.original, fingerprint(originalPath)))
     throw new Error(`Source transcript bytes changed; retained all copies: ${originalPath}`);
+  // A predecessor could have already linked A to its backup. In that case
+  // preserve B rather than treating the two A names as independent recovery.
+  const legacyLinked = backed && ownsSource && !record.restored;
   const target = entry(record.target);
   const ourTarget = ownsPath(record.target, record.staged, target);
   if (target && !ourTarget) notes.push(`Kept foreign target at ${record.target}`);
@@ -151,16 +223,17 @@ function reverse(record: MoveRecord): { note: string | null; sourceVerified: boo
     if (retained.length)
       notes.push(`Quarantined target sidecars ${p.quarantineSidecar}: ${retained.join("; ")}`);
   }
-  if (backed && !entry(record.source)) linkSync(p.backup, record.source);
+  restoreSource(record, p);
   const verifyRestored = () => {
-    if (!verifiedOwnedFile(fingerprint(record.source), record.original))
+    const current = fingerprint(record.source);
+    if (!verifiedOwnedFile(current, record.restored ?? record.original))
       throw new Error(
         `Restored source bytes changed at ${record.source}; retained available copies`,
       );
+    return current;
   };
   // Prove A independently of the discardability of any B transcript or sidecar.
   verifyRestored();
-  if (backed) unlinkSync(p.backup);
   for (const file of [p.quarantine, p.stage]) {
     if (!entry(file)) continue;
     let checked: Fingerprint;
@@ -177,20 +250,14 @@ function reverse(record: MoveRecord): { note: string | null; sourceVerified: boo
         file === p.stage &&
         !target &&
         identical(record.original, checked);
-    if (!discardable) {
+    if (legacyLinked || !discardable) {
       notes.push(`Retained target evidence at ${file}`);
       continue;
     }
+    verifyRestored();
     try {
-      const now = entry(file);
-      if (
-        now &&
-        sameFile(checked.file, now) &&
-        now.ctimeMs === checked.file.ctimeMs &&
-        now.size === checked.file.size
-      )
-        unlinkSync(file);
-      else notes.push(`Retained target evidence at ${file}: file changed`);
+      if (!unlinkUnchanged(file, checked))
+        notes.push(`Retained target evidence at ${file}: file changed`);
     } catch (error) {
       notes.push(`Retained target evidence at ${file}: ${detail(error)}`);
     }
@@ -198,10 +265,26 @@ function reverse(record: MoveRecord): { note: string | null; sourceVerified: boo
   if (entry(p.stageSidecar)?.isDirectory() && record.state === "prepared" && !target)
     retireSidecars(p.stageSidecar, p.sourceSidecar, notes);
   if (entry(p.stageSidecar)) notes.push(`Private sidecar stage retained at ${p.stageSidecar}`);
-  verifyRestored();
+  for (const [path, expected] of [
+    [p.restoration, record.restored],
+    [p.backup, !legacyLinked ? record.original : undefined],
+  ] as const) {
+    if (!entry(path)) continue;
+    const checked = fingerprint(path);
+    verifyRestored();
+    if (!expected || !verifiedOwnedFile(checked, expected) || !unlinkUnchanged(path, checked))
+      notes.push(`Retained source evidence at ${path}`);
+  }
+  const sourceProof = { file: record.source, ...proof(verifyRestored()) };
   const note = notes.join("; ") || null;
   settleMoveRecord(record, "reversed", note);
-  return { note, sourceVerified: true };
+  return {
+    restored: true,
+    targetUsable: false,
+    sourceVerified: true,
+    sourceProof,
+    note: note ?? "",
+  };
 }
 
 function retire(record: MoveRecord): string | null {
@@ -315,6 +398,12 @@ export async function settledClaudeMove(ref: {
       return null;
     const outcome = record.state === "accepted" ? "accepted" : record.outcome;
     if (!outcome) return null;
+    if (outcome === "reversed") {
+      verifyMoveStores(record);
+      if (record.kind === "same_store") sharedSourcePrefix(record);
+      else if (!verifiedOwnedFile(fingerprint(record.source), record.restored ?? record.original))
+        return null;
+    }
     const capsule = SessionCapsule.parse(
       record.binding[outcome === "accepted" ? "target" : "source"],
     );
@@ -342,6 +431,7 @@ export function moveClaudeSession(
   targetDir: string,
   runId?: string,
   stores?: MoveRecord["stores"],
+  expectedSource?: SessionMoveSourceProof,
 ): ContinuityMoveResult {
   let target = join(targetDir, `${sid}.jsonl`);
   let record: MoveRecord | undefined;
@@ -359,6 +449,18 @@ export function moveClaudeSession(
         reason: `Destination already contains ${target} or ${targetSidecar}; left unchanged`,
       };
     const original = proof(fingerprint(source));
+    if (
+      expectedSource &&
+      (source !== expectedSource.file ||
+        original.dev !== expectedSource.dev ||
+        original.ino !== expectedSource.ino ||
+        original.size !== expectedSource.size ||
+        original.hash !== expectedSource.hash)
+    )
+      return {
+        ok: false,
+        reason: `Restored source version changed before acquiring the next transfer: ${source}`,
+      };
     if (!original.size) return { ok: false, reason: `Empty Claude session transcript: ${source}` };
     record = openMove({
       sid,
@@ -436,20 +538,9 @@ export function moveClaudeSession(
         },
         reverse() {
           try {
-            const { note, sourceVerified } = reverse(held);
-            return {
-              restored: true,
-              targetUsable: false,
-              sourceVerified,
-              note: note ?? "",
-            };
+            return reverse(held);
           } catch (e) {
-            parkMove(held);
-            return {
-              restored: false,
-              targetUsable: false,
-              note: `Reversal I/O failed; kept ${p.backup} and ${target}: ${detail(e)}`,
-            };
+            return reversalFailure(held, e);
           }
         },
       },
@@ -462,10 +553,9 @@ export function moveClaudeSession(
         reason: [detail(error), reverse(record).note].filter(Boolean).join("; "),
       };
     } catch (reversal) {
-      parkMove(record);
       return {
         ok: false,
-        reason: `${detail(error)}; kept ${paths(record).backup} and ${target}: ${detail(reversal)}`,
+        reason: `${detail(error)}; ${reversalFailure(record, reversal).note}`,
       };
     }
   }

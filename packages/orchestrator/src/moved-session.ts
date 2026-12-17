@@ -1,5 +1,10 @@
 /** Runtime custody: A remains the durable holder until B proves acceptance. */
-import type { HarnessRunContext, MovedSubscription, ReversibleSessionMove } from "@claudexor/core";
+import type {
+  HarnessRunContext,
+  MovedSubscription,
+  ReversibleSessionMove,
+  SessionMoveSourceProof,
+} from "@claudexor/core";
 import type {
   CredentialProfile,
   HarnessEvent,
@@ -60,10 +65,22 @@ export function moveDispatchContext(
   deps: InRunContinuityDeps,
   move: PendingMove | undefined,
   sessionId: string,
+  resumed: boolean,
   onConsent: () => void,
+  onWriterGone: () => void,
 ): HarnessRunContext | undefined {
-  const context = move?.dispatch(deps, sessionId) ?? acceptedConsent(deps, sessionId);
-  return context && { ...context, movedResumeConsentPassed: onConsent };
+  const context = resumed
+    ? (move?.dispatch(deps, sessionId) ?? acceptedConsent(deps, sessionId))
+    : undefined;
+  if (deps.adapter.id !== "claude") return context;
+  return {
+    ...context,
+    movedResumeConsentPassed: onConsent,
+    movedResumeWriterGone: () => {
+      context?.movedResumeWriterGone?.();
+      onWriterGone();
+    },
+  };
 }
 
 export class PendingMove {
@@ -71,11 +88,12 @@ export class PendingMove {
   note?: string;
   publicationFailed = false;
   private possibleLaunch = false;
-  private writerExitProven = false;
+  private observedReap = false;
+  writerExitProven = false;
   private exitObserved = false;
   private terminationUnconfirmed = false;
   targetUsable = true;
-  sourceVerified = false;
+  sourceProof?: SessionMoveSourceProof;
   stopReason?: "carried_state_rejected" | "custody_unresolved";
 
   mustStopWithError(errored: boolean): boolean {
@@ -89,12 +107,12 @@ export class PendingMove {
   canHopAfterQuota(facts: TryFacts, before: string | null | undefined, quotaBeforeWork: boolean) {
     return (
       this.outcome === "reversed" &&
-      this.sourceVerified &&
+      this.sourceProof !== undefined &&
       facts.sawTypedLimit &&
       quotaBeforeWork &&
-      facts.workspaceIdentity !== null &&
-      (!facts.workspaceDiffNonEmpty ||
-        (facts.workspaceIdentity !== undefined && facts.workspaceIdentity === before))
+      (facts.workspaceIdentity === undefined
+        ? before === undefined && !facts.workspaceDiffNonEmpty
+        : facts.workspaceIdentity !== null && facts.workspaceIdentity === before)
     );
   }
 
@@ -158,7 +176,7 @@ export class PendingMove {
         this.possibleLaunch = true;
       },
       movedResumeWriterGone: () => {
-        this.writerExitProven = true;
+        this.observedReap = true;
       },
       mayConsentToAccountSwitch: (spec: HarnessRunSpec) => {
         const rows = this.subscriptions(deps);
@@ -182,12 +200,7 @@ export class PendingMove {
   observe(ev: HarnessEvent): void {
     if (ev.type !== "completed") return;
     if (unconfirmedMoveExit(ev)) this.terminationUnconfirmed = true;
-    else if (
-      ev.payload?.["process_exit_observed"] === true ||
-      typeof ev.payload?.["exit_code"] === "number" ||
-      typeof ev.payload?.["exit_signal"] === "string"
-    )
-      this.exitObserved = true;
+    else this.exitObserved ||= observedWriterExit(ev);
   }
 
   async settle(
@@ -198,13 +211,13 @@ export class PendingMove {
   ): Promise<void> {
     if (this.outcome) return;
     try {
-      const observedGone =
-        this.writerExitProven || (this.exitObserved && !this.terminationUnconfirmed);
+      const observedGone = this.observedReap || (this.exitObserved && !this.terminationUnconfirmed);
       if (this.possibleLaunch && observedGone) this.custody.observeExit?.();
       const writerGone =
         observedGone ||
         (!this.terminationUnconfirmed &&
           (!this.possibleLaunch || (await this.custody.writerGone?.()) === true));
+      this.writerExitProven = writerGone;
       if (acceptedByTry && this.custody.targetContinued()) {
         this.custody.accepted?.(targetLimit, thread);
         this.outcome = "accepted";
@@ -222,7 +235,7 @@ export class PendingMove {
         const result = await this.custody.reverse();
         this.outcome = result.restored ? "reversed" : "kept";
         this.targetUsable = result.targetUsable;
-        this.sourceVerified = result.sourceVerified === true;
+        this.sourceProof = result.sourceVerified === true ? result.sourceProof : undefined;
         this.note = result.note || undefined;
         return;
       } else this.note = "Target process termination could not be confirmed; retained both paths.";
@@ -255,6 +268,22 @@ export function vendorReset(limit: LimitEvidenceState | null): LimitEvidenceStat
   return limit?.resetsAt && Number.isFinite(Date.parse(limit.resetsAt)) ? limit : null;
 }
 
+export function unprovedWriterError(deps: InRunContinuityDeps): Error {
+  const error = new Error(
+    "Claude writer termination is unconfirmed; retained the original session holder",
+  );
+  emitMoveCustodyStatus(
+    deps.emit,
+    deps.adapter.id,
+    error.message,
+    {
+      code: "native_session_writer_unconfirmed",
+    },
+    deps.attemptId,
+  );
+  return error;
+}
+
 /** A direct exit with a truncated drain alone cannot settle file custody. */
 export function unconfirmedMoveExit(ev: HarnessEvent): boolean {
   return (
@@ -264,13 +293,16 @@ export function unconfirmedMoveExit(ev: HarnessEvent): boolean {
 }
 
 export function observedClaudeLaunch(ev: HarnessEvent): boolean {
+  return ev.type === "started" || observedWriterExit(ev);
+}
+
+export function observedWriterExit(ev: HarnessEvent): boolean {
   return (
-    ev.type === "started" ||
-    (ev.type === "completed" &&
-      ev.payload?.["spawn_failed"] !== true &&
-      (ev.payload?.["process_exit_observed"] === true ||
-        typeof ev.payload?.["exit_code"] === "number" ||
-        typeof ev.payload?.["exit_signal"] === "string"))
+    ev.type === "completed" &&
+    ev.payload?.["spawn_failed"] !== true &&
+    (ev.payload?.["process_exit_observed"] === true ||
+      typeof ev.payload?.["exit_code"] === "number" ||
+      typeof ev.payload?.["exit_signal"] === "string")
   );
 }
 

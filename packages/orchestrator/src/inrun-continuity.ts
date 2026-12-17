@@ -29,7 +29,7 @@ import {
   transportRetry,
 } from "./inrun-continuity-retry.js";
 import { rotatedSpecInLaneHome } from "./orchestrator-credentials.js";
-import { readSessionCapsule, writeSessionCapsule } from "./session-capsule.js";
+import { readSessionCapsule, startedCapsule, writeSessionCapsule } from "./session-capsule.js";
 import { consentedResumeReceipt, emitContinuedReceipt } from "./inrun-continuity-receipt.js";
 import { NativeTry } from "./inrun-native-try.js";
 
@@ -54,9 +54,8 @@ import { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import { endsPendingLimit } from "./quota-refusal-scope.js";
 import { stopUncertainPaidContinuation } from "./run-credit-dispatch.js";
 import {
-  moveDispatchContext,
   observedClaudeLaunch,
-  unconfirmedMoveExit,
+  unprovedWriterError,
   vendorReset,
   type PendingMove,
 } from "./moved-session.js";
@@ -76,7 +75,6 @@ export class InRunContinuity {
   private tryIndex = 0;
   private tryAbort: AbortController | null = null;
   private startedAccepted = false;
-  private trySessionId: string | null = null;
   private readonly nativeTry = new NativeTry();
   private continued: ContinuedTry | null = null;
   private pending: ContinuedTry | null = null;
@@ -121,7 +119,6 @@ export class InRunContinuity {
     this.moveUnaccepted = false;
     this.tryIndex = nativeTry;
     this.tryAbort = abort;
-    this.trySessionId = runSpec.session_id;
     this.continued = this.pending;
     this.pending = null;
     this.nativeTry.begin(runSpec);
@@ -176,28 +173,15 @@ export class InRunContinuity {
     const holder = ev.credential_profile_id ?? runSpec.credential_profile?.profile_id ?? null;
     if (this.capsule?.holderProfileId !== holder || this.capsule?.nativeSessionId !== nid)
       this.holderLimit = null;
-    const same = this.capsule?.nativeSessionId === nid;
-    this.saveCapsule({
-      harness: this.deps.adapter.id,
-      nativeSessionId: nid,
-      holderProfileId: holder,
-      file: same ? this.capsule!.file : null,
-      mtimeMs: same ? this.capsule!.mtimeMs : null,
-      sidecars: same ? this.capsule!.sidecars : [],
-      cwd: runSpec.cwd,
-      requestedModel: runSpec.model_hint ?? null,
-    });
+    this.capsule = startedCapsule(this.capsule, nid, holder, this.deps.adapter.id, runSpec);
+    writeSessionCapsule(this.deps.attemptDir, this.capsule);
     if (this.sessionMemory === "full" && !this.nativeTry.identity.startsWith("mismatch"))
       this.deps.publishThreadSession?.(ev);
     return null;
   }
 
   dispatchContext() {
-    const sessionId = this.trySessionId;
-    if (!sessionId || !this.nativeTry.expected) return undefined;
-    return moveDispatchContext(this.deps, this.continued?.pendingMove, sessionId, () => {
-      if (this.trySessionId === sessionId) this.nativeTry.consentPassed = true;
-    });
+    return this.nativeTry.dispatchContext(this.deps, this.continued?.pendingMove);
   }
 
   observeCustody(ev: HarnessEvent): void {
@@ -205,19 +189,10 @@ export class InRunContinuity {
       this.deps.emit("route.profile.rotated", this.nextRotation);
       this.nextRotation = null;
     }
-    this.nativeTry.consentPassed ||=
-      ev.type === "status" && ev.payload?.["account_switch_consent"] === "passed";
-    this.continued?.pendingMove?.observe(ev);
-    this.nativeTry.writerUnconfirmed ||=
-      this.deps.adapter.id === "claude" && unconfirmedMoveExit(ev);
+    this.nativeTry.observeCustody(ev, this.deps, this.continued?.pendingMove);
   }
   hasPendingMove(): boolean {
     return this.continued?.pendingMove !== undefined;
-  }
-
-  private saveCapsule(capsule: SessionCapsule): void {
-    this.capsule = capsule;
-    writeSessionCapsule(this.deps.attemptDir, capsule);
   }
 
   private async settleMove(facts?: TryFacts) {
@@ -231,12 +206,13 @@ export class InRunContinuity {
       full: this.sessionMemory === "full",
       laneSwitch: this.threadSwitch,
     });
+    this.nativeTry.writerReaped ||= move.writerExitProven;
     this.moveUnaccepted = move.outcome !== "accepted";
     if (move.outcome !== "reversed" && !move.targetUsable) move.stopReason = "custody_unresolved";
     else if (this.nativeRejected) move.stopReason = "carried_state_rejected";
     // B's refusal vetoes another dispatch; it does not reject A's restored holder.
     this.nativeRejected = move.outcome !== "reversed" && move.stopReason !== undefined;
-    this.moveStopped ||= move.stopReason !== undefined;
+    this.moveStopped ||= this.moveUnaccepted || move.stopReason !== undefined;
     this.holderLimit = this.moveUnaccepted ? move.sourceLimit : null;
     this.capsule = this.moveUnaccepted ? move.source : move.target;
     if (this.moveUnaccepted) this.threadSwitch = null;
@@ -249,8 +225,7 @@ export class InRunContinuity {
     if (this.pending?.pendingMove) {
       this.continued = this.pending;
       this.pending = null;
-      this.tryIndex = this.trySessionId === null ? 0 : this.tryIndex + 1;
-      this.trySessionId = spec.session_id;
+      this.tryIndex = this.nativeTry.sessionId === null ? 0 : this.tryIndex + 1;
       this.nativeTry.begin(spec);
     }
     if (this.continued?.pendingMove) {
@@ -293,14 +268,14 @@ export class InRunContinuity {
     )
       this.unstartedInputs = [];
     else if (this.tryIndex === 0) this.unstartedInputs = undeliveredInputs(this.deps);
-    if (!move && this.capsule && this.nativeTry.writerUnconfirmed)
-      this.moveStopped = this.nativeRejected = true;
+    if (
+      !move &&
+      this.unprovedClaudeHolder() &&
+      (facts.harnessErrored || this.nativeTry.writerUnconfirmed)
+    )
+      this.nativeRejected = true;
     if (facts.budgetStopped) return this.breakWith("other");
     if (facts.aborted) return { kind: "break" };
-    if (!move && this.moveStopped)
-      return this.breakWith(facts.sawTypedLimit ? "vendor_limit" : "other");
-    if (move?.mustStopWithError(facts.harnessErrored))
-      return this.stopMove(move, facts.sawTypedLimit ? "vendor_limit" : "other");
     if (move && this.moveUnaccepted && !facts.harnessErrored && !facts.stopped)
       return this.stopMove(move);
     if (!facts.harnessErrored) return { kind: "break" };
@@ -329,6 +304,8 @@ export class InRunContinuity {
     if (this.permissionDenied) return this.breakWith("permission_denied");
     if (facts.telemetry.contextExhausted) return this.breakWith("context_exhausted");
     if (facts.telemetry.turnLimitReached) return this.breakWith("turn_limit"); // #299
+    if (move?.mustStopWithError(true))
+      return this.stopMove(move, facts.sawTypedLimit ? "vendor_limit" : "other");
     if (move && this.moveUnaccepted) {
       if (
         !facts.singleNativeTry &&
@@ -344,18 +321,19 @@ export class InRunContinuity {
       }
       return this.breakWith(facts.sawTypedLimit ? "vendor_limit" : "other");
     }
-    if (!this.acted) return this.legacy(facts);
-    if (facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category) || t.accountScoped))
-      return hopRefused ? this.hopWithWork(facts, "other") : this.breakWith("other");
     // An unscoped backoff on a known session is a transport retry (A11).
     const backoffOnly =
       this.limit !== null &&
       !this.limit.resetsAt &&
       !this.limit.constraintId &&
       this.limit.retryDelayMs !== null;
-    if (facts.sawTypedLimit && (!backoffOnly || this.capsule === null)) {
+    if (!move && facts.sawTypedLimit && !backoffOnly && this.unprovedClaudeHolder())
+      return this.nonRotatingTerminal(facts, this.acted) ?? this.stopUnprovedWriter("vendor_limit");
+    if (!this.acted) return this.legacy(facts);
+    if (facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category) || t.accountScoped))
+      return hopRefused ? this.hopWithWork(facts, "other") : this.breakWith("other");
+    if (facts.sawTypedLimit && (!backoffOnly || this.capsule === null))
       return this.afterLimit(facts);
-    }
     return this.afterTransport(facts);
   }
 
@@ -411,6 +389,16 @@ export class InRunContinuity {
     return { kind: "terminal", error: move.stoppedError() };
   }
 
+  private unprovedClaudeHolder() {
+    return this.deps.adapter.id === "claude" && this.capsule !== null && !this.nativeTry.writerGone;
+  }
+
+  private stopUnprovedWriter(cause: ResumableCause): AfterTryVerdict {
+    this.moveStopped = this.nativeRejected = true;
+    this.lastCause = cause;
+    return { kind: "terminal", error: unprovedWriterError(this.deps) };
+  }
+
   private poolTerminal(error: Error): AfterTryVerdict {
     this.lastCause = "pool_exhausted";
     this.terminalCode = errorCode(error) ?? null;
@@ -459,9 +447,7 @@ export class InRunContinuity {
       if (stopped) return stopped;
     }
     const rotated = await this.rotate(facts, false);
-    if (rotated && "poolExhausted" in rotated) {
-      return this.poolTerminal(rotated.poolExhausted);
-    }
+    if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
     if (rotated) {
       return { kind: "continue", spec: this.inLaneHome(facts.runSpec, rotated), delayMs: 0 };
     }
@@ -485,12 +471,18 @@ export class InRunContinuity {
         ? this.stopMove(reversedMove, "vendor_limit")
         : this.breakWith("vendor_limit");
     this.lastCause = "vendor_limit";
-    return this.prepareContinuedTry(
+    const verdict = await this.prepareContinuedTry(
       facts,
       this.inLaneHome(facts.runSpec, rotated),
       "vendor_limit",
       0,
+      reversedMove,
     );
+    if (reversedMove) {
+      this.moveStopped = verdict.kind !== "continue";
+      this.nativeRejected ||= this.moveStopped;
+    }
+    return verdict;
   }
 
   /** Same-account retry via native state or a packet, under the same bound. */
@@ -546,7 +538,14 @@ export class InRunContinuity {
     base: HarnessRunSpec,
     cause: ResumableCause,
     delayMs: number,
+    reversedMove?: PendingMove,
   ): Promise<AfterTryVerdict> {
+    if (
+      !reversedMove &&
+      this.unprovedClaudeHolder() &&
+      this.capsule!.holderProfileId !== (base.credential_profile?.profile_id ?? null)
+    )
+      return this.stopUnprovedWriter(cause);
     if (
       cause === "vendor_limit" &&
       this.deps.adapter.id === "claude" &&
@@ -560,6 +559,7 @@ export class InRunContinuity {
         acted: this.acted,
         nativeRejected: this.nativeRejected,
         sourceLimit: this.holderLimit,
+        expectedMoveSource: reversedMove?.sourceProof,
         tryIndex: this.tryIndex,
         uncertainInput: uncertainInputFor(
           this.deps.runDir,
@@ -590,7 +590,7 @@ export class InRunContinuity {
     this.continued = null;
     emitContinuedReceipt(this.deps, continued, this.nativeTry, {
       tryIndex: this.tryIndex,
-      sessionId: this.trySessionId ?? runSpec.session_id,
+      sessionId: this.nativeTry.sessionId ?? runSpec.session_id,
       nativeRejected: this.nativeRejected || this.nativeTry.carriedStateRejected,
     });
     this.nativeTry.consentPassed = false;

@@ -13,7 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { SessionCapsule, type CredentialProfile } from "@claudexor/schema";
+import { SessionCapsule, type CredentialProfile, type HarnessRunSpec } from "@claudexor/schema";
 import {
   CONTINUITY_PROFILE_LOCATOR_ENV,
   CONTINUITY_PROFILE_KIND_ENV,
@@ -45,6 +45,27 @@ export function writeSessionCapsule(attemptDir: string, capsule: SessionCapsule)
 }
 
 export { readSessionCapsule } from "@claudexor/workspace";
+
+/** A handshake identifies native state; only relocation can locate its bytes. */
+export function startedCapsule(
+  previous: SessionCapsule | null,
+  nativeSessionId: string,
+  holderProfileId: string | null,
+  harness: string,
+  spec: HarnessRunSpec,
+): SessionCapsule {
+  const located = previous?.nativeSessionId === nativeSessionId ? previous : null;
+  return {
+    harness,
+    nativeSessionId,
+    holderProfileId,
+    file: located?.file ?? null,
+    mtimeMs: located?.mtimeMs ?? null,
+    sidecars: located?.sidecars ?? [],
+    cwd: spec.cwd,
+    requestedModel: spec.model_hint ?? null,
+  };
+}
 
 /**
  * The EnvMap the adapter's `locate`/`move` resolve a store from: the child's

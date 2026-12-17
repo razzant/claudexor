@@ -48,7 +48,7 @@ type Script = (
     context?: HarnessRunContext;
     emit: (ev: Partial<HarnessEvent>) => HarnessEvent;
   },
-) => Generator<HarnessEvent>;
+) => Generator<HarnessEvent> | AsyncGenerator<HarnessEvent>;
 
 interface Scenario {
   mode: "agent" | "ask" | "plan";
@@ -63,6 +63,7 @@ interface Scenario {
   /** Extra settings of the fake harness entry (e.g. `fallback_model`). */
   harnessSettings?: Record<string, unknown>;
   maxRetries?: number;
+  inactivityTimeoutMs?: number;
   retryDelayMs?: number;
   /** The run's requested model; null = none (the harness default). */
   model?: string | null;
@@ -161,6 +162,9 @@ export async function run(scenario: Scenario) {
     join(configDir, "config.yaml"),
     JSON.stringify({
       runtime: {
+        ...(scenario.inactivityTimeoutMs !== undefined
+          ? { harness_inactivity_timeout_ms: scenario.inactivityTimeoutMs }
+          : {}),
         transient_retry: {
           max_retries: scenario.maxRetries ?? 2,
           initial_delay_ms: scenario.retryDelayMs ?? 1,
@@ -268,6 +272,7 @@ export async function run(scenario: Scenario) {
     },
   };
   const events: RunEvent[] = [];
+  const runInput = typeof scenario.input === "function" ? scenario.input(root) : scenario.input;
   const result = await new Orchestrator({
     registry: new Map([[harnessId, adapter]]),
     reviewers: scenario.reviewers ?? [],
@@ -286,8 +291,11 @@ export async function run(scenario: Scenario) {
     authPreference: "subscription",
     web: "off",
     ...(scenario.pinned ? { credentialProfileId: scenario.pinned } : {}),
-    ...(typeof scenario.input === "function" ? scenario.input(root) : scenario.input),
-    onEvent: (event) => events.push(event),
+    ...runInput,
+    onEvent: (event) => {
+      events.push(event);
+      runInput?.onEvent?.(event);
+    },
   });
   const attemptsDir = join(result.runDir, "attempts");
   const attemptId = existsSync(attemptsDir) ? readdirSync(attemptsDir).sort()[0] : undefined;

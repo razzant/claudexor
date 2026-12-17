@@ -4956,10 +4956,10 @@ export class Orchestrator {
 
         // Cancellation/deadline keeps priority over a belt failure finalized concurrently.
         if (input.signal?.aborted || processingBudgetDenial) break;
-        // An already-settled budget terminal leads over this capture or billing refusal.
+        const candidateFailure = delegateFailure.candidateFailureKind(run);
         if (
           ledger.terminal() &&
-          (delegateFailure.candidateFailureKind(run) === "capture" ||
+          (candidateFailure === "capture" ||
             (run.errored &&
               (run.telemetry.billingRefused || run.telemetry.creditContinuationStopped)))
         ) {
@@ -4969,12 +4969,13 @@ export class Orchestrator {
         // A family selection refusal ends the loop as it ends Ask/SoloPlan: no
         // repair turn or another harness can choose the level it lacks.
         if (
-          endsConvergence(run) ||
-          run.telemetry.creditContinuationStopped ||
-          familySelectionRefused(run.declaredFailure, contract.routing_models, routed)
+          (!run.moveStopped || !candidateFailure) &&
+          (endsConvergence(run) ||
+            run.telemetry.creditContinuationStopped ||
+            familySelectionRefused(run.declaredFailure, contract.routing_models, routed))
         )
           break;
-        if (delegateFailure.candidateFailureKind(run)) {
+        if (candidateFailure) {
           await delegateFailure.persistFailedCandidateOutput({
             ...{ store, log, paths, execRoot, preTurnSha, taskId, mode, run },
             projectRoot: input.repoRoot,
@@ -5159,9 +5160,9 @@ export class Orchestrator {
           exhausted = true;
           break;
         }
-        // An explicit --attempts cap wins over the harness's until-clean cap.
+        // Open move custody forbids a new repair, after evaluating this round.
         const roundCap = maxAttempts ?? routed.settings?.maxRounds ?? null;
-        if (roundCap !== null && attempt >= roundCap) break;
+        if (run.moveStopped || (roundCap !== null && attempt >= roundCap)) break;
 
         const stalled = readiness.isStalled(sig, stallThreshold);
         if (!stalled && this.canReadmitCreditLane(routed))

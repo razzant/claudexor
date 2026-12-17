@@ -329,6 +329,66 @@ describe("evidence collector (I/O)", () => {
     expect(built.inlineMarkdown).not.toContain("initial instruction already held");
   });
 
+  it.each(["reversed", "kept"])(
+    "B6: reads late correction evidence in a %s thread try without a reversal file",
+    async (move_outcome) => {
+      const dir = mkdtempSync(join(tmpdir(), "cx-uncertain-thread-"));
+      roots.push(dir);
+      const store = new ArtifactStore(dir, { claudexorDir: dir });
+      const { root, eventsPath } = store.createRun("unaccepted-turn");
+      const attempt_id = "a01";
+      const session_id = "try-b";
+      const message_id = "late-b";
+      const text = "Correction for the unaccepted turn";
+      const denied = { message_id: "denied", text: "outside permissions" };
+      writeFileSync(
+        eventsPath,
+        [
+          { type: "message.accepted", payload: { message_id, text } },
+          {
+            type: "message.refused",
+            payload: { message_id, text, attempt_id, outcome: "delivery_unknown" },
+          },
+          {
+            type: "harness.event",
+            payload: {
+              type: "status",
+              attempt_id,
+              session_id,
+              payload: { code: "live_input_delivered", message_id },
+            },
+          },
+          { type: "message.accepted", payload: denied },
+          { type: "message.refused", payload: { ...denied, attempt_id, outcome: "rejected" } },
+          {
+            type: "run.continuity",
+            payload: { harness_id: "claude", attempt_id, session_id, move_outcome },
+          },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n"),
+      );
+      const lane = { harness: "claude", profileId: "a" };
+      const req = await threadContinuityRequest(
+        {
+          priorTurns: [{ id: "t1", prompt: "work already held", runId: "unaccepted-turn" }],
+          laneCheckpoints: [{ ...lane, turnId: "t1" }],
+        },
+        lane,
+        true,
+        store,
+        dir,
+      );
+      expect(req.correctionEvidence).toEqual([{ source: eventsPath, text }]);
+      const built = buildContinuation(req);
+      expect(built.disclosure.kind).toBe("native_resume");
+      expect(built.inlineMarkdown).toContain("uncertain delivery");
+      expect(built.inlineMarkdown).toContain(text);
+      expect(built.inlineMarkdown).not.toContain(denied.text);
+      expect(steeringFromRunLog(root)).toEqual([{ text, delivery: "uncertain" }]);
+    },
+  );
+
   it("a repeated untyped edit frame (pre-#410 codex log) is one call whose completion is not confirmed", () => {
     const edit = (session: string) => ({
       type: "file_change",

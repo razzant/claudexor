@@ -8,6 +8,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { SessionMoveSourceProof } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
   type HarnessRunSpec,
@@ -115,6 +116,7 @@ export interface ContinuedTryContext {
   /** The source profile's own limit when the hop was planned; restored if the
    * target does not accept the session. */
   sourceLimit?: LimitEvidenceState | null;
+  expectedMoveSource?: SessionMoveSourceProof;
 }
 
 export interface ComposedContinuedTry {
@@ -183,6 +185,7 @@ export async function composeContinuedTry(
     targetCwd: base.cwd,
     disposableRoot: deps.disposableRoot,
     runId: deps.runId,
+    expectedMoveSource: ctx.expectedMoveSource,
     retainedOutput: ctx.retainedOutput,
     // The whole projection the packet's bounded section cuts, beside its index.
     retainedOutputFile: join(
@@ -202,6 +205,23 @@ export async function composeContinuedTry(
           ctx.sourceLimit ?? null,
         )
       : undefined;
+  if (ctx.expectedMoveSource && !move) {
+    const reason = "moveNote" in prepared ? prepared.moveNote : undefined;
+    const error = Object.assign(
+      new Error(
+        `Could not transfer A's verified version after reversal${reason ? `: ${reason}` : ""}`,
+      ),
+      { code: "native_session_move_source_unverified" },
+    );
+    emitMoveCustodyStatus(
+      deps.emit,
+      deps.adapter.id,
+      error.message,
+      { code: error.code },
+      deps.attemptId,
+    );
+    return { verdict: { kind: "terminal", error }, continued: null, capsule: null };
+  }
   return prepareMovedSpec(deps, move, async () => {
     if (prepared.carrier === "fresh") {
       if (prepared.moveNote)

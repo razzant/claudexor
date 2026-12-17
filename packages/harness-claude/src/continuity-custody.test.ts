@@ -33,6 +33,7 @@ import { claudeContinuity, claudeProjectDirName } from "./continuity.js";
 const fault = vi.hoisted(() => ({
   beforeLink: undefined as ((from: string, to: string) => void) | undefined,
   afterLink: undefined as ((from: string, to: string) => void) | undefined,
+  beforeOpen: undefined as ((path: string) => void) | undefined,
   beforeRename: undefined as ((from: string, to: string) => void) | undefined,
   beforeUnlink: undefined as ((path: string) => void) | undefined,
 }));
@@ -44,6 +45,10 @@ vi.mock("node:fs", async (load) => {
       fault.beforeLink?.(from, to);
       fs.linkSync(from, to);
       fault.afterLink?.(from, to);
+    },
+    openSync(path: string, flags: string | number, mode?: number) {
+      fault.beforeOpen?.(path);
+      return fs.openSync(path, flags, mode);
     },
     renameSync(from: string, to: string) {
       fault.beforeRename?.(from, to);
@@ -231,6 +236,59 @@ describe("Claude move custody", () => {
     expect(readFileSync(quarantine, "utf8")).toBe("a later B transcript\n");
     expect(readFileSync(f.source)).toEqual(original);
   });
+
+  it.each(["replacement", "truncation"])(
+    "retains both verified copies after %s at A while fingerprinting B's quarantine",
+    async (kind) => {
+      const f = await setup(`a-public-${kind}`);
+      const original = readFileSync(f.target.file);
+      const quarantine = `${f.target.file}.claudexor-moved-${readMove(f.sid)!.nonce}.unaccepted`;
+      const replacement = `${f.source}.fixture`;
+      writeFileSync(replacement, "another A writer\n");
+      let raced = false;
+      fault.beforeOpen = (path) => {
+        if (path !== quarantine || raced) return;
+        raced = true;
+        if (kind === "replacement") renameSync(replacement, f.source);
+        else writeFileSync(f.source, "");
+      };
+      let result;
+      try {
+        result = await f.reverse();
+      } finally {
+        fault.beforeOpen = undefined;
+      }
+      expect(raced).toBe(true);
+      expect(existsSync(quarantine) && readFileSync(quarantine)).toEqual(original);
+      expect(
+        existsSync(f.recoveryPaths.sourceBackup) && readFileSync(f.recoveryPaths.sourceBackup),
+      ).toEqual(original);
+      expect(result).toMatchObject({ restored: false, targetUsable: false, sourceVerified: false });
+      expect(result.note).toContain(quarantine);
+      expect(result.note).toContain(f.recoveryPaths.sourceBackup);
+      expect(readMove(f.sid)?.state).not.toBe("settled");
+    },
+  );
+
+  it.each(["replacement", "truncation"])(
+    "does not report a shared transcript restored after %s",
+    async (kind) => {
+      const f = await setup(`shared-damage-${kind}`, true);
+      const changed = kind === "replacement" ? "unrelated transcript\n" : "";
+      if (kind === "replacement") {
+        writeFileSync(`${f.source}.fixture`, changed);
+        renameSync(`${f.source}.fixture`, f.source);
+      } else writeFileSync(f.source, changed);
+      expect(await f.reverse()).toMatchObject({
+        restored: false,
+        sourceVerified: false,
+        targetUsable: false,
+        note: expect.stringContaining(f.source),
+      });
+      expect(readFileSync(f.source, "utf8")).toBe(changed);
+      expect(readMove(f.sid)?.state).not.toBe("settled");
+    },
+  );
 
   it.each(["present", "removed"])(
     "records the reversal with its run, never recreating a %s run directory",

@@ -5,6 +5,7 @@ import type {
   MoveLimit,
   SessionMoveBinding,
   SessionMoveReversal,
+  SessionMoveSource,
   SettledSessionMove,
 } from "./session-move-custody.js";
 import type {
@@ -458,7 +459,7 @@ export interface HarnessRunContext {
   /** Check this invocation and both current registry rows for vendor move consent. */
   mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
   beforeMovedResume?: (env: EnvMap, effectiveStore?: string) => void;
-  /** The bound process did not launch or its writer is proven gone. */
+  /** The bound Claude process did not launch or its writer is proven gone, even on a fresh turn. */
   movedResumeWriterGone?: () => void;
   /** The bound process actually launched with vendor consent. */
   movedResumeConsentPassed?: () => void;
@@ -527,7 +528,7 @@ export interface HarnessContinuityCapability {
     env: EnvMap,
   ): Promise<ContinuityLocateResult>;
   move(
-    located: { file: string; sidecars: string[]; nativeSessionId?: string },
+    located: SessionMoveSource,
     fromEnv: EnvMap,
     toEnv: EnvMap,
     targetCwd: string,

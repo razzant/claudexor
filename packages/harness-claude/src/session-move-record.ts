@@ -54,6 +54,8 @@ export interface MoveRecord {
   source: string;
   target: string;
   original: FileProof;
+  /** The independently copied A inode to publish on reversal. */
+  restored?: FileProof;
   staged?: FileProof;
   acceptedPrefix?: FileProof;
   trySessionId?: string;

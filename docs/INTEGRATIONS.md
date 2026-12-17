@@ -3338,7 +3338,8 @@ Keep accounts that must not share history out of the same rotation set. Remove
 the key before downgrading to an older version.
 Read raw `events.jsonl` or `--json-stream`: the `harness.event` status has
 `payload.account_switch_consent: passed` after launch, and Agent and Ask repeat the
-fact on the outer `run.continuity` payload (not inside its strict `receipt`).
+fact on the outer `run.continuity` payload. The strict continuity receipt and
+the structured Control API and MCP continuity summaries omit this field.
 Events: `system/init` → `started` (carries `native_session_id` for
 `--resume`); `system/api_retry` → typed `status` (kind `api_retry`, typed
 `rate_limit`/`transient` enrichment); `assistant` content blocks → `message` /

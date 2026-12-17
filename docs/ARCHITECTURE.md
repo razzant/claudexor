@@ -9443,19 +9443,26 @@ stages verified bytes, sets aside the source, then installs the destination
 exclusively. Profiles in the same physical store change only the holder. The
 source remains the capsule's holder until a matching init followed by positive
 progress (or a successful clean result) and exact staged-prefix growth. Later
-errors or stops do not undo verified progress. Unaccepted moves restore the
-source holder and its own quota evidence, retaining unique target bytes. Only
-a definite target HTTP 429 before work can hop again, after verifying the
-restored transcript against the original proof. Claude never moves into a
-disposable envelope's store. A completed target turn keeps its result if
-custody is still open, and no further try starts on that evidence.
+errors or stops do not undo verified progress. Reversal keeps A's independent
+backup through B's cleanup and gates each transcript discard on A's restored
+bytes. Unaccepted moves keep A's quota evidence and unique B bytes. Only a
+definite target HTTP 429 before work can hop again: the before/after writable
+trees must match, and the restored transcript is rechecked after account
+readiness reads when acquiring the next move.
+An unaccepted move vetoes further dispatch on context exhaustion as well.
+The original writer needs positive exit evidence before transfer. A completed
+target turn with unsettled custody keeps its result and runs the policy and
+review gates, but no further repair launches. Uncertain steering from an
+unaccepted try travels as a reference for reconciliation, never as a resent
+live command. Claude never moves into a disposable envelope's store.
 Stop or restart never removes a copy while a writer may remain. The
 per-session record lets the original thread publish an accepted transfer again
 before selecting its next carrier. Unresolved custody uses a packet: on macOS
 and Windows an empty process census after an interrupted launch cannot settle
-the move. Named private backups, stages and quarantine files can contain full
-conversation copies and sidecars; retained names are for recovery and their
-cleanup is not inferred from the run terminal.
+the move, so native recovery can remain unavailable indefinitely. Named private
+backups, stages and quarantine files can contain full conversation copies and
+sidecars; retained names are for recovery and their cleanup is not inferred
+from the run terminal.
 The strict receipt is unchanged: `move_outcome`, recovery notes and
 `account_switch_consent` live on the surrounding `run.continuity` payload.
 Codex keeps eager source retirement after capsule write.
