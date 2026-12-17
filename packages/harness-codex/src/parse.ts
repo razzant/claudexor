@@ -9,7 +9,7 @@ import { nowIso } from "@claudexor/util";
 import { BROWSER_MCP_SERVER, browserPageRetrieval } from "@claudexor/core";
 import { isCodexAsyncAgentMessage } from "./async-questions.js";
 import { codexFileChangeEvents } from "./file-change.js";
-import { applyCodexRateLimit, applyCodexTransient, codexReconnectStatus } from "./retry-signals.js";
+import { applyCodexTransient, codexReconnectStatus } from "./retry-signals.js";
 import { mcpResultText, mcpToolOutcome, summarizeCodexOutput } from "./tool-output.js";
 
 type Json = any;
@@ -48,11 +48,8 @@ export interface CodexParseState {
    * unchanged.
    */
   envelopeActive?: boolean;
-  /** The current root turn's typed usage refusal (#558), kept on arrival by the
-   * run loop's root-only `observeCodexRootError`. */
-  usageRefusal?: NonNullable<HarnessEvent["rate_limit"]>;
   /** The current root turn's own failure record as the app-server wire carried
-   * it, kept the same way; opaque evidence for the terminal. */
+   * it, kept on arrival by the turn tracker; the only wire source for #558. */
   rootFailure?: VendorFailureEvidence;
 }
 
@@ -203,7 +200,6 @@ export function parseCodexEvent(
       payload: obj,
     };
     applyRequiredMcpFailure(ev, message, state);
-    applyCodexRateLimit(ev, message, obj.error?.resets_at ?? obj.resets_at);
     applyCodexTransient(ev, message);
     return [ev];
   }
@@ -239,7 +235,6 @@ export function parseCodexEvent(
       payload: obj,
     };
     applyRequiredMcpFailure(ev, message, state);
-    applyCodexRateLimit(ev, message, obj.resets_at ?? obj.error?.resets_at);
     applyCodexTransient(ev, message);
     return [ev];
   }
@@ -486,11 +481,8 @@ function applyRequiredMcpFailure(
 }
 
 /**
- * Translate Codex's stderr-only fatals into the same typed receipts as JSON
- * errors: the required-MCP startup fatal, and (A1 cursor-parity) a vendor
- * rate/usage-limit that reaches stderr instead of a typed `error` frame —
- * without the typed `rate_limit` signal a stderr-shaped limit is a generic
- * harness_error and reactive credential rotation can never fire on it.
+ * Translate the required-MCP startup fatal. Other stderr remains diagnostic:
+ * neither rate-limit wording nor a printed HTTP status proves a quota refusal.
  */
 export function parseCodexStderrFailure(
   message: string,
@@ -504,9 +496,7 @@ export function parseCodexStderrFailure(
     error: message,
   };
   applyRequiredMcpFailure(event, message, state);
-  // Stderr carries no typed resets_at field; the signal stays reset-less.
-  applyCodexRateLimit(event, message, null);
-  return event.payload?.["mcp_servers"] || event.rate_limit ? event : null;
+  return event.payload?.["mcp_servers"] ? event : null;
 }
 
 function escapeRegex(value: string): string {

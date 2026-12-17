@@ -159,6 +159,22 @@ fixtures:
   # conformance.test.ts replays it 1:1 through runCodexAppServer.
   app-server/synthetic-context-compaction-0.174.0.jsonl:
     source: synthetic
+  # Exact-mode continuation with a late prior-turn answer, synthetic. Thread,
+  # turn, command, and message layouts follow the existing app-server fixtures;
+  # model/list, reasoningEffort and sleep follow the 0.177.1 v2 shapes in
+  # app-server-persistent.test.ts. The ordering, identifiers and content are
+  # invented; replace the shape witness with a sanitized recording at paid smoke.
+  app-server/synthetic-persistent-turn-finality-0.177.1.jsonl:
+    source: synthetic
+    expectations:
+      final_messages: 1
+      final_source: "last_agent_message"
+      final_is_last_message: true
+      thinking_events: 0
+      started_events: 1
+      delta_messages: 0
+      tool_error_results: 0
+      typed_rate_limit: false
   app-server/recorded-run-0.156.1.jsonl:
     source: recorded
     cli_version: "0.156.1"
@@ -248,7 +264,7 @@ fixtures:
       thinking_events: 0
       started_events: 1
       delta_messages: 0
-      typed_rate_limit: true
+      typed_rate_limit: false
   # D-16 / codex #19816: `--output-schema` constrains INTERMEDIATE agent
   # messages too, so each mid-run narration arrives as a raw
   # `{work_report, output}` envelope (owner dogfood: the raw envelope streamed

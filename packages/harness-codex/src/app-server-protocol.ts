@@ -15,6 +15,7 @@ import { nowIso, redactSecrets } from "@claudexor/util";
 import { CODEX_MCP_STARTUP_TIMEOUT_SEC, codexBrowserInjected } from "./app-server-mcp-startup.js";
 import type { CodexAppServerController } from "./app-server-steer.js";
 import { codexNativeWarningEvents, isCodexNativeWarningMethod } from "./app-server-warnings.js";
+import { isCodexAsyncAgentMessage } from "./async-questions.js";
 import { codexEffortFor } from "./effort-probe.js";
 import {
   CODEX_INVALID_REQUEST,
@@ -387,6 +388,7 @@ export function codexAppServerEvents(
   notification: JsonObject,
   sessionId: string,
   state: CodexParseState,
+  acceptsAnswer = true,
 ): HarnessEvent[] | null {
   const method = notification["method"];
   const params = asObject(notification["params"]);
@@ -413,6 +415,10 @@ export function codexAppServerEvents(
   if (method === "item/started" || method === "item/completed") {
     const item = asObject(params["item"]);
     if (!item) return null;
+    // Do not expose unattributable output as narration either: answer assembly
+    // falls back to narration when no typed final is available.
+    if (!acceptsAnswer && item["type"] === "agentMessage" && !isCodexAsyncAgentMessage(item))
+      return [];
     const items =
       item["type"] === "fileChange" && Array.isArray(item["changes"])
         ? item["changes"]
