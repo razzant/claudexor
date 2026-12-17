@@ -36,6 +36,7 @@ import {
   withValues,
   cursorInstallerRefusal,
 } from "./lib/vendor-program-smoke.mjs";
+import { windowsPowerShellEnv } from "./lib/c672-capture-prep.mjs";
 
 const platform = process.platform;
 const win = platform === "win32";
@@ -390,7 +391,9 @@ async function cursorLaunchRoute(program) {
     join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", installer],
     {
-      env,
+      // Let Windows PowerShell discover its own modules (including Get-FileHash)
+      // rather than inheriting PowerShell 7 module paths from the CI step.
+      env: windowsPowerShellEnv(env).env,
       cwd: root,
       encoding: "utf8",
       timeout: 15 * 60_000,
