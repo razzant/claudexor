@@ -1,0 +1,495 @@
+# ONE-USE, TEST-ONLY transport for the Claudexor 6.7.0 -> 6.8.0 Ubuntu
+# migration rehearsal (rehearsal.py on synthetic state).
+#
+# Not a product gate and not a release. It starts ONLY on a push to the
+# temporary branch named below, whose head is a transport commit carrying
+# exactly two files on top of the release candidate (the candidate SHA is the
+# transport commit's parent, HEAD~1):
+#   .github/workflows/qa-migration-rehearsal-tmp.yml   <- this file
+#   qa/upgrade/rehearsal.py                            <- byte-exact reviewed tool
+# The branch (and with it this workflow) is deleted after the single run.
+# A push trigger is used deliberately: workflow_dispatch cannot register a
+# workflow that exists only on a non-default branch.
+#
+# Every binding value is a PLACEHOLDER in the env block below. The operator
+# replaces them in the transport commit before pushing; the job refuses any
+# placeholder that is still all zeros and re-validates every binding against
+# the GitHub API before anything is trusted.
+#
+# HOW THE INPUTS ARE BOUND (each by an explicit id, SHA or workflow)
+#   candidate run id + attempt  -> must be `.github/workflows/release.yml` at
+#                                  CANDIDATE_SHA on main, successful current attempt,
+#                                  candidate mode (publish jobs skipped)
+#   candidate artifact id       -> must be the one artifact named
+#                                  RELEASE_ASSETS_NAME of that run, not expired,
+#                                  not past its expiry, with a sha256 digest
+#   artifact zip                -> downloaded by that artifact id; its bytes
+#                                  must hash to the pinned operator digest, also reported
+#                                  by the API, BEFORE any
+#                                  member is extracted, and only three named
+#                                  members are extracted
+#   candidate closure           -> three-way digest: the artifact's own
+#                                  SHA256SUMS line, the recomputed digest and
+#                                  runtime-manifest.json, all equal to
+#                                  NEW_CLOSURE_SHA256
+#   old closure                 -> downloaded by the release asset id of
+#                                  OLD_RELEASE_TAG; recomputed digest equals
+#                                  OLD_CLOSURE_SHA256 (and the API digest when
+#                                  the API reports one)
+#
+# The rehearsal creates an empty isolated state and one synthetic project on
+# the runner; it never touches real accounts, real user data or the network
+# beyond the two digest-verified closure archives. Nothing is built, signed,
+# published or installed. The result artifact carries ONLY distilled
+# evidence: per-step final booleans with their typed mismatch codes, the
+# floor/schema versions, closed outcome names, exit states and public
+# SHAs/IDs - never raw reports, logs, stdout, paths, free text or tokens.
+
+name: qa migration rehearsal transport (one-use, push)
+
+on:
+  push:
+    branches: [qa/migration-rehearsal-tmp]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: qa-migration-rehearsal-tmp
+  cancel-in-progress: false
+
+env:
+  # ---- PLACEHOLDER BINDINGS: replace in the transport commit, then push. ----
+  # The successful candidate run of .github/workflows/release.yml whose exact
+  # release-assets artifact bytes this rehearsal uses (bind at push time).
+  CANDIDATE_RUN_ID: "49999281735"
+  # The exact attempt of that run that was successful (1-based).
+  CANDIDATE_RUN_ATTEMPT: "2"
+  # The numeric id of the Claudexor-<version>-release-assets artifact of that
+  # run (cross-checked against the artifact name before download).
+  CANDIDATE_ARTIFACT_ID: "17103795748"
+  # Hash of the exact ZIP whose artifact ID/contents/attestations the operator verifies.
+  CANDIDATE_ARTIFACT_ZIP_SHA256: "b526347f2f0279b608a32f720ad78c218d8f8fc4a2d4ed5f3f86cea47edaf894"
+  # Full 40-hex SHA of the release candidate; the transport commit must sit
+  # directly on it (HEAD~1).
+  CANDIDATE_SHA: "ef6cd39f689a2014566d2bb14a1b1fc9dcb3413c"
+  # MAJOR.MINOR.PATCH of the candidate. rehearsal.py hard-requires the
+  # 6.7.0 -> 6.8.0 pair, so this must be the version whose floor reads 6.8.0.
+  CANDIDATE_VERSION: "6.8.0"
+  # Must equal Claudexor-<candidate_version>-release-assets (cross-checked).
+  RELEASE_ASSETS_NAME: "Claudexor-6.8.0-release-assets"
+  # sha256 of claudexor-runtime-<candidate_version>.tar.gz inside that
+  # candidate artifact; must also match the artifact's SHA256SUMS line and
+  # its runtime-manifest.json .sha256 (three-way check in the job).
+  NEW_CLOSURE_SHA256: "c049b5a603fcb4d8838170b40b136392c94a8461fba8e930a38ed33812a635f2"
+  # sha256 of the official public claudexor-runtime-6.7.0.tar.gz, bound from
+  # the verified host pin at push time.
+  OLD_CLOSURE_SHA256: "7fff74cfa68567130789f789a8fbba9c0a800fb1a06de6df354609660ad30e30"
+  # The official public release tag carrying the 6.7.0 closure (expected
+  # v6.7.0; bind from the actual release page).
+  OLD_RELEASE_TAG: "v6.7.0"
+  # sha256 of .github/workflows/release.yml at the candidate SHA AND on main
+  # (they must agree): ordinary GitHub native provenance for the new closure.
+  # The candidate run itself was produced by exactly these workflow bytes.
+  RELEASE_YML_SHA256: "4278286e5a6d352b422bbc2f406bf8786694403d1c19505938df717e2f9de6b4"
+  # ---- FIXED BINDINGS (do not change). ----
+  # sha256 of the reviewed qa/upgrade/rehearsal.py carried by this transport
+  # commit; binds the committed bytes to the reviewed bytes.
+  REHEARSAL_PY_SHA256: "0d6a7ae1724cafddc1925c092c5d1bbbf576613d2955b818648558a3944bedd6"
+  # rehearsal.py's own documented run pins Node v24.24.0 (--expect-node).
+  EXPECT_NODE: "v24.24.0"
+  OLD_VERSION: "6.7.0"
+  OLD_ARCHIVE: "claudexor-runtime-6.7.0.tar.gz"
+  NEW_ARCHIVE: "claudexor-runtime-6.8.0.tar.gz"
+
+jobs:
+  migration-rehearsal:
+    name: Ubuntu migration rehearsal (rehearsal.py on synthetic state)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the transport commit (read-only, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Bind the transport commit and the placeholder bindings
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          [ "$GITHUB_REPOSITORY" = 'razzant/claudexor' ] && [ "$GITHUB_EVENT_NAME" = 'push' ] \
+            && [ "$GITHUB_REF" = 'refs/heads/qa/migration-rehearsal-tmp' ] && [ "$GITHUB_RUN_ATTEMPT" = '1' ] \
+            || die "unexpected transport repository, event, ref or retry"
+          [ "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $CANDIDATE_SHA" ] \
+            || die "transport commit must have the candidate SHA as its only parent"
+          expected=".github/workflows/qa-migration-rehearsal-tmp.yml
+          qa/upgrade/rehearsal.py"
+          actual="$(git diff --name-only HEAD~1 HEAD | sort)"
+          [ "$actual" = "$(printf '%s\n' "$expected" | sort)" ] \
+            || die "transport commit must change exactly the two transport files"
+          [ -z "$(git status --porcelain)" ] || die "the checked-out tree is not clean"
+          # Every binding must be a well-formed value that is not still the placeholder.
+          for d in CANDIDATE_RUN_ID CANDIDATE_RUN_ATTEMPT CANDIDATE_ARTIFACT_ID; do
+            printf '%s' "${!d}" | grep -Eq '^[1-9][0-9]*$' || die "$d must be a positive integer and not the placeholder"
+          done
+          printf '%s' "$CANDIDATE_SHA" | grep -Eq '^[0-9a-f]{40}$' || die "CANDIDATE_SHA must be 40 lowercase hex"
+          for d in CANDIDATE_ARTIFACT_ZIP_SHA256 NEW_CLOSURE_SHA256 OLD_CLOSURE_SHA256 RELEASE_YML_SHA256; do
+            printf '%s' "${!d}" | grep -Eq '^[0-9a-f]{64}$' || die "$d must be 64 lowercase hex"
+            [ "${!d}" != "0000000000000000000000000000000000000000000000000000000000000000" ] || die "$d is still the placeholder"
+          done
+          [ "$CANDIDATE_SHA" != "0000000000000000000000000000000000000000" ] || die "CANDIDATE_SHA is still the placeholder"
+          printf '%s' "$REHEARSAL_PY_SHA256" | grep -Eq '^[0-9a-f]{64}$' || die "REHEARSAL_PY_SHA256 must be 64 lowercase hex"
+          printf '%s' "$CANDIDATE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "CANDIDATE_VERSION must be MAJOR.MINOR.PATCH"
+          [ "$OLD_RELEASE_TAG" = "v6.7.0" ] || die "old release must be v6.7.0"
+          [ "$RELEASE_ASSETS_NAME" = "Claudexor-${CANDIDATE_VERSION}-release-assets" ] \
+            || die "RELEASE_ASSETS_NAME must be Claudexor-<CANDIDATE_VERSION>-release-assets"
+          [ "$CANDIDATE_VERSION" = "6.8.0" ] \
+            || die "rehearsal.py hard-requires the 6.7.0 -> 6.8.0 pair; bind a 6.8.0 candidate"
+          [ "$(sha256sum qa/upgrade/rehearsal.py | awk '{print $1}')" = "$REHEARSAL_PY_SHA256" ] \
+            || die "qa/upgrade/rehearsal.py does not match the reviewed digest"
+          # `grep -q` closes its input at the first match; under pipefail that is an
+          # ambiguous pipeline. Count instead: the count is read to the end.
+          [ "$(env | grep -c '^CLAUDEXOR_')" = "0" ] \
+            || die "CLAUDEXOR_* variables are set in this job and would leak into the rehearsal"
+
+      - name: Provide the rehearsal Node (24.24.0)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.24.0
+
+      - name: Bind the candidate run, its attempt, its artifact and the release.yml provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          [ "$(node --version)" = "$EXPECT_NODE" ] || die "unexpected rehearsal Node version"
+          repo="$GITHUB_REPOSITORY"
+
+          # Candidate input validation in pinned release.yml proves the dispatched
+          # source ref SHA equals the built SHA. Publish uses a tag; the production
+          # and QA-branch jobs are not eligible substitutes for a main candidate.
+          verify_run() {
+            jq -e --arg sha "$CANDIDATE_SHA" --arg run "$CANDIDATE_RUN_ID" \
+              --arg attempt "$CANDIDATE_RUN_ATTEMPT" '
+              (.id | tostring) == $run and (.run_attempt | tostring) == $attempt
+              and .event == "workflow_dispatch" and .head_branch == "main"
+              and .path == ".github/workflows/release.yml" and .head_sha == $sha
+              and .status == "completed" and .conclusion == "success"
+            ' >/dev/null
+          }
+          gh api "repos/${repo}/actions/runs/${CANDIDATE_RUN_ID}" | verify_run \
+            || die "candidate run is stale, unconfirmed, or not the bound main release run"
+          gh api "repos/${repo}/actions/runs/${CANDIDATE_RUN_ID}/attempts/${CANDIDATE_RUN_ATTEMPT}" | verify_run \
+            || die "the bound release attempt does not independently report the same successful run"
+          # filter=latest gives each job's latest conclusion, including retained
+          # successful jobs on a partial retry. This checks mode, not which attempt
+          # uploaded a run-scoped artifact (separately bound by operator ID + ZIP).
+          gh api "repos/${repo}/actions/runs/${CANDIDATE_RUN_ID}/jobs?filter=latest&per_page=100" \
+            | jq -e '.total_count <= 100 and
+              ([.jobs[] | select(.name == "Publish npm packages with provenance") | .conclusion] == ["skipped"])
+              and ([.jobs[] | select(.name == "Publish immutable GitHub Release") | .conclusion] == ["skipped"])' >/dev/null \
+            || die "unable to confirm candidate mode without publication jobs"
+
+          # The artifact: exactly one of that name, not expired (`expired` is the
+          # field the API reports; it carries no `state` field), inside its
+          # retention window, and carrying a sha256 digest the download must match.
+          arts="$(gh api "repos/${repo}/actions/runs/${CANDIDATE_RUN_ID}/artifacts?per_page=100")" \
+            || die "artifacts of run ${CANDIDATE_RUN_ID} are not readable"
+          [ "$(printf '%s' "$arts" | jq -r .total_count)" -le 100 ] || die "the run holds more artifacts than one page lists"
+          art="$(printf '%s' "$arts" | jq -r --arg n "$RELEASE_ASSETS_NAME" \
+            '[.artifacts[] | select(.name == $n)]
+             | if length != 1 then "count:" + (length | tostring)
+               else .[0] | [(.id | tostring), (.expired | tostring), (.digest // "none"), (.expires_at // "none")] | join(" ") end')"
+          case "$art" in
+            count:*) die "run ${CANDIDATE_RUN_ID} must hold exactly one artifact named ${RELEASE_ASSETS_NAME}" ;;
+          esac
+          read -r art_id art_expired art_digest art_expires <<<"$art"
+          [ "$art_id" = "$CANDIDATE_ARTIFACT_ID" ] || die "artifact id differs from pinned candidate artifact"
+          [ "$art_expired" = "false" ] || die "artifact ${CANDIDATE_ARTIFACT_ID} is expired"
+          printf '%s' "$art_expires" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' \
+            || die "artifact ${CANDIDATE_ARTIFACT_ID} reports no expiry time"
+          [ "$art_expires" \> "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ] \
+            || die "artifact ${CANDIDATE_ARTIFACT_ID} is past its expiry time"
+          printf '%s' "$art_digest" | grep -Eq '^sha256:[0-9a-f]{64}$' \
+            || die "artifact ${CANDIDATE_ARTIFACT_ID} reports no sha256 digest"
+          [ "$art_digest" = "sha256:${CANDIDATE_ARTIFACT_ZIP_SHA256}" ] \
+            || die "artifact API digest differs from the operator-pinned ZIP digest"
+
+          # Ordinary GitHub native provenance for the new closure: the
+          # candidate was built by exactly the release.yml bytes that are on
+          # main, and the candidate tree carries those same bytes.
+          cand_yml="$(git show "${CANDIDATE_SHA}:.github/workflows/release.yml" | sha256sum | awk '{print $1}')"
+          main_yml="$(gh api "repos/${repo}/contents/.github/workflows/release.yml?ref=main" \
+            --jq .content | tr -d '\n' | base64 -d | sha256sum | awk '{print $1}')" \
+            || die "release.yml on main is not readable"
+          [ "$cand_yml" = "$RELEASE_YML_SHA256" ] || die "release.yml at the candidate SHA does not match RELEASE_YML_SHA256"
+          [ "$main_yml" = "$RELEASE_YML_SHA256" ] || die "release.yml on main does not match RELEASE_YML_SHA256"
+
+      - name: Download the candidate artifact by its id and extract only the three named members
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          zip="$RUNNER_TEMP/candidate-artifact.zip"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${CANDIDATE_ARTIFACT_ID}/zip" > "$zip" \
+            || die "artifact ${CANDIDATE_ARTIFACT_ID} could not be downloaded"
+          [ -s "$zip" ] || die "the downloaded artifact is empty"
+          [ "$(stat -c %s "$zip")" -le 1073741824 ] || die "the downloaded artifact is larger than 1 GiB"
+          # rehearsal.py --unzip refuses unless the whole archive hashes to the API digest,
+          # then extracts only the named top-level members, each present once and regular.
+          python3 qa/upgrade/rehearsal.py --unzip "$zip" --digest "$CANDIDATE_ARTIFACT_ZIP_SHA256" \
+            --names "claudexor-runtime-${CANDIDATE_VERSION}.tar.gz,SHA256SUMS,runtime-manifest.json" \
+            --out "$RUNNER_TEMP/candidate-assets" \
+            || die "the candidate artifact failed its digest check or does not hold the three expected members"
+          rm -f "$zip"
+
+      - name: Verify and stage only the candidate closure archive (three-way digest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          assets="$RUNNER_TEMP/candidate-assets"
+          name="claudexor-runtime-${CANDIDATE_VERSION}.tar.gz"
+          # SHA256SUMS lines are `<digest>  <name>` (the name may carry a leading `*`).
+          declared="$(awk -v f="$name" '{n=$NF; sub(/^\*/, "", n); if (n == f) print $1}' "$assets/SHA256SUMS")"
+          [ -n "$declared" ] || die "the artifact's SHA256SUMS has no line for $name"
+          actual="$(sha256sum "$assets/$name" | awk '{print $1}')"
+          [ "$declared" = "$actual" ] || die "the candidate closure does not match its SHA256SUMS line"
+          manifest="$(node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).sha256)' "$assets/runtime-manifest.json")"
+          [ "$manifest" = "$actual" ] || die "runtime-manifest.json declares a different digest than the tarball"
+          [ "$actual" = "$NEW_CLOSURE_SHA256" ] || die "the candidate closure differs from the bound digest"
+          archives="$RUNNER_TEMP/archives"
+          rm -rf "$archives"; mkdir -p "$archives"
+          mv "$assets/$name" "$archives/$name"
+          rm -rf "$assets"
+
+      - name: Fetch the official 6.7.0 closure archive by its release asset id
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          archives="$RUNNER_TEMP/archives"
+          repo="$GITHUB_REPOSITORY"
+          rel="$(gh api "repos/${repo}/releases/tags/${OLD_RELEASE_TAG}")" \
+            || die "official release ${OLD_RELEASE_TAG} is not readable in this repository"
+          asset="$(printf '%s' "$rel" | jq -r --arg n "$OLD_ARCHIVE" \
+            '[.assets[] | select(.name == $n)]
+             | if length != 1 then "count:" + (length | tostring)
+               else .[0] | [(.id | tostring), .state, (.digest // "none")] | join(" ") end')"
+          case "$asset" in
+            count:*) die "release ${OLD_RELEASE_TAG} must hold exactly one asset named ${OLD_ARCHIVE}" ;;
+          esac
+          read -r asset_id asset_state asset_digest <<<"$asset"
+          [ "$asset_state" = "uploaded" ] || die "release asset ${asset_id} is not in the uploaded state"
+          gh api -H "Accept: application/octet-stream" "repos/${repo}/releases/assets/${asset_id}" > "$archives/$OLD_ARCHIVE" \
+            || die "release asset ${asset_id} could not be downloaded"
+          actual="$(sha256sum "$archives/$OLD_ARCHIVE" | awk '{print $1}')"
+          [ "$actual" = "$OLD_CLOSURE_SHA256" ] \
+            || die "official ${OLD_ARCHIVE} is $actual, the verified pin says ${OLD_CLOSURE_SHA256}"
+          [ "$asset_digest" = "none" ] || [ "$asset_digest" = "sha256:${actual}" ] \
+            || die "official ${OLD_ARCHIVE} does not match the digest the release API reports"
+          [ "$(find "$archives" -type f | wc -l)" -eq 2 ] \
+            || die "the archive stage must hold exactly the two closure tarballs"
+
+      - name: Extract the two verified closures (regular files and directories only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          extract_one() { # $1 = archive, $2 = target dir
+            # rehearsal.py --untar judges the whole entry table before writing:
+            # regular files and directories only, each name once, no absolute
+            # or parent-traversal entry.
+            python3 qa/upgrade/rehearsal.py --untar "$1" --out "$2" \
+              || die "the closure archive holds an entry that is not a regular file or directory"
+            for bundle in claudexor.bundle.cjs claudexord.bundle.cjs; do
+              if [ ! -s "$2/$bundle" ] && [ ! -s "$2/lib/$bundle" ]; then
+                die "a closure is missing a CLI or daemon bundle"
+              fi
+            done
+          }
+          rm -rf "$RUNNER_TEMP/cx-$OLD_VERSION" "$RUNNER_TEMP/cx-$CANDIDATE_VERSION"
+          extract_one "$RUNNER_TEMP/archives/$OLD_ARCHIVE" "$RUNNER_TEMP/cx-$OLD_VERSION"
+          extract_one "$RUNNER_TEMP/archives/$NEW_ARCHIVE" "$RUNNER_TEMP/cx-$CANDIDATE_VERSION"
+
+      - name: Rehearsal self-check, then the full migration rehearsal
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          work="$RUNNER_TEMP/cxr"
+          rm -rf "$work"
+          python3 qa/upgrade/rehearsal.py --self-check || die "rehearsal tool self-check failed"
+          code=0
+          python3 qa/upgrade/rehearsal.py \
+            --node "$(command -v node)" \
+            --expect-node "$EXPECT_NODE" \
+            --old "$RUNNER_TEMP/cx-$OLD_VERSION" \
+            --new "$RUNNER_TEMP/cx-$CANDIDATE_VERSION" \
+            --old-archive "$RUNNER_TEMP/archives/$OLD_ARCHIVE" \
+            --old-sha256 "$OLD_CLOSURE_SHA256" \
+            --new-archive "$RUNNER_TEMP/archives/$NEW_ARCHIVE" \
+            --new-sha256 "$NEW_CLOSURE_SHA256" \
+            --work "$work" > "$RUNNER_TEMP/rehearsal-stdout.txt" 2>&1 || code=$?
+          printf '%s\n' "$code" > "$RUNNER_TEMP/rehearsal-exit.txt"
+          printf 'rehearsal exit code: %s (full stdout stays on the disposed runner; only the distilled evidence is uploaded)\n' "$code"
+          exit "$code"
+
+      - name: Distill the allowlisted evidence and record provenance
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/rehearsal-result"
+          rm -rf "$result"; mkdir -p "$result"
+          export RESULT_DIR="$result" REPORT_TXT="$RUNNER_TEMP/rehearsal-stdout.txt" EXIT_TXT="$RUNNER_TEMP/rehearsal-exit.txt"
+          python3 <<'PY'
+          import json, os, re
+          from pathlib import Path
+          result = os.environ["RESULT_DIR"]
+          outcomes = {"timeout", "started", "recovery_only", "alive_not_ready", "floor_regression",
+                      "refused", "other", "not_attempted", "exited", "killed", "still_alive"}
+          phases = {"preconditions", "setup", "seed", "backup", "upgrade", "floor_refusal",
+                    "schema_refusal", "restore", "old_after_restore", "cleanup"}
+          names = {"daemon_start", "daemon_stop", "seed_store", "backup_equal", "migrated_store",
+                   "old_start_floor_refused", "stopped_store_unchanged", "probe_floor_read",
+                   "old_start_recovery_only", "newer_schema_recovery_reason", "product_cli_refused",
+                   "restore_equal", "restored_old_serves"}
+          def enum(value, allowed):
+              return value if isinstance(value, str) and value in allowed else None
+          def code(value):
+              return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) else "unnamed"
+          def integer(value):
+              return value if type(value) is int else None
+          def record(value):
+              return value if isinstance(value, dict) else {}
+          floors = {"6.7.0", "6.8.0"}
+          def failure(value):
+              return {"phase": enum(value.get("phase"), phases), "code": code(value.get("code")),
+                      "exit": integer(value.get("exit"))}
+          def project(row):
+              entry = {"phase": enum(row.get("phase"), phases), "step": enum(row.get("step"), names),
+                       "ok": row.get("ok") is True,
+                       "mismatch": sorted({code(m) for m in row.get("mismatch", [])})}
+              for field in ("exit", "status_exit", "user_version"):
+                  if field in row:
+                      entry[field] = integer(row[field])
+              for field, domain in (("outcome", outcomes), ("floor", floors),
+                                    ("cli_code", {"daemon_recovery_only"})):
+                  if field in row:
+                      entry[field] = enum(row[field], domain)
+              for field in ("post_stop_status", "status_after"):
+                  if field in row:
+                      entry[field] = enum(row[field], {"running", "offline", "timeout", "unproven"})
+              for field in ("graceful", "socket_file_left_after_stop"):
+                  if field in row:
+                      entry[field] = row[field] is True
+              if "added_tables" in row:
+                  entry["added_tables"] = ["start_claim"] if "start_claim" in row["added_tables"] else []
+              reading = record(row.get("floor_command"))
+              if reading:
+                  entry["floor_command"] = {"read": reading.get("read") is True, "exit": integer(reading.get("exit")),
+                    "status": enum(reading.get("status"), {"recorded", "none_recorded", "unreadable", "other"}),
+                    "floor": enum(reading.get("floor"), floors), "epoch": integer(reading.get("epoch"))}
+              skew = record(row.get("old_cli_against_new_daemon"))
+              if skew:
+                  entry["old_cli_against_new_daemon"] = {"listed": skew.get("listed") is True, "exit": integer(skew.get("exit"))}
+              return entry
+          report_path = Path(os.environ["REPORT_TXT"])
+          exit_path = Path(os.environ["EXIT_TXT"])
+          exit_code = exit_path.read_text().strip() if exit_path.is_file() else ""
+          exit_code = int(exit_code) if re.fullmatch(r"[0-9]{1,3}", exit_code) else None
+          prefix = "REHEARSAL_REPORT "
+          records = []
+          if report_path.is_file():
+              with report_path.open(encoding="utf-8", errors="replace") as handle:
+                  records = [line[len(prefix):] for line in handle if line.startswith(prefix)]
+          report, steps, error, cleanup = {}, [], None, []
+          try:
+              if len(records) == 1:
+                  candidate = record(json.loads(records[0]))
+                  if candidate.get("tool") != "rehearsal.py" or type(candidate.get("ok")) is not bool:
+                      raise ValueError
+                  steps = [project(record(row)) for row in candidate["steps"]]
+                  error = failure(candidate["error"]) if "error" in candidate else None
+                  cleanup = [failure(e) for e in candidate.get("cleanup_errors", [])]
+                  report = candidate
+          except (ValueError, KeyError, TypeError, AttributeError):
+              report, steps, error, cleanup = {}, [], None, []
+          if not report:
+              error = {"phase": "transport", "code": "report_missing_or_invalid", "exit": exit_code}
+          summary = {
+              "kind": "qa-migration-rehearsal-distilled",
+              "rehearsal_exit": exit_code,
+              "rehearsal_ok": exit_code == 0 and report.get("ok") is True and bool(steps)
+                              and (steps[-1]["phase"], steps[-1]["step"]) == ("old_after_restore", "restored_old_serves")
+                              and all(row["ok"] and row["step"] and row["phase"] and not row["mismatch"] for row in steps)
+                              and error is None and not cleanup,
+              "report_present": bool(report),
+              "error": error,
+              "cleanup_errors": cleanup,
+              "mismatch": sorted({m for step in steps for m in step["mismatch"]}),
+              "steps": steps,
+          }
+          with open(os.path.join(result, "summary.json"), "w", encoding="utf-8") as handle:
+              json.dump(summary, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          PY
+          TRANSPORT_HEAD="$(git rev-parse HEAD 2>/dev/null || echo unavailable)" \
+          TRANSPORT_PARENT="$(git rev-parse HEAD~1 2>/dev/null || echo unavailable)" \
+          NODE_VERSION="$(node --version 2>/dev/null || echo unavailable)" \
+          python3 <<'PY'
+          import json, os
+          provenance = {
+              "kind": "qa-migration-rehearsal-provenance",
+              "repository": os.environ.get("GITHUB_REPOSITORY", ""),
+              "candidate_run_id": os.environ.get("CANDIDATE_RUN_ID", ""),
+              "candidate_run_attempt": os.environ.get("CANDIDATE_RUN_ATTEMPT", ""),
+              "candidate_artifact_id": os.environ.get("CANDIDATE_ARTIFACT_ID", ""),
+              "candidate_artifact_zip_sha256": os.environ.get("CANDIDATE_ARTIFACT_ZIP_SHA256", ""),
+              "release_assets_name": os.environ.get("RELEASE_ASSETS_NAME", ""),
+              "candidate_sha": os.environ.get("CANDIDATE_SHA", ""),
+              "candidate_version": os.environ.get("CANDIDATE_VERSION", ""),
+              "old_release_tag": os.environ.get("OLD_RELEASE_TAG", ""),
+              "old_closure_sha256": os.environ.get("OLD_CLOSURE_SHA256", ""),
+              "new_closure_sha256": os.environ.get("NEW_CLOSURE_SHA256", ""),
+              "release_yml_sha256": os.environ.get("RELEASE_YML_SHA256", ""),
+              "rehearsal_py_sha256": os.environ.get("REHEARSAL_PY_SHA256", ""),
+              "expect_node": os.environ.get("EXPECT_NODE", ""),
+              "node_version": os.environ.get("NODE_VERSION", ""),
+              "transport_run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "transport_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+              "transport_head": os.environ.get("TRANSPORT_HEAD", ""),
+              "transport_parent": os.environ.get("TRANSPORT_PARENT", ""),
+          }
+          with open(os.path.join(os.environ["RESULT_DIR"], "provenance.json"), "w", encoding="utf-8") as handle:
+              json.dump(provenance, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          PY
+          # Hard guarantee: the result directory holds nothing but the two
+          # distilled files (no report.json, no logs/, no stdout, no archives).
+          found="$(find "$result" -type f | sort)"
+          expected="$(printf '%s\n%s\n' "$result/summary.json" "$result/provenance.json" | sort)"
+          [ "$found" = "$expected" ] || { printf '::error::unexpected evidence files\n' >&2; exit 1; }
+          jq -e '.rehearsal_ok == true' "$result/summary.json" >/dev/null \
+            || { printf '::error::rehearsal did not produce a confirmed result\n' >&2; exit 1; }
+
+      - name: Upload the distilled rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-migration-rehearsal-distilled
+          path: ${{ runner.temp }}/rehearsal-result
+          if-no-files-found: error
+          retention-days: 14
