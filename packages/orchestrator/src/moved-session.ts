@@ -8,10 +8,10 @@ import type {
 } from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
 import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
-import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
+import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
+import { TYPED_REFUSALS } from "./rotation-predicate.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { registryProfile, writeSessionCapsule } from "./session-capsule.js";
-import { credentialPoolExhausted } from "./credential-cooldown.js";
 
 function binding(row: CredentialProfile | null | undefined): MovedSubscription | null {
   if (
@@ -57,33 +57,26 @@ export function acceptedConsent(
   };
 }
 
-export function stoppedMovedTry(move: PendingMove, limit: LimitEvidenceState | null) {
-  const message =
-    move.outcome === "reversed"
-      ? "Claude did not accept the moved session; restored its original holder"
-      : "Claude moved-session custody is unresolved; kept the session files";
-  if (!limit || move.outcome !== "reversed") return new Error(message);
-  const error = credentialPoolExhausted({
-    harnessId: "claude",
-    profileId: move.source.holderProfileId,
-    reason: "vendor_limit_rejected",
-    candidates: [],
-    subjectLimit: { resets_at: limit.resetsAt },
-  });
-  error.message += `; ${message}`;
-  return error;
-}
-
 export class PendingMove {
   outcome?: "accepted" | "reversed" | "kept";
   note?: string;
-  consentPassed = false;
   publicationFailed = false;
   private possibleLaunch = false;
   private exitObserved = false;
   private terminationUnconfirmed = false;
   targetUsable = true;
   cleanTarget = false;
+  stopReason?: "carried_state_rejected" | "custody_unresolved";
+
+  stoppedError(): Error {
+    const message =
+      this.stopReason === "carried_state_rejected"
+        ? "Claude rejected the carried state after making progress; kept the target holder"
+        : this.outcome === "reversed"
+          ? "Claude did not accept the moved session; returned its original holder"
+          : "Claude moved-session custody is unresolved; kept the session files";
+    return new Error(this.note ? `${message}: ${this.note}` : message);
+  }
 
   constructor(
     readonly source: SessionCapsule,
@@ -113,11 +106,14 @@ export class PendingMove {
 
   bind(deps: InRunContinuityDeps): void {
     const subscriptions = this.subscriptions(deps);
+    const thread = deps.thread;
     this.custody.bind?.({
       attemptId: deps.attemptId,
+      runDir: deps.runDir,
       source: this.source,
       target: this.target,
       sourceLimit: this.sourceLimit,
+      ...(thread?.turnId ? { thread: { threadId: thread.threadId, turnId: thread.turnId } } : {}),
       ...(subscriptions ? { subscriptions } : {}),
     });
   }
@@ -128,7 +124,7 @@ export class PendingMove {
   dispatch(deps: InRunContinuityDeps, sessionId: string): HarnessRunContext {
     return {
       beforeMovedResume: (env, store) => {
-        this.custody.beforeLaunch?.(env, store);
+        this.custody.beforeLaunch?.(env, store, sessionId);
         this.possibleLaunch = true;
       },
       mayConsentToAccountSwitch: (spec: HarnessRunSpec) => {
@@ -151,10 +147,9 @@ export class PendingMove {
   }
 
   observe(ev: HarnessEvent): void {
-    if (ev.type === "status" && ev.payload?.["account_switch_consent"] === "passed")
-      this.consentPassed = true;
     if (ev.type !== "completed") return;
-    if (ev.payload?.["termination_unconfirmed"]) this.terminationUnconfirmed = true;
+    if (ev.payload?.["termination_unconfirmed"] || ev.payload?.["output_drain"] === "truncated")
+      this.terminationUnconfirmed = true;
     else if (
       ev.payload?.["process_exit_observed"] === true ||
       typeof ev.payload?.["exit_code"] === "number" ||
@@ -204,6 +199,57 @@ export class PendingMove {
     this.outcome ??= "kept";
     this.targetUsable = false;
   }
+}
+
+/** A legacy thread with no bound turn may re-brief on another profile but must not move its history. */
+export function claudeMovePreference(
+  deps: InRunContinuityDeps,
+  source: SessionCapsule | null,
+  targetId: string | null,
+  preferred: "auto" | "packet",
+) {
+  return deps.adapter.id === "claude" &&
+    deps.thread &&
+    !deps.thread.turnId &&
+    source &&
+    source.holderProfileId !== targetId
+    ? "packet"
+    : preferred;
+}
+
+export function vendorReset(limit: LimitEvidenceState | null): LimitEvidenceState | null {
+  return limit?.resetsAt && Number.isFinite(Date.parse(limit.resetsAt)) ? limit : null;
+}
+
+/** A typed 429 prior to work can try a different row after A was restored,
+ * even if B wrote a queue record that now lives under a private name. */
+export function afterUnacceptedMove(
+  move: PendingMove,
+  facts: TryFacts,
+  hopRefused: boolean,
+  transport: boolean,
+  quotaBeforeWork: boolean,
+) {
+  const dirtyQuotaHop = move.outcome === "reversed" && facts.sawTypedLimit && quotaBeforeWork;
+  if (!move.cleanTarget && !dirtyQuotaHop) return facts.sawTypedLimit ? "limit_only" : "stop";
+  if (dirtyQuotaHop) return "limit_hop";
+  if (hopRefused || facts.sawTypedLimit) return "normal";
+  if (transport) return facts.newTransients.at(-1)?.retryable === true ? "normal" : "stop";
+  return !facts.markers.sawAgentProgress &&
+    !facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category) || t.accountScoped)
+    ? "structural_hop"
+    : "stop";
+}
+
+export function observedClaudeLaunch(ev: HarnessEvent): boolean {
+  return (
+    ev.type === "started" ||
+    (ev.type === "completed" &&
+      ev.payload?.["spawn_failed"] !== true &&
+      (ev.payload?.["process_exit_observed"] === true ||
+        typeof ev.payload?.["exit_code"] === "number" ||
+        typeof ev.payload?.["exit_signal"] === "string"))
+  );
 }
 
 /** Record custody before returning the prepared spec to either loop. If a later

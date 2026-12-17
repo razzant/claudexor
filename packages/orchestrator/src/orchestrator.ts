@@ -257,7 +257,6 @@ import {
 } from "@claudexor/core";
 import {
   assertRouteModelsAllowed,
-  isDispatchRefusal,
   runModelGovernedRoute,
   type DispatchRefusal,
 } from "./modelGovernance.js";
@@ -311,7 +310,8 @@ import {
   emitPlanProgress,
   emitTransientExhausted,
   observeUsageSpend,
-  recordAdapterThrow,
+  recordTryThrow,
+  tryRequestRefused,
 } from "./laneStreamEvents.js";
 import {
   promptWithEngineConstraints,
@@ -654,6 +654,7 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    * file, and points the prompt at it. Absent for non-thread one-shots.
    */
   threadContinuity?: ThreadContinuityContext;
+  threadTurnBinding?: { turnId: string | null }; // set once by the daemon's legacy onRunStart path
   /** Records the resolved continuity disclosure onto the current turn (the
    * daemon writes it to the thread store). Called once per resolved lane. */
   onContinuityResolved?: (turnId: string, disclosure: ContinuityDisclosureResult) => void;
@@ -2440,6 +2441,7 @@ export class Orchestrator {
               attemptId,
             );
             const display = !stopped && !capped && ev.payload?.["buffered"] !== true;
+            continuity.observeCustody(ev);
             log?.emit(
               "harness.event",
               harnessEventPayload(adapter.id, attemptId, ev, stopped),
@@ -2447,7 +2449,6 @@ export class Orchestrator {
             );
             if (display && !signal?.aborted) safeInvoke(onHarnessEvent, ev);
             observeAttemptTelemetry(telemetry, ev, signal?.aborted);
-            continuity.observeCustody(ev);
             if (signal?.aborted) continue;
             observeAuthSwitch(log, adapter.id, attemptId, ev);
             const mismatch = continuity.observe(ev, runSpec, telemetry.outputMarkers);
@@ -2515,10 +2516,11 @@ export class Orchestrator {
           // gate and required-actions read a typed category, not a bare boolean.
           harnessErrored = true;
           errors.push(safeErrorMessage(err));
-          if (isDispatchRefusal(err)) {
-            processingRefusal = err; // an account-scoped one may still move on below
-            if (!familyAccount.recordAccountRefusal(telemetry, err)) break;
-          } else if (!rawLane.refused(err) && !recordAdapterThrow(telemetry, err)) break;
+          const failure = recordTryThrow(telemetry, err, continuity.hasPendingMove(), (error) =>
+            rawLane.refused(error),
+          );
+          processingRefusal = failure.refusal;
+          if (!failure.settle) break;
         } finally {
           clearFileBackedContext();
         }
@@ -2532,7 +2534,7 @@ export class Orchestrator {
           originalError: errors[0],
           budgetStopped: streamBudgetDenied,
           aborted: signal?.aborted === true,
-          requestRefused: Boolean(telemetry.requestRefusal),
+          requestRefused: tryRequestRefused(telemetry, processingRefusal),
           newTransients,
           markers: telemetry.outputMarkers,
         };
@@ -2571,7 +2573,7 @@ export class Orchestrator {
         if (!continuity.moveUnaccepted)
           this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
         if (verdict.kind === "terminal") {
-          if (continuity.moveUnaccepted) harnessErrored = true;
+          if (continuity.moveStopped) harnessErrored = true;
           tryTerminalError = verdict.error;
           errors.push(safeErrorMessage(tryTerminalError));
           break;
@@ -2831,7 +2833,7 @@ export class Orchestrator {
       runDir: paths.root,
       attemptDir: join(paths.attemptsDir, attemptId),
       cwd,
-      workspace: continuityWorkspace(lane.envelope, cwd),
+      ...continuityWorkspace(lane.envelope, cwd),
       workOrder: lane.workOrder,
       firstPrompt: lane.firstPrompt,
       later: lane.later,
@@ -6671,6 +6673,7 @@ export class Orchestrator {
               const shown = !stopped && ev.payload?.["buffered"] !== true;
               if (shown) safeInvoke(input.onHarnessEvent, ev);
               observeAuthSwitch(log, adapter.id, attemptId, ev);
+              continuity.observeCustody(ev);
               log.emit(
                 "harness.event",
                 harnessEventPayload(adapter.id, attemptId, ev, stopped),
@@ -6678,7 +6681,6 @@ export class Orchestrator {
               );
               appendHarnessEvent(attemptEventsPath, ev);
               observeAttemptTelemetry(telemetry, ev, input.signal?.aborted);
-              continuity.observeCustody(ev);
               if (input.signal?.aborted) continue;
               const mismatch = continuity.observe(ev, runSpec, telemetry.outputMarkers);
               if (mismatch) {
@@ -6721,11 +6723,9 @@ export class Orchestrator {
             }
           } catch (err) {
             harnessError = safeErrorMessage(err);
-            if (isDispatchRefusal(err)) {
-              processingRefusal = err; // an account-scoped one may still move on below
-              if (!familyAccount.recordAccountRefusal(telemetry, err)) break;
-              // #31: classify any other throw (watchdog timeout vs process crash) as typed.
-            } else if (!recordAdapterThrow(telemetry, err) && !continuity.hasPendingMove()) break;
+            const failure = recordTryThrow(telemetry, err, continuity.hasPendingMove());
+            processingRefusal = failure.refusal;
+            if (!failure.settle) break;
           }
 
           const newTransients = telemetry.transientFailures.slice(transientStart);
@@ -6740,7 +6740,7 @@ export class Orchestrator {
             originalError: harnessError,
             budgetStopped: streamBudgetDenied,
             aborted: input.signal?.aborted === true,
-            requestRefused: Boolean(telemetry.requestRefusal),
+            requestRefused: tryRequestRefused(telemetry, processingRefusal),
             newTransients,
             sawTypedLimit,
             sawRetryable,
@@ -6875,7 +6875,6 @@ export class Orchestrator {
           ...(processingRefusal instanceof AskReadinessRefusal
             ? { askRefusalReason: processingRefusal.fallbackReason }
             : {}),
-          ...(continuity.moveStopped ? { moveStopped: true } : {}),
           ...(roFinish.error !== null
             ? { finishFailed: true }
             : telemetry.requestRefusal

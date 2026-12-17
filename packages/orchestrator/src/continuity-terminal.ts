@@ -6,7 +6,7 @@
  * `final/resumable.yaml` and the payload fragment every terminal event carries,
  * so no lane re-derives the block.
  */
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import { EffortPreferenceRejectedError } from "@claudexor/core";
 import { readRunEvents } from "@claudexor/event-log";
@@ -46,6 +46,7 @@ export interface ContinuityTerminalFacts {
   poolAttempts?: PoolAttemptFailure[];
   /** Some try of the attempt started with an accepted handshake. */
   started?: boolean;
+  moveStopped?: true;
   resumable?: RunResumable;
   /** Internal snapshot used only if gates/review/arbitration later leave work unfinished. */
   resumableOnFailure?: RunResumable;
@@ -53,12 +54,12 @@ export interface ContinuityTerminalFacts {
 
 /** Execution roots without an isolated envelope survive this run (Agent and Ask). */
 export function continuityWorkspace(
-  envelope: { worktree_path: string; repo_root: string } | null,
+  envelope: { worktree_path: string; repo_root: string; home_dir: string } | null,
   cwd: string,
-): RunResumable["workspace"] {
+): { workspace: RunResumable["workspace"]; disposableRoot?: string } {
   return !envelope || envelope.worktree_path === envelope.repo_root
-    ? { kind: "in_place", root: cwd }
-    : { kind: "none", root: null };
+    ? { workspace: { kind: "in_place", root: cwd } }
+    : { workspace: { kind: "none", root: null }, disposableRoot: dirname(envelope.home_dir) };
 }
 
 /**

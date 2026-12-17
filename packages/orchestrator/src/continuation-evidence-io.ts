@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { retainedOutput } from "@claudexor/event-log";
+import { moveReversalEvidencePath } from "@claudexor/core";
 import { commandOutcomeRefinement, type ResumableCause, type RunEvent } from "@claudexor/schema";
 import { wholeCharPrefix } from "@claudexor/util";
 import {
@@ -163,18 +164,27 @@ export function toolCallIndex(events: readonly Row[]): EvidenceToolCall[] {
   return entries.map((entry) => entry.call);
 }
 
-function unacceptedMoveSessions(rows: readonly Row[]): Map<string, string> {
+function unacceptedMoveSessions(runDir: string, rows: readonly Row[]): Map<string, string> {
   const sessions = new Map<string, string>();
+  const hasIntent = existsSync(moveReversalEvidencePath(runDir));
+  const checked = new Set<string>();
   for (const row of rows) {
     const payload = asRow(row["payload"]);
+    const session = payload?.["session_id"];
+    const attempt = payload?.["attempt_id"];
+    if (typeof session !== "string" || typeof attempt !== "string" || sessions.has(session))
+      continue;
     if (
       row["type"] === "run.continuity" &&
       payload?.["harness_id"] === "claude" &&
-      (payload["move_outcome"] === "reversed" || payload["move_outcome"] === "kept") &&
-      typeof payload["session_id"] === "string" &&
-      typeof payload["attempt_id"] === "string"
+      (payload["move_outcome"] === "reversed" || payload["move_outcome"] === "kept")
     )
-      sessions.set(payload["session_id"], payload["attempt_id"]);
+      sessions.set(session, attempt);
+    if (hasIntent && row["type"] === "harness.event" && !checked.has(session)) {
+      checked.add(session);
+      if (existsSync(moveReversalEvidencePath(runDir, attempt, session)))
+        sessions.set(session, attempt);
+    }
   }
   return sessions;
 }
@@ -183,7 +193,7 @@ function unacceptedMoveSessions(rows: readonly Row[]): Map<string, string> {
 export function unacceptedMoveWork(runDir: string, applicable?: ReadonlySet<string>): string {
   const eventsLog = join(runDir, "events.jsonl");
   const rows = readRows(eventsLog);
-  const sessions = unacceptedMoveSessions(rows);
+  const sessions = unacceptedMoveSessions(runDir, rows);
   const tools = toolCallIndex(
     rows.flatMap((row) => {
       const event = asRow(row["payload"]);
@@ -211,9 +221,27 @@ export function steeringFromRunLog(
   runDir: string,
   applicable?: ReadonlySet<string>,
 ): EvidenceSteering[] {
-  const byId = new Map<string, EvidenceSteering & { refused: boolean }>();
   const rows = readRows(join(runDir, "events.jsonl"));
-  const discarded = unacceptedMoveSessions(rows);
+  return steeringOf(rows, unacceptedMoveSessions(runDir, rows), applicable);
+}
+
+/** A reversal can leave input outside a thread checkpoint that already covers
+ * the ordinary prompt. Consult only runs with evidence of a reversal. */
+export function threadReversalCorrections(runDir: string): EvidenceSteering[] {
+  if (!existsSync(moveReversalEvidencePath(runDir))) return [];
+  const rows = readRows(join(runDir, "events.jsonl"));
+  const discarded = unacceptedMoveSessions(runDir, rows);
+  return discarded.size
+    ? steeringOf(rows, discarded).filter(({ delivery }) => delivery === "uncertain")
+    : [];
+}
+
+function steeringOf(
+  rows: Row[],
+  discarded: ReadonlyMap<string, string>,
+  applicable?: ReadonlySet<string>,
+): EvidenceSteering[] {
+  const byId = new Map<string, EvidenceSteering & { refused: boolean }>();
   const affected = new Set(discarded.values());
   const received = new Set<string>();
   if (affected.size)

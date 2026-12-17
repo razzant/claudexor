@@ -20,6 +20,7 @@ import {
   rmSync,
   writeFileSync,
   readFileSync,
+  symlinkSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONTINUITY_PROFILE_KIND_ENV, CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
@@ -27,6 +28,9 @@ import { claudeContinuity, claudeProjectDirName } from "./continuity.js";
 
 const fault = vi.hoisted(() => ({
   beforeLink: undefined as ((from: string, to: string) => void) | undefined,
+  afterLink: undefined as ((from: string, to: string) => void) | undefined,
+  beforeRename: undefined as ((from: string, to: string) => void) | undefined,
+  beforeUnlink: undefined as ((path: string) => void) | undefined,
 }));
 vi.mock("node:fs", async (load) => {
   const fs = await load<typeof import("node:fs")>();
@@ -35,6 +39,15 @@ vi.mock("node:fs", async (load) => {
     linkSync(from: string, to: string) {
       fault.beforeLink?.(from, to);
       fs.linkSync(from, to);
+      fault.afterLink?.(from, to);
+    },
+    renameSync(from: string, to: string) {
+      fault.beforeRename?.(from, to);
+      fs.renameSync(from, to);
+    },
+    unlinkSync(path: string) {
+      fault.beforeUnlink?.(path);
+      fs.unlinkSync(path);
     },
   };
 });
@@ -136,6 +149,137 @@ describe("Claude move custody", () => {
     if (!moved.ok || !moved.custody) throw new Error(`missing custody: ${JSON.stringify(moved)}`);
     return { ...moved.custody, source, envA, envB, sid };
   }
+
+  it("does not lose a source replacement at the set-aside syscall", async () => {
+    const { a, b, envA, envB } = pair("set-aside-race");
+    const sid = "set-aside-race";
+    const source = seed(a, "/w", sid);
+    const replacement = `${source}.replacement`;
+    const target = join(b, "projects", claudeProjectDirName("/target"), `${sid}.jsonl`);
+    const original = readFileSync(source);
+    writeFileSync(replacement, "new writer's bytes\n");
+    const interleave = (from: string, to: string) => {
+      if (from === source && to.startsWith(`${source}.claudexor-moved-`))
+        renameSync(replacement, source);
+    };
+    fault.afterLink = fault.beforeRename = interleave;
+    try {
+      const result = await claudeContinuity.move(
+        { file: source, sidecars: [], nativeSessionId: sid },
+        envA,
+        envB,
+        "/target",
+      );
+      expect(result).toMatchObject({ ok: false });
+      expect(readFileSync(source, "utf8")).toBe("new writer's bytes\n");
+      expect(existsSync(target)).toBe(false);
+      expect(readFileSync(`${target}.claudexor-moved-${readMove(sid)!.nonce}.stage`)).toEqual(
+        original,
+      );
+    } finally {
+      fault.afterLink = fault.beforeRename = undefined;
+    }
+  });
+
+  it("retains B's bytes when A changes during reversal's sidecar cleanup", async () => {
+    const f = await setup("late-source-damage");
+    const original = readFileSync(f.target.file);
+    const nonce = readMove(f.sid)!.nonce;
+    fault.beforeUnlink = (path) => {
+      if (path.includes(".unaccepted") && path.endsWith("big.txt"))
+        writeFileSync(f.recoveryPaths.sourceBackup, "damaged\n");
+    };
+    try {
+      expect(await f.reverse()).toMatchObject({ restored: false, targetUsable: false });
+      expect(readFileSync(`${f.target.file}.claudexor-moved-${nonce}.unaccepted`)).toEqual(
+        original,
+      );
+    } finally {
+      fault.beforeUnlink = undefined;
+    }
+  });
+
+  it("does not trust an old exit-only custody record after restart", async () => {
+    const f = await setup("legacy-exit");
+    f.beforeLaunch?.({});
+    const record = readMove(f.sid)!;
+    const { updateMove } = await import("./session-move-record.js");
+    updateMove(record, { state: "launched", ...{ terminated: true } });
+    parkMove(record);
+    expect(await reconcileClaudeMove(f.sid, null)).toContain("unresolved");
+    expect(existsSync(f.recoveryPaths.sourceBackup)).toBe(true);
+    expect(existsSync(f.target.file)).toBe(true);
+  });
+
+  it("recovers across device renumbering at the same canonical path, inode and bytes", async () => {
+    const f = await setup("renumbered-device");
+    const record = readMove(f.sid)!;
+    const { updateMove } = await import("./session-move-record.js");
+    const renumber = <T extends { dev: number }>(entry: T): T => ({ ...entry, dev: entry.dev + 1 });
+    updateMove(record, {
+      stores: { source: renumber(record.stores.source), target: renumber(record.stores.target) },
+      original: renumber(record.original),
+      staged: renumber(record.staged!),
+    });
+    parkMove(record);
+    expect(await reconcileClaudeMove(f.sid)).toBeNull();
+    expect(existsSync(f.source)).toBe(true);
+    expect(existsSync(f.target.file)).toBe(false);
+  });
+
+  it("accepts aliases of the profile roots, while using physical paths for the move", async () => {
+    const { a, b } = pair("root-aliases");
+    const alias = `${a}-alias`;
+    roots.push(alias);
+    symlinkSync(a, alias, process.platform === "win32" ? "junction" : "dir");
+    const sid = "root-aliases";
+    const file = seed(a, "/w", sid);
+    const aliasedFile = file.replace(a, alias);
+    const moved = await claudeContinuity.move(
+      { file: aliasedFile, nativeSessionId: sid, sidecars: [] },
+      { [CONTINUITY_PROFILE_LOCATOR_ENV]: alias },
+      { [CONTINUITY_PROFILE_LOCATOR_ENV]: b },
+      "/target",
+    );
+    expect(moved).toMatchObject({ ok: true });
+    if (!moved.ok || !moved.custody) throw new Error("move missing");
+    expect(readMove(sid)?.source).toBe(file);
+    expect(await moved.custody.reverse()).toMatchObject({ restored: true });
+    expect(existsSync(aliasedFile)).toBe(true);
+  });
+
+  it("commits reversal intent before attempting to remove or restore a transcript", async () => {
+    const f = await setup("write-ahead-reversal");
+    fault.beforeUnlink = (path) => {
+      if (path === f.target.file) throw new Error("fixture interruption before source restoration");
+    };
+    try {
+      expect(await f.reverse()).toMatchObject({ restored: false });
+      expect(readMove(f.sid)).toMatchObject({ outcome: "reversed" });
+      expect(existsSync(f.source)).toBe(false);
+    } finally {
+      fault.beforeUnlink = undefined;
+    }
+    expect(await reconcileClaudeMove(f.sid)).toBeNull();
+    expect(existsSync(f.source)).toBe(true);
+  });
+
+  it("refuses to move an empty history before putting either store in custody", async () => {
+    const { a, envA, envB } = pair("empty-history");
+    const sid = "empty-history";
+    const source = seed(a, "/w", sid);
+    writeFileSync(source, "");
+    expect(
+      await claudeContinuity.move(
+        { file: source, sidecars: [], nativeSessionId: sid },
+        envA,
+        envB,
+        "/target",
+      ),
+    ).toMatchObject({ ok: false });
+    expect(existsSync(source)).toBe(true);
+    expect(readMove(sid)).toBeNull();
+  });
 
   it("checks exact prefix AND growth; unique source transcript and different sidecars survive retirement", async () => {
     const f = await setup("unique");
@@ -282,7 +426,10 @@ describe("Claude move custody", () => {
         return null;
       },
     });
-    if (["launched live", "launched unknown", "accepted"].includes(phase)) {
+    if (
+      ["launched live", "launched unknown", "accepted"].includes(phase) ||
+      (phase === "launched empty" && process.platform !== "linux")
+    ) {
       expect(note).toMatch(/unresolved|awaiting thread publication/);
       expect(readMove(f.sid)).not.toBeNull();
       expect(existsSync(f.recoveryPaths.sourceBackup)).toBe(true);
@@ -451,5 +598,13 @@ describe("Claude move custody", () => {
     ).toBeNull();
     expect(acceptedClaudeSubscription(sid, b)).toEqual({ id: "b", binding: "b-binding" });
     expect(acceptedClaudeSubscription(sid, a)).toBeNull();
+    const verified = readFileSync(c.target.file, "utf8");
+    appendFileSync(c.target.file, "later legitimate turn\n");
+    expect(acceptedClaudeSubscription(sid, b)).toEqual({ id: "b", binding: "b-binding" });
+    writeFileSync(
+      c.target.file,
+      verified.replace("matched tool progress", "unrelated contents   "),
+    );
+    expect(acceptedClaudeSubscription(sid, b)).toBeNull();
   });
 });

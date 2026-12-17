@@ -10,20 +10,14 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
-  RunContinuityReceipt as RunContinuityReceiptSchema,
-  isModelFamilySelector,
-  parseModelContextSelector,
-  type ContinuityIdentityCheck,
-  type HarnessEvent,
   type HarnessRunSpec,
   type ResumableCause,
   type RunContinuityReceipt,
   type RunResumable,
   type SessionCapsule,
 } from "@claudexor/schema";
-import { redactSecrets } from "@claudexor/util";
 import { decideCarrier, prepareCarrier, type CarrierFacts } from "./carrier-planner.js";
-import { PendingMove, prepareMovedSpec } from "./moved-session.js";
+import { claudeMovePreference, PendingMove, prepareMovedSpec } from "./moved-session.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { readlessWorkOrder } from "./continuation-evidence.js";
 import {
@@ -37,7 +31,6 @@ import { continuationNotice, packetContinuationPrompt } from "./continuity-notic
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
 import { rotateSpecOnTypedLimit, type EmitFn } from "./credential-profile-rotation.js";
-import { composedSendMismatch } from "./selector-sent-model.js";
 import {
   inRunRotationArgs,
   reactiveRotationEvidence,
@@ -71,6 +64,7 @@ export interface ContinuedTry {
   pendingMove?: PendingMove;
   /** Why a native move was abandoned (the ladder went on to its next rung). */
   moveNote?: string;
+  moveCode?: "native_session_store_ephemeral";
 }
 
 /** Retire a moved session's source only after the target accepted the session
@@ -170,7 +164,7 @@ export async function composeContinuedTry(
     ),
     targetProfile: profileRef(deps, base, to),
     effectiveModel,
-    preference: "auto",
+    preference: claudeMovePreference(deps, ctx.capsule, to, "auto"),
     adapter: deps.adapter,
     nativeRejected: ctx.nativeRejected,
   };
@@ -187,6 +181,7 @@ export async function composeContinuedTry(
       predecessors: deps.seed?.evidenceSources,
     },
     targetCwd: base.cwd,
+    disposableRoot: deps.disposableRoot,
     runId: deps.runId,
     retainedOutput: ctx.retainedOutput,
     // The whole projection the packet's bounded section cuts, beside its index.
@@ -216,6 +211,7 @@ export async function composeContinuedTry(
           prepared.moveNote,
           {
             native_session_move: "refused",
+            ...(prepared.moveCode ? { code: prepared.moveCode } : {}),
           },
           deps.attemptId,
         );
@@ -252,7 +248,9 @@ export async function composeContinuedTry(
       memory: prepared.carrier === "packet" ? "partial" : ctx.sessionMemory,
       inputDelivery: ctx.uncertainInput === null ? "confirmed" : "uncertain",
       ...(move ? { pendingMove: move } : {}),
-      ...("moveNote" in prepared && prepared.moveNote ? { moveNote: prepared.moveNote } : {}),
+      ...("moveNote" in prepared
+        ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
+        : {}),
     };
     if (prepared.carrier === "packet") {
       const dir = join(deps.attemptDir, "continuation");
@@ -322,109 +320,6 @@ export function uncertainInputFor(
       : `${quote}\n[cut: ${shown} of ${input.text.length} characters; the complete text is in ${completeInputPath(input, currentRunDir)}]`;
   });
   return parts.length ? parts.join("\n\n") : null;
-}
-
-/**
- * The model a continued try's observation is compared with. A `family/<key>`
- * selector is engine vocabulary the vendor never received: it is compared
- * through the listed member this try's own preparation submitted, and without
- * that receipt the comparison stays unknown (null), never a false mismatch. A
- * `context/` selector is compared through its exact expansion once this try
- * submitted it. Anything else is compared as requested, exactly as before.
- */
-export function continuityComparedModel(
-  requested: string | null,
-  submittedNative: string | null,
-): string | null {
-  const expansion = parseModelContextSelector(requested)?.nativeId;
-  if (expansion && submittedNative === expansion) return expansion;
-  return isModelFamilySelector(requested) ? submittedNative : requested;
-}
-
-/** One try's model evidence: its request, the native id its own preparation
- * submitted and the first observed model, as that try's events carry them. */
-export class TryModels {
-  private requested: string | null = null;
-  private submitted: string | null = null;
-  observed: string | null = null;
-  /** The listed id the per-spawn gate proved for `observed`, from the SAME
-   * event (its account catalog's exact label match); null = no proof. */
-  observedCatalogId: string | null = null;
-  begin(requested: string | null): void {
-    this.requested = requested;
-    this.submitted = null;
-    this.observed = null;
-    this.observedCatalogId = null;
-  }
-  observe(ev: HarnessEvent): void {
-    if (this.observed === null && ev.observed_model) {
-      this.observed = ev.observed_model;
-      const match = ev.observed_model_catalog_match;
-      this.observedCatalogId = match?.label === ev.observed_model ? match.id : null;
-    }
-    this.submitted ??= ev.processing?.submittedNative || null;
-  }
-  /** What the observation is compared with (`continuityComparedModel`). */
-  get compared(): string | null {
-    return continuityComparedModel(this.requested, this.submitted);
-  }
-  /** A `context/` pair's own verdict, which no label decides
-   * (`composedSendMismatch`); undefined for any other request. */
-  get composed(): boolean | null | undefined {
-    return composedSendMismatch(
-      this.requested,
-      this.submitted,
-      this.observed,
-      this.observedCatalogId,
-    );
-  }
-}
-
-/** The receipt of a continued try (per-try model attestation, never borrowed). */
-export function continuityReceipt(input: {
-  deps: InRunContinuityDeps;
-  continued: ContinuedTry;
-  tryIndex: number;
-  requestedModel: string | null;
-  observedModel: string | null;
-  /** The catalog-proven id of `observedModel` (same event), compared instead of the label. */
-  observedCatalogId?: string | null;
-  /** A composed `context/` send's own verdict (`TryModels.composed`), used as is. */
-  composed?: boolean | null;
-  nativeRejected: boolean;
-  identity: ContinuityIdentityCheck;
-  reingestedTokens: number | null;
-}): RunContinuityReceipt {
-  const { deps, continued, requestedModel: requested, observedModel: observed } = input;
-  return RunContinuityReceiptSchema.parse({
-    tryIndex: input.tryIndex,
-    attemptId: deps.attemptId,
-    carrier: continued.carrier,
-    cause: continued.cause,
-    from: {
-      runId: continued.from?.runId ?? deps.runId,
-      attemptId: continued.from?.attemptId ?? deps.attemptId,
-      profileId: continued.fromProfileId,
-    },
-    to: { profileId: continued.toProfileId },
-    workspace: continued.workspace ?? "same_root",
-    memory: continued.memory === "full" && input.nativeRejected ? "unknown" : continued.memory,
-    instructions: "as_sent",
-    reingestedTokens: input.reingestedTokens,
-    observedModel: observed,
-    modelMismatch:
-      input.composed !== undefined
-        ? input.composed
-        : requested !== null && observed !== null
-          ? requested !== (input.observedCatalogId ?? observed)
-          : null,
-    identityCheck: continued.carrier === "packet" ? "not_applicable" : input.identity,
-    inputDelivery:
-      continued.pendingMove && continued.pendingMove.outcome !== "accepted"
-        ? "uncertain"
-        : continued.inputDelivery,
-    ...(continued.sourceRetirement ? { sourceRetirement: continued.sourceRetirement } : {}),
-  });
 }
 
 /** The terminal `resumable` block of an attempt whose work is unfinished. */
@@ -509,6 +404,7 @@ export async function rotateAttemptProfile(input: {
   limit: LimitEvidenceState | null;
   poolEvidence: PoolAttemptEvidence;
   forceEligible: boolean;
+  onClaudeRotation?: (payload: Record<string, unknown>) => void;
 }): Promise<Awaited<ReturnType<typeof rotateSpecOnTypedLimit>>> {
   const { deps, facts, triedProfiles, limit, poolEvidence, forceEligible } = input;
   if (!deps.rotationEnabled) return null;
@@ -533,64 +429,16 @@ export async function rotateAttemptProfile(input: {
     lastLimit: limit ?? (facts.sawTypedLimit ? facts.lastLimit : null),
     // An in-run exhaustion names each account's own failed tries (settled first).
     emit: ((type, payload) =>
-      deps.emit(
-        type,
-        type === "route.profile.rotation_exhausted"
-          ? withRotationAttempts(payload, poolEvidence.snapshot())
-          : payload,
-      )) as EmitFn,
+      type === "route.profile.rotated" && deps.adapter.id === "claude" && input.onClaudeRotation
+        ? input.onClaudeRotation(payload)
+        : deps.emit(
+            type,
+            type === "route.profile.rotation_exhausted"
+              ? withRotationAttempts(payload, poolEvidence.snapshot())
+              : payload,
+          )) as EmitFn,
     newSessionId: deps.newSessionId,
     defaultRouteWasVendorNative: deps.defaultRouteWasVendorNative,
     pinned: deps.pinned,
-  });
-}
-
-/** Keep the strict nested receipt wire-compatible; engine move disclosures
- * ride the existing open event payload, as do other run diagnostics. */
-export function emitContinuedReceipt(
-  deps: InRunContinuityDeps,
-  continued: ContinuedTry,
-  nativeTry: Pick<import("./inrun-native-try.js").NativeTry, "identity" | "inputTokens" | "models">,
-  attempt: { tryIndex: number; sessionId: string; nativeRejected: boolean },
-): void {
-  const move = continued.pendingMove;
-  const note = move?.note ?? continued.moveNote;
-  deps.emit("run.continuity", {
-    harness_id: deps.adapter.id,
-    attempt_id: deps.attemptId,
-    // The settled try's own process session joins this receipt to its start.
-    session_id: attempt.sessionId,
-    ...(move
-      ? {
-          move_outcome: move.outcome,
-          ...(move.note || move.outcome !== "accepted"
-            ? {
-                move_paths: {
-                  sourceBackup: redactSecrets(move.paths.sourceBackup),
-                  target: redactSecrets(move.paths.target),
-                },
-              }
-            : {}),
-          ...(move.consentPassed ? { account_switch_consent: "passed" } : {}),
-        }
-      : {}),
-    ...(note
-      ? {
-          move_note: redactSecrets(note),
-          ...(!move ? { move_outcome: "refused" } : {}),
-        }
-      : {}),
-    receipt: continuityReceipt({
-      deps: deps,
-      continued,
-      tryIndex: attempt.tryIndex,
-      requestedModel: nativeTry.models.compared,
-      observedModel: nativeTry.models.observed,
-      observedCatalogId: nativeTry.models.observedCatalogId,
-      composed: nativeTry.models.composed,
-      nativeRejected: attempt.nativeRejected,
-      identity: nativeTry.identity,
-      reingestedTokens: nativeTry.inputTokens,
-    }),
   });
 }

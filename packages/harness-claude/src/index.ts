@@ -556,6 +556,7 @@ async function* runClaude(
     context,
     useSubscription,
     runtime.probeAccountSwitch,
+    promptUuid,
     abortSignal,
   );
   // Scrub all provider secrets, then re-add only this route's credential.

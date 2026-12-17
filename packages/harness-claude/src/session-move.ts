@@ -1,21 +1,5 @@
 /** Claude's transcript is the resumable name; sidecars are never a second holder. */
-import { createHash } from "node:crypto";
-import {
-  closeSync,
-  constants,
-  copyFileSync,
-  fstatSync,
-  linkSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readSync,
-  readdirSync,
-  renameSync,
-  rmdirSync,
-  unlinkSync,
-  type Stats,
-} from "node:fs";
+import { linkSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   isRunScopeMarkerName,
@@ -34,127 +18,33 @@ import {
   parkMove,
   recoverMove,
   moveWriterGone,
+  recordReversalIntent,
   verifyMoveStores,
   type MoveRecord,
   type FileProof,
 } from "./session-move-record.js";
 import { claudexorOwnedRoot } from "@claudexor/util";
-import { sameStore, sessionPathInStore, storeIdentity } from "./session-store-path.js";
+import {
+  sameStore,
+  sessionEntry as entry,
+  sessionPathInStore,
+  storeIdentity,
+} from "./session-store-path.js";
+import {
+  sameFile,
+  fingerprint,
+  copyVerified,
+  sidecarProof,
+  retireSidecars,
+  detail,
+  proof,
+  identical,
+  verifiedOwnedFile,
+  ownsPath,
+  type Fingerprint,
+} from "./session-move-file.js";
 
-function entry(path: string): Stats | null {
-  try {
-    return lstatSync(path);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw e;
-  }
-}
-
-function sameFile(a: Stats, b: Stats | null): boolean {
-  return b?.isFile() === true && a.dev === b.dev && a.ino === b.ino;
-}
-
-/** Bounded memory even when a conversation has a large transcript or result file. */
-function fingerprint(path: string, length?: number) {
-  const file = entry(path);
-  if (!file?.isFile() || (length !== undefined && file.size < length)) {
-    throw new Error(`No readable file of the expected size at ${path}`);
-  }
-  const fd = openSync(path, "r");
-  try {
-    const hash = createHash("sha256");
-    const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, length ?? file.size));
-    let remaining = length ?? file.size;
-    while (remaining > 0) {
-      const count = readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
-      if (!count) throw new Error(`File changed while reading ${path}`);
-      hash.update(buffer.subarray(0, count));
-      remaining -= count;
-    }
-    const after = fstatSync(fd);
-    if (
-      !sameFile(file, after) ||
-      !sameFile(file, entry(path)) ||
-      after.size !== file.size ||
-      after.ctimeMs !== file.ctimeMs ||
-      after.mtimeMs !== file.mtimeMs
-    )
-      throw new Error(`File changed while reading ${path}`);
-    return { file, hash: hash.digest("hex") };
-  } finally {
-    closeSync(fd);
-  }
-}
-
-type Fingerprint = ReturnType<typeof fingerprint>;
-function sameBytes(a: Fingerprint, b: Fingerprint): boolean {
-  return a.file.size === b.file.size && a.hash === b.hash;
-}
-
-function copyVerified(source: string, target: string): Fingerprint {
-  const original = fingerprint(source);
-  copyFileSync(source, target, constants.COPYFILE_EXCL);
-  const staged = fingerprint(target);
-  if (!sameBytes(original, staged)) throw new Error(`Copy verification failed for ${target}`);
-  return staged;
-}
-
-/** Relative names, physical identities and bytes of only the files we staged.
- * Identical content alone cannot distinguish a new B file from our original. */
-function sidecarProof(target: string, source?: string): string {
-  const hash = createHash("sha256");
-  const visit = (rel: string) => {
-    const to = join(target, rel);
-    const from = source ? join(source, rel) : to;
-    if (source) mkdirSync(to, { mode: 0o700 });
-    const dir = entry(to);
-    if (!dir?.isDirectory()) throw new Error(`Not a real sidecar directory: ${to}`);
-    hash.update(JSON.stringify(["dir", rel, dir.dev, dir.ino, dir.birthtimeMs]));
-    const entries = readdirSync(from, { withFileTypes: true });
-    for (const e of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-      const child = join(rel, e.name);
-      if (e.isDirectory()) visit(child);
-      else if (e.isFile()) {
-        const file = source
-          ? copyVerified(join(source, child), join(target, child))
-          : fingerprint(join(target, child));
-        hash.update(JSON.stringify(["file", child, proof(file), file.file.birthtimeMs]));
-      } else throw new Error(`Unsupported session sidecar entry: ${join(from, e.name)}`);
-    }
-  };
-  visit("");
-  return hash.digest("hex");
-}
-
-function retireSidecars(backup: string, target: string, kept: string[]): void {
-  for (const e of readdirSync(backup, { withFileTypes: true })) {
-    const from = join(backup, e.name);
-    const to = join(target, e.name);
-    try {
-      if (e.isDirectory() && entry(to)?.isDirectory()) retireSidecars(from, to, kept);
-      else if (e.isFile() && sameBytes(fingerprint(from), fingerprint(to))) unlinkSync(from);
-      else kept.push(`kept source sidecar ${from}`);
-    } catch (e) {
-      kept.push(`kept source sidecar ${from}: ${detail(e)}`);
-    }
-  }
-  if (readdirSync(backup).length === 0) rmdirSync(backup);
-}
-
-function detail(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-const proof = (f: Fingerprint): FileProof => ({
-  dev: f.file.dev,
-  ino: f.file.ino,
-  size: f.file.size,
-  hash: f.hash,
-});
-const isOurFile = (file: Stats | null, expected?: FileProof): boolean =>
-  !!expected && file?.isFile() === true && file.dev === expected.dev && file.ino === expected.ino;
-const identical = (expected: FileProof, f: Fingerprint) =>
-  expected.size === f.file.size && expected.hash === f.hash;
+const SHARED_RETURN = "Shared store: holder returned; bytes not independently verified.";
 
 function paths(record: MoveRecord) {
   const suffix = `.claudexor-moved-${record.nonce}`;
@@ -183,6 +73,27 @@ function targetContinued(record: MoveRecord): boolean {
   }
 }
 
+/** Bind the full accepted bytes, not just the staged prefix. Both reads must
+ * describe the same file version even if Claude is still writing. */
+function verifiedTarget(record: MoveRecord): FileProof {
+  const staged = record.staged;
+  if (!staged?.size) throw new Error(`Missing staged prefix for ${record.target}`);
+  verifyMoveStores(record);
+  const prefix = record.acceptedPrefix ?? staged;
+  const head = fingerprint(record.target, prefix.size);
+  const full = fingerprint(record.target);
+  if (
+    head.hash !== prefix.hash ||
+    full.file.size <= staged.size ||
+    !sameFile(head.file, full.file) ||
+    head.file.size !== full.file.size ||
+    head.file.ctimeMs !== full.file.ctimeMs ||
+    head.file.mtimeMs !== full.file.mtimeMs
+  )
+    throw new Error(`Cannot re-verify accepted history at ${record.target}`);
+  return proof(full);
+}
+
 function moveAside(from: string, to: string): void {
   if (entry(to)) throw new Error(`Move destination is occupied: ${to}`);
   renameSync(from, to);
@@ -192,26 +103,26 @@ function moveAside(from: string, to: string): void {
  * was restored. B's changed bytes and all unexpected sidecars are quarantined. */
 function reverse(record: MoveRecord): string | null {
   verifyMoveStores(record);
+  recordReversalIntent(record);
   if (record.kind === "same_store") {
     const detail = identical(record.original, fingerprint(record.source))
-      ? null
-      : `Same-store transcript changed without accepted progress; retained ${record.source}`;
+      ? SHARED_RETURN
+      : `${SHARED_RETURN} Transcript changed without accepted progress; kept ${record.source}`;
     settleMoveRecord(record, "reversed", detail);
     return detail;
   }
   const p = paths(record);
   const notes: string[] = [];
   const source = entry(record.source);
-  const backed = isOurFile(entry(p.backup), record.original);
-  if (source && !isOurFile(source, record.original))
-    throw new Error(`Source name is occupied: ${record.source}`);
-  if (!backed && !isOurFile(source, record.original))
-    throw new Error(`Source backup cannot be verified: ${p.backup}`);
+  const backed = ownsPath(p.backup, record.original);
+  const ownsSource = ownsPath(record.source, record.original, source);
+  if (source && !ownsSource) throw new Error(`Source name is occupied: ${record.source}`);
+  if (!backed && !ownsSource) throw new Error(`Source backup cannot be verified: ${p.backup}`);
   const originalPath = backed ? p.backup : record.source;
   if (!identical(record.original, fingerprint(originalPath)))
     throw new Error(`Source transcript bytes changed; retained all copies: ${originalPath}`);
   const target = entry(record.target);
-  const ourTarget = isOurFile(target, record.staged);
+  const ourTarget = ownsPath(record.target, record.staged, target);
   if (target && !ourTarget) notes.push(`Kept foreign target at ${record.target}`);
   const ourSidecars = () => {
     try {
@@ -228,7 +139,7 @@ function reverse(record: MoveRecord): string | null {
   if (ourTarget) {
     const alreadyParked = entry(p.quarantine);
     if (!alreadyParked) linkSync(record.target, p.quarantine);
-    else if (!isOurFile(alreadyParked, record.staged))
+    else if (!ownsPath(p.quarantine, record.staged, alreadyParked))
       throw new Error(`Occupied quarantine: ${p.quarantine}`);
     unlinkSync(record.target);
   }
@@ -247,24 +158,44 @@ function reverse(record: MoveRecord): string | null {
   }
   if (backed) {
     if (!entry(record.source)) linkSync(p.backup, record.source);
-    if (!isOurFile(entry(record.source), record.original))
+    if (!ownsPath(record.source, record.original))
       throw new Error(`Could not verify restored ${record.source}`);
     unlinkSync(p.backup);
   }
   for (const file of [p.quarantine, p.stage]) {
     if (!entry(file)) continue;
+    let checked: Fingerprint;
     try {
-      const expected = record.staged;
+      checked = fingerprint(file);
+    } catch (error) {
+      notes.push(`Retained target evidence at ${file}: ${detail(error)}`);
+      continue;
+    }
+    const expected = record.staged;
+    const discardable = expected
+      ? verifiedOwnedFile(checked, expected)
+      : record.state === "prepared" &&
+        file === p.stage &&
+        !target &&
+        identical(record.original, checked);
+    if (!discardable) {
+      notes.push(`Retained target evidence at ${file}`);
+      continue;
+    }
+    // A can change during sidecar cleanup or while re-publishing its name.
+    const restored = fingerprint(record.source);
+    if (!verifiedOwnedFile(restored, record.original))
+      throw new Error(`Restored source bytes changed; retained ${file}`);
+    try {
+      const now = entry(file);
       if (
-        (expected && isOurFile(entry(file), expected) && identical(expected, fingerprint(file))) ||
-        (!expected &&
-          record.state === "prepared" &&
-          file === p.stage &&
-          !target &&
-          identical(record.original, fingerprint(file)))
+        now &&
+        sameFile(checked.file, now) &&
+        now.ctimeMs === checked.file.ctimeMs &&
+        now.size === checked.file.size
       )
         unlinkSync(file);
-      else notes.push(`Retained target evidence at ${file}`);
+      else notes.push(`Retained target evidence at ${file}: file changed`);
     } catch (error) {
       notes.push(`Retained target evidence at ${file}: ${detail(error)}`);
     }
@@ -279,7 +210,7 @@ function reverse(record: MoveRecord): string | null {
 
 function retire(record: MoveRecord): string | null {
   const p = paths(record);
-  if (!targetContinued(record)) throw new Error(`Cannot re-verify target prefix: ${record.target}`);
+  updateMove(record, { acceptedPrefix: verifiedTarget(record) });
   if (record.kind === "same_store") {
     settleMoveRecord(record, "accepted", null);
     return null;
@@ -290,7 +221,7 @@ function retire(record: MoveRecord): string | null {
       const current = fingerprint(p.backup);
       if (
         record.staged &&
-        isOurFile(current.file, record.original) &&
+        verifiedOwnedFile(current, record.original) &&
         identical(record.staged, current)
       )
         unlinkSync(p.backup);
@@ -319,9 +250,15 @@ export const reconcileClaudeMove = (
   recoverMove(
     sid,
     (record) => {
-      if (record.state === "launched" && record.progressed && targetContinued(record))
-        updateMove(record, { state: "accepted" });
+      if (
+        record.state === "launched" &&
+        record.outcome !== "reversed" &&
+        record.progressed &&
+        targetContinued(record)
+      )
+        updateMove(record, { state: "accepted", acceptedPrefix: verifiedTarget(record) });
       if (record.state === "accepted") {
+        verifiedTarget(record);
         const p = paths(record);
         if (record.thread) {
           const source = SessionCapsule.parse(record.binding?.source);
@@ -330,7 +267,6 @@ export const reconcileClaudeMove = (
             record.kind === "same_store" || identical(record.original, fingerprint(p.backup));
           if (
             !original ||
-            !targetContinued(record) ||
             source.nativeSessionId !== sid ||
             target.nativeSessionId !== sid ||
             !record.runId ||
@@ -350,7 +286,10 @@ export const reconcileClaudeMove = (
 export function acceptedClaudeSubscription(sid: string, effectiveStore?: string) {
   const record = readMove(sid);
   const grant = record?.state === "settled" ? record.grant : undefined;
-  if (!grant || (effectiveStore && !sameStore(grant.store, storeIdentity(effectiveStore))))
+  if (
+    !grant?.verified ||
+    (effectiveStore && !sameStore(grant.store, storeIdentity(effectiveStore)))
+  )
     return null;
   if (
     sessionPathInStore(grant.store.path, grant.file) !== grant.file ||
@@ -424,6 +363,7 @@ export function moveClaudeSession(
         reason: `Destination already contains ${target} or ${targetSidecar}; left unchanged`,
       };
     const original = proof(fingerprint(source));
+    if (!original.size) return { ok: false, reason: `Empty Claude session transcript: ${source}` };
     record = openMove({
       sid,
       runId: runId ?? null,
@@ -467,27 +407,32 @@ export function moveClaudeSession(
             },
           });
         },
-        beforeLaunch(env: EnvMap, effectiveStore?: string) {
+        beforeLaunch(env: EnvMap, effectiveStore?: string, trySessionId?: string) {
           verifyMoveStores(held);
           if (effectiveStore && !sameStore(held.stores.target, storeIdentity(effectiveStore)))
             throw new Error("Claude moved resume resolved to a different store");
           const file = fingerprint(held.target);
-          if (!held.staged || !isOurFile(file.file, held.staged) || !identical(held.staged, file))
+          if (!held.staged || !verifiedOwnedFile(file, held.staged))
             throw new Error("Claude moved resume target changed before launch");
           const marker =
             Object.keys(env).find(
               (k) => isRunScopeMarkerName(k) && env[k] === SCOPE_MARKER_VALUE,
             ) ?? null;
-          updateMove(held, { marker, state: "launched" });
+          updateMove(held, { marker, trySessionId, state: "launched" });
         },
-        observeExit: () => updateMove(held, { terminated: true }),
+        observeExit: () => updateMove(held, { drainedExit: true }),
         observeProgress: (thread) => {
           if (!held.progressed) updateMove(held, { progressed: true, thread });
         },
         writerGone: () => moveWriterGone(held),
         targetContinued: () => targetContinued(held),
         accepted: (limit, thread) =>
-          updateMove(held, { state: "accepted", targetLimit: limit, thread }),
+          updateMove(held, {
+            state: "accepted",
+            acceptedPrefix: verifiedTarget(held),
+            targetLimit: limit,
+            thread,
+          }),
         retain: () => parkMove(held),
         retire() {
           updateMove(held, { state: "published" });
@@ -499,7 +444,7 @@ export function moveClaudeSession(
             return {
               restored: true,
               targetUsable: false,
-              cleanTarget: note === null,
+              cleanTarget: note === null || note === SHARED_RETURN,
               note: note ?? "",
             };
           } catch (e) {
@@ -538,12 +483,21 @@ function installMove(record: MoveRecord, sidecar: boolean): Fingerprint {
     updateMove(record, { stagedSidecars: sidecarProof(p.stageSidecar, p.sourceSidecar) });
   verifyMoveStores(record);
   const current = fingerprint(source);
-  if (!isOurFile(current.file, original) || !identical(original, current))
+  if (!verifiedOwnedFile(current, original))
     throw new Error(`Source changed before move: ${source}`);
   if (entry(target) || entry(p.targetSidecar))
     throw new Error(`Claude destination became occupied: ${target}`);
-  linkSync(source, p.backup); // exclusive; preserve the original physical file
-  unlinkSync(source);
+  moveAside(source, p.backup);
+  const aside = fingerprint(p.backup);
+  if (!verifiedOwnedFile(aside, original) || !identical(proof(staged), aside)) {
+    // Re-publish only at a free name; unlike POSIX rename, link cannot clobber
+    // a concurrent replacement. The intact staged preimage stays in custody.
+    if (!entry(source)) {
+      linkSync(p.backup, source);
+      if (sameFile(aside.file, entry(source))) unlinkSync(p.backup);
+    }
+    throw new Error(`Source changed during set-aside; kept staged transcript ${p.stage}`);
+  }
   if (sidecar) {
     moveAside(p.sourceSidecar, p.backupSidecar);
     moveAside(p.stageSidecar, p.targetSidecar);

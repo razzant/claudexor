@@ -10,6 +10,8 @@ import { redactSecrets } from "@claudexor/util";
 import { transientRetryDelayMs, type TransientRetryPolicy } from "./runSupport.js";
 import { classifyAdapterThrow, type AttemptTelemetry } from "./attemptTelemetry.js";
 import type { AttemptUsageCost } from "./attemptUsageCost.js";
+import { isDispatchRefusal, type DispatchRefusal } from "./dispatch-refusal.js";
+import { isAccountScopedRefusal, recordAccountRefusal } from "./family-account-admission.js";
 
 type Emit = (type: RunEventType, payload: Record<string, unknown>) => void;
 
@@ -161,10 +163,31 @@ export function emitTransientExhausted(
 
 /** Effort refusal is a terminal preparation fact, not an availability failure.
  * Return whether ordinary retry/rotation handling applies to this thrown error. */
-export function recordAdapterThrow(telemetry: AttemptTelemetry, error: unknown): boolean {
+function recordAdapterThrow(telemetry: AttemptTelemetry, error: unknown): boolean {
   if (telemetry.effortResolution?.resolution === "rejected") return false;
   telemetry.transientFailures.push(
     classifyAdapterThrow({ errorName: error instanceof Error ? error.name : null }),
   );
   return true;
+}
+
+/** Both lanes must settle a try that owns a pending move, even on a request
+ * or effort refusal that ordinarily exits before retry handling. */
+export function recordTryThrow(
+  telemetry: AttemptTelemetry,
+  error: unknown,
+  pendingMove: boolean,
+  rawRefused?: (error: unknown) => boolean,
+): { refusal: DispatchRefusal | null; settle: boolean } {
+  if (isDispatchRefusal(error))
+    return { refusal: error, settle: recordAccountRefusal(telemetry, error) || pendingMove };
+  const refused = rawRefused?.(error);
+  return {
+    refusal: null,
+    settle: (!refused && recordAdapterThrow(telemetry, error)) || pendingMove,
+  };
+}
+
+export function tryRequestRefused(telemetry: AttemptTelemetry, refusal: DispatchRefusal | null) {
+  return Boolean(telemetry.requestRefusal || (refusal && !isAccountScopedRefusal(refusal)));
 }

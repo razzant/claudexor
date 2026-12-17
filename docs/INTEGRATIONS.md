@@ -3323,14 +3323,16 @@ the Q00 MIT notice is retained in `packages/harness-acp/NOTICE`.
 `--append-system-prompt-file`, preserving their role without argv payloads. If
 the CLI advertises `--allow-account-switch`, Claudexor can pass it for its own
 move between enabled Claude subscriptions of one pool, and later resumes on
-the recorded holder. API keys, environment-only accounts and sessions moved
-before this feature have no such grant. To omit the flag, set
+the recorded holder with the verified accepted transcript prefix intact. API keys,
+environment-only accounts and sessions moved before this feature have no such
+grant. A caller-pinned cross-account move and Plan thread resumes omit the flag.
+To omit the flag for all runs, set
 `harnesses.claude.allow_account_switch: false` in `config.yaml` (absent = on).
 This does not disable moves or change the user's `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`.
 Keep accounts that must not share history out of the same rotation set. Remove
 the key before downgrading to an older version.
 Read raw `events.jsonl` or `--json-stream`: the `harness.event` status has
-`payload.account_switch_consent: passed` after launch, and a move repeats the
+`payload.account_switch_consent: passed` after launch, and Agent and Ask repeat the
 fact on the outer `run.continuity` payload (not inside its strict `receipt`).
 Events: `system/init` → `started` (carries `native_session_id` for
 `--resume`); `system/api_retry` → typed `status` (kind `api_retry`, typed

@@ -34,7 +34,14 @@ export function discloseContinuedTry(
 
 export function continuityThreadServices(
   input:
-    | Pick<RunInput, "threadId" | "threadContinuity" | "onSessionObserved" | "onContinuityResolved">
+    | Pick<
+        RunInput,
+        | "threadId"
+        | "threadContinuity"
+        | "threadTurnBinding"
+        | "onSessionObserved"
+        | "onContinuityResolved"
+      >
     | undefined,
   harness: string,
   publish: boolean,
@@ -56,11 +63,21 @@ export function continuityThreadServices(
     thread: input?.threadId
       ? {
           threadId: input.threadId,
-          turnId: input.threadContinuity?.turnId ?? null,
+          get turnId() {
+            return input.threadTurnBinding?.turnId ?? input.threadContinuity?.turnId ?? null;
+          },
           onContinuityResolved: input.onContinuityResolved,
         }
       : null,
   };
+}
+
+/** Only a complete publishing lane can advance the thread checkpoint. */
+export function moveThreadCheckpoint(deps: InRunContinuityDeps, full: boolean) {
+  const thread = deps.thread;
+  return full && deps.publishThreadSession && thread?.turnId
+    ? { threadId: thread.threadId, turnId: thread.turnId }
+    : undefined;
 }
 
 /** Use the ordinary publication seam only when the lane and history allow it. */

@@ -9535,7 +9535,8 @@ the packet carries recorded it. A work order cut by its section budget names
 its true size and the complete `context/work-order.md` when the run has one; a
 route that cannot read files (`git_patch_envelope`) receives that complete
 work order inline in its packet prompt instead. Full evidence paths and tool counts
-survive prose truncation. Only begun continued tries settle with a
+survive prose truncation. Begun continued tries, launched Claude resumes that pass
+account-switch consent, and preparatory Claude moves stopped before launch receive a
 `run.continuity` receipt (try index, carrier, cause, from/to profiles, memory
 full/partial/unknown from the session's recorded origin rather than the carrier
 word, so a packet-born session stays partial on later native resumes, moves and
@@ -9552,9 +9553,9 @@ unfinished (`cause: other`). Cancellation includes these facts for Ask as well a
 Agent. An in-place or read-only execution root is `workspace: in_place`; an
 isolated envelope is `none` in this release. Ordinary pool exhaustion uses the
 pool's earliest typed reset. A reversed Claude move keeps the restored holder's
-own limit, even when the next carrier is a packet. Steering and tool activity
-from an unaccepted try are reconciliation evidence, not proof that the restored
-history covers them. A mid-stream hard budget cap prepares no further try.
+own dated limit, even when the next carrier is a packet. Claude records reversal
+intent before any restore. The next thread turn or Continue carries corrections
+left outside the restored history. A mid-stream hard budget cap prepares no further try.
 The separate Plan pipeline keeps today's behavior: it does not use this
 controller and does not emit these in-run `resumable` facts. Live plan checklists
 ride typed

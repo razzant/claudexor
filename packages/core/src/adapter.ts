@@ -468,7 +468,7 @@ export type ContinuityMoveResult =
       /** An adapter that set the source aside and can settle the move after the target try. */
       custody?: ReversibleSessionMove;
     }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; code?: "native_session_store_ephemeral" };
 
 export interface ReversibleSessionMove {
   target: LocatedNativeSession;
@@ -476,7 +476,7 @@ export interface ReversibleSessionMove {
   /** Truthful even on abrupt Stop, before settlement is available. */
   recoveryPaths: { sourceBackup: string; target: string };
   bind?(binding: SessionMoveBinding): void;
-  beforeLaunch?(env: EnvMap, effectiveStore?: string): void;
+  beforeLaunch?(env: EnvMap, effectiveStore?: string, trySessionId?: string): void;
   observeExit?(): void;
   observeProgress?(thread?: { threadId: string; turnId: string }): void;
   writerGone?(): Promise<boolean>;
@@ -529,6 +529,7 @@ export interface HarnessContinuityCapability {
     toEnv: EnvMap,
     targetCwd: string,
     runId?: string,
+    disposableRoot?: string,
   ): Promise<ContinuityMoveResult>;
   /** Adapter-internal typing of its vendor's own rejection of carried state
    * (claude: an API 400 on a thinking signature; codex: `invalid_encrypted_content`).

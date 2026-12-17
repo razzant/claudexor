@@ -179,6 +179,7 @@ export function createDaemonAgentRunner(deps: {
       });
     });
     const executionRoot = p.execution.workspaceRoot ?? threadExecutionRoot;
+    const threadTurnBinding = { turnId: turnId ?? null };
     const onRunStart = (info: { runId: string; taskId: string; runDir: string }): void => {
       ctx.onRunStart?.(info);
       timeLimit.started(info);
@@ -191,6 +192,7 @@ export function createDaemonAgentRunner(deps: {
             parentRunId: typeof p.parentRunId === "string" ? p.parentRunId : null,
           });
           threads.bindTurnRun(turn.id, info.runId);
+          threadTurnBinding.turnId = turn.id;
         }
       } catch {
         /* turn binding must never fail the run */
@@ -198,7 +200,8 @@ export function createDaemonAgentRunner(deps: {
     };
     // INV-135 precedence: explicit per-turn profile > thread sticky >
     // unpinned; an explicit NULL forces unpinned (release wave round-11).
-    if (p.harnesses?.includes("claude") !== false) await reconcileClaudeThread(threads, threadId);
+    if (!p.harnesses?.length || p.harnesses.includes("claude"))
+      await reconcileClaudeThread(threads, threadId);
     const requestedProfileId = runCredentialProfileId(
       p,
       (id) => threads.getThread(id)?.credential_profile_id,
@@ -254,13 +257,14 @@ export function createDaemonAgentRunner(deps: {
                 observedModel,
                 profileId ?? null,
                 movedFrom,
-                turnId,
+                threadTurnBinding.turnId,
               );
             }
           : undefined,
         // Continuity facts (INV-137): cheap thread-store data; the engine
         // reads prior outputs + git anchor itself and does the packet math.
         threadContinuity: continuityContext,
+        threadTurnBinding,
         onContinuityResolved: threadId
           ? (tid, disclosure) =>
               threads.setTurnContinuity(tid, {

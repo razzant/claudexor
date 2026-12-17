@@ -50,5 +50,7 @@ export function storeIdentity(store: string): StoreIdentity {
 }
 
 export function sameStore(a: StoreIdentity, b: StoreIdentity): boolean {
-  return a.dev === b.dev && a.ino === b.ino;
+  // On remount st_dev can change under a canonical store path. The move
+  // still separately checks transcript identity and hashes before effects.
+  return a.ino === b.ino && (a.dev === b.dev || a.path === b.path);
 }

@@ -2,7 +2,7 @@
 import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
 import type { ContinuityIdentityCheck, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { marksAgentProgress, type AttemptOutputMarkers } from "./attemptOutputMarkers.js";
-import { TryModels } from "./inrun-continuity-carrier.js";
+import { TryModels } from "./inrun-continuity-receipt.js";
 import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import type { PendingMove } from "./moved-session.js";
 
@@ -15,18 +15,31 @@ export class NativeTry {
   private success = false;
   retryableTerminal = false;
   terminalQuota = false;
+  private explicit429 = false;
+  private sawAssistant = false;
   private sawEffects = false;
   private cleanExit = false;
   progressedUnderMatch = false;
+  consentPassed = false;
   private sawRejection = false;
 
   begin(spec: HarnessRunSpec) {
     this.identity = "not_applicable";
     this.inputTokens = null;
     this.started = null;
-    this.retryableTerminal = this.terminalQuota = this.sawEffects = false;
+    this.retryableTerminal =
+      this.terminalQuota =
+      this.sawEffects =
+      this.explicit429 =
+      this.sawAssistant =
+        false;
     this.expected = spec.resume_session_id ?? null;
-    this.success = this.cleanExit = this.progressedUnderMatch = this.sawRejection = false;
+    this.success =
+      this.cleanExit =
+      this.progressedUnderMatch =
+      this.sawRejection =
+      this.consentPassed =
+        false;
     this.models.begin(spec.model_hint ?? null);
   }
 
@@ -38,10 +51,12 @@ export class NativeTry {
     move: PendingMove | undefined,
   ): { rejected?: boolean; mismatch?: string } {
     this.models.observe(ev);
+    if (ev.transient) this.retryableTerminal = true;
     if (ev.type === "error") {
-      this.retryableTerminal = ev.transient != null;
       this.terminalQuota = ev.rate_limit != null || ev.payload?.["api_error_status"] === 429;
+      this.explicit429 = ev.payload?.["api_error_status"] === 429;
     }
+    this.sawAssistant ||= ev.type === "message" && ev.payload?.["auth_switched"] !== true;
     this.sawEffects ||= marksAgentProgress(ev) || (ev.type === "message" && ev.final === true);
     if (this.expected && ev.type === "usage" && this.inputTokens === null)
       this.inputTokens =
@@ -105,6 +120,10 @@ export class NativeTry {
     if (!move) this.started = ev;
     else if (this.started === null && this.identity === "matched_before_effects") this.started = ev;
     return { rejected };
+  }
+
+  quotaRefusalBeforeWork(): boolean {
+    return this.explicit429 && !this.sawEffects && !this.sawAssistant;
   }
 
   acceptsMove(facts: TryFacts | undefined): boolean {

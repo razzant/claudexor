@@ -52,7 +52,6 @@ export interface ReadonlyAttempt extends ContinuityTerminalFacts {
    * all-denied terminal still routes through the QA-050 budget classifier. */
   budgetDenied?: boolean;
   askRefusalReason?: FallbackReason;
-  moveStopped?: boolean;
   /** A5: the typed refusal (exhausted credential pool / spent window) this
    * attempt died on, so the chain terminal can speak it machine-readably. */
   declaredFailure?: ReturnType<typeof declaredFailure>;

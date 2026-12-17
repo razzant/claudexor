@@ -14,11 +14,12 @@
  * failed launch can reverse that move. Credentials are outside this closure.
  */
 import { readdirSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   CONTINUITY_PROFILE_LOCATOR_ENV,
   CONTINUITY_PROFILE_KIND_ENV,
   CONTINUITY_HELD_FILE_ENV,
+  normalizeThroughExistingAncestor,
   type EnvMap,
   type HarnessContinuityCapability,
   type NativeSessionFormatEvidence,
@@ -76,9 +77,12 @@ function transcriptCandidates(store: string, sid: string, cwd: string): string[]
   return out;
 }
 
+export class AmbiguousClaudeTranscript extends Error {}
+
 function locateTranscript(sid: string, cwd: string, store: string) {
   const candidates = transcriptCandidates(store, sid, cwd);
-  if (candidates.length > 1) throw new Error(`Ambiguous Claude transcript for ${sid}`);
+  if (candidates.length > 1)
+    throw new AmbiguousClaudeTranscript(`Ambiguous Claude transcript for ${sid}`);
   const file = candidates[0];
   if (!file) return null;
   const info = sessionEntry(file);
@@ -89,6 +93,11 @@ function locateTranscript(sid: string, cwd: string, store: string) {
     mtimeMs: info.mtimeMs,
     sidecars: sessionEntry(sidecar)?.isDirectory() ? [sidecar] : [],
   };
+}
+
+/** Recheck the vendor's session lookup immediately before dispatch. */
+export function assertUnambiguousClaudeResume(sid: string, cwd: string, store: string): void {
+  locateTranscript(sid, cwd, canonicalProfileConfigDir(store));
 }
 
 export const claudeContinuity: HarnessContinuityCapability = {
@@ -113,17 +122,34 @@ export const claudeContinuity: HarnessContinuityCapability = {
     return found ? { found: true, ...found } : { found: false };
   },
 
-  async move(located, fromEnv, toEnv, targetCwd, runId) {
+  async move(located, fromEnv, toEnv, targetCwd, runId, disposableRoot) {
     const sid = located.nativeSessionId ?? basename(located.file, ".jsonl");
     if (!/^[A-Za-z0-9_-]+$/.test(sid)) return { ok: false, reason: "invalid native session id" };
     const note = await reconcileClaudeMove(sid);
     if (note) return { ok: false, reason: note };
     try {
-      const store = storeIdentity(claudeStoreDir(toEnv));
+      const storePath = claudeStoreDir(toEnv);
+      if (
+        [targetCwd, disposableRoot].some((dir) => {
+          if (!dir) return false;
+          const rel = relative(normalizeThroughExistingAncestor(dir), storePath);
+          return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
+        })
+      )
+        return {
+          ok: false,
+          code: "native_session_store_ephemeral",
+          reason:
+            "Claude target transcript store is inside the execution tree or a disposable envelope; retained the source",
+        };
+      const store = storeIdentity(storePath);
       const from = storeIdentity(claudeStoreDir(fromEnv));
       const shared = sameStore(from, store);
+      // The explicit profile root may have a second spelling; entries below it may not.
+      const locator = fromEnv[CONTINUITY_PROFILE_LOCATOR_ENV];
+      const sourceRoot = locator?.trim() ? locator : from.path;
       const source = transcriptCandidates(from.path, sid, targetCwd);
-      if (source.length !== 1 || source[0] !== sessionPathInStore(from.path, located.file))
+      if (source.length !== 1 || source[0] !== sessionPathInStore(sourceRoot, located.file))
         return {
           ok: false,
           reason: `Expected one source transcript for ${sid}; found ${source.length}`,
@@ -132,7 +158,7 @@ export const claudeContinuity: HarnessContinuityCapability = {
       if (
         located.sidecars.some(
           (path) =>
-            sessionPathInStore(from.path, path) !== sourceSidecar || !sessionEntry(sourceSidecar),
+            sessionPathInStore(sourceRoot, path) !== sourceSidecar || !sessionEntry(sourceSidecar),
         )
       )
         return {

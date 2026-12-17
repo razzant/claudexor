@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { moveClaudeSession } from "../../harness-claude/src/session-move.js";
 import {
+  reconcileClaudeThread,
   threadContinuityContext,
   type ThreadContinuitySource,
 } from "./thread-continuity-context.js";
@@ -103,3 +107,89 @@ describe("threadContinuityContext", () => {
     ).toBeUndefined();
   });
 });
+
+it.each(["older", "newer", "unknown"])(
+  "reconciles a crashed Claude handover against a %s B binding",
+  async (age) => {
+    const root = process.env.CLAUDEXOR_CONFIG_DIR!;
+    const sid = `claude-recovery-${age}`;
+    const dir = join(root, `stores-${age}`);
+    const sourceDir = join(dir, "a");
+    const targetDir = join(dir, "b");
+    mkdirSync(sourceDir, { recursive: true });
+    const file = join(sourceDir, `${sid}.jsonl`);
+    writeFileSync(file, "A history\n");
+    const result = moveClaudeSession(file, sid, targetDir, "run-3");
+    if (!result.ok || !result.custody) throw new Error("missing move fixture");
+    const c = result.custody;
+    const capsule = {
+      harness: "claude",
+      nativeSessionId: sid,
+      requestedModel: "m",
+      file,
+      mtimeMs: 1,
+      sidecars: [],
+      cwd: "/fixture",
+      holderProfileId: "a",
+    };
+    const thread = { threadId: "th-1", turnId: "t3" };
+    c.bind?.({
+      attemptId: "a01",
+      source: capsule,
+      target: { ...capsule, file: c.target.file, holderProfileId: "b" },
+      sourceLimit: null,
+    });
+    c.beforeLaunch?.({});
+    appendFileSync(c.target.file, "B continued\n");
+    c.accepted?.(null, thread);
+    c.observeExit?.();
+    c.retain?.();
+
+    let b = "sid0";
+    let bTurn: string | null = age === "older" ? "t1" : age === "newer" ? "t4" : null;
+    const recordSession = vi.fn(
+      (
+        _thread: string,
+        _harness: string,
+        id: string,
+        _model: string | null,
+        _holder: string | null,
+        _movedFrom: string | null,
+        turn: string,
+      ) => {
+        b = id;
+        bTurn = turn;
+      },
+    );
+    const threads = {
+      ...source(turns),
+      sessionsForThread: () =>
+        [sid, b].map((id) => ({ harness_id: "claude", native_session_id: id })),
+      resumeMapAuto: () => ({ claude: { sessionId: sid, profileId: "a" } }),
+      resumeMap: (_id: string, holder: string | null) => ({
+        claude: { sessionId: holder === "a" ? sid : b, profileId: holder },
+      }),
+      accountBindings: () => ({ claude: "a" }),
+      laneCheckpointsForThread: () =>
+        bTurn ? [{ harness_id: "claude", profile_id: "b", turn_id: bTurn }] : [],
+      recordSession,
+    };
+    await reconcileClaudeThread(threads, "th-1");
+    await reconcileClaudeThread(threads, "th-1");
+    if (age === "older") {
+      expect(recordSession).toHaveBeenCalledExactlyOnceWith(
+        "th-1",
+        "claude",
+        sid,
+        "m",
+        "b",
+        "a",
+        "t3",
+      );
+      expect(existsSync(c.recoveryPaths.sourceBackup)).toBe(false);
+    } else {
+      expect(recordSession).not.toHaveBeenCalled();
+      expect(existsSync(c.recoveryPaths.sourceBackup)).toBe(true);
+    }
+  },
+);

@@ -72,11 +72,16 @@ import {
   uncertainInputFor,
   type ContinuedTry,
 } from "./inrun-continuity-carrier.js";
-import { PendingMove, prepareMovedSpec } from "./moved-session.js";
+import { claudeMovePreference, PendingMove, prepareMovedSpec } from "./moved-session.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { openLaterAttempt } from "./continuation-later.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
-import { registryProfile, storeEnvFor, writeSessionCapsule } from "./session-capsule.js";
+import {
+  readSessionCapsule,
+  registryProfile,
+  storeEnvFor,
+  writeSessionCapsule,
+} from "./session-capsule.js";
 
 /** The predecessor a successor continues, resolved by the daemon from its own records. */
 export interface ContinueFromSource {
@@ -267,14 +272,23 @@ export async function openContinuity(
   await store.writeTextAsync(join(deps.runDir, WORK_ORDER_FILE), `${workOrder}\n`);
   // Another harness cannot resume this session: the evidence index carries it.
   const priorCapsule = pred.capsule?.harness === deps.adapter.id ? pred.capsule : null;
+  // A terminal may hide the carrier while custody is unresolved. The exact
+  // attempt's private capsule still identifies the journal; it never grants resume on its own.
+  const custodyCapsule =
+    priorCapsule ??
+    (deps.adapter.continuity?.settledMove
+      ? readSessionCapsule(join(pred.runDir, "attempts", pred.attemptId))
+      : null);
   const handover =
-    priorCapsule &&
-    (await deps.adapter.continuity?.settledMove?.({
-      nativeSessionId: priorCapsule.nativeSessionId,
-      runId: pred.runId,
-      attemptId: pred.attemptId,
-    }));
-  const capsule = handover?.capsule ?? priorCapsule;
+    custodyCapsule?.harness === deps.adapter.id
+      ? await deps.adapter.continuity?.settledMove?.({
+          nativeSessionId: custodyCapsule.nativeSessionId,
+          runId: pred.runId,
+          attemptId: pred.attemptId,
+        })
+      : undefined;
+  const capsule =
+    handover && (priorCapsule || handover.outcome === "reversed") ? handover.capsule : priorCapsule;
   if (handover?.note)
     emitMoveCustodyStatus(
       deps.emit,
@@ -292,7 +306,7 @@ export async function openContinuity(
     sourceProfile: profileRef(deps, spec, sourceId, capsule?.file),
     targetProfile: profileRef(deps, spec, targetId),
     effectiveModel: pred.observedModel ?? spec.model_hint ?? null,
-    preference: from.preference,
+    preference: claudeMovePreference(deps, capsule, targetId, from.preference),
     adapter: deps.adapter,
     // A terminal block that dropped the session names none: no capsule is held.
     nativeRejected: false,
@@ -319,6 +333,7 @@ export async function openContinuity(
     facts,
     evidence,
     targetCwd: deps.cwd,
+    disposableRoot: deps.disposableRoot,
     runId: deps.runId,
     retainedOutput: pred.output,
     diffStat: pred.diffStat,
@@ -447,7 +462,9 @@ export async function openContinuity(
       inputDelivery: uncertainInput === null ? "confirmed" : "uncertain",
       from: { runId: pred.runId, attemptId: pred.attemptId },
       workspace: sameRoot ? "same_root" : "different_root",
-      ...("moveNote" in prepared && prepared.moveNote ? { moveNote: prepared.moveNote } : {}),
+      ...("moveNote" in prepared
+        ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
+        : {}),
       ...(move ? { pendingMove: move } : {}),
       ...("retire" in prepared ? await retireMovedSource(prepared.retire) : {}),
     };

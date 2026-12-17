@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   GlobalConfig,
   HarnessRunSpec,
@@ -6,7 +8,7 @@ import {
   type HarnessEvent,
 } from "@claudexor/schema";
 import { createClaudeAdapter, claudeArgsForSpec } from "./index.js";
-import { claudeHelpAdvertisesAccountSwitch } from "./account-switch.js";
+import { claudeHelpAdvertisesAccountSwitch, prepareMovedInvocation } from "./account-switch.js";
 
 describe("Claude Code account-switch consent", () => {
   it("is read from the help text as a whole token", () => {
@@ -27,6 +29,9 @@ describe("Claude Code account-switch consent", () => {
     "spawn failed",
     "spawned with no output before abort",
     "foreign success after prompt lifecycle completed",
+    "unnamed success with identified prompt queued",
+    "current prompt's own success",
+    "late duplicate transcript",
     "OAuth",
   ])("actual adapter argv and typed launch receipt: %s", async (kind) => {
     const root = process.env.CLAUDEXOR_CONFIG_DIR!;
@@ -56,6 +61,18 @@ describe("Claude Code account-switch consent", () => {
       probeAccountSwitch: async () => (kind === "old CLI" ? "omitted" : "passed"),
       resolveProfileSecret: () => "fixture-credential",
       runCliHarness: async function* (opts) {
+        if (kind === "late duplicate transcript") {
+          for (const project of ["first", "second"]) {
+            const transcript = join(
+              String(opts.env?.CLAUDE_CONFIG_DIR),
+              "projects",
+              project,
+              "sess-1.jsonl",
+            );
+            mkdirSync(dirname(transcript), { recursive: true });
+            writeFileSync(transcript, "fixture history\n");
+          }
+        }
         opts.beforeSpawn?.();
         args.push([...opts.args]);
         if (kind !== "spawn failed") {
@@ -68,7 +85,13 @@ describe("Claude Code account-switch consent", () => {
                 opts.spec.session_id,
               ) ?? []
             );
-          if (kind === "foreign success after prompt lifecycle completed") {
+          if (
+            [
+              "foreign success after prompt lifecycle completed",
+              "unnamed success with identified prompt queued",
+              "current prompt's own success",
+            ].includes(kind)
+          ) {
             const session = opts.session!;
             const prompt = session
               .initialStdin!.trim()
@@ -81,13 +104,21 @@ describe("Claude Code account-switch consent", () => {
               opts.spec.session_id,
             );
             for (const frame of [
-              { type: "command_lifecycle", command_uuid: prompt.uuid, state: "completed" },
+              {
+                type: "command_lifecycle",
+                command_uuid: prompt.uuid,
+                state: kind.startsWith("unnamed") ? "queued" : "completed",
+              },
               {
                 type: "result",
                 subtype: "success",
                 is_error: false,
                 result: "prior turn",
-                user_message_uuids: ["prior-turn"],
+                ...(kind.startsWith("unnamed")
+                  ? {}
+                  : {
+                      user_message_uuids: [kind.startsWith("current") ? prompt.uuid : "prior-turn"],
+                    }),
               },
             ])
               yield* opts.parseEvent(frame, opts.spec.session_id) ?? [];
@@ -122,22 +153,33 @@ describe("Claude Code account-switch consent", () => {
       extra: { claude_allow_account_switch: true, engine_moved_resume: true },
     });
     expect(claudeArgsForSpec(spec)).not.toContain("--allow-account-switch");
-    const events: HarnessEvent[] = [];
-    for await (const event of adapter.runWithContext!(
-      spec,
-      kind === "no move context"
-        ? {}
-        : {
-            mayConsentToAccountSwitch: () => kind !== "disabled",
-            beforeMovedResume: () => {},
-          },
-    ))
-      events.push(event);
+    const collect = async () => {
+      const events: HarnessEvent[] = [];
+      for await (const event of adapter.runWithContext!(
+        spec,
+        kind === "no move context"
+          ? {}
+          : {
+              mayConsentToAccountSwitch: () => kind !== "disabled",
+              beforeMovedResume: () => {},
+            },
+      ))
+        events.push(event);
+      return events;
+    };
+    if (kind === "late duplicate transcript") {
+      await expect(collect()).rejects.toThrow("Ambiguous Claude transcript");
+      expect(launched).toEqual([]);
+      return;
+    }
+    const events = await collect();
     const eligible = [
       "allowed",
       "spawn failed",
       "spawned with no output before abort",
       "foreign success after prompt lifecycle completed",
+      "unnamed success with identified prompt queued",
+      "current prompt's own success",
       "OAuth",
     ].includes(kind);
     expect(args[0]?.includes("--allow-account-switch")).toBe(eligible);
@@ -147,6 +189,10 @@ describe("Claude Code account-switch consent", () => {
       expect(events.some((e) => e.payload?.["claude_result_success"] === true)).toBe(false);
       expect(events.some((e) => e.final && e.text === "prior turn")).toBe(false);
     }
+    if (kind.startsWith("unnamed") || kind.startsWith("current"))
+      expect(events.some((e) => e.payload?.["claude_result_success"] === true)).toBe(
+        kind.startsWith("current"),
+      );
     const consent = events.filter(
       (event) => event.payload?.["account_switch_consent"] === "passed",
     );
@@ -166,5 +212,30 @@ describe("Claude Code account-switch consent", () => {
     expect(
       GlobalConfig.safeParse({ harnesses: { codex: { allow_account_switch: true } } }).success,
     ).toBe(false);
+  });
+
+  it("reports an unavailable later grant and leaves the ordinary dispatch intact", async () => {
+    const spec = HarnessRunSpec.parse({
+      cwd: process.env.CLAUDEXOR_CONFIG_DIR!,
+      session_id: "spawn",
+      resume_session_id: "some-old-session",
+      intent: "implement",
+      prompt: "fixture",
+    });
+    const invocation = await prepareMovedInvocation(
+      spec,
+      { mayConsentToAccountSwitch: () => true },
+      true,
+      async () => "passed",
+      "prompt-id",
+    );
+    const launch = invocation.launch(["-p"]); // no effective owned Claude store
+    expect(() => launch.beforeSpawn?.()).not.toThrow();
+    expect(launch.args).toEqual(["-p"]);
+    const events: HarnessEvent[] = [];
+    for await (const event of invocation.disclose((async function* () {})())) events.push(event);
+    expect(events).toMatchObject([
+      { payload: { code: "claude_move_proof_unavailable", account_switch_consent: "omitted" } },
+    ]);
   });
 });

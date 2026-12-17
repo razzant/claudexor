@@ -84,6 +84,7 @@ export interface CarrierIo {
   /** Sources of the evidence index (the run dir, the work order, admitted steering). */
   evidence: EvidenceIndexSources;
   targetCwd: string;
+  disposableRoot?: string;
   runId?: string;
   /** In-memory facts the loop already holds (the collector reads the rest from the run dir);
    * a reader is called only when the ladder reaches the packet rung. */
@@ -105,8 +106,13 @@ export type CarrierPrepared =
       move?: { source: SessionCapsule; custody: ReversibleSessionMove };
     }
   /** `moveNote`: why the native move was abandoned, when the ladder went on. */
-  | { carrier: "packet"; packet: EvidenceIndex; moveNote?: string }
-  | { carrier: "fresh"; moveNote?: string };
+  | ({ carrier: "packet"; packet: EvidenceIndex } & MoveDisposition)
+  | ({ carrier: "fresh" } & MoveDisposition);
+
+interface MoveDisposition {
+  moveNote?: string;
+  moveCode?: "native_session_store_ephemeral";
+}
 
 /** Pure: the ordered ladder of carriers for these facts. */
 export function decideCarrier(facts: CarrierFacts): CarrierDecision {
@@ -140,6 +146,7 @@ export async function prepareCarrier(
   const { facts } = io;
   const continuity = facts.adapter.continuity;
   let moveNote: string | undefined;
+  let moveCode: MoveDisposition["moveCode"];
   for (const rung of decision.ladder) {
     if (rung === "native" && facts.capsule) {
       const located = await locateSafe(continuity, facts.capsule, facts.sourceProfile.env);
@@ -174,13 +181,14 @@ export async function prepareCarrier(
         moveNote = source.miss;
         continue;
       }
-      const moved = await moveSafe(continuity, source, facts, io.targetCwd, io.runId);
+      const moved = await moveSafe(continuity, source, io);
       if (!moved) {
         moveNote = "move_failed";
         continue;
       }
       if (!moved.ok) {
         moveNote = moved.reason;
+        moveCode = moved.code;
         continue;
       }
       const holder = {
@@ -210,17 +218,14 @@ export async function prepareCarrier(
         capsule: target,
       };
     }
-    if (rung === "packet") return withMoveNote(preparePacket(io), moveNote);
-    if (rung === "fresh") return withMoveNote({ carrier: "fresh" }, moveNote);
+    if (rung === "packet") return { ...preparePacket(io), moveNote, moveCode };
+    if (rung === "fresh") return { carrier: "fresh", moveNote, moveCode };
   }
-  return withMoveNote(facts.acted ? preparePacket(io) : { carrier: "fresh" }, moveNote);
-}
-
-/** The ladder's last rung carries why the native move before it was abandoned. */
-function withMoveNote<
-  T extends { carrier: "packet"; packet: EvidenceIndex } | { carrier: "fresh" },
->(prepared: T, moveNote: string | undefined): T {
-  return moveNote ? { ...prepared, moveNote } : prepared;
+  return {
+    ...(facts.acted ? preparePacket(io) : { carrier: "fresh" as const }),
+    moveNote,
+    moveCode,
+  };
 }
 
 function preparePacket(io: CarrierIo): {
@@ -265,9 +270,7 @@ async function locateSafe(
 async function moveSafe(
   continuity: NonNullable<HarnessAdapter["continuity"]>,
   source: SessionCapsule,
-  facts: CarrierFacts,
-  targetCwd: string,
-  runId?: string,
+  { facts, targetCwd, runId, disposableRoot }: CarrierIo,
 ): Promise<ContinuityMoveResult | null> {
   if (!source.file) return null;
   try {
@@ -277,6 +280,7 @@ async function moveSafe(
       facts.targetProfile.env,
       targetCwd,
       runId,
+      disposableRoot,
     );
     return moved;
   } catch {

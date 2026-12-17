@@ -13,6 +13,7 @@ import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { acceptedClaudeSubscription, reconcileClaudeMove } from "./session-move.js";
 import { readMove } from "./session-move-record.js";
+import { AmbiguousClaudeTranscript, assertUnambiguousClaudeResume } from "./continuity.js";
 import { isSuccessResultFrame, isResultFrame } from "./interactive.js";
 import { FOREIGN_RESULT } from "./live-input.js";
 import { claudeRunPatchPath, probeClaudeHelp } from "./effort-probe.js";
@@ -47,6 +48,7 @@ export async function prepareMovedInvocation(
   context: HarnessRunContext | undefined,
   subscription: boolean,
   probe: typeof claudeAccountSwitchConsent,
+  promptUuid: string,
   signal?: AbortSignal,
 ) {
   const check = context?.mayConsentToAccountSwitch;
@@ -62,13 +64,23 @@ export async function prepareMovedInvocation(
     check?.(spec) &&
     (await probe(spec, signal)) === "passed";
   let flagPassed = false;
-  let nativeOutput = false;
+  let launched = false;
+  let proofUnavailable = false;
   const status = (payload: Record<string, unknown>): HarnessEvent => ({
     type: "status",
     session_id: spec.session_id,
     ts: nowIso(),
     payload,
   });
+  const consentReceipt = () =>
+    flagPassed && launched
+      ? {
+          ...status({ account_switch_consent: "passed" }),
+          text: "Claude launched with account-switch consent for this moved subscription session.",
+        }
+      : proofUnavailable
+        ? status({ account_switch_consent: "omitted", code: "claude_move_proof_unavailable" })
+        : null;
   return {
     launch(args: string[], effectiveStore?: string) {
       return {
@@ -79,26 +91,39 @@ export async function prepareMovedInvocation(
                 if (beforeMovedResume) {
                   if (!effectiveStore)
                     throw new Error("Claude moved resume has no verified spawn store");
+                  assertUnambiguousClaudeResume(sid, spec.cwd, effectiveStore);
                   beforeMovedResume(spec.env ?? {}, effectiveStore);
                 } else {
                   const record = readMove(sid);
                   if (record && record.state !== "settled")
                     throw new Error(`Native Claude resume has pending move custody: ${sid}`);
                 }
-                if (
-                  supported &&
-                  check?.(spec) &&
-                  (beforeMovedResume ||
-                    (effectiveStore && acceptedClaudeSubscription(sid, effectiveStore)))
-                ) {
-                  args.push(CLAUDE_ACCOUNT_SWITCH_FLAG);
-                  flagPassed = true;
+                if (!supported) return;
+                if (!check?.(spec)) {
+                  proofUnavailable = true;
+                  return;
                 }
+                if (!beforeMovedResume) {
+                  try {
+                    if (!effectiveStore) throw new Error("Missing Claude spawn store");
+                    assertUnambiguousClaudeResume(sid, spec.cwd, effectiveStore);
+                    if (!acceptedClaudeSubscription(sid, effectiveStore)) {
+                      proofUnavailable = true;
+                      return;
+                    }
+                  } catch (error) {
+                    if (error instanceof AmbiguousClaudeTranscript) throw error;
+                    proofUnavailable = true;
+                    return;
+                  }
+                }
+                args.push(CLAUDE_ACCOUNT_SWITCH_FLAG);
+                flagPassed = true;
               },
               ...(beforeMovedResume || supported
                 ? {
                     onLaunched: () => {
-                      nativeOutput = true;
+                      launched = true;
                     },
                     reportObservedExit: true,
                   }
@@ -108,7 +133,7 @@ export async function prepareMovedInvocation(
       };
     },
     observe(raw: unknown, events: HarnessEvent[] | null) {
-      nativeOutput = true;
+      launched = true;
       if (
         !beforeMovedResume ||
         !raw ||
@@ -119,6 +144,11 @@ export async function prepareMovedInvocation(
       )
         return events;
       const frame = raw as Record<string, unknown>;
+      if (
+        !Array.isArray(frame.user_message_uuids) ||
+        !frame.user_message_uuids.includes(promptUuid)
+      )
+        return events;
       return [
         ...(events ?? []),
         status({
@@ -130,26 +160,28 @@ export async function prepareMovedInvocation(
     },
     async *disclose(events: AsyncIterable<HarnessEvent>) {
       let disclosed = false;
-      for await (const event of events) {
-        // No CLI process is established by effort, auth, or a spawn-attempt.
-        // Stdout or the loop's observed exit is proof the command really ran.
-        if (
-          flagPassed &&
-          !disclosed &&
-          (nativeOutput ||
-            (event.type === "completed" &&
-              event.payload?.["spawn_failed"] !== true &&
-              (typeof event.payload?.["exit_code"] === "number" ||
-                typeof event.payload?.["exit_signal"] === "string")))
-        ) {
-          disclosed = true;
-          yield {
-            ...status({ account_switch_consent: "passed" }),
-            text: "Claude launched with account-switch consent for this moved subscription session.",
-          };
+      try {
+        for await (const event of events) {
+          launched ||=
+            event.type === "completed" &&
+            event.payload?.["spawn_failed"] !== true &&
+            (event.payload?.["process_exit_observed"] === true ||
+              typeof event.payload?.["exit_code"] === "number" ||
+              typeof event.payload?.["exit_signal"] === "string");
+          const receipt = !disclosed && consentReceipt();
+          if (receipt) {
+            disclosed = true;
+            yield receipt;
+          }
+          yield event;
         }
-        yield event;
+      } catch (error) {
+        const receipt = !disclosed && consentReceipt();
+        if (receipt) yield receipt;
+        throw error;
       }
+      const receipt = !disclosed && consentReceipt();
+      if (receipt) yield receipt;
     },
   };
 }

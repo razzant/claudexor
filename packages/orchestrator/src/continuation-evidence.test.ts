@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { ArtifactStore } from "@claudexor/artifact-store";
+import { moveReversalEvidencePath } from "@claudexor/core";
+import { threadContinuityRequest } from "./continuity-facts.js";
+import { buildContinuation } from "./continuity.js";
 import {
   EVIDENCE_SECTION_BUDGET_BYTES,
   EVIDENCE_TOTAL_BUDGET_BYTES,
@@ -272,6 +276,57 @@ describe("evidence collector (I/O)", () => {
     ]);
     expect(unacceptedMoveWork(dir, new Set(["a01"]))).toContain("1 recorded tool action(s)");
     expect(unacceptedMoveWork(dir, new Set(["other"]))).toBe("");
+  });
+
+  it("carries a correction past a native thread checkpoint after a crash before the reversal receipt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cx-reversed-thread-"));
+    roots.push(dir);
+    const store = new ArtifactStore(dir, { claudexorDir: dir });
+    const { root, eventsPath } = store.createRun("failed-turn");
+    const delivery = (message_id: string, session_id: string) => [
+      { type: "message.accepted", payload: { message_id, text: message_id } },
+      {
+        type: "harness.event",
+        payload: {
+          attempt_id: "a01",
+          session_id,
+          type: "status",
+          payload: { code: "live_input_delivered", message_id },
+        },
+      },
+      { type: "message.delivered", payload: { attempt_id: "a01", message_id, text: message_id } },
+    ];
+    writeFileSync(
+      eventsPath,
+      [...delivery("A correction", "try-a"), ...delivery("B correction", "try-b")]
+        .map((row) => JSON.stringify(row))
+        .join("\n"),
+    );
+    const intent = moveReversalEvidencePath(root, "a01", "try-b");
+    mkdirSync(dirname(intent), { recursive: true });
+    writeFileSync(intent, "", { flag: "wx" });
+    expect(steeringFromRunLog(root)).toEqual([
+      { text: "A correction", delivery: "confirmed" },
+      { text: "B correction", delivery: "uncertain" },
+    ]);
+    const lane = { harness: "claude", profileId: "a" };
+    const req = await threadContinuityRequest(
+      {
+        priorTurns: [
+          { id: "t1", prompt: "initial instruction already held", runId: "failed-turn" },
+        ],
+        laneCheckpoints: [{ ...lane, turnId: "t1" }],
+      },
+      lane,
+      true,
+      store,
+      dir,
+    );
+    const built = buildContinuation(req);
+    expect(built.disclosure.kind).toBe("native_resume");
+    expect(built.inlineMarkdown).toContain("B correction");
+    expect(built.inlineMarkdown).not.toContain("A correction");
+    expect(built.inlineMarkdown).not.toContain("initial instruction already held");
   });
 
   it("a repeated untyped edit frame (pre-#410 codex log) is one call whose completion is not confirmed", () => {

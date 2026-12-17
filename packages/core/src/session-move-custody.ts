@@ -1,5 +1,19 @@
 /** Private native handover facts exchanged between custody and its owning run. */
+import { createHash } from "node:crypto";
+import { join } from "node:path";
 import type { SessionCapsule } from "@claudexor/schema";
+
+/** Run-local evidence survives reuse of the native session's current journal. */
+export function moveReversalEvidencePath(runDir: string, attemptId?: string, tryId?: string) {
+  const dir = join(runDir, "context", "reversed-native-tries");
+  if (attemptId === undefined || tryId === undefined) return dir;
+  return join(
+    dir,
+    createHash("sha256")
+      .update(JSON.stringify([attemptId, tryId]))
+      .digest("hex"),
+  );
+}
 
 export interface MoveLimit {
   resetsAt: string | null;
@@ -16,6 +30,8 @@ export interface MovedSubscription {
 
 export interface SessionMoveBinding {
   attemptId: string;
+  runDir?: string;
+  thread?: { threadId: string; turnId: string };
   source: SessionCapsule;
   target: SessionCapsule;
   sourceLimit: MoveLimit | null;

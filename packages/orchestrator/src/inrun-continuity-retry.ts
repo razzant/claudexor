@@ -4,6 +4,27 @@ import { emitTransientRetryPlan } from "./laneStreamEvents.js";
 import { transientRetryDelayMs } from "./runSupport.js";
 import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
+import { nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
+
+export function nonRotatingTryLimit(
+  deps: InRunContinuityDeps,
+  { runSpec }: TryFacts,
+  limit: LimitEvidenceState | null,
+  afterProgress: boolean,
+) {
+  const harness = deps.adapter.id;
+  return nonRotatingTypedLimitError({
+    harness,
+    profile: runSpec.credential_profile ?? null,
+    defaultRouteWasVendorNative: deps.defaultRouteWasVendorNative,
+    policy: deps.policy,
+    pinned: deps.pinned,
+    policyTerminal: harness === "agy",
+    model: runSpec.model_hint,
+    limit,
+    afterProgress,
+  });
+}
 
 export function legacyTransientRetry(
   deps: InRunContinuityDeps,

@@ -7,6 +7,7 @@ import {
   createScopeCensusReader,
   defaultProcessIdentityService,
   isRunScopeMarkerName,
+  moveReversalEvidencePath,
   normalizeThroughExistingAncestor,
   type ProcessIdentity,
   type ScopeCensusReader,
@@ -34,6 +35,7 @@ export interface HolderGrant {
   file: string;
   store: StoreIdentity;
   prefix: FileProof;
+  verified?: true;
 }
 
 export interface MoveRecord {
@@ -46,12 +48,15 @@ export interface MoveRecord {
   state: "prepared" | "launched" | "accepted" | "published" | "settled";
   kind: "same_store" | "transfer";
   stores: { source: StoreIdentity; target: StoreIdentity };
-  terminated?: true;
+  /** Old `terminated` receipts only proved direct exit; never use them. */
+  drainedExit?: true;
   progressed?: true;
   source: string;
   target: string;
   original: FileProof;
   staged?: FileProof;
+  acceptedPrefix?: FileProof;
+  trySessionId?: string;
   stagedSidecars?: string;
   binding?: SessionMoveBinding;
   targetLimit?: MoveLimit | null;
@@ -158,6 +163,21 @@ export function parkMove(record: MoveRecord): void {
   held.delete(record.sid);
 }
 
+/** Commit the disposition before restoring A. Keep its exact try identity with
+ * the run so later moves of this ID cannot erase what its old input receipts mean. */
+export function recordReversalIntent(record: MoveRecord): void {
+  if (record.outcome !== "reversed") updateMove(record, { outcome: "reversed" });
+  const { binding, trySessionId } = record;
+  if (!binding?.runDir || !trySessionId) return;
+  const path = moveReversalEvidencePath(binding.runDir, binding.attemptId, trySessionId);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  try {
+    writeFileSync(path, "", { flag: "wx", flush: true, mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+}
+
 export function closeMove(record: MoveRecord): void {
   if (readMove(record.sid)?.nonce === record.nonce) unlinkSync(pathFor(record.sid));
   parkMove(record);
@@ -172,8 +192,14 @@ export function settleMoveRecord(
   const grant =
     outcome === "reversed"
       ? record.grant
-      : subscription && record.staged
-        ? { subscription, file: record.target, store: record.stores.target, prefix: record.staged }
+      : subscription && record.acceptedPrefix
+        ? {
+            subscription,
+            file: record.target,
+            store: record.stores.target,
+            prefix: record.acceptedPrefix,
+            verified: true as const,
+          }
         : undefined;
   if (record.binding || grant) {
     updateMove(record, { state: "settled", outcome, note, grant });
@@ -185,8 +211,16 @@ export async function moveWriterGone(
   record: MoveRecord,
   census: ScopeCensusReader | null = createScopeCensusReader(process.platform),
 ): Promise<boolean> {
-  if (record.state === "prepared" || record.terminated) return true;
-  if (!census || !record.marker || !isRunScopeMarkerName(record.marker)) return false;
+  if (record.state === "prepared" || record.drainedExit) return true;
+  // Only Linux's census can see every same-uid process carrying the marker.
+  // An empty Darwin list misses SIP-hidden descendants; Windows is tree-only.
+  if (
+    process.platform !== "linux" ||
+    !census ||
+    !record.marker ||
+    !isRunScopeMarkerName(record.marker)
+  )
+    return false;
   const result = await census.census([record.marker]);
   return (
     result.status === "ok" && !result.unreadable && result.members.get(record.marker)?.length === 0

@@ -32,6 +32,7 @@ export interface InRunContinuityDeps {
   attemptDir: string;
   /** Execution root the child runs in. */
   cwd: string;
+  disposableRoot?: string;
   workspace: RunResumable["workspace"];
   /** The caller's original prompt (the work order), for the evidence index. */
   workOrder: string;
