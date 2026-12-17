@@ -24,8 +24,11 @@ import {
 } from "./inrun-continuity-carrier.js";
 import { TYPED_REFUSALS, inRunRotationArgs, refusedBeforeOwnWork } from "./rotation-predicate.js";
 import {
+  agyActionableLimit,
   legacyTransientRetry,
   nonRotatingTryLimit,
+  planWithheldResumeRetry,
+  resolveTryLimit,
   transportRetry,
 } from "./inrun-continuity-retry.js";
 import { rotatedSpecInLaneHome } from "./orchestrator-credentials.js";
@@ -45,6 +48,7 @@ import {
   type ContinuityTerminalFacts,
 } from "./continuity-terminal.js";
 import { RetainedAttemptOutput } from "./inrun-retained-output.js";
+import type { ContinuityResult } from "./continuity.js";
 import { undeliveredInputs, type UncertainInput } from "./continuation-input.js";
 import {
   noteRefusedBeforeProgress,
@@ -169,7 +173,7 @@ export class InRunContinuity {
     if (typeof nid !== "string" || !nid) return null;
     if (this.continued?.carrier === "packet") this.sessionMemory = "partial";
     else if (this.capsule?.nativeSessionId !== nid) this.sessionMemory = "full";
-    this.nativeRejected = false;
+    this.nativeRejected = this.nativeTry.carriedStateRejected;
     const holder = ev.credential_profile_id ?? runSpec.credential_profile?.profile_id ?? null;
     if (this.capsule?.holderProfileId !== holder || this.capsule?.nativeSessionId !== nid)
       this.holderLimit = null;
@@ -268,11 +272,7 @@ export class InRunContinuity {
     )
       this.unstartedInputs = [];
     else if (this.tryIndex === 0) this.unstartedInputs = undeliveredInputs(this.deps);
-    if (
-      !move &&
-      this.unprovedClaudeHolder() &&
-      (facts.harnessErrored || this.nativeTry.writerUnconfirmed)
-    )
+    if (this.nativeTry.withholdUnprovedWriter(this.deps, facts, this.capsule, move))
       this.nativeRejected = true;
     if (facts.budgetStopped) return this.breakWith("other");
     if (facts.aborted) return { kind: "break" };
@@ -304,7 +304,7 @@ export class InRunContinuity {
     if (this.permissionDenied) return this.breakWith("permission_denied");
     if (facts.telemetry.contextExhausted) return this.breakWith("context_exhausted");
     if (facts.telemetry.turnLimitReached) return this.breakWith("turn_limit"); // #299
-    if (move?.mustStopWithError(true))
+    if (move?.stopReason)
       return this.stopMove(move, facts.sawTypedLimit ? "vendor_limit" : "other");
     if (move && this.moveUnaccepted) {
       if (
@@ -315,7 +315,10 @@ export class InRunContinuity {
       return this.stopMove(move, facts.sawTypedLimit ? "vendor_limit" : "other");
     }
     if (facts.singleNativeTry) {
-      if (facts.sawTypedLimit && (this.deps.pinned || this.agyActionableLimit(facts))) {
+      if (
+        facts.sawTypedLimit &&
+        (this.deps.pinned || agyActionableLimit(this.deps, this.limit, facts))
+      ) {
         const stopped = this.nonRotatingTerminal(facts, this.acted);
         if (stopped) return stopped;
       }
@@ -328,7 +331,7 @@ export class InRunContinuity {
       !this.limit.constraintId &&
       this.limit.retryDelayMs !== null;
     if (!move && facts.sawTypedLimit && !backoffOnly && this.unprovedClaudeHolder())
-      return this.nonRotatingTerminal(facts, this.acted) ?? this.stopUnprovedWriter("vendor_limit");
+      return this.nonRotatingTerminal(facts, this.acted) ?? this.stopMove(null, "vendor_limit");
     if (!this.acted) return this.legacy(facts);
     if (facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category) || t.accountScoped))
       return hopRefused ? this.hopWithWork(facts, "other") : this.breakWith("other");
@@ -383,20 +386,15 @@ export class InRunContinuity {
     });
   }
 
-  private stopMove(move: PendingMove, cause: ResumableCause = "other"): AfterTryVerdict {
+  private stopMove(move: PendingMove | null, cause: ResumableCause = "other"): AfterTryVerdict {
     this.moveStopped = true;
+    this.nativeRejected ||= move === null;
     this.lastCause = cause;
-    return { kind: "terminal", error: move.stoppedError() };
+    return { kind: "terminal", error: move?.stoppedError() ?? unprovedWriterError(this.deps) };
   }
 
   private unprovedClaudeHolder() {
-    return this.deps.adapter.id === "claude" && this.capsule !== null && !this.nativeTry.writerGone;
-  }
-
-  private stopUnprovedWriter(cause: ResumableCause): AfterTryVerdict {
-    this.moveStopped = this.nativeRejected = true;
-    this.lastCause = cause;
-    return { kind: "terminal", error: unprovedWriterError(this.deps) };
+    return this.nativeTry.unprovedClaudeHolder(this.deps.adapter.id, this.capsule);
   }
 
   private poolTerminal(error: Error): AfterTryVerdict {
@@ -416,16 +414,9 @@ export class InRunContinuity {
     return { kind: "break" };
   }
 
-  private resolvedLimit(facts: TryFacts): LimitEvidenceState | null {
-    return (
-      this.limit ??
-      (facts.sawTypedLimit && facts.lastLimit ? { ...facts.lastLimit, constraintId: null } : null)
-    );
-  }
-
   /** Null permits rotation; pinned and AGY terminals keep their typed cause. */
   private nonRotatingTerminal(facts: TryFacts, afterProgress: boolean): AfterTryVerdict | null {
-    this.limit ??= this.resolvedLimit(facts);
+    this.limit ??= resolveTryLimit(this.limit, facts);
     const stopped = nonRotatingTryLimit(this.deps, facts, this.limit, afterProgress);
     if (!stopped) return null;
     this.lastCause = stopped.cause;
@@ -434,28 +425,32 @@ export class InRunContinuity {
     return { kind: "terminal", error: stopped.error };
   }
 
-  private agyActionableLimit(facts: TryFacts): boolean {
-    const limit = this.resolvedLimit(facts);
-    return (
-      this.deps.adapter.id === "agy" && Boolean(limit?.resetsAt || limit?.reopening === "unknown")
-    );
-  }
-
   private async legacy(facts: TryFacts): Promise<AfterTryVerdict> {
+    if (this.nativeTry.carriedStateRejected) return this.breakWith("other");
     if (pinnedPreProgressLimitApplies(this.deps, facts)) {
       const stopped = this.nonRotatingTerminal(facts, false);
       if (stopped) return stopped;
     }
-    const rotated = await this.rotate(facts, false);
+    // Without a proved exit, a structural replay can overlap the first writer,
+    // even if rotation would give the new try a fresh native session id.
+    const unprovedWriter = this.unprovedClaudeHolder();
+    const rotated = unprovedWriter ? null : await this.rotate(facts, false);
     if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
     if (rotated) {
       return { kind: "continue", spec: this.inLaneHome(facts.runSpec, rotated), delayMs: 0 };
     }
     // AGY fail/ask stops on a vendor window, including unknown reopening.
-    if (facts.sawTypedLimit && this.agyActionableLimit(facts))
+    if (facts.sawTypedLimit && agyActionableLimit(this.deps, this.limit, facts))
       return this.nonRotatingTerminal(facts, false) ?? this.breakWith("vendor_limit");
     this.lastCause = facts.sawTypedLimit ? "vendor_limit" : "transport";
-    return legacyTransientRetry(this.deps, facts, this.limit);
+    if (!unprovedWriter || !this.nativeTry.expected)
+      return legacyTransientRetry(this.deps, facts, this.limit);
+    const retained = await planWithheldResumeRetry(this.deps, facts, this.limit);
+    if (!retained) return this.stopMove(null, facts.sawRetryable ? "transport" : "other");
+    const { retry, packet } = retained;
+    return retry.kind === "continue"
+      ? this.prepareContinuedTry(facts, retry.spec, "transport", retry.delayMs, undefined, packet)
+      : retry;
   }
 
   private async afterLimit(facts: TryFacts, reversedMove?: PendingMove): Promise<AfterTryVerdict> {
@@ -539,19 +534,23 @@ export class InRunContinuity {
     cause: ResumableCause,
     delayMs: number,
     reversedMove?: PendingMove,
+    threadPacket?: ContinuityResult | null,
   ): Promise<AfterTryVerdict> {
     if (
       !reversedMove &&
       this.unprovedClaudeHolder() &&
-      this.capsule!.holderProfileId !== (base.credential_profile?.profile_id ?? null)
+      (this.capsule
+        ? this.capsule.holderProfileId
+        : (facts.runSpec.credential_profile?.profile_id ?? null)) !==
+        (base.credential_profile?.profile_id ?? null)
     )
-      return this.stopUnprovedWriter(cause);
+      return this.stopMove(null, cause);
     if (
       cause === "vendor_limit" &&
       this.deps.adapter.id === "claude" &&
       this.capsule?.holderProfileId === (facts.runSpec.credential_profile?.profile_id ?? null)
     )
-      this.holderLimit = vendorReset(this.resolvedLimit(facts)) ?? this.holderLimit;
+      this.holderLimit = vendorReset(resolveTryLimit(this.limit, facts)) ?? this.holderLimit;
     const composed = await composeContinuedTry(
       {
         deps: this.deps,
@@ -560,6 +559,7 @@ export class InRunContinuity {
         nativeRejected: this.nativeRejected,
         sourceLimit: this.holderLimit,
         expectedMoveSource: reversedMove?.sourceProof,
+        threadPacket,
         tryIndex: this.tryIndex,
         uncertainInput: uncertainInputFor(
           this.deps.runDir,

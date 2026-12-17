@@ -3,8 +3,27 @@ import { HarnessRunSpec as HarnessRunSpecSchema } from "@claudexor/schema";
 import { emitTransientRetryPlan } from "./laneStreamEvents.js";
 import { transientRetryDelayMs } from "./runSupport.js";
 import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
+import type { ContinuityResult } from "./continuity.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
+
+export function resolveTryLimit(limit: LimitEvidenceState | null, facts: TryFacts) {
+  return (
+    limit ??
+    (facts.sawTypedLimit && facts.lastLimit ? { ...facts.lastLimit, constraintId: null } : null)
+  );
+}
+
+export function agyActionableLimit(
+  deps: InRunContinuityDeps,
+  limit: LimitEvidenceState | null,
+  facts: TryFacts,
+) {
+  const observed = resolveTryLimit(limit, facts);
+  return (
+    deps.adapter.id === "agy" && Boolean(observed?.resetsAt || observed?.reopening === "unknown")
+  );
+}
 
 export function nonRotatingTryLimit(
   deps: InRunContinuityDeps,
@@ -53,6 +72,21 @@ export function legacyTransientRetry(
     extra: { ...facts.runSpec.extra },
   });
   return { kind: "continue", spec, delayMs };
+}
+
+/** The previous turn opened a native session whose writer was not proved gone.
+ * A retry can proceed via the evidence carrier only; null means stop. */
+export async function planWithheldResumeRetry(
+  deps: InRunContinuityDeps,
+  facts: TryFacts,
+  limit: LimitEvidenceState | null,
+): Promise<{ retry: AfterTryVerdict; packet?: ContinuityResult | null } | null> {
+  if (!facts.sawRetryable) return null;
+  if (!facts.rawDeliverableEmpty || facts.nativeTry >= deps.retryPolicy.maxRetries)
+    return { retry: { kind: "break" } };
+  const packet = await deps.readThreadPacket?.(facts.runSpec).catch(() => null);
+  if (!packet?.packetMarkdown && !deps.seed?.evidenceSources?.length) return null;
+  return { retry: legacyTransientRetry(deps, facts, limit), packet };
 }
 
 export function transportRetry(

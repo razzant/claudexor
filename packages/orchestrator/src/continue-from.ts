@@ -279,7 +279,7 @@ export async function openContinuity(
     (deps.adapter.continuity?.settledMove
       ? readSessionCapsule(join(pred.runDir, "attempts", pred.attemptId))
       : null);
-  const handover =
+  const settled =
     custodyCapsule?.harness === deps.adapter.id
       ? await deps.adapter.continuity?.settledMove?.({
           nativeSessionId: custodyCapsule.nativeSessionId,
@@ -287,9 +287,24 @@ export async function openContinuity(
           attemptId: pred.attemptId,
         })
       : undefined;
+  const handover = settled?.kind === "verified" ? settled : null;
+  const unverified = settled?.kind === "unverified";
   const capsule =
-    handover && (priorCapsule || handover.outcome === "reversed") ? handover.capsule : priorCapsule;
-  if (handover?.note)
+    handover && (priorCapsule || handover.outcome === "reversed")
+      ? handover.capsule
+      : unverified
+        ? null
+        : priorCapsule;
+  if (unverified) {
+    if (custodyCapsule) deps.withholdNativeSession?.(custodyCapsule.nativeSessionId);
+    emitMoveCustodyStatus(
+      deps.emit,
+      deps.adapter.id,
+      settled.note,
+      { code: "native_session_move_source_unverified" },
+      deps.attemptId,
+    );
+  } else if (handover?.note)
     emitMoveCustodyStatus(
       deps.emit,
       "claude",
@@ -301,15 +316,14 @@ export async function openContinuity(
   const sourceId = capsule ? capsule.holderProfileId : targetId;
   const facts: CarrierFacts = {
     capsule,
-    acted: pred.acted,
+    acted: pred.acted || unverified,
     cause: pred.cause,
     sourceProfile: profileRef(deps, spec, sourceId, capsule?.file),
     targetProfile: profileRef(deps, spec, targetId),
     effectiveModel: pred.observedModel ?? spec.model_hint ?? null,
     preference: claudeMovePreference(deps, capsule, targetId, from.preference),
     adapter: deps.adapter,
-    // A terminal block that dropped the session names none: no capsule is held.
-    nativeRejected: false,
+    nativeRejected: unverified,
   };
   // A route that cannot read files gets the complete work order the index cuts inline.
   const wholeWorkOrder = readlessWorkOrder(deps.route, pred.workOrder, spec.prompt);
@@ -335,6 +349,7 @@ export async function openContinuity(
     targetCwd: deps.cwd,
     disposableRoot: deps.disposableRoot,
     runId: deps.runId,
+    expectedMoveSource: handover?.sourceProof,
     retainedOutput: pred.output,
     diffStat: pred.diffStat,
     completed,
@@ -455,7 +470,11 @@ export async function openContinuity(
       carrier: prepared.carrier,
       summarized: prepared.carrier === "packet" && prepared.packet.summarized,
       cause: pred.cause,
-      fromProfileId: capsule ? capsule.holderProfileId : pred.profileId,
+      fromProfileId: capsule
+        ? capsule.holderProfileId
+        : unverified && custodyCapsule
+          ? custodyCapsule.holderProfileId
+          : pred.profileId,
       toProfileId: targetId,
       // History quality follows the chosen session's own record, never the carrier word.
       memory: native ? (pred.sessionMemory ?? "unknown") : "partial",

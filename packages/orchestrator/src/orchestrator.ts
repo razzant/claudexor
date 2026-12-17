@@ -2865,12 +2865,10 @@ export class Orchestrator {
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
-      ...continuityThreadServices(
-        runInput,
-        adapter.id,
-        lane.publish,
-        () => this.config(repoRoot)?.global,
-      ),
+      ...continuityThreadServices(runInput, adapter.id, lane.publish, {
+        config: () => this.config(repoRoot)?.global,
+        store: (input) => this.artifactStore(input),
+      }),
     };
   }
 
@@ -3252,6 +3250,7 @@ export class Orchestrator {
         if (
           !run.errored &&
           !run.telemetry.creditContinuationStopped &&
+          !run.moveStopped &&
           !input.signal?.aborted &&
           candidateContinuationCount === 0
         ) {
@@ -6954,6 +6953,7 @@ export class Orchestrator {
           // session; on completion it supersedes the exhausted attempt.
           if (
             last?.status === "success" &&
+            !last.moveStopped &&
             continuationCount === 0 &&
             !budgetStopped &&
             !routed.quotaAdmission.recentTimeout

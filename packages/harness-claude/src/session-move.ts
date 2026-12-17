@@ -16,6 +16,7 @@ import {
   openMove,
   readMove,
   settleMoveRecord,
+  settledMoveHandover,
   updateMove,
   parkMove,
   recoverMove,
@@ -384,43 +385,36 @@ export async function settledClaudeMove(ref: {
   nativeSessionId: string;
   runId: string;
   attemptId: string;
-}): Promise<SettledSessionMove | null> {
+}): Promise<SettledSessionMove> {
+  const unverified = (note: string): SettledSessionMove => ({ kind: "unverified", note });
   try {
     const initial = readMove(ref.nativeSessionId);
-    if (initial?.runId !== ref.runId || initial.binding?.attemptId !== ref.attemptId) return null;
+    if (initial?.runId !== ref.runId || initial.binding?.attemptId !== ref.attemptId)
+      return { kind: "absent" };
     await reconcileClaudeMove(ref.nativeSessionId);
     const record = readMove(ref.nativeSessionId);
-    if (!record || record.nonce !== initial.nonce || !record.binding) return null;
+    if (!record || record.nonce !== initial.nonce || !record.binding)
+      return unverified("Claude move custody changed during reconciliation.");
     if (
       record.state !== "settled" &&
       (record.state !== "accepted" || !targetContinued(record) || !(await moveWriterGone(record)))
     )
-      return null;
+      return unverified("Claude move custody is unresolved.");
     const outcome = record.state === "accepted" ? "accepted" : record.outcome;
-    if (!outcome) return null;
+    if (!outcome) return unverified("The Claude move has no verified outcome.");
+    let sourceProof: SessionMoveSourceProof | undefined;
     if (outcome === "reversed") {
       verifyMoveStores(record);
-      if (record.kind === "same_store") sharedSourcePrefix(record);
-      else if (!verifiedOwnedFile(fingerprint(record.source), record.restored ?? record.original))
-        return null;
+      const restored = record.restored ?? record.original;
+      const current =
+        record.kind === "same_store" ? sharedSourcePrefix(record) : fingerprint(record.source);
+      if (!verifiedOwnedFile(current, restored))
+        return unverified("Restored Claude transcript no longer matches its recorded version.");
+      sourceProof = { file: record.source, ...proof(current) };
     }
-    const capsule = SessionCapsule.parse(
-      record.binding[outcome === "accepted" ? "target" : "source"],
-    );
-    if (
-      capsule.harness !== "claude" ||
-      capsule.nativeSessionId !== record.sid ||
-      capsule.file !== record[outcome === "accepted" ? "target" : "source"]
-    )
-      return null;
-    return {
-      outcome,
-      capsule,
-      limit: (outcome === "accepted" ? record.targetLimit : record.binding.sourceLimit) ?? null,
-      note: record.note ?? null,
-    };
-  } catch {
-    return null;
+    return settledMoveHandover(record, outcome, sourceProof);
+  } catch (error) {
+    return unverified(`Could not verify the Claude move: ${detail(error)}`);
   }
 }
 

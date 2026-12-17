@@ -3331,6 +3331,8 @@ Code 2.1.283 or newer supplies the prompt UUID list used to verify an engine
 move when the resumed turn finishes with text only; an older CLI without that
 list and without observed tool or thinking activity leaves the source holder
 in place.
+On macOS and Windows, native recovery after an unproved launch can remain
+unavailable indefinitely; use the retained evidence packet while custody is open.
 To omit the flag for all runs, set
 `harnesses.claude.allow_account_switch: false` in `config.yaml` (absent = on).
 This does not disable moves or change the user's `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`.
@@ -3357,6 +3359,9 @@ run failure. Deltas: only MAIN-conversation `content_block_delta`/`text_delta`
 frames surface (flagged `delta`); subagent frames (`parent_tool_use_id`) and
 block/lifecycle frames never do. A complete message follows only a block the
 CLI completes: a stream cut short leaves its fragments without one.
+On the ordinary unpinned `fail` / `ask` path, a typed rate-limit observation
+can itself populate transient telemetry. A transient-exhaustion report on that
+path can therefore describe a quota refusal without a preceding transport failure.
 Speech identity: the parser keys only observed main-conversation lifecycles.
 Each `message_start` … `message_stop` is one response incarnation, and each
 text block in it (`content_block_start` … `content_block_stop`) gets one opaque

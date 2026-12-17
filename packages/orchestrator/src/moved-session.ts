@@ -96,13 +96,6 @@ export class PendingMove {
   sourceProof?: SessionMoveSourceProof;
   stopReason?: "carried_state_rejected" | "custody_unresolved";
 
-  mustStopWithError(errored: boolean): boolean {
-    return (
-      this.stopReason !== undefined &&
-      (this.outcome !== "accepted" || errored || this.stopReason === "carried_state_rejected")
-    );
-  }
-
   /** One terminal 429, no work of B's own, and A's original preimage still present. */
   canHopAfterQuota(facts: TryFacts, before: string | null | undefined, quotaBeforeWork: boolean) {
     return (

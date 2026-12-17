@@ -20,6 +20,7 @@ import type { ContinuedTry } from "./inrun-continuity-carrier.js";
 import type { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import type { PredecessorEvidenceSource } from "./continuation-evidence.js";
 import type { LaterAttempt } from "./continuation-later.js";
+import type { ContinuityResult } from "./continuity.js";
 
 type ContinuityEmit = (type: RunEventType, payload: Record<string, unknown>) => void;
 
@@ -80,6 +81,10 @@ export interface InRunContinuityDeps {
   };
   /** The same native-thread publication path as the lane's ordinary started event. */
   publishThreadSession?: (event: HarnessEvent, movedFrom?: string | null) => boolean;
+  /** Remove this exact native binding from the current run's own resume map. */
+  withholdNativeSession?: (nativeSessionId: string) => void;
+  /** Rebuild the prior thread context mechanically when its vendor history is unsafe. */
+  readThreadPacket?: (spec: HarnessRunSpec) => Promise<ContinuityResult>;
   /** The model-governed route: an attested model is pinned only if it lists the id;
    * its manifest transport tells whether its process can read a file path. */
   route?: ModelGovernedRoute & Partial<Pick<RoutedAdapter, "implementationTransport">>;

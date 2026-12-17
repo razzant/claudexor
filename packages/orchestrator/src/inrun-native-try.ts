@@ -1,6 +1,11 @@
 /** Stream identity and positive completion evidence of one physical try. */
 import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
-import type { ContinuityIdentityCheck, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+import type {
+  ContinuityIdentityCheck,
+  HarnessEvent,
+  HarnessRunSpec,
+  SessionCapsule,
+} from "@claudexor/schema";
 import { marksAgentProgress, type AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { TryModels } from "./inrun-continuity-receipt.js";
 import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
@@ -33,6 +38,31 @@ export class NativeTry {
 
   get writerGone(): boolean {
     return this.writerReaped || (this.writerExitObserved && !this.writerUnconfirmed);
+  }
+
+  unprovedClaudeHolder(harness: string, capsule: SessionCapsule | null): boolean {
+    return (
+      harness === "claude" &&
+      !this.writerGone &&
+      (capsule !== null || (this.expected !== null && this.writerUnconfirmed))
+    );
+  }
+
+  withholdUnprovedWriter(
+    deps: InRunContinuityDeps,
+    facts: TryFacts,
+    capsule: SessionCapsule | null,
+    move?: PendingMove,
+  ): boolean {
+    if (
+      move ||
+      !(facts.harnessErrored || this.writerUnconfirmed) ||
+      !this.unprovedClaudeHolder(deps.adapter.id, capsule)
+    )
+      return false;
+    const sid = this.expected ?? capsule?.nativeSessionId;
+    if (sid) deps.withholdNativeSession?.(sid);
+    return true;
   }
 
   dispatchContext(deps: InRunContinuityDeps, move?: PendingMove) {
@@ -113,8 +143,8 @@ export class NativeTry {
     }
     const rejected =
       this.expected !== null && (deps.adapter.continuity?.rejectsCarriedState?.(ev) ?? false);
+    this.carriedStateRejected ||= rejected;
     if (move) {
-      this.carriedStateRejected ||= rejected;
       if (this.identity === "matched_before_effects") {
         if (ev.type === "status" && typeof ev.payload?.["claude_result_success"] === "boolean")
           this.success = ev.payload["claude_result_success"] === true;

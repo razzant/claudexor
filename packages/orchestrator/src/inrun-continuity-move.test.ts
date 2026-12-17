@@ -683,9 +683,10 @@ function quota(row: string, resets_at: string, used_ratio: number): QuotaSnapsho
   } as QuotaSnapshot;
 }
 
-it.each(["a", "b", "pinned-b"])(
-  "actual pool exhaustion keeps A's window; later continueFrom uses %s",
+it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b"])(
+  "R1: actual pool exhaustion keeps A's window; later continueFrom uses %s",
   async (nextHolder) => {
+    const unverified = nextHolder.startsWith("unverified-");
     const aReset = new Date(Date.now() + 7_200_000).toISOString();
     const bReset = new Date(Date.now() + 3_600_000).toISOString();
     const snapshots: QuotaSnapshot[] = [];
@@ -703,6 +704,7 @@ it.each(["a", "b", "pinned-b"])(
           return;
         }
         snapshots.push(quota("b", bReset, 1));
+        if (unverified) appendFileSync(transcript("b"), "retained B fixture\n");
         yield init(ctx.emit);
         yield ctx.emit({
           type: "error",
@@ -719,9 +721,24 @@ it.each(["a", "b", "pinned-b"])(
       resetsAt: aReset,
       session: { holderProfileId: "a", nativeSessionId: SID },
     });
-    expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
+    const original = readFileSync(transcript("a"), "utf8");
+    expect(original).toContain(DECISION);
     expect(existsSync(transcript("b"))).toBe(false);
-    const holder = nextHolder === "a" ? "a" : "b";
+    const retainedOriginal = `${transcript("a")}.fixture-original`;
+    let bEvidence: string | undefined;
+    const replacement = '{"fixture":"not the verified restoration"}\n';
+    if (unverified) {
+      const name = readdirSync(dirname(transcript("b"))).find((file) =>
+        file.endsWith(".unaccepted"),
+      );
+      expect(name).toBeDefined();
+      bEvidence = join(dirname(transcript("b")), name!);
+      expect(readFileSync(bEvidence, "utf8")).toBe(`${original}retained B fixture\n`);
+      renameSync(transcript("a"), retainedOriginal);
+      writeFileSync(transcript("a"), replacement);
+    }
+    const holder = nextHolder.endsWith("a") ? "a" : "b";
+    const dispatches: { profile: string; resume: string | null; consent: boolean }[] = [];
     const next = await run({
       mode: "ask",
       harnessId: "claude",
@@ -743,6 +760,21 @@ it.each(["a", "b", "pinned-b"])(
         },
       },
       script: function* (ctx) {
+        if (unverified) {
+          dispatches.push({
+            profile: ctx.profile,
+            resume: ctx.resume,
+            consent: Boolean(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec)),
+          });
+          yield init(ctx.emit, ctx.resume ?? "fresh-packet");
+          yield ctx.emit({
+            type: "message",
+            text: "continued from retained evidence",
+            final: true,
+          });
+          yield completed(ctx.emit);
+          return;
+        }
         expect(ctx.profile).toBe(holder);
         expect(ctx.resume).toBe(SID);
         expect(Boolean(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec))).toBe(
@@ -756,6 +788,24 @@ it.each(["a", "b", "pinned-b"])(
         yield completed(ctx.emit);
       },
     });
+    if (unverified) {
+      expect(dispatches).toEqual([{ profile: holder, resume: null, consent: false }]);
+      expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+      expect(next.receipts[0]).toMatchObject({ carrier: "packet", from: { profileId: "a" } });
+      expect(next.events).toContainEqual(
+        expect.objectContaining({
+          type: "harness.event",
+          payload: expect.objectContaining({
+            payload: expect.objectContaining({ code: "native_session_move_source_unverified" }),
+          }),
+        }),
+      );
+      expect(readFileSync(transcript("a"), "utf8")).toBe(replacement);
+      expect(readFileSync(retainedOriginal, "utf8")).toBe(original);
+      expect(readFileSync(bEvidence!, "utf8")).toBe(`${original}retained B fixture\n`);
+      expect(existsSync(transcript("b"))).toBe(false);
+      return;
+    }
     expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
     expect(next.receipts[0]).toMatchObject({
       carrier: holder === "a" ? "native" : "native_moved",
@@ -1372,23 +1422,38 @@ const FAILING_GATE = {
   tests: [{ program: process.execPath, args: ["-e", "process.exit(1)"], envAllowlist: [] }],
 };
 
-it("MUST/NR5-B2: an ordinary successful truncated drain still evaluates and can repair", async () => {
-  const o = await run({
-    mode: "agent",
-    harnessId: "claude",
-    profiles: ["a"],
-    storeRoot: storeRoot(),
-    continuity: continuity(),
-    input: FAILING_GATE,
-    script: function* (ctx) {
-      if (ctx.tryOfProfile === 1) seedSession(storeRoot(), "a", SID);
-      writeFileSync(join(ctx.spec.cwd, "answer.txt"), `edit ${ctx.tryOfProfile}\n`);
-      yield* finishedTurn(ctx, { output_drain: "truncated" });
-    },
-  });
-  expect(o.spawns).toHaveLength(2);
-  expect(o.result.facts).toMatchObject({ checks: "failed", reason: "checks_failed" });
-});
+it.each(["fresh truncated", "bound truncated", "bound confirmed"])(
+  "R2 repair / MUST / NR5-B2: %s evaluates and repairs without an unproved SID",
+  async (kind) => {
+    const bound = kind.startsWith("bound");
+    const truncated = kind.endsWith("truncated");
+    seedSession(storeRoot(), "a", SID);
+    const o = await run({
+      mode: "agent",
+      harnessId: "claude",
+      profiles: ["a"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      input: {
+        ...FAILING_GATE,
+        ...(bound ? { resumeSessions: { claude: { sessionId: SID, profileId: "a" } } } : {}),
+      },
+      script: function* (ctx) {
+        writeFileSync(join(ctx.spec.cwd, "answer.txt"), `edit ${ctx.tryOfProfile}\n`);
+        if (ctx.tryOfProfile === 1)
+          return yield* finishedTurn(ctx, truncated ? { output_drain: "truncated" } : {});
+        yield init(ctx.emit, ctx.resume ?? "fresh-repair");
+        yield ctx.emit({ type: "message", text: "repaired", final: true });
+        yield completed(ctx.emit);
+      },
+    });
+    expect(o.spawns.map((s) => s.resume)).toEqual([
+      bound ? SID : null,
+      bound && !truncated ? SID : null,
+    ]);
+    expect(o.result.facts).toMatchObject({ checks: "failed", reason: "checks_failed" });
+  },
+);
 
 it.each(["pinned quota", "context", "permission", "turn limit", "fallback"])(
   "NR5-B2: an ordinary truncated drain preserves the %s path",
@@ -1566,6 +1631,185 @@ it.each(["deny path", "Git capture refusal", "requested review"])(
     const decision = join(o.result.runDir, "final", "decision.yaml");
     if (existsSync(decision))
       expect(readFileSync(decision, "utf8")).not.toMatch(/apply_recommendation: apply(?:\s|$)/);
+  },
+);
+
+it.each(["truncated", "confirmed", "missing context", "no init"])(
+  "R2 transient: %s writer exit on an ordinary resume",
+  async (exit) => {
+    seedSession(storeRoot(), "a", SID);
+    const priorPrompt = "A retained thread decision is needed for this turn.";
+    const o = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      maxRetries: 1,
+      input: {
+        resumeSessions: { claude: { sessionId: SID, profileId: "a" } },
+        ...(exit === "missing context"
+          ? {}
+          : {
+              threadId: "writer-fixture",
+              threadContinuity: {
+                turnId: "current-turn",
+                profileId: "a",
+                priorTurns: [{ id: "prior-turn", prompt: priorPrompt, runId: null }],
+                laneCheckpoints: [{ harness: "claude", profileId: "a", turnId: "prior-turn" }],
+              },
+            }),
+      },
+      script: function* (ctx) {
+        if (ctx.tryOfProfile === 2) {
+          yield init(ctx.emit, ctx.resume ?? "fresh-retry");
+          yield ctx.emit({ type: "message", text: "completed after transient", final: true });
+          yield completed(ctx.emit);
+          return;
+        }
+        if (exit !== "no init") yield init(ctx.emit);
+        yield* claudeApiRetryEvents(
+          { error: "fixture network interruption", retry_delay_ms: 1 },
+          ctx.spec.session_id,
+          new Date().toISOString(),
+        );
+        yield ctx.emit({ type: "error", error: "fixture network interruption" });
+        yield ctx.emit({
+          type: "completed",
+          payload: { exit_code: 1, ...(exit === "confirmed" ? {} : { output_drain: "truncated" }) },
+        });
+      },
+    });
+    if (exit === "missing context") {
+      expect(spawnsOf(o)).toEqual([["a", SID]]);
+      expect(o.result.summary).toContain("writer termination is unconfirmed");
+      expect(o.resumable?.session).toBeNull();
+      return;
+    }
+    expect(spawnsOf(o)).toEqual([
+      ["a", SID],
+      ["a", exit === "confirmed" ? SID : null],
+    ]);
+    expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+    if (exit !== "confirmed") {
+      expect(o.spawns[1]?.prompt).toContain(priorPrompt);
+      expect(o.receipts[0]).toMatchObject({ carrier: "packet", memory: "partial" });
+    }
+  },
+);
+
+it.each(["unconfirmed", "confirmed"])(
+  "R2 structural: %s writer exit on an ordinary resume",
+  async (exit) => {
+    seedSession(storeRoot(), "a", SID);
+    const o = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a", "b"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      input: { resumeSessions: { claude: { sessionId: SID, profileId: "a" } } },
+      script: function* (ctx) {
+        if (ctx.profile === "b") {
+          yield init(ctx.emit, "fresh-rotation");
+          yield ctx.emit({ type: "message", text: "structural replay", final: true });
+          yield completed(ctx.emit);
+          return;
+        }
+        yield init(ctx.emit);
+        yield ctx.emit({ type: "error", error: "fixture terminal failure" });
+        yield ctx.emit({
+          type: "completed",
+          payload: {
+            exit_code: 1,
+            ...(exit === "unconfirmed" ? { termination_unconfirmed: true } : {}),
+          },
+        });
+      },
+    });
+    if (exit === "unconfirmed") {
+      expect(spawnsOf(o)).toEqual([["a", SID]]);
+      expect(o.resumable?.session).toBeNull();
+    } else {
+      expect(spawnsOf(o)).toEqual([
+        ["a", SID],
+        ["b", null],
+      ]);
+      expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+    }
+  },
+);
+
+it("R3: a definitive 400 on the carried state vetoes a previous transient", async () => {
+  seedSession(storeRoot(), "a", SID);
+  const o = await run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    maxRetries: 1,
+    input: { resumeSessions: { claude: { sessionId: SID, profileId: "a" } } },
+    script: function* (ctx) {
+      yield init(ctx.emit);
+      yield* claudeApiRetryEvents(
+        { error: "fixture network interruption", retry_delay_ms: 1 },
+        ctx.spec.session_id,
+        new Date().toISOString(),
+      );
+      yield* refusedTurn(ctx, 400);
+    },
+  });
+  expect(spawnsOf(o)).toEqual([["a", SID]]);
+  expect(o.result.lifecycle).toBe("failed");
+  expect(o.resumable?.session).toBeNull();
+});
+
+it.each(["ask", "agent"] as const)(
+  "Neon D-16d: %s does not start a one-shot continuation over unresolved moved custody",
+  async (mode) => {
+    let launches = 0;
+    const o = await run({
+      mode,
+      harnessId: "claude",
+      profiles: ["a", "b"],
+      storeRoot: storeRoot(),
+      continuity: withoutCensus(),
+      input: { inPlace: false },
+      script: function* (ctx) {
+        if (++launches > 2) {
+          yield init(ctx.emit, "fresh-over-unsettled-writer");
+          yield ctx.emit({ type: "message", text: "unexpected one-shot", final: true });
+          yield completed(ctx.emit);
+          return;
+        }
+        if (ctx.profile === "a") return yield* prior(ctx);
+        yield init(ctx.emit);
+        appendFileSync(transcript("b"), "verified partial work\n");
+        yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+        for (const ev of createClaudeParser()(
+          {
+            type: "result",
+            subtype: "success",
+            is_error: true,
+            terminal_reason: "rapid_refill_breaker",
+          },
+          ctx.spec.session_id,
+        ) ?? [])
+          yield ctx.emit(ev);
+        yield ctx.emit({ type: "completed", payload: { exit_code: 0, output_drain: "truncated" } });
+      },
+    });
+    expect(spawnsOf(o)).toEqual([
+      ["a", null],
+      ["b", SID],
+    ]);
+    expect(o.events.map((e) => e.type)).not.toContain("run.continuation");
+    expect(receiptsOf(o)[0]?.payload).toMatchObject({
+      move_outcome: "accepted",
+      move_stop_reason: "custody_unresolved",
+    });
+    expect(readFileSync(transcript("b"), "utf8")).toContain("verified partial work");
   },
 );
 

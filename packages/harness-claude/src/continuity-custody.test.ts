@@ -725,13 +725,14 @@ describe("Claude move custody", () => {
     expect(
       await settledClaudeMove({ nativeSessionId: sid, runId: "r1", attemptId: "a01" }),
     ).toMatchObject({
+      kind: "verified",
       outcome: "accepted",
       capsule: { holderProfileId: "b", file: c.target.file },
       limit: null,
     });
     expect(
       await settledClaudeMove({ nativeSessionId: sid, runId: "other", attemptId: "a01" }),
-    ).toBeNull();
+    ).toEqual({ kind: "absent" });
     expect(acceptedClaudeSubscription(sid, b)).toEqual({ id: "b", binding: "b-binding" });
     expect(acceptedClaudeSubscription(sid, a)).toBeNull();
     const verified = readFileSync(c.target.file, "utf8");

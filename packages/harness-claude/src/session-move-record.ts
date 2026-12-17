@@ -14,7 +14,10 @@ import {
   type MoveLimit,
   type MovedSubscription,
   type SessionMoveBinding,
+  type SessionMoveSourceProof,
+  type SettledSessionMove,
 } from "@claudexor/core";
+import { SessionCapsule } from "@claudexor/schema";
 import { claudexorOwnedRoot } from "@claudexor/util";
 import {
   sameStore,
@@ -67,6 +70,33 @@ export interface MoveRecord {
   note?: string | null;
   grant?: HolderGrant;
 }
+/** Project a reconciled record only when its binding still names the held file. */
+export function settledMoveHandover(
+  record: MoveRecord,
+  outcome: NonNullable<MoveRecord["outcome"]>,
+  sourceProof: SessionMoveSourceProof | undefined,
+): SettledSessionMove {
+  const side = outcome === "accepted" ? "target" : "source";
+  const capsule = SessionCapsule.parse(record.binding?.[side]);
+  if (
+    capsule.harness !== "claude" ||
+    capsule.nativeSessionId !== record.sid ||
+    capsule.file !== record[side]
+  )
+    return {
+      kind: "unverified",
+      note: "The Claude move is no longer bound to the recorded transcript.",
+    };
+  return {
+    kind: "verified",
+    outcome,
+    capsule,
+    limit: (side === "target" ? record.targetLimit : record.binding?.sourceLimit) ?? null,
+    note: record.note ?? null,
+    ...(sourceProof ? { sourceProof } : {}),
+  };
+}
+
 const held = new Set<string>();
 const ownedRoot = () => normalizeThroughExistingAncestor(claudexorOwnedRoot());
 const pathFor = (sid: string) => {

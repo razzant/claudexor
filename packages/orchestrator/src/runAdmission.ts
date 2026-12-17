@@ -178,6 +178,8 @@ export function prepareRunAdmission(
     ...resolved,
     runId,
     taskId: resolved.taskId ?? newId("task"),
+    // An attempt can withhold a stale binding from later repairs in THIS run.
+    ...(resolved.resumeSessions ? { resumeSessions: { ...resolved.resumeSessions } } : {}),
     onDelegatedLedgerAttached,
   };
   if (resolved.delegate === true) {

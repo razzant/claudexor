@@ -522,7 +522,7 @@ export interface HarnessContinuityCapability {
     nativeSessionId: string;
     runId: string;
     attemptId: string;
-  }): Promise<SettledSessionMove | null>;
+  }): Promise<SettledSessionMove>;
   locate(
     ref: { nativeSessionId: string; cwd: string },
     env: EnvMap,

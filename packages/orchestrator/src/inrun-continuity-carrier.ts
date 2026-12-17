@@ -29,6 +29,7 @@ import {
 } from "./continuation-evidence-io.js";
 import { completeInputPath, type UncertainInput } from "./continuation-input.js";
 import { continuationNotice, packetContinuationPrompt } from "./continuity-notice.js";
+import type { ContinuityResult } from "./continuity.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
 import { rotateSpecOnTypedLimit, type EmitFn } from "./credential-profile-rotation.js";
@@ -59,6 +60,7 @@ export interface ContinuedTry {
   from?: { runId: string; attemptId: string };
   workspace?: RunContinuityReceipt["workspace"];
   summarized: boolean;
+  packetTurns?: number;
   /** Set only when a native_moved carrier invoked the source's retirement. */
   sourceRetirement?: RunContinuityReceipt["sourceRetirement"];
   /** A native_moved try whose target has not accepted the session yet. */
@@ -117,6 +119,7 @@ export interface ContinuedTryContext {
    * target does not accept the session. */
   sourceLimit?: LimitEvidenceState | null;
   expectedMoveSource?: SessionMoveSourceProof;
+  threadPacket?: ContinuityResult | null;
 }
 
 export interface ComposedContinuedTry {
@@ -156,7 +159,14 @@ export async function composeContinuedTry(
   const effectiveModel = facts.telemetry.observedModel ?? base.model_hint ?? null;
   const carrierFacts: CarrierFacts = {
     capsule: ctx.capsule,
-    acted: ctx.acted,
+    // A previously resumed turn with retained context still needs a packet
+    // when its writer is unproved, even before it produced any new work.
+    acted:
+      ctx.acted ||
+      (deps.adapter.id === "claude" &&
+        ctx.nativeRejected &&
+        facts.runSpec.resume_session_id != null &&
+        Boolean(ctx.threadPacket?.packetMarkdown || deps.seed?.evidenceSources?.length)),
     cause,
     sourceProfile: profileRef(
       deps,
@@ -261,7 +271,10 @@ export async function composeContinuedTry(
     const modelHint = base.model_hint ?? (pinned ? attested : null);
     const continued: ContinuedTry = {
       carrier: prepared.carrier,
-      summarized: prepared.carrier === "packet" && prepared.packet.summarized,
+      summarized:
+        prepared.carrier === "packet" &&
+        (prepared.packet.summarized || ctx.threadPacket?.disclosure.summarized === true),
+      packetTurns: ctx.threadPacket?.disclosure.packetTurns,
       cause,
       fromProfileId: move ? move.source.holderProfileId : from,
       toProfileId: to,
@@ -277,13 +290,19 @@ export async function composeContinuedTry(
       mkdirSync(dir, { recursive: true });
       const evidencePath = join(dir, `evidence-index-try${ctx.tryIndex + 1}.md`);
       writeFileSync(evidencePath, prepared.packet.markdown);
+      let threadNotice = "";
+      if (ctx.threadPacket?.packetMarkdown) {
+        const threadPath = join(dir, `thread-context-try${ctx.tryIndex + 1}.md`);
+        writeFileSync(threadPath, ctx.threadPacket.packetMarkdown);
+        threadNotice = `\n\nEarlier thread context (complete packet at ${threadPath}):\n\n${ctx.threadPacket.inlineMarkdown ?? ""}`;
+      }
       const spec = HarnessRunSpecSchema.parse({
         ...base,
         model_hint: modelHint,
         resume_session_id: null,
         prompt: packetContinuationPrompt({
           originalPrompt: deps.firstPrompt,
-          notice,
+          notice: notice + threadNotice,
           evidencePath,
           evidenceMarkdown: prepared.packet.markdown,
           completed,

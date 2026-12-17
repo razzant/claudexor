@@ -46,12 +46,17 @@ export interface MovedThreadHandover {
   target: SessionCapsule;
 }
 
-export interface SettledSessionMove {
-  outcome: "accepted" | "reversed";
-  capsule: SessionCapsule;
-  limit: MoveLimit | null;
-  note: string | null;
-}
+export type SettledSessionMove =
+  | { kind: "absent" }
+  | { kind: "unverified"; note: string }
+  | {
+      kind: "verified";
+      outcome: "accepted" | "reversed";
+      capsule: SessionCapsule;
+      limit: MoveLimit | null;
+      note: string | null;
+      sourceProof?: SessionMoveSourceProof;
+    };
 
 export interface SessionMoveReversal {
   restored: boolean;
