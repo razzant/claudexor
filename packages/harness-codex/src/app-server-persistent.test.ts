@@ -94,6 +94,8 @@ interface Script {
   cleanupBarrier?: Promise<void>;
   /** Reported with the thread reply, before this run dispatched `turn/start`. */
   beforeTurn?: Frame[];
+  /** Frames the server reports before it replies to thread/start. */
+  beforeThreadReply?: Frame[];
   /** Root frames inside this run's turn `turn-1`. */
   inTurn?: Frame[];
   /** `turn-1`'s start and its frames arrive before the turn/start reply. */
@@ -145,7 +147,8 @@ function scriptedCodex(script: Script, requests: Request[]): typeof spawnProcess
           reply(id, method, script.list ?? listing(["low", "high", "persistent"]));
         else if (method === "config/read")
           reply(id, method, { config: { model_context_window: 272_000 } });
-        else if (method === "thread/start" || method === "thread/resume")
+        else if (method === "thread/start" || method === "thread/resume") {
+          if (method === "thread/start") push(...(script.beforeThreadReply ?? []));
           reply(
             id,
             method,
@@ -155,7 +158,7 @@ function scriptedCodex(script: Script, requests: Request[]): typeof spawnProcess
             },
             ...(script.beforeTurn ?? []),
           );
-        else if (method === "turn/start") {
+        } else if (method === "turn/start") {
           const turnReply = { id, result: { turn: script.unnamedTurn ? {} : { id: "turn-1" } } };
           const turn = [turnStarted("turn-1"), ...(script.inTurn ?? [])];
           push(...(script.earlyTurn ? [...turn, turnReply] : [turnReply, ...turn]));
@@ -861,6 +864,26 @@ describe("an exact run's own root turns", () => {
       (await collect({ echo: { model: "model-a", reasoningEffort: "max" } }, { mode: false })).told,
     ).toEqual([]);
   });
+
+  it.each([false, true])(
+    "binds the first start after dispatch when a fresh thread's reply names no turn (early: %s)",
+    async (earlyTurn) => {
+      // A start queued with the thread reply is no turn of this run, whichever
+      // side of the reply the run's own start arrives on.
+      const { events, told } = await collect({
+        unnamedTurn: true,
+        beforeThreadReply: [turnStarted("turn-old")],
+        earlyTurn,
+      });
+      expect(startedEvent(events)?.payload).toMatchObject({
+        native_session_id: "thread-1",
+        native_turn_id: "turn-1",
+      });
+      expect(told).toEqual(["turn-1"]);
+      expect(events.filter((event) => event.final).map((event) => event.text)).toEqual(["Done."]);
+      expect(completedPayload(events)).toMatchObject({ native_turn_id: "turn-1" });
+    },
+  );
 
   it.each([false, true])(
     "uses the proven resume anchor for compactions (named: %s)",

@@ -1098,8 +1098,9 @@ before waiting for process cleanup; a missing method before `turn/start` keeps i
 `codex_capability_unsupported` beside such a receipt, while a process failure or
 Stop keeps its own report. Only such a run maps native sleeps, and its sleeps and
 steering reach only its own root turn running where they arrive. A final answer
-must come from that turn too. On resume, if `turn/start` names no turn, the
-start receipt records the mode but no turn ID. An exact turn that completes
+must come from that turn too. If `turn/start` names no turn, an exact fresh
+run takes its anchor only from starts received after dispatch; a resumed run
+records the mode but no turn ID. An exact turn that completes
 without an attributable answer reports an error instead of earlier narration. Exact Retry
 replays it. A `continueFrom` successor must request the mode again; thread turns
 and deferred messages cannot carry it.

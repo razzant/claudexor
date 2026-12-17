@@ -79,12 +79,12 @@ export async function* runCodexAppServer(
   let processFailure: Error | null = null;
   let processStopped = false;
   let completedAnswer = false;
-  let turnAdmitted = false;
   let firstTurnRefused = false;
   let nativeThreadId: string | null = input.spec.resume_session_id ?? null;
   let threadModel: string | null = null;
   let threadConfirmed = false;
   let threadDispatched = false;
+  let turnStartBoundary: number | undefined;
   let legacyTurn: string | null = null;
   const parseState = codexRootParseState(input.spec);
   const compaction = new CodexCompactionObserver(input.spec, input.ownTurn, parseState);
@@ -265,12 +265,12 @@ export async function* runCodexAppServer(
     const threadRequest = method === "thread/start" || method === "thread/resume";
     const needsLive = threadRequest || ["config/read", "model/list", "turn/start"].includes(method);
     if (needsLive && !owned.live()) throw new Error("Codex app-server stopped before dispatch");
-    const handback = method === "turn/start" && turnAdmitted;
+    const handback = method === "turn/start" && turnStartBoundary !== undefined;
     if (method === "turn/start") {
       admitCodexPhysicalSend(input, threadModel);
       if (handback) compaction.admitHandback(() => contextWindow.turnStarted({}, null));
       else if (!input.spec.resume_session_id) compaction.admitFreshApproval();
-      turnAdmitted = true;
+      turnStartBoundary ??= notifications.length;
     }
     const sent = threadRequest ? contextWindow.requestSentHandler(params) : undefined;
     if (threadRequest) threadDispatched = true;
@@ -373,11 +373,10 @@ export async function* runCodexAppServer(
         yield withWindow({ ...event, payload: { ...event.payload, ...cleanup.payload() } });
       return;
     }
-    const rootWasUnknown = nativeThreadId === null;
     nativeThreadId = threadId;
     threadConfirmed = true;
     threadModel = typeof threadResult["model"] === "string" ? threadResult["model"] : null;
-    if (rootWasUnknown) notifications.forEach(observeOwnNotification);
+    if (input.spec.resume_session_id == null) notifications.forEach(observeOwnNotification);
     await waitForCodexMcp(requiredMcpStatuses, nextNotification);
     await waitForCodexBrowser({
       startup: browserStartup,
@@ -394,6 +393,7 @@ export async function* runCodexAppServer(
       sandboxPolicy,
       requiredMcpServers: parseState.requiredMcpServers ?? [],
       request,
+      firstSendBoundary: () => turnStartBoundary ?? 0,
       nextNotification,
       preTurnReadError: rpc.optionalThreadReadError,
     });
@@ -471,7 +471,8 @@ export async function* runCodexAppServer(
         pendingTerminal = compaction.failure() ?? pendingTerminal ?? null;
         const status = pendingTerminal?.["status"];
         const finalAnswer = parseState.lastAgentMessage ?? ""; // terminal parsing consumes it
-        const terminal = compaction.terminalEvents(pendingTerminal, systemError, nativeSystemError);
+        const pushedAtSelection = nativeSystemError;
+        const terminal = compaction.terminalEvents(pendingTerminal, systemError, pushedAtSelection);
         const handback =
           status === "completed" &&
           !(systemError || harnessReportedError || terminal.reportedError === true) &&
@@ -515,7 +516,7 @@ export async function* runCodexAppServer(
           throw new Error("Codex completion was invalidated during process teardown");
         const settledTurn = late ?? pendingTerminal;
         const settled =
-          (late && late !== pendingTerminal) || (nativeSystemError && !systemError)
+          (late && late !== pendingTerminal) || nativeSystemError !== pushedAtSelection
             ? compaction.terminalEvents(settledTurn, fatal, nativeSystemError)
             : terminal;
         harnessReportedError = settled.reportedError ?? harnessReportedError;
@@ -539,7 +540,7 @@ export async function* runCodexAppServer(
       }
     }
   } catch (error) {
-    firstTurnRefused = !turnAdmitted && error instanceof CodexDispatchRefusal;
+    firstTurnRefused = turnStartBoundary === undefined && error instanceof CodexDispatchRefusal;
     const modeRefusal = error instanceof CodexReasoningModeRefusal ? error : null;
     const stopping = cancellation.requested ? cancel() : stopProcess();
     if (modeRefusal)
