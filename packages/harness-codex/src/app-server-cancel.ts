@@ -32,6 +32,13 @@ export class CodexCancellation {
 
   constructor(private readonly deps: CodexCancellationDeps) {}
 
+  /** A confirmed stop already settled the thread. No further RPC is needed. */
+  get stoppedLifecycle(): CodexThreadLifecycle | null {
+    return this.requested && this.quiescent
+      ? { threadStatus: "idle", threadSettled: true, goalActive: false, ownedBackground: [] }
+      : null;
+  }
+
   /** Idempotent: every caller awaits the same cancellation. */
   readonly cancel = (): Promise<void> => {
     if (this.promise) return this.promise;

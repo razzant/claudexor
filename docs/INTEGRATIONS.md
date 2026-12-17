@@ -626,8 +626,9 @@ If `runControlKeys` from `GET /v2/agent-capabilities` includes `strictModel`,
 use `strictModel: true` on a run or thread turn with one explicit harness and
 model to prohibit engine substitutions. Do not retry without it when required.
 If it also lists `reasoningMode` and the harness's `reasoningModes` lists
-`persistent`, such a strict Codex run may send `reasoningMode: "persistent"`
-(without `effort`/`efforts`); it runs exactly or fails before any task is sent.
+`persistent`, a strict Codex run may request `reasoningMode: "persistent"`
+on `POST /v2/runs` only, without `effort` or `efforts`. A thread turn rejects
+this field. If the mode cannot be confirmed, no task is sent.
 
 ## Daemon And Control API
 
@@ -3498,13 +3499,14 @@ under `evidence_policy: stream_only`. Pin: `fixtures/rollout/recorded-*.jsonl`
 (session-rollout records, not stream captures). The one native code the
 adapter translates is the typed usage refusal (`usage_limit_exceeded` here,
 `usageLimitExceeded` on a failed app-server turn or a non-retrying `error`
-frame): it adds a typed `rate_limit` with `reopening: "unknown"` and no reset to
-the same event, once per try, never from the message words. Only root-thread
-frames of the current root turn count, whether they arrive before or after a
-`systemError` settles the run; a sub-agent's refusal never limits the root.
-When the rollout yields no record, the root turn's own wire record
-(`codexErrorInfo` and its words) stays as `vendor_failure` with
-`source: "codex_app_server"`; a readable rollout record replaces it.
+frame): at completion, it adds a typed `rate_limit` with `reopening: "unknown"`
+and no reset once per try, never from the message words. Only the identified
+failed root turn counts, including its errors drained after `systemError`.
+A matching rollout record replaces the wire's `vendor_failure` (`codexErrorInfo`
+and its words, `source: "codex_app_server"`), except that typed records outrank
+words and a typed non-quota failure takes precedence over a conflicting limit.
+If the records disagree on quota, no limit is reported. A legacy `exec` rollout
+without a proven turn ID supplies diagnostics only.
 
 The Codex adapter uses `rollout-file.ts` for observed model, rollout quota, vendor
 failure, continuity locate and move, and retention's `readCodexRolloutHead`. `X.jsonl` and

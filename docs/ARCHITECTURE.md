@@ -1097,7 +1097,12 @@ its `source` the adapter or the serving app-server). The refusal is reported
 before waiting for process cleanup; a missing method before `turn/start` keeps its own
 `codex_capability_unsupported` beside such a receipt, while a process failure or
 Stop keeps its own report. Only such a run maps native sleeps, and its sleeps and
-steering reach only its own root turn running where they arrive. Exact Retry
+steering reach only its own root turn running where they arrive. A final answer
+must come from that turn too. If `turn/start` names no turn, an exact fresh
+run takes its anchor only from starts accepted by the tracker after dispatch,
+excluding rejected repeats of earlier starts. In the same case a resumed run
+records the mode but no turn ID. An exact turn that completes
+without an attributable answer reports an error instead of earlier narration. Exact Retry
 replays it. A `continueFrom` successor must request the mode again; thread turns
 and deferred messages cannot carry it.
 Raw model operations refuse `persistent`.
@@ -1313,10 +1318,16 @@ through the deliverable-less tool-error exception. On normal shutdown, an explic
 completed root answer with settled lifecycle and no other failure survives the
 Windows-only whole-tree proof limitation. Its unchanged `termination_unconfirmed`
 payload records uncertainty separately from answer text; empty survivors prove no
-death. Other unresolved reasons, observed survivors and cancellation remain errors.
-After stopping the process, drained root system errors, failed or interrupted
-completions and new root turns invalidate the candidate answer even when POSIX
-cleanup confirmed death. Child-thread lifecycle frames never invalidate it.
+death. If local admission refused the very first `turn/start`, that same Windows
+limitation alone does not turn the refusal into a process failure. A status
+event records the uncertainty before the caller receives the original denial.
+This does not authorize replay after an admitted turn. An independent read
+failure, other unresolved reasons, observed survivors and cancellation still
+preclude that exception.
+Root system errors, required MCP startup failures (including during the final
+lifecycle read), failed or interrupted completions and new root turns invalidate
+the answer even after confirmed POSIX cleanup. The Windows exception then no
+longer applies. Child-thread lifecycle frames never invalidate a root answer.
 An inherited pipe has a bounded post-exit drain: complete frames already read
 are delivered, while forced closure is disclosed as `payload.output_drain:
 "truncated"` on the terminal event of Codex, the shared CLI loop and ACP (a
@@ -1656,8 +1667,17 @@ unknown amount/count is null, not zero. Amount strings retain provider units,
 nullable currency and provider-reported `decimal_places`. Reset offer/grant
 `description` is display copy; `clears` retains native scope identifiers. Diagnostic
 codes retain provenance while their detail explains the state, including false/unknown.
-For named Codex profiles, a modern reply without payer proof or a legacy reply
-naming a different workspace clears financial facets, including reset offers.
+For named Codex profiles, a modern reply without payer proof, a conflicting
+workspace or a login change during a poll clears financial facets, including
+reset offers. An unconfirmed poll cannot replace a previous full quota reading.
+Before Codex reported `ordinaryUsageAllowed`, numerical usage still counted
+toward exhaustion and the saved reserve. It still does for a matching workspace
+and unchanged payer, or for the older wire format without an `accountId` field
+on an unchanged profile store. An explicit null ID in a legacy reply permits
+the existing informational resource display, not a numerical quota update.
+An accepted legacy poll replaces the full inventory: if only image usage was
+measured, text usage becomes unknown, not a fresh reading of the old ratio.
+Neither legacy format proves eligibility for credits.
 A missing facet from a confirmed reply never inherits a previous payer's data.
 Transport failures still leave last-known values. Display does not authorize spending; see the
 [admission path](#native-credit-admission) that leaves the quota ratios,
@@ -8950,12 +8970,15 @@ AGY its terminal non-`SUCCESS` `result` (the result's own `status` as the code,
 its error words, `agy_result`). Codex reads its
 session rollout's last `task_complete.error` (`codex_error_info` + message), read
 fail-soft from the run's own `CODEX_HOME` and bound to the turn this process ran
-(the record must be the last completion, match the last started turn when the
-rollout carries turn markers, and not predate the spawn second; any doubt yields
-nothing — disclosed residual: an earlier turn that failed within the same second
-as a resumed spawn that wrote no turn marker of its own); when that yields
-nothing, the app-server wire's own record of the root turn (`codexErrorInfo` and
-its words, `codex_app_server`) stands. The orchestrator
+(the last completion must match the last started turn when markers are present
+and not predate the spawn second). On the app-server it must also name the
+failed root turn identified by the stream. Without a matching record, the
+wire's own `codexErrorInfo` and words (`codex_app_server`) stand. Typed evidence
+outranks words alone. If the two typed accounts disagree on quota, keep the
+non-quota diagnostic and give neither authority to establish a limit. For legacy
+`exec` without a turn ID, a same-second rollout can refer to the prior turn;
+retain it as a diagnostic only, not proof of quota or rejected carried state.
+The orchestrator
 reads it from any completion the harness voiced its error on, with OS exit
 evidence or none (a Codex app-server turn ends with neither an exit code nor a
 signal); a signal kill and a cancelled completion carry none. It belongs to
@@ -8977,8 +9000,10 @@ untyped `harness_error` record leads its next actions with one step to read it;
 a typed refusal keeps its own remedy. The one translation is the adapter's own,
 from the native record it read. Codex's typed usage refusal
 (`usage_limit_exceeded` in the rollout, `usageLimitExceeded` on the app-server
-wire, whichever arrives first, once per try) rides that event as a typed
-`rate_limit` with `reopening: unknown` and no reset. AGY's inference-quota
+wire) yields one typed `rate_limit` with `reopening: unknown` and no reset
+after comparing the failed turn's evidence at completion. Another turn's
+refusal or a contradictory typed record cannot justify a paid retry. A printed Codex error,
+including a 429 message, is not a quota signal. AGY's inference-quota
 refusals (`Individual quota reached`, account-wide; `Third-party quota reached`,
 third-party model group) are reconciled once per try across `result.error`,
 non-tool error steps, and the terminal stderr error record (`AGY_ERROR` or a
@@ -9028,8 +9053,39 @@ read that typed signal (see "In-run continuation" and the quota admission
 rules), never the forwarded code. The app-server run loop keeps
 that code, and the turn's own record (a typed record outranks words alone), on
 arrival for the root turn they belong to, from a non-retrying `error` frame or a
-failed turn, and a new root turn clears both; the settled terminal takes them
-once the process stopped, so a durable `systemError` loses them neither when the
+failed turn. A new root turn clears both. An authorized retry retires the
+previous turn's evidence at the next admitted `turn/start` write: its reply
+must name a new turn. The adapter buffers early events for that identity,
+keeps a delayed start from wiping its answer, and never attributes an earlier
+completion to it. Before confirmation it declines new approval requests on
+the retry; it can still match a buffered action to a later request once the
+turn is proven. The first turn on a fresh thread retains its own approval path.
+A queued active status is not a subsequent `systemError`. The error belongs
+to the turn at arrival, even if the adapter has to wait for its start reply.
+A lifecycle read can confirm failure only for a proven turn that stays current
+through that read; a typed refusal still needs its own matching evidence.
+Ordinary runs keep the thread diagnostic separate from the vendor cause.
+After a complete drain, an ordinary non-credit attempt can report a transient
+transport failure of the same settled turn. A companion frame without a code
+or a confirming thread status does not erase the diagnosis. Uncoded network
+errors and connection or stream failures without an HTTP reply qualify;
+HTTP denials, typed usage refusals and conflicting codes do not. The
+transport observation is independent of the displayed diagnostic. Reconcile
+the terminal signal with a same-turn rollout before forwarding: a conflicting
+typed quota refusal permits neither signal. A signal is not a retry authorization.
+On a handback an earlier completion can prompt another status check, never
+supply its result. Before an exact turn is confirmed, guardian review notices
+and their call details remain in the turn's existing arrival buffer. Binding
+records them only in the owned turn that was active when each arrived; it
+neither offers access early nor changes which actions can be authorized.
+If a lifecycle poll is the only fatal status and no separate vendor detail
+was recorded for an ordinary run, keep the failed completion's diagnostic
+after owned background work ends. That text alone cannot establish a turn ID
+or authorize a retry.
+An answerless completion can identify its turn without proving a native
+failure (`native_failure_unproven`); it cannot trigger a rollout-based retry.
+The terminal reads
+the evidence once the process has stopped, so `systemError` loses it neither when the
 frame came first nor when the stopped process wrote it last, and nothing waits
 for a frame that may never come. A sub-agent thread's frames never limit or
 speak for the root. Codex's carried-state rejection reads a record's code, never

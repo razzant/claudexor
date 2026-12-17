@@ -18,8 +18,9 @@ const limitation: Cleanup = {
 type Scenario = {
   text?: string;
   status?: string | null;
-  cleanup?: Cleanup;
+  cleanup?: Cleanup | null;
   systemError?: boolean;
+  readFrames?: unknown[];
   malformed?: boolean;
   stopFrames?: unknown[];
   cancelAt?: "before-terminal" | "during-stop" | "after-cleanup";
@@ -30,6 +31,7 @@ type Scenario = {
 async function collect(s: Scenario = {}): Promise<HarnessEvent[]> {
   const replies: string[] = [];
   const externalAbort = new AbortController();
+  let submitted = false;
   let wake: (() => void) | undefined;
   let stopped = false;
   const push = (value: unknown): void => {
@@ -50,6 +52,7 @@ async function collect(s: Scenario = {}): Promise<HarnessEvent[]> {
           });
         }
         if (request.method === "turn/start") {
+          submitted = true;
           push({ id: request.id, result: { turn: { id: "turn" } } });
           push({ method: "turn/started", params: { threadId: "root", turn: { id: "turn" } } });
           if (s.malformed) replies.push("not-json");
@@ -75,11 +78,13 @@ async function collect(s: Scenario = {}): Promise<HarnessEvent[]> {
             },
           });
         }
-        if (request.method === "thread/read")
+        if (request.method === "thread/read") {
+          if (submitted) for (const frame of s.readFrames ?? []) push(frame);
           push({
             id: request.id,
             result: { thread: { status: { type: s.systemError ? "systemError" : "idle" } } },
           });
+        }
         if (request.method === "thread/goal/get") push({ id: request.id, result: { goal: null } });
         if (request.method === "thread/backgroundTerminals/list")
           push({ id: request.id, result: { data: [] } });
@@ -115,7 +120,7 @@ async function collect(s: Scenario = {}): Promise<HarnessEvent[]> {
     }
     if (s.cancelAt === "during-stop") externalAbort.abort();
     yield { type: "exit", code: null, signal: "SIGINT" };
-    yield s.cleanup ?? limitation;
+    if (s.cleanup !== null) yield s.cleanup ?? limitation;
     if (s.cancelAt === "after-cleanup") externalAbort.abort();
   };
   const events: HarnessEvent[] = [];
@@ -162,6 +167,37 @@ describe("Codex normal completion versus cleanup uncertainty", () => {
     expect(events.some((e) => e.final)).toBe(false);
     expect(events.some((e) => e.type === "error")).toBe(true);
   });
+  it.each(["required", "optional"])(
+    "C5 wire: late %s MCP failure during the final lifecycle read with confirmed cleanup",
+    async (name) => {
+      const events = await collect({
+        cleanup: null,
+        readFrames: [
+          {
+            method: "mcpServer/startupStatus/updated",
+            params: { threadId: "root", name, status: "failed" },
+          },
+        ],
+      });
+      const failures = events.filter((event) => event.type === "error");
+      if (name === "required") {
+        expect(events.some((event) => event.final)).toBe(false);
+        expect(failures).toEqual([
+          expect.objectContaining({
+            error: "Codex completion was invalidated during process teardown",
+            payload: { code: "codex_app_server_failure" },
+          }),
+        ]);
+        expect(events.at(-1)?.payload?.["harness_reported_error"]).toBe(true);
+      } else {
+        expect(events.filter((event) => event.final).map((event) => event.text)).toEqual([
+          '{"verdict":"PASS"}',
+        ]);
+        expect(failures).toEqual([]);
+      }
+      expect(events.at(-1)?.payload?.["termination_unconfirmed"]).toBeUndefined();
+    },
+  );
   it("does not promote a late subagent failure to a root failure", async () => {
     const events = await collect({
       stopFrames: [

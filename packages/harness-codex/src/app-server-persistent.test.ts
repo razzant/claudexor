@@ -40,12 +40,12 @@ const windowUsage = (turnId: string, modelContextWindow: number): Frame => ({
   method: "thread/tokenUsage/updated",
   params: { threadId: "thread-1", turnId, tokenUsage: { modelContextWindow, last: {} } },
 });
-const answer = (turnId: string): Frame => ({
+const answer = (turnId: string, text = "Done."): Frame => ({
   method: "item/completed",
   params: {
     threadId: "thread-1",
     turnId,
-    item: { id: `msg-${turnId}`, type: "agentMessage", text: "Done." },
+    item: { id: `msg-${turnId}`, type: "agentMessage", text },
     completedAtMs: 1,
   },
 });
@@ -94,6 +94,8 @@ interface Script {
   cleanupBarrier?: Promise<void>;
   /** Reported with the thread reply, before this run dispatched `turn/start`. */
   beforeTurn?: Frame[];
+  /** Frames the server reports before it replies to thread/start. */
+  beforeThreadReply?: Frame[];
   /** Root frames inside this run's turn `turn-1`. */
   inTurn?: Frame[];
   /** `turn-1`'s start and its frames arrive before the turn/start reply. */
@@ -107,6 +109,8 @@ interface Script {
   onStop?: Frame[];
   /** The `turn/start` reply names no turn. */
   unnamedTurn?: boolean;
+  /** Frames the server reports first once `turn/start` arrived, before this run's start. */
+  afterDispatch?: Frame[];
   /** Send the optional thread/read error only when this next request arrives. */
   delayedWindowRefusal?: "thread/resume" | "turn/start";
 }
@@ -145,7 +149,8 @@ function scriptedCodex(script: Script, requests: Request[]): typeof spawnProcess
           reply(id, method, script.list ?? listing(["low", "high", "persistent"]));
         else if (method === "config/read")
           reply(id, method, { config: { model_context_window: 272_000 } });
-        else if (method === "thread/start" || method === "thread/resume")
+        else if (method === "thread/start" || method === "thread/resume") {
+          if (method === "thread/start") push(...(script.beforeThreadReply ?? []));
           reply(
             id,
             method,
@@ -155,9 +160,13 @@ function scriptedCodex(script: Script, requests: Request[]): typeof spawnProcess
             },
             ...(script.beforeTurn ?? []),
           );
-        else if (method === "turn/start") {
+        } else if (method === "turn/start") {
           const turnReply = { id, result: { turn: script.unnamedTurn ? {} : { id: "turn-1" } } };
-          const turn = [turnStarted("turn-1"), ...(script.inTurn ?? [])];
+          const turn = [
+            ...(script.afterDispatch ?? []),
+            turnStarted("turn-1"),
+            ...(script.inTurn ?? []),
+          ];
           push(...(script.earlyTurn ? [...turn, turnReply] : [turnReply, ...turn]));
           const end: Frame = script.endWithSystemError
             ? {
@@ -664,6 +673,19 @@ describe("an exact run's own root turns", () => {
     },
   );
 
+  it.each(["turn-2", ""])(
+    "S3 wire: a late new root (%s) cannot inherit the preceding thread status",
+    async (id) => {
+      const { events } = await collect({
+        onStop: [systemError, turnStarted(id), usage(id || "turn-1")],
+      });
+      expect(events.some((event) => event.final)).toBe(false);
+      expect(events.filter((event) => event.rate_limit).length).toBe(0);
+      expect(completedPayload(events)?.["native_turn_id"]).toBeNull();
+      expect(completedPayload(events)?.["vendor_failure"]).toBeUndefined();
+    },
+  );
+
   it("retains the verified typed refusal even when the terminal lifecycle read fails", async () => {
     const { events } = await collect({
       onThreadRead: [systemError, usage("turn-1")],
@@ -813,13 +835,31 @@ describe("an exact run's own root turns", () => {
   });
 
   it("are told only once proven, then in drain order through goal continuations", async () => {
-    // The reply names no turn and an older root turn was queued: it is bound, unproven.
+    // The reply names no turn. An already queued old start preserves lifecycle only.
     const resumed = await collect(
       { unnamedTurn: true, beforeTurn: [turnStarted("turn-old")] },
       { resume: true },
     );
-    expect(startedEvent(resumed.events)?.payload?.["native_turn_id"]).toBe("turn-old");
+    expect(startedEvent(resumed.events)?.payload?.["native_turn_id"]).toBeNull();
+    expect(startedEvent(resumed.events)).toMatchObject({
+      payload: { native_session_id: "thread-1", native_turn_id: null },
+      effort_resolution: EXACT,
+    });
     expect(resumed.told).toEqual([]);
+    expect(resumed.events.some((event) => event.final)).toBe(false);
+    expect(completedPayload(resumed.events)).toMatchObject({ native_turn_id: null });
+    const ordinary = await collect(
+      {
+        unnamedTurn: true,
+        beforeTurn: [turnStarted("turn-old")],
+        echo: { model: "model-a", reasoningEffort: "max" },
+      },
+      { resume: true, mode: false },
+    );
+    expect(startedEvent(ordinary.events)?.payload?.["native_turn_id"]).toBe("turn-old");
+    expect(ordinary.events.filter((event) => event.final).map((event) => event.text)).toEqual([
+      "Done.",
+    ]);
     expect((await collect({}, { resume: true })).told).toEqual(["turn-1"]);
     expect((await collect({ unnamedTurn: true })).told).toEqual(["turn-1"]);
     const continued = await collect({
@@ -830,6 +870,55 @@ describe("an exact run's own root turns", () => {
       (await collect({ echo: { model: "model-a", reasoningEffort: "max" } }, { mode: false })).told,
     ).toEqual([]);
   });
+
+  it.each([false, true])(
+    "binds the first start after dispatch when a fresh thread's reply names no turn (early: %s)",
+    async (earlyTurn) => {
+      // A start queued with the thread reply is no turn of this run, whichever
+      // side of the reply the run's own start arrives on.
+      const { events, told } = await collect({
+        unnamedTurn: true,
+        beforeThreadReply: [turnStarted("turn-old")],
+        earlyTurn,
+      });
+      expect(startedEvent(events)?.payload).toMatchObject({
+        native_session_id: "thread-1",
+        native_turn_id: "turn-1",
+      });
+      expect(told).toEqual(["turn-1"]);
+      expect(events.filter((event) => event.final).map((event) => event.text)).toEqual(["Done."]);
+      expect(completedPayload(events)).toMatchObject({ native_turn_id: "turn-1" });
+    },
+  );
+
+  it.each([false, true])(
+    "skips a refused repeat of an old start when binding the first start after dispatch (early: %s)",
+    async (earlyTurn) => {
+      // An old turn started and failed before this run's first send. The server
+      // repeats that start after dispatch, ahead of this run's own start.
+      const turnFailed = (turnId: string): Frame => ({
+        method: "turn/completed",
+        params: {
+          threadId: "thread-1",
+          turn: { id: turnId, status: "failed", error: { message: "stale failure" }, items: [] },
+        },
+      });
+      const { events, told } = await collect({
+        unnamedTurn: true,
+        beforeThreadReply: [turnStarted("turn-old"), turnFailed("turn-old")],
+        afterDispatch: [turnStarted("turn-old")],
+        earlyTurn,
+      });
+      expect(startedEvent(events)?.payload?.["native_turn_id"]).toBe("turn-1");
+      expect(startedEvent(events)?.payload).toMatchObject({
+        native_session_id: "thread-1",
+      });
+      expect(told).toEqual(["turn-1"]);
+      expect(failure(events)).toBeUndefined();
+      expect(events.filter((event) => event.final).map((event) => event.text)).toEqual(["Done."]);
+      expect(completedPayload(events)).toMatchObject({ native_turn_id: "turn-1" });
+    },
+  );
 
   it.each([false, true])(
     "uses the proven resume anchor for compactions (named: %s)",
@@ -989,8 +1078,8 @@ describe("the codex adapter's exact run", () => {
     hasApiKey: () => false,
     resolveProfileSecret: () => null,
   };
-  /** A subscription profile whose rollout already records `turn-1` at the mode. */
-  function profile(): CredentialProfile {
+  /** A subscription profile with distinct synthetic evidence per native turn. */
+  function profile(continuation = false): CredentialProfile {
     const owned = join(process.env.CLAUDEXOR_CONFIG_DIR as string, "test-tmp");
     mkdirSync(owned, { recursive: true });
     const home = mkdtempSync(join(owned, "claudexor-codex-mode-"));
@@ -1005,6 +1094,18 @@ describe("the codex adapter's exact run", () => {
           type: "turn_context",
           payload: { turn_id: "turn-1", model: "model-a", effort: "persistent" },
         },
+        ...(continuation
+          ? [
+              {
+                type: "event_msg",
+                payload: { type: "task_started", turn_id: "turn-2", started_at: 2 },
+              },
+              {
+                type: "turn_context",
+                payload: { turn_id: "turn-2", model: "model-b", effort: "high" },
+              },
+            ]
+          : []),
       ]
         .map((record) => JSON.stringify(record) + "\n")
         .join(""),
@@ -1062,6 +1163,42 @@ describe("the codex adapter's exact run", () => {
       observedSource: "codex.turn_context.effort",
     });
     expect(failure(events)).toBeUndefined();
+  });
+
+  it("binds both answer and rollout evidence to the latest proven turn after resume", async () => {
+    clearCodexEffortCache();
+    const requests: Request[] = [];
+    const codex = createCodexAdapter({
+      ...stubs,
+      runAppServer: (input: CodexAppServerRunInput) =>
+        runCodexAppServer({
+          ...input,
+          pollIntervalMs: 0,
+          spawn: scriptedCodex(
+            {
+              beforeTurn: [turnStarted("turn-old"), answer("turn-old", "History.")],
+              earlyTurn: true,
+              inTurn: [turnStarted("turn-2"), answer("turn-2", "Current continuation.")],
+              afterTurn: [turnCompleted("turn-2")],
+            },
+            requests,
+          ),
+        }),
+    });
+    const spec = exactSpec({ credential_profile: profile(true), resume_session_id: "thread-1" });
+    const { events, thrown } = await drain(codex.run(spec));
+    expect(thrown).toBeNull();
+    expect(failure(events)).toBeUndefined();
+    expect(startedEvent(events)?.effort_resolution?.observed).toBe("persistent");
+    expect(events.filter((event) => event.final)).toEqual([
+      expect.objectContaining({ text: "Current continuation.", observed_model: "model-b" }),
+    ]);
+    expect(events.findLast((event) => event.effort_resolution)?.effort_resolution).toMatchObject({
+      submitted: "persistent",
+      observed: "high",
+      observedSource: "codex.turn_context.effort",
+    });
+    expect(completedPayload(events)).toMatchObject({ native_turn_id: "turn-2" });
   });
 
   it("never decorates late warnings or the terminal with the superseded turn's rollout evidence", async () => {

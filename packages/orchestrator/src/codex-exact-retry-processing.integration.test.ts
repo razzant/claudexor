@@ -12,6 +12,7 @@ import {
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { clearCodexEffortCache, createCodexAdapter } from "../../harness-codex/src/index.js";
 import { readModelListEfforts } from "../../harness-codex/src/effort-probe.js";
+import { codexUsageRefusal } from "../../harness-codex/src/retry-signals.js";
 import { Orchestrator, type RunInput } from "./orchestrator.js";
 import { retryProcessingIntent } from "./retry-processing-intent.js";
 
@@ -23,7 +24,6 @@ afterEach(() => {
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
 let cases = 0;
-const reset = () => new Date(Date.now() + 3_600_000).toISOString();
 type Account = "first" | "second";
 
 /** Two subscription accounts whose own native setting, advertisement and limit
@@ -87,7 +87,7 @@ function fixture() {
       const raw = state.exhausted.has(account)
         ? [
             { type: "thread.started", thread_id: `native-${launches.length}` },
-            { type: "turn.failed", error: { message: "usage limit reached", resets_at: reset() } },
+            { type: "turn.failed", error: { message: "usage limit reached" } },
           ]
         : [
             { type: "thread.started", thread_id: `native-${launches.length}` },
@@ -108,6 +108,9 @@ function fixture() {
         type: "completed",
         session_id: options.spec.session_id,
         ts: new Date().toISOString(),
+        ...(state.exhausted.has(account)
+          ? { rate_limit: codexUsageRefusal("usage_limit_exceeded")! }
+          : {}),
       };
     },
   });

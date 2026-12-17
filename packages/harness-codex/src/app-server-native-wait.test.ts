@@ -82,6 +82,39 @@ describe("an exact run's own root turns, in arrival order", () => {
     expect(unidentified.approvalTurn()).toBeNull();
   });
 
+  it.each([true, false])(
+    "visits buffered review material only in its original owned turn (proof: %s)",
+    (proven) => {
+      const turns = new CodexExactTurns("session-exact");
+      const review = (id: string, reviewId: string): JsonObject => ({
+        method: "item/autoApprovalReview/completed",
+        params: { threadId: "thread-1", turnId: id, reviewId },
+      });
+      [
+        turn("turn/started", "old"),
+        review("old", "earlier turn"),
+        review("owned", "before start"),
+        turn("turn/started", "owned"),
+        review("owned", "own first"),
+        turn("turn/completed", "owned"),
+        review("owned", "after completion"),
+        turn("turn/started", "successor"),
+        review("owned", "superseded"),
+        review("successor", "own later"),
+      ].forEach((frame) => turns.arrive(frame, true));
+      const visited: [JsonObject, string | null][] = [];
+      turns.bind(proven ? "owned" : null, (frame) => visited.push([frame, turns.current()]));
+      expect(visited).toEqual(
+        proven
+          ? [
+              [review("owned", "own first"), "owned"],
+              [review("successor", "own later"), "successor"],
+            ]
+          : [],
+      );
+    },
+  );
+
   it("count a sleep only for the proven turn running where it arrived, ending each with its declared length", () => {
     const { told, waits } = exactRun(
       "turn-1",

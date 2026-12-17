@@ -1,7 +1,5 @@
 import type { HarnessEvent } from "@claudexor/schema";
 
-const CODEX_RATE_LIMIT_RE =
-  /rate.?limit|usage.?limit|usagelimitexceeded|too many requests|quota[ _-]?(?:exceeded|exhausted|reached)|(?:http|status|code)[ :/]?429|429 too many/i;
 const CODEX_TRANSIENT_RE =
   /stream disconnected|request timed out|failed to lookup address information|nodename nor servname|eai_again|enotfound|econnreset|etimedout|temporar(?:y|ily) unavailable|network/i;
 const CODEX_RECONNECT_RE =
@@ -56,18 +54,9 @@ export function codexUsageRefusal(info: unknown): NonNullable<HarnessEvent["rate
   };
 }
 
-export function applyCodexRateLimit(event: HarnessEvent, message: string, resetsAt: unknown): void {
-  if (!CODEX_RATE_LIMIT_RE.test(message)) return;
-  event.rate_limit = {
-    applies_to_request_kinds: ["text"],
-    resets_at: typeof resetsAt === "string" ? resetsAt : null,
-    retry_delay_ms: null,
-  };
-}
-
-export function applyCodexTransient(event: HarnessEvent, message: string): void {
-  if (!CODEX_TRANSIENT_RE.test(message)) return;
-  event.transient = {
+export function classifyCodexTransient(message: string): HarnessEvent["transient"] {
+  if (!CODEX_TRANSIENT_RE.test(message)) return undefined;
+  return {
     kind: /stream disconnected/i.test(message)
       ? "stream_disconnect"
       : /request timed out|etimedout/i.test(message)
@@ -75,4 +64,9 @@ export function applyCodexTransient(event: HarnessEvent, message: string): void 
         : "network",
     retry_delay_ms: null,
   };
+}
+
+export function applyCodexTransient(event: HarnessEvent, message: string): void {
+  const transient = classifyCodexTransient(message);
+  if (transient) event.transient = transient;
 }
