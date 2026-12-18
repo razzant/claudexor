@@ -281,8 +281,13 @@ GitHub Actions when pwsh is missing. The required `vendor-programs` Linux/macOS
 job and one Windows test runner execute `scripts/vendor-program-smoke.mjs`.
 The proof installs every declared vendor route, compares its receipt to the next
 selection and native run preparation without login, repeats Install as a no-op,
-runs the program's own updater, and converts a previous release installed by real
-npm for each of the four declared product packages. A failed Update counts as a
+runs its declared vendor update, and converts a previous release installed by real
+npm for each of the four declared product packages. On macOS and Linux each
+OpenCode installation, conversion and Update must run only the pinned 1.x
+installer with its recorded SHA-256 and leave no `opencode2`; the Update route
+installs exact 1.19.5, then requires a newer 1.x at `~/.opencode/bin/opencode`.
+The POSIX OpenCode conversion likewise requires a successful target selection.
+A failed Update counts as a
 vendor refusal only when the program still answers and the identical command
 also fails directly under the runner environment; a direct success or launch
 error fails the route. A known older
@@ -848,6 +853,9 @@ before mutation, invalidate affected observations even after partial failure,
 and keep actual selection, release baseline and requested target distinct. Native
 updaters advertise only their real targets; do not invent exact return or latest
 discovery, or replace an external selection through another install prefix.
+When a vendor's own updater can fetch an unsupported line, declare the file its
+pinned installer writes (`nativeInstall`) rather than branching on a harness id
+in the shared runner.
 
 ## Boundaries
 

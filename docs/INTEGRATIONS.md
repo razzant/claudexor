@@ -273,6 +273,22 @@ reason, and the installed build is selected and started (#667). OpenCode's
 second line and unattended Windows installation (#668) remain unsupported.
 OpenCode commands and conversion replacements stay on 1.x; an Update that leaves
 another major selected returns `program_unsupported_major` with its change kept.
+On macOS and Linux, Install, conversion, and Update or an exact version of
+`~/.opencode/bin/opencode` run the vendor's 1.x installer pinned to one commit,
+and a repeat Install that finds another major selected returns
+`program_unsupported_major` too. There a selected 2.x or a copy at that path that
+does not answer is offered only an exact 1.x, a 2.x elsewhere gets no plain
+Update, another `.opencode/bin` or `.local/bin` copy gets no Update or exact
+version, and a link or other file at that path blocks Install. An install or
+update through this script that leaves the wrong file or exact version selected, or a
+plain Update that installs a known older version at that path, returns
+`program_verification_failed` with the observed effect. Before hiding the npm
+package, a missing version or target mismatch with its launchers masked returns
+`conversion_verification_failed`. A selection change immediately after hiding
+the package triggers a restore attempt and `maintenance_failed`. If the installer
+also fails, its exit remains the problem and the conversion reason is recorded
+as a limitation. If Update is unavailable after an interruption, run
+`claudexor harness install opencode --yes` to attempt recovery.
 Copilot's Windows MSI
 folder is declared for runs, probes and inventory, so it is found without
 restarting the engine. Copilot Update can return GitHub's unauthenticated

@@ -10238,8 +10238,10 @@ the published, pinned-key release of its version in a disposable Linux CI
 container. An already published release can be checked that way separately
 before the next one; it is not a standing CI job.
 
-Vendor program maintenance is declared beside each local adapter in its
-program declaration: launchers and folders, install/update/exact-version commands,
+### Vendor program maintenance
+
+The program declaration lives beside each local adapter and names its
+launchers and folders, install/update/exact-version commands,
 installation inputs, one HTTPS newest-version source and pick rule, version
 scheme, optional release-notes address and observed child-updater controls.
 `cli/src/harness-programs.ts` derives the inventory from the adapter registry.
@@ -10395,11 +10397,43 @@ and the hidden sibling instead of claiming the old copy is back. Each commit
 refusal names what it compared: the previous and current package/launcher
 relation with the ordinary selection it was read from, the expected and observed
 path/real path/version, or a launcher's differing stat fields.
-The next explicit maintenance restores a leftover and applies the same
-version/major/ordering proof to retire it or leave it restored. A linked HOME is
-accepted when the real package parent stays inside the real product prefix.
+The next available maintenance action restores a leftover and applies the same
+version, major, ordering and declared target-path checks before retiring it.
+If the selected program blocks Update, an explicit CLI Install can still run recovery.
+A linked HOME is accepted when the real package parent stays inside the real product prefix.
 Observed collisions or changes leave those paths in place with a limitation;
 recovery has no journal or background timer.
+
+A platform may name the one file its `install` script writes (`nativeInstall`)
+when the vendor's own updater can fetch another line. That script then serves
+Install, Update and an exact version, passing the version to the same script in
+one step, in three cases: nothing is selected, an eligible product npm copy is
+selected, or the selection's real path is that file, compared through the real
+path of its folder so that a linked HOME or an alias matches. A maintenance
+operation shares its availability decision with execution (including dry-run)
+until a new selection is read. Install refuses to overwrite a link, folder or
+unselectable file. Before conversion, an existing target must be the program
+found with the npm launchers masked and answer on the declared line. Inventory
+probes it asynchronously; maintenance uses the version recheck above. For a
+missing target, the same resolver checks the PATH entries ahead of the target
+without running version probes there. Conversion refuses if another program
+would win that search after npm retirement. A pinned npm copy gets neither
+of these checks. The final conversion check still requires the target at any
+requested exact version.
+
+The selected target gets only an exact version if it is on another line or
+does not answer `--version`. A selection of another major elsewhere gets no
+plain Update; a repeat Install on another major ends `program_unsupported_major`.
+A real path matching the declared `displaced` pattern gets no Update or exact
+version: the vendor updater would write the target and leave this copy selected.
+Every other selection keeps the vendor commands. Only the installer child puts
+the target's folder first. If the target is missing and another launcher is
+present, a temporary link to the system `false` shadows just that name before
+the remaining PATH entries. Every directory stays available for other tools.
+Fresh Install with no competing launcher needs no link. A standalone install
+or update that leaves the wrong file or exact version selected ends
+`program_verification_failed`; so does a plain Update that installs a known
+older version over the selected target. The receipt keeps the observed change.
 
 The inventory exposes action command previews, newest observation time/failure,
 selected identity, last operation and optional release notes. The engine's
@@ -10464,11 +10498,17 @@ and explicit overrides/PATH may select a different copy.
 | Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | `%LOCALAPPDATA%\cursor-agent`; builds in its `versions` folder, started directly; installation and update stay with Cursor (#667) |
 | Antigravity | `~/.local/bin/agy` | `%LOCALAPPDATA%\agy\bin` |
 | Copilot | `~/.local/bin/copilot` | `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` for the MSI, declared for runs, probes and inventory; WinGet may also provide links |
-| OpenCode | `~/.opencode/bin/opencode` (also `~/.local/bin`) | Unattended installation unsupported (#668) |
+| OpenCode | `~/.opencode/bin/opencode`, the pinned 1.x installer's file (also `~/.local/bin`) | Unattended installation unsupported (#668) |
 | Grok | `~/.local/bin/grok` (also `~/.grok/bin`) | `%USERPROFILE%\.local\bin` / `%USERPROFILE%\.grok\bin` |
 
-OpenCode stays on its 1.x installer/update line; its second line is outside this
-adapter (#668). The five Windows installation routes are Claude, Codex,
+OpenCode stays on its 1.x line; its second line is outside this adapter (#668).
+`https://opencode.ai/install`, which 1.x's own `upgrade` also fetches for a
+program under `.opencode/bin` or `.local/bin`, now serves 2.x. On macOS and
+Linux OpenCode therefore names `~/.opencode/bin/opencode` as its installer's
+file and runs the vendor's 1.x installer pinned to one commit, with
+`--no-modify-path`; its `displaced` pattern covers other `.opencode/bin` and
+`.local/bin` copies, and package-manager 1.x copies keep `opencode upgrade`.
+The five Windows installation routes are Claude, Codex,
 Antigravity, Copilot and Grok. Their version proof does not establish login,
 model execution or app-server compatibility. Vendor pruning or OS file locks
 can affect running programs; Claudexor records the vendor's result rather than
@@ -10511,7 +10551,11 @@ update can be refused for that inspection; the next resolution rechecks it.
 POSIX executability rules are unchanged. The required cross-platform proof
 `scripts/vendor-program-smoke.mjs` installs, reads back, repeats Install as a
 no-op, invokes each updater, and converts previous releases made by real npm
-for the four declared product packages. Each installed route prepares a native
+for the four declared product packages. On macOS and Linux each OpenCode
+installation, conversion and Update must run one command, the pinned 1.x
+installer with its recorded SHA-256, and leave no `opencode2` launcher; the
+Update route installs exact 1.19.5 at `~/.opencode/bin/opencode`, then requires
+a newer 1.x there, and conversion must leave a 1.x there selected. Each installed route prepares a native
 run without login and checks that it selects the receipt's file. A failed Update
 is reported as a vendor refusal only while the program still answers and the
 same command also fails directly under the runner environment. A direct success

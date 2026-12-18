@@ -75,9 +75,7 @@ describe("adapter vendor declarations", () => {
         else expect(data.newest?.url).not.toContain("npmjs");
         expect(data.update || data.reasons?.update).toBeTruthy();
         expect(data.install || data.reasons?.install).toBeTruthy();
-        expect(
-          data.exactVersion || data.reasons?.exactVersion || program.id === "opencode",
-        ).toBeTruthy();
+        expect(data.exactVersion || data.reasons?.exactVersion).toBeTruthy();
         expect(JSON.stringify(data.install ?? null)).not.toMatch(
           /npm|release-tested|vendor-cli-version/,
         );
@@ -599,7 +597,7 @@ echo "${id} 1.2.3"
       expect(asked()).toEqual(Array(4).fill(question));
     },
   );
-  it("states Windows limits and holds OpenCode to its V1 command", async () => {
+  it("states Windows limits and holds OpenCode version requests and metadata to V1", async () => {
     const w = vendorFixture();
     roots.push(w.home);
     for (const [id, issue] of [
@@ -619,10 +617,6 @@ echo "${id} 1.2.3"
       });
     }
     const opencode = programs.find((p) => p.id === "opencode")!;
-    expect(opencode.platforms.darwin!.install).toMatchObject({
-      url: "https://opencode.ai/install",
-    });
-    expect(opencode.platforms.darwin!.update).toMatchObject({ args: ["upgrade"] });
     executable(w.installed, "1.19.5");
     const selected = {
       ...w.options,
