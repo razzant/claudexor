@@ -9,6 +9,8 @@ import {
 import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { BudgetLedger } from "@claudexor/budget";
+import { claudeWriterHooks } from "./claude-writer-proof.js";
+import { bindWriterOpening } from "./runEventLog.js";
 import {
   AnswerAssembly,
   appendHarnessEvent,
@@ -303,13 +305,30 @@ export async function runPlannerAttempt(
     log.emit("harness.started", {
       harness_id: adapter.id,
       attempt_id: attemptId,
+      ...(adapter.id === "claude" ? { session_id: spec.session_id } : {}),
       external_context_policy: knobs.webPolicy,
       ...(knobs.ignored.length > 0 ? { ignored_settings: knobs.ignored } : {}),
     });
     if (!input.signal?.aborted) {
       const pacing = { waiting: false, version: 0 };
+      const context =
+        adapter.id === "claude" && spec.resume_session_id
+          ? claudeWriterHooks(
+              (type, data, publish) => log.emit(type, data, publish),
+              attemptId,
+              spec.session_id,
+              spec.resume_session_id,
+              spec.credential_profile?.profile_id ?? null,
+              bindWriterOpening(log, paths.eventsPath),
+              pacing,
+            )
+          : undefined;
       const watchedPlan = withInactivityWatchdog(
-        runModelGovernedRoute(routed, spec, { onHandoff: modelHandoff(telemetry), telemetry }),
+        runModelGovernedRoute(routed, spec, {
+          onHandoff: modelHandoff(telemetry),
+          telemetry,
+          context,
+        }),
         {
           timeoutMs: deps.inactivityTimeoutMs(input.repoRoot),
           countsAsProgress: countsAsAgentProgress,
@@ -332,7 +351,7 @@ export async function runPlannerAttempt(
         // Re-sampled: the callback above may itself have pressed Stop.
         log.emit(
           "harness.event",
-          harnessEventPayload(adapter.id, attemptId, ev, stoppedBefore),
+          harnessEventPayload(adapter.id, attemptId, ev, stoppedBefore, spec),
           shown && !input.signal?.aborted,
         );
         appendHarnessEvent(attemptEventsPath, ev);

@@ -7,13 +7,14 @@
  * results without an id close the oldest open call) per attempt, admitted
  * steering messages once per run with their delivery status
  * (`message.delivered` by an applicable attempt = confirmed; an `accepted` row
- * with no closing = uncertain; refused = not sent), and the absolute artifact
- * paths. Never throws: unreadable evidence yields an empty index section,
+ * with no closing or `delivery_unknown` = uncertain; definite refusal = not sent),
+ * and the absolute artifact paths. Unreadable evidence yields an empty index section,
  * never a failed continuation.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { retainedOutput } from "@claudexor/event-log";
+import { moveReversalEvidencePath } from "@claudexor/core";
 import { commandOutcomeRefinement, type ResumableCause, type RunEvent } from "@claudexor/schema";
 import { wholeCharPrefix } from "@claudexor/util";
 import {
@@ -163,6 +164,53 @@ export function toolCallIndex(events: readonly Row[]): EvidenceToolCall[] {
   return entries.map((entry) => entry.call);
 }
 
+function unacceptedMoveSessions(runDir: string, rows: readonly Row[]): Map<string, string> {
+  const sessions = new Map<string, string>();
+  const hasIntent = existsSync(moveReversalEvidencePath(runDir));
+  const checked = new Set<string>();
+  for (const row of rows) {
+    const payload = asRow(row["payload"]);
+    const session = payload?.["session_id"];
+    const attempt = payload?.["attempt_id"];
+    if (typeof session !== "string" || typeof attempt !== "string" || sessions.has(session))
+      continue;
+    if (
+      row["type"] === "run.continuity" &&
+      payload?.["harness_id"] === "claude" &&
+      (payload["move_outcome"] === "reversed" || payload["move_outcome"] === "kept")
+    )
+      sessions.set(session, attempt);
+    if (hasIntent && row["type"] === "harness.event" && !checked.has(session)) {
+      checked.add(session);
+      if (existsSync(moveReversalEvidencePath(runDir, attempt, session)))
+        sessions.set(session, attempt);
+    }
+  }
+  return sessions;
+}
+
+/** Old attempt IDs alone cannot distinguish the discarded try from its restored holder. */
+export function unacceptedMoveWork(runDir: string, applicable?: ReadonlySet<string>): string {
+  const eventsLog = join(runDir, "events.jsonl");
+  const rows = readRows(eventsLog);
+  const sessions = unacceptedMoveSessions(runDir, rows);
+  const tools = toolCallIndex(
+    rows.flatMap((row) => {
+      const event = asRow(row["payload"]);
+      const attempt = sessions.get(String(event?.["session_id"]));
+      return row["type"] === "harness.event" &&
+        event &&
+        attempt &&
+        (!applicable || applicable.has(attempt))
+        ? [event]
+        : [];
+    }),
+  );
+  return tools.length
+    ? `An unaccepted Claude transfer started ${tools.length} recorded tool action(s). The restored native history does not cover them. Check the workspace and the activity in ${eventsLog} before repeating an action.`
+    : "";
+}
+
 /**
  * Admitted steering messages of a run, once each, with delivery status, in
  * admission order. A message is delivered when any applicable attempt (all of
@@ -173,8 +221,54 @@ export function steeringFromRunLog(
   runDir: string,
   applicable?: ReadonlySet<string>,
 ): EvidenceSteering[] {
+  const rows = readRows(join(runDir, "events.jsonl"));
+  return steeringOf(rows, unacceptedMoveSessions(runDir, rows), applicable);
+}
+
+/** A reversed or kept move can leave input outside a thread checkpoint.
+ * The terminal receipt may be the only evidence (kept moves never reverse). */
+const moveCorrectionHint = (runDir: string) => join(runDir, "context", "claude-move-corrections");
+
+/** A compact presence hint only; the journal owns the correction and try identity. */
+export function noteMoveThreadCorrections(runDir: string): void {
+  writeFileSync(moveCorrectionHint(runDir), "", { mode: 0o600 });
+}
+
+export function hasMoveThreadCorrections(runDir: string): boolean {
+  return existsSync(moveCorrectionHint(runDir)) || existsSync(moveReversalEvidencePath(runDir));
+}
+
+export function threadReversalCorrections(runDir: string): EvidenceSteering[] {
+  const rows = readRows(join(runDir, "events.jsonl"));
+  const discarded = unacceptedMoveSessions(runDir, rows);
+  return discarded.size
+    ? steeringOf(rows, discarded).filter(({ delivery }) => delivery === "uncertain")
+    : [];
+}
+
+function steeringOf(
+  rows: Row[],
+  discarded: ReadonlyMap<string, string>,
+  applicable?: ReadonlySet<string>,
+): EvidenceSteering[] {
   const byId = new Map<string, EvidenceSteering & { refused: boolean }>();
-  for (const row of readRows(join(runDir, "events.jsonl"))) {
+  const affected = new Set(discarded.values());
+  const received = new Set<string>();
+  if (affected.size)
+    for (const row of rows) {
+      const event = asRow(row["payload"]);
+      const status = asRow(event?.["payload"]);
+      if (
+        row["type"] === "harness.event" &&
+        status?.["code"] === "live_input_delivered" &&
+        typeof event?.["session_id"] === "string" &&
+        !discarded.has(event["session_id"]) &&
+        typeof event["attempt_id"] === "string" &&
+        typeof status["message_id"] === "string"
+      )
+        received.add(`${event["attempt_id"]}:${status["message_id"]}`);
+    }
+  for (const row of rows) {
     const payload = asRow(row["payload"]);
     const rowAttempt = payload?.["attempt_id"] ?? row["attempt_id"];
     if (applicable !== undefined && typeof rowAttempt === "string" && !applicable.has(rowAttempt))
@@ -184,8 +278,16 @@ export function steeringFromRunLog(
     if (!id || text === null) continue;
     const entry = byId.get(id) ?? { text, delivery: "uncertain" as const, refused: false };
     if (row["type"] === "message.accepted") byId.set(id, entry);
-    else if (row["type"] === "message.delivered") byId.set(id, { ...entry, delivery: "confirmed" });
-    else if (row["type"] === "message.refused") byId.set(id, { ...entry, refused: true });
+    else if (row["type"] === "message.delivered") {
+      const restsInCarriedHistory =
+        !affected.has(String(rowAttempt)) || received.has(`${rowAttempt}:${id}`);
+      byId.set(id, restsInCarriedHistory ? { ...entry, delivery: "confirmed" } : entry);
+    } else if (row["type"] === "message.refused") {
+      // A timeout is a receipt about our observation, not proof that Claude
+      // did not receive the input. A later echo on discarded B also cannot
+      // prove that A's retained history covers this message.
+      byId.set(id, { ...entry, refused: payload?.["outcome"] !== "delivery_unknown" });
+    }
   }
   return [...byId.values()]
     .filter((entry) => !entry.refused)

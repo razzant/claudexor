@@ -130,6 +130,7 @@
                             "raw_context_exceeds_window",
                             "model_catalog_unavailable",
                             "model_selection_required",
+                            "claude_native_resume_journal_unavailable",
                             "raw_patch_requires_isolation",
                             "raw_patch_missing_evidence",
                             "raw_patch_digest_mismatch",

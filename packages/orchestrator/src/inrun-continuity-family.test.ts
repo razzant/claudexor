@@ -3,7 +3,7 @@ import {
   TryModels,
   continuityComparedModel,
   continuityReceipt,
-} from "./inrun-continuity-carrier.js";
+} from "./inrun-continuity-receipt.js";
 import type { HarnessEvent } from "@claudexor/schema";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 

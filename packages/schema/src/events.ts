@@ -61,6 +61,10 @@ export const JournaledRunCreatedPayload = z
   );
 export type JournaledRunCreatedPayload = z.infer<typeof JournaledRunCreatedPayload>;
 
+/** Claude writer evidence retained in the journal, outside the activity timeline. */
+export const CLAUDE_NATIVE_RESUME_OPEN = "claude_native_resume_open";
+export const CLAUDE_NATIVE_WRITER_REAPED = "claude_native_writer_reaped";
+
 export const RunEventType = z
   .enum([
     "run.created",

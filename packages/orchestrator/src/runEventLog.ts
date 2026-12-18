@@ -6,7 +6,7 @@ import {
   type TerminalStagingHook,
 } from "@claudexor/event-log";
 import type { ModeKind, QuotaSnapshot, RunEvent, TaskContract } from "@claudexor/schema";
-import { safeInvoke } from "@claudexor/util";
+import { orderedAppender, safeInvoke } from "@claudexor/util";
 import { writeContinuationSources } from "@claudexor/workspace";
 import type { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import type { RunInput } from "./orchestrator.js";
@@ -55,6 +55,13 @@ export function createRunEventLog(
   if (input.onTerminalPersist) log.setTerminalPersistence(input.onTerminalPersist);
   if (input.onTerminalStage) log.setTerminalStaging(input.onTerminalStage);
   return log;
+}
+
+/** A native writer opening awaits both landing and file close. Register the
+ * barrier in the same turn that emitLanded queues the line, before it can land. */
+export function bindWriterOpening(log: EventLog, eventsPath: string) {
+  return (type: "harness.event", payload: Record<string, unknown>, publish: boolean) =>
+    Promise.all([log.emitLanded(type, payload, publish), orderedAppender.settled(eventsPath)]);
 }
 
 /**
@@ -124,7 +131,15 @@ export async function beginAnnouncedRun(
       const from = input.continuation.from;
       writeContinuationSources(paths.root, [from, ...(from.ancestors ?? [])]);
     }
-    await log.emitLanded("run.created", { mode, prompt: start.prompt });
+    const unresolved = [
+      ...(input.continuation?.from?.unresolvedAncestors ?? []),
+      ...(input.continuation?.from?.expiredAncestors ?? []),
+    ];
+    await log.emitLanded("run.created", {
+      mode,
+      prompt: start.prompt,
+      ...(unresolved.length ? { unresolved_continuation_ancestors: unresolved } : {}),
+    });
     return preparedLedger;
   });
   const runContext = announcedRunContext(

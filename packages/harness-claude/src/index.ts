@@ -41,7 +41,11 @@ import {
 export { CLAUDE_MANAGED_LOGIN } from "./capability-profile.js";
 import { claudeInstallation, claudeMissingDetail } from "./doctor-remedy.js";
 import { claudeDoctor } from "./doctor.js";
-import { claudeNativeEnv, defaultNativeClaudeConfigDir } from "./native-home.js";
+import {
+  claudeNativeEnv,
+  claudeOAuthConfigDir,
+  defaultNativeClaudeConfigDir,
+} from "./native-home.js";
 export {
   claudeAccountIdentity,
   defaultNativeClaudeConfigDir,
@@ -79,9 +83,15 @@ import {
   claudeRunPatchPath,
   detectClaudeVersion,
   probeClaudeEffortLevels,
-  probeClaudeHelp,
+  probeClaudeReadonlyProfile,
 } from "./effort-probe.js";
-export { resolveClaudeBin, CLAUDE_EFFORT_SNAPSHOT, detectClaudeVersion } from "./effort-probe.js";
+import { claudeAccountSwitchConsent, prepareMovedInvocation } from "./account-switch.js";
+export {
+  resolveClaudeBin,
+  CLAUDE_EFFORT_SNAPSHOT,
+  detectClaudeVersion,
+  probeClaudeReadonlyProfile,
+} from "./effort-probe.js";
 export {
   CLAUDE_AUTH_REFRESH_TERMINATION_UNCONFIRMED,
   claudeOauthAccessTokenIsFresh,
@@ -105,58 +115,6 @@ export const CLAUDE_PROVIDER_ENV_DENYLIST = PROVIDER_SECRET_ENV.filter(
 
 /** Exported for focused route-policy tests; runtime uses this exact selector. */
 export const selectClaudeRunAuthRoute = selectStrictAuthRoute;
-
-export interface ClaudeReadonlyProfileProbe {
-  supported: boolean;
-  missingFlags: string[];
-  detail: string;
-}
-
-const CLAUDE_READONLY_REQUIRED_FLAGS = [
-  "--tools",
-  "--setting-sources",
-  "--strict-mcp-config",
-  "--permission-mode",
-  "--disable-slash-commands",
-  "--no-chrome",
-] as const;
-
-/**
- * Derived from the SHARED `--help` capture on every call instead of behind a
- * second cache of its own. That cache had the same defect as the one under it —
- * a probe that failed once (or that a cancelled run read) stayed failed for the
- * process lifetime, so a long-lived daemon reported readonly enforcement
- * unavailable forever. It bought nothing either: the spawn is already memoized,
- * and what is left is a handful of `includes` over text we already hold. A
- * run's PATH patch selects the binary the flags are read from, as for the ladder.
- */
-export async function probeClaudeReadonlyProfile(
-  abortSignal?: AbortSignal,
-  patchPath?: string,
-): Promise<ClaudeReadonlyProfileProbe> {
-  const probe = await probeClaudeHelp(abortSignal, patchPath);
-  if (!probe.ok) {
-    return {
-      supported: false,
-      missingFlags: [...CLAUDE_READONLY_REQUIRED_FLAGS],
-      detail: `readonly enforcement probe failed: ${probe.error}`,
-    };
-  }
-  const help = probe.help;
-  const missingFlags: string[] = CLAUDE_READONLY_REQUIRED_FLAGS.filter(
-    (flag) => !help.includes(flag),
-  );
-  const hasPlanMode = help.includes('"plan"') || help.includes("plan,") || help.includes(", plan");
-  if (!hasPlanMode) missingFlags.push("--permission-mode=plan");
-  const supported = probe.code === 0 && missingFlags.length === 0;
-  return {
-    supported,
-    missingFlags,
-    detail: supported
-      ? "installed Claude CLI exposes the complete restrictive readonly flag set"
-      : `readonly enforcement unavailable; missing ${missingFlags.join(", ") || `help exited ${probe.code}`}`,
-  };
-}
 
 /** Options for probing the default or explicitly selected native Claude store. */
 export interface ClaudeAuthStatusProbeOptions {
@@ -235,6 +193,7 @@ export type ClaudeRuntimeDeps = {
   /** Cached prompt-free initialize picker (model-probe.ts); total, never empty. */
   probeModels: typeof probeClaudeModels;
   runCliHarness: typeof runCliHarness;
+  probeAccountSwitch: typeof claudeAccountSwitchConsent;
 };
 
 export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): HarnessAdapter {
@@ -251,6 +210,7 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
     probeEffortLevels: probeClaudeEffortLevels,
     probeModels: probeClaudeModels,
     runCliHarness,
+    probeAccountSwitch: claudeAccountSwitchConsent,
     ...deps,
   };
   const live = createClaudeLiveInput();
@@ -358,8 +318,12 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
     doctor: (spec) => claudeDoctor(spec, runtime, claudeNativeEnv),
     ...claudePersistence,
 
-    run(spec: HarnessRunSpec): AsyncIterable<HarnessEvent> {
-      return runClaude(spec, runtime, live);
+    run: (spec) => runClaude(spec, runtime, live),
+    runWithContext(
+      spec: HarnessRunSpec,
+      context?: import("@claudexor/core").HarnessRunContext,
+    ): AsyncIterable<HarnessEvent> {
+      return runClaude(spec, runtime, live, context);
     },
 
     review(spec: HarnessRunSpec): AsyncIterable<HarnessEvent> {
@@ -448,6 +412,7 @@ async function* runClaude(
   spec: HarnessRunSpec,
   runtime: ClaudeRuntimeDeps,
   live: ClaudeLiveInput,
+  context?: import("@claudexor/core").HarnessRunContext,
 ): AsyncIterable<HarnessEvent> {
   spec = withClaudePromptCacheTtl(spec);
   const abortSignal = abortSignalFromSpec(spec);
@@ -476,7 +441,10 @@ async function* runClaude(
   // Images ride ONLY the stdin stream-json transport, so an attachment forces
   // the interactive path even with no interaction channel (control frames then
   // auto-decline). claudeArgsForSpec(interactive) selects --input-format stream-json.
-  const interactive = channel !== undefined || attachmentBlocks.length > 0;
+  // A moved resume also sends a prompt UUID, so an earlier turn's result
+  // cannot certify acceptance of the new holder.
+  const interactive =
+    channel !== undefined || attachmentBlocks.length > 0 || Boolean(context?.beforeMovedResume);
   // The prompt frame's uuid: live input tells this prompt's own result from
   // a resumed session's earlier one by it (#536).
   const promptUuid = randomUUID();
@@ -582,6 +550,14 @@ async function* runClaude(
   const processing = spec.processing;
   yield effort.event;
   throwIfEffortRejected(effort.resolution);
+  const moved = await prepareMovedInvocation(
+    spec,
+    context,
+    useSubscription,
+    runtime.probeAccountSwitch,
+    promptUuid,
+    abortSignal,
+  );
   // Scrub all provider secrets, then re-add only this route's credential.
   const env: Record<string, string | null | undefined> =
     subscriptionSource === "native_session" ? nativeEnv : { ...spec.env, ...providerScrubEnv() };
@@ -622,12 +598,17 @@ async function* runClaude(
           : null;
       },
       bin: resolveClaudeBin(),
-      args: claudeArgsForSpec(
-        spec,
-        interactive,
-        useSubscription,
-        effort.resolution.submitted,
-        instructionsPath,
+      ...moved.launch(
+        claudeArgsForSpec(
+          spec,
+          interactive,
+          useSubscription,
+          effort.resolution.submitted,
+          instructionsPath,
+        ),
+        subscriptionSource === "oauth_token_env"
+          ? claudeOAuthConfigDir(env)
+          : (env.CLAUDE_CONFIG_DIR ?? undefined),
       ),
       spec,
       env,
@@ -636,7 +617,15 @@ async function* runClaude(
       parseEvent: (obj, sessionId) => {
         const parsed = baseParser(obj, sessionId);
         const processed = observeProcessing ? observeProcessing(obj, parsed, sessionId) : parsed;
-        const out = live.observe(obj, observePromptCache(obj, processed, sessionId), sessionId);
+        const out = moved.observe(
+          obj,
+          live.observe(
+            obj,
+            observePromptCache(obj, processed, sessionId),
+            sessionId,
+            Boolean(context?.beforeMovedResume),
+          ),
+        );
         if (out) {
           for (const ev of out) {
             // Keep every event attributable to its fixed auth route.
@@ -665,6 +654,7 @@ async function* runClaude(
         : { input: spec.prompt }),
     }),
   );
-  yield* live.stream(spec.session_id, promptUuid, withClaudeVendorFailure(events));
+  yield* moved.disclose(live.stream(spec.session_id, promptUuid, withClaudeVendorFailure(events)));
 }
 export { claudeResourceReason, claudeResetDescription } from "./account-resources.js";
+export { reconcileClaudeMove } from "./session-move.js";

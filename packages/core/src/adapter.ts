@@ -1,6 +1,14 @@
 import type { NativeHomeLifetime } from "./native-home-lifetime.js";
 import type { CredentialProfileProbeOptions } from "./credential-selection.js";
 import type {
+  MovedSubscription,
+  MoveLimit,
+  SessionMoveBinding,
+  SessionMoveReversal,
+  SessionMoveSource,
+  SettledSessionMove,
+} from "./session-move-custody.js";
+import type {
   AccountIdentity,
   AuthPreference,
   AuthSourceKind,
@@ -241,6 +249,8 @@ export interface HarnessAdapter {
 
   /** Run a task, streaming normalized events. */
   run(spec: HarnessRunSpec): AsyncIterable<HarnessEvent>;
+  /** Opt-in invocation-only context for an adapter that owns a reversible move. */
+  runWithContext?(spec: HarnessRunSpec, context: HarnessRunContext): AsyncIterable<HarnessEvent>;
 
   /** Optional dedicated review path (defaults to run with intent=review). */
   review?(spec: HarnessRunSpec): AsyncIterable<HarnessEvent>;
@@ -411,15 +421,11 @@ export type AdapterRegistry = Map<string, HarnessAdapter>;
 /** Environment a harness child sees (the `HarnessRunSpec.env` shape, nullable values allowed). */
 export type EnvMap = Record<string, string | null | undefined>;
 
-/**
- * The env key the engine sets on the EnvMap it hands to `continuity.locate` /
- * `continuity.move`: the registry `isolation_locator` of the credential profile
- * whose store holds (or will hold) the session. Absent = the harness's default
- * native store. Each adapter maps it onto its own vendor variable with the same
- * canonicalization its run route uses (claude `CLAUDE_CONFIG_DIR`, codex
- * `CODEX_HOME`), so the engine never spells a vendor variable (INV-135).
- */
+/** Profile locator for continuity I/O; absent selects the adapter's normal
+ * scoped store. The adapter maps it as it maps its native run (INV-135). */
 export const CONTINUITY_PROFILE_LOCATOR_ENV = "CLAUDEXOR_PROFILE_LOCATOR";
+export const CONTINUITY_PROFILE_KIND_ENV = "CLAUDEXOR_CONTINUITY_PROFILE_KIND";
+export const CONTINUITY_HELD_FILE_ENV = "CLAUDEXOR_CONTINUITY_HELD_FILE";
 
 /**
  * The typed `payload.code` of the error event an adapter yields when the
@@ -442,9 +448,55 @@ export interface LocatedNativeSession {
 
 export type ContinuityLocateResult = LocatedNativeSession | { found: false };
 
+/** Invocation-only facts supplied by the engine, never deserialized from a run spec. */
+export interface HarnessRunContext {
+  /** Check this invocation and both current registry rows for vendor move consent. */
+  mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
+  /** Repeated consent on an accepted holder also needs each earlier writer's exit. */
+  holderWritersGone?: (spec: HarnessRunSpec) => boolean;
+  beforeMovedResume?: (env: EnvMap, effectiveStore?: string) => void;
+  /** Land the writer's opening in the run journal before this Claude resume can spawn. */
+  beforeClaudeResume?: (signal?: AbortSignal) => Promise<void>;
+  /** The bound Claude process did not launch or its writer is proven gone, even on a fresh turn. */
+  movedResumeWriterGone?: () => void;
+  /** The bound process actually launched with vendor consent. */
+  movedResumeConsentPassed?: () => void;
+}
+
 export type ContinuityMoveResult =
-  | { ok: true; resumeRef: { nativeSessionId: string }; retire?: () => void | Promise<void> }
-  | { ok: false; reason: string };
+  | {
+      ok: true;
+      resumeRef: { nativeSessionId: string };
+      /** Legacy adapters retire as soon as the new capsule is published. */
+      retire?: () => void | Promise<void>;
+      /** An adapter that set the source aside and can settle the move after the target try. */
+      custody?: ReversibleSessionMove;
+    }
+  | {
+      ok: false;
+      reason: string;
+      code?: "native_session_store_ephemeral" | "native_session_source_changed";
+    };
+
+export interface ReversibleSessionMove {
+  target: LocatedNativeSession;
+  kind?: "same_store" | "transfer";
+  /** Truthful even on abrupt Stop, before settlement is available. */
+  recoveryPaths: { sourceBackup: string; target: string };
+  bind?(binding: SessionMoveBinding): void;
+  beforeLaunch?(env: EnvMap, effectiveStore?: string, trySessionId?: string): void;
+  observeExit?(): void;
+  observeProgress?(thread?: { threadId: string; turnId: string }): void;
+  writerGone?(): Promise<boolean>;
+  accepted?(limit: MoveLimit | null, thread?: { threadId: string; turnId: string }): void;
+  retain?(): void;
+  /** Verify the exact staged byte prefix AND growth at the destination. */
+  targetContinued(): boolean;
+  /** Only after verified acceptance. The note names all kept source material. */
+  retire(): string | null | Promise<string | null>;
+  /** Only after the target process stopped. Never overwrite or remove changed data. */
+  reverse(): SessionMoveReversal | Promise<SessionMoveReversal>;
+}
 
 /**
  * Optional per-adapter continuity capability (session carriers across
@@ -455,21 +507,35 @@ export type ContinuityMoveResult =
  * `<target locator>/projects/<enc(targetCwd)>/<sid>.jsonl` + `<sid>/`; codex:
  * the same relative `sessions/` path under the target `CODEX_HOME`, every
  * part), so resume by id works and `HarnessRunSpec` needs no path field.
- * Order: copy → verify destination → the engine publishes the new holder in
- * the capsule → invokes the returned `retire` step. Failed moves remove their
- * destination copies and preserve the source. A failed destination never destroys the
- * only history. Never credentials: no `auth.json`, no claude credential files.
+ * The engine records the target as holder after the move. A reversible adapter
+ * has already set the source aside and returns custody for settling that backup
+ * after the target try; older adapters retire immediately. Never credentials:
+ * no `auth.json`, no Claude credential files.
  */
 export interface HarnessContinuityCapability {
+  /** Reconcile this exact id before an already-bound thread chooses its carrier.
+   * Returns a diagnostic when native resume must give way to the thread packet. */
+  resumeBlocked?(
+    nativeSessionId: string,
+    scope?: { cwd: string; env: EnvMap },
+  ): Promise<string | null>;
+  acceptedSubscription?(nativeSessionId: string): MovedSubscription | null;
+  settledMove?(ref: {
+    nativeSessionId: string;
+    runId: string;
+    attemptId: string;
+  }): Promise<SettledSessionMove>;
   locate(
     ref: { nativeSessionId: string; cwd: string },
     env: EnvMap,
   ): Promise<ContinuityLocateResult>;
   move(
-    located: { file: string; sidecars: string[]; nativeSessionId?: string },
+    located: SessionMoveSource,
     fromEnv: EnvMap,
     toEnv: EnvMap,
     targetCwd: string,
+    runId?: string,
+    disposableRoot?: string,
   ): Promise<ContinuityMoveResult>;
   /** Adapter-internal typing of its vendor's own rejection of carried state
    * (claude: an API 400 on a thinking signature; codex: `invalid_encrypted_content`).

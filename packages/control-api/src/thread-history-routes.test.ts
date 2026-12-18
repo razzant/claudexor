@@ -7,6 +7,7 @@ import {
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   RunFailure,
+  RunFailureCode,
   ThreadHistoryPage,
   makeOutcomeFacts,
 } from "@claudexor/schema";
@@ -156,11 +157,72 @@ describe("history HTTP boundary", () => {
       return (f.ctx.json.mock.lastCall?.[2] as ThreadHistoryPage).turns[0]?.run?.failure;
     };
     expect(await failureFor({ [CONTROL_FAILURE_CODES_HEADER]: "1" })).toEqual(failure);
+    expect(await failureFor({ [CONTROL_FAILURE_CODES_HEADER]: "2" })).toEqual(failure);
     const released: Record<string, string>[] = [{}, { [CONTROL_FAILURE_CODES_HEADER]: "0" }];
     for (const headers of released) {
       const { requestRefusal: _refusal, ...readable } = failure;
       expect(await failureFor(headers)).toEqual({ ...readable, code: null });
     }
+  });
+
+  it("fix10 returns a valid history page to CLI 6.8.0 and the exact journal failure to version 2", async () => {
+    const f = fixture();
+    const page = emptyPage("t");
+    const failure = RunFailure.parse({
+      code: "claude_native_resume_journal_unavailable",
+      category: "internal",
+      safeMessage: "Claude was not sent: opening record unavailable",
+      nextActions: ["Check local storage"],
+    });
+    const count = { value: 0, coverage: "complete" };
+    const textFacts = (text: string) => ({
+      textBytes: Buffer.byteLength(text),
+      totalTextBytes: Buffer.byteLength(text),
+      truncated: false,
+    });
+    const recorded = ThreadHistoryPage.parse({
+      ...page,
+      turns: [
+        {
+          id: "turn-1",
+          threadId: "t",
+          runId: "run-1",
+          createdAt: page.header.thread.createdAt,
+          ordinal: 0,
+          revision: page.revision,
+          promptInfo: textFacts(""),
+          runStatus: "available",
+          primaryOutput: null,
+          primaryOutputStatus: "none",
+          answeredByTurnId: null,
+          answeredByPrompt: null,
+          planAnswerComplete: true,
+          run: {
+            state: "failed",
+            failure,
+            failureMessageInfo: textFacts(failure.safeMessage),
+            applyEligibilityCoverage: "complete",
+            operatorDecisionCoverage: "complete",
+            toolCount: count,
+            fileCount: count,
+          },
+        },
+      ],
+    });
+    f.services.threadHistory.mockReturnValue(recorded);
+    const read = async (version: string) => {
+      const res = await f.read("/threads/t/history", { [CONTROL_FAILURE_CODES_HEADER]: version });
+      expect(res.getHeader("Vary")).toBe(HISTORY_VARY);
+      const body = f.ctx.json.mock.lastCall?.[2];
+      return ThreadHistoryPage.parse(body).turns[0]!.run!.failure;
+    };
+    // Both closed CLI 6.8.0 readers embed this same code enum.
+    const legacyFailure = RunFailure.extend({
+      code: RunFailureCode.exclude(["claude_native_resume_journal_unavailable"]).nullable(),
+    });
+    expect(legacyFailure.parse(await read("1"))).toEqual({ ...failure, code: null });
+    expect(await read("2")).toEqual(failure);
+    expect(recorded.turns[0]!.run!.failure).toEqual(failure);
   });
 
   it("gives the header's head run the same run-deadline/1 form as its rows, without changing the recorded page", async () => {

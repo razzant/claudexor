@@ -13,7 +13,10 @@ import {
   quotaSourceTraits,
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
-import type { CredentialHonoredObservation } from "@claudexor/core";
+import type { CredentialHonoredObservation, HarnessAdapter } from "@claudexor/core";
+import type { EventLog } from "@claudexor/event-log";
+import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
+import { storeEnvFor } from "./session-capsule.js";
 import {
   applicableCredentialUnusable,
   composeCredentialProfileEvidence,
@@ -406,6 +409,35 @@ export function resumeSessionForProfile(
   return (cached.profileId ?? null) === (profile?.profile_id ?? null) ? cached.sessionId : null;
 }
 
+/** The cached binding is a candidate, not permission to open pending custody.
+ * Deciding before the thread packet is built keeps its prior turns available. */
+export async function resumeReadySessionForProfile(
+  cached: Parameters<typeof resumeSessionForProfile>[0],
+  profile: CredentialProfile | null,
+  adapter: HarnessAdapter | undefined,
+  log: Pick<EventLog, "emit"> | undefined,
+  scope?: { cwd: string; env: Record<string, string> | null },
+): Promise<string | null> {
+  const id = resumeSessionForProfile(cached, profile);
+  if (!id || !adapter?.continuity?.resumeBlocked) return id;
+  let invalidStore = false;
+  const reason = await adapter.continuity
+    .resumeBlocked(
+      id,
+      scope ? { cwd: scope.cwd, env: storeEnvFor(scope.env ?? undefined, profile) } : undefined,
+    )
+    .catch((error: unknown) => {
+      invalidStore = true;
+      return error instanceof Error ? error.message : String(error);
+    });
+  if (!reason) return id;
+  if (log)
+    emitMoveCustodyStatus((type, data) => log.emit(type, data), adapter.id, reason, {
+      code: invalidStore ? "native_session_store_unverified" : "native_session_move_unresolved",
+    });
+  return null;
+}
+
 /**
  * Record a harness-emitted native session id for future thread resume; the
  * observer never fails the run. profileId is the adapter's per-event stamp —
@@ -419,13 +451,15 @@ export function observeNativeSessionEvent(
           nativeSessionId: string,
           observedModel?: string | null,
           profileId?: string | null,
+          movedFrom?: string | null,
         ) => void;
       }
     | undefined,
   harnessId: string,
   ev: HarnessEvent,
-): void {
-  if (!input?.onSessionObserved || ev.type !== "started") return;
+  movedFrom?: string | null,
+): boolean {
+  if (!input?.onSessionObserved || ev.type !== "started") return false;
   const nid = ev.payload?.["native_session_id"];
   if (typeof nid === "string" && nid.length > 0) {
     try {
@@ -434,9 +468,12 @@ export function observeNativeSessionEvent(
         nid,
         ev.observed_model ?? null,
         ev.credential_profile_id ?? null,
+        ...(movedFrom === undefined ? [] : [movedFrom]),
       );
+      return true;
     } catch {
       /* observer errors must never fail the run */
     }
   }
+  return false;
 }

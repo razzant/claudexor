@@ -27,7 +27,7 @@ import {
   TryModels,
   continuityComparedModel,
   continuityReceipt,
-} from "./inrun-continuity-carrier.js";
+} from "./inrun-continuity-receipt.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import {
