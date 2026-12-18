@@ -91,7 +91,6 @@ export {
   CLAUDE_EFFORT_SNAPSHOT,
   detectClaudeVersion,
   probeClaudeReadonlyProfile,
-  type ClaudeReadonlyProfileProbe,
 } from "./effort-probe.js";
 export {
   CLAUDE_AUTH_REFRESH_TERMINATION_UNCONFIRMED,
