@@ -171,7 +171,7 @@ describe("Claude Code account-switch consent", () => {
         events.push(event);
       return events;
     };
-    if (kind.startsWith("late ")) {
+    if (kind.startsWith("late ") && kind !== "late ordinary duplicate with consent off") {
       await expect(collect()).rejects.toThrow("Ambiguous Claude transcript");
       expect(launched).toEqual([]);
       return;

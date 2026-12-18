@@ -421,14 +421,8 @@ export type AdapterRegistry = Map<string, HarnessAdapter>;
 /** Environment a harness child sees (the `HarnessRunSpec.env` shape, nullable values allowed). */
 export type EnvMap = Record<string, string | null | undefined>;
 
-/**
- * The env key the engine sets on the EnvMap it hands to `continuity.locate` /
- * `continuity.move`: the registry `isolation_locator` of the credential profile
- * whose store holds (or will hold) the session. Absent = the harness's default
- * native store. Each adapter maps it onto its own vendor variable with the same
- * canonicalization its run route uses (claude `CLAUDE_CONFIG_DIR`, codex
- * `CODEX_HOME`), so the engine never spells a vendor variable (INV-135).
- */
+/** Profile locator for continuity I/O; absent selects the adapter's normal
+ * scoped store. The adapter maps it as it maps its native run (INV-135). */
 export const CONTINUITY_PROFILE_LOCATOR_ENV = "CLAUDEXOR_PROFILE_LOCATOR";
 export const CONTINUITY_PROFILE_KIND_ENV = "CLAUDEXOR_CONTINUITY_PROFILE_KIND";
 export const CONTINUITY_HELD_FILE_ENV = "CLAUDEXOR_CONTINUITY_HELD_FILE";
@@ -459,6 +453,8 @@ export interface HarnessRunContext {
   /** Check this invocation and both current registry rows for vendor move consent. */
   mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
   beforeMovedResume?: (env: EnvMap, effectiveStore?: string) => void;
+  /** An identified Claude resume reached the OS launch boundary, even without a later init frame. */
+  beforeClaudeResume?: () => void;
   /** The bound Claude process did not launch or its writer is proven gone, even on a fresh turn. */
   movedResumeWriterGone?: () => void;
   /** The bound process actually launched with vendor consent. */
@@ -474,7 +470,11 @@ export type ContinuityMoveResult =
       /** An adapter that set the source aside and can settle the move after the target try. */
       custody?: ReversibleSessionMove;
     }
-  | { ok: false; reason: string; code?: "native_session_store_ephemeral" };
+  | {
+      ok: false;
+      reason: string;
+      code?: "native_session_store_ephemeral" | "native_session_source_changed";
+    };
 
 export interface ReversibleSessionMove {
   target: LocatedNativeSession;

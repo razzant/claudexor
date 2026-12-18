@@ -59,6 +59,8 @@ export interface MoveRecord {
   original: FileProof;
   /** The independently copied A inode to publish on reversal. */
   restored?: FileProof;
+  /** A was itself an accepted destination; its prefix survives a reversal. */
+  sourceAcceptedPrefix?: FileProof;
   staged?: FileProof;
   acceptedPrefix?: FileProof;
   trySessionId?: string;
@@ -93,6 +95,7 @@ export function settledMoveHandover(
     capsule,
     limit: (side === "target" ? record.targetLimit : record.binding?.sourceLimit) ?? null,
     note: record.note ?? null,
+    ...(side === "target" && record.trySessionId ? { writerLaunchId: record.trySessionId } : {}),
     ...(sourceProof ? { sourceProof } : {}),
   };
 }

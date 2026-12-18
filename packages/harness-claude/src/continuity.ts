@@ -79,25 +79,36 @@ function transcriptCandidates(store: string, sid: string, cwd: string): string[]
 
 export class AmbiguousClaudeTranscript extends Error {}
 
-function locateTranscript(sid: string, cwd: string, store: string) {
+function locateTranscript(sid: string, cwd: string, store: string, strict = false) {
+  if (!/^[A-Za-z0-9_-]+$/.test(sid)) return null;
   const candidates = transcriptCandidates(store, sid, cwd);
-  if (candidates.length > 1)
+  if (strict && candidates.length > 1)
     throw new AmbiguousClaudeTranscript(`Ambiguous Claude transcript for ${sid}`);
-  const file = candidates[0];
-  if (!file) return null;
-  const info = sessionEntry(file);
-  if (!info?.isFile()) return null;
+  // An ordinary resume can write in the project dir of a different cwd. Keep
+  // the prior newest-file selection (current cwd wins a timestamp tie).
+  const preferred = join(store, "projects", claudeProjectDirName(cwd), `${sid}.jsonl`);
+  const newest = candidates
+    .flatMap((file) => {
+      const info = sessionEntry(file);
+      return info?.isFile() ? [{ file, mtimeMs: info.mtimeMs }] : [];
+    })
+    .sort(
+      (a, b) =>
+        b.mtimeMs - a.mtimeMs || Number(b.file === preferred) - Number(a.file === preferred),
+    )[0];
+  if (!newest) return null;
+  const { file, mtimeMs } = newest;
   const sidecar = sessionPathInStore(store, join(dirname(file), sid));
   return {
     file,
-    mtimeMs: info.mtimeMs,
+    mtimeMs,
     sidecars: sessionEntry(sidecar)?.isDirectory() ? [sidecar] : [],
   };
 }
 
 /** Recheck the vendor's session lookup immediately before dispatch. */
-export function assertUnambiguousClaudeResume(sid: string, cwd: string, store: string): void {
-  locateTranscript(sid, cwd, canonicalProfileConfigDir(store));
+export function claudeResumeFile(sid: string, cwd: string, store: string, moved: boolean) {
+  return locateTranscript(sid, cwd, canonicalProfileConfigDir(store), moved)?.file;
 }
 
 export const claudeContinuity: HarnessContinuityCapability = {

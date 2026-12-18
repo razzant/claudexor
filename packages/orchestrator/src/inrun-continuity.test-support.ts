@@ -244,7 +244,10 @@ export async function run(scenario: Scenario) {
       return adapter.runWithContext!(spec, {});
     },
     async *runWithContext(spec, context) {
-      if (!scenario.scriptedLaunch) context?.beforeMovedResume?.(spec.env ?? {});
+      if (!scenario.scriptedLaunch) {
+        context?.beforeClaudeResume?.();
+        context?.beforeMovedResume?.(spec.env ?? {});
+      }
       const profile = spec.credential_profile!.profile_id;
       const tryOfProfile = (perProfile.get(profile) ?? 0) + 1;
       perProfile.set(profile, tryOfProfile);

@@ -33,6 +33,8 @@ export interface InRunContinuityDeps {
   /** Execution root the child runs in. */
   cwd: string;
   disposableRoot?: string;
+  /** Resolve only the current thread's addressed prior run journals, at transfer time. */
+  priorClaudeWriterRuns?: () => string[];
   workspace: RunResumable["workspace"];
   /** The caller's original prompt (the work order), for the evidence index. */
   workOrder: string;
@@ -95,6 +97,7 @@ export interface InRunContinuityDeps {
     completed?: boolean;
     continued: ContinuedTry;
     evidenceSources?: readonly PredecessorEvidenceSource[];
+    expiredWriterSources?: boolean;
   } | null;
   /** Thread facts for the moved-session disclosure (INV-137); null outside a thread. */
   thread: {

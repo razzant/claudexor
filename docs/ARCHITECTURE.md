@@ -9450,12 +9450,18 @@ definite target HTTP 429 before work can hop again: the before/after writable
 trees must match, and the restored transcript is rechecked after account
 readiness reads when acquiring the next move.
 An unaccepted move vetoes further dispatch on context exhaustion as well.
-An in-run Claude transfer needs positive exit evidence for the original writer;
-a same-account retry keeps the ordinary retry rules. Explicit Continue across
-profiles uses the evidence packet when the offered session lacks a verified
-handover, its writer's recorded exit, or a complete settlement of the writer's
-run scope. The source stays in place. An explicit packet request reports a
-packet carrier; a later native retry keeps its partial history. A completed
+Before a Claude transfer, the engine checks every launch of the SID on its
+holder in the addressed run, thread and continuation history. A launch needs
+its own recorded exit, confirmed reap, or complete settlement of its run scope.
+An accepted handover proves only its named launch. A later transfer verifies
+the accepted transcript prefix and rechecks the measured file at acquisition;
+later appends can carry forward. If proof is missing or the history has changed,
+Agent and Ask stop the in-run transfer with the holder preserved; a separate
+Continue across profiles uses a fresh session and an evidence packet. Eligible
+same-account retries still reopen the same SID. Local resume can choose the
+newest regular file in its owned store; a move still requires a unique source.
+A Continue hydrated with an evidence index stays partial on later native tries.
+A completed
 target turn with unsettled custody keeps its result and runs the policy and
 review gates, but no further repair launches. Uncertain steering from an
 unaccepted try travels as a reference for reconciliation, never as a resent

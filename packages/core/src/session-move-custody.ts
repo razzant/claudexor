@@ -46,15 +46,19 @@ export interface MovedThreadHandover {
   target: SessionCapsule;
 }
 
+export const NATIVE_SESSION_SOURCE_CHANGED = "native_session_source_changed";
+
 export type SettledSessionMove =
   | { kind: "absent" }
-  | { kind: "unverified"; note: string }
+  | { kind: "unverified"; note: string; code?: typeof NATIVE_SESSION_SOURCE_CHANGED }
   | {
       kind: "verified";
       outcome: "accepted" | "reversed";
       capsule: SessionCapsule;
       limit: MoveLimit | null;
       note: string | null;
+      /** The accepted destination launch whose own termination this handover verified. */
+      writerLaunchId?: string;
       sourceProof?: SessionMoveSourceProof;
     };
 

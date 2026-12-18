@@ -3,13 +3,9 @@ import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
 import type { ContinuityIdentityCheck, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { marksAgentProgress, type AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { TryModels } from "./inrun-continuity-receipt.js";
+import { claudeWriterHooks } from "./claude-writer-proof.js";
 import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
-import {
-  moveDispatchContext,
-  observedWriterExit,
-  unconfirmedMoveExit,
-  type PendingMove,
-} from "./moved-session.js";
+import { moveDispatchContext, type PendingMove } from "./moved-session.js";
 
 export class NativeTry {
   readonly models = new TryModels();
@@ -18,6 +14,7 @@ export class NativeTry {
   started: HarnessEvent | null = null;
   sessionId: string | null = null;
   expected: string | null = null;
+  private profileId: string | null = null;
   private success = false;
   terminalQuota = false;
   private explicit429 = false;
@@ -27,18 +24,18 @@ export class NativeTry {
   progressedUnderMatch = false;
   consentPassed = false;
   carriedStateRejected = false;
-  writerUnconfirmed = false;
-  private writerExitObserved = false;
-  writerReaped = false;
-
-  get writerGone(): boolean {
-    return this.writerReaped || (this.writerExitObserved && !this.writerUnconfirmed);
-  }
 
   dispatchContext(deps: InRunContinuityDeps, move?: PendingMove) {
     const sessionId = this.sessionId;
     if (!sessionId) return undefined;
-    return moveDispatchContext(
+    const hooks = claudeWriterHooks(
+      deps.emit,
+      deps.attemptId,
+      sessionId,
+      this.expected,
+      this.profileId,
+    );
+    const context = moveDispatchContext(
       deps,
       move,
       sessionId,
@@ -46,27 +43,25 @@ export class NativeTry {
       () => {
         if (this.sessionId === sessionId) this.consentPassed = true;
       },
-      () => {
-        if (this.sessionId === sessionId) this.writerReaped = true;
-      },
+      hooks.movedResumeWriterGone,
     );
+    return this.expected && deps.adapter.id === "claude"
+      ? { ...context, beforeClaudeResume: hooks.beforeClaudeResume }
+      : context;
   }
 
-  observeCustody(ev: HarnessEvent, deps: InRunContinuityDeps, move?: PendingMove): void {
+  observeCustody(ev: HarnessEvent, move?: PendingMove): void {
     this.consentPassed ||=
       ev.type === "status" && ev.payload?.["account_switch_consent"] === "passed";
     move?.observe(ev);
-    if (deps.adapter.id !== "claude") return;
-    this.writerUnconfirmed ||= unconfirmedMoveExit(ev);
-    this.writerExitObserved ||= observedWriterExit(ev);
   }
 
   begin(spec: HarnessRunSpec) {
     this.sessionId = spec.session_id;
+    this.profileId = spec.credential_profile?.profile_id ?? null;
     this.identity = "not_applicable";
     this.inputTokens = null;
     this.started = null;
-    this.writerExitObserved = this.writerReaped = false;
     this.terminalQuota = this.sawEffects = this.explicit429 = this.sawAssistant = false;
     this.expected = spec.resume_session_id ?? null;
     this.success =
@@ -74,7 +69,6 @@ export class NativeTry {
       this.progressedUnderMatch =
       this.carriedStateRejected =
       this.consentPassed =
-      this.writerUnconfirmed =
         false;
     this.models.begin(spec.model_hint ?? null);
   }

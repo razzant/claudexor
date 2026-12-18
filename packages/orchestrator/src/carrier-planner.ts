@@ -88,7 +88,7 @@ export interface CarrierIo {
   targetCwd: string;
   disposableRoot?: string;
   runId?: string;
-  /** A subsequent hop from a reversed move requires this version, never a new preimage. */
+  /** Recheck this exact handover version, never use a new preimage in its place. */
   expectedMoveSource?: SessionMoveSourceProof;
   /** In-memory facts the loop already holds (the collector reads the rest from the run dir);
    * a reader is called only when the ladder reaches the packet rung. */
@@ -115,7 +115,7 @@ export type CarrierPrepared =
 
 interface MoveDisposition {
   moveNote?: string;
-  moveCode?: "native_session_store_ephemeral";
+  moveCode?: Extract<ContinuityMoveResult, { ok: false }>["code"];
 }
 
 /** Pure: the ordered ladder of carriers for these facts. */
@@ -226,12 +226,11 @@ export async function prepareCarrier(
         capsule: target,
       };
     }
-    if (io.expectedMoveSource) break; // caller terminates rather than sending a fallback
     if (rung === "packet") return { ...preparePacket(io), moveNote, moveCode };
     if (rung === "fresh") return { carrier: "fresh", moveNote, moveCode };
   }
   return {
-    ...(facts.acted && !io.expectedMoveSource ? preparePacket(io) : { carrier: "fresh" as const }),
+    ...(facts.acted ? preparePacket(io) : { carrier: "fresh" as const }),
     moveNote,
     moveCode,
   };

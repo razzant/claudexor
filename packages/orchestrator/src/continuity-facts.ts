@@ -36,7 +36,7 @@ import {
   type ResolvedSummary,
 } from "./continuity.js";
 import { summarizeThreadPrefix, type SummaryRunParams } from "./continuity-summary.js";
-import { threadReversalCorrections } from "./continuation-evidence-io.js";
+import { hasMoveThreadCorrections, threadReversalCorrections } from "./continuation-evidence-io.js";
 import type { ThreadContinuityContext } from "./orchestrator.js";
 
 /**
@@ -124,9 +124,11 @@ export async function threadContinuityRequest(
     nativeResumeAvailable,
   });
   const told = new Set(delta.map((t) => t.id));
+  const currentCheckpoint = nativeResumeAvailable && laneCheckpointTurnId === headTurnId;
   const correctionEvidence = ctx.priorTurns.flatMap((turn) => {
     if (!turn.runId || (!told.has(turn.id) && turn.id !== laneCheckpointTurnId)) return [];
     const { root } = store.runPaths(turn.runId);
+    if (currentCheckpoint && !told.has(turn.id) && !hasMoveThreadCorrections(root)) return [];
     const corrections = threadReversalCorrections(root);
     return corrections.length
       ? [

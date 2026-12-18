@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -6,6 +6,8 @@ import { ArtifactStore } from "@claudexor/artifact-store";
 import { moveReversalEvidencePath } from "@claudexor/core";
 import { threadContinuityRequest } from "./continuity-facts.js";
 import { buildContinuation } from "./continuity.js";
+import { continuationNotice } from "./continuity-notice.js";
+import * as evidenceIO from "./continuation-evidence-io.js";
 import {
   EVIDENCE_SECTION_BUDGET_BYTES,
   EVIDENCE_TOTAL_BUDGET_BYTES,
@@ -16,6 +18,7 @@ import {
 import {
   collectEvidenceIndexInput,
   diffStatFromPatch,
+  noteMoveThreadCorrections,
   steeringFromRunLog,
   toolCallIndex,
   unacceptedMoveWork,
@@ -23,6 +26,61 @@ import {
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((r) => rmSync(r, { recursive: true, force: true })), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
+
+it("fix7 A3: an ordinary current Claude checkpoint does not need its full journal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cx-current-checkpoint-"));
+  roots.push(dir);
+  const store = new ArtifactStore(dir, { claudexorDir: dir });
+  const { eventsPath } = store.createRun("current-turn");
+  writeFileSync(
+    eventsPath,
+    JSON.stringify({
+      type: "message.delivered",
+      payload: { message_id: "id", text: "already held" },
+    }),
+  );
+  const lane = { harness: "claude", profileId: "a" };
+  const read = vi.spyOn(evidenceIO, "threadReversalCorrections");
+  try {
+    const result = await threadContinuityRequest(
+      {
+        priorTurns: [{ id: "head", prompt: "already held", runId: "current-turn" }],
+        laneCheckpoints: [{ ...lane, turnId: "head" }],
+      },
+      lane,
+      true,
+      store,
+      dir,
+    );
+    expect(read).not.toHaveBeenCalled();
+    expect(result.correctionEvidence).toEqual([]);
+  } finally {
+    read.mockRestore();
+  }
+});
+
+it("fix7 A4b control: ordinary delivery_unknown remains a labelled reference, not a delivered message", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cx-uncertain-ordinary-"));
+  roots.push(dir);
+  const message = { message_id: "id", text: "Inspect the earlier result" };
+  writeFileSync(
+    join(dir, "events.jsonl"),
+    [
+      { type: "message.accepted", payload: message },
+      { type: "message.refused", payload: { ...message, outcome: "delivery_unknown" } },
+    ]
+      .map((row) => JSON.stringify(row))
+      .join("\n"),
+  );
+  expect(steeringFromRunLog(dir)).toEqual([{ text: message.text, delivery: "uncertain" }]);
+  const notice = continuationNotice({
+    cause: "other",
+    uncertainInput: message.text,
+    callerText: null,
+  });
+  expect(notice).toContain("may not have been delivered");
+  expect(notice).toContain("do not replay it blindly");
+});
 
 function input(over: Partial<EvidenceIndexInput> = {}): EvidenceIndexInput {
   return {
@@ -336,6 +394,7 @@ describe("evidence collector (I/O)", () => {
       roots.push(dir);
       const store = new ArtifactStore(dir, { claudexorDir: dir });
       const { root, eventsPath } = store.createRun("unaccepted-turn");
+      noteMoveThreadCorrections(root);
       const attempt_id = "a01";
       const session_id = "try-b";
       const message_id = "late-b";

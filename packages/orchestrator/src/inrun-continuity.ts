@@ -56,6 +56,7 @@ import { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import { endsPendingLimit } from "./quota-refusal-scope.js";
 import { stopUncertainPaidContinuation } from "./run-credit-dispatch.js";
 import { observedClaudeLaunch, vendorReset, type PendingMove } from "./moved-session.js";
+import { claudeSourceWritersGone } from "./claude-writer-proof.js";
 
 export class InRunContinuity {
   private capsule: SessionCapsule | null;
@@ -97,9 +98,7 @@ export class InRunContinuity {
     this.capsule = readSessionCapsule(deps.attemptDir);
     this.acted = deps.seed?.acted === true;
     this.pending = deps.seed?.continued ?? null;
-    const seeded = this.pending?.carrier;
-    this.sessionMemory =
-      seeded === "native" || seeded === "native_moved" ? this.pending!.memory : "full";
+    this.sessionMemory = this.pending?.memory ?? "full";
   }
 
   beginTry(
@@ -121,7 +120,8 @@ export class InRunContinuity {
     this.continued = this.pending;
     this.pending = null;
     if (nativeTry === 0 || this.continued)
-      this.tryUsesPacket = this.continued?.carrier === "packet";
+      this.tryUsesPacket =
+        this.continued?.carrier === "packet" || this.continued?.carrier === "fresh";
     this.nativeTry.begin(runSpec);
     if (this.continued) {
       if (this.continued.fromProfileId !== this.continued.toProfileId)
@@ -190,7 +190,7 @@ export class InRunContinuity {
       this.deps.emit("route.profile.rotated", this.nextRotation);
       this.nextRotation = null;
     }
-    this.nativeTry.observeCustody(ev, this.deps, this.continued?.pendingMove);
+    this.nativeTry.observeCustody(ev, this.continued?.pendingMove);
   }
   hasPendingMove(): boolean {
     return this.continued?.pendingMove !== undefined;
@@ -207,7 +207,6 @@ export class InRunContinuity {
       full: this.sessionMemory === "full",
       laneSwitch: this.threadSwitch,
     });
-    this.nativeTry.writerReaped ||= move.writerExitProven;
     this.moveUnaccepted = move.outcome !== "accepted";
     if (move.outcome !== "reversed" && !move.targetUsable) move.stopReason = "custody_unresolved";
     else if (this.nativeRejected) move.stopReason = "carried_state_rejected";
@@ -527,13 +526,7 @@ export class InRunContinuity {
         acted: this.acted,
         nativeRejected: this.nativeRejected,
         sourceLimit,
-        sourceWriterGone:
-          Boolean(reversedMove?.sourceProof) ||
-          (this.nativeTry.writerGone &&
-            this.capsule?.holderProfileId ===
-              (facts.runSpec.credential_profile?.profile_id ?? null) &&
-            this.nativeTry.started?.payload?.["native_session_id"] ===
-              this.capsule?.nativeSessionId),
+        sourceWritersGone: (capsule) => claudeSourceWritersGone(this.deps, capsule),
         expectedMoveSource: reversedMove?.sourceProof,
         tryIndex: this.tryIndex,
         uncertainInput: uncertainInputFor(
@@ -549,7 +542,7 @@ export class InRunContinuity {
       cause,
       delayMs,
     );
-    if (composed.writerUnconfirmed) {
+    if (composed.stopBeforeMove) {
       this.moveStopped = this.nativeRejected = true;
       this.holderLimit = sourceLimit;
       this.lastCause = cause;

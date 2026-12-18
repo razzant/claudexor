@@ -420,16 +420,20 @@ export async function resumeReadySessionForProfile(
 ): Promise<string | null> {
   const id = resumeSessionForProfile(cached, profile);
   if (!id || !adapter?.continuity?.resumeBlocked) return id;
+  let invalidStore = false;
   const reason = await adapter.continuity
     .resumeBlocked(
       id,
       scope ? { cwd: scope.cwd, env: storeEnvFor(scope.env ?? undefined, profile) } : undefined,
     )
-    .catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+    .catch((error: unknown) => {
+      invalidStore = true;
+      return error instanceof Error ? error.message : String(error);
+    });
   if (!reason) return id;
   if (log)
     emitMoveCustodyStatus((type, data) => log.emit(type, data), adapter.id, reason, {
-      code: "native_session_move_unresolved",
+      code: invalidStore ? "native_session_store_unverified" : "native_session_move_unresolved",
     });
   return null;
 }

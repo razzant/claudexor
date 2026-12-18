@@ -3333,8 +3333,9 @@ list and without observed tool or thinking activity leaves the source holder
 in place.
 On macOS and Windows, native recovery after an unproved moved-session launch can
 remain unavailable indefinitely; use the retained evidence packet while custody is open.
-On any OS, older runs whose records cannot prove writer exit also use a packet
-on Continue to another profile. Same-profile resume keeps its usual behavior.
+Continue to another profile uses an evidence packet if a predecessor's writer
+evidence or the accepted transcript prefix cannot be verified, as described in
+[continuation custody](ARCHITECTURE.md#claude-moved-session-custody).
 To omit the flag for all runs, set
 `harnesses.claude.allow_account_switch: false` in `config.yaml` (absent = on).
 This does not disable moves or change the user's `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`.

@@ -227,6 +227,17 @@ export function steeringFromRunLog(
 
 /** A reversed or kept move can leave input outside a thread checkpoint.
  * The terminal receipt may be the only evidence (kept moves never reverse). */
+const moveCorrectionHint = (runDir: string) => join(runDir, "context", "claude-move-corrections");
+
+/** A compact presence hint only; the journal owns the correction and try identity. */
+export function noteMoveThreadCorrections(runDir: string): void {
+  writeFileSync(moveCorrectionHint(runDir), "", { mode: 0o600 });
+}
+
+export function hasMoveThreadCorrections(runDir: string): boolean {
+  return existsSync(moveCorrectionHint(runDir)) || existsSync(moveReversalEvidencePath(runDir));
+}
+
 export function threadReversalCorrections(runDir: string): EvidenceSteering[] {
   const rows = readRows(join(runDir, "events.jsonl"));
   const discarded = unacceptedMoveSessions(runDir, rows);

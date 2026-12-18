@@ -25,7 +25,7 @@
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
-import { supportsModelContextSelectors } from "@claudexor/core";
+import { NATIVE_SESSION_SOURCE_CHANGED, supportsModelContextSelectors } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
   isModelContextSelector,
@@ -76,9 +76,9 @@ import {
   claudeMovePreference,
   PendingMove,
   prepareMovedSpec,
-  recordedClaudeWriterGone,
   UNCONFIRMED_WRITER_NOTE,
 } from "./moved-session.js";
+import { claudeSourceWritersGone } from "./claude-writer-proof.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { openLaterAttempt } from "./continuation-later.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
@@ -293,8 +293,13 @@ export async function openContinuity(
           attemptId: pred.attemptId,
         })
       : undefined;
+  const targetId = spec.credential_profile?.profile_id ?? null;
   const handover = settled?.kind === "verified" ? settled : null;
-  const unverified = settled?.kind === "unverified";
+  const unverified =
+    settled?.kind === "unverified" &&
+    (settled.code !== NATIVE_SESSION_SOURCE_CHANGED ||
+      !priorCapsule ||
+      priorCapsule.holderProfileId !== targetId);
   const capsule =
     handover && (priorCapsule || handover.outcome === "reversed")
       ? handover.capsule
@@ -307,7 +312,7 @@ export async function openContinuity(
       deps.emit,
       deps.adapter.id,
       settled.note,
-      { code: "native_session_move_source_unverified" },
+      { code: settled.code ?? "native_session_move_source_unverified" },
       deps.attemptId,
     );
   } else if (handover?.note)
@@ -318,7 +323,6 @@ export async function openContinuity(
       { code: "claude_custody_reconciled" },
       deps.attemptId,
     );
-  const targetId = spec.credential_profile?.profile_id ?? null;
   const sourceId = capsule ? capsule.holderProfileId : targetId;
   const facts: CarrierFacts = {
     capsule,
@@ -357,8 +361,13 @@ export async function openContinuity(
     deps.adapter.id === "claude" &&
     decision.ladder[0] === "native_moved" &&
     capsule !== null &&
-    !handover &&
-    !recordedClaudeWriterGone(store, pred.runDir, pred.attemptId, capsule.nativeSessionId);
+    !claudeSourceWritersGone(deps, capsule, {
+      runDirs: evidenceSources.map(({ runDir }) => runDir),
+      expired: from.expiredAncestors,
+      settledWriter: handover?.writerLaunchId
+        ? { runDir: pred.runDir, attemptId: pred.attemptId, launchId: handover.writerLaunchId }
+        : undefined,
+    });
   if (writerUnconfirmed)
     emitMoveCustodyStatus(
       deps.emit,
@@ -386,6 +395,14 @@ export async function openContinuity(
       completed,
     },
   );
+  if ("moveCode" in prepared && prepared.moveCode === NATIVE_SESSION_SOURCE_CHANGED)
+    emitMoveCustodyStatus(
+      deps.emit,
+      "claude",
+      prepared.moveNote ?? "Claude source history changed",
+      { code: prepared.moveCode },
+      deps.attemptId,
+    );
   const priorLimit = handover
     ? handover.limit
     : pred.resumable && (pred.resumable.limitEvidence || pred.resumable.resetsAt)
@@ -515,9 +532,11 @@ export async function openContinuity(
       workspace: sameRoot ? "same_root" : "different_root",
       ...(writerUnconfirmed
         ? { moveNote: UNCONFIRMED_WRITER_NOTE }
-        : "moveNote" in prepared
-          ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
-          : {}),
+        : unverified
+          ? { moveNote: settled.note, moveCode: settled.code }
+          : "moveNote" in prepared
+            ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
+            : {}),
       ...(move ? { pendingMove: move } : {}),
       ...("retire" in prepared ? await retireMovedSource(prepared.retire) : {}),
     };
@@ -536,7 +555,13 @@ export async function openContinuity(
       continuity: new InRunContinuity({
         ...deps,
         workOrder,
-        seed: { acted: pred.acted, completed, continued, evidenceSources },
+        seed: {
+          acted: pred.acted,
+          completed,
+          continued,
+          evidenceSources,
+          expiredWriterSources: native && Boolean(from.expiredAncestors?.length),
+        },
       }),
       spec: composed,
     };

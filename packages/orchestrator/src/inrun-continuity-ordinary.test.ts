@@ -78,6 +78,28 @@ function* failure(ctx: Ctx, payload: Record<string, unknown> = { output_drain: "
   yield complete(ctx, 1, payload);
 }
 
+it("fix7 A4c: an ordinary Ask budget stop retains the native carrier without adding packet progress", async () => {
+  const first = await run({
+    ...fixture(),
+    input: {
+      ...boundInput,
+      processingPreference: "standard",
+      paidBudget: { kind: "finite", maxUsd: 1 },
+    },
+    script: function* (ctx) {
+      yield init(ctx);
+      yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield ctx.emit({
+        type: "usage",
+        usage: { cost_usd: 2, cost_basis: { kind: "cash", source: "fixture" } },
+      });
+    },
+  });
+  expect(first.result.facts.reason).toBe("budget_exhausted");
+  expect(dispatches(first)).toEqual([["a", SID]]);
+  expect(first.resumable?.["carriers"]).toEqual(["native", "native_moved"]);
+});
+
 it.each(["watchdog before init", "truncated drain", "confirmed exit", "no prior thread"])(
   "ordinary parity: a network retry after %s uses the same SID and prompt",
   async (event) => {

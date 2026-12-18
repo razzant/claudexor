@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -68,16 +69,22 @@ describe("claude continuity", () => {
     expect(other).toMatchObject({ found: true, file });
   });
 
-  it("refuses to choose between two ordinary resume histories with the same id", async () => {
+  it("fix7 A4a: a cwd change keeps the newest owned history for ordinary resume but not for transfer", async () => {
     const a = store(process.env.CLAUDEXOR_CONFIG_DIR!, "ambiguous");
-    seed(a, "/w", "ambiguous", false);
-    seed(a, "/other", "ambiguous", false);
-    await expect(
-      claudeContinuity.locate(
-        { nativeSessionId: "ambiguous", cwd: "/w" },
-        { [CONTINUITY_PROFILE_LOCATOR_ENV]: a },
-      ),
-    ).rejects.toThrow("Ambiguous Claude transcript");
+    const b = store(process.env.CLAUDEXOR_CONFIG_DIR!, "ambiguous-target");
+    const env = { [CONTINUITY_PROFILE_LOCATOR_ENV]: a };
+    const old = seed(a, "/w", "ambiguous", false);
+    const latest = seed(a, "/other", "ambiguous", true);
+    utimesSync(old, 100, 100);
+    const located = await claudeContinuity.locate({ nativeSessionId: "ambiguous", cwd: "/w" }, env);
+    expect(located).toMatchObject({ found: true, file: latest });
+    if (!located.found) throw new Error("fixture not located");
+    expect(
+      await claudeContinuity.move(located, env, { [CONTINUITY_PROFILE_LOCATOR_ENV]: b }, "/w"),
+    ).toMatchObject({ ok: false });
+    expect(existsSync(old)).toBe(true);
+    expect(existsSync(latest)).toBe(true);
+    expect(existsSync(join(b, "projects"))).toBe(false);
   });
 
   it("moves the transcript and its sidecar into the target store at the target cwd, then retires the source", async () => {

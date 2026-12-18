@@ -14,8 +14,13 @@ import {
   type Stats,
 } from "node:fs";
 import { join } from "node:path";
-import type { FileProof } from "./session-move-record.js";
-import { sessionEntry as entry } from "./session-store-path.js";
+import { verifyMoveStores, type FileProof, type MoveRecord } from "./session-move-record.js";
+import {
+  sameStore,
+  sessionEntry as entry,
+  sessionPathInStore,
+  storeIdentity,
+} from "./session-store-path.js";
 
 export function sameFile(a: Stats, b: Stats | null): boolean {
   return b?.isFile() === true && a.dev === b.dev && a.ino === b.ino;
@@ -122,6 +127,69 @@ export const identical = (expected: FileProof, f: Fingerprint) =>
   expected.size === f.file.size && expected.hash === f.hash;
 export const verifiedOwnedFile = (file: Fingerprint, expected: FileProof) =>
   file.file.ino === expected.ino && identical(expected, file);
+
+/** Validate the exact accepted prefix and return a proof of the whole current
+ * version. The prefix and whole-file read must agree about that version. */
+export function verifiedPrefix(file: string, prefix: FileProof): FileProof {
+  const head = fingerprint(file, prefix.size);
+  const full = fingerprint(file);
+  if (
+    head.hash !== prefix.hash ||
+    !sameFile(head.file, full.file) ||
+    head.file.size !== full.file.size ||
+    head.file.ctimeMs !== full.file.ctimeMs ||
+    head.file.mtimeMs !== full.file.mtimeMs
+  )
+    throw new Error(`Cannot re-verify accepted history at ${file}`);
+  return proof(full);
+}
+
+export function verifiedTarget(record: MoveRecord): FileProof {
+  const staged = record.staged;
+  if (!staged?.size) throw new Error(`Missing staged prefix for ${record.target}`);
+  verifyMoveStores(record);
+  const current = verifiedPrefix(record.target, record.acceptedPrefix ?? staged);
+  if (current.size <= staged.size)
+    throw new Error(`Accepted history did not grow at ${record.target}`);
+  return current;
+}
+
+/** Verify an already accepted destination without depending on the old account's store. */
+export function acceptedTargetProof(record: MoveRecord) {
+  const {
+    target,
+    acceptedPrefix,
+    stores: { target: store },
+  } = record;
+  if (
+    !acceptedPrefix ||
+    !sameStore(store, storeIdentity(store.path)) ||
+    sessionPathInStore(store.path, target) !== target
+  )
+    throw new Error("The accepted Claude transcript store or prefix is unproven");
+  return { file: target, ...verifiedPrefix(target, acceptedPrefix) };
+}
+
+/** The newest custody record carries the prefix even if the current try
+ * is in another run, or an intervening transfer restored this holder. */
+export function moveSourceVersion(record: MoveRecord | null, file: string) {
+  let acceptedPrefix: FileProof | undefined;
+  if (record?.state === "settled") {
+    if (record.outcome === "accepted") {
+      if (record.target !== file || !record.acceptedPrefix)
+        throw new Error("The source no longer names a transcript with recorded Claude acceptance");
+      acceptedPrefix = record.acceptedPrefix;
+    } else if (record.sourceAcceptedPrefix) {
+      if (record.source !== file)
+        throw new Error("The restored source no longer names the accepted Claude transcript");
+      acceptedPrefix = record.sourceAcceptedPrefix;
+    }
+  }
+  return {
+    acceptedPrefix,
+    original: acceptedPrefix ? verifiedPrefix(file, acceptedPrefix) : proof(fingerprint(file)),
+  };
+}
 
 /** Calls follow store/path verification. On a device renumbering only the
  * same inode with the recorded bytes is a recognized copy at this name. */

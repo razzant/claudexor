@@ -10,6 +10,7 @@ import {
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 import { composedSendMismatch } from "./selector-sent-model.js";
+import { noteMoveThreadCorrections } from "./continuation-evidence-io.js";
 import type { ContinuedTry } from "./inrun-continuity-carrier.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 
@@ -152,6 +153,13 @@ export function emitContinuedReceipt(
 ): void {
   const move = continued.pendingMove;
   const note = move?.note ?? continued.moveNote;
+  if (deps.thread && (move?.outcome === "kept" || move?.outcome === "reversed")) {
+    try {
+      noteMoveThreadCorrections(deps.runDir);
+    } catch {
+      /* The complete terminal receipt still carries the disposition. */
+    }
+  }
   deps.emit("run.continuity", {
     harness_id: deps.adapter.id,
     attempt_id: deps.attemptId,

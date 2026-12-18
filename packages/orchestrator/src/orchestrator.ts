@@ -2510,10 +2510,7 @@ export class Orchestrator {
           }
           await rawLane.settle(harnessErrored);
         } catch (err) {
-          // A throwing adapter must not lose the cost already streamed: record the
-          // error here and let the caller settle the REAL accumulated spend. #31:
-          // classify the throw (watchdog timeout vs process crash) so the retry
-          // gate and required-actions read a typed category, not a bare boolean.
+          // Settle real streamed spend and classify the refusal before deciding to retry.
           harnessErrored = true;
           errors.push(safeErrorMessage(err));
           const failure = recordTryThrow(telemetry, err, continuity.hasPendingMove(), (error) =>
@@ -2526,7 +2523,6 @@ export class Orchestrator {
         }
 
         const newTransients = telemetry.transientFailures.slice(transientStart);
-        // #31: the centralized retry gate reads the classified `retryable` verdict.
         const sawRetryable = newTransients.some((f) => f.retryable);
         const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
         const tryFacts = {
@@ -2538,7 +2534,6 @@ export class Orchestrator {
           newTransients,
           markers: telemetry.outputMarkers,
         };
-        // Its account row first: an infrastructure failure below never erases it.
         continuity.settleTry(tryFacts);
         if (directory) await captureDirectory();
         currentCapture = directory
@@ -2554,8 +2549,7 @@ export class Orchestrator {
           ...tryFacts,
           // A refused patch is its account row above, but no retry or rotation repairs it.
           requestRefused: tryFacts.requestRefused || rawLane.refusal !== null,
-          // A cancel or deadline that landed during capture still stops the
-          // attempt; the try's own facts above stay its evidence.
+          // Cancel may land during capture, after the account evidence above.
           stopped: signal?.aborted === true,
           runSpec,
           nativeTry,
@@ -2867,6 +2861,10 @@ export class Orchestrator {
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
       ...continuityThreadServices(runInput, adapter.id, lane.publish, liveConfig),
+      priorClaudeWriterRuns: () =>
+        runInput?.threadContinuity?.priorTurns.flatMap(({ runId }) =>
+          runId ? [this.artifactStore(runInput).runPaths(runId).root] : [],
+        ) ?? [],
     };
   }
 
@@ -6730,6 +6728,7 @@ export class Orchestrator {
           const sawRetryable = newTransients.some((f) => f.retryable);
           const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
           const reportSoFar = answer.text();
+          if (streamBudgetDenied && !continuity.hasPendingMove()) break;
           const delivered = !harnessError && reportSoFar.length > 0 && !input.signal?.aborted;
           const verdict = await continuity.afterTry({
             runSpec,

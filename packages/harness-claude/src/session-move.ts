@@ -3,6 +3,7 @@ import { linkSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   isRunScopeMarkerName,
+  NATIVE_SESSION_SOURCE_CHANGED,
   SCOPE_MARKER_VALUE,
   type ContinuityMoveResult,
   type EnvMap,
@@ -44,6 +45,9 @@ import {
   identical,
   verifiedOwnedFile,
   ownsPath,
+  acceptedTargetProof,
+  verifiedTarget,
+  moveSourceVersion,
   type Fingerprint,
 } from "./session-move-file.js";
 
@@ -73,27 +77,6 @@ function targetContinued(record: MoveRecord): boolean {
   } catch {
     return false;
   }
-}
-
-/** Bind the full accepted bytes, not just the staged prefix. Both reads must
- * describe the same file version even if Claude is still writing. */
-function verifiedTarget(record: MoveRecord): FileProof {
-  const staged = record.staged;
-  if (!staged?.size) throw new Error(`Missing staged prefix for ${record.target}`);
-  verifyMoveStores(record);
-  const prefix = record.acceptedPrefix ?? staged;
-  const head = fingerprint(record.target, prefix.size);
-  const full = fingerprint(record.target);
-  if (
-    head.hash !== prefix.hash ||
-    full.file.size <= staged.size ||
-    !sameFile(head.file, full.file) ||
-    head.file.size !== full.file.size ||
-    head.file.ctimeMs !== full.file.ctimeMs ||
-    head.file.mtimeMs !== full.file.mtimeMs
-  )
-    throw new Error(`Cannot re-verify accepted history at ${record.target}`);
-  return proof(full);
 }
 
 function moveAside(from: string, to: string): void {
@@ -290,7 +273,8 @@ function reverse(record: MoveRecord): SessionMoveReversal {
 
 function retire(record: MoveRecord): string | null {
   const p = paths(record);
-  updateMove(record, { acceptedPrefix: verifiedTarget(record) });
+  const verified = verifiedTarget(record);
+  if (!record.acceptedPrefix) updateMove(record, { acceptedPrefix: verified });
   if (record.kind === "same_store") {
     settleMoveRecord(record, "accepted", null);
     return null;
@@ -363,11 +347,16 @@ export const reconcileClaudeMove = (
     census,
   );
 
-export function acceptedClaudeSubscription(sid: string, effectiveStore?: string) {
+export function acceptedClaudeSubscription(
+  sid: string,
+  effectiveStore?: string,
+  selectedFile?: string,
+) {
   const record = readMove(sid);
   const grant = record?.state === "settled" ? record.grant : undefined;
   if (
     !grant?.verified ||
+    (selectedFile !== undefined && selectedFile !== grant.file) ||
     (effectiveStore && !sameStore(grant.store, storeIdentity(effectiveStore)))
   )
     return null;
@@ -403,7 +392,17 @@ export async function settledClaudeMove(ref: {
     const outcome = record.state === "accepted" ? "accepted" : record.outcome;
     if (!outcome) return unverified("The Claude move has no verified outcome.");
     let sourceProof: SessionMoveSourceProof | undefined;
-    if (outcome === "reversed") {
+    if (outcome === "accepted") {
+      try {
+        sourceProof = acceptedTargetProof(record);
+      } catch (error) {
+        return {
+          kind: "unverified",
+          code: NATIVE_SESSION_SOURCE_CHANGED,
+          note: `Could not verify the accepted Claude history: ${detail(error)}`,
+        };
+      }
+    } else {
       verifyMoveStores(record);
       const restored = record.restored ?? record.original;
       const current =
@@ -437,12 +436,18 @@ export function moveClaudeSession(
     const sourceSidecar = sessionPathInStore(scope.source.path, join(dirname(source), sid));
     const targetSidecar = sessionPathInStore(scope.target.path, join(dirname(target), sid));
     const sharedName = source === target;
+    let acceptedPrefix: FileProof | undefined;
+    let original: FileProof;
+    try {
+      ({ acceptedPrefix, original } = moveSourceVersion(readMove(sid), source));
+    } catch (error) {
+      return { ok: false, code: NATIVE_SESSION_SOURCE_CHANGED, reason: detail(error) };
+    }
     if (!sharedName && (entry(target) || entry(targetSidecar)))
       return {
         ok: false,
         reason: `Destination already contains ${target} or ${targetSidecar}; left unchanged`,
       };
-    const original = proof(fingerprint(source));
     if (
       expectedSource &&
       (source !== expectedSource.file ||
@@ -453,6 +458,7 @@ export function moveClaudeSession(
     )
       return {
         ok: false,
+        ...(acceptedPrefix ? { code: NATIVE_SESSION_SOURCE_CHANGED } : {}),
         reason: `Restored source version changed before acquiring the next transfer: ${source}`,
       };
     if (!original.size) return { ok: false, reason: `Empty Claude session transcript: ${source}` };
@@ -463,6 +469,7 @@ export function moveClaudeSession(
       source,
       target,
       original,
+      ...(acceptedPrefix ? { sourceAcceptedPrefix: acceptedPrefix } : {}),
       stores: scope,
       kind: sharedName ? "same_store" : "transfer",
     });

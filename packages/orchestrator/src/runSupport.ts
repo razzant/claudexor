@@ -291,6 +291,7 @@ export function harnessEventPayload(
     usage: ev.usage,
     observed_model: ev.observed_model,
     credential_route: ev.credential_route,
+    ...(harnessId === "claude" ? { credential_profile_id: ev.credential_profile_id } : {}),
     quota: ev.quota,
     rate_limit: ev.rate_limit,
     request_refusal: ev.request_refusal,

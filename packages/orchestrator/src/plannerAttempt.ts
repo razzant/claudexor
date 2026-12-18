@@ -9,6 +9,7 @@ import {
 import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { BudgetLedger } from "@claudexor/budget";
+import { claudeWriterHooks } from "./claude-writer-proof.js";
 import {
   AnswerAssembly,
   appendHarnessEvent,
@@ -308,8 +309,22 @@ export async function runPlannerAttempt(
     });
     if (!input.signal?.aborted) {
       const pacing = { waiting: false, version: 0 };
+      const context =
+        adapter.id === "claude" && spec.resume_session_id
+          ? claudeWriterHooks(
+              (type, data) => log.emit(type, data),
+              attemptId,
+              spec.session_id,
+              spec.resume_session_id,
+              spec.credential_profile?.profile_id ?? null,
+            )
+          : undefined;
       const watchedPlan = withInactivityWatchdog(
-        runModelGovernedRoute(routed, spec, { onHandoff: modelHandoff(telemetry), telemetry }),
+        runModelGovernedRoute(routed, spec, {
+          onHandoff: modelHandoff(telemetry),
+          telemetry,
+          context,
+        }),
         {
           timeoutMs: deps.inactivityTimeoutMs(input.repoRoot),
           countsAsProgress: countsAsAgentProgress,

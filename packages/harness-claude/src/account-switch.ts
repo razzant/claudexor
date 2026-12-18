@@ -13,7 +13,7 @@ import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { acceptedClaudeSubscription, reconcileClaudeMove } from "./session-move.js";
 import { readMove } from "./session-move-record.js";
-import { assertUnambiguousClaudeResume } from "./continuity.js";
+import { claudeResumeFile } from "./continuity.js";
 import { isSuccessResultFrame, isResultFrame } from "./interactive.js";
 import { FOREIGN_RESULT } from "./live-input.js";
 import { claudeRunPatchPath, probeClaudeHelp } from "./effort-probe.js";
@@ -102,13 +102,15 @@ export async function prepareMovedInvocation(
                   if (record && record.state !== "settled")
                     throw new Error(`Native Claude resume has pending move custody: ${sid}`);
                 }
-                if (effectiveStore) assertUnambiguousClaudeResume(sid, spec.cwd, effectiveStore);
+                const file =
+                  effectiveStore &&
+                  claudeResumeFile(sid, spec.cwd, effectiveStore, Boolean(beforeMovedResume));
                 if (supported && !consentAllowed()) proofUnavailable = true;
                 flagPassed = Boolean(supported) && !proofUnavailable;
                 if (flagPassed && !beforeMovedResume) {
                   try {
                     flagPassed = Boolean(
-                      effectiveStore && acceptedClaudeSubscription(sid, effectiveStore),
+                      file && acceptedClaudeSubscription(sid, effectiveStore, file),
                     );
                   } catch {
                     flagPassed = false;
@@ -116,6 +118,7 @@ export async function prepareMovedInvocation(
                   proofUnavailable = !flagPassed;
                 }
                 if (flagPassed) args.push(CLAUDE_ACCOUNT_SWITCH_FLAG);
+                context?.beforeClaudeResume?.();
                 // This last action writes custody before OS dispatch. Never check policy after it.
                 if (beforeMovedResume) beforeMovedResume(spec.env ?? {}, effectiveStore);
               },

@@ -8,7 +8,11 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { SessionMoveSourceProof } from "@claudexor/core";
+import {
+  NATIVE_SESSION_SOURCE_CHANGED,
+  type SessionMoveSourceProof,
+  type ContinuityMoveResult,
+} from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
   type HarnessRunSpec,
@@ -70,7 +74,7 @@ export interface ContinuedTry {
   pendingMove?: PendingMove;
   /** Why a native move was abandoned (the ladder went on to its next rung). */
   moveNote?: string;
-  moveCode?: "native_session_store_ephemeral";
+  moveCode?: Extract<ContinuityMoveResult, { ok: false }>["code"];
 }
 
 /** Retire a moved session's source only after the target accepted the session
@@ -121,7 +125,7 @@ export interface ContinuedTryContext {
   /** The source profile's own limit when the hop was planned; restored if the
    * target does not accept the session. */
   sourceLimit?: LimitEvidenceState | null;
-  sourceWriterGone: boolean;
+  sourceWritersGone: (capsule: SessionCapsule) => boolean;
   expectedMoveSource?: SessionMoveSourceProof;
 }
 
@@ -131,7 +135,7 @@ export interface ComposedContinuedTry {
   continued: ContinuedTry | null;
   /** The capsule after a native location/move (the new holder), or null when unchanged. */
   capsule: SessionCapsule | null;
-  writerUnconfirmed?: true;
+  stopBeforeMove?: true;
 }
 
 function profileRef(
@@ -182,13 +186,14 @@ export async function composeContinuedTry(
   if (
     deps.adapter.id === "claude" &&
     decision.ladder[0] === "native_moved" &&
-    !ctx.sourceWriterGone
+    ctx.capsule &&
+    !ctx.sourceWritersGone(ctx.capsule)
   )
     return {
       verdict: { kind: "terminal", error: unprovedWriterError(deps) },
       continued: null,
       capsule: null,
-      writerUnconfirmed: true,
+      stopBeforeMove: true,
     };
   const prepared = await prepareCarrier(decision, {
     facts: carrierFacts,
@@ -224,13 +229,21 @@ export async function composeContinuedTry(
           ctx.sourceLimit ?? null,
         )
       : undefined;
-  if (ctx.expectedMoveSource && !move) {
+  if (
+    !move &&
+    (ctx.expectedMoveSource ||
+      ("moveCode" in prepared && prepared.moveCode === NATIVE_SESSION_SOURCE_CHANGED))
+  ) {
     const reason = "moveNote" in prepared ? prepared.moveNote : undefined;
+    const code =
+      "moveCode" in prepared && prepared.moveCode === NATIVE_SESSION_SOURCE_CHANGED
+        ? prepared.moveCode
+        : "native_session_move_source_unverified";
     const error = Object.assign(
       new Error(
-        `Could not transfer A's verified version after reversal${reason ? `: ${reason}` : ""}`,
+        `Could not transfer the Claude session from its current holder${reason ? `: ${reason}` : ""}`,
       ),
-      { code: "native_session_move_source_unverified" },
+      { code },
     );
     emitMoveCustodyStatus(
       deps.emit,
@@ -239,7 +252,12 @@ export async function composeContinuedTry(
       { code: error.code },
       deps.attemptId,
     );
-    return { verdict: { kind: "terminal", error }, continued: null, capsule: null };
+    return {
+      verdict: { kind: "terminal", error },
+      continued: null,
+      capsule: null,
+      stopBeforeMove: true,
+    };
   }
   return prepareMovedSpec(deps, move, async () => {
     if (prepared.carrier === "fresh") {

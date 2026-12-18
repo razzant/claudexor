@@ -143,6 +143,346 @@ function* finishedTurn({ emit, profile }: Ctx, exit: Record<string, unknown> = {
 }
 const spawnsOf = (o: Awaited<ReturnType<typeof run>>) => o.spawns.map((s) => [s.profile, s.resume]);
 
+function successor(first: Awaited<ReturnType<typeof run>>, state = "failed") {
+  return {
+    retain: false,
+    from: {
+      runDir: first.result.runDir,
+      runId: first.result.runId,
+      state,
+      workOrder: "Carry on with the retained work",
+      preference: "auto" as const,
+    },
+  };
+}
+
+function expectMoveStatus(o: Awaited<ReturnType<typeof run>>, code: string) {
+  expect(o.events).toContainEqual(
+    expect.objectContaining({
+      type: "harness.event",
+      payload: expect.objectContaining({ payload: expect.objectContaining({ code }) }),
+    }),
+  );
+}
+
+function nextProfile(first: Awaited<ReturnType<typeof run>>, holder: string, target: string) {
+  return run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: [holder, target],
+    snapshots: [quota(holder, new Date(Date.now() + 600_000).toISOString(), 1)],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    input: { continuation: successor(first, first.result.lifecycle) },
+    script: function* (ctx) {
+      if (!ctx.resume) {
+        expect(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec) ?? false).toBe(false);
+        yield init(ctx.emit, "new-packet-fixture");
+        yield ctx.emit({ type: "message", text: "used evidence", final: true });
+        yield completed(ctx.emit);
+      } else {
+        expect(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec)).toBe(true);
+        yield* finishedTurn(ctx);
+      }
+    },
+  });
+}
+
+it.each(["in-run", "Continue", "same-profile Continue in the chain"])(
+  "fix7 B1: a clean retry does not close the older unconfirmed launch (%s)",
+  async (path) => {
+    const first = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: path === "in-run" ? ["a", "b"] : ["a"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      maxRetries: 1,
+      script: function* (ctx) {
+        if (ctx.profile !== "a") return yield* finishedTurn(ctx);
+        yield init(ctx.emit);
+        if (ctx.tryOfProfile === 1) {
+          seedSession(storeRoot(), "a", SID);
+          yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+          yield ctx.emit({ type: "error", error: "fixture transport error" });
+          yield ctx.emit({
+            type: "completed",
+            payload: { exit_code: 1, output_drain: "truncated" },
+          });
+        } else yield* exitedLimit(ctx.emit);
+      },
+    });
+    expect(spawnsOf(first)).toEqual([
+      ["a", null],
+      ["a", SID],
+    ]);
+    expect(existsSync(transcript("b"))).toBe(false);
+    if (path === "in-run") {
+      expectMoveStatus(first, "native_session_writer_unconfirmed");
+      expect(first.result.lifecycle).toBe("failed");
+      expect(first.capsule?.holderProfileId).toBe("a");
+      expect(existsSync(transcript("a"))).toBe(true);
+      return;
+    }
+    const middle =
+      path === "same-profile Continue in the chain"
+        ? await run({
+            mode: "ask",
+            harnessId: "claude",
+            profiles: ["a"],
+            storeRoot: storeRoot(),
+            continuity: continuity(),
+            input: { continuation: successor(first) },
+            script: function* (ctx) {
+              yield* finishedTurn(ctx);
+            },
+          })
+        : null;
+    if (middle) expect(spawnsOf(middle)).toEqual([["a", SID]]);
+    const old = readFileSync(transcript("a"), "utf8");
+    const predecessor = middle
+      ? {
+          ...successor(middle, "succeeded"),
+          from: { ...successor(middle, "succeeded").from, ancestors: [successor(first).from] },
+        }
+      : successor(first);
+    const last = middle
+      ? await run({
+          mode: "ask",
+          harnessId: "claude",
+          profiles: ["a", "b"],
+          snapshots: [quota("a", new Date(Date.now() + 600_000).toISOString(), 1)],
+          storeRoot: storeRoot(),
+          continuity: continuity(),
+          input: { continuation: predecessor },
+          script: function* (ctx) {
+            if (ctx.resume) return yield* finishedTurn(ctx);
+            yield init(ctx.emit, "chain-packet-fixture");
+            yield ctx.emit({ type: "message", text: "carried chain evidence", final: true });
+            yield completed(ctx.emit);
+          },
+        })
+      : await nextProfile(first, "a", "b");
+    expect(spawnsOf(last)).toEqual([["b", null]]);
+    expectMoveStatus(last, "native_session_writer_unconfirmed");
+    expect(last.receipts[0]).toMatchObject({ carrier: "packet", memory: "partial" });
+    expect(receiptsOf(last)[0]?.payload["move_note"]).toContain("writer termination");
+    expect(readFileSync(transcript("a"), "utf8")).toBe(old);
+    expect(existsSync(transcript("b"))).toBe(false);
+  },
+);
+
+function tryAcceptedB(later?: (ctx: Ctx) => Iterable<HarnessEvent>, withC = false) {
+  return run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: withC ? ["a", "b", "c"] : ["a", "b"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    maxRetries: later ? (withC ? 2 : 1) : 0,
+    script: function* (ctx) {
+      if (ctx.profile === "a") return yield* prior(ctx);
+      if (ctx.profile === "c") return yield* finishedTurn(ctx);
+      if (ctx.tryOfProfile > 1 && later) return yield* later(ctx);
+      yield init(ctx.emit);
+      appendFileSync(transcript("b"), "B accepted and acted\n");
+      yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield ctx.emit({
+        type: "error",
+        error: "fixture overload",
+        payload: { api_error_status: 529 },
+      });
+      yield completed(ctx.emit, 1);
+    },
+  });
+}
+
+it.each([
+  { label: "termination_unconfirmed", terminal: { termination_unconfirmed: true } },
+  { label: "truncated drain", terminal: { output_drain: "truncated" } },
+])("fix7 B2: Continue does not borrow B1's acceptance for B2's $label", async ({ terminal }) => {
+  const first = await tryAcceptedB(function* (ctx) {
+    yield init(ctx.emit);
+    yield ctx.emit({ type: "error", error: "fixture second transport error" });
+    yield ctx.emit({ type: "completed", payload: { exit_code: 1, ...terminal } });
+  });
+  expect(spawnsOf(first)).toEqual([
+    ["a", null],
+    ["b", SID],
+    ["b", SID],
+  ]);
+  expect(receiptsOf(first)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
+  const b = readFileSync(transcript("b"), "utf8");
+  const next = await nextProfile(first, "b", "c");
+  expect(spawnsOf(next)).toEqual([["c", null]]);
+  expectMoveStatus(next, "native_session_writer_unconfirmed");
+  expect(readFileSync(transcript("b"), "utf8")).toBe(b);
+  expect(existsSync(transcript("c"))).toBe(false);
+});
+
+it("fix7 B2: an in-run unconfirmed B resume without init blocks a transfer after B3's clean exit", async () => {
+  const first = await tryAcceptedB(function* (ctx) {
+    if (ctx.tryOfProfile === 2) {
+      // The known SID is bound at fixture prelaunch, but the vendor never emits init.
+      yield ctx.emit({ type: "error", error: "fixture transport error before init" });
+      yield ctx.emit({ type: "completed", payload: { exit_code: 1, output_drain: "truncated" } });
+      return;
+    }
+    yield init(ctx.emit);
+    yield* exitedLimit(ctx.emit);
+  }, true);
+  expect(spawnsOf(first)).toEqual([
+    ["a", null],
+    ["b", SID],
+    ["b", SID],
+    ["b", SID],
+  ]);
+  expect(receiptsOf(first)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
+  expectMoveStatus(first, "native_session_writer_unconfirmed");
+  expect(readFileSync(transcript("b"), "utf8")).toContain("B accepted and acted");
+  expect(existsSync(transcript("c"))).toBe(false);
+});
+
+it("fix7 Neon A1: another attempt with a different SID doesn't erase the held writer's exit", async () => {
+  const first = await run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    maxRetries: 0,
+    script: function* (ctx) {
+      yield* prior(ctx);
+    },
+  });
+  await appendRunEventLanded(
+    join(first.result.runDir, "events.jsonl"),
+    first.result.runId,
+    first.events[0]!.task_id,
+    "harness.event",
+    {
+      harness_id: "claude",
+      attempt_id: "a02",
+      session_id: "different-launch",
+      type: "started",
+      payload: { native_session_id: "different-sid" },
+    },
+  );
+  const next = await nextProfile(first, "a", "b");
+  expect(spawnsOf(next)).toEqual([["b", SID]]);
+});
+
+it("fix7 B1: a Plan resume without init remains a writer for the next Ask in its thread", async () => {
+  const scenario = {
+    mode: "ask" as const,
+    harnessId: "claude",
+    profiles: ["a"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    maxRetries: 0,
+  };
+  const first = await run({
+    ...scenario,
+    script: function* (ctx) {
+      seedSession(storeRoot(), "a", SID);
+      yield* finishedTurn(ctx);
+    },
+  });
+  const firstTurn = { id: "first-turn", prompt: "previous turn", runId: first.result.runId };
+  const binding = {
+    repoRoot: first.root,
+    threadId: "claude-writer-fixture",
+    resumeSessions: { claude: { profileId: "a", sessionId: SID } },
+    threadAccountBindings: { claude: "a" },
+  };
+  const lane = { harness: "claude", profileId: "a" };
+  const plan = await run({
+    ...scenario,
+    capabilities: { plan: true },
+    input: {
+      ...binding,
+      mode: "plan",
+      threadContinuity: {
+        profileId: "a",
+        turnId: "plan-turn",
+        priorTurns: [firstTurn],
+        laneCheckpoints: [{ ...lane, turnId: firstTurn.id }],
+      },
+    },
+    script: function* (ctx) {
+      yield ctx.emit({ type: "error", error: "fixture Plan transport failure before init" });
+      yield ctx.emit({ type: "completed", payload: { exit_code: 1, output_drain: "truncated" } });
+    },
+  });
+  expect(spawnsOf(plan), plan.result.summary).toEqual([["a", SID]]);
+  const last = await run({
+    ...scenario,
+    profiles: ["a", "b"],
+    input: {
+      ...binding,
+      threadContinuity: {
+        profileId: "a",
+        turnId: "ask-turn",
+        laneCheckpoints: [{ ...lane, turnId: firstTurn.id }],
+        priorTurns: [
+          firstTurn,
+          { id: "plan-turn", prompt: "try a plan", runId: plan.result.runId },
+        ],
+      },
+    },
+    script: function* (ctx) {
+      if (ctx.profile === "b") return yield* finishedTurn(ctx);
+      yield init(ctx.emit);
+      yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield* exitedLimit(ctx.emit);
+    },
+  });
+  expect(spawnsOf(last)).toEqual([["a", SID]]);
+  expectMoveStatus(last, "native_session_writer_unconfirmed");
+  expect(existsSync(transcript("a"))).toBe(true);
+  expect(existsSync(transcript("b"))).toBe(false);
+});
+
+const SUBSTITUTED = "synthetic replacement of B's history\n";
+const APPENDED = "B legitimately added more work\n";
+
+it.each([false, true])(
+  "fix7 B3: Continue tests the accepted prefix (append=%s)",
+  async (append) => {
+    const first = await tryAcceptedB();
+    expect(receiptsOf(first)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
+    if (append) appendFileSync(transcript("b"), APPENDED);
+    else writeFileSync(transcript("b"), SUBSTITUTED);
+    const next = await nextProfile(first, "b", "c");
+    expect(spawnsOf(next)).toEqual([["c", append ? SID : null]]);
+    if (append) {
+      expect(readFileSync(transcript("c"), "utf8")).toContain(APPENDED);
+      expect(next.receipts[0]).toMatchObject({ carrier: "native_moved" });
+    } else {
+      expectMoveStatus(next, "native_session_source_changed");
+      expect(readFileSync(transcript("b"), "utf8")).toBe(SUBSTITUTED);
+      expect(existsSync(transcript("c"))).toBe(false);
+    }
+  },
+);
+
+it("fix7 B3: a later in-run transfer can't acquire B's substituted history", async () => {
+  const first = await tryAcceptedB(function* (ctx) {
+    writeFileSync(transcript("b"), SUBSTITUTED);
+    yield init(ctx.emit);
+    yield* exitedLimit(ctx.emit);
+  }, true);
+  expect(spawnsOf(first)).toEqual([
+    ["a", null],
+    ["b", SID],
+    ["b", SID],
+  ]);
+  expect(receiptsOf(first)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
+  expectMoveStatus(first, "native_session_source_changed");
+  expect(readFileSync(transcript("b"), "utf8")).toBe(SUBSTITUTED);
+  expect(existsSync(transcript("c"))).toBe(false);
+});
+
 it.each(["same-size rewrite", "byte-identical replacement"])(
   "B2: refuses a third-account transfer after a %s during fresh readiness",
   async (kind) => {
@@ -683,11 +1023,12 @@ function quota(row: string, resets_at: string, used_ratio: number): QuotaSnapsho
   } as QuotaSnapshot;
 }
 
-it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b", "packet-a"])(
+it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b", "packet-a", "auto-busy-b"])(
   "R1: actual pool exhaustion keeps A's window; later continueFrom uses %s",
   async (nextHolder) => {
     const unverified = nextHolder.startsWith("unverified-");
     const packet = nextHolder === "packet-a";
+    const busy = nextHolder === "auto-busy-b";
     const aReset = new Date(Date.now() + 7_200_000).toISOString();
     const bReset = new Date(Date.now() + 3_600_000).toISOString();
     const snapshots: QuotaSnapshot[] = [];
@@ -739,6 +1080,7 @@ it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b", "packet-a"])(
       writeFileSync(transcript("a"), replacement);
     }
     const holder = nextHolder.endsWith("a") ? "a" : "b";
+    if (busy) seedSession(storeRoot(), "b", SID);
     const dispatches: { profile: string; resume: string | null; consent: boolean }[] = [];
     const next = await run({
       mode: "ask",
@@ -761,13 +1103,13 @@ it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b", "packet-a"])(
         },
       },
       script: function* (ctx) {
-        if (packet) {
+        if (packet || busy) {
           const packetSid = "packet-born-fixture";
           expect(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec) ?? false).toBe(false);
           if (ctx.tryOfProfile === 1) {
             expect(ctx.resume).toBeNull();
             expect(ctx.spec.prompt).toContain("evidence-index-try0.md");
-            seedSession(storeRoot(), "a", packetSid);
+            seedSession(storeRoot(), holder, packetSid);
             yield init(ctx.emit, packetSid);
             yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
             yield ctx.emit({ type: "error", error: "fixture interrupted the packet-born try" });
@@ -807,18 +1149,19 @@ it.each(["a", "b", "pinned-b", "unverified-a", "unverified-b", "packet-a"])(
         yield completed(ctx.emit);
       },
     });
-    if (packet) {
+    if (packet || busy) {
       expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
       expect(spawnsOf(next)).toEqual([
-        ["a", null],
-        ["a", "packet-born-fixture"],
+        [holder, null],
+        [holder, "packet-born-fixture"],
       ]);
       expect(next.receipts).toEqual([
         expect.objectContaining({ carrier: "packet", memory: "partial" }),
         expect.objectContaining({ carrier: "native", memory: "partial" }),
       ]);
       expect(readFileSync(transcript("a"), "utf8")).toBe(original);
-      expect(existsSync(transcript("b"))).toBe(false);
+      if (busy) expect(readFileSync(transcript("b"), "utf8")).toBe(`{"sid":"${SID}"}\n`);
+      else expect(existsSync(transcript("b"))).toBe(false);
       return;
     }
     if (unverified) {

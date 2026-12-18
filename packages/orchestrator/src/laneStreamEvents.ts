@@ -184,7 +184,7 @@ export function recordTryThrow(
   const refused = rawRefused?.(error);
   return {
     refusal: null,
-    settle: (!refused && recordAdapterThrow(telemetry, error)) || pendingMove,
+    settle: Boolean(refused) || recordAdapterThrow(telemetry, error) || pendingMove,
   };
 }
 
