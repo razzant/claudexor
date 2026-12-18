@@ -158,7 +158,7 @@ export async function prepareCarrier(
         continue;
       }
       const capsule = located === "unverified" ? facts.capsule : located;
-      if (facts.adapter.id === "claude") {
+      if (facts.adapter.id === "claude" && located !== "unverified") {
         const target = await locateSafe(continuity, capsule, facts.targetProfile.env);
         if (target === "unverified" || "miss" in target || target.file !== capsule.file) {
           moveNote =

@@ -72,6 +72,7 @@ export function startedCapsule(
  * spec env plus the registry locator of the profile that holds the session.
  * The engine names the row's `isolation_locator` under ONE neutral key; the
  * adapter maps it onto its vendor variable (INV-135, no vendor paths here).
+ * A locator-less OAuth row needs its kind to resolve the actual scoped store.
  */
 export function storeEnvFor(
   specEnv: Record<string, string> | undefined,
@@ -86,7 +87,9 @@ export function storeEnvFor(
   return {
     ...(specEnv ?? {}),
     ...(locator ? { [CONTINUITY_PROFILE_LOCATOR_ENV]: locator } : {}),
-    ...(profile?.credential_kind ? { [CONTINUITY_PROFILE_KIND_ENV]: profile.credential_kind } : {}),
+    ...(!locator && profile?.credential_kind === "oauth_token"
+      ? { [CONTINUITY_PROFILE_KIND_ENV]: profile.credential_kind }
+      : {}),
     ...(heldFile ? { [CONTINUITY_HELD_FILE_ENV]: heldFile } : {}),
   };
 }

@@ -17,6 +17,7 @@ import type { AppendPacing } from "@claudexor/util";
 import { awaitOpening } from "./claude-resume-opening.js";
 import { readContinuationSources } from "@claudexor/workspace";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
+import { emitClaudeWriterEvidence } from "./laneStreamEvents.js";
 import { observedWriterExit, unconfirmedMoveExit } from "./moved-session.js";
 
 /** A resume in any mode records its writer without granting move consent.
@@ -30,13 +31,14 @@ export function claudeWriterHooks(
   land: InRunContinuityDeps["landWriterOpening"],
   pacing?: AppendPacing,
 ) {
-  const evidence = (code: string) => ({
-    harness_id: "claude",
+  const identity = {
     attempt_id: attemptId,
     session_id: sessionId,
     credential_profile_id: holderProfileId,
-    type: "status",
-    payload: { code, native_session_id: nativeSessionId },
+  };
+  const evidence = (code: typeof WRITER_OPEN | typeof WRITER_REAPED) => ({
+    code,
+    native_session_id: nativeSessionId,
   });
   return {
     beforeClaudeResume: async (signal?: AbortSignal) => {
@@ -45,7 +47,10 @@ export function claudeWriterHooks(
         pacing.version++;
       }
       try {
-        await awaitOpening(() => land("harness.event", evidence(WRITER_OPEN), false), signal);
+        await awaitOpening(
+          () => emitClaudeWriterEvidence(land, identity, evidence(WRITER_OPEN)),
+          signal,
+        );
       } finally {
         if (pacing) {
           pacing.waiting = false;
@@ -53,7 +58,7 @@ export function claudeWriterHooks(
         }
       }
     },
-    movedResumeWriterGone: () => emit("harness.event", evidence(WRITER_REAPED), false),
+    movedResumeWriterGone: () => emitClaudeWriterEvidence(emit, identity, evidence(WRITER_REAPED)),
   };
 }
 

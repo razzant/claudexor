@@ -5,7 +5,11 @@
  * would have split the consumers' view of the same machinery.
  */
 import { reportedUsageCostUsd } from "@claudexor/budget";
-import type { RunEventType } from "@claudexor/schema";
+import type {
+  CLAUDE_NATIVE_RESUME_OPEN,
+  CLAUDE_NATIVE_WRITER_REAPED,
+  RunEventType,
+} from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 import { transientRetryDelayMs, type TransientRetryPolicy } from "./runSupport.js";
 import { classifyAdapterThrow, type AttemptTelemetry } from "./attemptTelemetry.js";
@@ -14,6 +18,22 @@ import { isDispatchRefusal, type DispatchRefusal } from "./dispatch-refusal.js";
 import { isAccountScopedRefusal, recordAccountRefusal } from "./family-account-admission.js";
 
 type Emit = (type: RunEventType, payload: Record<string, unknown>) => void;
+
+/** Engine-authored writer evidence: no vendor diagnostic or visible progress row. */
+export function emitClaudeWriterEvidence<T>(
+  emit: (type: "harness.event", payload: Record<string, unknown>, publish: false) => T,
+  identity: { attempt_id: string; session_id: string; credential_profile_id: string | null },
+  payload: {
+    code: typeof CLAUDE_NATIVE_RESUME_OPEN | typeof CLAUDE_NATIVE_WRITER_REAPED;
+    native_session_id: string | null;
+  },
+): T {
+  return emit(
+    "harness.event",
+    { harness_id: "claude", ...identity, type: "status", payload },
+    false,
+  );
+}
 
 /** An engine decision before spawn has no vendor session id. Mask its own
  * diagnostic here, without manufacturing a harness lifecycle event. */
