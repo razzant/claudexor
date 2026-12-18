@@ -2,7 +2,7 @@
 import { appendFileSync, existsSync, promises, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
-import { EventLog } from "@claudexor/event-log";
+import { EventLog, readRunEvents } from "@claudexor/event-log";
 import { parse } from "yaml";
 import {
   threadContinuityContext,
@@ -226,9 +226,13 @@ it("fix9 a failed opening write leaves an unbound thread resumable on A", async 
   expect(readFileSync(path, "utf8")).toBe(original);
 });
 
-it.each(["partial write", "close"] as const)(
-  "fix10 an opening %s error refuses the ordinary Ask before launch",
-  async (fault) => {
+it.each([
+  ["ask", "partial write"],
+  ["ask", "close"],
+  ["plan", "close"],
+] as const)(
+  "a journal opening failure refuses ordinary %s before launch (%s)",
+  async (mode, fault) => {
     const f = fixture(["a", "b"]);
     const { threadAccountBindings: _binding, ...unbound } = boundInput;
     const session = join(f.storeRoot, "store-a", "sessions", `${SID}.jsonl`);
@@ -277,9 +281,15 @@ it.each(["partial write", "close"] as const)(
       };
       return handle;
     });
-    const o = await run({ ...f, ...fallback, input: unbound, script: finish }).finally(() =>
-      spy.mockRestore(),
-    );
+    const onSessionObserved = vi.fn();
+    const o = await run({
+      ...f,
+      ...fallback,
+      mode,
+      capabilities: { plan: true },
+      input: { ...unbound, onSessionObserved },
+      script: finish,
+    }).finally(() => spy.mockRestore());
     if (fault === "partial write") expect(partialBytes).toBeGreaterThan(marker.length);
     expect(failures).toBe(1);
     expect.soft(openings, "the opening cannot be appended a second time").toBe(1);
@@ -293,10 +303,25 @@ it.each(["partial write", "close"] as const)(
       code: "claude_native_resume_journal_unavailable",
       safeMessage: expect.stringContaining(error.message),
     });
-    expect
-      .soft(o.resumable)
-      .toMatchObject({ session: { nativeSessionId: SID, holderProfileId: "a" } });
-    expect.soft(o.resumable?.["carriers"]).toContain("native");
+    if (mode === "plan") {
+      // Plan uses the thread's existing binding without emitting Ask's resumable receipt.
+      expect(onSessionObserved).not.toHaveBeenCalled();
+      expect(existsSync(join(f.storeRoot, "store-b", "sessions", `${SID}.jsonl`))).toBe(false);
+      expect(readRunEvents(join(o.result.runDir, "events.jsonl")).events).toContainEqual(
+        expect.objectContaining({
+          type: "harness.event",
+          payload: expect.objectContaining({
+            credential_profile_id: "a",
+            payload: { code: "claude_native_resume_open", native_session_id: SID },
+          }),
+        }),
+      );
+    } else {
+      expect
+        .soft(o.resumable)
+        .toMatchObject({ session: { nativeSessionId: SID, holderProfileId: "a" } });
+      expect.soft(o.resumable?.["carriers"]).toContain("native");
+    }
     expect(readFileSync(session, "utf8")).toBe(original);
   },
 );

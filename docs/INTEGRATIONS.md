@@ -368,13 +368,18 @@ never proves that no process ran. The run summary projects them as `routeControl
 [route controls receipt](ARCHITECTURE.md#route-controls-receipt).
 Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
 account-readiness fields in HTTP run summaries, run detail and thread history.
-The default wire shape remains readable by 6.2.0 clients. Send
-`X-Claudexor-Failure-Codes: 1` to read post-6.6.4 `failure.code` and
-`failure.requestRefusal` values (such as `delivery_unknown`, `provider_refused`
-and `process_argument_too_large`), and the corresponding `topFailures[].code`
-in route health. Without it such a failure keeps its category, message and next
-actions, with `code: null` and no `requestRefusal`, which 6.6.4 readers decode. External MCP clients
-can request the enriched structured result with `includeRouteReceipt: true` on
+The default wire shape remains readable by 6.2.0 clients.
+`X-Claudexor-Failure-Codes: 1` retains the earlier opt-in vocabulary
+(`delivery_unknown`, `provider_refused`, and `process_argument_too_large`).
+`X-Claudexor-Failure-Codes: 2` adds `claude_native_resume_journal_unavailable`.
+With version `1` or no header, this new failure keeps its category, message,
+and next actions, with `failure.code: null`. Likewise, `topFailures[].code`
+in route health is `null` for codes outside the reader's vocabulary. With no
+header, the three earlier opt-in codes also become `null` and their
+`failure.requestRefusal` values are omitted. Update the daemon alongside the CLI:
+an older daemon treats the CLI's version `2` header as absent and returns
+`code: null` for the three earlier opt-in codes. External MCP clients can request
+the enriched structured result with `includeRouteReceipt: true` on
 `claudexor_run_result`; the ordinary tools can display it as text. MCP keeps
 this legacy failure projection independently of the route opt-in.
 

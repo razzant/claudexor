@@ -9452,9 +9452,10 @@ readiness reads when acquiring the next move.
 An unaccepted move vetoes further dispatch on context exhaustion as well.
 Before a Claude transfer, the engine checks recorded launches of the SID on
 its holder in the addressed run, prior thread turns and Continue chain,
-including retained links after command cleanup. Every managed native resume
-awaits one local journal opening and its close before spawn, outside the
-inactivity window. A write or close error reports
+including retained links after command cleanup. Before spawn and outside the
+inactivity window, each managed native resume waits for the local journal
+appends queued through its opening entry and for the file to close. A write
+failure covered by that barrier or a close error reports
 `claude_native_resume_journal_unavailable` and keeps the prior holder without
 dispatch or failover. Stop prevents spawn and keeps the holder; a hung journal
 can still delay settlement. The record covers a process crash, without fsync.
