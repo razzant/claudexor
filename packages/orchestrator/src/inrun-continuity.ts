@@ -62,6 +62,7 @@ export class InRunContinuity {
   private capsule: SessionCapsule | null;
   private acted = false;
   private nativeRejected = false;
+  private holderOnly = false;
   private holderLimit: LimitEvidenceState | null = null;
   private readonly triedProfiles = new Set<string>();
   private sameAccountTries = 0;
@@ -98,7 +99,10 @@ export class InRunContinuity {
     this.capsule = readSessionCapsule(deps.attemptDir);
     this.acted = deps.seed?.acted === true;
     this.pending = deps.seed?.continued ?? null;
-    this.sessionMemory = this.pending?.memory ?? "full";
+    this.sessionMemory =
+      this.pending?.carrier === "fresh" && !this.pending.freshAfterMove
+        ? "full"
+        : (this.pending?.memory ?? "full");
   }
 
   beginTry(
@@ -121,7 +125,7 @@ export class InRunContinuity {
     this.pending = null;
     if (nativeTry === 0 || this.continued)
       this.tryUsesPacket =
-        this.continued?.carrier === "packet" || this.continued?.carrier === "fresh";
+        this.continued?.carrier === "packet" || this.continued?.freshAfterMove === true;
     this.nativeTry.begin(runSpec);
     if (this.continued) {
       if (this.continued.fromProfileId !== this.continued.toProfileId)
@@ -370,6 +374,7 @@ export class InRunContinuity {
       cause,
       capsule: this.capsule,
       nativeRejected: this.nativeRejected,
+      holderOnly: this.holderOnly,
       acted: this.acted,
       limit: this.moveUnaccepted ? null : this.limit,
       holderLimit: this.holderLimit,
@@ -451,7 +456,7 @@ export class InRunContinuity {
     );
     if (reversedMove) {
       this.moveStopped = verdict.kind !== "continue";
-      this.nativeRejected ||= this.moveStopped;
+      this.nativeRejected ||= this.moveStopped && !this.holderOnly;
     }
     return verdict;
   }
@@ -543,7 +548,11 @@ export class InRunContinuity {
       delayMs,
     );
     if (composed.stopBeforeMove) {
-      this.moveStopped = this.nativeRejected = true;
+      this.moveStopped = true;
+      // No transfer was acquired. The existing writer rules for the holder
+      // still apply to same-account Continue; a transfer must prove exits anew.
+      this.holderOnly = composed.stopBeforeMove === "writer_unconfirmed";
+      this.nativeRejected ||= !this.holderOnly;
       this.holderLimit = sourceLimit;
       this.lastCause = cause;
     }

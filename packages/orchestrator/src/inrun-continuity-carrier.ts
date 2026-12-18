@@ -72,6 +72,8 @@ export interface ContinuedTry {
   sourceRetirement?: RunContinuityReceipt["sourceRetirement"];
   /** A native_moved try whose target has not accepted the session yet. */
   pendingMove?: PendingMove;
+  /** A move outcome left a fresh Continue carrying only its evidence index. */
+  freshAfterMove?: true;
   /** Why a native move was abandoned (the ladder went on to its next rung). */
   moveNote?: string;
   moveCode?: Extract<ContinuityMoveResult, { ok: false }>["code"];
@@ -135,7 +137,7 @@ export interface ComposedContinuedTry {
   continued: ContinuedTry | null;
   /** The capsule after a native location/move (the new holder), or null when unchanged. */
   capsule: SessionCapsule | null;
-  stopBeforeMove?: true;
+  stopBeforeMove?: "writer_unconfirmed" | "source_unverified";
 }
 
 function profileRef(
@@ -193,7 +195,7 @@ export async function composeContinuedTry(
       verdict: { kind: "terminal", error: unprovedWriterError(deps) },
       continued: null,
       capsule: null,
-      stopBeforeMove: true,
+      stopBeforeMove: "writer_unconfirmed",
     };
   const prepared = await prepareCarrier(decision, {
     facts: carrierFacts,
@@ -256,7 +258,7 @@ export async function composeContinuedTry(
       verdict: { kind: "terminal", error },
       continued: null,
       capsule: null,
-      stopBeforeMove: true,
+      stopBeforeMove: "source_unverified",
     };
   }
   return prepareMovedSpec(deps, move, async () => {
@@ -385,6 +387,7 @@ export function resumableBlock(input: {
   cause: ResumableCause;
   capsule: SessionCapsule | null;
   nativeRejected: boolean;
+  holderOnly?: boolean;
   acted: boolean;
   limit: LimitEvidenceState | null;
   holderLimit?: LimitEvidenceState | null;
@@ -398,7 +401,7 @@ export function resumableBlock(input: {
   const carriers: RunResumable["carriers"] = [];
   if (session) {
     carriers.push("native");
-    if (deps.adapter.continuity) carriers.push("native_moved");
+    if (deps.adapter.continuity && !input.holderOnly) carriers.push("native_moved");
   }
   if (input.acted) carriers.push("packet");
   return {

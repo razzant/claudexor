@@ -124,7 +124,15 @@ export async function beginAnnouncedRun(
       const from = input.continuation.from;
       writeContinuationSources(paths.root, [from, ...(from.ancestors ?? [])]);
     }
-    await log.emitLanded("run.created", { mode, prompt: start.prompt });
+    const unresolved = [
+      ...(input.continuation?.from?.unresolvedAncestors ?? []),
+      ...(input.continuation?.from?.expiredAncestors ?? []),
+    ];
+    await log.emitLanded("run.created", {
+      mode,
+      prompt: start.prompt,
+      ...(unresolved.length ? { unresolved_continuation_ancestors: unresolved } : {}),
+    });
     return preparedLedger;
   });
   const runContext = announcedRunContext(

@@ -16,6 +16,7 @@ import { claudeContinuity } from "../../harness-claude/src/continuity.js";
 import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import { claudeApiRetryEvents } from "../../harness-claude/src/retry-signals.js";
 import { withClaudeApiFailureParser } from "../../harness-claude/src/vendor-failure.js";
+import type { PreProgressRefusalMemory } from "./pre-progress-refusal.js";
 import {
   fileStoreContinuity,
   limit,
@@ -98,6 +99,94 @@ it("fix7 A4c: an ordinary Ask budget stop retains the native carrier without add
   expect(first.result.facts.reason).toBe("budget_exhausted");
   expect(dispatches(first)).toEqual([["a", SID]]);
   expect(first.resumable?.["carriers"]).toEqual(["native", "native_moved"]);
+});
+
+it("fix8 budget stop clears the served account and model's earlier refusal", async () => {
+  const marks = new Set(["a/m1", "a/m2"]);
+  const memory: PreProgressRefusalMemory = {
+    live: () => [],
+    generation: () => 0,
+    record: () => {},
+    clear: (_harness, profile, model) => {
+      marks.delete(`${profile}/${model}`);
+    },
+  };
+  const o = await run({
+    ...fixture(),
+    deps: { preProgressRefusals: memory },
+    input: {
+      ...boundInput,
+      processingPreference: "standard",
+      paidBudget: { kind: "finite", maxUsd: 1 },
+    },
+    script: function* (ctx) {
+      yield init(ctx);
+      yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield ctx.emit({
+        type: "usage",
+        usage: { cost_usd: 2, cost_basis: { kind: "cash", source: "fixture" } },
+      });
+    },
+  });
+  expect(o.result.facts.reason).toBe("budget_exhausted");
+  expect(o.resumable?.["carriers"]).toEqual(["native", "native_moved"]);
+  expect([...marks]).toEqual(["a/m2"]);
+});
+
+it("fix8 ordinary fresh Continue publishes its new native thread binding", async () => {
+  const f = {
+    mode: "ask" as const,
+    harnessId: "claude",
+    profiles: ["a"],
+    storeRoot: tempStoreRoot(),
+    maxRetries: 1,
+  };
+  const first = await run({
+    ...f,
+    maxRetries: 0,
+    script: function* (ctx) {
+      yield* failure(ctx);
+    },
+  });
+  expect(first.result.lifecycle).toBe("failed");
+  expect(first.capsule).toBeNull();
+  const observed: string[] = [];
+  const next = await run({
+    ...f,
+    input: {
+      threadId: "ordinary-fresh-fixture",
+      threadContinuity: { profileId: "a", turnId: "second", priorTurns: [], laneCheckpoints: [] },
+      onSessionObserved: (_harness, sid) => {
+        observed.push(sid);
+      },
+      continuation: {
+        retain: false,
+        from: {
+          runId: first.result.runId,
+          runDir: first.result.runDir,
+          state: "failed",
+          preference: "auto",
+          workOrder: "Continue the work",
+        },
+      },
+    },
+    script: function* (ctx) {
+      if (ctx.tryOfProfile > 1) return yield* finish(ctx);
+      seedSession(f.storeRoot, "a", SID);
+      yield init(ctx, SID);
+      yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield* failure(ctx, {});
+    },
+  });
+  expect(dispatches(next)).toEqual([
+    ["a", null],
+    ["a", SID],
+  ]);
+  expect(next.receipts).toEqual([
+    expect.objectContaining({ carrier: "fresh", memory: "partial" }),
+    expect.objectContaining({ carrier: "native", memory: "full" }),
+  ]);
+  expect(observed).toEqual([SID, SID]);
 });
 
 it.each(["watchdog before init", "truncated drain", "confirmed exit", "no prior thread"])(

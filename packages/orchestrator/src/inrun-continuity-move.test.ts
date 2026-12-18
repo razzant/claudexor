@@ -22,11 +22,14 @@ import { ArtifactStore } from "@claudexor/artifact-store";
 import { appendRunEventLanded } from "@claudexor/event-log";
 import {
   ConformanceReport,
+  ControlRunStartRequest,
   HarnessManifest,
   RunContinuityReceipt,
   type HarnessEvent,
   type QuotaSnapshot,
+  type RunEvent,
 } from "@claudexor/schema";
+import { continuationForRun } from "../../cli/src/continue-from-run.js";
 import {
   effortResolutionEvent,
   isRunScopeMarkerName,
@@ -271,6 +274,259 @@ it.each(["in-run", "Continue", "same-profile Continue in the chain"])(
     expect(existsSync(transcript("b"))).toBe(false);
   },
 );
+
+function writeLegacyNativeJournal(runDir: string) {
+  const file = join(runDir, "events.jsonl");
+  const rows = readFileSync(file, "utf8")
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line) as RunEvent);
+  const retained = rows.filter(
+    (e) =>
+      !["claude_native_resume_open", "claude_native_writer_reaped"].includes(
+        String((e.payload["payload"] as Record<string, unknown> | undefined)?.["code"]),
+      ),
+  );
+  writeFileSync(
+    file,
+    retained.map((e, i) => JSON.stringify({ ...e, seq: i + 1 })).join("\n") + "\n",
+  );
+}
+
+it.each(["Continue", "in-run"] as const)(
+  "fix8 legacy: a native receipt without init keeps A2 open after A1 exited (%s)",
+  async (path) => {
+    const first = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      maxRetries: 1,
+      script: function* (ctx) {
+        if (ctx.tryOfProfile === 1) {
+          seedSession(storeRoot(), "a", SID);
+          yield init(ctx.emit);
+          yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+          yield ctx.emit({ type: "error", error: "fixture transport error" });
+          yield completed(ctx.emit, 1);
+          return;
+        }
+        expect(ctx.resume).toBe(SID);
+        yield ctx.emit({ type: "error", error: "fixture drain failed before init" });
+        yield ctx.emit({ type: "completed", payload: { exit_code: 1, output_drain: "truncated" } });
+      },
+    });
+    expect(spawnsOf(first)).toEqual([
+      ["a", null],
+      ["a", SID],
+    ]);
+    expect(first.receipts).toEqual([expect.objectContaining({ carrier: "native" })]);
+    writeLegacyNativeJournal(first.result.runDir);
+    const before = readFileSync(transcript("a"), "utf8");
+    const next =
+      path === "Continue"
+        ? await nextProfile(first, "a", "b")
+        : await run({
+            mode: "ask",
+            harnessId: "claude",
+            profiles: ["a", "b"],
+            storeRoot: storeRoot(),
+            continuity: continuity(),
+            input: {
+              repoRoot: first.root,
+              threadId: "legacy-fixture",
+              threadContinuity: {
+                profileId: "a",
+                turnId: "next",
+                priorTurns: [{ id: "first", prompt: "prior", runId: first.result.runId }],
+                laneCheckpoints: [],
+              },
+            },
+            script: function* (ctx) {
+              if (ctx.profile === "b") return yield* finishedTurn(ctx);
+              yield init(ctx.emit);
+              yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+              yield* exitedLimit(ctx.emit);
+            },
+          });
+    expect(spawnsOf(next)).toEqual([path === "Continue" ? ["b", null] : ["a", null]]);
+    expectMoveStatus(next, "native_session_writer_unconfirmed");
+    expect(readFileSync(transcript("a"), "utf8")).toBe(before);
+    expect(existsSync(transcript("b"))).toBe(false);
+  },
+);
+
+it.each([false, true])(
+  "fix8 lineage: deleted R0 command does not erase its writer (journal missing=%s)",
+  async (missing) => {
+    const cfg = {
+      mode: "ask" as const,
+      harnessId: "claude",
+      profiles: ["a"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      maxRetries: 0,
+    };
+    const first = await run({
+      ...cfg,
+      script: function* (ctx) {
+        seedSession(storeRoot(), "a", SID);
+        yield init(ctx.emit);
+        yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+        yield ctx.emit({ type: "error", error: "fixture unconfirmed writer" });
+        yield ctx.emit({ type: "completed", payload: { exit_code: 1, output_drain: "truncated" } });
+      },
+    });
+    const middle = await run({
+      ...cfg,
+      input: { continuation: successor(first) },
+      script: finishedTurn,
+    });
+    expect(spawnsOf(middle)).toEqual([["a", SID]]);
+    expect(
+      JSON.parse(
+        readFileSync(join(middle.result.runDir, "context", "continuation.json"), "utf8"),
+      )[0],
+    ).toMatchObject({ runId: first.result.runId });
+    if (missing) rmSync(join(first.result.runDir, "events.jsonl"));
+    const before = readFileSync(transcript("a"), "utf8");
+    const next = await run({
+      ...cfg,
+      profiles: ["a", "b"],
+      snapshots: [quota("a", new Date(Date.now() + 600_000).toISOString(), 1)],
+      input: {
+        continuation: continuationForRun(
+          ControlRunStartRequest.parse({ prompt: "continue", continueFrom: middle.result.runId }),
+          {
+            getByRunId: (id) =>
+              id === middle.result.runId
+                ? {
+                    runId: id,
+                    runDir: middle.result.runDir,
+                    state: "succeeded",
+                    params: { continueFrom: first.result.runId },
+                  }
+                : undefined,
+          },
+        ),
+      },
+      script: function* (ctx) {
+        if (ctx.resume) return yield* finishedTurn(ctx);
+        yield init(ctx.emit, "fresh-lineage-packet");
+        yield ctx.emit({ type: "message", text: "carried evidence", final: true });
+        yield completed(ctx.emit);
+      },
+    });
+    expect(spawnsOf(next)).toEqual([["b", null]]);
+    expectMoveStatus(next, "native_session_writer_unconfirmed");
+    expect(next.receipts[0]).toMatchObject({ carrier: "packet" });
+    expect(readFileSync(transcript("a"), "utf8")).toBe(before);
+    expect(existsSync(transcript("b"))).toBe(false);
+  },
+);
+
+it("fix8 stopped move keeps A's native session through its quota reset, but cannot transfer it to B", async () => {
+  const reset = new Date(Date.now() + 600_000).toISOString();
+  const cfg = {
+    mode: "ask" as const,
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    maxRetries: 0,
+  };
+  const first = await run({
+    ...cfg,
+    script: function* (ctx) {
+      if (ctx.profile === "b") return yield* finishedTurn(ctx);
+      for (const ev of prior(ctx, reset))
+        yield ev.type === "completed"
+          ? { ...ev, payload: { ...ev.payload, output_drain: "truncated" } }
+          : ev;
+    },
+  });
+  expect(spawnsOf(first)).toEqual([["a", null]]);
+  expectMoveStatus(first, "native_session_writer_unconfirmed");
+  expect(first.resumable).toMatchObject({
+    cause: "vendor_limit",
+    resetsAt: reset,
+    session: { nativeSessionId: SID, holderProfileId: "a" },
+    carriers: ["native", "packet"],
+  });
+  const cross = await nextProfile(first, "a", "b");
+  expect(spawnsOf(cross)).toEqual([["b", null]]);
+  expectMoveStatus(cross, "native_session_writer_unconfirmed");
+  expect(existsSync(transcript("b"))).toBe(false);
+  const same = await run({
+    ...cfg,
+    profiles: ["a"],
+    input: { continuation: successor(first) },
+    script: function* (ctx) {
+      expect(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec) ?? false).toBe(false);
+      expect(ctx.prompt).not.toContain("evidence-index-try0.md");
+      expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
+      yield* finishedTurn(ctx);
+    },
+  });
+  expect(spawnsOf(same)).toEqual([["a", SID]]);
+  expect(same.receipts[0]).toMatchObject({ carrier: "native", to: { profileId: "a" } });
+  expect(receiptsOf(same)[0]?.payload["account_switch_consent"]).toBeUndefined();
+  expect(same.result.lifecycle).toBe("succeeded");
+});
+
+it("fix8 control: an exited writer moves to B and a spent pool retains B for native Continue", async () => {
+  const cfg = {
+    mode: "ask" as const,
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    maxRetries: 0,
+  };
+  const aReset = new Date(Date.now() + 600_000).toISOString();
+  const bReset = new Date(Date.now() + 1_200_000).toISOString();
+  const snapshots: QuotaSnapshot[] = [];
+  const first = await run({
+    ...cfg,
+    snapshots,
+    script: function* (ctx) {
+      if (ctx.profile === "a") {
+        snapshots.push(quota("a", aReset, 1));
+        return yield* prior(ctx, aReset);
+      }
+      expect(ctx.resume).toBe(SID);
+      yield init(ctx.emit);
+      appendFileSync(transcript("b"), "B made progress before its limit\n");
+      yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      snapshots.push(quota("b", bReset, 1));
+      yield ctx.emit({
+        type: "error",
+        error: "fixture B quota",
+        payload: { api_error_status: 429 },
+        rate_limit: { resets_at: bReset, retry_delay_ms: null, constraint_id: "five_hour" },
+      });
+      yield completed(ctx.emit, 1);
+    },
+  });
+  expect(spawnsOf(first)).toEqual([
+    ["a", null],
+    ["b", SID],
+  ]);
+  expect(first.resumable).toMatchObject({
+    cause: "pool_exhausted",
+    resetsAt: aReset,
+    session: { nativeSessionId: SID, holderProfileId: "b" },
+  });
+  const next = await run({
+    ...cfg,
+    profiles: ["b"],
+    input: { continuation: successor(first) },
+    script: finishedTurn,
+  });
+  expect(spawnsOf(next)).toEqual([["b", SID]]);
+  expect(readFileSync(transcript("b"), "utf8")).toContain("B made progress before its limit");
+});
 
 function tryAcceptedB(later?: (ctx: Ctx) => Iterable<HarnessEvent>, withC = false) {
   return run({
@@ -562,7 +818,12 @@ it("B4: the watchdog must not transfer A after a quota signal without a terminal
   expect(trySignal?.aborted).toBe(true);
   expect(spawnsOf(o)).toEqual([["a", null]]);
   expect(o.capsule).toMatchObject({ holderProfileId: "a", nativeSessionId: SID });
-  expect(o.resumable).toMatchObject({ cause: "vendor_limit", resetsAt: RESET, session: null });
+  expect(o.resumable).toMatchObject({
+    cause: "vendor_limit",
+    resetsAt: RESET,
+    carriers: ["native", "packet"],
+    session: { holderProfileId: "a", nativeSessionId: SID },
+  });
   expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
   expect(existsSync(transcript("b"))).toBe(false);
   expect(o.events).toContainEqual(
@@ -722,7 +983,7 @@ it.each(["restored A", "automatic C"])(
   },
 );
 
-it("keeps A's history in place if its own quota exit left the writer unproven", async () => {
+it("keeps A's history and same-account carrier if its quota exit left the writer unproven", async () => {
   const o = await run({
     mode: "ask",
     harnessId: "claude",
@@ -739,7 +1000,12 @@ it("keeps A's history in place if its own quota exit left the writer unproven", 
   });
   expect(spawnsOf(o)).toEqual([["a", null]]);
   expect(o.capsule).toMatchObject({ holderProfileId: "a", nativeSessionId: SID });
-  expect(o.resumable).toMatchObject({ cause: "vendor_limit", resetsAt: RESET, session: null });
+  expect(o.resumable).toMatchObject({
+    cause: "vendor_limit",
+    resetsAt: RESET,
+    carriers: ["native", "packet"],
+    session: { holderProfileId: "a", nativeSessionId: SID },
+  });
   expect(readFileSync(transcript("a"), "utf8")).toContain(DECISION);
 });
 

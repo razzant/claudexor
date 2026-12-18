@@ -103,6 +103,8 @@ export interface ContinueFromSource {
   ancestors?: ContinuationSources;
   /** Earlier trees already expired; disclosed but never read as evidence. */
   expiredAncestors?: string[];
+  /** A command edge without an address; retained journals may still resolve it. */
+  unresolvedAncestors?: string[];
   /** Captured before inheritance/defaults; a caller-selected model always wins. */
   inheritModel?: boolean;
   /** Inherited project scope, used only when no capsule/workspace records the root. */
@@ -538,6 +540,10 @@ export async function openContinuity(
             ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
             : {}),
       ...(move ? { pendingMove: move } : {}),
+      ...(prepared.carrier === "fresh" &&
+      (handover || (decision.ladder[0] === "native_moved" && prepared.moveNote))
+        ? { freshAfterMove: true }
+        : {}),
       ...("retire" in prepared ? await retireMovedSource(prepared.retire) : {}),
     };
     first.telemetry.requestedModel = composed.model_hint ?? null;

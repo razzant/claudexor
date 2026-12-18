@@ -312,11 +312,12 @@ export async function runPlannerAttempt(
       const context =
         adapter.id === "claude" && spec.resume_session_id
           ? claudeWriterHooks(
-              (type, data) => log.emit(type, data),
+              (type, data, publish) => log.emit(type, data, publish),
               attemptId,
               spec.session_id,
               spec.resume_session_id,
               spec.credential_profile?.profile_id ?? null,
+              (type, data, publish) => log.emitLanded(type, data, publish),
             )
           : undefined;
       const watchedPlan = withInactivityWatchdog(

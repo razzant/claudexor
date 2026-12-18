@@ -1,12 +1,13 @@
 /** Writer evidence for a Claude transfer, read only when selecting native_moved. */
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import { readRunEvents } from "@claudexor/event-log";
+import { readRunEvents, terminalTypeOf } from "@claudexor/event-log";
 import {
+  RunContinuityReceipt,
   RunProcessScopeLater,
   RunProcessScopeOutcome,
   type HarnessEvent,
+  type RunEvent,
   type SessionCapsule,
 } from "@claudexor/schema";
 import { readContinuationSources } from "@claudexor/workspace";
@@ -16,31 +17,40 @@ import { observedWriterExit, unconfirmedMoveExit } from "./moved-session.js";
 const WRITER_OPEN = "claude_native_resume_open";
 const WRITER_REAPED = "claude_native_writer_reaped";
 
-/** Plan can also write an existing transcript on its own profile. These
- * invocation hooks record its writer without granting any move consent. */
+/** A resume in any mode records its writer without granting move consent.
+ * These are journal facts, not progress updates. */
 export function claudeWriterHooks(
   emit: InRunContinuityDeps["emit"],
   attemptId: string,
   sessionId: string,
   nativeSessionId: string | null,
   holderProfileId: string | null,
+  land: InRunContinuityDeps["landWriterOpening"],
 ) {
-  const evidence = (code: string) =>
-    emit("harness.event", {
-      harness_id: "claude",
-      attempt_id: attemptId,
-      session_id: sessionId,
-      credential_profile_id: holderProfileId,
-      type: "status",
-      payload: { code, native_session_id: nativeSessionId },
-    });
+  const evidence = (code: string) => ({
+    harness_id: "claude",
+    attempt_id: attemptId,
+    session_id: sessionId,
+    credential_profile_id: holderProfileId,
+    type: "status",
+    payload: { code, native_session_id: nativeSessionId },
+  });
   return {
-    beforeClaudeResume: () => evidence(WRITER_OPEN),
-    movedResumeWriterGone: () => evidence(WRITER_REAPED),
+    beforeClaudeResume: async () => {
+      if (!land) throw new Error("Claude native resume has no run journal to record its writer");
+      await land("harness.event", evidence(WRITER_OPEN), false);
+    },
+    movedResumeWriterGone: () => emit("harness.event", evidence(WRITER_REAPED), false),
   };
 }
 
-type Writer = { exited: boolean; unconfirmed: boolean; reaped: boolean };
+type Writer = {
+  bound: boolean;
+  possible: boolean;
+  exited: boolean;
+  unconfirmed: boolean;
+  reaped: boolean;
+};
 
 export type SettledWriter = { runDir: string; attemptId: string; launchId: string };
 
@@ -52,13 +62,12 @@ export function claudeSourceWritersGone(
 ): boolean {
   if (deps.seed?.expiredWriterSources || predecessor?.expired?.length) return false;
   try {
-    const runDirs = predecessor?.runDirs ?? [
-      deps.runDir,
-      ...readContinuationSources(deps.runDir, { strict: true }).map(({ runDir }) => runDir),
-      ...(deps.seed?.evidenceSources?.map(({ runDir }) => runDir) ?? []),
-    ];
     return recordedClaudeWritersGone({
-      runDirs: [...runDirs, ...(deps.priorClaudeWriterRuns?.() ?? [])],
+      runDirs: [
+        deps.runDir,
+        ...(predecessor?.runDirs ?? deps.seed?.evidenceSources?.map(({ runDir }) => runDir) ?? []),
+        ...(deps.priorClaudeWriterRuns?.() ?? []),
+      ],
       nativeSessionId: capsule.nativeSessionId,
       holderProfileId: capsule.holderProfileId,
       settledWriter: predecessor?.settledWriter,
@@ -68,7 +77,73 @@ export function claudeSourceWritersGone(
   }
 }
 
-/** A proof only closes its physical launch; a later one can use the same SID. */
+/** Each physical launch is a separate obligation, even without a vendor init. */
+function journalWriters(
+  events: readonly RunEvent[],
+  sid: string,
+  holder: string | null,
+): Map<string, Writer> {
+  const writers = new Map<string, Writer>();
+  const latestNative = new Map<string, string>();
+  for (const { type, payload, run_id: runId } of events) {
+    if (payload["harness_id"] !== "claude") continue;
+    if (type !== "harness.event" && type !== "harness.started" && type !== "run.continuity")
+      continue;
+    const session = payload["session_id"];
+    const attempt = payload["attempt_id"];
+    if (typeof session !== "string" || !session || typeof attempt !== "string") continue;
+    const key = JSON.stringify([attempt, session]);
+    let writer = writers.get(key);
+    if (!writer) {
+      writer = { bound: false, possible: false, exited: false, unconfirmed: false, reaped: false };
+      writers.set(key, writer);
+    }
+    if (type === "run.continuity") {
+      const receipt = RunContinuityReceipt.safeParse(payload["receipt"]).data;
+      if (
+        receipt?.to.profileId !== holder ||
+        (receipt.carrier !== "native" && receipt.carrier !== "native_moved")
+      )
+        continue;
+      const resumeId = payload["resume_session_id"];
+      if (typeof resumeId === "string") writer.bound ||= resumeId === sid;
+      else {
+        // Legacy receipts name the physical try and the carrier but omit the
+        // requested SID. Within one attempt the preceding init can identify it;
+        // an absent or ancestral binding cannot rule a matching writer out.
+        const latest = latestNative.get(attempt);
+        writer.possible ||=
+          receipt.from.runId !== runId ||
+          receipt.identityCheck.startsWith("mismatch") ||
+          latest === undefined ||
+          latest === sid;
+      }
+      continue;
+    }
+    const kind = payload["type"];
+    const frame = payload["payload"] as HarnessEvent["payload"];
+    const profile = payload["credential_profile_id"];
+    if (profile === undefined || profile === holder) {
+      const native = frame?.["native_session_id"];
+      if (kind === "started" && typeof native === "string" && native)
+        latestNative.set(attempt, native);
+      writer.bound ||=
+        ((kind === "started" || (kind === "status" && frame?.["code"] === WRITER_OPEN)) &&
+          native === sid) ||
+        payload["resume_session_id"] === sid ||
+        frame?.["resume_session_id"] === sid;
+    }
+    if (kind === "status" && frame?.["code"] === WRITER_REAPED) writer.reaped = true;
+    if (kind === "completed") {
+      writer.exited ||= observedWriterExit({ type: "completed", payload: frame });
+      writer.unconfirmed ||= unconfirmedMoveExit({ type: "completed", payload: frame });
+    }
+  }
+  return writers;
+}
+
+/** Walk retained predecessor addresses as well as current command lineage. A
+ * deleted command row cannot turn the surviving tail into the whole chain. */
 export function recordedClaudeWritersGone(input: {
   runDirs: readonly string[];
   nativeSessionId: string;
@@ -77,53 +152,53 @@ export function recordedClaudeWritersGone(input: {
 }): boolean {
   const { nativeSessionId, holderProfileId, settledWriter } = input;
   let bound = false;
-  for (const runDir of new Set(input.runDirs)) {
-    const path = join(runDir, "events.jsonl");
-    if (!existsSync(path)) return false;
-    const { events, malformed } = readRunEvents(path);
-    if (malformed || !events.length) return false;
-    const writers = new Map<string, Writer>();
+  const pending = new Set(input.runDirs.map((dir) => resolve(dir)));
+  const seen = new Map<string, string>();
+  const linked = new Map<string, string>();
+  const required = new Set<string>();
+  const inspected = new Set<string>();
+  for (const runDir of pending) {
+    const { events, malformed } = readRunEvents(join(runDir, "events.jsonl"));
+    const runId = events[0]?.run_id;
+    if (malformed || !runId || events.some((event) => event.run_id !== runId)) return false;
+    seen.set(runDir, runId);
+    inspected.add(runId);
+    for (const ref of readContinuationSources(runDir, { strict: true })) {
+      const dir = resolve(ref.runDir);
+      if (linked.has(dir) && linked.get(dir) !== ref.runId) return false;
+      linked.set(dir, ref.runId);
+      pending.add(dir);
+    }
     for (const { type, payload } of events) {
-      if (type !== "harness.event" || payload["harness_id"] !== "claude") continue;
-      const session = payload["session_id"];
-      const attempt = payload["attempt_id"];
-      if (typeof session !== "string" || !session || typeof attempt !== "string") continue;
-      const key = JSON.stringify([attempt, session]);
-      const kind = payload["type"];
-      const frame = payload["payload"] as HarnessEvent["payload"];
-      const profile = payload["credential_profile_id"];
-      if (
-        (kind === "started" || (kind === "status" && frame?.["code"] === WRITER_OPEN)) &&
-        frame?.["native_session_id"] === nativeSessionId &&
-        // Older stream frames did not retain the profile; do not discard a possible writer.
-        (profile === undefined || profile === holderProfileId)
-      ) {
-        if (!writers.has(key))
-          writers.set(key, { exited: false, unconfirmed: false, reaped: false });
-      }
-      const writer = writers.get(key);
-      if (!writer) continue;
-      if (kind === "status" && frame?.["code"] === WRITER_REAPED) writer.reaped = true;
-      if (kind === "completed") {
-        writer.exited ||= observedWriterExit({ type: "completed", payload: frame });
-        writer.unconfirmed ||= unconfirmedMoveExit({ type: "completed", payload: frame });
+      if (type === "run.created" && Array.isArray(payload["unresolved_continuation_ancestors"])) {
+        for (const id of payload["unresolved_continuation_ancestors"])
+          if (typeof id === "string") required.add(id);
+      } else if (type === "run.continuity") {
+        const receipt = RunContinuityReceipt.safeParse(payload["receipt"]).data;
+        if (receipt) required.add(receipt.from.runId);
       }
     }
-    if (settledWriter?.runDir === runDir) {
+    const writers = journalWriters(events, nativeSessionId, holderProfileId);
+    if (settledWriter && resolve(settledWriter.runDir) === runDir) {
       const key = JSON.stringify([settledWriter.attemptId, settledWriter.launchId]);
       const writer = writers.get(key);
       if (writer) writer.reaped = true;
     }
-    bound ||= writers.size > 0;
+    for (const writer of writers.values()) bound ||= writer.bound;
     if (
       [...writers.values()].some(
-        ({ exited, unconfirmed, reaped }) => !reaped && (!exited || unconfirmed),
+        (w) => (w.bound || w.possible) && !w.reaped && (!w.exited || w.unconfirmed),
       ) &&
-      !completeScope(runDir)
+      // No completed run-scope proof can close an opening in a torn-off run.
+      (!events.some((event) => terminalTypeOf(event.type)) || !completeScope(runDir))
     )
       return false;
   }
-  return bound;
+  return (
+    bound &&
+    [...linked].every(([dir, id]) => seen.get(dir) === id) &&
+    [...required].every((id) => inspected.has(id))
+  );
 }
 
 function completeScope(runDir: string): boolean {

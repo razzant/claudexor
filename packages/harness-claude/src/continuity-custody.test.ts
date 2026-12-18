@@ -21,6 +21,7 @@ import {
   writeFileSync,
   readFileSync,
   symlinkSync,
+  utimesSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -29,6 +30,8 @@ import {
   moveReversalEvidencePath,
 } from "@claudexor/core";
 import { claudeContinuity, claudeProjectDirName } from "./continuity.js";
+import { HarnessRunSpec } from "@claudexor/schema";
+import { prepareMovedInvocation } from "./account-switch.js";
 
 const fault = vi.hoisted(() => ({
   beforeLink: undefined as ((from: string, to: string) => void) | undefined,
@@ -667,81 +670,126 @@ describe("Claude move custody", () => {
     },
   );
 
-  it("recovers scoped progress and retries verified thread publication once after interruption", async () => {
-    const { a, b, envA, envB } = pair("reconcile-progress");
-    const sid = "reconcile-progress";
-    const source = seed(a, "/w", sid);
-    const move = await claudeContinuity.move(
-      { file: source, sidecars: [], nativeSessionId: sid },
-      envA,
-      envB,
-      "/target",
-      "r1",
-    );
-    if (!move.ok || !move.custody) throw new Error("custody missing");
-    const c = move.custody;
-    const capsule = {
-      harness: "claude",
-      nativeSessionId: sid,
-      requestedModel: "m",
-      file: source,
-      mtimeMs: c.target.mtimeMs,
-      sidecars: [],
-      cwd: "/w",
-      holderProfileId: "a",
-    };
-    c.bind?.({
-      attemptId: "a01",
-      source: capsule,
-      target: { ...capsule, file: c.target.file, holderProfileId: "b" },
-      sourceLimit: {
-        resetsAt: "2300-01-01T00:00:00Z",
-        retryDelayMs: null,
-        constraintId: "five_hour",
-      },
-      subscriptions: [
-        { id: "a", binding: "a-binding" },
-        { id: "b", binding: "b-binding" },
-      ],
-    });
-    c.beforeLaunch?.({}, b);
-    c.observeProgress?.({ threadId: "th1", turnId: "t1" });
-    const tmp = `${c.target.file}.fixture-replacement`;
-    writeFileSync(tmp, readFileSync(c.target.file, "utf8") + "matched tool progress\n");
-    renameSync(tmp, c.target.file);
-    expect(c.targetContinued()).toBe(true);
-    c.observeExit?.();
-    c.retain?.();
-    const publish = vi.fn(() => true);
-    const refusal = await reconcileClaudeMove(sid);
-    expect(refusal).toContain("matching thread publication");
-    expect(existsSync(c.recoveryPaths.sourceBackup)).toBe(true);
-    expect(await reconcileClaudeMove(sid, undefined, publish)).toBeNull();
-    expect(await reconcileClaudeMove(sid, undefined, publish)).toBeNull();
-    expect(publish).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ threadId: "th1", turnId: "t1", runId: "r1" }),
-    );
-    expect(existsSync(c.recoveryPaths.sourceBackup)).toBe(false);
-    expect(
-      await settledClaudeMove({ nativeSessionId: sid, runId: "r1", attemptId: "a01" }),
-    ).toMatchObject({
-      kind: "verified",
-      outcome: "accepted",
-      capsule: { holderProfileId: "b", file: c.target.file },
-      limit: null,
-    });
-    expect(
-      await settledClaudeMove({ nativeSessionId: sid, runId: "other", attemptId: "a01" }),
-    ).toEqual({ kind: "absent" });
-    expect(acceptedClaudeSubscription(sid, b)).toEqual({ id: "b", binding: "b-binding" });
-    expect(acceptedClaudeSubscription(sid, a)).toBeNull();
-    const verified = readFileSync(c.target.file, "utf8");
-    appendFileSync(c.target.file, "later legitimate turn\n");
-    expect(acceptedClaudeSubscription(sid, b)).toEqual({ id: "b", binding: "b-binding" });
-    writeFileSync(
-      c.target.file,
-      verified.replace("matched tool progress", "unrelated contents   "),
-    );
-    expect(acceptedClaudeSubscription(sid, b)).toBeNull();
-  });
+  it.each([false, true])(
+    "fix8 consent after recovered scoped progress (duplicate cwd transcript=%s)",
+    async (duplicate) => {
+      const sid = `reconcile-progress-${duplicate ? "duplicate" : "unique"}`;
+      const { a, b, envA, envB } = pair(sid);
+      const source = seed(a, "/w", sid);
+      const move = await claudeContinuity.move(
+        { file: source, sidecars: [], nativeSessionId: sid },
+        envA,
+        envB,
+        "/target",
+        "r1",
+      );
+      if (!move.ok || !move.custody) throw new Error("custody missing");
+      const c = move.custody;
+      const capsule = {
+        harness: "claude",
+        nativeSessionId: sid,
+        requestedModel: "m",
+        file: source,
+        mtimeMs: c.target.mtimeMs,
+        sidecars: [],
+        cwd: "/w",
+        holderProfileId: "a",
+      };
+      c.bind?.({
+        attemptId: "a01",
+        source: capsule,
+        target: { ...capsule, file: c.target.file, holderProfileId: "b" },
+        sourceLimit: {
+          resetsAt: "2300-01-01T00:00:00Z",
+          retryDelayMs: null,
+          constraintId: "five_hour",
+        },
+        subscriptions: [
+          { id: "a", binding: "a-binding" },
+          { id: "b", binding: "b-binding" },
+        ],
+      });
+      c.beforeLaunch?.({}, b);
+      c.observeProgress?.({ threadId: "th1", turnId: "t1" });
+      const tmp = `${c.target.file}.fixture-replacement`;
+      writeFileSync(tmp, readFileSync(c.target.file, "utf8") + "matched tool progress\n");
+      renameSync(tmp, c.target.file);
+      expect(c.targetContinued()).toBe(true);
+      c.observeExit?.();
+      c.retain?.();
+      const publish = vi.fn(() => true);
+      const refusal = await reconcileClaudeMove(sid);
+      expect(refusal).toContain("matching thread publication");
+      expect(existsSync(c.recoveryPaths.sourceBackup)).toBe(true);
+      expect(await reconcileClaudeMove(sid, undefined, publish)).toBeNull();
+      expect(await reconcileClaudeMove(sid, undefined, publish)).toBeNull();
+      expect(publish).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ threadId: "th1", turnId: "t1", runId: "r1" }),
+      );
+      expect(existsSync(c.recoveryPaths.sourceBackup)).toBe(false);
+      expect(
+        await settledClaudeMove({ nativeSessionId: sid, runId: "r1", attemptId: "a01" }),
+      ).toMatchObject({
+        kind: "verified",
+        outcome: "accepted",
+        capsule: { holderProfileId: "b", file: c.target.file },
+        limit: null,
+      });
+      expect(
+        await settledClaudeMove({ nativeSessionId: sid, runId: "other", attemptId: "a01" }),
+      ).toEqual({ kind: "absent" });
+      expect(acceptedClaudeSubscription(sid, b)).toEqual({ id: "b", binding: "b-binding" });
+      expect(acceptedClaudeSubscription(sid, a)).toBeNull();
+      const verified = readFileSync(c.target.file, "utf8");
+      appendFileSync(c.target.file, "later legitimate turn\n");
+      expect(acceptedClaudeSubscription(sid, b)).toEqual({ id: "b", binding: "b-binding" });
+      const cwd = duplicate ? "/later-cwd" : "/target";
+      if (duplicate) {
+        const other = seed(b, cwd, sid);
+        utimesSync(other, 1, 1); // The verified transcript is still the newest file.
+      }
+      const spec = HarnessRunSpec.parse({
+        cwd,
+        session_id: "later-resume",
+        resume_session_id: sid,
+        intent: "implement",
+        prompt: "fixture",
+      });
+      const invocation = await prepareMovedInvocation(
+        spec,
+        { mayConsentToAccountSwitch: () => true },
+        true,
+        async () => "passed",
+        "fixture-prompt",
+      );
+      const launch = invocation.launch(["-p", "--resume", sid], b);
+      expect(() => launch.beforeSpawn?.()).not.toThrow();
+      launch.onLaunched?.();
+      expect(launch.args).toEqual([
+        "-p",
+        "--resume",
+        sid,
+        ...(duplicate ? [] : ["--allow-account-switch"]),
+      ]);
+      const events = [];
+      for await (const ev of invocation.disclose((async function* () {})())) events.push(ev);
+      expect(events).toMatchObject(
+        duplicate
+          ? [
+              {
+                payload: {
+                  account_switch_consent: "omitted",
+                  code: "claude_session_transcript_ambiguous",
+                },
+              },
+            ]
+          : [{ payload: { account_switch_consent: "passed" } }],
+      );
+      writeFileSync(
+        c.target.file,
+        verified.replace("matched tool progress", "unrelated contents   "),
+      );
+      expect(acceptedClaudeSubscription(sid, b)).toBeNull();
+    },
+  );
 });

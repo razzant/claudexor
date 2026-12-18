@@ -34,6 +34,7 @@ export class NativeTry {
       sessionId,
       this.expected,
       this.profileId,
+      deps.landWriterOpening,
     );
     const context = moveDispatchContext(
       deps,

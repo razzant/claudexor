@@ -21,7 +21,11 @@ import type { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import type { PredecessorEvidenceSource } from "./continuation-evidence.js";
 import type { LaterAttempt } from "./continuation-later.js";
 
-type ContinuityEmit = (type: RunEventType, payload: Record<string, unknown>) => void;
+type ContinuityEmit = (
+  type: RunEventType,
+  payload: Record<string, unknown>,
+  publish?: boolean,
+) => void;
 
 export interface InRunContinuityDeps {
   adapter: HarnessAdapter;
@@ -74,6 +78,12 @@ export interface InRunContinuityDeps {
     "probeCurrentSubject" | "liveUnusable" | "notePreProgressRefusal"
   >;
   emit: ContinuityEmit;
+  /** The writer may launch only once its journal entry has landed. */
+  landWriterOpening?: (
+    type: "harness.event",
+    payload: Record<string, unknown>,
+    publish: boolean,
+  ) => Promise<unknown>;
   /** Reads current consent and profile bindings at the vendor spawn boundary. */
   claudeMovePolicy?: () => {
     allowed: boolean;

@@ -80,6 +80,8 @@ export interface CliRunLoopOptions {
   parseStderrFailure?: (stderr: string, sessionId: string) => HarnessEvent | null;
   /** Stop and reap the harness immediately after a normalized fatal event. */
   stopAfterEvent?: (event: HarnessEvent) => boolean;
+  /** Persist launch evidence before the final synchronous dispatch check. */
+  persistBeforeSpawn?: () => Promise<void>;
   /**
    * The caller's synchronous last check at the action boundary: run after any
    * asynchronous preparation (native program) and the Stop check, with no
@@ -209,7 +211,20 @@ async function* runCliHarnessObserved(
     yield preSpawnAbortedCompleted(spec.session_id);
     return;
   }
-  opts.beforeSpawn?.();
+  if (opts.persistBeforeSpawn) {
+    await opts.persistBeforeSpawn();
+    if (abortSignal?.aborted) {
+      opts.onTerminationConfirmed?.(); // The pre-spawn opening is the only record of this try.
+      yield preSpawnAbortedCompleted(spec.session_id);
+      return;
+    }
+  }
+  try {
+    opts.beforeSpawn?.();
+  } catch (error) {
+    if (opts.persistBeforeSpawn) opts.onTerminationConfirmed?.();
+    throw error;
+  }
 
   const stderrTail = (): string => redact(stderrRing.join("\n")).slice(-STDERR_DETAIL_MAX).trim();
 

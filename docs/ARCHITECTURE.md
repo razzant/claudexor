@@ -9451,16 +9451,21 @@ trees must match, and the restored transcript is rechecked after account
 readiness reads when acquiring the next move.
 An unaccepted move vetoes further dispatch on context exhaustion as well.
 Before a Claude transfer, the engine checks every launch of the SID on its
-holder in the addressed run, thread and continuation history. A launch needs
-its own recorded exit, confirmed reap, or complete settlement of its run scope.
+holder in the addressed run, prior thread turns and Continue chain, including
+retained predecessor links after command cleanup. An opening lands before
+native resume spawns; legacy native receipts can still identify an init-less
+launch. Unresolved lineage cannot prove writer termination. A launch needs its
+own recorded exit or reap, or complete settlement of its terminal run scope.
 An accepted handover proves only its named launch. A later transfer verifies
 the accepted transcript prefix and rechecks the measured file at acquisition;
 later appends can carry forward. If proof is missing or the history has changed,
 Agent and Ask stop the in-run transfer with the holder preserved; a separate
-Continue across profiles uses a fresh session and an evidence packet. Eligible
-same-account retries still reopen the same SID. Local resume can choose the
+Continue across profiles uses a fresh session and an evidence packet. If the
+in-run transfer stopped on writer proof before moving any files, the holder's
+saved native session and limit remain available for Continue on that account.
+Eligible same-account retries still reopen the same SID. Local resume can choose the
 newest regular file in its owned store; a move still requires a unique source.
-A Continue hydrated with an evidence index stays partial on later native tries.
+A packet Continue, or a fresh Continue with a move outcome, stays partial on later native tries.
 A completed
 target turn with unsettled custody keeps its result and runs the policy and
 review gates, but no further repair launches. Uncertain steering from an

@@ -3323,7 +3323,9 @@ the Q00 MIT notice is retained in `packages/harness-acp/NOTICE`.
 `--append-system-prompt-file`, preserving their role without argv payloads. If
 the CLI advertises `--allow-account-switch`, Claudexor can pass it for its own
 move between enabled Claude subscriptions of one pool, and later resumes on
-the recorded holder with the verified accepted transcript prefix intact. API keys,
+the recorded holder when the sole matching transcript still has the verified
+accepted prefix. Multiple candidate transcripts retain ordinary resume and omit
+consent with `claude_session_transcript_ambiguous`. API keys,
 environment-only accounts and sessions moved before this feature have no such
 grant. A caller-pinned cross-account move and Plan thread resumes omit the flag.
 Those resumes may stop when the CLI requires account-switch consent. Claude

@@ -13,7 +13,7 @@ import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { acceptedClaudeSubscription, reconcileClaudeMove } from "./session-move.js";
 import { readMove } from "./session-move-record.js";
-import { claudeResumeFile } from "./continuity.js";
+import { AmbiguousClaudeTranscript, claudeResumeFile } from "./continuity.js";
 import { isSuccessResultFrame, isResultFrame } from "./interactive.js";
 import { FOREIGN_RESULT } from "./live-input.js";
 import { claudeRunPatchPath, probeClaudeHelp } from "./effort-probe.js";
@@ -60,6 +60,7 @@ export async function prepareMovedInvocation(
     if (note) throw new Error(note);
   }
   let proofUnavailable = false;
+  let duplicateTranscript = false;
   const consentAllowed = () => {
     try {
       return check?.(spec) === true;
@@ -85,7 +86,12 @@ export async function prepareMovedInvocation(
           text: "Claude launched with account-switch consent for this moved subscription session.",
         }
       : proofUnavailable
-        ? status({ account_switch_consent: "omitted", code: "claude_move_proof_unavailable" })
+        ? status({
+            account_switch_consent: "omitted",
+            code: duplicateTranscript
+              ? "claude_session_transcript_ambiguous"
+              : "claude_move_proof_unavailable",
+          })
         : null;
   return {
     launch(args: string[], effectiveStore?: string) {
@@ -94,6 +100,7 @@ export async function prepareMovedInvocation(
         ...(writerGone ? { onTerminationConfirmed: writerGone, reportObservedExit: true } : {}),
         ...(sid
           ? {
+              persistBeforeSpawn: context?.beforeClaudeResume,
               beforeSpawn: () => {
                 if (beforeMovedResume && !effectiveStore)
                   throw new Error("Claude moved resume has no verified spawn store");
@@ -110,15 +117,18 @@ export async function prepareMovedInvocation(
                 if (flagPassed && !beforeMovedResume) {
                   try {
                     flagPassed = Boolean(
-                      file && acceptedClaudeSubscription(sid, effectiveStore, file),
+                      file &&
+                      effectiveStore &&
+                      claudeResumeFile(sid, spec.cwd, effectiveStore, true) === file &&
+                      acceptedClaudeSubscription(sid, effectiveStore, file),
                     );
-                  } catch {
+                  } catch (error) {
+                    duplicateTranscript = error instanceof AmbiguousClaudeTranscript;
                     flagPassed = false;
                   }
                   proofUnavailable = !flagPassed;
                 }
                 if (flagPassed) args.push(CLAUDE_ACCOUNT_SWITCH_FLAG);
-                context?.beforeClaudeResume?.();
                 // This last action writes custody before OS dispatch. Never check policy after it.
                 if (beforeMovedResume) beforeMovedResume(spec.env ?? {}, effectiveStore);
               },

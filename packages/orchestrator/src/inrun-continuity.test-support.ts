@@ -245,7 +245,7 @@ export async function run(scenario: Scenario) {
     },
     async *runWithContext(spec, context) {
       if (!scenario.scriptedLaunch) {
-        context?.beforeClaudeResume?.();
+        await context?.beforeClaudeResume?.();
         context?.beforeMovedResume?.(spec.env ?? {});
       }
       const profile = spec.credential_profile!.profile_id;

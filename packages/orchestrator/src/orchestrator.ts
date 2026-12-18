@@ -2856,7 +2856,8 @@ export class Orchestrator {
         this.credentials.bindPreProgressRefusal(adapter.id, spec, producer),
       rotationObservations: (spec, transients, refusal) =>
         this.credentials.rotationObservations(adapter, spec, transients, refusal),
-      emit: (type, payload) => log?.emit(type, payload),
+      emit: (type, payload, publish) => log?.emit(type, payload, publish),
+      landWriterOpening: log?.emitLanded.bind(log),
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
@@ -6728,8 +6729,10 @@ export class Orchestrator {
           const sawRetryable = newTransients.some((f) => f.retryable);
           const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
           const reportSoFar = answer.text();
-          if (streamBudgetDenied && !continuity.hasPendingMove()) break;
           const delivered = !harnessError && reportSoFar.length > 0 && !input.signal?.aborted;
+          const moving = continuity.hasPendingMove();
+          if (!moving) this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
+          if (streamBudgetDenied && !moving) break;
           const verdict = await continuity.afterTry({
             runSpec,
             nativeTry,
@@ -6749,7 +6752,7 @@ export class Orchestrator {
             telemetry,
             singleNativeTry: routed.quotaAdmission.recentTimeout,
           });
-          if (!continuity.moveUnaccepted)
+          if (moving && !continuity.moveUnaccepted)
             this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
           if (verdict.kind === "terminal") {
             tryTerminalError = verdict.error;

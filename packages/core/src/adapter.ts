@@ -453,8 +453,8 @@ export interface HarnessRunContext {
   /** Check this invocation and both current registry rows for vendor move consent. */
   mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
   beforeMovedResume?: (env: EnvMap, effectiveStore?: string) => void;
-  /** An identified Claude resume reached the OS launch boundary, even without a later init frame. */
-  beforeClaudeResume?: () => void;
+  /** Land the writer's opening in the run journal before this Claude resume can spawn. */
+  beforeClaudeResume?: () => Promise<void>;
   /** The bound Claude process did not launch or its writer is proven gone, even on a fresh turn. */
   movedResumeWriterGone?: () => void;
   /** The bound process actually launched with vendor consent. */
