@@ -78,7 +78,7 @@ export interface InRunContinuityDeps {
     "probeCurrentSubject" | "liveUnusable" | "notePreProgressRefusal"
   >;
   emit: ContinuityEmit;
-  /** The writer may launch only once its journal entry has landed. */
+  /** The writer may launch only after the opening entry and its close settle. */
   landWriterOpening: (
     type: "harness.event",
     payload: Record<string, unknown>,

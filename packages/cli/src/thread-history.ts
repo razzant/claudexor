@@ -1,5 +1,6 @@
 import { subcommandFlagScopeError } from "./command-scope.js";
 import {
+  CONTROL_FAILURE_CODES_VERSION,
   ControlProblem,
   ThreadHistoryInput,
   ThreadHistoryPage,
@@ -125,7 +126,7 @@ export async function threadHistoryCommand(args: ParsedArgs, json: boolean): Pro
             routeReceipt: flagBool(args, "include-route-receipt"),
             readsDeadline: true,
             readsClaudeReplies: true,
-            readsFailureCodes: true,
+            failureCodes: CONTROL_FAILURE_CODES_VERSION,
           })
         : result,
     );

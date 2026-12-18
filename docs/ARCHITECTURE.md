@@ -429,11 +429,11 @@ explicit trusted `full`; no access rewrite hides that difference.
 
 Control API read projections keep the released run and thread shapes unless the
 client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
-Opted-in readers get the enriched route and inconclusive-readiness facts. Likewise
-post-6.6.4 failure codes and request-refusal kinds on run, thread-history and
-route-health reads use
-`X-Claudexor-Failure-Codes: 1`; other readers get such a failure with
-`code: null` and no refusal, which 6.6.4 strict readers decode.
+Opted-in readers get the enriched route and inconclusive-readiness facts. Run,
+thread-history and route-health reads negotiate failure vocabulary separately:
+`X-Claudexor-Failure-Codes: 2` adds the Claude journal refusal to vocabulary `1`.
+Unknown codes become `null` and unknown request refusals are omitted for that
+reader; the surrounding failure facts stay intact.
 
 Every routed spawn passes the per-spawn gate, which records, just before it
 dispatches the adapter, what the engine prepared for that route
@@ -9453,11 +9453,11 @@ An unaccepted move vetoes further dispatch on context exhaustion as well.
 Before a Claude transfer, the engine checks recorded launches of the SID on
 its holder in the addressed run, prior thread turns and Continue chain,
 including retained links after command cleanup. Every managed native resume
-awaits a local journal opening before spawn; this wait suspends the inactivity
-watchdog. A failed write gets one short retry. If it still fails, the engine
-reports `claude_native_resume_journal_unavailable` and keeps the prior holder
-without dispatch or failover. Stop during the wait prevents spawn and keeps the
-prior holder. The opening covers an engine-process crash; it is not fsynced.
+awaits one local journal opening and its close before spawn, outside the
+inactivity window. A write or close error reports
+`claude_native_resume_journal_unavailable` and keeps the prior holder without
+dispatch or failover. Stop prevents spawn and keeps the holder; a hung journal
+can still delay settlement. The record covers a process crash, without fsync.
 Legacy native receipts and old Plan native-resume notices can identify a possible
 writer without init. A launch needs its own recorded exit or reap, or complete
 settlement of its terminal run scope. Unreadable predecessors block transfers

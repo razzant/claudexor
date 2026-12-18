@@ -3,6 +3,7 @@ import type { ArtifactStore } from "@claudexor/artifact-store";
 import { supportsModelContextSelectors, type HarnessAdapter } from "@claudexor/core";
 import type { EventLog } from "@claudexor/event-log";
 import {
+  CLAUDE_RESUME_JOURNAL_UNAVAILABLE,
   isModelContextSelector,
   isModelFamilySelector,
   makeOutcomeFacts,
@@ -11,7 +12,6 @@ import {
   type RunFailureCode,
 } from "@claudexor/schema";
 import { harnessFailureNextActions } from "./harnessFailure.js";
-import { CLAUDE_RESUME_JOURNAL_UNAVAILABLE } from "./claude-resume-opening.js";
 import { declaredFailure, writeFailure } from "./runTerminalResults.js";
 
 /**

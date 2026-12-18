@@ -10,6 +10,7 @@ import { join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { BudgetLedger } from "@claudexor/budget";
 import { claudeWriterHooks } from "./claude-writer-proof.js";
+import { bindWriterOpening } from "./runEventLog.js";
 import {
   AnswerAssembly,
   appendHarnessEvent,
@@ -318,7 +319,7 @@ export async function runPlannerAttempt(
               spec.session_id,
               spec.resume_session_id,
               spec.credential_profile?.profile_id ?? null,
-              (type, data, publish) => log.emitLanded(type, data, publish),
+              bindWriterOpening(log, paths.eventsPath),
               pacing,
             )
           : undefined;

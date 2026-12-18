@@ -1,9 +1,10 @@
-/** Cancellation and bounded retries for the local writer-open barrier. */
-import { setTimeout as delay } from "node:timers/promises";
-import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+/** The local writer-open barrier and its cancellation. */
+import {
+  CLAUDE_RESUME_JOURNAL_UNAVAILABLE,
+  type HarnessEvent,
+  type HarnessRunSpec,
+} from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
-
-export const CLAUDE_RESUME_JOURNAL_UNAVAILABLE = "claude_native_resume_journal_unavailable";
 
 /** A matching init without a requested SID identifies a new conversation. */
 export function claudeWriterEventFields(
@@ -46,17 +47,9 @@ export async function awaitOpening(
         stop = resolve;
         signal.addEventListener("abort", stop, { once: true });
       });
-    const record = async () => {
-      try {
-        await write();
-      } catch {
-        if (signal?.aborted) return;
-        await delay(40, undefined, { signal });
-        if (!signal?.aborted) await write();
-      }
-    };
-    if (stopped) await Promise.race([record(), stopped]);
-    else await record();
+    // A partial append can leave torn bytes that a second append would join.
+    const record = write();
+    await (stopped ? Promise.race([record, stopped]) : record);
   } catch (error) {
     if (!signal?.aborted) throw new ClaudeResumeJournalError(error);
   } finally {

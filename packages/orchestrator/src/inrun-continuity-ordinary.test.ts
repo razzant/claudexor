@@ -1,5 +1,5 @@
 /** Ordinary Claude attempts must keep their dispatch and conversation behavior. */
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, promises, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { EventLog } from "@claudexor/event-log";
@@ -213,7 +213,7 @@ it("fix9 a failed opening write leaves an unbound thread resumable on A", async 
   });
   expect(dispatches(o)).toEqual([]);
   expect(o.rotated).toEqual([]);
-  expect(openings).toBe(2);
+  expect(openings).toBe(1);
   expect(o.result).toMatchObject({ lifecycle: "failed" });
   expect(parse(readFileSync(join(o.result.runDir, "final", "failure.yaml"), "utf8"))).toMatchObject(
     {
@@ -225,6 +225,81 @@ it("fix9 a failed opening write leaves an unbound thread resumable on A", async 
   expect(o.resumable?.["carriers"]).toContain("native");
   expect(readFileSync(path, "utf8")).toBe(original);
 });
+
+it.each(["partial write", "close"] as const)(
+  "fix10 an opening %s error refuses the ordinary Ask before launch",
+  async (fault) => {
+    const f = fixture(["a", "b"]);
+    const { threadAccountBindings: _binding, ...unbound } = boundInput;
+    const session = join(f.storeRoot, "store-a", "sessions", `${SID}.jsonl`);
+    const original = readFileSync(session, "utf8");
+    const marker = '"code":"claude_native_resume_open"';
+    const error = Object.assign(new Error(`fixture opening ${fault}`), { code: "ENOSPC" });
+    const open = promises.open;
+    let openings = 0;
+    let failures = 0;
+    let partialBytes = 0;
+    const spy = vi.spyOn(promises, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (args[1] !== "a" || !String(args[0]).endsWith("/events.jsonl")) return handle;
+      const write = handle.write.bind(handle);
+      const close = handle.close.bind(handle);
+      let cut = false;
+      let failClose = false;
+      handle.write = (async (
+        buffer: Uint8Array,
+        offset: number,
+        length: number,
+        position: number | null,
+      ) => {
+        if (cut) {
+          failures++;
+          throw error;
+        }
+        const at = Buffer.from(buffer.subarray(offset, offset + length)).indexOf(marker);
+        if (at >= 0 && ++openings === 1) {
+          if (fault === "partial write") {
+            const first = await write(buffer, offset, at + marker.length, position);
+            partialBytes = first.bytesWritten;
+            cut = true;
+            return first;
+          }
+          failClose = true;
+        }
+        return write(buffer, offset, length, position);
+      }) as typeof handle.write;
+      handle.close = async () => {
+        await close();
+        if (failClose) {
+          failures++;
+          throw error;
+        }
+      };
+      return handle;
+    });
+    const o = await run({ ...f, ...fallback, input: unbound, script: finish }).finally(() =>
+      spy.mockRestore(),
+    );
+    if (fault === "partial write") expect(partialBytes).toBeGreaterThan(marker.length);
+    expect(failures).toBe(1);
+    expect.soft(openings, "the opening cannot be appended a second time").toBe(1);
+    expect.soft(dispatches(o)).toEqual([]);
+    expect.soft(o.rotated).toEqual([]);
+    expect.soft(o.events.filter((e) => e.type.startsWith("route.fallback."))).toEqual([]);
+    expect.soft(o.result.lifecycle).toBe("failed");
+    const failure = join(o.result.runDir, "final", "failure.yaml");
+    expect.soft(existsSync(failure) ? parse(readFileSync(failure, "utf8")) : null).toMatchObject({
+      category: "internal",
+      code: "claude_native_resume_journal_unavailable",
+      safeMessage: expect.stringContaining(error.message),
+    });
+    expect
+      .soft(o.resumable)
+      .toMatchObject({ session: { nativeSessionId: SID, holderProfileId: "a" } });
+    expect.soft(o.resumable?.["carriers"]).toContain("native");
+    expect(readFileSync(session, "utf8")).toBe(original);
+  },
+);
 
 it("fix9 a slow opening journal write does not spend the idle window", async () => {
   const emitLanded = EventLog.prototype.emitLanded;

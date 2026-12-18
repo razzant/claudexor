@@ -3,6 +3,7 @@ import {
   CONTROL_STORE_IDENTITY_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_FAILURE_CODES_VERSION,
   CONTROL_ROUTE_RECEIPT_HEADER,
   CONTROL_CAPTURE_PROVENANCE_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
@@ -116,9 +117,9 @@ export const PROFILE_REASONS_HEADER = headerParam({
 
 export const FAILURE_CODES_HEADER = headerParam({
   name: CONTROL_FAILURE_CODES_HEADER,
-  enum: ["1"],
+  enum: ["1", CONTROL_FAILURE_CODES_VERSION],
   description:
-    "Send `1` to read post-6.6.4 failure vocabulary, including `delivery_unknown`, `provider_refused` and `process_argument_too_large`, as failure codes (`failure.code`, a route's `topFailures[].code`) and as `failure.requestRefusal` kinds. Without it such a failure keeps its category, message and next actions with `code: null` and no refusal, accepted by 6.6.4 strict readers.",
+    "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`. `1` keeps the earlier opt-in vocabulary (`delivery_unknown`, `provider_refused` and `process_argument_too_large`). An unreadable `failure.code` or route `topFailures[].code` becomes `null`; unfamiliar `failure.requestRefusal` kinds are omitted. Other failure facts remain available.",
 });
 
 export const REPLY_PROJECTION_HEADER = headerParam({

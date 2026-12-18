@@ -286,7 +286,7 @@ import {
 } from "./strategyConcurrency.js";
 import { planPrompt } from "./plan-prompt.js";
 import { verifiedPlanBrief, withPlanBrief } from "./planBrief.js";
-import { beginAnnouncedRun } from "./runEventLog.js";
+import { beginAnnouncedRun, bindWriterOpening } from "./runEventLog.js";
 import { arbitrationBudgetOptions } from "./decisionBudget.js";
 import { buildRevisePrompt } from "./revisePrompt.js";
 import {
@@ -2857,7 +2857,7 @@ export class Orchestrator {
       rotationObservations: (spec, transients, refusal) =>
         this.credentials.rotationObservations(adapter, spec, transients, refusal),
       emit: (type, payload, publish) => log.emit(type, payload, publish),
-      landWriterOpening: log.emitLanded.bind(log),
+      landWriterOpening: bindWriterOpening(log, paths.eventsPath),
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
