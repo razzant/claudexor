@@ -90,6 +90,26 @@ export const HarnessProgramPlatform = z
       .strict()
       .optional(),
     packageLauncher: HarnessPackageLauncher.optional(),
+    /**
+     * The one file this platform's `install` script writes, for a vendor whose
+     * own updater can fetch another line. With nothing selected, for a product
+     * npm copy and for a selection whose real path is this file, that script
+     * serves Install, Update and an exact version; any other selection keeps the
+     * vendor commands, except a displaced copy, which gets neither. A selection
+     * of another line, or this file when it cannot be identified, gets no plain
+     * Update.
+     */
+    nativeInstall: z
+      .object({
+        /** File template, as in `launcherDirs`. */
+        path: z.string(),
+        /** The same script at one exact version, in one step. */
+        exactVersion: HarnessProgramCommand,
+        /** Real-path pattern of copies the vendor updater would replace at `path` instead. */
+        displaced: z.string(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 export type HarnessProgramPlatform = z.infer<typeof HarnessProgramPlatform>;

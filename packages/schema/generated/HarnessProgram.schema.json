@@ -266,6 +266,26 @@
                     "entry"
                   ],
                   "additionalProperties": false
+                },
+                "nativeInstall": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "exactVersion": {
+                      "$ref": "#/definitions/HarnessProgram/properties/platforms/properties/darwin/properties/install"
+                    },
+                    "displaced": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "exactVersion",
+                    "displaced"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "required": [

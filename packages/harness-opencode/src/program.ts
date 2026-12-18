@@ -1,5 +1,9 @@
 import { defineHarnessProgram } from "@claudexor/core";
-import type { HarnessNewestSource, HarnessProgramPlatform } from "@claudexor/schema";
+import type {
+  HarnessNewestSource,
+  HarnessProgramCommand,
+  HarnessProgramPlatform,
+} from "@claudexor/schema";
 
 /**
  * The published OpenCode 1 pointer that the vendor's V1 installer reads first:
@@ -15,25 +19,43 @@ const OPENCODE_V1_NEWEST: HarnessNewestSource = {
   },
 };
 
+/**
+ * The vendor's OpenCode 1 installer at the commit of its v1.19.6 sources
+ * (SHA-256 a2dd59522b9a091b6cdb2e4870c0f2135f7da09807cd5a7e04222d4316925b72).
+ * `https://opencode.ai/install`, which 1.x's own `upgrade` also fetches for
+ * programs under `.opencode/bin` or `.local/bin`, now serves OpenCode 2. This
+ * script reads the newest 1.x itself, refuses 2.x and writes only
+ * `~/.opencode/bin/opencode`; `--no-modify-path` leaves shell profiles alone.
+ */
+const v1Installer = (...args: string[]): HarnessProgramCommand => ({
+  kind: "script",
+  url: "https://raw.githubusercontent.com/anomalyco/opencode/f4e363c8295fa90a03dddc451882fffe8fbce357/install",
+  interpreter: "/bin/bash",
+  interpreterArgs: [],
+  args: ["--no-modify-path", ...args],
+});
+
 const posix: HarnessProgramPlatform = {
   launcherDirs: ["{home}/.local/bin", "{home}/.opencode/bin"],
   newest: OPENCODE_V1_NEWEST,
+  // Package managers and other copies keep OpenCode's own updater.
   update: {
     kind: "exec",
     command: "{program}",
     args: ["upgrade"],
   },
-  install: {
-    kind: "script",
-    url: "https://opencode.ai/install",
-    interpreter: "/bin/bash",
-    interpreterArgs: [],
-    args: [],
-  },
+  install: v1Installer(),
   exactVersion: {
     kind: "exec",
     command: "{program}",
     args: ["upgrade", "{version}"],
+  },
+  nativeInstall: {
+    path: "{home}/.opencode/bin/opencode",
+    exactVersion: v1Installer("--version", "{version}"),
+    // 1.x `upgrade` checks process.execPath for these folders and runs the
+    // mutable curl installer for `$HOME`. An alias alone doesn't choose curl.
+    displaced: "\\.(?:opencode|local)/bin",
   },
 };
 
