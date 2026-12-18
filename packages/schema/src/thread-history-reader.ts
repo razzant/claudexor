@@ -1,4 +1,9 @@
-import { POST_6_6_4_FAILURE_CODES, type RunFailure } from "./control-run-failure.js";
+import {
+  CONTROL_FAILURE_CODES_VERSION,
+  knowsFailureCode,
+  type FailureCodesVersion,
+  type RunFailure,
+} from "./control-run-failure.js";
 import type { DecisionRecord, RunOutcomeFacts } from "./decision.js";
 import { ControlRouteInfo, readDecidingRoute } from "./route-model.js";
 import type { RunFacts } from "./run-facts.js";
@@ -15,13 +20,11 @@ interface RunFactHolder {
 const engineStop = (facts: RunOutcomeFacts): RunOutcomeFacts =>
   facts.reason === "run_deadline_expired" ? { ...facts, reason: "host_cancelled" } : facts;
 
-/** A failure without a code or refusal from POST_6_6_4_FAILURE_CODES;
- * its category, message and next actions still say what happened and what to do. */
-function releasedFailure(failure: RunFailure): RunFailure {
-  const newCode = failure.code !== null && POST_6_6_4_FAILURE_CODES.has(failure.code);
+/** Keep category, message and next actions when dropping vocabulary the reader cannot decode. */
+function releasedFailure(failure: RunFailure, version?: FailureCodesVersion): RunFailure {
+  const newCode = failure.code !== null && !knowsFailureCode(failure.code, version);
   const newRefusal =
-    failure.requestRefusal !== undefined &&
-    POST_6_6_4_FAILURE_CODES.has(failure.requestRefusal.kind);
+    failure.requestRefusal !== undefined && !knowsFailureCode(failure.requestRefusal.kind, version);
   if (!newCode && !newRefusal) return failure;
   const { requestRefusal, ...readable } = failure;
   return {
@@ -38,7 +41,7 @@ export function runFactsForReader<T extends RunFactHolder>(
   run: T,
   readsDeadline: boolean,
   routeReceipt = false,
-  readsFailureCodes = false,
+  failureCodes?: FailureCodesVersion,
 ): T {
   let readable = run;
   if (!routeReceipt && run.route) {
@@ -49,8 +52,8 @@ export function runFactsForReader<T extends RunFactHolder>(
     const { credentialReadiness: _enriched, attemptIsAuthor: _author, ...failure } = run.failure;
     readable = { ...readable, failure };
   }
-  if (!readsFailureCodes && readable.failure) {
-    const failure = releasedFailure(readable.failure);
+  if (failureCodes !== CONTROL_FAILURE_CODES_VERSION && readable.failure) {
+    const failure = releasedFailure(readable.failure, failureCodes);
     if (failure !== readable.failure) readable = { ...readable, failure };
   }
   if (readsDeadline) return readable;
@@ -93,21 +96,20 @@ export function threadHistoryForReader(
     routeReceipt,
     readsDeadline,
     readsClaudeReplies,
-    readsFailureCodes,
+    failureCodes,
   }: {
     routeReceipt: boolean;
     readsDeadline?: boolean;
     readsClaudeReplies?: boolean;
-    readsFailureCodes?: boolean;
+    failureCodes?: FailureCodesVersion | undefined;
   },
 ): ThreadHistoryPage {
-  const codes = readsFailureCodes === true;
   const project = <T extends RunFactHolder>(run: T, route: ControlRouteInfo | null): T =>
     runFactsForReader(
       run.route ? { ...run, route } : run,
       readsDeadline === true,
       routeReceipt,
-      codes,
+      failureCodes,
     );
   const { headRun } = page.header;
   return {
@@ -123,7 +125,7 @@ export function threadHistoryForReader(
                   withoutHeadRoute(headRun.run),
                   readsDeadline === true,
                   false,
-                  codes,
+                  failureCodes,
                 ),
           },
         }

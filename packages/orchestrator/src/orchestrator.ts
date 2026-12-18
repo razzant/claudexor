@@ -61,8 +61,7 @@ import {
 import {
   effectiveAuthPreference,
   laneSendAuthPreference,
-  observeNativeSessionEvent,
-  resumeSessionForProfile,
+  resumeReadySessionForProfile,
 } from "./credential-profiles.js";
 import {
   AdmissionProfileProbes,
@@ -73,6 +72,7 @@ import {
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import type { InRunContinuity } from "./inrun-continuity.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
+import { continuityThreadServices } from "./inrun-continuity-thread.js";
 import {
   continuityWorkspace,
   carryingAttempts,
@@ -257,7 +257,6 @@ import {
 } from "@claudexor/core";
 import {
   assertRouteModelsAllowed,
-  isDispatchRefusal,
   runModelGovernedRoute,
   type DispatchRefusal,
 } from "./modelGovernance.js";
@@ -276,7 +275,7 @@ import { isFullAccess, RequestRequirementsResolver } from "./requestRequirements
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { activateDelegationParent } from "./delegation-parent-activation.js";
 import { writeReviewerPreflightFailure, writeRoutingFailureTerminal } from "./routing-failure.js";
-import { familySelectionRefused } from "./routing-failure.js";
+import { dispatchFallbackStopped } from "./routing-failure.js";
 export { routingFailureClassification } from "./routing-failure.js";
 import {
   parallelCandidateLimit,
@@ -287,7 +286,7 @@ import {
 } from "./strategyConcurrency.js";
 import { planPrompt } from "./plan-prompt.js";
 import { verifiedPlanBrief, withPlanBrief } from "./planBrief.js";
-import { beginAnnouncedRun } from "./runEventLog.js";
+import { beginAnnouncedRun, bindWriterOpening } from "./runEventLog.js";
 import { arbitrationBudgetOptions } from "./decisionBudget.js";
 import { buildRevisePrompt } from "./revisePrompt.js";
 import {
@@ -311,7 +310,8 @@ import {
   emitPlanProgress,
   emitTransientExhausted,
   observeUsageSpend,
-  recordAdapterThrow,
+  recordTryThrow,
+  tryRequestRefused,
 } from "./laneStreamEvents.js";
 import {
   promptWithEngineConstraints,
@@ -645,6 +645,7 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
     nativeSessionId: string,
     observedModel?: string | null,
     profileId?: string | null,
+    movedFrom?: string | null,
   ) => void;
   /**
    * Continuity facts for this thread turn (INV-137), supplied by the daemon
@@ -653,6 +654,7 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    * file, and points the prompt at it. Absent for non-thread one-shots.
    */
   threadContinuity?: ThreadContinuityContext;
+  threadTurnBinding?: { turnId: string | null }; // set once by the daemon's legacy onRunStart path
   /** Records the resolved continuity disclosure onto the current turn (the
    * daemon writes it to the thread store). Called once per resolved lane. */
   onContinuityResolved?: (turnId: string, disclosure: ContinuityDisclosureResult) => void;
@@ -1075,13 +1077,6 @@ export class Orchestrator {
     return input.create === true ? "create_from_scratch" : "implement";
   }
 
-  /**
-   * Session fields for a route's run spec: auth route preference + native
-   * resume id. Preference precedence: explicit per-run > per-harness
-   * config > global routing config > auto.
-   */
-  /** The tree the harness reads/operates in: the thread worktree for an isolated
-   * thread, else the project. Config/artifacts/contract stay anchored to repoRoot. */
   /** Per-candidate reservation floor from user config. */
   private estimateUsdFloor(repoRoot: string): number {
     return this.config(repoRoot)?.global.budget.estimate_usd_floor ?? 0.05;
@@ -1130,20 +1125,23 @@ export class Orchestrator {
         cfg,
         harnessId,
       ),
-      resume_session_id: resumeSessionForProfile(input.resumeSessions?.[harnessId], profile),
+      resume_session_id: await resumeReadySessionForProfile(
+        input.resumeSessions?.[harnessId],
+        profile,
+        this.deps.registry.get(harnessId),
+        log,
+        harnessId === "claude"
+          ? {
+              cwd: input.executionRoot ?? input.repoRoot,
+              env: this.laneHomeEnvFor(input, harnessId, profile?.profile_id ?? null),
+            }
+          : undefined,
+      ),
       credential_profile: profile,
     };
   }
 
-  /**
-   * The DURABLE per-lane read-only HOME env for a THREAD turn (INV-034), or
-   * null for a non-thread one-shot (which keeps the disposable route-context
-   * home). Anchored to the PROJECT partition (`input.repoRoot`), not the
-   * per-turn execution root, so the home is the SAME across turns of the same
-   * lane and the lifecycle owners (which key off `thread.repo.root`) reach it.
-   * Keyed by the run's REQUESTED credential profile — the same key the daemon's
-   * `resumeMap` lookup uses (INV-135), so record and resume land in one home.
-   */
+  /** Durable thread HOME lives under the project partition, not the turn's worktree. */
   private laneHomeEnvFor(
     input: RunInput,
     harnessId: string,
@@ -2137,7 +2135,7 @@ export class Orchestrator {
     modelHint: string | undefined,
     effortHint: EffortHint | undefined,
     intent: Intent,
-    log: EventLog | undefined,
+    log: EventLog,
     effectiveWebMode: ExternalContextPolicy | undefined,
     interaction: InteractionChannel | undefined,
     budgetGuard: ((streamedUsd: number) => boolean) | undefined,
@@ -2374,6 +2372,7 @@ export class Orchestrator {
         workOrder: prompt,
         firstPrompt: spec.prompt,
         poolEvidence,
+        publish: inPlaceEnvelope,
         later: continuationPointer ? "checkpoint" : undefined, // repair/synthesis never re-plan
         explicitModel: modelHint !== undefined,
       }),
@@ -2414,6 +2413,7 @@ export class Orchestrator {
               fallbackFrom: knobs.fallbackFrom,
               onHandoff: modelHandoff(telemetry),
               telemetry,
+              context: continuity.dispatchContext(runSpec, pacing),
             }),
             {
               timeoutMs: inactivityMs,
@@ -2441,9 +2441,10 @@ export class Orchestrator {
               attemptId,
             );
             const display = !stopped && !capped && ev.payload?.["buffered"] !== true;
+            continuity.observeCustody(ev);
             log?.emit(
               "harness.event",
-              harnessEventPayload(adapter.id, attemptId, ev, stopped),
+              harnessEventPayload(adapter.id, attemptId, ev, stopped, runSpec),
               display,
             );
             if (display && !signal?.aborted) safeInvoke(onHarnessEvent, ev);
@@ -2456,8 +2457,6 @@ export class Orchestrator {
               errors.push(mismatch);
               break;
             }
-            if (inPlaceEnvelope && continuity.mayPublishSession)
-              observeNativeSessionEvent(runInput, adapter.id, ev);
             // QA-024: the injected delegation belt's MCP server reported a
             // terminal startup failure. Disclose it ONCE while live; recoverable
             // exact tool-result failures are evaluated at attempt finalization.
@@ -2511,22 +2510,19 @@ export class Orchestrator {
           }
           await rawLane.settle(harnessErrored);
         } catch (err) {
-          // A throwing adapter must not lose the cost already streamed: record the
-          // error here and let the caller settle the REAL accumulated spend. #31:
-          // classify the throw (watchdog timeout vs process crash) so the retry
-          // gate and required-actions read a typed category, not a bare boolean.
+          // Settle real streamed spend and classify the refusal before deciding to retry.
           harnessErrored = true;
           errors.push(safeErrorMessage(err));
-          if (isDispatchRefusal(err)) {
-            processingRefusal = err; // an account-scoped one may still move on below
-            if (!familyAccount.recordAccountRefusal(telemetry, err)) break;
-          } else if (!rawLane.refused(err) && !recordAdapterThrow(telemetry, err)) break;
+          const failure = recordTryThrow(telemetry, err, continuity.hasPendingMove(), (error) =>
+            rawLane.refused(error),
+          );
+          processingRefusal = failure.refusal;
+          if (!failure.settle) break;
         } finally {
           clearFileBackedContext();
         }
 
         const newTransients = telemetry.transientFailures.slice(transientStart);
-        // #31: the centralized retry gate reads the classified `retryable` verdict.
         const sawRetryable = newTransients.some((f) => f.retryable);
         const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
         const tryFacts = {
@@ -2534,11 +2530,10 @@ export class Orchestrator {
           originalError: errors[0],
           budgetStopped: streamBudgetDenied,
           aborted: signal?.aborted === true,
-          requestRefused: Boolean(telemetry.requestRefusal),
+          requestRefused: tryRequestRefused(telemetry, processingRefusal),
           newTransients,
           markers: telemetry.outputMarkers,
         };
-        // Its account row first: an infrastructure failure below never erases it.
         continuity.settleTry(tryFacts);
         if (directory) await captureDirectory();
         currentCapture = directory
@@ -2550,13 +2545,11 @@ export class Orchestrator {
           : secretDiff.captureUnchanged(currentCapture);
         const deliverableEmpty = workspaceUnchanged && answer.text().length === 0;
         const delivered = !harnessErrored && !deliverableEmpty && !signal?.aborted;
-        this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
         const verdict = await continuity.afterTry({
           ...tryFacts,
           // A refused patch is its account row above, but no retry or rotation repairs it.
           requestRefused: tryFacts.requestRefused || rawLane.refusal !== null,
-          // A cancel or deadline that landed during capture still stops the
-          // attempt; the try's own facts above stay its evidence.
+          // Cancel may land during capture, after the account evidence above.
           stopped: signal?.aborted === true,
           runSpec,
           nativeTry,
@@ -2571,14 +2564,16 @@ export class Orchestrator {
           refusal,
           telemetry,
         });
+        if (!continuity.moveUnaccepted)
+          this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
         if (verdict.kind === "terminal") {
+          if (continuity.moveStopped) harnessErrored = true;
           tryTerminalError = verdict.error;
           errors.push(safeErrorMessage(tryTerminalError));
           break;
         }
         if (verdict.kind === "break") break;
         spec = verdict.spec;
-        // The next try is judged by its own dispatch, not this account's refusal.
         processingRefusal = null;
         applied = appliedNow();
         errors.length = 0;
@@ -2588,6 +2583,7 @@ export class Orchestrator {
     } finally {
       live.release();
       signal?.removeEventListener("abort", onAbort);
+      await continuity.cleanupMove(spec);
     }
     // A typed terminal or Stop does not exhaust the transient retry budget.
     if (
@@ -2814,15 +2810,17 @@ export class Orchestrator {
     attemptId: string,
     paths: RunPaths,
     runInput: RunInput | undefined,
-    log: EventLog | undefined,
+    log: EventLog,
     lane: Pick<InRunContinuityDeps, "workOrder" | "firstPrompt" | "later" | "explicitModel"> & {
       envelope: WorkspaceEnvelope | null;
       harnessHome: ScopedHarnessHome | null;
       poolEvidence?: PoolAttemptEvidence;
+      publish: boolean;
     },
   ): InRunContinuityDeps {
     const repoRoot = contract.repo.root;
     const cwd = lane.envelope?.worktree_path ?? (runInput ? this.execRootOf(runInput) : repoRoot);
+    const liveConfig = () => this.config(repoRoot)?.global;
     return {
       adapter,
       runId: paths.runId,
@@ -2830,7 +2828,7 @@ export class Orchestrator {
       runDir: paths.root,
       attemptDir: join(paths.attemptsDir, attemptId),
       cwd,
-      workspace: continuityWorkspace(lane.envelope, cwd),
+      ...continuityWorkspace(lane.envelope, cwd, lane.harnessHome),
       workOrder: lane.workOrder,
       firstPrompt: lane.firstPrompt,
       later: lane.later,
@@ -2858,18 +2856,16 @@ export class Orchestrator {
         this.credentials.bindPreProgressRefusal(adapter.id, spec, producer),
       rotationObservations: (spec, transients, refusal) =>
         this.credentials.rotationObservations(adapter, spec, transients, refusal),
-      emit: (type, payload) => log?.emit(type, payload),
+      emit: (type, payload, publish) => log.emit(type, payload, publish),
+      landWriterOpening: bindWriterOpening(log, paths.eventsPath),
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
-      thread: runInput?.threadId
-        ? {
-            threadId: runInput.threadId,
-            turnId: runInput.threadContinuity?.turnId ?? null,
-            onSessionObserved: runInput.onSessionObserved,
-            onContinuityResolved: runInput.onContinuityResolved,
-          }
-        : null,
+      ...continuityThreadServices(runInput, adapter.id, lane.publish, liveConfig),
+      priorClaudeWriterRuns: () =>
+        runInput?.threadContinuity?.priorTurns.flatMap(({ runId }) =>
+          runId ? [this.artifactStore(runInput).runPaths(runId).root] : [],
+        ) ?? [],
     };
   }
 
@@ -3251,6 +3247,7 @@ export class Orchestrator {
         if (
           !run.errored &&
           !run.telemetry.creditContinuationStopped &&
+          !run.moveStopped &&
           !input.signal?.aborted &&
           candidateContinuationCount === 0
         ) {
@@ -4955,10 +4952,10 @@ export class Orchestrator {
 
         // Cancellation/deadline keeps priority over a belt failure finalized concurrently.
         if (input.signal?.aborted || processingBudgetDenial) break;
-        // An already-settled budget terminal leads over this capture or billing refusal.
+        const candidateFailure = delegateFailure.candidateFailureKind(run);
         if (
           ledger.terminal() &&
-          (delegateFailure.candidateFailureKind(run) === "capture" ||
+          (candidateFailure === "capture" ||
             (run.errored &&
               (run.telemetry.billingRefused || run.telemetry.creditContinuationStopped)))
         ) {
@@ -4968,12 +4965,13 @@ export class Orchestrator {
         // A family selection refusal ends the loop as it ends Ask/SoloPlan: no
         // repair turn or another harness can choose the level it lacks.
         if (
-          endsConvergence(run) ||
-          run.telemetry.creditContinuationStopped ||
-          familySelectionRefused(run.declaredFailure, contract.routing_models, routed)
+          (!run.moveStopped || !candidateFailure) &&
+          (endsConvergence(run) ||
+            run.telemetry.creditContinuationStopped ||
+            dispatchFallbackStopped(run.declaredFailure, contract.routing_models, routed))
         )
           break;
-        if (delegateFailure.candidateFailureKind(run)) {
+        if (candidateFailure) {
           await delegateFailure.persistFailedCandidateOutput({
             ...{ store, log, paths, execRoot, preTurnSha, taskId, mode, run },
             projectRoot: input.repoRoot,
@@ -5158,9 +5156,9 @@ export class Orchestrator {
           exhausted = true;
           break;
         }
-        // An explicit --attempts cap wins over the harness's until-clean cap.
+        // Open move custody forbids a new repair, after evaluating this round.
         const roundCap = maxAttempts ?? routed.settings?.maxRounds ?? null;
-        if (roundCap !== null && attempt >= roundCap) break;
+        if (run.moveStopped || (roundCap !== null && attempt >= roundCap)) break;
 
         const stalled = readiness.isStalled(sig, stallThreshold);
         if (!stalled && this.canReadmitCreditLane(routed))
@@ -5837,7 +5835,7 @@ export class Orchestrator {
         planAttempts.push(plannerAttemptSummary(outcome));
         if (outcome.status !== "success") {
           if (outcome.telemetry?.effortResolution?.resolution === "rejected") break;
-          if (familySelectionRefused(outcome.declaredFailure, contract.routing_models, routed))
+          if (dispatchFallbackStopped(outcome.declaredFailure, contract.routing_models, routed))
             break;
           if (
             outcome.telemetry?.turnLimitReached ||
@@ -6596,6 +6594,7 @@ export class Orchestrator {
           workOrder: input.prompt,
           firstPrompt: spec.prompt,
           poolEvidence: tried,
+          publish: laneRun,
           later: continuationPointer ? "checkpoint" : "fallback",
           explicitModel: modelOverride !== undefined,
         }),
@@ -6633,7 +6632,6 @@ export class Orchestrator {
           runSpec.extra["abortSignal"] = input.signal
             ? AbortSignal.any([input.signal, tryAbort.signal])
             : tryAbort.signal;
-          // #363: bound before the spawn — a credential change mid-try voids it.
           const refusal = continuity.beginTry(runSpec, nativeTry, tryAbort);
           const transientStart = telemetry.transientFailures.length;
           const rateLimitStart = telemetry.rateLimits.length;
@@ -6652,6 +6650,7 @@ export class Orchestrator {
                 fallbackFrom: knobs.fallbackFrom,
                 onHandoff: modelHandoff(telemetry),
                 telemetry,
+                context: continuity.dispatchContext(runSpec, pacing),
               }),
               {
                 timeoutMs: harnessInactivityTimeoutMs(this.config(input.repoRoot)),
@@ -6670,9 +6669,10 @@ export class Orchestrator {
               const shown = !stopped && ev.payload?.["buffered"] !== true;
               if (shown) safeInvoke(input.onHarnessEvent, ev);
               observeAuthSwitch(log, adapter.id, attemptId, ev);
+              continuity.observeCustody(ev);
               log.emit(
                 "harness.event",
-                harnessEventPayload(adapter.id, attemptId, ev, stopped),
+                harnessEventPayload(adapter.id, attemptId, ev, stopped, runSpec),
                 shown && !input.signal?.aborted,
               );
               appendHarnessEvent(attemptEventsPath, ev);
@@ -6683,8 +6683,6 @@ export class Orchestrator {
                 harnessError = mismatch;
                 break;
               }
-              if (laneRun && continuity.mayPublishSession)
-                observeNativeSessionEvent(input, adapter.id, ev);
               emitPlanProgress((t, p) => log.emit(t, p), adapter.id, attemptId, ev);
               // Read-only routes, including the planner, share the agent loop's quota accounting.
               observeBudgetSignals(ledger, log, adapter.id, attemptId, ev, budgetSignalState);
@@ -6721,11 +6719,9 @@ export class Orchestrator {
             }
           } catch (err) {
             harnessError = safeErrorMessage(err);
-            if (isDispatchRefusal(err)) {
-              processingRefusal = err; // an account-scoped one may still move on below
-              if (!familyAccount.recordAccountRefusal(telemetry, err)) break;
-              // #31: classify any other throw (watchdog timeout vs process crash) as typed.
-            } else if (!recordAdapterThrow(telemetry, err)) break;
+            const failure = recordTryThrow(telemetry, err, continuity.hasPendingMove());
+            processingRefusal = failure.refusal;
+            if (!failure.settle) break;
           }
 
           const newTransients = telemetry.transientFailures.slice(transientStart);
@@ -6733,16 +6729,17 @@ export class Orchestrator {
           const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
           const reportSoFar = answer.text();
           const delivered = !harnessError && reportSoFar.length > 0 && !input.signal?.aborted;
-          this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
-          // A budget stop ends the attempt; typed progress before it still served the account.
-          if (streamBudgetDenied) break;
+          const moving = continuity.hasPendingMove();
+          if (!moving) this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
+          if (streamBudgetDenied && !moving) break;
           const verdict = await continuity.afterTry({
             runSpec,
             nativeTry,
             harnessErrored: harnessError !== null,
             originalError: harnessError,
+            budgetStopped: streamBudgetDenied,
             aborted: input.signal?.aborted === true,
-            requestRefused: Boolean(telemetry.requestRefusal),
+            requestRefused: tryRequestRefused(telemetry, processingRefusal),
             newTransients,
             sawTypedLimit,
             sawRetryable,
@@ -6754,6 +6751,8 @@ export class Orchestrator {
             telemetry,
             singleNativeTry: routed.quotaAdmission.recentTimeout,
           });
+          if (moving && !continuity.moveUnaccepted)
+            this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
           if (verdict.kind === "terminal") {
             tryTerminalError = verdict.error;
             harnessError = harnessError
@@ -6763,7 +6762,6 @@ export class Orchestrator {
           }
           if (verdict.kind === "break") break;
           spec = verdict.spec;
-          // The next try is judged by its own dispatch, not this account's refusal.
           processingRefusal = null;
           harnessError = null;
           await sleep(verdict.delayMs);
@@ -6771,6 +6769,7 @@ export class Orchestrator {
       } finally {
         live.release();
         input.signal?.removeEventListener("abort", onAbort);
+        await continuity.cleanupMove(spec);
         AC.settleGrantedAttemptLease({
           ledger,
           leaseId: lease.lease!.lease_id,
@@ -6798,8 +6797,6 @@ export class Orchestrator {
         telemetry,
         harnessFallbackFrom: replacedHarness(priorHarness, adapter.id),
       });
-      // D-16: the deliverable is the report. A3: an errored attempt with no
-      // typed final contributes no report material (acceptedTryOutput).
       const roUnwrapped = unwrapAttemptAnswer(
         acceptedTryOutput(answer, harnessError !== null),
         harnessError !== null && !answer.hasFinal(),
@@ -6955,6 +6952,7 @@ export class Orchestrator {
           // session; on completion it supersedes the exhausted attempt.
           if (
             last?.status === "success" &&
+            !last.moveStopped &&
             continuationCount === 0 &&
             !budgetStopped &&
             !routed.quotaAdmission.recentTimeout
@@ -7016,7 +7014,8 @@ export class Orchestrator {
           if (
             last?.telemetry.effortResolution?.resolution === "rejected" ||
             last?.telemetry.billingRefused ||
-            last?.telemetry.creditContinuationStopped
+            last?.telemetry.creditContinuationStopped ||
+            last?.moveStopped
           )
             break;
           // fallback_model: one same-harness retry on FAILURE (not blocks or max-turns, #299).
@@ -7026,7 +7025,8 @@ export class Orchestrator {
               : routed.settings?.fallbackModel;
           const firstModel =
             contract.routing_models[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
-          if (familySelectionRefused(last?.declaredFailure, contract.routing_models, routed)) break;
+          if (dispatchFallbackStopped(last?.declaredFailure, contract.routing_models, routed))
+            break;
           if (
             last &&
             last.status === "failed" &&

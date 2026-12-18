@@ -1,27 +1,26 @@
 import { loadConfig } from "@claudexor/config";
-import { noProjectRepoRoot } from "@claudexor/util";
-import type { HarnessAdapter } from "@claudexor/core";
-import type { CredentialProfile } from "@claudexor/schema";
 import {
   programUpdateAvailable,
   programObservationPublisher,
   invalidateProgramObservations,
   resolveHarnessCommandOnPath,
-  programPlatform,
   resolveSelectedProgramAsync,
   resolveSelectedProgram,
   verifyProgramSelection,
+  type HarnessAdapter,
 } from "@claudexor/core";
 import {
   ControlProblem,
   HarnessVendorVersion,
+  type CredentialProfile,
   type HarnessMaintenanceEntry,
   type HarnessMaintenanceEvidence,
   type HarnessProgram,
   type HarnessProgramCommand,
+  type HarnessProgramPlatform,
   type SelectedHarnessProgram,
 } from "@claudexor/schema";
-import { redactSecrets } from "@claudexor/util";
+import { noProjectRepoRoot, redactSecrets } from "@claudexor/util";
 import {
   acquireHarnessInstallLease,
   HARNESS_INSTALL_LOCK_TIMEOUT_MS,
@@ -30,7 +29,6 @@ import { installerRuntime, type InstallerRuntimeOptions } from "./harness-instal
 import { harnessProgram, harnessProgramAdapter } from "./harness-programs.js";
 import { newestSource, observeNewest } from "./harness-newest.js";
 import {
-  productNpmCopy,
   recoveryRefusalAdvice,
   renameRefusalProblem,
   replacementProgram,
@@ -40,6 +38,12 @@ import {
   type WindowsRenameRefusal,
 } from "./harness-npm-conversion.js";
 import { prepareProgramCommand, previewProgramCommand } from "./harness-program-command.js";
+import {
+  nativeScript,
+  nativeTarget,
+  selectionCommands,
+  settledProblem,
+} from "./harness-native-install.js";
 
 export type HarnessInspection = Omit<HarnessMaintenanceEntry, "operation">;
 export interface MaintenanceOptions extends InstallerRuntimeOptions {
@@ -65,11 +69,11 @@ const action = (available: boolean, reason: string, commands: HarnessProgramComm
  * for the selection; otherwise this platform's own reason stands. */
 function installRefusal(
   program: HarnessProgram,
+  data: HarnessProgramPlatform | undefined,
   platform: NodeJS.Platform,
   selection: Pick<SelectedHarnessProgram, "path" | "version">,
   updates: boolean,
 ): string {
-  const data = programPlatform(program, platform);
   const own = data?.install
     ? "A program is already selected."
     : (data?.reasons?.install ?? `${program.id} has no installer for ${platform}.`);
@@ -83,10 +87,10 @@ function programActions(
   program: HarnessProgram,
   selection: SelectedHarnessProgram,
   runtime: ReturnType<typeof installerRuntime>,
+  { copy, data }: Awaited<ReturnType<typeof selectionCommands>>,
 ): HarnessInspection["actions"] {
   const harness = program.id;
-  const data = programPlatform(program, runtime.platform);
-  const converting = productNpmCopy(program, selection, runtime) !== null;
+  const converting = copy !== null;
   const pinnedCopy = converting && selection.overrideValue !== null;
   const pinnedReason =
     "An override pins the program to the old product-made npm copy; clearing the override lets Update replace it.";
@@ -102,7 +106,7 @@ function programActions(
   const actions = {
     install: action(
       !selection.path && !!data?.install,
-      installRefusal(program, runtime.platform, selection, !!update),
+      installRefusal(program, data, runtime.platform, selection, !!update),
       preview(data?.install),
     ),
     update: action(
@@ -112,7 +116,7 @@ function programActions(
         : !selection.path && update
           ? data?.install
             ? "No program is selected; use Install."
-            : `No program is selected. ${installRefusal(program, runtime.platform, selection, false)}`
+            : `No program is selected. ${installRefusal(program, data, runtime.platform, selection, false)}`
           : ((converting ? data?.reasons?.install : data?.reasons?.update) ??
             `${harness} has no update command for ${runtime.platform}.`),
       preview(update),
@@ -167,10 +171,10 @@ export async function inspectHarness(
   const program = options.program ?? harnessProgram(harness);
   const runtime = installerRuntime(program, options);
   const publish = programObservationPublisher(program, runtime);
-  const selection = options.spawn
-    ? resolveSelectedProgram(program, runtime)
-    : await resolveSelectedProgramAsync(program, runtime);
+  const read = options.spawn ? resolveSelectedProgram : resolveSelectedProgramAsync;
+  const selection = await read(program, runtime);
   publish(selection);
+  const commands = await selectionCommands(program, selection, runtime, read);
   const now = (options.now ?? (() => new Date()))();
   const newest = options.latest
     ? await observeNewest(program, runtime.platform, runtime.arch, options.fetch, now)
@@ -189,7 +193,7 @@ export async function inspectHarness(
       newest.status === "available" ? newest.version : null,
     ),
     releaseNotesUrl: program.releaseNotesUrl ?? null,
-    actions: programActions(program, selection, runtime),
+    actions: programActions(program, selection, runtime, commands),
   };
 }
 
@@ -199,11 +203,7 @@ export interface HarnessUpdateReceipt extends HarnessMaintenanceEvidence {
   dryRun: boolean;
 }
 function changed(before: SelectedHarnessProgram, after: SelectedHarnessProgram): boolean {
-  return (
-    before.path !== after.path ||
-    before.realPath !== after.realPath ||
-    before.version !== after.version
-  );
+  return (["path", "realPath", "version"] as const).some((key) => before[key] !== after[key]);
 }
 export function emptyMaintenanceEvidence(
   target: HarnessMaintenanceEvidence["target"],
@@ -254,7 +254,6 @@ export async function runHarnessUpdate(
     dryRun: options.dryRun === true,
   };
   let lease: ReturnType<typeof acquireHarnessInstallLease> | undefined;
-  let prepared: Awaited<ReturnType<typeof prepareProgramCommand>> | undefined;
   const preparedCommands: Array<Awaited<ReturnType<typeof prepareProgramCommand>>> = [];
   let started = false;
   let cleaned = false;
@@ -270,8 +269,13 @@ export async function runHarnessUpdate(
     | undefined;
   let renameRefusal: WindowsRenameRefusal | undefined;
   let recoveryRefusals: WindowsRenameRefusal[] = [];
+  let script: ReturnType<typeof nativeScript> = null;
   const observe = () =>
     verifyProgramSelection(() => resolveSelectedProgram(program!, runtime!), receipt.limitations);
+  const decide = (selection: SelectedHarnessProgram) =>
+    selectionCommands(program!, selection, runtime!, (candidate, options) =>
+      verifyProgramSelection(() => resolveSelectedProgram(candidate, options), receipt.limitations),
+    );
   let otherBefore: SelectedHarnessProgram | undefined;
   const other = () => {
     const sourceEnv = { ...runtime!.sourceEnv, [program!.overrideEnv]: "" };
@@ -329,44 +333,46 @@ export async function runHarnessUpdate(
       }
       return executing;
     };
-    // Unavailable actions cannot mutate even profile copies. Healthy repeated
-    // Install is an idempotent read; broken Install still gets recovery first.
-    if (!(options.installOnly && before.path && !version)) {
-      const initial = programActions(program, before, runtime)[
+    const checkedCommands = async () => {
+      const commands = await decide(before);
+      const { available, reason } = programActions(program!, before, runtime!, commands)[
         version ? "exactVersion" : before.path ? "update" : "install"
       ];
-      if (!initial.available)
-        throw Object.assign(new Error(initial.reason!), { code: "program_action_unavailable" });
-    }
+      if (!available)
+        throw Object.assign(new Error(reason!), { code: "program_action_unavailable" });
+      return commands;
+    };
+    // Unavailable actions cannot mutate profile copies. Repeat Install still gets recovery first.
+    const initial =
+      options.installOnly && before.path && !version ? undefined : await checkedCommands();
     if (!options.dryRun) {
-      const recovered = await recoverProductNpmCopies(program, runtime, async (path) => {
-        receipt.limitations.push(`Recovering interrupted npm conversion at ${path}.`);
-        await options.beforeMutation?.(receipt);
-      });
+      const recovered = await recoverProductNpmCopies(
+        program,
+        runtime,
+        nativeTarget(program, runtime),
+        async (path) => {
+          receipt.limitations.push(`Recovering interrupted npm conversion at ${path}.`);
+          await options.beforeMutation?.(receipt);
+        },
+      );
       receipt.limitations.push(...recovered.limitations.map(redactSecrets));
       recoveryRefusals = recovered.refusals;
-      cleaned ||= recovered.changed;
-      if (recovered.changed) before = observe();
+      if (recovered.changed) {
+        cleaned = true;
+        before = observe();
+      }
     }
-    // A recovery pass that planned nothing cannot have moved the selection; a
-    // mute program would otherwise spend another version-check budget here.
     if (await cleanupProfiles(true, before)) before = observe();
-    const data = programPlatform(program, runtime.platform);
-    const copy = productNpmCopy(program, before, runtime);
     if (version && program.majorVersion && Number(version.split(".")[0]) !== program.majorVersion)
-      throw new Error(`${harness} supports only ${program.majorVersion}.x (#668).`);
+      throw new Error(`${harness} supports only ${program.majorVersion}.x.`);
     if (options.installOnly && before.path && !version) {
-      // The final observation below determines health, including a first launch
-      // that did not answer, for dry runs too. No command ran or exit is invented.
+      // Settle a repeat Install against the final observation, even in dry-run.
       verifyFinalSelection = true;
       receipt.ok = true;
       return receipt;
     }
-    const available = programActions(program, before, runtime)[
-      version ? "exactVersion" : before.path ? "update" : "install"
-    ];
-    if (!available.available)
-      throw Object.assign(new Error(available.reason!), { code: "program_action_unavailable" });
+    const { copy, data } =
+      (before === receipt.before ? initial : undefined) ?? (await checkedCommands());
     const command = copy
       ? data!.install!
       : version
@@ -375,8 +381,7 @@ export async function runHarnessUpdate(
           ? data!.update!
           : data!.install!;
     const exact = version ? data?.exactVersion : undefined;
-    // An exact verb on a product npm copy first needs a native vendor program.
-    // Keep the old package selected until both planned commands have succeeded.
+    // Exact exec verbs first need the replacement; keep npm until both steps settle.
     const exactAfterInstall =
       !!copy && !!exact && exact.kind === "exec" && exact.command === "{program}";
     const selectedCommand = copy && exact && !exactAfterInstall ? exact : command;
@@ -386,12 +391,14 @@ export async function runHarnessUpdate(
       receipt.outcome = "not_changed";
       return receipt;
     }
-    prepared = await prepareProgramCommand(
+    script = nativeScript(program, runtime, selectedCommand, before);
+    const prepared = await prepareProgramCommand(
       selectedCommand,
       runtime,
       before.path,
       version,
       options.fetch,
+      script?.environment,
     );
     preparedCommands.push(prepared);
     receipt.commands = [prepared.evidence];
@@ -464,6 +471,7 @@ export async function runHarnessUpdate(
           runtime,
           before,
           receipt.limitations,
+          script ? { realPath: script.target, version } : {},
         );
         conversion = { selection, installerFailure, installerExit };
       }
@@ -542,7 +550,8 @@ export async function runHarnessUpdate(
             code: "program_verification_failed",
             message:
               (options.installOnly && !started && receipt.after.path
-                ? programActions(program, receipt.after, runtime).install.reason
+                ? programActions(program, receipt.after, runtime, await decide(receipt.after))
+                    .install.reason
                 : null) ??
               "The selected program did not answer --version after maintenance and profile cleanup.",
             retryable: true,
@@ -559,29 +568,20 @@ export async function runHarnessUpdate(
             : receipt.after.version
               ? "not_changed"
               : "unknown";
+        const settled =
+          receipt.ok && (started || options.installOnly)
+            ? settledProblem(program, runtime, receipt.after, started, version, script)
+            : null;
+        if (settled) {
+          receipt.ok = false;
+          receipt.problem = settled;
+        }
         receipt.mutation =
           selectedChanged || elsewhereChanged || cleaned
             ? "applied"
             : started && !receipt.ok
               ? "unknown"
               : "none";
-        // A plain vendor upgrade may follow the vendor's newest line past the
-        // adapter's declared major. The observed effect stays recorded as is.
-        const major = receipt.after.version?.split(".")[0];
-        if (
-          receipt.ok &&
-          started &&
-          program.majorVersion &&
-          major !== undefined &&
-          Number(major) !== program.majorVersion
-        ) {
-          receipt.ok = false;
-          receipt.problem = ControlProblem.parse({
-            code: "program_unsupported_major",
-            message: `After the vendor command, the selected ${harness} reports ${receipt.after.version}; Claudexor supports only ${program.majorVersion}.x (#668). The installed program was kept; nothing was rolled back.`,
-            retryable: false,
-          });
-        }
         receipt.limitations = [...new Set(receipt.limitations)];
       }
     } finally {

@@ -32,7 +32,11 @@ export function withClaudeApiFailureParser(
       return (
         parsed?.map((event) =>
           event.type === "message" && typeof event.text === "string"
-            ? { ...event, text: redactSecrets(event.text) }
+            ? {
+                ...event,
+                text: redactSecrets(event.text),
+                payload: { ...event.payload, api_error_message: true },
+              }
             : event,
         ) ?? parsed
       );

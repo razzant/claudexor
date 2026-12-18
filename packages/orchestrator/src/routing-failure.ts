@@ -3,6 +3,7 @@ import type { ArtifactStore } from "@claudexor/artifact-store";
 import { supportsModelContextSelectors, type HarnessAdapter } from "@claudexor/core";
 import type { EventLog } from "@claudexor/event-log";
 import {
+  CLAUDE_RESUME_JOURNAL_UNAVAILABLE,
   isModelContextSelector,
   isModelFamilySelector,
   makeOutcomeFacts,
@@ -172,4 +173,11 @@ export function familySelectionRefused(
   const model = routingModels[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
   const context = supportsModelContextSelectors(routed.adapter) && isModelContextSelector(model);
   return failure?.code === "model_selection_required" && (isModelFamilySelector(model) || context);
+}
+
+/** Replaying a native resume on a different lane cannot repair a local journal refusal. */
+export function dispatchFallbackStopped(
+  ...args: Parameters<typeof familySelectionRefused>
+): boolean {
+  return args[0]?.code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE || familySelectionRefused(...args);
 }

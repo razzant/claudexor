@@ -448,10 +448,26 @@ export const GlobalConfig = z
             ),
             /** Per-harness auth route preference; overrides routing.auth_preference. */
             auth_preference: AuthPreference.default("auto"),
+            allow_account_switch: z
+              .boolean()
+              .optional()
+              .describe(
+                "Claude only (default: on). Use Claude's advertised account-switch consent for engine moves within one subscription pool and later resumes of those recorded moves. The other account receives the conversation history. Never used for API keys or environment-only accounts.",
+              ),
           })
           .strict()
           .describe("Per-harness settings."),
       )
+      .superRefine((settings, ctx) => {
+        for (const [harness, config] of Object.entries(settings)) {
+          if (harness !== "claude" && config.allow_account_switch !== undefined)
+            ctx.addIssue({
+              code: "custom",
+              path: [harness, "allow_account_switch"],
+              message: "Account-switch consent is Claude-only",
+            });
+        }
+      })
       .default({})
       .describe("Per-harness settings keyed by harness id."),
   })

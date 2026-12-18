@@ -273,6 +273,7 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
 import {
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_FAILURE_CODES_VERSION,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_PROTOCOL_MAJOR,
   CONTROL_QUOTA_SOURCES_HEADER,
@@ -303,7 +304,7 @@ export function controlApiFetch(
     headers.set(CONTROL_CAPABILITIES_HEADER, "1");
     headers.set(CONTROL_ROUTE_RECEIPT_HEADER, "1");
     headers.set(CONTROL_QUOTA_SOURCES_HEADER, "1");
-    headers.set(CONTROL_FAILURE_CODES_HEADER, "1");
+    headers.set(CONTROL_FAILURE_CODES_HEADER, CONTROL_FAILURE_CODES_VERSION);
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
   }
   if (

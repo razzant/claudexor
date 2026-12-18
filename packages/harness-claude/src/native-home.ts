@@ -149,6 +149,14 @@ function isWithinOwnedRoot(dir: string): boolean {
   return target === owned || target.startsWith(owned + sep);
 }
 
+/** OAuth-token routes use the scoped config directory exactly as given to the
+ * process. No positive custody proof comes from the unscoped vendor default. */
+export function claudeOAuthConfigDir(
+  env: Record<string, string | null | undefined>,
+): string | undefined {
+  return env.CLAUDE_CONFIG_DIR || undefined;
+}
+
 export function claudeNativeEnv(
   base?: Record<string, string | null | undefined>,
   configDir?: string,

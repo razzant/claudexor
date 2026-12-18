@@ -110,7 +110,7 @@ export async function handleThreadHistoryRoute(
               readsDeadline: readsRunDeadline(req),
               routeReceipt: readsRouteReceipt(req),
               readsClaudeReplies,
-              readsFailureCodes: readsFailureCodes(req),
+              failureCodes: readsFailureCodes(req),
             },
           )
         : ctx.threadHistoryReads.threadPromptPart(input as ThreadPromptPartInput);

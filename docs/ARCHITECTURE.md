@@ -429,11 +429,11 @@ explicit trusted `full`; no access rewrite hides that difference.
 
 Control API read projections keep the released run and thread shapes unless the
 client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
-Opted-in readers get the enriched route and inconclusive-readiness facts. Likewise
-post-6.6.4 failure codes and request-refusal kinds on run, thread-history and
-route-health reads use
-`X-Claudexor-Failure-Codes: 1`; other readers get such a failure with
-`code: null` and no refusal, which 6.6.4 strict readers decode.
+Opted-in readers get the enriched route and inconclusive-readiness facts. Run,
+thread-history and route-health reads negotiate failure vocabulary separately:
+`X-Claudexor-Failure-Codes: 2` adds the Claude journal refusal to vocabulary `1`.
+Unknown codes become `null` and unknown request refusals are omitted for that
+reader; the surrounding failure facts stay intact.
 
 Every routed spawn passes the per-spawn gate, which records, just before it
 dispatches the adapter, what the engine prepared for that route
@@ -9431,21 +9431,65 @@ without upgrading access, and the refused action is not retried (at most 2 per c
 per native try; finite across an attempt's retries). Only when it cannot go on does one
 `permission_denial` leave the adapter; it records
 `capability_refused`/`permission_denied` without upgrading access or retrying.
-A DONE tool without output is diagnostic, not successful read evidence. After progress: a typed vendor limit on an
+A DONE tool without output is diagnostic, not successful read evidence.
+
+<a id="claude-moved-session-custody"></a>
+After progress: a typed vendor limit on an
 unpinned `rotate` route hops to the next eligible account and the next try
 carries the work — `native_moved` when the adapter's `continuity` located the
 session and moved it into the target store (claude: `<sid>.jsonl` + `<sid>/`
-sidecars; codex: every rollout part, copied without following a link; a linked
-part is still located and its move fails with a reason; two spellings of one
-home are the same store and the move copies nothing). The capsule's holder is the source, even
-if another account's packet try failed before starting. A move copies and
-verifies all parts, then the engine writes the target capsule and invokes the
-adapter's retirement callback; a failed move removes its destination copies.
-The try's receipt records `sourceRetirement: retired` when that callback
-completed and `not_confirmed` when it failed, possibly part-way; the field is
-absent when no move retired a source. It reaches Control API and MCP
-continuation facts verbatim; a long-lived strict reader of an older version
-drops such receipts (MCP: the whole `continuity` list) until it is updated.
+sidecars; codex: every rollout part, copied without following a link). Claude
+stages verified bytes, sets aside the source, then installs the destination
+exclusively. Profiles in the same physical store change only the holder. The
+source remains the capsule's holder until a matching init followed by positive
+progress (or a successful clean result) and exact staged-prefix growth. Later
+errors or stops do not undo verified progress. Reversal keeps A's independent
+backup through B's cleanup and gates each transcript discard on A's restored
+bytes. Unaccepted moves keep A's quota evidence and unique B bytes. Only a
+definite target HTTP 429 before work can hop again: the before/after writable
+trees must match, and the restored transcript is rechecked after account
+readiness reads when acquiring the next move.
+An unaccepted move vetoes further dispatch on context exhaustion as well.
+Before a Claude transfer, the engine checks recorded launches of the SID on
+its holder in the addressed run, prior thread turns and Continue chain,
+including retained links after command cleanup. Before spawn and outside the
+inactivity window, each managed native resume waits for the local journal
+appends queued through its opening entry and for the file to close. A write
+failure covered by that barrier or a close error reports
+`claude_native_resume_journal_unavailable` and keeps the prior holder without
+dispatch or failover. Stop prevents spawn and keeps the holder; a hung journal
+can still delay settlement. The record covers a process crash, without fsync.
+Legacy native receipts and old Plan native-resume notices can identify a possible
+writer without init. A launch needs its own recorded exit or reap, or complete
+settlement of its terminal run scope. Unreadable predecessors block transfers
+of inherited history; a recorded fresh origin can separate an unrelated gap
+from the new SID without skipping any readable writer evidence.
+An accepted handover proves only its named launch. A later transfer verifies
+the accepted transcript prefix and rechecks the measured file at acquisition;
+later appends can carry forward. If proof is missing or the history has changed,
+Agent and Ask stop the in-run transfer with the holder preserved; a separate
+Continue across profiles uses a fresh session and an evidence packet. If the
+in-run transfer stopped on writer proof before moving any files, the holder's
+saved native session and limit remain available for Continue on that account.
+Eligible same-account retries still reopen the same SID. Local resume can choose the
+newest regular file in its owned store; a move still requires a unique source.
+A packet Continue, or a fresh Continue with a move outcome, stays partial on later native tries.
+A completed
+target turn with unsettled custody keeps its result and runs the policy and
+review gates, but no further repair launches. Uncertain steering from an
+unaccepted try travels as a reference for reconciliation, never as a resent
+live command. Claude never moves into a disposable envelope's store.
+Stop or restart never removes a copy while a writer may remain. The
+per-session record lets the original thread publish an accepted transfer again
+before selecting its next carrier. Unresolved custody uses a packet: on macOS
+and Windows an empty process census after an interrupted launch cannot settle
+the move, so native recovery can remain unavailable indefinitely. Named private
+backups, stages and quarantine files can contain full conversation copies and
+sidecars; retained names are for recovery and their cleanup is not inferred
+from the run terminal.
+The strict receipt is unchanged: `move_outcome`, recovery notes and
+`account_switch_consent` live on the surrounding `run.continuity` payload.
+Codex keeps eager source retirement after capsule write.
 When moving is unavailable, the carrier is `packet` (a fresh session whose
 prompt is the original prompt plus the bounded evidence index; owner answer
 1B) — never a fresh replay; an untyped error (`transport`: errored, not
@@ -9491,7 +9535,8 @@ successor ends typed. A typed request refusal ends the
 attempt with no retry, continuation or rotation, after its try settles like any
 other: its progress still counts as acted work and its cause is `other`. Any
 other typed refusal after progress also ends it (`other`), except one: when this
-attempt's own hop moved the work to an account whose try ends in the
+attempt's own hop carried the work (outside a pending reversible Claude move)
+to an account whose try ends in the
 adapter-proven account-wide denial (`entitlement_denied`: Claude's
 `verification_required` or the organization's exact refusal) before any work of
 that try (no agent progress, file change or accepted answer, which alone decide
@@ -9533,7 +9578,8 @@ the packet carries recorded it. A work order cut by its section budget names
 its true size and the complete `context/work-order.md` when the run has one; a
 route that cannot read files (`git_patch_envelope`) receives that complete
 work order inline in its packet prompt instead. Full evidence paths and tool counts
-survive prose truncation. Only begun continued tries settle with a
+survive prose truncation. Begun continued tries, launched Claude resumes that pass
+account-switch consent, and preparatory Claude moves stopped before launch receive a
 `run.continuity` receipt (try index, carrier, cause, from/to profiles, memory
 full/partial/unknown from the session's recorded origin rather than the carrier
 word, so a packet-born session stays partial on later native resumes, moves and
@@ -9548,10 +9594,12 @@ decided by the work outcome, never by the lifecycle word. Completed harness trie
 also retain continuation facts when gates, review or arbitration leave acted work
 unfinished (`cause: other`). Cancellation includes these facts for Ask as well as
 Agent. An in-place or read-only execution root is `workspace: in_place`; an
-isolated envelope is `none` in this release. Limit fields belong only to the
-terminal limit cause and its try; pool exhaustion uses the pool's earliest typed
-reset. A mid-stream hard budget cap ends the attempt without preparing another
-try. The separate Plan pipeline keeps today's behavior: it does not use this
+isolated envelope is `none` in this release. Ordinary pool exhaustion uses the
+pool's earliest typed reset. A reversed Claude move keeps the restored holder's
+own dated limit, even when the next carrier is a packet. Claude records reversal
+intent before any restore. The next thread turn or Continue carries corrections
+left outside the restored history. A mid-stream hard budget cap prepares no further try.
+The separate Plan pipeline keeps today's behavior: it does not use this
 controller and does not emit these in-run `resumable` facts. Live plan checklists
 ride typed
 `HarnessEvent.plan_progress` (codex `todo_list` items; claude
@@ -10190,8 +10238,10 @@ the published, pinned-key release of its version in a disposable Linux CI
 container. An already published release can be checked that way separately
 before the next one; it is not a standing CI job.
 
-Vendor program maintenance is declared beside each local adapter in its
-program declaration: launchers and folders, install/update/exact-version commands,
+### Vendor program maintenance
+
+The program declaration lives beside each local adapter and names its
+launchers and folders, install/update/exact-version commands,
 installation inputs, one HTTPS newest-version source and pick rule, version
 scheme, optional release-notes address and observed child-updater controls.
 `cli/src/harness-programs.ts` derives the inventory from the adapter registry.
@@ -10347,11 +10397,43 @@ and the hidden sibling instead of claiming the old copy is back. Each commit
 refusal names what it compared: the previous and current package/launcher
 relation with the ordinary selection it was read from, the expected and observed
 path/real path/version, or a launcher's differing stat fields.
-The next explicit maintenance restores a leftover and applies the same
-version/major/ordering proof to retire it or leave it restored. A linked HOME is
-accepted when the real package parent stays inside the real product prefix.
+The next available maintenance action restores a leftover and applies the same
+version, major, ordering and declared target-path checks before retiring it.
+If the selected program blocks Update, an explicit CLI Install can still run recovery.
+A linked HOME is accepted when the real package parent stays inside the real product prefix.
 Observed collisions or changes leave those paths in place with a limitation;
 recovery has no journal or background timer.
+
+A platform may name the one file its `install` script writes (`nativeInstall`)
+when the vendor's own updater can fetch another line. That script then serves
+Install, Update and an exact version, passing the version to the same script in
+one step, in three cases: nothing is selected, an eligible product npm copy is
+selected, or the selection's real path is that file, compared through the real
+path of its folder so that a linked HOME or an alias matches. A maintenance
+operation shares its availability decision with execution (including dry-run)
+until a new selection is read. Install refuses to overwrite a link, folder or
+unselectable file. Before conversion, an existing target must be the program
+found with the npm launchers masked and answer on the declared line. Inventory
+probes it asynchronously; maintenance uses the version recheck above. For a
+missing target, the same resolver checks the PATH entries ahead of the target
+without running version probes there. Conversion refuses if another program
+would win that search after npm retirement. A pinned npm copy gets neither
+of these checks. The final conversion check still requires the target at any
+requested exact version.
+
+The selected target gets only an exact version if it is on another line or
+does not answer `--version`. A selection of another major elsewhere gets no
+plain Update; a repeat Install on another major ends `program_unsupported_major`.
+A real path matching the declared `displaced` pattern gets no Update or exact
+version: the vendor updater would write the target and leave this copy selected.
+Every other selection keeps the vendor commands. Only the installer child puts
+the target's folder first. If the target is missing and another launcher is
+present, a temporary link to the system `false` shadows just that name before
+the remaining PATH entries. Every directory stays available for other tools.
+Fresh Install with no competing launcher needs no link. A standalone install
+or update that leaves the wrong file or exact version selected ends
+`program_verification_failed`; so does a plain Update that installs a known
+older version over the selected target. The receipt keeps the observed change.
 
 The inventory exposes action command previews, newest observation time/failure,
 selected identity, last operation and optional release notes. The engine's
@@ -10416,11 +10498,17 @@ and explicit overrides/PATH may select a different copy.
 | Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | `%LOCALAPPDATA%\cursor-agent`; builds in its `versions` folder, started directly; installation and update stay with Cursor (#667) |
 | Antigravity | `~/.local/bin/agy` | `%LOCALAPPDATA%\agy\bin` |
 | Copilot | `~/.local/bin/copilot` | `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` for the MSI, declared for runs, probes and inventory; WinGet may also provide links |
-| OpenCode | `~/.opencode/bin/opencode` (also `~/.local/bin`) | Unattended installation unsupported (#668) |
+| OpenCode | `~/.opencode/bin/opencode`, the pinned 1.x installer's file (also `~/.local/bin`) | Unattended installation unsupported (#668) |
 | Grok | `~/.local/bin/grok` (also `~/.grok/bin`) | `%USERPROFILE%\.local\bin` / `%USERPROFILE%\.grok\bin` |
 
-OpenCode stays on its 1.x installer/update line; its second line is outside this
-adapter (#668). The five Windows installation routes are Claude, Codex,
+OpenCode stays on its 1.x line; its second line is outside this adapter (#668).
+`https://opencode.ai/install`, which 1.x's own `upgrade` also fetches for a
+program under `.opencode/bin` or `.local/bin`, now serves 2.x. On macOS and
+Linux OpenCode therefore names `~/.opencode/bin/opencode` as its installer's
+file and runs the vendor's 1.x installer pinned to one commit, with
+`--no-modify-path`; its `displaced` pattern covers other `.opencode/bin` and
+`.local/bin` copies, and package-manager 1.x copies keep `opencode upgrade`.
+The five Windows installation routes are Claude, Codex,
 Antigravity, Copilot and Grok. Their version proof does not establish login,
 model execution or app-server compatibility. Vendor pruning or OS file locks
 can affect running programs; Claudexor records the vendor's result rather than
@@ -10463,7 +10551,11 @@ update can be refused for that inspection; the next resolution rechecks it.
 POSIX executability rules are unchanged. The required cross-platform proof
 `scripts/vendor-program-smoke.mjs` installs, reads back, repeats Install as a
 no-op, invokes each updater, and converts previous releases made by real npm
-for the four declared product packages. Each installed route prepares a native
+for the four declared product packages. On macOS and Linux each OpenCode
+installation, conversion and Update must run one command, the pinned 1.x
+installer with its recorded SHA-256, and leave no `opencode2` launcher; the
+Update route installs exact 1.19.5 at `~/.opencode/bin/opencode`, then requires
+a newer 1.x there, and conversion must leave a 1.x there selected. Each installed route prepares a native
 run without login and checks that it selects the receipt's file. A failed Update
 is reported as a vendor refusal only while the program still answers and the
 same command also fails directly under the runner environment. A direct success

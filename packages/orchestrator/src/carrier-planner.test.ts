@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HarnessContinuityCapability } from "@claudexor/core";
 import type { SessionCapsule } from "@claudexor/schema";
+import { claudeContinuity, claudeProjectDirName } from "../../harness-claude/src/continuity.js";
 import {
   decideCarrier,
   prepareCarrier,
@@ -56,6 +57,39 @@ function movable(over: Partial<HarnessContinuityCapability> = {}): HarnessContin
     ...over,
   };
 }
+
+it("falls back to a packet before moving into an OAuth config dir inside the disposable envelope", async () => {
+  const root = mkdtempSync(join(process.env.CLAUDEXOR_CONFIG_DIR!, "ephemeral-carrier-"));
+  roots.push(root);
+  const from = join(root, "durable");
+  const ephemeral = join(root, "envelope");
+  const target = join(ephemeral, "config-home", "vendor");
+  const targetCwd = join(ephemeral, "tree");
+  const sourceProject = join(from, "projects", claudeProjectDirName(root));
+  mkdirSync(target, { recursive: true });
+  mkdirSync(targetCwd);
+  mkdirSync(sourceProject, { recursive: true });
+  const file = join(sourceProject, `${capsule.nativeSessionId}.jsonl`);
+  writeFileSync(file, "durable conversation\n");
+  const f = facts({
+    capsule: { ...capsule, harness: "claude", file, cwd: root },
+    sourceProfile: { profileId: "a", env: { CLAUDEXOR_PROFILE_LOCATOR: from }, storeLocator: from },
+    targetProfile: {
+      profileId: "b",
+      env: { CLAUDEXOR_CONTINUITY_PROFILE_KIND: "oauth_token", CLAUDE_CONFIG_DIR: target },
+      storeLocator: null,
+    },
+    adapter: { id: "claude", continuity: claudeContinuity },
+  });
+  const result = await prepareCarrier(decideCarrier(f), {
+    ...io(f, root),
+    targetCwd,
+    disposableRoot: ephemeral,
+  });
+  expect(result).toMatchObject({ carrier: "packet", moveCode: "native_session_store_ephemeral" });
+  expect(readdirSync(target)).toEqual([]);
+  expect(readFileSync(file, "utf8")).toBe("durable conversation\n");
+});
 
 describe("decideCarrier (pure truth table)", () => {
   it("hop with a session → native_moved then the acted floor", () => {
