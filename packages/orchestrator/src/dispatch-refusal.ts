@@ -6,6 +6,7 @@ import {
 } from "@claudexor/core";
 import { ProcessingBudgetAdmissionError } from "./processing-dispatch.js";
 import { AskReadinessRefusal } from "./account-admission-refusal.js";
+import { ClaudeResumeJournalError } from "./claude-resume-opening.js";
 import * as familyAccount from "./family-account-admission.js";
 
 /** What `runModelGovernedRoute` refuses with BEFORE anything is sent: budget
@@ -19,6 +20,7 @@ export type DispatchRefusal =
   | ModelCatalogUnavailableError
   | ModelSelectionRequiredError
   | RawContextRefusalError
+  | ClaudeResumeJournalError
   | familyAccount.AccountScopedRefusal;
 
 export function isDispatchRefusal(err: unknown): err is DispatchRefusal {
@@ -29,6 +31,7 @@ export function isDispatchRefusal(err: unknown): err is DispatchRefusal {
     err instanceof ModelCatalogUnavailableError ||
     err instanceof ModelSelectionRequiredError ||
     err instanceof RawContextRefusalError ||
+    err instanceof ClaudeResumeJournalError ||
     familyAccount.isAccountScopedRefusal(err)
   );
 }

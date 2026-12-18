@@ -9450,12 +9450,19 @@ definite target HTTP 429 before work can hop again: the before/after writable
 trees must match, and the restored transcript is rechecked after account
 readiness reads when acquiring the next move.
 An unaccepted move vetoes further dispatch on context exhaustion as well.
-Before a Claude transfer, the engine checks every launch of the SID on its
-holder in the addressed run, prior thread turns and Continue chain, including
-retained predecessor links after command cleanup. An opening lands before
-native resume spawns; legacy native receipts can still identify an init-less
-launch. Unresolved lineage cannot prove writer termination. A launch needs its
-own recorded exit or reap, or complete settlement of its terminal run scope.
+Before a Claude transfer, the engine checks recorded launches of the SID on
+its holder in the addressed run, prior thread turns and Continue chain,
+including retained links after command cleanup. Every managed native resume
+awaits a local journal opening before spawn; this wait suspends the inactivity
+watchdog. A failed write gets one short retry. If it still fails, the engine
+reports `claude_native_resume_journal_unavailable` and keeps the prior holder
+without dispatch or failover. Stop during the wait prevents spawn and keeps the
+prior holder. The opening covers an engine-process crash; it is not fsynced.
+Legacy native receipts and old Plan native-resume notices can identify a possible
+writer without init. A launch needs its own recorded exit or reap, or complete
+settlement of its terminal run scope. Unreadable predecessors block transfers
+of inherited history; a recorded fresh origin can separate an unrelated gap
+from the new SID without skipping any readable writer evidence.
 An accepted handover proves only its named launch. A later transfer verifies
 the accepted transcript prefix and rechecks the measured file at acquisition;
 later appends can carry forward. If proof is missing or the history has changed,

@@ -304,6 +304,7 @@ export async function runPlannerAttempt(
     log.emit("harness.started", {
       harness_id: adapter.id,
       attempt_id: attemptId,
+      ...(adapter.id === "claude" ? { session_id: spec.session_id } : {}),
       external_context_policy: knobs.webPolicy,
       ...(knobs.ignored.length > 0 ? { ignored_settings: knobs.ignored } : {}),
     });
@@ -318,6 +319,7 @@ export async function runPlannerAttempt(
               spec.resume_session_id,
               spec.credential_profile?.profile_id ?? null,
               (type, data, publish) => log.emitLanded(type, data, publish),
+              pacing,
             )
           : undefined;
       const watchedPlan = withInactivityWatchdog(
@@ -348,7 +350,7 @@ export async function runPlannerAttempt(
         // Re-sampled: the callback above may itself have pressed Stop.
         log.emit(
           "harness.event",
-          harnessEventPayload(adapter.id, attemptId, ev, stoppedBefore),
+          harnessEventPayload(adapter.id, attemptId, ev, stoppedBefore, spec),
           shown && !input.signal?.aborted,
         );
         appendHarnessEvent(attemptEventsPath, ev);

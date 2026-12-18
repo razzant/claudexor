@@ -9,7 +9,7 @@ import {
   type SessionCapsule,
   type WorkState,
 } from "@claudexor/schema";
-import { errorCode, orderedAppender } from "@claudexor/util";
+import { errorCode, orderedAppender, type AppendPacing } from "@claudexor/util";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import {
   carriedRunAttempts,
@@ -185,8 +185,23 @@ export class InRunContinuity {
     return null;
   }
 
-  dispatchContext() {
-    return this.nativeTry.dispatchContext(this.deps, this.continued?.pendingMove);
+  dispatchContext(spec: HarnessRunSpec, pacing: AppendPacing) {
+    return this.nativeTry.dispatchContext(
+      this.deps,
+      spec,
+      pacing,
+      this.continued?.pendingMove,
+      (sid) => {
+        this.capsule ??= startedCapsule(
+          null,
+          sid,
+          spec.credential_profile?.profile_id ?? null,
+          "claude",
+          spec,
+        );
+        this.holderOnly = true;
+      },
+    );
   }
 
   observeCustody(ev: HarnessEvent): void {

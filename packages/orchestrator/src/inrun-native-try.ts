@@ -1,9 +1,10 @@
 /** Stream identity and positive completion evidence of one physical try. */
-import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
+import { abortSignalFromSpec, CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
 import type { ContinuityIdentityCheck, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+import type { AppendPacing } from "@claudexor/util";
 import { marksAgentProgress, type AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { TryModels } from "./inrun-continuity-receipt.js";
-import { claudeWriterHooks } from "./claude-writer-proof.js";
+import { claudeHolderWritersGone, claudeWriterHooks } from "./claude-writer-proof.js";
 import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { moveDispatchContext, type PendingMove } from "./moved-session.js";
 
@@ -25,9 +26,16 @@ export class NativeTry {
   consentPassed = false;
   carriedStateRejected = false;
 
-  dispatchContext(deps: InRunContinuityDeps, move?: PendingMove) {
+  dispatchContext(
+    deps: InRunContinuityDeps,
+    spec: HarnessRunSpec,
+    pacing: AppendPacing,
+    move: PendingMove | undefined,
+    keepHolder: (sid: string) => void,
+  ) {
     const sessionId = this.sessionId;
     if (!sessionId) return undefined;
+    const expected = this.expected;
     const hooks = claudeWriterHooks(
       deps.emit,
       deps.attemptId,
@@ -35,6 +43,7 @@ export class NativeTry {
       this.expected,
       this.profileId,
       deps.landWriterOpening,
+      pacing,
     );
     const context = moveDispatchContext(
       deps,
@@ -46,8 +55,20 @@ export class NativeTry {
       },
       hooks.movedResumeWriterGone,
     );
-    return this.expected && deps.adapter.id === "claude"
-      ? { ...context, beforeClaudeResume: hooks.beforeClaudeResume }
+    return expected && deps.adapter.id === "claude"
+      ? {
+          ...context,
+          beforeClaudeResume: async (signal = abortSignalFromSpec(spec)) => {
+            let landed = false;
+            try {
+              await hooks.beforeClaudeResume(signal);
+              landed = !signal?.aborted;
+            } finally {
+              if (!landed && !move) keepHolder(expected);
+            }
+          },
+          holderWritersGone: (spec: HarnessRunSpec) => claudeHolderWritersGone(deps, spec),
+        }
       : context;
   }
 

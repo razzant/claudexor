@@ -452,9 +452,11 @@ export type ContinuityLocateResult = LocatedNativeSession | { found: false };
 export interface HarnessRunContext {
   /** Check this invocation and both current registry rows for vendor move consent. */
   mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
+  /** Repeated consent on an accepted holder also needs each earlier writer's exit. */
+  holderWritersGone?: (spec: HarnessRunSpec) => boolean;
   beforeMovedResume?: (env: EnvMap, effectiveStore?: string) => void;
   /** Land the writer's opening in the run journal before this Claude resume can spawn. */
-  beforeClaudeResume?: () => Promise<void>;
+  beforeClaudeResume?: (signal?: AbortSignal) => Promise<void>;
   /** The bound Claude process did not launch or its writer is proven gone, even on a fresh turn. */
   movedResumeWriterGone?: () => void;
   /** The bound process actually launched with vendor consent. */

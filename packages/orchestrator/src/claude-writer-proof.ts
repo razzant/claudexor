@@ -1,21 +1,23 @@
-/** Writer evidence for a Claude transfer, read only when selecting native_moved. */
+/** Writer evidence for Claude transfers and renewed consent on the holder. */
 import { join, resolve } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { readRunEvents, terminalTypeOf } from "@claudexor/event-log";
 import {
+  CLAUDE_NATIVE_RESUME_OPEN as WRITER_OPEN,
+  CLAUDE_NATIVE_WRITER_REAPED as WRITER_REAPED,
   RunContinuityReceipt,
   RunProcessScopeLater,
   RunProcessScopeOutcome,
   type HarnessEvent,
+  type HarnessRunSpec,
   type RunEvent,
   type SessionCapsule,
 } from "@claudexor/schema";
+import type { AppendPacing } from "@claudexor/util";
+import { awaitOpening } from "./claude-resume-opening.js";
 import { readContinuationSources } from "@claudexor/workspace";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 import { observedWriterExit, unconfirmedMoveExit } from "./moved-session.js";
-
-const WRITER_OPEN = "claude_native_resume_open";
-const WRITER_REAPED = "claude_native_writer_reaped";
 
 /** A resume in any mode records its writer without granting move consent.
  * These are journal facts, not progress updates. */
@@ -26,6 +28,7 @@ export function claudeWriterHooks(
   nativeSessionId: string | null,
   holderProfileId: string | null,
   land: InRunContinuityDeps["landWriterOpening"],
+  pacing?: AppendPacing,
 ) {
   const evidence = (code: string) => ({
     harness_id: "claude",
@@ -36,9 +39,19 @@ export function claudeWriterHooks(
     payload: { code, native_session_id: nativeSessionId },
   });
   return {
-    beforeClaudeResume: async () => {
-      if (!land) throw new Error("Claude native resume has no run journal to record its writer");
-      await land("harness.event", evidence(WRITER_OPEN), false);
+    beforeClaudeResume: async (signal?: AbortSignal) => {
+      if (pacing) {
+        pacing.waiting = true;
+        pacing.version++;
+      }
+      try {
+        await awaitOpening(() => land("harness.event", evidence(WRITER_OPEN), false), signal);
+      } finally {
+        if (pacing) {
+          pacing.waiting = false;
+          pacing.version++;
+        }
+      }
     },
     movedResumeWriterGone: () => emit("harness.event", evidence(WRITER_REAPED), false),
   };
@@ -58,33 +71,106 @@ export type SettledWriter = { runDir: string; attemptId: string; launchId: strin
 export function claudeSourceWritersGone(
   deps: InRunContinuityDeps,
   capsule: SessionCapsule,
-  predecessor?: { runDirs: string[]; settledWriter?: SettledWriter; expired?: readonly string[] },
+  predecessor?: { runDir: string; runDirs: string[]; settledWriter?: SettledWriter },
 ): boolean {
-  if (deps.seed?.expiredWriterSources || predecessor?.expired?.length) return false;
+  return checkWriters(deps, capsule.nativeSessionId, capsule.holderProfileId, {
+    runDirs: predecessor?.runDirs,
+    settledWriter: predecessor?.settledWriter,
+    freshOrigin: predecessor?.runDir ?? deps.runDir,
+  });
+}
+
+export function claudeHolderWritersGone(deps: InRunContinuityDeps, spec: HarnessRunSpec): boolean {
+  return (
+    !!spec.resume_session_id &&
+    checkWriters(deps, spec.resume_session_id, spec.credential_profile?.profile_id ?? null, {
+      opening: { runDir: deps.runDir, attemptId: deps.attemptId, launchId: spec.session_id },
+    })
+  );
+}
+
+function checkWriters(
+  deps: InRunContinuityDeps,
+  nativeSessionId: string,
+  holderProfileId: string | null,
+  opts: {
+    runDirs?: string[];
+    settledWriter?: SettledWriter;
+    opening?: SettledWriter;
+    freshOrigin?: string;
+  },
+): boolean {
   try {
     return recordedClaudeWritersGone({
+      ...opts,
       runDirs: [
         deps.runDir,
-        ...(predecessor?.runDirs ?? deps.seed?.evidenceSources?.map(({ runDir }) => runDir) ?? []),
+        ...(opts.runDirs ?? deps.seed?.evidenceSources?.map(({ runDir }) => runDir) ?? []),
         ...(deps.priorClaudeWriterRuns?.() ?? []),
       ],
-      nativeSessionId: capsule.nativeSessionId,
-      holderProfileId: capsule.holderProfileId,
-      settledWriter: predecessor?.settledWriter,
+      nativeSessionId,
+      holderProfileId,
     });
   } catch {
     return false; // An unreadable source cannot establish quiescence.
   }
 }
 
-/** Each physical launch is a separate obligation, even without a vendor init. */
-function journalWriters(
+const blankWriter = (): Writer => ({
+  bound: false,
+  possible: false,
+  exited: false,
+  unconfirmed: false,
+  reaped: false,
+});
+
+/** Old Plan announced a native lane before harness.started but could omit the
+ * requested SID and the physical launch id until later frames. Use that one
+ * attempt's own profile and exit, never the preceding Ask's. */
+function legacyPlanWriters(
   events: readonly RunEvent[],
   sid: string,
   holder: string | null,
-): Map<string, Writer> {
+  writers: Map<string, Writer>,
+) {
+  if (!events.some(({ type, payload }) => type === "run.created" && payload["mode"] === "plan"))
+    return;
+  let pending = false;
+  const attempts = new Map<string, { profile?: unknown; launch?: string }>();
+  for (const { type, payload } of events) {
+    if (payload["harness_id"] !== "claude") continue;
+    if (type === "session.continuity" && payload["kind"] === "native_resume") {
+      const resume = payload["resume_session_id"];
+      pending ||= typeof resume !== "string" || resume === sid;
+    } else if (type === "harness.started" && pending && typeof payload["attempt_id"] === "string") {
+      pending = false;
+      // New Plan announces its physical id; the opening record owns its proof.
+      if (typeof payload["session_id"] !== "string")
+        attempts.set(payload["attempt_id"], { profile: payload["credential_profile_id"] });
+    } else if (type === "harness.event" && typeof payload["attempt_id"] === "string") {
+      const attempt = attempts.get(payload["attempt_id"]);
+      if (attempt && typeof payload["session_id"] === "string") {
+        attempt.launch ??= payload["session_id"];
+        if (attempt.launch === payload["session_id"])
+          attempt.profile ??= payload["credential_profile_id"];
+      }
+    }
+  }
+  for (const [attempt, { profile, launch }] of attempts) {
+    if (profile != null && profile !== holder) continue;
+    const key = JSON.stringify([attempt, launch ?? null]);
+    const writer = writers.get(key) ?? blankWriter();
+    writer.possible = true;
+    writers.set(key, writer);
+  }
+  if (pending) writers.set("unmatched legacy Plan resume", { ...blankWriter(), possible: true });
+}
+
+/** Each physical launch is a separate obligation, even without a vendor init. */
+function journalWriters(events: readonly RunEvent[], sid: string, holder: string | null) {
   const writers = new Map<string, Writer>();
   const latestNative = new Map<string, string>();
+  let createdHere: boolean | undefined;
   for (const { type, payload, run_id: runId } of events) {
     if (payload["harness_id"] !== "claude") continue;
     if (type !== "harness.event" && type !== "harness.started" && type !== "run.continuity")
@@ -95,9 +181,10 @@ function journalWriters(
     const key = JSON.stringify([attempt, session]);
     let writer = writers.get(key);
     if (!writer) {
-      writer = { bound: false, possible: false, exited: false, unconfirmed: false, reaped: false };
+      writer = blankWriter();
       writers.set(key, writer);
     }
+    if (payload["resume_session_id"] === sid) createdHere ??= false;
     if (type === "run.continuity") {
       const receipt = RunContinuityReceipt.safeParse(payload["receipt"]).data;
       if (
@@ -123,8 +210,13 @@ function journalWriters(
     const kind = payload["type"];
     const frame = payload["payload"] as HarnessEvent["payload"];
     const profile = payload["credential_profile_id"];
+    const native = frame?.["native_session_id"];
+    if (
+      native === sid &&
+      (kind === "started" || (kind === "status" && frame?.["code"] === WRITER_OPEN))
+    )
+      createdHere ??= kind === "started" && payload["resume_session_id"] === null;
     if (profile === undefined || profile === holder) {
-      const native = frame?.["native_session_id"];
       if (kind === "started" && typeof native === "string" && native)
         latestNative.set(attempt, native);
       writer.bound ||=
@@ -139,7 +231,8 @@ function journalWriters(
       writer.unconfirmed ||= unconfirmedMoveExit({ type: "completed", payload: frame });
     }
   }
-  return writers;
+  legacyPlanWriters(events, sid, holder, writers);
+  return { writers, createdHere };
 }
 
 /** Walk retained predecessor addresses as well as current command lineage. A
@@ -149,9 +242,15 @@ export function recordedClaudeWritersGone(input: {
   nativeSessionId: string;
   holderProfileId: string | null;
   settledWriter?: SettledWriter;
+  opening?: SettledWriter;
+  freshOrigin?: string;
 }): boolean {
-  const { nativeSessionId, holderProfileId, settledWriter } = input;
+  const { nativeSessionId, holderProfileId, settledWriter, opening } = input;
+  const freshOrigin = input.freshOrigin && resolve(input.freshOrigin);
   let bound = false;
+  let fresh = false;
+  let earlierBinding = false;
+  let lineageMissing = false;
   const pending = new Set(input.runDirs.map((dir) => resolve(dir)));
   const seen = new Map<string, string>();
   const linked = new Map<string, string>();
@@ -160,14 +259,22 @@ export function recordedClaudeWritersGone(input: {
   for (const runDir of pending) {
     const { events, malformed } = readRunEvents(join(runDir, "events.jsonl"));
     const runId = events[0]?.run_id;
-    if (malformed || !runId || events.some((event) => event.run_id !== runId)) return false;
+    if (malformed || !runId || events.some((event) => event.run_id !== runId)) {
+      if (runDir === resolve(input.runDirs[0]!)) return false;
+      lineageMissing = true;
+      continue;
+    }
     seen.set(runDir, runId);
     inspected.add(runId);
-    for (const ref of readContinuationSources(runDir, { strict: true })) {
-      const dir = resolve(ref.runDir);
-      if (linked.has(dir) && linked.get(dir) !== ref.runId) return false;
-      linked.set(dir, ref.runId);
-      pending.add(dir);
+    try {
+      for (const ref of readContinuationSources(runDir, { strict: true })) {
+        const dir = resolve(ref.runDir);
+        if (linked.has(dir) && linked.get(dir) !== ref.runId) return false;
+        linked.set(dir, ref.runId);
+        pending.add(dir);
+      }
+    } catch {
+      lineageMissing = true;
     }
     for (const { type, payload } of events) {
       if (type === "run.created" && Array.isArray(payload["unresolved_continuation_ancestors"])) {
@@ -178,13 +285,19 @@ export function recordedClaudeWritersGone(input: {
         if (receipt) required.add(receipt.from.runId);
       }
     }
-    const writers = journalWriters(events, nativeSessionId, holderProfileId);
+    const { writers, createdHere } = journalWriters(events, nativeSessionId, holderProfileId);
+    // The current opening belongs to the invocation doing the check, before it spawns.
+    if (opening && resolve(opening.runDir) === runDir)
+      writers.delete(JSON.stringify([opening.attemptId, opening.launchId]));
     if (settledWriter && resolve(settledWriter.runDir) === runDir) {
       const key = JSON.stringify([settledWriter.attemptId, settledWriter.launchId]);
       const writer = writers.get(key);
       if (writer) writer.reaped = true;
     }
-    for (const writer of writers.values()) bound ||= writer.bound;
+    const localBound = [...writers.values()].some((writer) => writer.bound);
+    bound ||= localBound;
+    if (runDir === freshOrigin) fresh = createdHere === true;
+    else earlierBinding ||= createdHere !== undefined || localBound;
     if (
       [...writers.values()].some(
         (w) => (w.bound || w.possible) && !w.reaped && (!w.exited || w.unconfirmed),
@@ -194,10 +307,13 @@ export function recordedClaudeWritersGone(input: {
     )
       return false;
   }
+  if ([...linked].some(([dir, id]) => seen.has(dir) && seen.get(dir) !== id)) return false;
+  // Still check every readable launch. A recorded fresh init can only rule
+  // out writers in gaps if no earlier journal binds this native conversation.
   return (
     bound &&
-    [...linked].every(([dir, id]) => seen.get(dir) === id) &&
-    [...required].every((id) => inspected.has(id))
+    ((fresh && !earlierBinding) ||
+      (!lineageMissing && [...required].every((id) => inspected.has(id))))
   );
 }
 

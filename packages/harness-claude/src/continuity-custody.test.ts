@@ -670,10 +670,12 @@ describe("Claude move custody", () => {
     },
   );
 
-  it.each([false, true])(
-    "fix8 consent after recovered scoped progress (duplicate cwd transcript=%s)",
-    async (duplicate) => {
-      const sid = `reconcile-progress-${duplicate ? "duplicate" : "unique"}`;
+  it.each(["unique", "duplicate", "unconfirmed writer"] as const)(
+    "fix9 consent after recovered scoped progress (%s)",
+    async (condition) => {
+      const duplicate = condition === "duplicate";
+      const writerGone = condition !== "unconfirmed writer";
+      const sid = `reconcile-progress-${condition.replaceAll(" ", "-")}`;
       const { a, b, envA, envB } = pair(sid);
       const source = seed(a, "/w", sid);
       const move = await claudeContinuity.move(
@@ -757,7 +759,7 @@ describe("Claude move custody", () => {
       });
       const invocation = await prepareMovedInvocation(
         spec,
-        { mayConsentToAccountSwitch: () => true },
+        { mayConsentToAccountSwitch: () => true, holderWritersGone: () => writerGone },
         true,
         async () => "passed",
         "fixture-prompt",
@@ -769,17 +771,19 @@ describe("Claude move custody", () => {
         "-p",
         "--resume",
         sid,
-        ...(duplicate ? [] : ["--allow-account-switch"]),
+        ...(!duplicate && writerGone ? ["--allow-account-switch"] : []),
       ]);
       const events = [];
       for await (const ev of invocation.disclose((async function* () {})())) events.push(ev);
       expect(events).toMatchObject(
-        duplicate
+        duplicate || !writerGone
           ? [
               {
                 payload: {
                   account_switch_consent: "omitted",
-                  code: "claude_session_transcript_ambiguous",
+                  code: duplicate
+                    ? "claude_session_transcript_ambiguous"
+                    : "claude_move_holder_writer_unconfirmed",
                 },
               },
             ]

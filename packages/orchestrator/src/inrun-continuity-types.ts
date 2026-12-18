@@ -79,7 +79,7 @@ export interface InRunContinuityDeps {
   >;
   emit: ContinuityEmit;
   /** The writer may launch only once its journal entry has landed. */
-  landWriterOpening?: (
+  landWriterOpening: (
     type: "harness.event",
     payload: Record<string, unknown>,
     publish: boolean,
@@ -107,7 +107,6 @@ export interface InRunContinuityDeps {
     completed?: boolean;
     continued: ContinuedTry;
     evidenceSources?: readonly PredecessorEvidenceSource[];
-    expiredWriterSources?: boolean;
   } | null;
   /** Thread facts for the moved-session disclosure (INV-137); null outside a thread. */
   thread: {

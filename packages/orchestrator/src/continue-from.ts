@@ -335,7 +335,7 @@ export async function openContinuity(
     effectiveModel: pred.observedModel ?? spec.model_hint ?? null,
     preference:
       from.preference === "packet"
-        ? "explicit_packet"
+        ? "packet"
         : claudeMovePreference(deps, capsule, targetId, "auto"),
     adapter: deps.adapter,
     nativeRejected: unverified,
@@ -364,8 +364,8 @@ export async function openContinuity(
     decision.ladder[0] === "native_moved" &&
     capsule !== null &&
     !claudeSourceWritersGone(deps, capsule, {
+      runDir: pred.runDir,
       runDirs: evidenceSources.map(({ runDir }) => runDir),
-      expired: from.expiredAncestors,
       settledWriter: handover?.writerLaunchId
         ? { runDir: pred.runDir, attemptId: pred.attemptId, launchId: handover.writerLaunchId }
         : undefined,
@@ -566,7 +566,6 @@ export async function openContinuity(
           completed,
           continued,
           evidenceSources,
-          expiredWriterSources: native && Boolean(from.expiredAncestors?.length),
         },
       }),
       spec: composed,

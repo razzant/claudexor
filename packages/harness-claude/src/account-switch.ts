@@ -61,6 +61,7 @@ export async function prepareMovedInvocation(
   }
   let proofUnavailable = false;
   let duplicateTranscript = false;
+  let holderWriterUnconfirmed = false;
   const consentAllowed = () => {
     try {
       return check?.(spec) === true;
@@ -85,14 +86,22 @@ export async function prepareMovedInvocation(
           ...status({ account_switch_consent: "passed" }),
           text: "Claude launched with account-switch consent for this moved subscription session.",
         }
-      : proofUnavailable
-        ? status({
-            account_switch_consent: "omitted",
-            code: duplicateTranscript
-              ? "claude_session_transcript_ambiguous"
-              : "claude_move_proof_unavailable",
-          })
-        : null;
+      : holderWriterUnconfirmed
+        ? {
+            ...status({
+              account_switch_consent: "omitted",
+              code: "claude_move_holder_writer_unconfirmed",
+            }),
+            text: "Claude resumed without account-switch consent: termination of an earlier holder writer is unconfirmed.",
+          }
+        : proofUnavailable
+          ? status({
+              account_switch_consent: "omitted",
+              code: duplicateTranscript
+                ? "claude_session_transcript_ambiguous"
+                : "claude_move_proof_unavailable",
+            })
+          : null;
   return {
     launch(args: string[], effectiveStore?: string) {
       return {
@@ -127,6 +136,10 @@ export async function prepareMovedInvocation(
                     flagPassed = false;
                   }
                   proofUnavailable = !flagPassed;
+                  if (flagPassed && context?.holderWritersGone?.(spec) === false) {
+                    holderWriterUnconfirmed = true;
+                    flagPassed = false;
+                  }
                 }
                 if (flagPassed) args.push(CLAUDE_ACCOUNT_SWITCH_FLAG);
                 // This last action writes custody before OS dispatch. Never check policy after it.

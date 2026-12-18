@@ -44,6 +44,8 @@ export const RunFailureCode = z
     /* A route whose request must name a model (#395) has no run, saved or
      * instance choice: nothing was sent, and no other model or route stands in. */
     "model_selection_required",
+    /* The local journal could not land the launch record. No native resume was sent. */
+    "claude_native_resume_journal_unavailable",
     /* A raw patch, or the evidence it needs, the engine refused (#551). The code
      * names what is wrong, never whether a request was sent or paid: a patch
      * intent without its packet is refused before any request, the others after
@@ -110,6 +112,7 @@ export const CONTROL_FAILURE_CODES_HEADER = "x-claudexor-failure-codes";
 /** The failure codes, each also a `requestRefusal` kind, a reader without
  * `CONTROL_FAILURE_CODES_HEADER: 1` is answered as code null and no refusal. */
 export const POST_6_6_4_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "claude_native_resume_journal_unavailable",
   "delivery_unknown",
   "provider_refused",
   "process_argument_too_large",

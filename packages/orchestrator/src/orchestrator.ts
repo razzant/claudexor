@@ -275,7 +275,7 @@ import { isFullAccess, RequestRequirementsResolver } from "./requestRequirements
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { activateDelegationParent } from "./delegation-parent-activation.js";
 import { writeReviewerPreflightFailure, writeRoutingFailureTerminal } from "./routing-failure.js";
-import { familySelectionRefused } from "./routing-failure.js";
+import { dispatchFallbackStopped } from "./routing-failure.js";
 export { routingFailureClassification } from "./routing-failure.js";
 import {
   parallelCandidateLimit,
@@ -2135,7 +2135,7 @@ export class Orchestrator {
     modelHint: string | undefined,
     effortHint: EffortHint | undefined,
     intent: Intent,
-    log: EventLog | undefined,
+    log: EventLog,
     effectiveWebMode: ExternalContextPolicy | undefined,
     interaction: InteractionChannel | undefined,
     budgetGuard: ((streamedUsd: number) => boolean) | undefined,
@@ -2413,7 +2413,7 @@ export class Orchestrator {
               fallbackFrom: knobs.fallbackFrom,
               onHandoff: modelHandoff(telemetry),
               telemetry,
-              context: continuity.dispatchContext(),
+              context: continuity.dispatchContext(runSpec, pacing),
             }),
             {
               timeoutMs: inactivityMs,
@@ -2444,7 +2444,7 @@ export class Orchestrator {
             continuity.observeCustody(ev);
             log?.emit(
               "harness.event",
-              harnessEventPayload(adapter.id, attemptId, ev, stopped),
+              harnessEventPayload(adapter.id, attemptId, ev, stopped, runSpec),
               display,
             );
             if (display && !signal?.aborted) safeInvoke(onHarnessEvent, ev);
@@ -2810,7 +2810,7 @@ export class Orchestrator {
     attemptId: string,
     paths: RunPaths,
     runInput: RunInput | undefined,
-    log: EventLog | undefined,
+    log: EventLog,
     lane: Pick<InRunContinuityDeps, "workOrder" | "firstPrompt" | "later" | "explicitModel"> & {
       envelope: WorkspaceEnvelope | null;
       harnessHome: ScopedHarnessHome | null;
@@ -2856,8 +2856,8 @@ export class Orchestrator {
         this.credentials.bindPreProgressRefusal(adapter.id, spec, producer),
       rotationObservations: (spec, transients, refusal) =>
         this.credentials.rotationObservations(adapter, spec, transients, refusal),
-      emit: (type, payload, publish) => log?.emit(type, payload, publish),
-      landWriterOpening: log?.emitLanded.bind(log),
+      emit: (type, payload, publish) => log.emit(type, payload, publish),
+      landWriterOpening: log.emitLanded.bind(log),
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
@@ -4968,7 +4968,7 @@ export class Orchestrator {
           (!run.moveStopped || !candidateFailure) &&
           (endsConvergence(run) ||
             run.telemetry.creditContinuationStopped ||
-            familySelectionRefused(run.declaredFailure, contract.routing_models, routed))
+            dispatchFallbackStopped(run.declaredFailure, contract.routing_models, routed))
         )
           break;
         if (candidateFailure) {
@@ -5835,7 +5835,7 @@ export class Orchestrator {
         planAttempts.push(plannerAttemptSummary(outcome));
         if (outcome.status !== "success") {
           if (outcome.telemetry?.effortResolution?.resolution === "rejected") break;
-          if (familySelectionRefused(outcome.declaredFailure, contract.routing_models, routed))
+          if (dispatchFallbackStopped(outcome.declaredFailure, contract.routing_models, routed))
             break;
           if (
             outcome.telemetry?.turnLimitReached ||
@@ -6632,7 +6632,6 @@ export class Orchestrator {
           runSpec.extra["abortSignal"] = input.signal
             ? AbortSignal.any([input.signal, tryAbort.signal])
             : tryAbort.signal;
-          // #363: bound before the spawn — a credential change mid-try voids it.
           const refusal = continuity.beginTry(runSpec, nativeTry, tryAbort);
           const transientStart = telemetry.transientFailures.length;
           const rateLimitStart = telemetry.rateLimits.length;
@@ -6651,7 +6650,7 @@ export class Orchestrator {
                 fallbackFrom: knobs.fallbackFrom,
                 onHandoff: modelHandoff(telemetry),
                 telemetry,
-                context: continuity.dispatchContext(),
+                context: continuity.dispatchContext(runSpec, pacing),
               }),
               {
                 timeoutMs: harnessInactivityTimeoutMs(this.config(input.repoRoot)),
@@ -6673,7 +6672,7 @@ export class Orchestrator {
               continuity.observeCustody(ev);
               log.emit(
                 "harness.event",
-                harnessEventPayload(adapter.id, attemptId, ev, stopped),
+                harnessEventPayload(adapter.id, attemptId, ev, stopped, runSpec),
                 shown && !input.signal?.aborted,
               );
               appendHarnessEvent(attemptEventsPath, ev);
@@ -7026,7 +7025,8 @@ export class Orchestrator {
               : routed.settings?.fallbackModel;
           const firstModel =
             contract.routing_models[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
-          if (familySelectionRefused(last?.declaredFailure, contract.routing_models, routed)) break;
+          if (dispatchFallbackStopped(last?.declaredFailure, contract.routing_models, routed))
+            break;
           if (
             last &&
             last.status === "failed" &&

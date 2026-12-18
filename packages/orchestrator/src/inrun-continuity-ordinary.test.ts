@@ -1,7 +1,9 @@
 /** Ordinary Claude attempts must keep their dispatch and conversation behavior. */
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { EventLog } from "@claudexor/event-log";
+import { parse } from "yaml";
 import {
   threadContinuityContext,
   threadRunResumeInputs,
@@ -187,6 +189,92 @@ it("fix8 ordinary fresh Continue publishes its new native thread binding", async
     expect.objectContaining({ carrier: "native", memory: "full" }),
   ]);
   expect(observed).toEqual([SID, SID]);
+});
+
+it("fix9 a failed opening write leaves an unbound thread resumable on A", async () => {
+  const f = fixture(["a", "b"]);
+  const { threadAccountBindings: _binding, ...unbound } = boundInput;
+  const path = join(f.storeRoot, "store-a", "sessions", `${SID}.jsonl`);
+  const original = readFileSync(path, "utf8");
+  let openings = 0;
+  const o = await run({
+    ...f,
+    ...fallback,
+    input: {
+      ...unbound,
+      onEventPersist(event) {
+        const body = event.payload["payload"] as Record<string, unknown> | undefined;
+        if (body?.["code"] !== "claude_native_resume_open") return;
+        openings++;
+        throw new Error("fixture declined the opening write");
+      },
+    },
+    script: finish,
+  });
+  expect(dispatches(o)).toEqual([]);
+  expect(o.rotated).toEqual([]);
+  expect(openings).toBe(2);
+  expect(o.result).toMatchObject({ lifecycle: "failed" });
+  expect(parse(readFileSync(join(o.result.runDir, "final", "failure.yaml"), "utf8"))).toMatchObject(
+    {
+      category: "internal",
+      code: "claude_native_resume_journal_unavailable",
+    },
+  );
+  expect(o.resumable).toMatchObject({ session: { nativeSessionId: SID, holderProfileId: "a" } });
+  expect(o.resumable?.["carriers"]).toContain("native");
+  expect(readFileSync(path, "utf8")).toBe(original);
+});
+
+it("fix9 a slow opening journal write does not spend the idle window", async () => {
+  const emitLanded = EventLog.prototype.emitLanded;
+  const spy = vi.spyOn(EventLog.prototype, "emitLanded").mockImplementation(async function (
+    this: EventLog,
+    ...args
+  ) {
+    const body = args[1]?.["payload"] as Record<string, unknown> | undefined;
+    if (body?.["code"] === "claude_native_resume_open")
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    return emitLanded.apply(this, args);
+  });
+  try {
+    const o = await run({
+      ...fixture(),
+      input: boundInput,
+      maxRetries: 0,
+      inactivityTimeoutMs: 120,
+      script: finish,
+    });
+    expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+    expect(dispatches(o)).toEqual([["a", SID]]);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("fix9 explicit packet with a no-progress predecessor keeps the base fresh carrier", async () => {
+  const f = fixture();
+  const first = await run({ ...f, maxRetries: 0, script: failure });
+  expect(first.result.lifecycle).toBe("failed");
+  expect(first.capsule).toBeNull();
+  const next = await run({
+    ...f,
+    input: {
+      continuation: {
+        retain: false,
+        from: {
+          runId: first.result.runId,
+          runDir: first.result.runDir,
+          state: "failed",
+          preference: "packet",
+          workOrder: "Continue the previous work",
+        },
+      },
+    },
+    script: finish,
+  });
+  expect(dispatches(next)).toEqual([["a", null]]);
+  expect(next.receipts[0]).toMatchObject({ carrier: "fresh" });
 });
 
 it.each(["watchdog before init", "truncated drain", "confirmed exit", "no prior thread"])(

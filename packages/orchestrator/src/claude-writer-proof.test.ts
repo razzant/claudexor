@@ -214,3 +214,66 @@ it("fix8 explicit legacy resume dispatch before init has its own exit obligation
     log.dispose();
   }
 });
+
+it("fix9 Stop ends a resume while the opening sink is pending, without a spawn", async () => {
+  const controller = new AbortController();
+  const spec = HarnessRunSpec.parse({
+    cwd: process.env.CLAUDEXOR_CONFIG_DIR!,
+    session_id: "stopped",
+    resume_session_id: "previous-sid",
+    intent: "explain",
+    prompt: "fixture",
+  });
+  spec.extra["abortSignal"] = controller.signal;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => (release = resolve));
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => (entered = resolve));
+  const invocation = await prepareMovedInvocation(
+    spec,
+    claudeWriterHooks(
+      () => {},
+      "a01",
+      spec.session_id,
+      "previous-sid",
+      "a",
+      () => {
+        entered();
+        return pending;
+      },
+    ),
+    false,
+    async () => "omitted",
+    "fixture-prompt",
+  );
+  let launches = 0;
+  const stream = runCliHarness({
+    ...invocation.launch(["--resume", "previous-sid"]),
+    spec,
+    bin: "fake-claude",
+    parseEvent: () => null,
+    spawn: async function* () {
+      launches++;
+    },
+  });
+  const next = stream.next();
+  await waiting;
+  controller.abort();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const observed = await Promise.race([
+      next,
+      new Promise<"still waiting">(
+        (resolve) => (timer = setTimeout(resolve, 400, "still waiting")),
+      ),
+    ]);
+    expect(observed).toMatchObject({ done: false, value: { type: "completed", aborted: true } });
+    expect(launches).toBe(0);
+  } finally {
+    clearTimeout(timer);
+    release();
+    await next;
+    await stream.return(undefined);
+  }
+  expect(launches).toBe(0);
+});

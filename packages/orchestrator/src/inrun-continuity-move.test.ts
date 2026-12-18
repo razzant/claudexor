@@ -289,7 +289,13 @@ function writeLegacyNativeJournal(runDir: string) {
   );
   writeFileSync(
     file,
-    retained.map((e, i) => JSON.stringify({ ...e, seq: i + 1 })).join("\n") + "\n",
+    retained
+      .map((e, i) => {
+        const payload = { ...e.payload };
+        if (e.type === "harness.started") delete payload["session_id"];
+        return JSON.stringify({ ...e, payload, seq: i + 1 });
+      })
+      .join("\n") + "\n",
   );
 }
 
@@ -599,6 +605,111 @@ it("fix7 B2: an in-run unconfirmed B resume without init blocks a transfer after
   expect(existsSync(transcript("c"))).toBe(false);
 });
 
+it.each([false, true])(
+  "fix9 native holder still resumes; renewed consent requires B2 exit (confirmed=%s)",
+  async (confirmed) => {
+    const first = await tryAcceptedB(function* (ctx) {
+      yield init(ctx.emit);
+      for (const event of exitedLimit(ctx.emit))
+        yield event.type === "completed" && !confirmed
+          ? { ...event, payload: { ...event.payload, output_drain: "truncated" } }
+          : event;
+    }, !confirmed);
+    expect(spawnsOf(first)).toEqual([
+      ["a", null],
+      ["b", SID],
+      ["b", SID],
+    ]);
+    expect(first.resumable?.["session"]).toMatchObject({
+      nativeSessionId: SID,
+      holderProfileId: "b",
+    });
+    if (!confirmed) expectMoveStatus(first, "native_session_writer_unconfirmed");
+    let consent: boolean | undefined;
+    const next = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["b"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      input: { continuation: successor(first) },
+      script: function* (ctx) {
+        consent =
+          ctx.context?.mayConsentToAccountSwitch?.(ctx.spec) === true &&
+          ctx.context?.holderWritersGone?.(ctx.spec) !== false;
+        yield* finishedTurn(ctx);
+      },
+    });
+    expect(spawnsOf(next)).toEqual([["b", SID]]);
+    expect(next.result.lifecycle).toBe("succeeded");
+    expect(consent).toBe(confirmed);
+  },
+);
+
+it.each(["fresh in-run", "inherited in-run", "fresh predecessor"] as const)(
+  "fix9 expired lineage follows the native SID (%s)",
+  async (path) => {
+    const inherited = path === "inherited in-run";
+    const firstSid = inherited ? SID : "unrelated-old-sid";
+    const cfg = {
+      mode: "ask" as const,
+      harnessId: "claude",
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      profiles: ["a"],
+      maxRetries: 0,
+    };
+    const first = await run({
+      ...cfg,
+      script: function* (ctx) {
+        seedSession(storeRoot(), "a", firstSid);
+        yield init(ctx.emit, firstSid);
+        yield ctx.emit({ type: "message", text: "old work", final: true });
+        yield completed(ctx.emit);
+      },
+    });
+    const priorRun = successor(first, "succeeded");
+    const next = await run({
+      ...cfg,
+      ...(path === "fresh predecessor" ? {} : { profiles: ["a", "b"] }),
+      input: {
+        continuation: {
+          ...priorRun,
+          from: {
+            ...priorRun.from,
+            preference: inherited ? "auto" : "packet",
+            expiredAncestors: ["expired-run-fixture"],
+          },
+        },
+      },
+      script: function* (ctx) {
+        if (ctx.profile === "b") return yield* finishedTurn(ctx);
+        if (!ctx.resume) seedSession(storeRoot(), "a", SID);
+        yield init(ctx.emit);
+        yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+        if (path === "fresh predecessor") {
+          yield ctx.emit({ type: "message", text: "new work", final: true });
+          yield completed(ctx.emit);
+        } else yield* exitedLimit(ctx.emit);
+      },
+    });
+    if (path === "fresh predecessor") {
+      expect(spawnsOf(next)).toEqual([["a", null]]);
+      const last = await nextProfile(next, "a", "b");
+      expect(spawnsOf(last)).toEqual([["b", SID]]);
+    } else if (inherited) {
+      expect(spawnsOf(next)).toEqual([["a", SID]]);
+      expectMoveStatus(next, "native_session_writer_unconfirmed");
+    } else {
+      expect(spawnsOf(next)).toEqual([
+        ["a", null],
+        ["b", SID],
+      ]);
+      expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+    }
+  },
+);
+
 it("fix7 Neon A1: another attempt with a different SID doesn't erase the held writer's exit", async () => {
   const first = await run({
     mode: "ask",
@@ -628,76 +739,93 @@ it("fix7 Neon A1: another attempt with a different SID doesn't erase the held wr
   expect(spawnsOf(next)).toEqual([["b", SID]]);
 });
 
-it("fix7 B1: a Plan resume without init remains a writer for the next Ask in its thread", async () => {
-  const scenario = {
-    mode: "ask" as const,
-    harnessId: "claude",
-    profiles: ["a"],
-    storeRoot: storeRoot(),
-    continuity: continuity(),
-    maxRetries: 0,
-  };
-  const first = await run({
-    ...scenario,
-    script: function* (ctx) {
-      seedSession(storeRoot(), "a", SID);
-      yield* finishedTurn(ctx);
-    },
-  });
-  const firstTurn = { id: "first-turn", prompt: "previous turn", runId: first.result.runId };
-  const binding = {
-    repoRoot: first.root,
-    threadId: "claude-writer-fixture",
-    resumeSessions: { claude: { profileId: "a", sessionId: SID } },
-    threadAccountBindings: { claude: "a" },
-  };
-  const lane = { harness: "claude", profileId: "a" };
-  const plan = await run({
-    ...scenario,
-    capabilities: { plan: true },
-    input: {
-      ...binding,
-      mode: "plan",
-      threadContinuity: {
-        profileId: "a",
-        turnId: "plan-turn",
-        priorTurns: [firstTurn],
-        laneCheckpoints: [{ ...lane, turnId: firstTurn.id }],
+it.each(["current", "legacy truncated", "legacy clean"] as const)(
+  "fix9 a Plan resume without init is a separate writer for the next Ask (%s)",
+  async (record) => {
+    const scenario = {
+      mode: "ask" as const,
+      harnessId: "claude",
+      profiles: ["a"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      maxRetries: 0,
+    };
+    const first = await run({
+      ...scenario,
+      script: function* (ctx) {
+        seedSession(storeRoot(), "a", SID);
+        yield* finishedTurn(ctx);
       },
-    },
-    script: function* (ctx) {
-      yield ctx.emit({ type: "error", error: "fixture Plan transport failure before init" });
-      yield ctx.emit({ type: "completed", payload: { exit_code: 1, output_drain: "truncated" } });
-    },
-  });
-  expect(spawnsOf(plan), plan.result.summary).toEqual([["a", SID]]);
-  const last = await run({
-    ...scenario,
-    profiles: ["a", "b"],
-    input: {
-      ...binding,
-      threadContinuity: {
-        profileId: "a",
-        turnId: "ask-turn",
-        laneCheckpoints: [{ ...lane, turnId: firstTurn.id }],
-        priorTurns: [
-          firstTurn,
-          { id: "plan-turn", prompt: "try a plan", runId: plan.result.runId },
-        ],
+    });
+    const firstTurn = { id: "first-turn", prompt: "previous turn", runId: first.result.runId };
+    const binding = {
+      repoRoot: first.root,
+      threadId: "claude-writer-fixture",
+      resumeSessions: { claude: { profileId: "a", sessionId: SID } },
+      threadAccountBindings: { claude: "a" },
+    };
+    const lane = { harness: "claude", profileId: "a" };
+    const plan = await run({
+      ...scenario,
+      capabilities: { plan: true },
+      input: {
+        ...binding,
+        mode: "plan",
+        threadContinuity: {
+          profileId: "a",
+          turnId: "plan-turn",
+          priorTurns: [firstTurn],
+          laneCheckpoints: [{ ...lane, turnId: firstTurn.id }],
+        },
       },
-    },
-    script: function* (ctx) {
-      if (ctx.profile === "b") return yield* finishedTurn(ctx);
-      yield init(ctx.emit);
-      yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
-      yield* exitedLimit(ctx.emit);
-    },
-  });
-  expect(spawnsOf(last)).toEqual([["a", SID]]);
-  expectMoveStatus(last, "native_session_writer_unconfirmed");
-  expect(existsSync(transcript("a"))).toBe(true);
-  expect(existsSync(transcript("b"))).toBe(false);
-});
+      script: function* (ctx) {
+        yield ctx.emit({ type: "error", error: "fixture Plan transport failure before init" });
+        yield ctx.emit({
+          type: "completed",
+          payload: {
+            exit_code: 1,
+            ...(record === "legacy clean" ? {} : { output_drain: "truncated" }),
+          },
+        });
+      },
+    });
+    expect(spawnsOf(plan), plan.result.summary).toEqual([["a", SID]]);
+    if (record !== "current") writeLegacyNativeJournal(plan.result.runDir);
+    const last = await run({
+      ...scenario,
+      profiles: ["a", "b"],
+      input: {
+        ...binding,
+        threadContinuity: {
+          profileId: "a",
+          turnId: "ask-turn",
+          laneCheckpoints: [{ ...lane, turnId: firstTurn.id }],
+          priorTurns: [
+            firstTurn,
+            { id: "plan-turn", prompt: "try a plan", runId: plan.result.runId },
+          ],
+        },
+      },
+      script: function* (ctx) {
+        if (ctx.profile === "b") return yield* finishedTurn(ctx);
+        yield init(ctx.emit);
+        yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+        yield* exitedLimit(ctx.emit);
+      },
+    });
+    if (record === "legacy clean") {
+      expect(spawnsOf(last)).toEqual([
+        ["a", SID],
+        ["b", SID],
+      ]);
+    } else {
+      expect(spawnsOf(last)).toEqual([["a", SID]]);
+      expectMoveStatus(last, "native_session_writer_unconfirmed");
+      expect(existsSync(transcript("a"))).toBe(true);
+      expect(existsSync(transcript("b"))).toBe(false);
+    }
+  },
+);
 
 const SUBSTITUTED = "synthetic replacement of B's history\n";
 const APPENDED = "B legitimately added more work\n";

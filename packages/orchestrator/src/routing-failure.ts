@@ -11,6 +11,7 @@ import {
   type RunFailureCode,
 } from "@claudexor/schema";
 import { harnessFailureNextActions } from "./harnessFailure.js";
+import { CLAUDE_RESUME_JOURNAL_UNAVAILABLE } from "./claude-resume-opening.js";
 import { declaredFailure, writeFailure } from "./runTerminalResults.js";
 
 /**
@@ -172,4 +173,11 @@ export function familySelectionRefused(
   const model = routingModels[routed.adapter.id] ?? routed.settings?.defaultModel ?? null;
   const context = supportsModelContextSelectors(routed.adapter) && isModelContextSelector(model);
   return failure?.code === "model_selection_required" && (isModelFamilySelector(model) || context);
+}
+
+/** Replaying a native resume on a different lane cannot repair a local journal refusal. */
+export function dispatchFallbackStopped(
+  ...args: Parameters<typeof familySelectionRefused>
+): boolean {
+  return args[0]?.code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE || familySelectionRefused(...args);
 }

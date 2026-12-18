@@ -81,7 +81,7 @@ export interface CliRunLoopOptions {
   /** Stop and reap the harness immediately after a normalized fatal event. */
   stopAfterEvent?: (event: HarnessEvent) => boolean;
   /** Persist launch evidence before the final synchronous dispatch check. */
-  persistBeforeSpawn?: () => Promise<void>;
+  persistBeforeSpawn?: (signal?: AbortSignal) => Promise<void>;
   /**
    * The caller's synchronous last check at the action boundary: run after any
    * asynchronous preparation (native program) and the Stop check, with no
@@ -212,9 +212,21 @@ async function* runCliHarnessObserved(
     return;
   }
   if (opts.persistBeforeSpawn) {
-    await opts.persistBeforeSpawn();
+    let landed = false;
+    try {
+      await opts.persistBeforeSpawn(abortSignal);
+      landed = true;
+    } finally {
+      // The opening can have reached the file; no child was spawned on these paths.
+      if (!landed || abortSignal?.aborted) {
+        try {
+          opts.onTerminationConfirmed?.();
+        } catch {
+          /* Retain the opening if its closure also fails. */
+        }
+      }
+    }
     if (abortSignal?.aborted) {
-      opts.onTerminationConfirmed?.(); // The pre-spawn opening is the only record of this try.
       yield preSpawnAbortedCompleted(spec.session_id);
       return;
     }
