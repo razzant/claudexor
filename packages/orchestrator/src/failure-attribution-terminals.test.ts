@@ -132,6 +132,30 @@ describe("a failure names its author, never a diagnostic stand-in", () => {
       finish.mockRestore();
     }
   });
+
+  it("deep scan: a lone failed scout owns its voiced failure and vendor record", async () => {
+    const o = await run({
+      mode: "ask",
+      profiles: ["a"],
+      maxRetries: 0,
+      input: { deepScan: true, n: 1 },
+      script: function* ({ emit }) {
+        yield* broke(emit, "a01");
+      },
+    });
+    expect(o.spawns).toHaveLength(1);
+    expect(o.result.lifecycle).toBe("failed");
+    const failure = failureOf(o);
+    expect(failure).toMatchObject({
+      category: "harness_error",
+      code: null,
+      attemptId: "a01",
+      attemptIsAuthor: true,
+      harnessId: "fake",
+      vendorFailure: { code: "failed-a01", message: "cause for a01", source: "codex_rollout" },
+    });
+    expect(failure.safeMessage).toContain("a01/fake: stream broke");
+  });
 });
 
 describe("the convergence terminal names the last attempt only for its own failure", () => {

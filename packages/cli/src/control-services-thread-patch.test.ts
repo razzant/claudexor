@@ -253,4 +253,49 @@ describe("thread turn resource holder forwarding (#249)", () => {
       { owner: "turn", id: "tn-recorded" },
     ]);
   });
+
+  it("writes the exact prompt body off the request thread before the turn commits", async () => {
+    const prompt = "p".repeat(70_000);
+    const calls: string[] = [];
+    let finishStaging: () => void = () => {};
+    const staging = new Promise<void>((resolve) => {
+      finishStaging = resolve;
+    });
+    const turn = { id: "tn-staged" };
+    const threads = {
+      getThread: () => undefined,
+      stageTurnPrompt: async (id: string, body: string) => {
+        calls.push(`stage:${id}:${body === prompt}:${body.length}`);
+        await staging;
+      },
+      createTurn: (id: string, body: string) => {
+        calls.push(`create:${id}:${body === prompt}:${body.length}`);
+        return turn;
+      },
+    };
+    const services = controlServices(
+      undefined as never,
+      undefined as never,
+      undefined as never,
+      threads as never,
+      undefined as never,
+      undefined as never,
+      undefined as never,
+      (() => ({ resolve: () => [] })) as never,
+      undefined as never,
+      createAccountEvidence(),
+      () => [],
+    );
+
+    const pending = services.createThreadTurn("th-1", prompt, {});
+    // The body is staged with the exact thread id and bytes, and the commit
+    // waits for that write: nothing reaches createTurn while staging is open.
+    expect(calls).toEqual(["stage:th-1:true:70000"]);
+    // A premature createTurn deferred to a microtask must fail here too.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(calls.length).toBe(1);
+    finishStaging();
+    expect(await pending).toBe(turn);
+    expect(calls).toEqual(["stage:th-1:true:70000", "create:th-1:true:70000"]);
+  });
 });

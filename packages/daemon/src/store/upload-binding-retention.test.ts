@@ -543,12 +543,17 @@ describe("upload binding retention and legacy point replay", () => {
       custRes,
     );
 
-    // At ACK + 24h + 1ms: both historical commands retire AND pruneModelUploads sweeps Pair A's synthetic row + bindings!
-    clock = day5 + 86_400_000 + 1;
+    // These imported receipts have no resource row. A fresh sweep still has
+    // to honor the release in the persisted result, not the older finish time.
+    clock = day5 + 86_400_000 - 1;
+    expect(new SqlCommandPruner(f.store, f.blobs).pruneHistory(500, 0, clock)).toEqual([]);
+    expect(postBinding()?.targetId).toBe("cmd-post");
+    // At ACK + 24h both commands retire and the synthetic upload is reclaimable.
+    clock += 1;
     expect(pruner.pruneHistory(500, 0, clock).sort()).toEqual(["cmd-custody", "cmd-post"]);
     expect(postBinding()).toBeUndefined();
     // Ensure the upload sweep runs after command deletion (one more pass if upload ran before receipt slice).
-    pruner.pruneHistory(500, 0, clock);
+    expect(pruner.pruneHistory(500, 0, clock + 1)).toEqual([]);
     expect(bindings(f)).toBe(0);
     expect(readUploadRow(f.store, custCreate.uploadId)).toBeUndefined();
 

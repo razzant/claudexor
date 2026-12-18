@@ -58,7 +58,7 @@ struct ArtifactPreviewTests {
                 (413, Data(), false, "Too large", "folder/report.md"),
                 (200, Data(), true, "offline", "folder/report.md"),
                 (200, invalid, false, "not valid UTF-8", "folder/report.md"),
-                (200, invalid, false, "not valid UTF-8", produced ? "artifacts/report.txt" : "final/report.md"),
+                (200, invalid, false, "not valid UTF-8", produced ? "artifacts/report.txt" : "final/report.txt"),
             ] {
                 let target = "/v2/runs/r/\(produced ? "produced" : "artifacts")/\(path)"
                 PreviewFixtureProtocol.install(status: status, data: data, transport: transport)

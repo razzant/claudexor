@@ -1,11 +1,6 @@
-/** Agent and Ask share one per-attempt continuation owner. Once any try acts,
- * later tries never replay the work order: quota and account-only hop refusals
- * move the session or a packet; transport resumes under max_retries. Pins never
- * rotate. See ARCHITECTURE "In-run continuation" for carrier and evidence rules. */
-import { CONTINUITY_IDENTITY_MISMATCH_CODE, acceptedTryOutput } from "@claudexor/core";
+/** Shared continuation controller for Agent and Ask. */
+import { acceptedTryOutput } from "@claudexor/core";
 import {
-  HarnessRunSpec as HarnessRunSpecSchema,
-  type ContinuityIdentityCheck,
   type HarnessEvent,
   type HarnessRunSpec,
   type ResumableCause,
@@ -14,13 +9,11 @@ import {
   type SessionCapsule,
   type WorkState,
 } from "@claudexor/schema";
-import { errorCode, orderedAppender } from "@claudexor/util";
+import { errorCode, orderedAppender, type AppendPacing } from "@claudexor/util";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import {
   carriedRunAttempts,
   composeContinuedTry,
-  TryModels,
-  continuityReceipt,
   pinnedPreProgressLimitApplies,
   relocateCapsule,
   resumableBlock,
@@ -30,13 +23,24 @@ import {
   type LimitEvidenceState,
 } from "./inrun-continuity-carrier.js";
 import { TYPED_REFUSALS, inRunRotationArgs, refusedBeforeOwnWork } from "./rotation-predicate.js";
-import { emitTransientRetryPlan } from "./laneStreamEvents.js";
+import {
+  agyActionableLimit,
+  legacyTransientRetry,
+  nonRotatingTryLimit,
+  resolveTryLimit,
+  transportRetry,
+} from "./inrun-continuity-retry.js";
 import { rotatedSpecInLaneHome } from "./orchestrator-credentials.js";
-import { transientRetryDelayMs } from "./runSupport.js";
-import { readSessionCapsule, writeSessionCapsule } from "./session-capsule.js";
+import { readSessionCapsule, startedCapsule, writeSessionCapsule } from "./session-capsule.js";
+import { consentedResumeReceipt, emitContinuedReceipt } from "./inrun-continuity-receipt.js";
+import { NativeTry } from "./inrun-native-try.js";
 
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
-import { discloseContinuedTry } from "./inrun-continuity-thread.js";
+import {
+  discloseContinuedTry,
+  moveThreadCheckpoint,
+  settleThreadMove,
+} from "./inrun-continuity-thread.js";
 import {
   finishResumableCause,
   reasoningModeTerminal,
@@ -49,45 +53,44 @@ import {
   type PreProgressRefusalSubject,
 } from "./pre-progress-refusal.js";
 import { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
-import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
+import { endsPendingLimit } from "./quota-refusal-scope.js";
 import { stopUncertainPaidContinuation } from "./run-credit-dispatch.js";
+import { observedClaudeLaunch, vendorReset, type PendingMove } from "./moved-session.js";
+import { claudeSourceWritersGone } from "./claude-writer-proof.js";
 
 export class InRunContinuity {
   private capsule: SessionCapsule | null;
   private acted = false;
   private nativeRejected = false;
+  private holderOnly = false;
+  private holderLimit: LimitEvidenceState | null = null;
   private readonly triedProfiles = new Set<string>();
   private sameAccountTries = 0;
   private lastCause: ResumableCause | null = null;
   private limit: LimitEvidenceState | null = null;
-  /** A later typed non-quota failure of this try retired its quota signal. */
   private limitRetired = false;
   private terminalCode: string | null = null;
   private permissionDenied = false;
-  // Per-try state.
   private tryIndex = 0;
   private tryAbort: AbortController | null = null;
-  private tryStarted = false;
-  /** Some try of this attempt started with an accepted handshake (it carries work). */
   private startedAccepted = false;
-  private trySessionId: string | null = null;
-  private expectedSessionId: string | null = null;
-  private readonly tryModels = new TryModels();
-  private tryIdentity: ContinuityIdentityCheck = "not_applicable";
-  private tryFirstInputTokens: number | null = null;
+  private readonly nativeTry = new NativeTry();
   private continued: ContinuedTry | null = null;
   private pending: ContinuedTry | null = null;
-  /** History quality of the capsule's session: packet-born stays partial, a seeded
-   * native carrier keeps its predecessor's recorded quality. */
+  // A pre-progress replay still sends the same packet, even without a new receipt.
+  private tryUsesPacket = false;
+  /** Packet-born history stays partial even after a native move. */
   private sessionMemory: RunContinuityReceipt["memory"];
   private threadSwitch: { harness: string; profileId: string | null } | null = null;
   private readonly retainedOutput: RetainedAttemptOutput;
-  /** Carrier of the try that just settled (null = the first try or a fresh replay). */
   private settledCarrier: RunContinuityReceipt["carrier"] | null = null;
   private unstartedInputs: UncertainInput[] = [];
   private refusal: PreProgressRefusalSubject | null = null;
   private readonly poolEvidence: PoolAttemptEvidence;
   private workspaceBefore: string | null | undefined; // the last settled try's tree identity
+  private nextRotation: Record<string, unknown> | null = null;
+  moveUnaccepted = false;
+  moveStopped = false;
 
   constructor(private readonly deps: InRunContinuityDeps) {
     this.poolEvidence =
@@ -96,13 +99,12 @@ export class InRunContinuity {
     this.capsule = readSessionCapsule(deps.attemptDir);
     this.acted = deps.seed?.acted === true;
     this.pending = deps.seed?.continued ?? null;
-    const seeded = this.pending?.carrier;
     this.sessionMemory =
-      seeded === "native" || seeded === "native_moved" ? this.pending!.memory : "full";
+      this.pending?.carrier === "fresh" && !this.pending.freshAfterMove
+        ? "full"
+        : (this.pending?.memory ?? "full");
   }
 
-  /** The loop calls this before each try spawns; `abort` is THIS try's controller.
-   * Returns the try's #363 subject, bound now so a credential change mid-try voids it. */
   beginTry(
     runSpec: HarnessRunSpec,
     nativeTry: number,
@@ -116,38 +118,32 @@ export class InRunContinuity {
     this.lastCause = null;
     this.terminalCode = null;
     this.permissionDenied = false;
+    this.moveUnaccepted = false;
     this.tryIndex = nativeTry;
     this.tryAbort = abort;
-    this.tryStarted = false;
-    this.trySessionId = runSpec.session_id;
     this.continued = this.pending;
     this.pending = null;
+    if (nativeTry === 0 || this.continued)
+      this.tryUsesPacket =
+        this.continued?.carrier === "packet" || this.continued?.freshAfterMove === true;
+    this.nativeTry.begin(runSpec);
     if (this.continued) {
       if (this.continued.fromProfileId !== this.continued.toProfileId)
         this.threadSwitch ??= {
           harness: this.deps.adapter.id,
           profileId: this.continued.fromProfileId,
         };
-      discloseContinuedTry(this.deps, this.continued, this.threadSwitch);
+      if (!this.continued.pendingMove)
+        discloseContinuedTry(this.deps, this.continued, this.threadSwitch);
     }
-    this.expectedSessionId = runSpec.resume_session_id ?? null;
-    this.tryModels.begin(runSpec.model_hint ?? null);
-    this.tryIdentity = "not_applicable";
-    this.tryFirstInputTokens = null;
     return this.refusal;
   }
 
-  /**
-   * Observe one stream event. Returns the typed error that STOPS the try now
-   * (the resumed session is not the one requested — a mismatch caught before
-   * effects when no agent progress was seen yet; the child is aborted), else
-   * null.
-   */
+  /** Observe a frame; abort immediately on native identity mismatch. */
   observe(ev: HarnessEvent, runSpec: HarnessRunSpec, markers: AttemptOutputMarkers): string | null {
     this.poolEvidence.observe(ev);
     if (ev.permission_denial) this.permissionDenied = true;
     this.refusal?.observe(ev, markers);
-    this.tryModels.observe(ev);
     if (ev.rate_limit) {
       this.limit = {
         resetsAt: ev.rate_limit.resets_at ?? null,
@@ -157,89 +153,120 @@ export class InRunContinuity {
       };
       this.limitRetired = false;
     } else if (endsPendingLimit(ev)) {
-      // The vendor's own typed non-quota failure ends the try for its cause.
       this.limit = null;
       this.limitRetired = true;
     }
-    if (ev.type === "usage" && this.expectedSessionId && this.tryFirstInputTokens === null) {
-      const input = ev.usage?.input_token_usage?.total_tokens ?? ev.usage?.input_tokens ?? null;
-      if (input !== null) this.tryFirstInputTokens = input;
-    }
-    if (
-      ev.type === "error" &&
-      this.expectedSessionId &&
-      ev.payload?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE
-    ) {
-      // The adapter compared the recovered handle at its earliest handshake,
-      // before any action (codex thread/resume precedes turn/start).
-      this.tryIdentity = "mismatch_before_effects";
-      this.nativeRejected = true;
+    const move = this.continued?.pendingMove;
+    const before = this.nativeTry.progressedUnderMatch;
+    const { mismatch, rejected } = this.nativeTry.observe(ev, runSpec, this.deps, markers, move);
+    if (!before && this.nativeTry.progressedUnderMatch)
+      move?.custody.observeProgress?.(
+        moveThreadCheckpoint(this.deps, this.sessionMemory === "full"),
+      );
+    if (rejected) this.nativeRejected = true;
+    if (mismatch) {
       this.tryAbort?.abort();
-      return ev.error ?? "recovered native session differs from the requested session";
+      return mismatch;
     }
-    if (this.expectedSessionId && this.deps.adapter.continuity?.rejectsCarriedState?.(ev)) {
-      this.nativeRejected = true;
-    }
-    if (ev.type !== "started") return null;
-    this.tryStarted = true;
-    const nid = ev.payload?.["native_session_id"];
-    if (typeof nid !== "string" || nid.length === 0) {
-      this.startedAccepted = true;
-      return null;
-    }
-    // Only an adapter with the `continuity` capability promises that a resume
-    // keeps the session id; on any other harness a new id after a resume is the
-    // vendor's own answer and is recorded as the session, as before.
-    if (this.expectedSessionId && nid !== this.expectedSessionId && this.deps.adapter.continuity) {
-      this.tryIdentity = markers.sawAgentProgress
-        ? "mismatch_after_possible_effects"
-        : "mismatch_before_effects";
-      this.nativeRejected = true;
-      this.tryAbort?.abort();
-      void this.deps.adapter.cancel?.(runSpec.session_id)?.catch(() => {});
-      return `resumed native session ${nid} is not the requested ${this.expectedSessionId}; the try was stopped${markers.sawAgentProgress ? " (effects may have occurred)" : " before any effect"}`;
-    }
+    if (ev.type !== "started" || move) return null;
     this.startedAccepted = true;
-    if (this.expectedSessionId && nid === this.expectedSessionId)
-      this.tryIdentity = "matched_before_effects";
-    // Packet-born history lacks earlier thread turns, even on later native resumes.
-    if (this.continued?.carrier === "packet") this.sessionMemory = "partial";
+    const nid = ev.payload?.["native_session_id"];
+    if (typeof nid !== "string" || !nid) return null;
+    if (this.tryUsesPacket) this.sessionMemory = "partial";
     else if (this.capsule?.nativeSessionId !== nid) this.sessionMemory = "full";
-    // A new native session (or the resumed one) is the attempt's capsule now.
     this.nativeRejected = false;
-    this.capsule = {
-      harness: this.deps.adapter.id,
-      nativeSessionId: nid,
-      holderProfileId: ev.credential_profile_id ?? runSpec.credential_profile?.profile_id ?? null,
-      file: this.capsule?.nativeSessionId === nid ? this.capsule.file : null,
-      mtimeMs: this.capsule?.nativeSessionId === nid ? this.capsule.mtimeMs : null,
-      sidecars: this.capsule?.nativeSessionId === nid ? this.capsule.sidecars : [],
-      cwd: runSpec.cwd,
-      requestedModel: runSpec.model_hint ?? null,
-    };
+    const holder = ev.credential_profile_id ?? runSpec.credential_profile?.profile_id ?? null;
+    if (this.capsule?.holderProfileId !== holder || this.capsule?.nativeSessionId !== nid)
+      this.holderLimit = null;
+    this.capsule = startedCapsule(this.capsule, nid, holder, this.deps.adapter.id, runSpec);
     writeSessionCapsule(this.deps.attemptDir, this.capsule);
+    if (this.sessionMemory === "full" && !this.nativeTry.identity.startsWith("mismatch"))
+      this.deps.publishThreadSession?.(ev);
     return null;
   }
 
-  /** Both loops consult this only after the controller accepts the handshake. */
-  get mayPublishSession(): boolean {
-    return (
-      this.tryStarted && !this.tryIdentity.startsWith("mismatch") && this.sessionMemory === "full"
+  dispatchContext(spec: HarnessRunSpec, pacing: AppendPacing) {
+    return this.nativeTry.dispatchContext(
+      this.deps,
+      spec,
+      pacing,
+      this.continued?.pendingMove,
+      (sid) => {
+        this.capsule ??= startedCapsule(
+          null,
+          sid,
+          spec.credential_profile?.profile_id ?? null,
+          "claude",
+          spec,
+        );
+        this.holderOnly = true;
+      },
     );
   }
 
-  /** Record the try's account row from its own facts, before workspace capture can throw. */
+  observeCustody(ev: HarnessEvent): void {
+    if (this.nextRotation && observedClaudeLaunch(ev)) {
+      this.deps.emit("route.profile.rotated", this.nextRotation);
+      this.nextRotation = null;
+    }
+    this.nativeTry.observeCustody(ev, this.continued?.pendingMove);
+  }
+  hasPendingMove(): boolean {
+    return this.continued?.pendingMove !== undefined;
+  }
+
+  private async settleMove(facts?: TryFacts) {
+    const continued = this.continued;
+    const move = continued?.pendingMove;
+    if (!continued || !move || move.outcome) return move?.outcome;
+    await settleThreadMove(this.deps, continued, move, this.nativeTry, {
+      accepted: this.nativeTry.acceptsMove(facts),
+      limit: this.nativeTry.terminalQuota ? vendorReset(this.limit) : null,
+      thread: moveThreadCheckpoint(this.deps, this.sessionMemory === "full"),
+      full: this.sessionMemory === "full",
+      laneSwitch: this.threadSwitch,
+    });
+    this.moveUnaccepted = move.outcome !== "accepted";
+    if (move.outcome !== "reversed" && !move.targetUsable) move.stopReason = "custody_unresolved";
+    else if (this.nativeRejected) move.stopReason = "carried_state_rejected";
+    // B's refusal vetoes another dispatch; it does not reject A's restored holder.
+    this.nativeRejected = move.outcome !== "reversed" && move.stopReason !== undefined;
+    this.moveStopped ||= this.moveUnaccepted || move.stopReason !== undefined;
+    this.holderLimit = this.moveUnaccepted ? move.sourceLimit : null;
+    this.capsule = this.moveUnaccepted ? move.source : move.target;
+    if (this.moveUnaccepted) this.threadSwitch = null;
+    this.startedAccepted ||= move.outcome === "accepted";
+    return move.outcome;
+  }
+
+  /** Own moves even if the next beginTry never happens, or capture throws. */
+  async cleanupMove(spec: HarnessRunSpec): Promise<void> {
+    if (this.pending?.pendingMove) {
+      this.continued = this.pending;
+      this.pending = null;
+      this.tryIndex = this.nativeTry.sessionId === null ? 0 : this.tryIndex + 1;
+      this.nativeTry.begin(spec);
+    }
+    if (this.continued?.pendingMove) {
+      await this.settleMove();
+      this.emitReceipt(spec);
+    }
+  }
+
   settleTry(facts: Parameters<PoolAttemptEvidence["settle"]>[0]): void {
     this.poolEvidence.settle(facts);
   }
 
-  /** Decide what the attempt does after a settled try. */
   async afterTry(settled: TryFacts & { singleNativeTry?: true }): Promise<AfterTryVerdict> {
     this.poolEvidence.settle(settled);
-    const facts = this.limitRetired
-      ? { ...settled, sawTypedLimit: false, lastLimit: null }
-      : settled;
-    this.retainedOutput.add(facts.runSpec.session_id, facts.answer, this.tryIdentity);
+    const move = this.continued?.pendingMove;
+    const moveOutcome = await this.settleMove(settled);
+    const facts =
+      this.limitRetired || (move && !this.nativeTry.terminalQuota)
+        ? { ...settled, sawTypedLimit: false, lastLimit: null }
+        : settled;
+    if (move && !facts.sawTypedLimit) this.limit = null;
+    this.retainedOutput.add(facts.runSpec.session_id, facts.answer, this.nativeTry.identity);
     const accepted = acceptedTryOutput(facts.answer, facts.harnessErrored);
     this.acted ||=
       accepted.length > 0 ||
@@ -248,18 +275,23 @@ export class InRunContinuity {
       facts.workspaceDiffNonEmpty === true;
     await this.relocate(facts.runSpec);
     this.settledCarrier = this.continued?.carrier ?? null;
-    // Judged before the receipt clears `continued`: did the hop's target refuse first?
     const hopRefused = refusedBeforeOwnWork(facts, this.continued, this.workspaceBefore);
+    const previousWorkspace = this.workspaceBefore;
     this.workspaceBefore = facts.workspaceIdentity;
     this.emitReceipt(facts.runSpec);
-    // The carrier and input readers below read the run's journals raw: they land first.
     await orderedAppender.settledUnder(this.deps.runDir);
-    // A mismatched handshake delivered nothing, exactly like a try that never started.
-    if (this.tryStarted && !this.tryIdentity.startsWith("mismatch")) this.unstartedInputs = [];
+    if (
+      this.nativeTry.started &&
+      !this.nativeTry.identity.startsWith("mismatch") &&
+      (moveOutcome === undefined || moveOutcome === "accepted")
+    )
+      this.unstartedInputs = [];
     else if (this.tryIndex === 0) this.unstartedInputs = undeliveredInputs(this.deps);
     if (facts.budgetStopped) return this.breakWith("other");
-    if (!facts.harnessErrored || facts.aborted) return { kind: "break" };
-    // Stop ends selection; a try that never acted can still record its own #363 refusal.
+    if (facts.aborted) return { kind: "break" };
+    if (move && this.moveUnaccepted && !facts.harnessErrored && !facts.stopped)
+      return this.stopMove(move);
+    if (!facts.harnessErrored) return { kind: "break" };
     if (facts.stopped) {
       if (this.deps.rotationEnabled && !this.acted && !facts.telemetry.contextExhausted)
         noteRefusedBeforeProgress({
@@ -272,43 +304,53 @@ export class InRunContinuity {
     }
     if (stopUncertainPaidContinuation(facts)) return this.breakWith("other");
     if (facts.requestRefused || facts.telemetry.billingRefused) return this.breakWith("other");
-    const modeRefusal = reasoningModeTerminal(facts.runSpec, facts.telemetry.effortResolution);
+    const modeRefusal = reasoningModeTerminal(
+      facts.runSpec,
+      facts.telemetry.effortResolution,
+      move !== undefined,
+    );
     if (modeRefusal) {
       this.limit = null;
+      this.moveStopped ||= move !== undefined;
       return { kind: "terminal", error: modeRefusal };
     }
-    // A known permission refusal is not repaired by replaying the same rights
-    // or rotating accounts. Keep its answer and ordinary continuation evidence.
     if (this.permissionDenied) return this.breakWith("permission_denied");
     if (facts.telemetry.contextExhausted) return this.breakWith("context_exhausted");
     if (facts.telemetry.turnLimitReached) return this.breakWith("turn_limit"); // #299
+    if (move?.stopReason)
+      return this.stopMove(move, facts.sawTypedLimit ? "vendor_limit" : "other");
+    if (move && this.moveUnaccepted) {
+      if (
+        !facts.singleNativeTry &&
+        move.canHopAfterQuota(facts, previousWorkspace, this.nativeTry.quotaRefusalBeforeWork())
+      )
+        return this.afterLimit(facts, move);
+      return this.stopMove(move, facts.sawTypedLimit ? "vendor_limit" : "other");
+    }
     if (facts.singleNativeTry) {
-      if (facts.sawTypedLimit && (this.deps.pinned || this.agyActionableLimit(facts))) {
+      if (
+        facts.sawTypedLimit &&
+        (this.deps.pinned || agyActionableLimit(this.deps, this.limit, facts))
+      ) {
         const stopped = this.nonRotatingTerminal(facts, this.acted);
         if (stopped) return stopped;
       }
       return this.breakWith(facts.sawTypedLimit ? "vendor_limit" : "other");
     }
-    if (!this.acted) return this.legacy(facts);
-    // A typed refusal, or the account's own before any send (never a transport retry
-    // it refuses again), stops, unless the hop's target refused before any work of its own.
-    if (facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category) || t.accountScoped))
-      return hopRefused ? this.hopWithWork(facts, "other") : this.breakWith("other");
-    // A11: a bare backoff frame (a delay, no reset, no constraint) is transport —
-    // the same session is simply resumed — when a session exists to resume;
-    // without one the typed limit still hops (nothing to resume on this account).
+    // An unscoped backoff on a known session is a transport retry (A11).
     const backoffOnly =
       this.limit !== null &&
       !this.limit.resetsAt &&
       !this.limit.constraintId &&
       this.limit.retryDelayMs !== null;
-    if (facts.sawTypedLimit && (!backoffOnly || this.capsule === null)) {
+    if (!this.acted) return this.legacy(facts);
+    if (facts.newTransients.some((t) => TYPED_REFUSALS.has(t.category) || t.accountScoped))
+      return hopRefused ? this.hopWithWork(facts, "other") : this.breakWith("other");
+    if (facts.sawTypedLimit && (!backoffOnly || this.capsule === null))
       return this.afterLimit(facts);
-    }
     return this.afterTransport(facts);
   }
 
-  /** Receipts, capsule relocation and the terminal `resumable` block once the attempt ends. */
   async finish(input: {
     runSpec: HarnessRunSpec;
     errored: boolean;
@@ -317,8 +359,8 @@ export class InRunContinuity {
     cancelReason: string | null;
     workState: WorkState | null | undefined;
   }): Promise<RunResumable | null> {
-    // A continued try whose attempt ended on a loop exit that skipped
-    // `afterTry` (a processing refusal) still owes its receipt.
+    // Processing refusals can leave before afterTry.
+    await this.cleanupMove(input.runSpec);
     this.emitReceipt(input.runSpec);
     await this.relocate(input.runSpec);
     const cause = finishResumableCause({
@@ -329,9 +371,12 @@ export class InRunContinuity {
     return cause ? this.resumable(cause) : null;
   }
 
-  /** Snapshot for gates/review/arbitration failing later; a capture refusal skips those. */
   terminalFacts(resumable: RunResumable | null, captureRefused = false): ContinuityTerminalFacts {
-    const facts = { poolAttempts: this.poolEvidence.snapshot(), started: this.startedAccepted };
+    const facts: ContinuityTerminalFacts = {
+      poolAttempts: this.poolEvidence.snapshot(),
+      started: this.startedAccepted,
+      ...(this.moveStopped ? { moveStopped: true } : {}),
+    };
     if (resumable) return { ...facts, resumable };
     return (this.acted || this.capsule) && !captureRefused
       ? { ...facts, resumableOnFailure: this.resumable("other") }
@@ -344,11 +389,19 @@ export class InRunContinuity {
       cause,
       capsule: this.capsule,
       nativeRejected: this.nativeRejected,
+      holderOnly: this.holderOnly,
       acted: this.acted,
-      limit: this.limit,
+      limit: this.moveUnaccepted ? null : this.limit,
+      holderLimit: this.holderLimit,
       terminalCode: this.terminalCode,
       workspace: this.deps.workspace,
     });
+  }
+
+  private stopMove(move: PendingMove, cause: ResumableCause = "other"): AfterTryVerdict {
+    this.moveStopped = true;
+    this.lastCause = cause;
+    return { kind: "terminal", error: move.stoppedError() };
   }
 
   private poolTerminal(error: Error): AfterTryVerdict {
@@ -368,29 +421,10 @@ export class InRunContinuity {
     return { kind: "break" };
   }
 
-  private resolvedLimit(facts: TryFacts): LimitEvidenceState | null {
-    return (
-      this.limit ??
-      (facts.sawTypedLimit && facts.lastLimit ? { ...facts.lastLimit, constraintId: null } : null)
-    );
-  }
-
-  /** A strict pin, or AGY under `limit_action: fail | ask`, stops on its typed
-   * limit; other harnesses under `fail | ask` keep the plain break. Null: rotate. */
+  /** Null permits rotation; pinned and AGY terminals keep their typed cause. */
   private nonRotatingTerminal(facts: TryFacts, afterProgress: boolean): AfterTryVerdict | null {
-    const limit = this.resolvedLimit(facts);
-    if (limit && !this.limit) this.limit = limit;
-    const stopped = nonRotatingTypedLimitError({
-      harness: this.deps.adapter.id,
-      profile: facts.runSpec.credential_profile ?? null,
-      defaultRouteWasVendorNative: this.deps.defaultRouteWasVendorNative,
-      policy: this.deps.policy,
-      pinned: this.deps.pinned,
-      policyTerminal: this.deps.adapter.id === "agy",
-      model: facts.runSpec.model_hint,
-      limit,
-      afterProgress,
-    });
+    this.limit ??= resolveTryLimit(this.limit, facts);
+    const stopped = nonRotatingTryLimit(this.deps, facts, this.limit, afterProgress);
     if (!stopped) return null;
     this.lastCause = stopped.cause;
     if (!stopped.error) return { kind: "break" };
@@ -398,86 +432,54 @@ export class InRunContinuity {
     return { kind: "terminal", error: stopped.error };
   }
 
-  private agyActionableLimit(facts: TryFacts): boolean {
-    const limit = this.resolvedLimit(facts);
-    return (
-      this.deps.adapter.id === "agy" && Boolean(limit?.resetsAt || limit?.reopening === "unknown")
-    );
-  }
-
-  /** Today's rules for an attempt that did not act: typed-limit / structural
-   * rotation onto a fresh session, then the same-profile transient gate. */
   private async legacy(facts: TryFacts): Promise<AfterTryVerdict> {
     if (pinnedPreProgressLimitApplies(this.deps, facts)) {
       const stopped = this.nonRotatingTerminal(facts, false);
       if (stopped) return stopped;
     }
     const rotated = await this.rotate(facts, false);
-    if (rotated && "poolExhausted" in rotated) {
-      return this.poolTerminal(rotated.poolExhausted);
-    }
+    if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
     if (rotated) {
-      this.hopped(rotated);
       return { kind: "continue", spec: this.inLaneHome(facts.runSpec, rotated), delayMs: 0 };
     }
-    // AGY only: a refusal with a vendor window (or none ever) is not cured by a
-    // same-account replay, so `fail`/`ask` end it here, typed.
-    if (facts.sawTypedLimit && this.agyActionableLimit(facts))
+    // AGY fail/ask stops on a vendor window, including unknown reopening.
+    if (facts.sawTypedLimit && agyActionableLimit(this.deps, this.limit, facts))
       return this.nonRotatingTerminal(facts, false) ?? this.breakWith("vendor_limit");
     this.lastCause = facts.sawTypedLimit ? "vendor_limit" : "transport";
-    if (
-      !facts.sawRetryable ||
-      !facts.rawDeliverableEmpty ||
-      this.limit?.reopening === "unknown" ||
-      facts.nativeTry >= this.deps.retryPolicy.maxRetries
-    )
-      return { kind: "break" };
-    const delayMs = emitTransientRetryPlan(
-      (t, p) => this.deps.emit(t, p),
-      this.deps.adapter.id,
-      this.deps.attemptId,
-      facts.telemetry,
-      facts.nativeTry,
-      this.deps.retryPolicy,
-    );
-    const spec = HarnessRunSpecSchema.parse({
-      ...facts.runSpec,
-      session_id: this.deps.newSessionId(),
-      resume_session_id: facts.runSpec.resume_session_id ?? null,
-      extra: { ...facts.runSpec.extra },
-    });
-    return { kind: "continue", spec, delayMs };
+    return legacyTransientRetry(this.deps, facts, this.limit);
   }
 
-  /** A typed vendor limit ended a try that acted: hop with the session (2A) or a packet (1B). */
-  private async afterLimit(facts: TryFacts): Promise<AfterTryVerdict> {
+  private async afterLimit(facts: TryFacts, reversedMove?: PendingMove): Promise<AfterTryVerdict> {
     const stopped = this.nonRotatingTerminal(facts, true);
-    if (stopped) return stopped;
+    if (stopped) return reversedMove ? this.stopMove(reversedMove, "vendor_limit") : stopped;
     const rotated = await this.rotate(facts, true);
     if (rotated && "poolExhausted" in rotated) {
+      this.moveStopped ||= reversedMove !== undefined;
       return this.poolTerminal(rotated.poolExhausted);
     }
-    if (!rotated) return this.breakWith("vendor_limit");
-    this.hopped(rotated);
+    if (!rotated)
+      return reversedMove
+        ? this.stopMove(reversedMove, "vendor_limit")
+        : this.breakWith("vendor_limit");
     this.lastCause = "vendor_limit";
-    return this.prepareContinuedTry(
+    const verdict = await this.prepareContinuedTry(
       facts,
       this.inLaneHome(facts.runSpec, rotated),
       "vendor_limit",
       0,
+      reversedMove,
     );
+    if (reversedMove) {
+      this.moveStopped = verdict.kind !== "continue";
+      this.nativeRejected ||= this.moveStopped && !this.holderOnly;
+    }
+    return verdict;
   }
 
-  /** An untyped error ended a try after progress: the same account resumes its
-   * session (bounded), or re-briefs once a typed fact rejected it. With no
-   * session recorded at all (the harness never reported one) the same account
-   * continues on a new session re-briefed by the evidence index (owner 1B),
-   * under the same bound. */
+  /** Same-account retry via native state or a packet, under the same bound. */
   private async afterTransport(facts: TryFacts): Promise<AfterTryVerdict> {
     this.lastCause = "transport";
-    // A packet try that died before doing anything replayed no effect: the
-    // structural branch hops it to the next account with the same packet
-    // (today's pre-progress failover, now on the packet carrier).
+    // An unused packet may hop without repeating an effect.
     const packetDiedUnused =
       this.capsule === null &&
       this.settledCarrier === "packet" &&
@@ -488,26 +490,15 @@ export class InRunContinuity {
     if (this.sameAccountTries >= this.deps.retryPolicy.maxRetries) return { kind: "break" };
     const retryIndex = this.sameAccountTries;
     this.sameAccountTries += 1;
-    const spec = HarnessRunSpecSchema.parse({
-      ...facts.runSpec,
-      session_id: this.deps.newSessionId(),
-      extra: { ...facts.runSpec.extra },
-    });
-    const delayMs = transientRetryDelayMs(
-      facts.newTransients.at(-1)?.retryDelayMs ?? this.limit?.retryDelayMs ?? null,
-      this.deps.retryPolicy,
-      retryIndex,
-    );
+    const { spec, delayMs } = transportRetry(this.deps, facts, this.limit, retryIndex);
     return this.prepareContinuedTry(facts, spec, "transport", delayMs);
   }
 
-  /** Carry acted work on to the next eligible account after a try that did none of its own,
-   * ended by its own terminal failure: a transient it recovered from earlier is no retry. */
+  /** Only the last failure can trigger this hop, never an earlier recovered transient. */
   private async hopWithWork(facts: TryFacts, cause: ResumableCause): Promise<AfterTryVerdict> {
     const rotated = await this.rotate({ ...facts, sawRetryable: false }, true);
     if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
     if (!rotated) return this.breakWith(cause);
-    this.hopped(rotated);
     this.lastCause = cause;
     return this.prepareContinuedTry(facts, this.inLaneHome(facts.runSpec, rotated), cause, 0);
   }
@@ -520,36 +511,43 @@ export class InRunContinuity {
       limit: this.limit,
       poolEvidence: this.poolEvidence,
       forceEligible,
+      onClaudeRotation: forceEligible
+        ? (payload) => {
+            this.nextRotation = payload;
+          }
+        : undefined,
     });
   }
 
-  private hopped(rotated: HarnessRunSpec): void {
+  private inLaneHome(previous: HarnessRunSpec, rotated: HarnessRunSpec): HarnessRunSpec {
     if (rotated.credential_profile) this.triedProfiles.add(rotated.credential_profile.profile_id);
     this.sameAccountTries = 0;
+    const { laneEnvFor, requestedProfileId } = this.deps;
+    return rotatedSpecInLaneHome(previous, rotated, laneEnvFor, requestedProfileId);
   }
 
-  private inLaneHome(previous: HarnessRunSpec, rotated: HarnessRunSpec): HarnessRunSpec {
-    return rotatedSpecInLaneHome(
-      previous,
-      rotated,
-      this.deps.laneEnvFor,
-      this.deps.requestedProfileId,
-    );
-  }
-
-  /** Plan and prepare the carrier for the next try, then compose its spec. */
   private async prepareContinuedTry(
     facts: TryFacts,
     base: HarnessRunSpec,
     cause: ResumableCause,
     delayMs: number,
+    reversedMove?: PendingMove,
   ): Promise<AfterTryVerdict> {
+    const sourceLimit =
+      cause === "vendor_limit" &&
+      this.deps.adapter.id === "claude" &&
+      this.capsule?.holderProfileId === (facts.runSpec.credential_profile?.profile_id ?? null)
+        ? (vendorReset(resolveTryLimit(this.limit, facts)) ?? this.holderLimit)
+        : this.holderLimit;
     const composed = await composeContinuedTry(
       {
         deps: this.deps,
         capsule: this.capsule,
         acted: this.acted,
         nativeRejected: this.nativeRejected,
+        sourceLimit,
+        sourceWritersGone: (capsule) => claudeSourceWritersGone(this.deps, capsule),
+        expectedMoveSource: reversedMove?.sourceProof,
         tryIndex: this.tryIndex,
         uncertainInput: uncertainInputFor(
           this.deps.runDir,
@@ -564,8 +562,17 @@ export class InRunContinuity {
       cause,
       delayMs,
     );
+    if (composed.stopBeforeMove) {
+      this.moveStopped = true;
+      // No transfer was acquired. The existing writer rules for the holder
+      // still apply to same-account Continue; a transfer must prove exits anew.
+      this.holderOnly = composed.stopBeforeMove === "writer_unconfirmed";
+      this.nativeRejected ||= !this.holderOnly;
+      this.holderLimit = sourceLimit;
+      this.lastCause = cause;
+    }
     this.pending = composed.continued;
-    if (composed.capsule) this.capsule = composed.capsule;
+    if (composed.capsule && !this.pending?.pendingMove) this.capsule = composed.capsule;
     return composed.verdict;
   }
 
@@ -574,26 +581,15 @@ export class InRunContinuity {
   }
 
   private emitReceipt(runSpec: HarnessRunSpec): void {
-    const continued = this.continued;
+    const continued =
+      this.continued ?? consentedResumeReceipt(this.nativeTry, this.sessionMemory, runSpec);
     if (!continued) return;
     this.continued = null;
-    this.deps.emit("run.continuity", {
-      harness_id: this.deps.adapter.id,
-      attempt_id: this.deps.attemptId,
-      // The settled try's own process session joins this receipt to its start.
-      session_id: this.trySessionId ?? runSpec.session_id,
-      receipt: continuityReceipt({
-        deps: this.deps,
-        continued,
-        tryIndex: this.tryIndex,
-        requestedModel: this.tryModels.compared,
-        observedModel: this.tryModels.observed,
-        observedCatalogId: this.tryModels.observedCatalogId,
-        composed: this.tryModels.composed,
-        nativeRejected: this.nativeRejected,
-        identity: this.tryIdentity,
-        reingestedTokens: this.tryFirstInputTokens,
-      }),
+    emitContinuedReceipt(this.deps, continued, this.nativeTry, {
+      tryIndex: this.tryIndex,
+      sessionId: this.nativeTry.sessionId ?? runSpec.session_id,
+      nativeRejected: this.nativeRejected || this.nativeTry.carriedStateRejected,
     });
+    this.nativeTry.consentPassed = false;
   }
 }

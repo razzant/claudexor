@@ -906,6 +906,21 @@ describe("controlApiFetch create idempotency", () => {
   });
 });
 
+it("fix10 the CLI advertises failure-code version 2 for run and history reads", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("{}"));
+  vi.stubGlobal("fetch", fetch);
+  try {
+    const addr = { baseUrl: "http://fixture.invalid", token: "fixture-token" };
+    await controlApiFetch(addr, "/runs/fixture-run");
+    await controlApiFetch(addr, "/threads/fixture-thread/history");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetch.mock.calls)
+      expect(new Headers(init?.headers).get("x-claudexor-failure-codes")).toBe("2");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 /** Canonical ControlHandshakeResponse body for a serving engine identity. */
 function handshakeBody(version: string, sha = "unknown"): string {
   return JSON.stringify({

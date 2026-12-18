@@ -1,7 +1,13 @@
-import { observeCredentialExecution, type spawnProcess } from "@claudexor/core";
+import {
+  WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE,
+  observeCredentialExecution,
+  type ProcEvent,
+  type spawnProcess,
+} from "@claudexor/core";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
 import { CodexAppServerController, runCodexAppServer } from "./app-server-run.js";
+import { CodexRunCleanup } from "./app-server-threads.js";
 
 const THREAD = "thread-browser-start";
 type Frame = Record<string, unknown>;
@@ -24,6 +30,8 @@ function fakeAppServer(opts: {
   threadModel?: string;
   threadStatus?: string;
   dieWithCode?: () => number | null;
+  /** What the real producer reports once the run stopped its process. */
+  teardown?: (options: Parameters<typeof spawnProcess>[2]) => Generator<ProcEvent> | null;
 }) {
   const writes: Request[] = [];
   const replies: string[] = [];
@@ -99,6 +107,7 @@ function fakeAppServer(opts: {
         });
       }
     }
+    yield* opts.teardown?.(options) ?? [];
   };
   return { spawn, writes, push };
 }
@@ -263,6 +272,199 @@ describe("Codex selected Browser startup (claudexor#215)", () => {
       expect(methods(server.writes)).not.toContain("turn/start");
     },
   );
+
+  const refused = (iterable: AsyncIterable<HarnessEvent>) => {
+    const events: HarnessEvent[] = [];
+    const outcome = (async () => {
+      try {
+        for await (const event of iterable) events.push(event);
+        return { events, error: null };
+      } catch (error) {
+        return { events, error };
+      }
+    })();
+    return { outcome, events };
+  };
+  type Evidence = {
+    survivors: number[];
+    unresolved: { pgid: number; reason: string }[];
+  };
+  // What `spawnProcess` yields on win32 once the tree was reaped.
+  const windowsTeardown = (evidence: Evidence) => (): Generator<ProcEvent> =>
+    (function* () {
+      yield { type: "exit", code: 0, signal: null };
+      yield { type: "termination_unconfirmed", rootPid: 42, ...evidence };
+    })();
+  const PROOF_LIMIT = { pgid: 42, reason: WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE };
+  const windowsLimit: Evidence = { survivors: [], unresolved: [PROOF_LIMIT] };
+  const disclosure = (events: HarnessEvent[]) =>
+    events.filter((event) => event.type === "status" && event.payload?.["termination_unconfirmed"]);
+  const gates = [
+    { gate: "assertNativeSendQuota", subscription: true },
+    { gate: "beforeAccountCreditSend", subscription: false },
+  ] as const;
+  const refusedRun = (
+    gate: (typeof gates)[number]["gate"],
+    subscription: boolean,
+    teardown: NonNullable<Parameters<typeof fakeAppServer>[0]["teardown"]>,
+    refuse: () => void,
+  ) => {
+    const server = fakeAppServer({
+      afterThreadReply: [status("browser", "starting")],
+      teardown,
+    });
+    const { outcome, events } = refused(
+      runCodexAppServer({
+        bin: "codex",
+        args: [],
+        spec: browserSpec({ extra: { [gate]: refuse } }),
+        managedSubscription: subscription,
+        env: {},
+        spawn: server.spawn,
+      }),
+    );
+    return { server, outcome, events };
+  };
+
+  describe("Codex admission refusal versus a Windows death-proof limit", () => {
+    it.each(gates)(
+      "returns the $gate refusal itself when teardown adds only the Windows limit",
+      async ({ gate, subscription }) => {
+        const refusal = new Error("fixture admission refused before send");
+        const { server, outcome, events } = refusedRun(
+          gate,
+          subscription,
+          windowsTeardown(windowsLimit),
+          () => {
+            throw refusal;
+          },
+        );
+        await until(() => methods(server.writes).includes("thread/start"));
+        server.push(status("browser", "ready"));
+        const { error } = await outcome;
+        expect(error).toBe(refusal);
+        expect(methods(server.writes)).not.toContain("turn/start");
+        // No turn was sent, so the refusal is the outcome; the limit stays on record.
+        expect(disclosure(events)).toEqual([
+          expect.objectContaining({ payload: { termination_unconfirmed: windowsLimit } }),
+        ]);
+        expect(events.some((event) => event.type === "error" || event.type === "completed")).toBe(
+          false,
+        );
+      },
+    );
+
+    it.each([
+      { name: "surviving process", evidence: { survivors: [43], unresolved: [] } },
+      {
+        name: "other unconfirmed reason",
+        evidence: { survivors: [], unresolved: [{ pgid: 42, reason: "identity_unavailable" }] },
+      },
+    ] satisfies Array<{ name: string; evidence: Evidence }>)(
+      "keeps a lost process over the refusal when teardown leaves $name",
+      async ({ evidence }) => {
+        const { server, outcome, events } = refusedRun(
+          "beforeAccountCreditSend",
+          false,
+          windowsTeardown(evidence),
+          () => {
+            throw new Error("fixture admission refused before send");
+          },
+        );
+        await until(() => methods(server.writes).includes("thread/start"));
+        server.push(status("browser", "ready"));
+        expect((await outcome).error).toBeNull();
+        expect(methods(server.writes)).not.toContain("turn/start");
+        const failed = events.filter((event) => event.type === "error");
+        expect(failed).toHaveLength(1);
+        expect(failed[0]?.payload).toEqual({
+          code: "codex_control_loss",
+          termination_unconfirmed: evidence,
+        });
+        expect(events.at(-1)?.type).toBe("completed");
+        expect(events.at(-1)?.payload).toMatchObject({
+          code: "codex_control_loss",
+          termination_unconfirmed: evidence,
+        });
+      },
+    );
+
+    it("keeps a failed read ahead of the refusal when the limit only surfaced while unwinding it", async () => {
+      const { server, outcome, events } = refusedRun(
+        "assertNativeSendQuota",
+        true,
+        (options) =>
+          (function* (): Generator<ProcEvent> {
+            try {
+              yield { type: "stdout", line: "not-json" };
+            } finally {
+              options?.onTerminationUnconfirmed?.({ rootPid: 42, ...windowsLimit });
+            }
+          })(),
+        () => {
+          throw new Error("fixture admission refused before send");
+        },
+      );
+      await until(() => methods(server.writes).includes("thread/start"));
+      server.push(status("browser", "ready"));
+      expect((await outcome).error).toBeNull();
+      expect(methods(server.writes)).not.toContain("turn/start");
+      const failed = events.filter((event) => event.type === "error");
+      expect(failed).toHaveLength(1);
+      expect(failed[0]?.error).toContain("Invalid Codex app-server frame");
+      expect(failed[0]?.payload).toEqual({
+        code: "codex_app_server_failure",
+        termination_unconfirmed: windowsLimit,
+      });
+    });
+
+    it("does not turn a refusal that met Stop into the refusal's own outcome", async () => {
+      const controller = new CodexAppServerController();
+      const server = fakeAppServer({
+        afterThreadReply: [status("browser", "starting")],
+        teardown: windowsTeardown(windowsLimit),
+      });
+      const assertNativeSendQuota = vi.fn(() => {
+        void controller.cancel();
+        throw new Error("fixture admission refused before send");
+      });
+      const { outcome, events } = refused(
+        runCodexAppServer({
+          bin: "codex",
+          args: [],
+          spec: browserSpec({ extra: { assertNativeSendQuota } }),
+          managedSubscription: true,
+          env: {},
+          spawn: server.spawn,
+          controller,
+        }),
+      );
+      await until(() => methods(server.writes).includes("thread/start"));
+      server.push(status("browser", "ready"));
+      expect((await outcome).error).toBeNull();
+      expect(assertNativeSendQuota).toHaveBeenCalledTimes(1);
+      expect(methods(server.writes)).not.toContain("turn/start");
+      expect(events.at(-1)?.aborted).toBe(true);
+      expect(events.at(-1)?.payload).toMatchObject({
+        code: "codex_control_loss",
+        termination_unconfirmed: windowsLimit,
+      });
+      expect(disclosure(events)).toEqual([]);
+    });
+
+    it("reads a catalog-only Windows limit as nothing beyond the limit", () => {
+      const cleanup = new CodexRunCleanup();
+      expect(cleanup.proofLimited).toBe(false);
+      cleanup.recordCatalog({ rootPid: 42, ...windowsLimit });
+      expect(cleanup.unconfirmed).toBe(true);
+      expect(cleanup.controlLost).toBe(false);
+      expect(cleanup.proofLimited).toBe(true);
+      cleanup.recordServer({ rootPid: 42, ...windowsLimit });
+      expect(cleanup.proofLimited).toBe(true);
+      cleanup.recordServer({ rootPid: 42, survivors: [43], unresolved: [] });
+      expect(cleanup.proofLimited).toBe(false);
+    });
+  });
 
   it("holds turn/start until Browser is ready, then records it in the started run", async () => {
     const server = fakeAppServer({ afterThreadReply: [status("browser", "starting")] });

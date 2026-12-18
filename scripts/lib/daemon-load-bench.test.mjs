@@ -1,3 +1,6 @@
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import ts from "typescript-api";
 import {
@@ -6,6 +9,7 @@ import {
   instrumentSyncFunction,
   loopTail,
   runSummary,
+  sameModulePath,
   trialOrder,
 } from "./daemon-load-bench.mjs";
 import {
@@ -86,6 +90,27 @@ describe("daemon load comparison", () => {
     observer.record("store.commit", 100, 12_000);
     observer.reset(); // preparation before the measured workload is excluded
     expect(observer.roll({}).syncSections).toEqual([]);
+  });
+
+  it("identifies the instrumented module physically, across symlinked spellings", () => {
+    const root = mkdtempSync(join(realpathSync.native(tmpdir()), "bench-module-"));
+    try {
+      const real = mkdtempSync(join(root, "real-"));
+      const linked = join(root, "alias");
+      symlinkSync(real, linked, process.platform === "win32" ? "junction" : "dir");
+      // Synthetic one-line modules: identity is the question, not their content.
+      writeFileSync(join(real, "run-projection.ts"), "export const detail = 1;\n");
+      writeFileSync(join(real, "daemon-server.ts"), "export const detail = 2;\n");
+      // esbuild reports the physical path; the tree may be spelled via the link.
+      expect(
+        sameModulePath(join(linked, "run-projection.ts"), join(real, "run-projection.ts")),
+      ).toBe(true);
+      expect(
+        sameModulePath(join(linked, "daemon-server.ts"), join(real, "run-projection.ts")),
+      ).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("instruments the function body while preserving returns, throws and lexical arguments", () => {

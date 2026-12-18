@@ -23,6 +23,13 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import expectedTools from "../packages/mcp-server/test-support/public-tools.json" with { type: "json" };
+import {
+  hasAskAnswer,
+  hasPassedTests,
+  launchHandle,
+  matchesTestArgv,
+  terminal,
+} from "./lib/cursor-launch-handle.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(root, "packages", "cli", "dist", "cli.js");
@@ -146,38 +153,6 @@ async function connect(srv, phase) {
     { serverInfo: init?.result?.serverInfo },
   );
   srv.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-}
-
-function launchHandle(frame) {
-  if (frame?.error || frame?.result?.isError) return null;
-  const text = frame?.result?.content?.[0]?.text;
-  const data = frame?.result?.structuredContent;
-  if (!data?.summary?.trim() || !text?.startsWith(data.summary + "\n\n") || !data.jobId)
-    return null;
-  const trailer = text.slice(data.summary.length + 2).split("\n");
-  if (data.runId) {
-    if (!trailer.includes(`runId: ${data.runId}`)) return null;
-  } else if (data.status !== "queued") return null;
-  if (data.jobId !== data.runId && !trailer.includes(`jobId: ${data.jobId}`)) return null;
-  return data;
-}
-
-/** Observe the accepted job, following its run once bound. Never relaunch. */
-async function terminal(srv, launch, name, timeout) {
-  if (!launch) return null;
-  const deadline = Date.now() + timeout;
-  let runId = launch.runId ?? launch.jobId;
-  for (let id = 100; Date.now() < deadline; id++) {
-    srv.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { runId } } });
-    const frame = await srv.waitFor((m) => m.id === id, Math.min(30_000, deadline - Date.now()));
-    const data = frame?.result?.structuredContent;
-    if (frame?.error || frame?.result?.isError || !data?.runId || !data.status) return null;
-    if (runId !== launch.jobId && data.runId !== runId) return null;
-    runId = data.runId;
-    if (data.status !== "running" && data.status !== "queued") return frame.result;
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  return null;
 }
 
 // ---------- Phase A: install lifecycle (scratch HOME) ----------
@@ -332,10 +307,21 @@ async function phaseC() {
     );
     const ask = await srv.waitFor((m) => m.id === 3, 120_000);
     const launch = launchHandle(ask);
-    check("C", "ask returns text and the matching launch handle", Boolean(launch), {
-      runId: launch?.runId,
-      jobId: launch?.jobId,
-    });
+    const result = await terminal(srv, launch, "claudexor_run_result", 120_000);
+    const data = result?.structuredContent;
+    check(
+      "C",
+      "registered ask succeeds and delivers the fixture answer",
+      hasAskAnswer(result, "Implemented by the fake harness."),
+      {
+        jobId: launch?.jobId,
+        launchStatus: launch?.status,
+        runId: data?.runId,
+        status: data?.status,
+        answer: data?.runFacts?.deliverable?.kind,
+        failure: data?.failure?.category,
+      },
+    );
   } finally {
     await srv.close();
   }
@@ -346,6 +332,8 @@ async function phaseD() {
   const configDir = join(scratch, "config-d");
   const env = { ...scratchEnv, CLAUDEXOR_CONFIG_DIR: configDir };
   const srv = jsonRpc(process.execPath, [cli, "mcp", "serve"], env, fixtureRepo);
+  // Canonical typed argv: one operator-supplied gate, no project config or shell parsing.
+  const tests = [{ program: "node", args: ["-e", "process.exit(0)"] }];
   try {
     await connect(srv, "D");
     srv.send({
@@ -358,9 +346,7 @@ async function phaseD() {
           prompt: "fix add() so it adds",
           repoPath: fixtureRepo,
           harness: "fake-implement",
-          // Canonical typed argv (schema TestCommandInvocation): explicit
-          // program + args, no implicit shell parsing.
-          tests: [{ program: "node", args: ["-e", "process.exit(0)"] }],
+          tests,
         },
       },
     });
@@ -371,20 +357,24 @@ async function phaseD() {
       jobId: launch?.jobId,
     });
     const result = await terminal(srv, launch, "claudexor_run_status", 180_000);
-    const { status, runId } = result?.structuredContent ?? {};
+    const { status, runId, runFacts } = result?.structuredContent ?? {};
     check(
       "D",
-      "run_status polls to succeeded terminal",
-      status === "succeeded" && runId !== launch?.jobId,
-      { status, runId },
+      "run_status confirms success and execution of supplied tests",
+      runId !== launch?.jobId && hasPassedTests(result, tests.length),
+      { status, runId, gates: runFacts?.gates },
     );
     // Artifact correlation BY ID (the old mtime hack is retired): inspect works.
     const inspect = runCli(["inspect", runId ?? "missing", "--json"], env, fixtureRepo);
+    const inspectedRun = inspect.code === 0 && Boolean(runId) && inspect.json?.runId === runId;
+    check("D", "inspect resolves the MCP-started run", inspectedRun, {});
+    // RunFacts proves gate execution by ID; inspect reads the same run's frozen argv.
+    const commands = inspect.json?.contract?.tests?.commands;
     check(
       "D",
-      "inspect resolves the MCP-started run",
-      inspect.code === 0 && Boolean(runId) && inspect.json?.runId === runId,
-      {},
+      "frozen gate argv matches the supplied tests",
+      inspectedRun && matchesTestArgv(commands, tests),
+      { runId, commands },
     );
     // Artifacts are PROJECT-scoped in the external runtime namespace. The
     // daemon/inspect projection is the authority for the absolute location.

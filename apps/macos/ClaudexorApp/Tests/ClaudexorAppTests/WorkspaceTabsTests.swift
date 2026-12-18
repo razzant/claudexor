@@ -1,4 +1,6 @@
+import ClaudexorKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import ClaudexorApp
 
@@ -24,6 +26,20 @@ import Testing
 
     @Test func exactlyFourTabsIncludingRemoteTerminal() {
         #expect(WorkspaceTab.allCases == [.changes, .artifacts, .evidence, .terminal])
+    }
+
+    /// The hosted panel itself, offscreen: Terminal is a remote-thread tab only.
+    @MainActor @Test func workspaceExposesTerminalOnlyForRemoteThreads() async throws {
+        let detail = try HistoryMockupFixtures.make(count: 0).0
+        let common = ["Changes", "Artifacts", "Evidence"]
+        for location in [ExecutionLocationID.local, .remote(UUID())] {
+            let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
+            model.selectedExecutionLocation = location
+            model.selectedThreadDetail = detail
+            let labels = await hostedLabels(ThreadWorkspacePanel().environment(model), width: 900)
+            let tabs = labels.filter { common.contains($0) || $0 == "Terminal" }
+            #expect(tabs == (location == .local ? common : common + ["Terminal"]))
+        }
     }
 
     @Test func noJumpAfterManualSelection() {

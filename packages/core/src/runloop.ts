@@ -80,6 +80,8 @@ export interface CliRunLoopOptions {
   parseStderrFailure?: (stderr: string, sessionId: string) => HarnessEvent | null;
   /** Stop and reap the harness immediately after a normalized fatal event. */
   stopAfterEvent?: (event: HarnessEvent) => boolean;
+  /** Persist launch evidence before the final synchronous dispatch check. */
+  persistBeforeSpawn?: (signal?: AbortSignal) => Promise<void>;
   /**
    * The caller's synchronous last check at the action boundary: run after any
    * asynchronous preparation (native program) and the Stop check, with no
@@ -116,6 +118,11 @@ export interface CliRunLoopOptions {
    * termination_unconfirmed terminal fact). Forwarded to spawnProcess; production
    * callers never set this. */
   reap?: (opts: ReapProcessTreeOptions) => Promise<ProcessTreeTerminationOutcome>;
+  onLaunched?: () => void;
+  /** The child never launched, closed after a complete drain, or was confirmed reaped. */
+  onTerminationConfirmed?: () => void;
+  /** Distinguish an observed exit from a mere end of the adapter stream. */
+  reportObservedExit?: boolean;
 }
 
 function preSpawnAbortedCompleted(sessionId: string): HarnessEvent {
@@ -174,6 +181,7 @@ async function* runCliHarnessObserved(
   // termination, a stderr-only failure, or the loop's synthesized exit error.
   let harnessReportedError = false;
   let spawnFailed = false;
+  let launched = false;
   let launchAdvisory: string | null = null;
   const takeLaunchAdvisory = (): HarnessEvent | null => {
     if (!launchAdvisory) return null;
@@ -203,7 +211,32 @@ async function* runCliHarnessObserved(
     yield preSpawnAbortedCompleted(spec.session_id);
     return;
   }
-  opts.beforeSpawn?.();
+  if (opts.persistBeforeSpawn) {
+    let landed = false;
+    try {
+      await opts.persistBeforeSpawn(abortSignal);
+      landed = true;
+    } finally {
+      // The opening can have reached the file; no child was spawned on these paths.
+      if (!landed || abortSignal?.aborted) {
+        try {
+          opts.onTerminationConfirmed?.();
+        } catch {
+          /* Retain the opening if its closure also fails. */
+        }
+      }
+    }
+    if (abortSignal?.aborted) {
+      yield preSpawnAbortedCompleted(spec.session_id);
+      return;
+    }
+  }
+  try {
+    opts.beforeSpawn?.();
+  } catch (error) {
+    if (opts.persistBeforeSpawn) opts.onTerminationConfirmed?.();
+    throw error;
+  }
 
   const stderrTail = (): string => redact(stderrRing.join("\n")).slice(-STDERR_DETAIL_MAX).trim();
 
@@ -233,6 +266,15 @@ async function* runCliHarnessObserved(
       ...(opts.windowsConsole ? { windowsConsole: opts.windowsConsole } : {}),
       ...(opts.input !== undefined ? { input: opts.input } : {}),
       ...(opts.reap ? { reap: opts.reap } : {}),
+      ...(opts.onLaunched || opts.onTerminationConfirmed
+        ? {
+            onLaunched: () => {
+              launched = true;
+              opts.onLaunched?.();
+            },
+            onTerminationConfirmed: opts.onTerminationConfirmed,
+          }
+        : {}),
       onTerminationUnconfirmed: (info) => {
         terminationUnconfirmed = { survivors: info.survivors, unresolved: info.unresolved };
         sawError = true;
@@ -328,6 +370,7 @@ async function* runCliHarnessObserved(
   } catch (err) {
     sawError = true;
     spawnFailed = true;
+    if (!launched) opts.onTerminationConfirmed?.();
     yield {
       type: "error",
       session_id: spec.session_id,
@@ -382,6 +425,8 @@ async function* runCliHarnessObserved(
     payload["dropped_unrecognized_events"] = droppedUnrecognizedEvents;
   if (aborted) payload["aborted"] = true;
   if (exitCode !== null) payload["exit_code"] = exitCode;
+  if (opts.reportObservedExit && (exitCode !== null || exitSignal !== null))
+    payload["process_exit_observed"] = true;
   if (outputDrainTruncated) payload["output_drain"] = "truncated";
   // Typed unconfirmed-death terminal fact (QA-027): the run cannot read as a clean
   // cancel/success while a proven survivor lives — the disclosure rides the

@@ -107,6 +107,15 @@ describe("needsPostTurnFence (#502)", () => {
     expect(needsPostTurnFence([candidate({ diff: "", errored: true })])).toBe(true);
     expect(needsPostTurnFence([])).toBe(true);
   });
+  it("skips the fence only for a refusal or when every capture is unchanged", () => {
+    const unchanged = candidate({ result: result("t1", "t1") });
+    const changed = candidate({ attemptId: "a2", result: result("t1", "t2") });
+    const refused = candidate({ captureRefusal: { disposition: "discarded", detail: "d" } });
+    expect(needsPostTurnFence([unchanged])).toBe(false);
+    expect(needsPostTurnFence([unchanged, changed])).toBe(true);
+    expect(needsPostTurnFence([refused])).toBe(false);
+    expect(needsPostTurnFence([refused, changed])).toBe(false);
+  });
 });
 
 describe("convergenceOutcomeFacts precedence", () => {

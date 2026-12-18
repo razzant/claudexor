@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_FAILURE_CODES_VERSION,
   CONTROL_ROUTE_RECEIPT_HEADER,
   PlanQuestionsArtifact,
   derivePlanReadiness,
@@ -11,6 +12,7 @@ import {
   outcomeFactsFromFailure,
   runFactsForReader,
   type ControlRunDetail,
+  type FailureCodesVersion,
   type DecisionRecord,
   type RunOutcomeFacts,
   type WorkState,
@@ -108,9 +110,10 @@ export function readsRouteReceipt(req: IncomingMessage): boolean {
   return req.headers[CONTROL_ROUTE_RECEIPT_HEADER] === "1";
 }
 
-/** The reader decodes post-6.6.4 failure codes (`CONTROL_FAILURE_CODES_HEADER`). */
-export function readsFailureCodes(req: IncomingMessage): boolean {
-  return req.headers[CONTROL_FAILURE_CODES_HEADER] === "1";
+/** Omission and unfamiliar values retain the original failure vocabulary. */
+export function readsFailureCodes(req: IncomingMessage): FailureCodesVersion | undefined {
+  const version = req.headers[CONTROL_FAILURE_CODES_HEADER];
+  return version === "1" || version === CONTROL_FAILURE_CODES_VERSION ? version : undefined;
 }
 
 /** A run detail with its summary and children, as its reader reads them (`runFactsForReader`). */
@@ -118,9 +121,10 @@ export function detailForReader(
   detail: ControlRunDetail,
   readsRunDeadline: boolean,
   routeReceipt = false,
-  failureCodes = false,
+  failureCodes?: FailureCodesVersion,
 ): ControlRunDetail {
-  if (readsRunDeadline && routeReceipt && failureCodes) return detail;
+  if (readsRunDeadline && routeReceipt && failureCodes === CONTROL_FAILURE_CODES_VERSION)
+    return detail;
   const project = <T extends Parameters<typeof runFactsForReader>[0]>(run: T) =>
     runFactsForReader(run, readsRunDeadline, routeReceipt, failureCodes);
   const projected = project(detail);

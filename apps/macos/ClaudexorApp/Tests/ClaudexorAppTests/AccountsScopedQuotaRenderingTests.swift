@@ -40,14 +40,6 @@ struct AccountsScopedQuotaRenderingTests {
             .joined(separator: "\n")
     }
 
-    private func raiseContentsScale(_ layer: CALayer?, to scale: CGFloat) {
-        guard let layer else { return }
-        layer.contentsScale = scale
-        layer.setNeedsDisplay()
-        layer.displayIfNeeded()
-        layer.sublayers?.forEach { raiseContentsScale($0, to: scale) }
-    }
-
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CX_ACCOUNT_SCOPED_QUOTA_RENDER_QA"] == "1"))
     func accountsSurfaceShowsScopedScopeAndFreshnessWithoutPromotingTheTrigger() async throws {
         let gemini = #"{"id":"gemini-week","label":"Gemini week","applies_to_models":["gemini-*"],"used_ratio":0.3,"window_seconds":604800,"resets_at":null,"cooldown_until":null}"#
@@ -84,10 +76,7 @@ struct AccountsScopedQuotaRenderingTests {
                 let height = host.fittingSize.height.rounded(.up)
                 host.frame = NSRect(x: 0, y: 0, width: Self.width, height: height)
                 host.layoutSubtreeIfNeeded()
-                raiseContentsScale(host.layer, to: 2)
-                host.displayIfNeeded()
-                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let bitmap = try RenderQABitmap.capture(host)
                 let png = try #require(bitmap.representation(using: .png, properties: [:]))
                 let recognized = try recognizedText(png)
                 let normalized = recognized.lowercased().filter { $0.isLetter || $0.isNumber }

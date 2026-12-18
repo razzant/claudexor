@@ -2,6 +2,7 @@
 import type { AnswerAssembly, HarnessAdapter } from "@claudexor/core";
 import type {
   CredentialProfile,
+  HarnessEvent,
   HarnessRunSpec,
   QuotaSnapshot,
   RunEventType,
@@ -20,7 +21,11 @@ import type { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import type { PredecessorEvidenceSource } from "./continuation-evidence.js";
 import type { LaterAttempt } from "./continuation-later.js";
 
-type ContinuityEmit = (type: RunEventType, payload: Record<string, unknown>) => void;
+type ContinuityEmit = (
+  type: RunEventType,
+  payload: Record<string, unknown>,
+  publish?: boolean,
+) => void;
 
 export interface InRunContinuityDeps {
   adapter: HarnessAdapter;
@@ -31,6 +36,9 @@ export interface InRunContinuityDeps {
   attemptDir: string;
   /** Execution root the child runs in. */
   cwd: string;
+  disposableRoot?: string;
+  /** Resolve only the current thread's addressed prior run journals, at transfer time. */
+  priorClaudeWriterRuns?: () => string[];
   workspace: RunResumable["workspace"];
   /** The caller's original prompt (the work order), for the evidence index. */
   workOrder: string;
@@ -70,6 +78,22 @@ export interface InRunContinuityDeps {
     "probeCurrentSubject" | "liveUnusable" | "notePreProgressRefusal"
   >;
   emit: ContinuityEmit;
+  /** The writer may launch only after the opening entry and its close settle. */
+  landWriterOpening: (
+    type: "harness.event",
+    payload: Record<string, unknown>,
+    publish: boolean,
+  ) => Promise<unknown>;
+  /** Reads current consent and profile bindings at the vendor spawn boundary. */
+  claudeMovePolicy?: () => {
+    allowed: boolean;
+    registry: readonly CredentialProfile[];
+    eligible?: readonly string[];
+  };
+  /** The same native-thread publication path as the lane's ordinary started event. */
+  publishThreadSession?: (event: HarnessEvent, movedFrom?: string | null) => boolean;
+  /** Do not reuse a failed move recovery's exact native binding in this run. */
+  withholdNativeSession?: (nativeSessionId: string) => void;
   /** The model-governed route: an attested model is pinned only if it lists the id;
    * its manifest transport tells whether its process can read a file path. */
   route?: ModelGovernedRoute & Partial<Pick<RoutedAdapter, "implementationTransport">>;
@@ -88,12 +112,6 @@ export interface InRunContinuityDeps {
   thread: {
     threadId: string;
     turnId: string | null;
-    onSessionObserved?: (
-      harnessId: string,
-      nativeSessionId: string,
-      observedModel?: string | null,
-      profileId?: string | null,
-    ) => void;
     onContinuityResolved?: (
       turnId: string,
       disclosure: {

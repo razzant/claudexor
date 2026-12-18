@@ -178,6 +178,14 @@ const candidateEntries = (root: string) =>
 describe("a reviewer copy of a saved copy that failed (#535 R15)", () => {
   const named = [{ path: "big.txt", reason: "space_insufficient" }];
 
+  it("gives a failed copy that is gone each file it names, and nothing to read", async () => {
+    const workspace = await preparedFailed(null, named);
+
+    expect(workspace.uninspectable).toEqual(named);
+    expect(existsSync(workspace.evidenceDir)).toBe(true);
+    expect(candidateEntries(workspace.root)).toEqual([]);
+  });
+
   it("never reads what the failed copy left behind", async () => {
     const workspace = await preparedFailed({ "big.txt": "par", "prior.txt": "old\n" }, named);
 

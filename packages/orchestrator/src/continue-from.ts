@@ -25,7 +25,7 @@
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
-import { supportsModelContextSelectors } from "@claudexor/core";
+import { NATIVE_SESSION_SOURCE_CHANGED, supportsModelContextSelectors } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
   isModelContextSelector,
@@ -59,6 +59,7 @@ import {
 import {
   collectEvidenceIndexInput,
   diffStatFromPatch,
+  unacceptedMoveWork,
   uncoveredWork,
 } from "./continuation-evidence-io.js";
 import { continuationNotice, packetContinuationPrompt } from "./continuity-notice.js";
@@ -71,9 +72,22 @@ import {
   uncertainInputFor,
   type ContinuedTry,
 } from "./inrun-continuity-carrier.js";
+import {
+  claudeMovePreference,
+  PendingMove,
+  prepareMovedSpec,
+  UNCONFIRMED_WRITER_NOTE,
+} from "./moved-session.js";
+import { claudeSourceWritersGone } from "./claude-writer-proof.js";
+import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { openLaterAttempt } from "./continuation-later.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
-import { registryProfile, storeEnvFor, writeSessionCapsule } from "./session-capsule.js";
+import {
+  readSessionCapsule,
+  registryProfile,
+  storeEnvFor,
+  writeSessionCapsule,
+} from "./session-capsule.js";
 
 /** The predecessor a successor continues, resolved by the daemon from its own records. */
 export interface ContinueFromSource {
@@ -89,6 +103,8 @@ export interface ContinueFromSource {
   ancestors?: ContinuationSources;
   /** Earlier trees already expired; disclosed but never read as evidence. */
   expiredAncestors?: string[];
+  /** A command edge without an address; retained journals may still resolve it. */
+  unresolvedAncestors?: string[];
   /** Captured before inheritance/defaults; a caller-selected model always wins. */
   inheritModel?: boolean;
   /** Inherited project scope, used only when no capsule/workspace records the root. */
@@ -194,11 +210,16 @@ function samePath(a: string | null, b: string): boolean {
   return canonical(a) === canonical(b);
 }
 
-function profileRef(deps: InRunContinuityDeps, spec: HarnessRunSpec, profileId: string | null) {
+function profileRef(
+  deps: InRunContinuityDeps,
+  spec: HarnessRunSpec,
+  profileId: string | null,
+  heldFile?: string | null,
+) {
   const row = registryProfile(deps.registry, profileId, deps.adapter.id);
   return {
     profileId,
-    env: storeEnvFor(spec.env, row),
+    env: storeEnvFor(spec.env, row, heldFile),
     storeLocator: row?.isolation_locator ?? null,
   };
 }
@@ -258,20 +279,66 @@ export async function openContinuity(
   const workOrder = [pred.workOrder.trim(), callerText.trim()].filter(Boolean).join("\n\n");
   await store.writeTextAsync(join(deps.runDir, WORK_ORDER_FILE), `${workOrder}\n`);
   // Another harness cannot resume this session: the evidence index carries it.
-  const capsule = pred.capsule?.harness === deps.adapter.id ? pred.capsule : null;
+  const priorCapsule = pred.capsule?.harness === deps.adapter.id ? pred.capsule : null;
+  // A terminal may hide the carrier while custody is unresolved. The exact
+  // attempt's private capsule still identifies the journal; it never grants resume on its own.
+  const custodyCapsule =
+    priorCapsule ??
+    (deps.adapter.continuity?.settledMove
+      ? readSessionCapsule(join(pred.runDir, "attempts", pred.attemptId))
+      : null);
+  const settled =
+    custodyCapsule?.harness === deps.adapter.id
+      ? await deps.adapter.continuity?.settledMove?.({
+          nativeSessionId: custodyCapsule.nativeSessionId,
+          runId: pred.runId,
+          attemptId: pred.attemptId,
+        })
+      : undefined;
   const targetId = spec.credential_profile?.profile_id ?? null;
+  const handover = settled?.kind === "verified" ? settled : null;
+  const unverified =
+    settled?.kind === "unverified" &&
+    (settled.code !== NATIVE_SESSION_SOURCE_CHANGED ||
+      !priorCapsule ||
+      priorCapsule.holderProfileId !== targetId);
+  const capsule =
+    handover && (priorCapsule || handover.outcome === "reversed")
+      ? handover.capsule
+      : unverified
+        ? null
+        : priorCapsule;
+  if (unverified) {
+    if (custodyCapsule) deps.withholdNativeSession?.(custodyCapsule.nativeSessionId);
+    emitMoveCustodyStatus(
+      deps.emit,
+      deps.adapter.id,
+      settled.note,
+      { code: settled.code ?? "native_session_move_source_unverified" },
+      deps.attemptId,
+    );
+  } else if (handover?.note)
+    emitMoveCustodyStatus(
+      deps.emit,
+      "claude",
+      handover.note,
+      { code: "claude_custody_reconciled" },
+      deps.attemptId,
+    );
   const sourceId = capsule ? capsule.holderProfileId : targetId;
   const facts: CarrierFacts = {
     capsule,
-    acted: pred.acted,
+    acted: pred.acted || unverified,
     cause: pred.cause,
-    sourceProfile: profileRef(deps, spec, sourceId),
+    sourceProfile: profileRef(deps, spec, sourceId, capsule?.file),
     targetProfile: profileRef(deps, spec, targetId),
     effectiveModel: pred.observedModel ?? spec.model_hint ?? null,
-    preference: from.preference,
+    preference:
+      from.preference === "packet"
+        ? "packet"
+        : claudeMovePreference(deps, capsule, targetId, "auto"),
     adapter: deps.adapter,
-    // A terminal block that dropped the session names none: no capsule is held.
-    nativeRejected: false,
+    nativeRejected: unverified,
   };
   // A route that cannot read files gets the complete work order the index cuts inline.
   const wholeWorkOrder = readlessWorkOrder(deps.route, pred.workOrder, spec.prompt);
@@ -291,138 +358,219 @@ export async function openContinuity(
     diffStat: pred.diffStat,
     completed,
   };
-  const prepared = await prepareCarrier(decideCarrier(facts), {
-    facts,
-    evidence,
-    targetCwd: deps.cwd,
-    retainedOutput: pred.output,
-    diffStat: pred.diffStat,
-    completed,
-  });
-  const uncertainInput = uncertainInputFor(
-    pred.runDir,
-    unconfirmedContinuationInputs([from, ...(from.ancestors ?? [])]),
-    undefined,
-    deps.runDir,
+  const decision = decideCarrier(facts);
+  const writerUnconfirmed =
+    deps.adapter.id === "claude" &&
+    decision.ladder[0] === "native_moved" &&
+    capsule !== null &&
+    !claudeSourceWritersGone(deps, capsule, {
+      runDir: pred.runDir,
+      runDirs: evidenceSources.map(({ runDir }) => runDir),
+      settledWriter: handover?.writerLaunchId
+        ? { runDir: pred.runDir, attemptId: pred.attemptId, launchId: handover.writerLaunchId }
+        : undefined,
+    });
+  if (writerUnconfirmed)
+    emitMoveCustodyStatus(
+      deps.emit,
+      "claude",
+      UNCONFIRMED_WRITER_NOTE,
+      {
+        code: "native_session_writer_unconfirmed",
+      },
+      deps.attemptId,
+    );
+  const prepared = await prepareCarrier(
+    writerUnconfirmed ? { ...decision, ladder: ["packet"] } : decision,
+    {
+      facts,
+      evidence,
+      targetCwd: deps.cwd,
+      disposableRoot: deps.disposableRoot,
+      runId: deps.runId,
+      expectedMoveSource:
+        decision.ladder.includes("native_moved") && !writerUnconfirmed
+          ? handover?.sourceProof
+          : undefined,
+      retainedOutput: pred.output,
+      diffStat: pred.diffStat,
+      completed,
+    },
   );
-  const retainedRoot =
-    continuation.adopt?.envelope.worktree_path ??
-    retainedEnvelopeInChain([from, ...(from.ancestors ?? [])])?.envelope.worktree_path ??
-    null;
-  const sameRoot = samePath(retainedRoot, deps.cwd) || samePath(pred.root, deps.cwd);
-  // The notice says the workspace is as it was left; in another tree that is
-  // not known, so the child is told to check before relying on it.
-  const patchPath = join(pred.runDir, "final", "patch.diff");
-  const treeNote = sameRoot
-    ? ""
-    : [
-        DIFFERENT_ROOT_NOTE,
-        existsSync(patchPath) ? `The predecessor's saved patch is at: ${patchPath}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-  const expiredNote = from.expiredAncestors?.length
-    ? `Earlier continuation evidence expired by retention: ${from.expiredAncestors.join(", ")}. Continue using the intact predecessor's evidence; the expired trees are unavailable.`
-    : "";
-  const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
-  // Work of the predecessor's other attempts that the resumed session never
-  // received arrives as labelled evidence; a packet already carries them all.
-  const outside = native
-    ? uncoveredWorkSection(
-        uncoveredWork(
-          pred.runDir,
-          pred.uncovered,
-          pred.attempts.filter((id) => !pred.uncovered.includes(id)),
-        ),
-      )
-    : "";
-  const withNote = (text: string) =>
-    [expiredNote, treeNote, outside, text.trim()].filter(Boolean).join("\n\n");
-  let composed: HarnessRunSpec;
-  let retirement: Pick<ContinuedTry, "sourceRetirement"> = {};
-  if (prepared.carrier === "native" || prepared.carrier === "native_moved") {
-    writeSessionCapsule(deps.attemptDir, prepared.capsule);
-    // The published capsule is authoritative even if a stale source copy remains.
-    retirement = await retireMovedSource(prepared.retire);
-    // A follow-up on finished work is the caller's text alone; unfinished
-    // work, or work its session never received, gets the continuation notice
-    // (cause, undelivered input, that work) first.
-    const followUp = completed && callerText.trim() && uncertainInput === null && !outside;
-    composed = HarnessRunSpecSchema.parse({
-      ...spec,
-      model_hint: model,
-      resume_session_id: prepared.resumeRef.nativeSessionId,
-      prompt: followUp
-        ? withNote(callerText)
-        : continuationNotice({
+  if ("moveCode" in prepared && prepared.moveCode === NATIVE_SESSION_SOURCE_CHANGED)
+    emitMoveCustodyStatus(
+      deps.emit,
+      "claude",
+      prepared.moveNote ?? "Claude source history changed",
+      { code: prepared.moveCode },
+      deps.attemptId,
+    );
+  const priorLimit = handover
+    ? handover.limit
+    : pred.resumable && (pred.resumable.limitEvidence || pred.resumable.resetsAt)
+      ? {
+          resetsAt: pred.resumable.resetsAt,
+          retryDelayMs: null,
+          constraintId: pred.resumable.limitWindow ?? null,
+        }
+      : null;
+  const limit =
+    priorLimit && (!priorLimit.resetsAt || Date.parse(priorLimit.resetsAt) > Date.now())
+      ? priorLimit
+      : null;
+  const move =
+    "move" in prepared && prepared.move
+      ? new PendingMove(prepared.move.source, prepared.capsule, prepared.move.custody, limit)
+      : undefined;
+  return prepareMovedSpec(deps, move, async () => {
+    const uncertainInput = uncertainInputFor(
+      pred.runDir,
+      unconfirmedContinuationInputs([from, ...(from.ancestors ?? [])]),
+      undefined,
+      deps.runDir,
+    );
+    const retainedRoot =
+      continuation.adopt?.envelope.worktree_path ??
+      retainedEnvelopeInChain([from, ...(from.ancestors ?? [])])?.envelope.worktree_path ??
+      null;
+    const sameRoot = samePath(retainedRoot, deps.cwd) || samePath(pred.root, deps.cwd);
+    // The notice says the workspace is as it was left; in another tree that is
+    // not known, so the child is told to check before relying on it.
+    const patchPath = join(pred.runDir, "final", "patch.diff");
+    const treeNote = sameRoot
+      ? ""
+      : [
+          DIFFERENT_ROOT_NOTE,
+          existsSync(patchPath) ? `The predecessor's saved patch is at: ${patchPath}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+    const expiredNote = from.expiredAncestors?.length
+      ? `Earlier continuation evidence expired by retention: ${from.expiredAncestors.join(", ")}. Continue using the intact predecessor's evidence; the expired trees are unavailable.`
+      : "";
+    const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
+    // Work of the predecessor's other attempts that the resumed session never
+    // received arrives as labelled evidence; a packet already carries them all.
+    const outside = native
+      ? [
+          unacceptedMoveWork(pred.runDir, new Set(pred.attempts)),
+          uncoveredWorkSection(
+            uncoveredWork(
+              pred.runDir,
+              pred.uncovered,
+              pred.attempts.filter((id) => !pred.uncovered.includes(id)),
+            ),
+          ),
+        ]
+          .filter(Boolean)
+          .join("\n\n")
+      : "";
+    const withNote = (text: string) =>
+      [expiredNote, treeNote, outside, text.trim()].filter(Boolean).join("\n\n");
+    let composed: HarnessRunSpec;
+    if (prepared.carrier === "native" || prepared.carrier === "native_moved") {
+      if (!move) writeSessionCapsule(deps.attemptDir, prepared.capsule);
+      // A follow-up on finished work is the caller's text alone; unfinished
+      // work, or work its session never received, gets the continuation notice
+      // (cause, undelivered input, that work) first.
+      const followUp = completed && callerText.trim() && uncertainInput === null && !outside;
+      composed = HarnessRunSpecSchema.parse({
+        ...spec,
+        model_hint: model,
+        resume_session_id: prepared.resumeRef.nativeSessionId,
+        prompt: followUp
+          ? withNote(callerText)
+          : continuationNotice({
+              cause: pred.cause,
+              completed,
+              uncertainInput,
+              callerText: withNote(callerText),
+            }),
+      });
+    } else {
+      // `fresh` (the predecessor did not act) still needs the work order: the
+      // same index is the brief, it simply carries no work.
+      const index =
+        prepared.carrier === "packet"
+          ? prepared.packet
+          : buildEvidenceIndex(collectEvidenceIndexInput(evidence, extras));
+      const dir = join(deps.attemptDir, "continuation");
+      mkdirSync(dir, { recursive: true });
+      const evidencePath = join(dir, "evidence-index-try0.md");
+      writeFileSync(evidencePath, index.markdown);
+      composed = HarnessRunSpecSchema.parse({
+        ...spec,
+        resume_session_id: null,
+        model_hint: model,
+        prompt: packetContinuationPrompt({
+          originalPrompt: spec.prompt,
+          notice: continuationNotice({
             cause: pred.cause,
             completed,
             uncertainInput,
-            callerText: withNote(callerText),
+            callerText: withNote(""),
           }),
-    });
-  } else {
-    // `fresh` (the predecessor did not act) still needs the work order: the
-    // same index is the brief, it simply carries no work.
-    const index =
-      prepared.carrier === "packet"
-        ? prepared.packet
-        : buildEvidenceIndex(collectEvidenceIndexInput(evidence, extras));
-    const dir = join(deps.attemptDir, "continuation");
-    mkdirSync(dir, { recursive: true });
-    const evidencePath = join(dir, "evidence-index-try0.md");
-    writeFileSync(evidencePath, index.markdown);
-    composed = HarnessRunSpecSchema.parse({
-      ...spec,
-      resume_session_id: null,
-      model_hint: model,
-      prompt: packetContinuationPrompt({
-        originalPrompt: spec.prompt,
-        notice: continuationNotice({
-          cause: pred.cause,
+          evidencePath,
+          evidenceMarkdown: index.markdown,
           completed,
-          uncertainInput,
-          callerText: withNote(""),
+          workOrder: wholeWorkOrder,
         }),
-        evidencePath,
-        evidenceMarkdown: index.markdown,
-        completed,
-        workOrder: wholeWorkOrder,
-      }),
-    });
-  }
-  const continued: ContinuedTry = {
-    carrier: prepared.carrier,
-    summarized: prepared.carrier === "packet" && prepared.packet.summarized,
-    cause: pred.cause,
-    fromProfileId: capsule ? capsule.holderProfileId : pred.profileId,
-    toProfileId: targetId,
-    // History quality follows the chosen session's own record, never the carrier word.
-    memory: native ? (pred.sessionMemory ?? "unknown") : "partial",
-    inputDelivery: uncertainInput === null ? "confirmed" : "uncertain",
-    from: { runId: pred.runId, attemptId: pred.attemptId },
-    workspace: sameRoot ? "same_root" : "different_root",
-    ...retirement,
-  };
-  first.telemetry.requestedModel = composed.model_hint ?? null;
-  continuation.planned = {
-    workOrder,
-    evidenceSources,
-    acted: pred.acted,
-    cause: pred.cause,
-    completed,
-    from: continued.from!,
-    fromProfileId: continued.fromProfileId,
-    workspace: continued.workspace!,
-  };
-  return {
-    continuity: new InRunContinuity({
-      ...deps,
+      });
+    }
+    const continued: ContinuedTry = {
+      carrier: prepared.carrier,
+      summarized: prepared.carrier === "packet" && prepared.packet.summarized,
+      cause: pred.cause,
+      fromProfileId: capsule
+        ? capsule.holderProfileId
+        : unverified && custodyCapsule
+          ? custodyCapsule.holderProfileId
+          : pred.profileId,
+      toProfileId: targetId,
+      // History quality follows the chosen session's own record, never the carrier word.
+      memory: native ? (pred.sessionMemory ?? "unknown") : "partial",
+      inputDelivery: uncertainInput === null ? "confirmed" : "uncertain",
+      from: { runId: pred.runId, attemptId: pred.attemptId },
+      workspace: sameRoot ? "same_root" : "different_root",
+      ...(writerUnconfirmed
+        ? { moveNote: UNCONFIRMED_WRITER_NOTE }
+        : unverified
+          ? { moveNote: settled.note, moveCode: settled.code }
+          : "moveNote" in prepared
+            ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
+            : {}),
+      ...(move ? { pendingMove: move } : {}),
+      ...(prepared.carrier === "fresh" &&
+      (handover || (decision.ladder[0] === "native_moved" && prepared.moveNote))
+        ? { freshAfterMove: true }
+        : {}),
+      ...("retire" in prepared ? await retireMovedSource(prepared.retire) : {}),
+    };
+    first.telemetry.requestedModel = composed.model_hint ?? null;
+    continuation.planned = {
       workOrder,
-      seed: { acted: pred.acted, completed, continued, evidenceSources },
-    }),
-    spec: composed,
-  };
+      evidenceSources,
+      acted: pred.acted,
+      cause: pred.cause,
+      completed,
+      from: continued.from!,
+      fromProfileId: continued.fromProfileId,
+      workspace: continued.workspace!,
+    };
+    return {
+      continuity: new InRunContinuity({
+        ...deps,
+        workOrder,
+        seed: {
+          acted: pred.acted,
+          completed,
+          continued,
+          evidenceSources,
+        },
+      }),
+      spec: composed,
+    };
+  });
 }
 
 /**

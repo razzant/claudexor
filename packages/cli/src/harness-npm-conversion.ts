@@ -352,7 +352,7 @@ export function replacementProgram(
   )
     throw Object.assign(
       new Error(
-        `The replacement found first at ${selected.path} reports ${selected.version}; ${program.id} requires ${program.majorVersion}.x (#668). Conversion removed nothing.`,
+        `The replacement found first at ${selected.path} reports ${selected.version}; ${program.id} requires ${program.majorVersion}.x. Conversion removed nothing.`,
       ),
       { code: "conversion_unsupported_major" },
     );
@@ -360,13 +360,16 @@ export function replacementProgram(
 }
 
 /** The vendor copy must already answer. Promotion is reversible until normal
- * resolution proves it. Old bytes are pruned only after that commit point. */
+ * resolution proves it. Old bytes are pruned only after that commit point.
+ * `expect` names the file a declared installer writes and a requested exact
+ * version; the commit point then holds the replacement to both. */
 export function retireProductNpmCopy(
   program: HarnessProgram,
   copy: ProductNpmCopy,
   runtime: InstallerRuntime,
   previous: SelectedHarnessProgram,
   limitations: string[] = [],
+  expect: { realPath?: string | null; version?: string | null } = {},
 ): { selection: SelectedHarnessProgram; limitations: string[] } {
   const observe = () =>
     verifyProgramSelection(() => resolveSelectedProgram(program, runtime), limitations);
@@ -376,6 +379,17 @@ export function retireProductNpmCopy(
       new Error(
         "Vendor installation did not produce a selected program with a version while the old npm launcher was masked; conversion removed nothing",
       ),
+      { code: "conversion_verification_failed" },
+    );
+  const unexpected =
+    expect.realPath && expected.realPath !== expect.realPath
+      ? `${expected.path} (real path ${expected.realPath}) is found first, not ${expect.realPath}, which the installer writes`
+      : expect.version && expected.version !== expect.version
+        ? `${expected.path} reports ${expected.version}, not the requested ${expect.version}`
+        : null;
+  if (unexpected)
+    throw Object.assign(
+      new Error(`With the old npm launcher masked, ${unexpected}; conversion removed nothing.`),
       { code: "conversion_verification_failed" },
     );
   const refuseOlder = (selected: SelectedHarnessProgram, context: string) => {
@@ -525,6 +539,7 @@ export function retireProductNpmCopy(
 export async function recoverProductNpmCopies(
   program: HarnessProgram,
   runtime: InstallerRuntime,
+  expectedRealPath: string | null,
   acknowledge: (path: string) => Promise<void>,
 ): Promise<{ changed: boolean; limitations: string[]; refusals: WindowsRenameRefusal[] }> {
   let changed = false;
@@ -560,7 +575,9 @@ export async function recoverProductNpmCopies(
       const copy = productNpmCopy(program, previous, runtime);
       if (!copy || copy.packageRoot !== root)
         throw new Error("restored package/launcher relation is not selected");
-      retireProductNpmCopy(program, copy, runtime, previous, limitations);
+      retireProductNpmCopy(program, copy, runtime, previous, limitations, {
+        realPath: expectedRealPath,
+      });
       limitations.push(`Retired interrupted npm conversion at ${root}.`);
     } catch (error) {
       const refusal = windowsRenameRefusal(error);

@@ -9,10 +9,13 @@ import {
   recordHarnessMetric,
 } from "@claudexor/budget";
 import { processAttemptUsage } from "./attemptUsage.js";
+import { PreparationCancelled, PreparationTerminationUnconfirmed } from "@claudexor/workspace";
+import type { EventLog } from "@claudexor/event-log";
 import {
   AttemptPostStreamError,
   attemptFailureCost,
   attemptFailureRecord,
+  releaseStoppedPreparation,
   settleGrantedAttemptLease,
   withAttemptFailureCost,
 } from "./attemptUsageCost.js";
@@ -89,7 +92,9 @@ describe("a clean attempt's routing cost sample (#171)", () => {
 
   it.each([
     ["an estimated cash receipt of zero", paidUsage({ cost_usd: 0, estimated: true }), moved(0)],
+    ["an exact cash receipt of zero", paidUsage({ cost_usd: 0 }), moved(0)],
     ["ordinary positive cash", paidUsage({ cost_usd: 0.25 }), moved(0.25)],
+    ["an API route that reported no amount", paidUsage({ input_tokens: 1 }), null],
     [
       "a zero valuation",
       [
@@ -610,4 +615,78 @@ describe("processAttemptUsage", () => {
       );
     },
   );
+});
+
+// Keep the pre-dispatch accounting contract covered on platforms without
+// the POSIX clean filter used in the end-to-end preparation-stop tests.
+describe("a stopped preparation's lease and completion (#694)", () => {
+  /** The typed unconfirmed termination a stopped Git's error carries. */
+  const unconfirmedStop = () =>
+    Object.assign(
+      new PreparationTerminationUnconfirmed("stop", {
+        status: "unconfirmed",
+        reason: "output_held",
+        rootPid: 4242,
+        groups: [4242],
+        directExited: true,
+        directExit: Promise.resolve(),
+      }),
+      { heldBase: "/held/base-a1" },
+    );
+
+  it.each([
+    {
+      what: "an ordinary error is left alone: no lease released, nothing recorded",
+      error: () => new Error("boom"),
+      released: false,
+      cancelled: [],
+      completions: [],
+    },
+    {
+      what: "a confirmed stop cancels its one lease and completes cancelled",
+      error: () => new PreparationCancelled("stop"),
+      released: true,
+      cancelled: ["lease-1"],
+      completions: [{ harness_id: "h", attempt_id: "a1", status: "cancelled", phase: "workspace" }],
+    },
+    {
+      what: "an unconfirmed stop cancels its lease and discloses the held base",
+      error: unconfirmedStop,
+      released: true,
+      cancelled: ["lease-1"],
+      completions: [
+        {
+          harness_id: "h",
+          attempt_id: "a1",
+          status: "cancelled",
+          phase: "workspace",
+          termination_unconfirmed: {
+            survivors: [],
+            unresolved: [{ pgid: 4242, reason: "output_held" }],
+            reason: "output_held",
+          },
+          held: ["/held/base-a1"],
+        },
+      ],
+    },
+  ])("$what", ({ error, released, cancelled, completions }) => {
+    const ledgerCancelled: string[] = [];
+    const emitted: Array<[string, Record<string, unknown>]> = [];
+    const args: Parameters<typeof releaseStoppedPreparation>[1] = {
+      ledger: { cancel: (id) => void ledgerCancelled.push(id) },
+      leaseId: "lease-1",
+      // The double's return value is never consumed: the release records, it
+      // does not read the log back.
+      log: {
+        emit: ((type: string, payload: Record<string, unknown>) => {
+          emitted.push([type, payload]);
+        }) as unknown as EventLog["emit"],
+      },
+      harnessId: "h",
+      attemptId: "a1",
+    };
+    expect(releaseStoppedPreparation(error(), args)).toBe(released);
+    expect(ledgerCancelled).toEqual(cancelled); // the one lease it owns, never another
+    expect(emitted).toEqual(completions.map((payload) => ["harness.completed", payload]));
+  });
 });

@@ -418,3 +418,16 @@ describe("SQL thread prompts are working content (INV-146)", () => {
     expect(sql.turnsFor(thread.id).map((row) => row.prompt)).toEqual([prompt]);
   });
 });
+
+it("atomically transfers a Claude native binding with its checkpoint and only stales the matching source", () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const turn = sql.createTurn(t.id, "verified moved session");
+  sql.recordSession(t.id, "claude", "moved", null, "a");
+  sql.recordSession(t.id, "claude", "untouched", null, "c");
+  sql.recordSession(t.id, "codex", "moved", null, "a");
+  sql.recordSession(t.id, "claude", "moved", null, "b", "a", turn.id);
+  expect(sql.resumeMap(t.id, "a")).toEqual({ codex: { sessionId: "moved", profileId: "a" } });
+  expect(sql.resumeMap(t.id, "b").claude).toEqual({ sessionId: "moved", profileId: "b" });
+  expect(sql.resumeMap(t.id, "c").claude?.sessionId).toBe("untouched");
+  expect(sql.laneCheckpoint(t.id, "claude", "b")).toBe(turn.id);
+});

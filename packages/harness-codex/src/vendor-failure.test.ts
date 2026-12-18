@@ -8,7 +8,7 @@ import type { CliRunLoopOptions } from "@claudexor/core";
 import { createCodexAdapter } from "./index.js";
 import { withCodexVendorFailure } from "./vendor-failure.js";
 import { runCodexAppServer } from "./app-server-run.js";
-import { vendor } from "./test-support/app-server-failure.js";
+import { vendor } from "./test-support/usage-refusal-wire.js";
 import { rolloutReadStatsForTests } from "./rollout-file.js";
 
 // The post-terminal side channel: only a `completed` event on which the run

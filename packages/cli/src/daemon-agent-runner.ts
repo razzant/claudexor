@@ -31,7 +31,11 @@ import {
   resolveThreadExecutionWorkspace,
   threadRunStartRequiresGit,
 } from "./thread-execution-workspace.js";
-import { threadRunResumeInputs, threadContinuityContext } from "./thread-continuity-context.js";
+import {
+  reconcileClaudeThread,
+  threadRunResumeInputs,
+  threadContinuityContext,
+} from "./thread-continuity-context.js";
 import { continuationForRun } from "./continue-from-run.js";
 import { createRunTimeLimit } from "./run-time-limit.js";
 import { daemonRunScopeIndex } from "./run-scope-index.js";
@@ -175,6 +179,7 @@ export function createDaemonAgentRunner(deps: {
       });
     });
     const executionRoot = p.execution.workspaceRoot ?? threadExecutionRoot;
+    const threadTurnBinding = { turnId: turnId ?? null };
     const onRunStart = (info: { runId: string; taskId: string; runDir: string }): void => {
       ctx.onRunStart?.(info);
       timeLimit.started(info);
@@ -187,6 +192,7 @@ export function createDaemonAgentRunner(deps: {
             parentRunId: typeof p.parentRunId === "string" ? p.parentRunId : null,
           });
           threads.bindTurnRun(turn.id, info.runId);
+          threadTurnBinding.turnId = turn.id;
         }
       } catch {
         /* turn binding must never fail the run */
@@ -194,6 +200,8 @@ export function createDaemonAgentRunner(deps: {
     };
     // INV-135 precedence: explicit per-turn profile > thread sticky >
     // unpinned; an explicit NULL forces unpinned (release wave round-11).
+    if (!p.harnesses?.length || p.harnesses.includes("claude"))
+      await reconcileClaudeThread(threads, threadId);
     const requestedProfileId = runCredentialProfileId(
       p,
       (id) => threads.getThread(id)?.credential_profile_id,
@@ -239,7 +247,7 @@ export function createDaemonAgentRunner(deps: {
         projectGitInitialization,
         ...threadRunResumeInputs(threads, threadId, requestedProfileId),
         onSessionObserved: threadId
-          ? (harnessId, nativeSessionId, observedModel, profileId) => {
+          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom) => {
               // The EVENT's profile is the cache truth (INV-135): the
               // effective account can differ from the requested one.
               threads.recordSession(
@@ -248,16 +256,15 @@ export function createDaemonAgentRunner(deps: {
                 nativeSessionId,
                 observedModel,
                 profileId ?? null,
+                movedFrom,
+                threadTurnBinding.turnId,
               );
-              // The lane (thread, harness, effective profile) has SEEN
-              // this turn (INV-137); same key as the session record.
-              if (turnId)
-                threads.recordLaneCheckpoint(threadId, harnessId, profileId ?? null, turnId);
             }
           : undefined,
         // Continuity facts (INV-137): cheap thread-store data; the engine
         // reads prior outputs + git anchor itself and does the packet math.
         threadContinuity: continuityContext,
+        threadTurnBinding,
         onContinuityResolved: threadId
           ? (tid, disclosure) =>
               threads.setTurnContinuity(tid, {

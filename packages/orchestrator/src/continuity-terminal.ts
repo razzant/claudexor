@@ -6,7 +6,7 @@
  * `final/resumable.yaml` and the payload fragment every terminal event carries,
  * so no lane re-derives the block.
  */
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import { EffortPreferenceRejectedError } from "@claudexor/core";
 import { readRunEvents } from "@claudexor/event-log";
@@ -20,17 +20,22 @@ import {
   type WorkState,
 } from "@claudexor/schema";
 import { runExecutionFacts } from "@claudexor/workspace";
+import type { ScopedHarnessHome } from "./delegatedHome.js";
 
 /** A stream receipt can refuse a mode before the task was sent. This is a
  * terminal request fact, not an unavailable account or a spent retry budget. */
 export function reasoningModeTerminal(
   spec: Pick<HarnessRunSpec, "reasoning_mode">,
   effort: EffortResolution | undefined,
+  moved = false,
 ): Error | null {
-  if (!spec.reasoning_mode || effort?.resolution !== "rejected") return null;
+  if ((!spec.reasoning_mode && !moved) || effort?.resolution !== "rejected") return null;
   return Object.assign(
     new EffortPreferenceRejectedError(
-      `The requested reasoning mode ${spec.reasoning_mode} could not be confirmed; no further try was started`,
+      spec.reasoning_mode
+        ? `The requested reasoning mode ${spec.reasoning_mode} could not be confirmed; no further try was started`
+        : (effort.reason ??
+            "Claude could not place the requested effort; no further try was started"),
     ),
     {
       category: "config_error",
@@ -46,6 +51,7 @@ export interface ContinuityTerminalFacts {
   poolAttempts?: PoolAttemptFailure[];
   /** Some try of the attempt started with an accepted handshake. */
   started?: boolean;
+  moveStopped?: true;
   resumable?: RunResumable;
   /** Internal snapshot used only if gates/review/arbitration later leave work unfinished. */
   resumableOnFailure?: RunResumable;
@@ -53,12 +59,18 @@ export interface ContinuityTerminalFacts {
 
 /** Execution roots without an isolated envelope survive this run (Agent and Ask). */
 export function continuityWorkspace(
-  envelope: { worktree_path: string; repo_root: string } | null,
+  envelope: { worktree_path: string; repo_root: string; home_dir: string } | null,
   cwd: string,
-): RunResumable["workspace"] {
-  return !envelope || envelope.worktree_path === envelope.repo_root
-    ? { kind: "in_place", root: cwd }
-    : { kind: "none", root: null };
+  home: Pick<ScopedHarnessHome, "homeDir" | "laneHomeFor"> | null,
+): { workspace: RunResumable["workspace"]; disposableRoot?: string } {
+  if (!envelope) return { workspace: { kind: "in_place", root: cwd } };
+  const disposableRoot = dirname(envelope.home_dir);
+  if (envelope.worktree_path !== envelope.repo_root)
+    return { workspace: { kind: "none", root: null }, disposableRoot };
+  return {
+    workspace: { kind: "in_place", root: cwd },
+    ...(home?.homeDir && !home.laneHomeFor ? { disposableRoot } : {}),
+  };
 }
 
 /**

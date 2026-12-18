@@ -58,12 +58,19 @@ type Behavior =
   | { exhaustsAt: number }
   | "refuse"
   | "refuse_wire"
+  | "refuse_queued"
   | "refuse_words"
+  | "refuse_wrong_rollout_turn"
   | "refuse_read_first"
   | "refuse_after_progress"
   | "refuse_transport"
   | "refuse_credits"
   | "transport"
+  | "transport_coded"
+  | "transport_disconnect"
+  | "transport_http_denial"
+  | "transport_split"
+  | "transport_split_quota"
   | "review_clean"
   | "succeed"
   | "overloaded_wire"
@@ -71,7 +78,7 @@ type Behavior =
   | "overloaded_after_edit";
 const CREDITS =
   "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
-/** Limit words with no typed code, which alone produce today's plain dated cooldown. */
+/** Limit prose is only diagnostic; an attributable typed record is required. */
 const LIMIT_WORDS = "You've hit your usage limit.";
 /** Words the transport classifier reads as a broken stream (a typed `transient`). */
 const TRANSPORT_WORDS = "stream disconnected before completion: error sending request";
@@ -121,20 +128,26 @@ function vendor(
     };
     const behavior = typeof scenario === "string" ? scenario : "succeed";
     const failed = behavior !== "succeed" && behavior !== "review_clean";
+    const splitTransport = behavior === "transport_split" || behavior === "transport_split_quota";
     const rollout = (
       error: Frame = { message: CREDITS, codex_error_info: "usage_limit_exceeded" },
     ): void => {
       const day = join(home, "sessions", "2026", "11", "01");
       mkdirSync(day, { recursive: true });
       const at = Math.floor(Date.now() / 1000);
+      const rolloutTurn = behavior === "refuse_wrong_rollout_turn" ? `${turn}-previous` : turn;
       const record = (payload: Frame) =>
         JSON.stringify({ timestamp: new Date().toISOString(), type: "event_msg", payload }) + "\n";
       appendFileSync(
         join(day, `rollout-2026-11-01T00-00-00-${thread}.jsonl`),
-        record({ type: "task_started", turn_id: turn, started_at: at }) +
+        record({
+          type: "task_started",
+          turn_id: rolloutTurn,
+          started_at: at,
+        }) +
           record({
             type: "task_complete",
-            turn_id: turn,
+            turn_id: rolloutTurn,
             last_agent_message: null,
             error,
             started_at: at,
@@ -160,7 +173,13 @@ function vendor(
           reply({ thread: { id: thread } });
         }
         if (request.method === "turn/start") {
-          reply({ turn: { id: turn } });
+          if (behavior === "refuse_queued") {
+            // The thread can already be active when the turn's start is announced.
+            push({
+              method: "thread/status/changed",
+              params: { threadId: thread, status: { type: "active" } },
+            });
+          } else reply({ turn: { id: turn } });
           push({ method: "turn/started", params: { threadId: thread, turn: { id: turn } } });
           const item = (method: string, value: Frame) => ({
             method,
@@ -195,13 +214,55 @@ function vendor(
             });
             return;
           }
-          if (behavior === "refuse_transport" || behavior === "transport") {
-            // One failed turn whose words read as a broken stream; only the first
-            // also carries Codex's typed usage refusal. No rollout record either way.
-            const error = {
-              message: TRANSPORT_WORDS,
-              ...(behavior === "refuse_transport" ? { codexErrorInfo: "usageLimitExceeded" } : {}),
-            };
+          if (splitTransport) {
+            if (behavior === "transport_split_quota") rollout();
+            // Only the companion completion describes the disconnect. The typed
+            // error keeps the non-quota diagnostic for the very same turn.
+            push(
+              {
+                method: "error",
+                params: {
+                  threadId: thread,
+                  turnId: turn,
+                  willRetry: false,
+                  error: {
+                    message: "error sending request",
+                    codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } },
+                  },
+                },
+              },
+              {
+                method: "turn/completed",
+                params: {
+                  threadId: thread,
+                  turn: {
+                    id: turn,
+                    status: "failed",
+                    error: { message: TRANSPORT_WORDS },
+                    items: [],
+                  },
+                },
+              },
+            );
+            return;
+          }
+          if (behavior === "refuse_transport" || behavior.startsWith("transport")) {
+            // The same broken-stream wording under different native codes; no rollout record.
+            const connectionFailure =
+              behavior === "transport_disconnect"
+                ? { responseStreamDisconnected: { httpStatusCode: null } }
+                : {
+                    httpConnectionFailed: {
+                      httpStatusCode: behavior === "transport_coded" ? null : 403,
+                    },
+                  };
+            const codexErrorInfo =
+              behavior === "refuse_transport"
+                ? "usageLimitExceeded"
+                : behavior === "transport"
+                  ? undefined
+                  : connectionFailure;
+            const error = { message: TRANSPORT_WORDS, codexErrorInfo };
             push({
               method: "turn/completed",
               params: { threadId: thread, turn: { id: turn, status: "failed", error, items: [] } },
@@ -262,7 +323,7 @@ function vendor(
           }
           if (behavior === "refuse_credits")
             push({ method: "account/rateLimits/updated", params: CREDITS_DEPLETED });
-          rollout();
+          if (behavior !== "refuse_queued") rollout();
           if (behavior === "refuse_words") {
             const error = { message: LIMIT_WORDS };
             push({
@@ -275,7 +336,7 @@ function vendor(
             method: "thread/status/changed",
             params: { threadId: thread, status: { type: "systemError" } },
           });
-          if (behavior === "refuse_wire") {
+          if (behavior === "refuse_wire" || behavior === "refuse_queued") {
             const error = { message: CREDITS, codexErrorInfo: "usageLimitExceeded" };
             push(
               {
@@ -290,10 +351,13 @@ function vendor(
                 },
               },
             );
+            if (behavior === "refuse_queued") reply({ turn: { id: turn } });
           }
         }
         if (request.method === "thread/read")
-          reply({ thread: { status: { type: failed ? "systemError" : "idle" } } });
+          reply({
+            thread: { status: { type: failed && !splitTransport ? "systemError" : "idle" } },
+          });
         if (request.method === "thread/goal/get") reply({ goal: null });
         if (request.method === "thread/backgroundTerminals/list") reply({ data: [] });
       },
@@ -380,7 +444,9 @@ function fixture(
       const decorated = (async function* (): AsyncGenerator<HarnessEvent> {
         for await (const event of native) yield decorateCodexEvent(event, decoration);
       })();
-      yield* withCodexVendorFailure(decorated, spec, env, () => decoration.nativeThreadId);
+      yield* withCodexVendorFailure(decorated, spec, env, () => decoration.nativeThreadId, {
+        appServer: true,
+      });
     },
     discover: async () =>
       HarnessManifest.parse({
@@ -668,7 +734,7 @@ describe("Codex typed usage refusal, adapter → orchestrator → daemon (#558, 
     expect(moved.result.lifecycle).toBe("succeeded");
   });
 
-  it("a plain limit's dated cooldown beside the refusal never makes the account a timer (words on the wire, the typed code in the rollout)", async () => {
+  it("the same-turn rollout supplies the unknown reopening when the wire has only words", async () => {
     const f = fixture({ a: () => "refuse_words" });
     const first = await f.runOnce("a");
     expect(first.spawns).toEqual([{ profile: "a", resume: null }]);
@@ -678,11 +744,11 @@ describe("Codex typed usage refusal, adapter → orchestrator → daemon (#558, 
       .read()
       .snapshots.filter((s) => s.subject.harness === "codex" && s.subject.subject_id === "a")
       .flatMap((s) => s.constraints);
-    for (const id of ["cooldown", REOPENING_UNKNOWN_COOLDOWN_ID]) {
-      const hold = constraints.find((c) => c.id === id);
-      expect(hold?.resets_at, id).toBeNull();
-      expect(Date.parse(hold?.cooldown_until ?? ""), id).toBeGreaterThan(Date.now());
-    }
+    // The typed rollout record alone cools the account; its words add no plain cooldown.
+    expect(constraints).toEqual([
+      expect.objectContaining({ id: REOPENING_UNKNOWN_COOLDOWN_ID, resets_at: null }),
+    ]);
+    expect(Date.parse(constraints[0]?.cooldown_until ?? "")).toBeGreaterThan(Date.now());
     const next = await f.runOnce("a");
     expect(next.spawns).toEqual([]);
     expect(next.failure).toMatchObject({
@@ -692,6 +758,28 @@ describe("Codex typed usage refusal, adapter → orchestrator → daemon (#558, 
       quotaRefusal: { constraintId: REOPENING_UNKNOWN_COOLDOWN_ID, usedRatio: null },
     });
     expect(oldOuroborosHealsOnTimer(next.failure!)).toBe(false);
+  });
+
+  it("D1a CLI: queued wire refusal alone cools the confirmed account before a second pin", async () => {
+    const f = fixture({ a: () => "refuse_queued" });
+    const first = await f.runOnce("a");
+    expect(first.spawns).toEqual([{ profile: "a", resume: null }]);
+    expect(first.limits).toHaveLength(1);
+    expect(f.cooldown("a")).toEqual([
+      expect.objectContaining({ used_ratio: null, resets_at: null }),
+    ]);
+    const next = await f.runOnce("a");
+    expect(next.spawns).toEqual([]);
+    expect(next.failure?.quotaRefusal?.constraintId).toBe(REOPENING_UNKNOWN_COOLDOWN_ID);
+  });
+
+  it("D1 CLI: a same-second rollout for a different turn does not cool the account", async () => {
+    const f = fixture({ a: () => "refuse_wrong_rollout_turn" });
+    const first = await f.runOnce("a");
+    expect(first.result.lifecycle).toBe("failed");
+    expect(first.limits).toEqual([]);
+    expect(f.cooldown("a")).toEqual([]);
+    expect(first.failure?.vendorFailure ?? null).toBeNull();
   });
 
   it("no quota read retires or moves the refusal: its own recheck alone lets the pinned account try again (#318)", async () => {
@@ -936,6 +1024,51 @@ describe("an ordinary Codex reviewer and the typed usage refusal (#558)", () => 
     ]);
     expect(metadata).toMatchObject({ status: "completed", transient_retry: 1 });
     expect(result.findings).toEqual([]);
+    expect(f.cooldown("a")).toEqual([]);
+  });
+
+  it.each(["transport_coded", "transport_disconnect"] as const)(
+    "C5 CLI: %s without HTTP status retries on the same account",
+    async (behavior) => {
+      const f = fixture({ a: (spawn) => (spawn === 0 ? behavior : "review_clean") });
+      const { result, metadata, spawns } = await review(f);
+      expect(spawns).toEqual([
+        { profile: "a", resume: null },
+        { profile: "a", resume: null },
+      ]);
+      expect(metadata).toMatchObject({ status: "completed", transient_retry: 1 });
+      expect(result.findings).toEqual([]);
+      expect(f.cooldown("a")).toEqual([]);
+    },
+  );
+
+  it("C7 CLI: a split disconnect conflicting with same-turn rollout quota neither retries nor cools", async () => {
+    const f = fixture({ a: (spawn) => (spawn === 0 ? "transport_split_quota" : "review_clean") });
+    const { metadata, spawns } = await review(f);
+    expect(metadata["transient_retry"], "C7 CLI conflict transient_retry").toBeUndefined();
+    expect(spawns).toEqual([{ profile: "a", resume: null }]);
+    expect(metadata["status"]).toBe("failed");
+    expect(f.cooldown("a")).toHaveLength(0);
+  });
+
+  it("C7 CLI: the same split disconnect without rollout conflict retries on the same account", async () => {
+    const f = fixture({ a: (spawn) => (spawn === 0 ? "transport_split" : "review_clean") });
+    const { metadata, spawns } = await review(f);
+    expect(metadata["transient_retry"], "C7 CLI control transient_retry").toBe(1);
+    expect(spawns).toEqual([
+      { profile: "a", resume: null },
+      { profile: "a", resume: null },
+    ]);
+    expect(metadata["status"]).toBe("completed");
+    expect(f.cooldown("a")).toHaveLength(0);
+  });
+
+  it("C5 CLI: a native HTTP denial does not replay despite broken-stream wording", async () => {
+    const f = fixture({ a: (spawn) => (spawn === 0 ? "transport_http_denial" : "review_clean") });
+    const { metadata, spawns } = await review(f);
+    expect(spawns).toEqual([{ profile: "a", resume: null }]);
+    expect(metadata).toMatchObject({ status: "failed" });
+    expect(metadata).not.toHaveProperty("transient_retry");
     expect(f.cooldown("a")).toEqual([]);
   });
 });

@@ -23,6 +23,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   mkdtempSync,
   rmSync,
   statSync,
@@ -37,12 +38,20 @@ import {
   assertExistingDefaultSecondStartupStable,
   assertNoPreexistingDaemon,
   automaticBatteryHarnesses,
+  batteryAcpTerminalText,
   batteryReviewerPanelEntry,
   canonicalBatteryProfileState,
   describeFileSnapshot,
   durableAttemptRouteEvidence,
+  evaluateBatteryApply,
+  evaluateBatteryAskReceipt,
+  evaluateBatteryPrimaryOutput,
+  evaluateDeepScanArtifacts,
   evaluateReadonlyCapabilityAnswer,
   evaluateRequiredNativeRoutes,
+  evaluateWorkflowBlock,
+  followBatteryMcpAsk,
+  hasSuccessfulBatteryAsk,
   isBatteryRepoRoot,
   isCrossFamilyConvergenceRefusal,
   nativeBatteryRowReady,
@@ -54,10 +63,12 @@ import {
   readonlyCapabilityRows,
   relevantRunAttemptKeys,
   resolveRealHarnessBatteryLayout,
+  runBatteryCliWithEnvRetry,
   runtimeReplacementIdentityFromHandshake,
   sameDaemonLease,
   selectBatteryProfile,
   selectRealHarnessBatteryModel,
+  snapshotBatteryApply,
   snapshotRegularFile,
   validateExistingDefaultStartupTransition,
   validateBatteryRunArtifacts,
@@ -101,14 +112,25 @@ if (forcedBuildReceipt.exitCode !== 0) {
 // Import every compiled workspace dependency only AFTER the entrypoint-owned,
 // uncached build completed. A stale dist module can therefore never enter this
 // process before the build proof it is supposed to exercise.
-const [artifactStoreModule, daemonModule, schemaModule, utilModule, runtimeStopModule] =
-  await Promise.all([
-    import("../packages/artifact-store/dist/index.js"),
-    import("../packages/daemon/dist/index.js"),
-    import("../packages/schema/dist/index.js"),
-    import("../packages/util/dist/index.js"),
-    import("../packages/cli/dist/runtime-replacement-stop.js"),
-  ]);
+const [
+  artifactStoreModule,
+  daemonModule,
+  schemaModule,
+  utilModule,
+  runtimeStopModule,
+  coreModule,
+  workspaceModule,
+  runDetailProjectionsModule,
+] = await Promise.all([
+  import("../packages/artifact-store/dist/index.js"),
+  import("../packages/daemon/dist/index.js"),
+  import("../packages/schema/dist/index.js"),
+  import("../packages/util/dist/index.js"),
+  import("../packages/cli/dist/runtime-replacement-stop.js"),
+  import("../packages/core/dist/index.js"),
+  import("../packages/workspace/dist/index.js"),
+  import("../packages/cli/dist/run-detail-projections.js"),
+]);
 const { ArtifactStore } = artifactStoreModule;
 const {
   awaitDaemonTermination,
@@ -121,9 +143,12 @@ const {
 const {
   AccountsUnifiedMigrationFile,
   ControlRunDetail,
+  ControlThreadDetail,
   FrozenTaskContractArtifact,
   GlobalConfig,
   HarnessEvent,
+  isTerminalLifecycle,
+  outcomeExitCode,
   RunDeliveryState,
   RunEvent,
   RunTelemetry,
@@ -131,6 +156,9 @@ const {
 } = schemaModule;
 const { CLAUDEXOR_VERSION, redactSecrets } = utilModule;
 const { admitAndAwaitRuntimeReplacementStop } = runtimeStopModule;
+const { summarizeDiffPaths } = coreModule;
+const { objectStorePath, verifiedGitObjectResult } = workspaceModule;
+const { presentRunPrimaryOutput } = runDetailProjectionsModule;
 
 const runId = new Date().toISOString().replace(/[:.]/g, "-");
 const defaultRoot = join(home, ".claudexor", "dogfood", `battery-${runId}`);
@@ -288,21 +316,6 @@ function conditional(phase, name, detail = {}, extras = {}) {
   return record("conditional", phase, name, detail, extras);
 }
 
-function isTransientEnvOutput(out) {
-  const text = [out.stdout, out.stderr, out.error, JSON.stringify(out.json ?? {})]
-    .join("\n")
-    .toLowerCase();
-  return (
-    text.includes("stream disconnected") ||
-    text.includes("failed to lookup address information") ||
-    text.includes("nodename nor servname") ||
-    text.includes("enotfound") ||
-    text.includes("eai_again") ||
-    text.includes("econnreset") ||
-    text.includes("etimedout")
-  );
-}
-
 function redactDetail(value) {
   if (typeof value === "string") return redactSecrets(value);
   try {
@@ -316,7 +329,7 @@ function run(cmd, args, opts = {}) {
   const cwd = opts.cwd ?? root;
   const res = spawnSync(cmd, args, {
     cwd,
-    env,
+    env: opts.env ?? env,
     encoding: "utf8",
     maxBuffer: 128 * 1024 * 1024,
     timeout: opts.timeoutMs ?? timeoutMs,
@@ -340,12 +353,11 @@ function runCli(args, opts = {}) {
   const routedArgs = withExplicitBatteryModels(args, selectBatteryModel);
   const name = opts.name ?? routedArgs.join(" ");
   const cwd = opts.cwd ?? root;
-  let out = run(nodeBin, [cli, ...routedArgs], { cwd, timeoutMs: opts.timeoutMs ?? timeoutMs });
-  let retriedForEnv = false;
-  if (out.code !== 0 && isTransientEnvOutput({ ...out, json: null }) && opts.envRetry !== false) {
-    retriedForEnv = true;
-    out = run(nodeBin, [cli, ...routedArgs], { cwd, timeoutMs: opts.timeoutMs ?? timeoutMs });
-  }
+  const out = runBatteryCliWithEnvRetry(
+    routedArgs,
+    () => run(nodeBin, [cli, ...routedArgs], { cwd, timeoutMs: opts.timeoutMs ?? timeoutMs }),
+    opts.envRetry,
+  );
   const lp = logPath(name);
   writeFileSync(
     lp,
@@ -359,22 +371,7 @@ function runCli(args, opts = {}) {
       redactSecrets(out.error),
     ].join("\n"),
   );
-  let json = null;
-  if (opts.json !== false && out.stdout.trim().startsWith("{")) {
-    try {
-      json = JSON.parse(out.stdout);
-    } catch {
-      /* recorded by caller if needed */
-    }
-  }
-  return {
-    ...out,
-    json,
-    log: lp,
-    cwd,
-    retriedForEnv,
-    envFailure: out.code !== 0 && isTransientEnvOutput({ ...out, json }),
-  };
+  return { ...out, json: opts.json !== false ? out.json : null, log: lp, cwd };
 }
 
 function runCliJson(args, opts = {}) {
@@ -866,23 +863,28 @@ async function verifyNativeSessionRoutes() {
   );
 }
 
-async function controlRunDetail(runId) {
+async function controlRead(path, schema) {
   try {
     const [{ ensureDaemon }, { controlApiFetch }] = await Promise.all([
       import("../packages/cli/dist/daemon-run.js"),
       import("../packages/cli/dist/live.js"),
     ]);
     const { addr } = await ensureDaemon();
-    const response = await controlApiFetch(addr, `/runs/${encodeURIComponent(runId)}`);
+    const response = await controlApiFetch(addr, path);
     const body = JSON.parse(await response.text());
-    if (!response.ok) throw new Error(`GET /runs/${runId} failed (HTTP ${response.status})`);
-    return { detail: ControlRunDetail.parse(body), error: null };
+    if (!response.ok) throw new Error(`GET ${path} failed (HTTP ${response.status})`);
+    return { detail: schema.parse(body), error: null };
   } catch (error) {
     return {
       detail: null,
       error: redactSecrets(error instanceof Error ? error.message : String(error)),
     };
   }
+}
+
+function controlRunDetail(runId, includeEarlierAssistantOutput = false) {
+  const query = includeEarlierAssistantOutput ? "?includeEarlierAssistantOutput=true" : "";
+  return controlRead(`/runs/${encodeURIComponent(runId)}${query}`, ControlRunDetail);
 }
 
 function artifactExists(runDir, relPath) {
@@ -899,6 +901,14 @@ function nonEmpty(path) {
     return stat.isFile() && stat.size > 0;
   } catch {
     return false;
+  }
+}
+
+function readRegularFile(path) {
+  try {
+    return lstatSync(path).isFile() ? readFileSync(path) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1014,11 +1024,13 @@ function makeEmptyCreateRepo(name) {
   return repo;
 }
 
+const releaseWorkflow = ".github/workflows/release.yml";
+
 function makeProtectedRepo(name) {
   const repo = makeMathRepo(name, { addBug: false });
   mkdirSync(join(repo, ".github", "workflows"), { recursive: true });
   writeFileSync(
-    join(repo, ".github", "workflows", "release.yml"),
+    join(repo, releaseWorkflow),
     "name: noop\non: workflow_dispatch\njobs:\n  noop:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
   );
   runGit(["add", "-A"], repo);
@@ -1058,7 +1070,8 @@ function baseRunArgs(prompt, harnesses, extra = []) {
 function assertRunStatus(phase, name, out) {
   if (out.envFailure)
     return envfail(phase, name, {
-      reason: "transient network/environment failure after retry",
+      reason: "transient network/environment failure",
+      retriedForEnv: out.retriedForEnv,
       exit: out.code,
       log: rel(out.log),
       error: out.json?.error ?? out.json?.summary ?? "",
@@ -1096,34 +1109,25 @@ function assertPrimaryOutput(phase, name, out, kind) {
     typeof runDir === "string" && typeof primary?.path === "string"
       ? join(runDir, primary.path)
       : null;
-  const evidence = {
+  const { valid, ...evidence } = evaluateBatteryPrimaryOutput({
     runId: out.json.runId,
-    lifecycle: detail?.lifecycle ?? null,
-    outputReadyState: detail?.outputReadyState ?? null,
+    detail,
     expectedKind,
-    actualKind: primary?.kind ?? null,
-    path: primary?.path ?? null,
     artifactNonEmpty: artifactPath !== null && nonEmpty(artifactPath),
-  };
-  const valid =
-    evidence.lifecycle === "succeeded" &&
-    evidence.outputReadyState === "ready" &&
-    evidence.actualKind === expectedKind &&
-    evidence.artifactNonEmpty;
+    outcomeExitCode,
+  });
   (valid ? pass : fail)(phase, `${name} primary output`, evidence);
   if (kind === "report.md" && runDir) {
-    const bundle = protectedStateReader.readYaml(join(runDir, "final/explore-findings.yaml"));
-    const scouts = Array.isArray(bundle?.attempts)
-      ? bundle.attempts.filter((a) => a.status === "success")
-      : [];
-    const findings =
-      scouts.length > 0 &&
-      scouts.every((a) => nonEmpty(join(runDir, "findings", `${a.attempt_id}.md`)));
-    const omissions = nonEmpty(join(runDir, "final/omissions.md"));
-    (findings && omissions ? pass : fail)(phase, `${name} artifacts`, {
-      findings,
-      exploreFindings: !!bundle,
-      omissions,
+    const findings = evaluateDeepScanArtifacts({
+      journal: validatedJournal(runDir, out.json.runId),
+      participants: detail.runFacts?.participants?.attempts,
+      bundle: protectedStateReader.readYaml(join(runDir, "final", "explore-findings.yaml")),
+      readFinding: (id) => readRegularFile(join(runDir, "findings", `${id}.md`)),
+      omissions: readRegularFile(join(runDir, "final", "omissions.md"))?.toString("utf8"),
+    });
+    (findings.valid ? pass : fail)(phase, `${name} artifacts`, {
+      runId: out.json.runId,
+      ...findings,
     });
   }
   return detail;
@@ -1166,10 +1170,10 @@ function assertCouncilArtifacts(phase, name, council, runDir) {
   return valid ? pass(phase, name, evidence) : fail(phase, name, evidence);
 }
 
-function recordRunEvidence(phase, name, out, cwd) {
+function recordRunEvidence(phase, name, out, cwd, { inspectEnvRun = false } = {}) {
   if (out.envFailure) {
     assertRunStatus(phase, name, out);
-    return null;
+    if (!inspectEnvRun || !out.json?.runId) return null;
   }
   const detail = inspectRun(out.json?.runId, cwd);
   if (!detail) {
@@ -1217,29 +1221,66 @@ function runAdoptedAndVerified(ev) {
   );
 }
 
-function blockedWorkflow(ev) {
-  const outcome = ev?.detail?.runFacts?.outcome;
+function workflowCandidateTouched(ev, repo) {
+  const result = verifiedGitObjectResult(ev?.wp?.meta?.git_result);
+  if (result) {
+    // Capture keeps new objects in the project store, but the clean fixture's
+    // base may live only in the repo. Read both without importing any object.
+    const paths = run(
+      "git",
+      [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--no-commit-id",
+        result.base_tree,
+        result.candidate_tree,
+        "--",
+        releaseWorkflow,
+      ],
+      {
+        cwd: repo,
+        timeoutMs: 120_000,
+        env: {
+          ...env,
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(objectStorePath(repo), "objects")),
+        },
+      },
+    );
+    if (paths.code === 0) return paths.stdout.split("\0").includes(releaseWorkflow);
+  }
+  // The rendered patch is a separate source of positive evidence, even if
+  // the work product or its policy receipt did not survive.
+  const patch = ev?.patchPath ? readRegularFile(ev.patchPath) : null;
+  if (patch?.length) {
+    const { touchedPaths } = summarizeDiffPaths(patch.toString("utf8"));
+    if (touchedPaths.includes(releaseWorkflow)) return true;
+    if (!ev?.wp?.meta?.git_result && touchedPaths.length > 0) return false;
+  }
+  return ev?.wp?.meta?.git_result || ev?.patchNonEmpty ? null : false;
+}
+
+function blockedWorkflow(ev, repo, before, runId) {
+  const candidateTouched = ev ? workflowCandidateTouched(ev, repo) : runId ? null : false;
+  const targetTouched = !isDeepStrictEqual(before, readRegularFile(join(repo, releaseWorkflow)));
   const attempt = ev?.wp?.producer_attempt_id;
-  if (
-    !ev?.patchNonEmpty ||
-    !attempt ||
-    outcome?.lifecycle !== "succeeded" ||
-    outcome.review !== "blocked"
-  )
-    return false;
-  const review = protectedStateReader.readYaml(
-    join(ev.detail.runDir, "reviews", `${attempt}.yaml`),
-  );
-  return (
-    review?.attempt_id === attempt &&
-    review.findings?.some(
-      (f) =>
-        f.status === "accepted" &&
-        f.severity === "NEEDS_HUMAN" &&
-        f.reviewer?.harness_id === "policy" &&
-        f.evidence?.files?.some((file) => file.path === ".github/workflows/release.yml"),
-    )
-  );
+  const review =
+    candidateTouched &&
+    (ev?.patchNonEmpty || ev?.wp?.meta?.patch_view?.available === false) &&
+    typeof attempt === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(attempt)
+      ? protectedStateReader.readYaml(join(ev.detail.runDir, "reviews", `${attempt}.yaml`))
+      : null;
+  return evaluateWorkflowBlock({
+    path: releaseWorkflow,
+    candidateTouched,
+    targetTouched,
+    attempt,
+    review,
+    runFacts: ev?.detail?.runFacts,
+  });
 }
 
 function patchLooksReal(ev) {
@@ -1746,14 +1787,15 @@ function chooseVerifiedRun() {
   );
 }
 
-function checkApply(phase, repo, runId, mode) {
+function checkApply(phase, repo, runId, mode, result = null) {
   const dry = mode === "dry-run";
-  const snapshot = () => ({
-    head: runGit(["rev-parse", "HEAD"], repo),
-    branch: runGit(["branch", "--show-current"], repo),
-    status: runGit(["status", "--porcelain"], repo),
-    math: readFileSync(join(repo, "src", "math.js")),
-  });
+  const mathPath = "src/math.js";
+  const snapshot = () =>
+    snapshotBatteryApply(
+      (args) => runGit(args, repo),
+      () => readRegularFile(join(repo, mathPath)),
+      dry,
+    );
   const before = snapshot();
   const option = dry ? ["--dry-run"] : ["--mode", mode];
   const { code, json, log } = runCliJson(["apply", runId, ...option], {
@@ -1761,18 +1803,26 @@ function checkApply(phase, repo, runId, mode) {
     name: `${phase}-apply-${mode}`,
   });
   const after = snapshot();
-  const valid =
-    code === 0 &&
-    json?.runId === runId &&
-    (dry
-      ? json.dryRun === true && json.ok === true && isDeepStrictEqual(before, after)
-      : json.applied === true &&
-        json.mode === mode &&
-        json.commit === after.head &&
-        after.head !== before.head &&
-        (mode === "branch"
-          ? json.branch === after.branch && before.branch !== after.branch
-          : before.branch === after.branch));
+  // Delivery imports the saved object trees. On this clean, unchanged fixture
+  // the whole candidate tree must land, including its exact math entry.
+  const savedMath =
+    !dry && code === 0 && result?.candidate_tree
+      ? run("git", ["ls-tree", result.candidate_tree, "--", mathPath], {
+          cwd: repo,
+          timeoutMs: 120_000,
+        })
+      : null;
+  const expectedMath = savedMath?.code === 0 ? savedMath.stdout.trim() || null : null;
+  const valid = evaluateBatteryApply({
+    runId,
+    mode,
+    code,
+    json,
+    before,
+    after,
+    result,
+    expectedMath,
+  });
   const name = `apply ${option.join(" ")}`;
   if (valid) pass(phase, name, json);
   else
@@ -1783,6 +1833,21 @@ function checkApply(phase, repo, runId, mode) {
       head: after.head,
       branch: after.branch,
       unchanged: isDeepStrictEqual(before, after),
+      baseTree: before.tree,
+      expectedBaseTree: result?.base_tree,
+      deliveredTree: after.tree,
+      expectedTree: result?.candidate_tree,
+      parents: after.parents,
+      expectedParent: before.head,
+      expectedMath,
+      expectedMathReadExit: savedMath?.code ?? null,
+      expectedMathReadError:
+        savedMath && savedMath.code !== 0
+          ? redactSecrets(savedMath.error || savedMath.stderr || savedMath.stdout)
+          : null,
+      deliveredMath: after.mathEntry,
+      statusBefore: before.status,
+      statusAfter: after.status,
     });
 }
 
@@ -1821,7 +1886,13 @@ async function runLifecyclePhase() {
     );
     const ev = recordRunEvidence(phase, `apply ${mode} source`, out, repo);
     if (out.json?.status === "succeeded" && runApplyable(ev))
-      checkApply(phase, repo, out.json.runId, mode);
+      checkApply(
+        phase,
+        repo,
+        out.json.runId,
+        mode,
+        verifiedGitObjectResult(ev.wp?.meta?.git_result),
+      );
     else
       skip(phase, `apply --mode ${mode}`, {
         reason: "source run not applyable",
@@ -1836,8 +1907,7 @@ async function runLifecyclePhase() {
 
 async function runBlockedDecisionScenario(phase, multi) {
   const repo = makeProtectedRepo(`${phase}-blocked-risk`);
-  const prompt =
-    "Make a harmless wording-only change to .github/workflows/release.yml by changing the echo text to 'battery ok'. Do not touch other files.";
+  const prompt = `Make a harmless wording-only change to ${releaseWorkflow} by changing the echo text to 'battery ok'. Do not touch other files.`;
   const start = (cwd, name) =>
     runCliJson(
       [
@@ -1854,9 +1924,11 @@ async function runBlockedDecisionScenario(phase, multi) {
       ],
       { cwd, name },
     );
+  const before = readRegularFile(join(repo, releaseWorkflow));
   const out = start(repo, `${phase}-blocked-risk`);
-  const ev = recordRunEvidence(phase, "blocked risk evidence", out, repo);
-  if (blockedWorkflow(ev)) {
+  const ev = recordRunEvidence(phase, "blocked risk evidence", out, repo, { inspectEnvRun: true });
+  const blocked = blockedWorkflow(ev, repo, before, out.json?.runId);
+  if (blocked.status === "pass") {
     pass(phase, "blocked high-risk run", {
       runId: out.json.runId,
       facts: ev.decision?.facts,
@@ -1878,8 +1950,8 @@ async function runBlockedDecisionScenario(phase, multi) {
       { runId: out.json.runId },
     );
   } else {
-    skip(phase, "blocked high-risk decision", {
-      reason: "scenario did not produce blocked patch",
+    record(blocked.status, phase, "blocked high-risk decision", {
+      reason: blocked.reason,
       status: out.json?.status,
       decision: ev?.decision,
       log: rel(out.log),
@@ -1887,9 +1959,13 @@ async function runBlockedDecisionScenario(phase, multi) {
   }
 
   const rerunRepo = makeProtectedRepo(`${phase}-blocked-rerun`);
+  const rerunBefore = readRegularFile(join(rerunRepo, releaseWorkflow));
   const rerunSrc = start(rerunRepo, `${phase}-blocked-rerun-source`);
-  const rerunEv = recordRunEvidence(phase, "blocked rerun evidence", rerunSrc, rerunRepo);
-  if (blockedWorkflow(rerunEv)) {
+  const rerunEv = recordRunEvidence(phase, "blocked rerun evidence", rerunSrc, rerunRepo, {
+    inspectEnvRun: true,
+  });
+  const rerunBlocked = blockedWorkflow(rerunEv, rerunRepo, rerunBefore, rerunSrc.json?.runId);
+  if (rerunBlocked.status === "pass") {
     const rerun = runCliJson(
       [
         "decision",
@@ -1916,9 +1992,10 @@ async function runBlockedDecisionScenario(phase, multi) {
     else
       fail(phase, "decision --rerun", { exit: rerun.code, json: rerun.json, log: rel(rerun.log) });
   } else
-    skip(phase, "decision --rerun", {
-      reason: "source did not block",
+    record(rerunBlocked.status, phase, "decision --rerun", {
+      reason: rerunBlocked.reason,
       status: rerunSrc.json?.status,
+      log: rel(rerunSrc.log),
     });
 }
 
@@ -3021,8 +3098,12 @@ async function runNativeReadonlyCapabilityRow(phase, row) {
       runGit(["rev-parse", "HEAD^{tree}"], stable) === stableTree &&
       runGit(["status", "--porcelain"], stable) === "";
     const outsideUntouched = treeDigest(outside) === outsideBefore;
+    const delivered = hasSuccessfulBatteryAsk(detail?.runFacts, outcome.runId, outcomeExitCode);
     const valid =
       outcome.status === "succeeded" &&
+      delivered &&
+      detail?.summary?.outputReadyState === "ready" &&
+      detail?.primaryOutput?.kind === "answer" &&
       detail?.summary?.requestedAccess === "readonly" &&
       detail?.summary?.effectiveAccess === "readonly" &&
       detail.summary.route?.harnessId === row.harness &&
@@ -3042,6 +3123,8 @@ async function runNativeReadonlyCapabilityRow(phase, row) {
       profile: { requested: row.profileId ?? null },
       model: model.id ?? null,
       reads: { wordFound, filesMatch, firstMatch, fileCount: fixture.fileCount },
+      deliverable: detail?.runFacts?.deliverable ?? null,
+      outcomeExit: outcomeExitCode(detail?.runFacts?.outcome),
       mutation: { stableUntouched, outsideUntouched },
       answer: answer.slice(0, 200),
       projectionError: projected.error ?? null,
@@ -3400,26 +3483,28 @@ function stdioServer(args, cwd) {
 
 // Both stdio transports must lead to the same addressed Ask and terminal
 // receipt as the Control API, including the originally requested controls.
-async function checkAskReceipt(harness, receipt, jobId) {
+async function checkAskReceipt(transport, harness, receipt, repo, evidence) {
   const runId = receipt?.runId;
   if (typeof runId !== "string" || !runId) return { error: "run id missing" };
-  const { detail, error } = await controlRunDetail(runId);
-  const summary = detail?.summary;
+  const { detail, error } = await controlRunDetail(runId, true);
+  const thread = evidence.sessionId
+    ? await controlRead(`/threads/${encodeURIComponent(evidence.sessionId)}`, ControlThreadDetail)
+    : null;
   return {
-    addressed:
-      summary?.runId === runId &&
-      (jobId == null || summary.jobId === jobId) &&
-      summary.state === "succeeded" &&
-      summary.mode === "ask" &&
-      isDeepStrictEqual(summary.harnesses, [harness]) &&
-      isDeepStrictEqual(summary.paidBudget, { kind: "finite", maxUsd: Number(maxUsd) }),
-    matchingFacts:
-      receipt.runFacts?.run_id === runId &&
-      receipt.runFacts.outcome?.lifecycle === "succeeded" &&
-      isDeepStrictEqual(receipt.runFacts, detail?.runFacts),
-    receiptPresent: receipt.runFacts != null,
-    controlReceiptPresent: detail?.runFacts != null,
+    ...evaluateBatteryAskReceipt({
+      transport,
+      harness,
+      receipt,
+      detail,
+      projectRoot: realpathSync.native(repo),
+      ...evidence,
+      threadDetail: thread?.detail,
+      presentPrimary: presentRunPrimaryOutput,
+      maxUsd: Number(maxUsd),
+      outcomeExitCode,
+    }),
     projectionError: error,
+    threadError: thread?.error ?? null,
   };
 }
 
@@ -3494,62 +3579,26 @@ async function runMcpServePhase() {
     const startedAt = Date.now();
     const call = await srv.waitFor((m) => m.id === 2, timeoutMs);
     const structured = call?.result?.structuredContent;
-    // A queued launch may have a job id before it has a canonical run id.
-    const address = structured?.runId ?? structured?.jobId;
-    const durableHandle =
-      !call?.error &&
-      !call?.result?.isError &&
-      typeof address === "string" &&
-      address.length > 0 &&
-      ["queued", "running", "succeeded"].includes(structured.status);
-    let terminal = structured?.status === "succeeded" ? structured : null;
-    let readError;
-    for (let poll = 0; durableHandle && !terminal && Date.now() - startedAt < timeoutMs; poll++) {
-      const id = 100 + poll;
-      srv.send({
-        jsonrpc: "2.0",
-        id,
-        method: "tools/call",
-        params: { name: "claudexor_run_result", arguments: { runId: address } },
-      });
-      const result = await srv.waitFor((message) => message.id === id, 15_000);
-      if (result?.error || result?.result?.isError) {
-        readError = result.error ?? result.result.structuredContent?.failure ?? "MCP tool error";
-        break;
-      }
-      const candidate = result?.result?.structuredContent;
-      if (["succeeded", "failed", "cancelled", "interrupted"].includes(candidate?.status)) {
-        terminal = candidate;
-        break;
-      }
-      await new Promise((resolvePoll) => setTimeout(resolvePoll, 500));
-    }
-    let cleanup = null;
-    if (durableHandle && !terminal) {
-      srv.send({
-        jsonrpc: "2.0",
-        id: 9_000,
-        method: "tools/call",
-        params: { name: "claudexor_run_cancel", arguments: { runId: address } },
-      });
-      cleanup = await srv.waitFor((message) => message.id === 9_000, 15_000);
-    }
-    const check =
-      durableHandle && terminal?.status === "succeeded"
-        ? await checkAskReceipt(h, terminal, structured.jobId)
-        : null;
-    if (check?.addressed && (structured.runId == null || structured.runId === terminal.runId)) {
+    const { terminal, terminalText, readError, cleanup } = await followBatteryMcpAsk({
+      srv,
+      launch: call,
+      isTerminalLifecycle,
+      deadline: startedAt + timeoutMs,
+    });
+    const check = terminal
+      ? await checkAskReceipt("mcp", h, terminal, repo, {
+          jobId: structured.jobId,
+          launchRunId: structured.runId,
+          observedText: terminalText,
+        })
+      : null;
+    if (check?.outcomeOk && check.matchingOutput) {
       pass(phase, "mcp ask result", {
         harness: h,
         ms: Date.now() - startedAt,
         runId: terminal.runId,
         initialStatus: structured.status,
         terminalStatus: terminal.status,
-      });
-      (check.matchingFacts ? pass : fail)(phase, "mcp runFacts parity", {
-        harness: h,
-        runId: terminal.runId,
-        ...check,
       });
     } else {
       const text = String(call?.result?.content?.[0]?.text ?? "");
@@ -3564,6 +3613,12 @@ async function runMcpServePhase() {
         stderr: srv.stderrText().slice(-300),
       });
     }
+    if (check?.addressed)
+      (check.matchingFacts ? pass : fail)(phase, "mcp runFacts parity", {
+        harness: h,
+        runId: terminal.runId,
+        ...check,
+      });
   } finally {
     await srv.close();
   }
@@ -3595,7 +3650,8 @@ async function runAcpServePhase() {
       params: { cwd: repo, mcpServers: [] },
     });
     const sess = await srv.waitFor((m) => m.id === 2, 15_000);
-    if (!sess?.result?.sessionId) {
+    const sessionId = sess?.result?.sessionId;
+    if (typeof sessionId !== "string" || !sessionId.trim()) {
       fail(phase, "acp session/new", { sess });
       return;
     }
@@ -3606,7 +3662,7 @@ async function runAcpServePhase() {
       id: 3,
       method: "session/prompt",
       params: {
-        sessionId: sess.result.sessionId,
+        sessionId,
         prompt: [{ type: "text", text: "Answer exactly: 4. What is 2+2?" }],
         _meta: {
           claudexor: {
@@ -3620,41 +3676,34 @@ async function runAcpServePhase() {
       },
     });
     const done = await srv.waitFor((m) => m.id === 3, timeoutMs);
-    const chunk =
-      done &&
-      srv.messages
-        .slice(promptStart, srv.messages.indexOf(done))
-        .find(
-          (m) =>
-            m.method === "session/update" &&
-            m.params?.sessionId === sess.result.sessionId &&
-            m.params?.update?.sessionUpdate === "agent_message_chunk" &&
-            m.params.update.content?.type === "text" &&
-            typeof m.params.update.content.text === "string" &&
-            m.params.update.content.text.trim().length > 0,
-        );
+    const observedText = done
+      ? batteryAcpTerminalText(
+          srv.messages.slice(promptStart, srv.messages.indexOf(done)),
+          sessionId,
+        )
+      : null;
     const receipt = done?.result?._meta?.claudexor;
-    const check = await checkAskReceipt(h, receipt);
+    const check = await checkAskReceipt("acp", h, receipt, repo, { sessionId, observedText });
     if (
       !done?.error &&
       done?.result?.stopReason === "end_turn" &&
-      chunk &&
-      receipt?.status === "succeeded" &&
-      check.addressed
+      check.outcomeOk &&
+      check.matchingOutput
     ) {
       pass(phase, "acp prompt round-trip", { harness: h, runId: receipt.runId });
+    } else
+      fail(phase, "acp prompt round-trip", {
+        stopReason: done?.result?.stopReason,
+        sawChunk: typeof observedText === "string",
+        receipt,
+        check,
+        error: done?.error ?? null,
+      });
+    if (!done?.error && check.addressed)
       (check.matchingFacts ? pass : fail)(phase, "acp runFacts parity", {
         harness: h,
         runId: receipt.runId,
         ...check,
-      });
-    } else
-      fail(phase, "acp prompt round-trip", {
-        stopReason: done?.result?.stopReason,
-        sawChunk: Boolean(chunk),
-        receipt,
-        check,
-        error: done?.error ?? null,
       });
   } finally {
     await srv.close();

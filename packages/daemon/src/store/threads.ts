@@ -19,6 +19,7 @@ import {
   resumeMapFrom,
   rollbackProfileContinuityMutation,
   stampContinuity,
+  staleSession,
 } from "../thread-lane-checkpoints.js";
 import { reduceThreadLifecycle, type ThreadLifecycleAction } from "../thread-lifecycle.js";
 import { deriveThreadTitle } from "../thread-title.js";
@@ -426,8 +427,11 @@ export class SqlThreadStore {
     nativeSessionId: string,
     observedModel?: string | null,
     profileId: string | null = null,
+    movedFrom?: string | null,
+    checkpointTurnId?: string | null,
   ): void {
-    const existing = this.sessionsForThread(threadId).find(
+    const sessions = this.sessionsForThread(threadId);
+    const existing = sessions.find(
       (s) =>
         s.thread_id === threadId &&
         s.harness_id === harnessId &&
@@ -445,7 +449,25 @@ export class SqlThreadStore {
     const nextThread = thread
       ? ThreadSchema.parse({ ...thread, updated_at: session.updated_at })
       : undefined;
-    this.commit({ sessions: [session], ...(nextThread ? { threads: [nextThread] } : {}) });
+    const moved =
+      movedFrom !== undefined && movedFrom !== profileId
+        ? sessions
+            .filter(
+              (s) =>
+                s.harness_id === harnessId &&
+                s.profile_id === movedFrom &&
+                s.state === "live" &&
+                s.native_session_id === nativeSessionId,
+            )
+            .map(staleSession)
+        : [];
+    this.commit({
+      sessions: [session, ...moved],
+      ...(nextThread ? { threads: [nextThread] } : {}),
+      ...(checkpointTurnId
+        ? { checkpoints: [makeLaneCheckpoint(threadId, harnessId, profileId, checkpointTurnId)] }
+        : {}),
+    });
   }
 
   /** Advance a lane's checkpoint to `turnId` (INV-137): the lane

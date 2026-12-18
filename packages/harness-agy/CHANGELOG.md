@@ -1,5 +1,25 @@
 # @claudexor/harness-agy
 
+## 6.8.0
+
+### Patch Changes
+
+- 44f57cf: Report Google's refusal of a signed-in Antigravity account in its current location (#793) when the profile's own `/model` check, or an Accounts quota read of that profile, states it in a recognized form: the profile shows `available` with a failed vendor verification and Google's refusal sentence as its only detail instead of an unknown status, and Claudexor neither asks for nor automatically starts a sign-in as a cure. A later sign-in rejection from an Accounts quota read of that profile replaces the refusal on its card. HTTP readers get the typed `verification_reason: "unsupported_location"` only with the `x-claudexor-profile-reasons: 1` header. A refusal written only to agy's log file still shows as unknown. The Antigravity entry in `docs/INTEGRATIONS.md` covers the recognized forms, earlier clients and deployment order.
+- Updated dependencies [44f57cf]
+- Updated dependencies [c03da54]
+- Updated dependencies [3018581]
+- Updated dependencies [d0609aa]
+- Updated dependencies [598ec41]
+- Updated dependencies [598ec41]
+- Updated dependencies [04a4ad7]
+- Updated dependencies
+- Updated dependencies [c761f44]
+- Updated dependencies [4aec497]
+- Updated dependencies [598ec41]
+  - @claudexor/schema@6.8.0
+  - @claudexor/core@6.8.0
+  - @claudexor/util@6.8.0
+
 ## 6.7.0
 
 ### Patch Changes

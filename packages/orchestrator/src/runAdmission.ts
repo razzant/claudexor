@@ -178,6 +178,10 @@ export function prepareRunAdmission(
     ...resolved,
     runId,
     taskId: resolved.taskId ?? newId("task"),
+    // A Continue with unverified move recovery can invalidate its own cached binding.
+    ...(resolved.continuation && resolved.resumeSessions
+      ? { resumeSessions: { ...resolved.resumeSessions } }
+      : {}),
     onDelegatedLedgerAttached,
   };
   if (resolved.delegate === true) {

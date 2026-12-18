@@ -12,6 +12,13 @@ import { describe, expect, it } from "vitest";
 import { runCodexAppServer } from "./app-server-run.js";
 
 type Frame = Record<string, unknown>;
+type RetryWire = {
+  duringAuthorization?: Frame[];
+  beforeReply?: Frame[];
+  afterReply?: Frame[];
+  onFirstRetryRead?: Frame[];
+  closing?: Frame[];
+};
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -44,6 +51,7 @@ function approvalPeer(
     grant?: { root: string; sandbox: Frame };
     order?: "before-dispatch" | "reply-after-approval";
     beforeThreadReply?: Frame;
+    handback?: RetryWire;
   } = {},
 ) {
   const writes: Frame[] = [];
@@ -52,6 +60,7 @@ function approvalPeer(
   let wake: (() => void) | undefined;
   let stopped = false;
   let turnCount = 0;
+  let retryRead = false;
   let close!: () => void;
   const closed = new Promise<void>((resolve) => {
     close = resolve;
@@ -135,6 +144,12 @@ function approvalPeer(
           turnCount += 1;
           if (method === "item/autoApprovalReview/completed") {
             const turnId = `turn-approval-${turnCount}`;
+            if (turnCount === 2 && peerOptions.handback) {
+              for (const next of peerOptions.handback.beforeReply ?? []) push(next);
+              push({ id: frame["id"], result: { turn: { id: turnId } } });
+              for (const next of peerOptions.handback.afterReply ?? []) push(next);
+              return;
+            }
             push({
               method: "turn/started",
               params: { threadId: "thread-approval", turn: { id: turnId } },
@@ -198,6 +213,7 @@ function approvalPeer(
         }
         if (frame["method"] === "thread/approveGuardianDeniedAction") {
           wroteApproval.resolve(frame);
+          for (const next of peerOptions.handback?.duringAuthorization ?? []) push(next);
           push({ id: frame["id"], result: {} });
         }
         if (frame["id"] === approvalId && frame["method"] === undefined) {
@@ -222,8 +238,16 @@ function approvalPeer(
             },
           });
         }
-        if (frame["method"] === "thread/read")
-          push({ id: frame["id"], result: { thread: { status: { type: "idle" } } } });
+        if (frame["method"] === "thread/read") {
+          const firstRetryRead =
+            turnCount === 2 && !retryRead && peerOptions.handback?.onFirstRetryRead;
+          if (firstRetryRead) {
+            retryRead = true;
+            for (const next of firstRetryRead) push(next);
+          }
+          const type = firstRetryRead ? "active" : "idle";
+          push({ id: frame["id"], result: { thread: { status: { type } } } });
+        }
         if (frame["method"] === "thread/goal/get")
           push({ id: frame["id"], result: { goal: { status: "complete" } } });
         if (frame["method"] === "thread/backgroundTerminals/list")
@@ -231,6 +255,7 @@ function approvalPeer(
         if (frame["method"] === "turn/interrupt") push({ id: frame["id"], result: {} });
       },
       end() {
+        if (!stopped) for (const next of peerOptions.handback?.closing ?? []) push(next);
         stopped = true;
         close();
         wake?.();
@@ -594,6 +619,357 @@ describe("Codex app-server approval relay", () => {
       expect(events.filter((event) => event.final).at(-1)?.text).toBe("Verified after retry");
     },
   );
+
+  const prior = "turn-approval-1";
+  const retry = "turn-approval-2";
+  const failedQuotaTurn = (turnId: string): Frame => ({
+    method: "turn/completed",
+    params: {
+      threadId: "thread-approval",
+      turn: {
+        id: turnId,
+        status: "failed",
+        error: { message: "fixture rejected the turn", codexErrorInfo: "usageLimitExceeded" },
+        items: [],
+      },
+    },
+  });
+  const statusError: Frame = {
+    method: "thread/status/changed",
+    params: { threadId: "thread-approval", status: { type: "systemError" } },
+  };
+  const answerItem = (turnId: string, text: string): Frame => ({
+    method: "item/completed",
+    params: {
+      threadId: "thread-approval",
+      turnId,
+      item: { id: "handoff-answer", type: "agentMessage", text },
+    },
+  });
+  const completedRetry: Frame = {
+    method: "turn/completed",
+    params: { threadId: "thread-approval", turn: { id: retry, status: "completed", items: [] } },
+  };
+  const authorizedHandback = async (handback: RetryWire, exact?: "fresh") => {
+    const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {}, {}, { handback });
+    const run = startApprovalRun(
+      peer,
+      undefined,
+      "workspace_write",
+      undefined,
+      exact ? { exact } : {},
+    );
+    run.reply(answer(await observedRequest(run), ["Authorize one retry"]));
+    const events = await bounded(run.done);
+    expect(peer.writes.filter((frame) => frame["method"] === "turn/start").length).toBe(2);
+    return events;
+  };
+
+  it("D1b wire: retires a prior refusal as soon as the authorized retry is sent", async () => {
+    const events = await authorizedHandback({ beforeReply: [failedQuotaTurn(prior)] });
+    expect(events.filter((event) => event.rate_limit).length).toBe(0);
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+    expect(events.filter((event) => event.final).length).toBe(1);
+    expect(events.find((event) => event.type === "error")?.error).toBe(
+      "Codex app-server settled without an attributable retry completion",
+    );
+  });
+
+  it("D1b wire: retires failure frames queued before the authorized retry write", async () => {
+    const events = await authorizedHandback({ duringAuthorization: [failedQuotaTurn(prior)] });
+    expect(events.find((event) => event.type === "error")?.error).toBe(
+      "Codex app-server settled without an attributable retry completion",
+    );
+    expect(events.filter((event) => event.rate_limit).length).toBe(0);
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+  });
+
+  it("D1b wire: an unconfirmed retry start cannot offer an MCP approval", async () => {
+    const unbound = "uncorrelated-turn";
+    const peer = approvalPeer(
+      "item/autoApprovalReview/completed",
+      "unused",
+      {},
+      {},
+      {
+        handback: {
+          beforeReply: [
+            {
+              method: "turn/started",
+              params: { threadId: "thread-approval", turn: { id: unbound } },
+            },
+            {
+              id: "unbound-approval",
+              method: "mcpServer/elicitation/request",
+              params: {
+                threadId: "thread-approval",
+                turnId: unbound,
+                serverName: "fixture",
+                mode: "form",
+                message: "Confirm fixture",
+                requestedSchema: { type: "object", properties: {} },
+              },
+            },
+          ],
+          afterReply: [answerItem(retry, "new answer"), completedRetry],
+        },
+      },
+    );
+    const run = startApprovalRun(peer, undefined, "workspace_write");
+    run.reply(answer(await observedRequest(run), ["Authorize one retry"]));
+    const events = await bounded(run.done);
+    const response = peer.writes.find((frame) => frame["id"] === "unbound-approval");
+    expect((response?.["result"] as Frame | undefined)?.["action"]).toBe("decline");
+    expect(events.filter((event) => event.type === "interaction_requested").length).toBe(1);
+    expect(events.filter((event) => event.final).at(-1)?.text).toBe("new answer");
+  });
+
+  it("D1b wire: keeps a confirmed retry refusal before its start notification", async () => {
+    const events = await authorizedHandback({
+      beforeReply: [failedQuotaTurn(prior), statusError, failedQuotaTurn(retry)],
+    });
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(retry);
+    const limits = events.filter((event) => event.rate_limit);
+    expect(limits.length).toBe(1);
+    expect(limits[0]?.rate_limit?.reopening).toBe("unknown");
+  });
+
+  it("D1b wire: keeps a confirmed retry refusal written during teardown", async () => {
+    const events = await authorizedHandback({
+      afterReply: [failedQuotaTurn(prior)],
+      closing: [failedQuotaTurn(retry)],
+    });
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(retry);
+    const limits = events.filter((event) => event.rate_limit);
+    expect(limits.length).toBe(1);
+    expect(limits[0]?.rate_limit?.reopening).toBe("unknown");
+  });
+
+  it("S3 wire: keeps early file details for a request after the retry reply", async () => {
+    const item = {
+      type: "fileChange",
+      id: "retry-file",
+      changes: [{ path: "smoke.txt", kind: { type: "add" }, diff: "+safe\n" }],
+    };
+    const root = { threadId: "thread-approval", turnId: retry };
+    const events = await authorizedHandback({
+      beforeReply: [{ method: "item/started", params: { ...root, item } }],
+      afterReply: [
+        {
+          id: "file-after-reply",
+          method: "item/fileChange/requestApproval",
+          params: { ...root, itemId: item.id },
+        },
+        answerItem(retry, "done"),
+        completedRetry,
+      ],
+    });
+    const requests = events.filter((e) => e.type === "interaction_requested");
+    expect(requests.length).toBe(2);
+    expect(requests[1]?.interaction?.questions[0]?.question).toContain("smoke.txt");
+  });
+
+  const standaloneRefusal = (turnId: string): Frame => ({
+    method: "error",
+    params: {
+      threadId: "thread-approval",
+      turnId,
+      willRetry: false,
+      error: { message: "fixture rejected the turn", codexErrorInfo: "usageLimitExceeded" },
+    },
+  });
+
+  it.each([
+    {
+      name: "before reply",
+      wire: { beforeReply: [failedQuotaTurn(prior), statusError, standaloneRefusal(retry)] },
+    },
+    {
+      name: "after reply",
+      wire: { afterReply: [failedQuotaTurn(prior), standaloneRefusal(retry), statusError] },
+    },
+    {
+      name: "during shutdown",
+      wire: {
+        afterReply: [failedQuotaTurn(prior)],
+        closing: [standaloneRefusal(retry), statusError],
+      },
+    },
+    {
+      name: "after successful completion",
+      wire: {
+        afterReply: [answerItem(retry, "voided answer"), completedRetry],
+        closing: [statusError, standaloneRefusal(retry)],
+      },
+    },
+  ])(
+    "S3 wire: a confirmed retry's standalone refusal $name does not need a failed turn completion",
+    async ({ wire }) => {
+      for (const exact of [undefined, "fresh"] as const) {
+        const events = await authorizedHandback(wire, exact);
+        expect(events.find((event) => event.type === "error")?.error).toBe(
+          "Codex app-server thread settled in systemError",
+        );
+        const limits = events.filter((event) => event.rate_limit);
+        expect(limits.length).toBe(1);
+        expect(limits[0]?.rate_limit?.reopening).toBe("unknown");
+        const payload = events.at(-1)?.payload;
+        expect(payload?.["native_turn_id"]).toBe(retry);
+        expect((payload?.["vendor_failure"] as Frame | undefined)?.["code"]).toBe(
+          "usageLimitExceeded",
+        );
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "prior turn's typed error",
+      wire: { afterReply: [failedQuotaTurn(prior), standaloneRefusal(prior), statusError] },
+    },
+    {
+      name: "unrelated error before retry identity",
+      wire: {
+        beforeReply: [failedQuotaTurn(prior), statusError, standaloneRefusal("not-the-retry")],
+      },
+    },
+  ])("S3 wire: $name cannot authorize acting on a retry refusal", async ({ wire }) => {
+    const events = await authorizedHandback(wire);
+    expect(events.find((event) => event.type === "error")?.error).toBe(
+      "Codex app-server thread settled in systemError",
+    );
+    expect(events.filter((event) => event.rate_limit).length).toBe(0);
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+  });
+
+  it.each([undefined, "fresh"] as const)(
+    "S3 wire: an idle notification after stale completion settles the confirmed retry (exact: %s)",
+    async (exact) => {
+      const events = await authorizedHandback(
+        {
+          afterReply: [failedQuotaTurn(prior)],
+          onFirstRetryRead: [
+            {
+              method: "thread/status/changed",
+              params: { threadId: "thread-approval", status: { type: "idle" } },
+            },
+          ],
+        },
+        exact,
+      );
+      expect(events.find((event) => event.type === "error")?.error).toBe(
+        "Codex app-server settled without an attributable retry completion",
+      );
+      expect(events.filter((event) => event.rate_limit).length).toBe(0);
+      expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+    },
+  );
+
+  it.each([undefined, "fresh"] as const)(
+    "C4 wire: an unrelated warning cannot stall idle retry settlement (exact: %s)",
+    async (exact) => {
+      const message = "fixture nonterminal warning";
+      const events = await authorizedHandback(
+        {
+          afterReply: [failedQuotaTurn(prior)],
+          onFirstRetryRead: [
+            {
+              method: "thread/status/changed",
+              params: { threadId: "thread-approval", status: { type: "idle" } },
+            },
+            { method: "warning", params: { threadId: "thread-approval", message } },
+          ],
+        },
+        exact,
+      );
+      expect(events.filter((event) => event.text === message)).toHaveLength(1);
+      expect(events.find((event) => event.type === "error")?.error).toBe(
+        "Codex app-server settled without an attributable retry completion",
+      );
+      expect(events.filter((event) => event.rate_limit)).toHaveLength(0);
+      expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+    },
+  );
+
+  it.each([undefined, "fresh"] as const)(
+    "C5 wire: a stale completion wakes settlement despite an already queued warning (exact: %s)",
+    async (exact) => {
+      const message = "fixture warning before the retry reply";
+      const events = await authorizedHandback(
+        {
+          beforeReply: [
+            failedQuotaTurn(prior),
+            { method: "warning", params: { threadId: "thread-approval", message } },
+          ],
+        },
+        exact,
+      );
+      expect(events.filter((event) => event.text === message)).toHaveLength(1);
+      expect(events.filter((event) => event.final).map((event) => event.text)).toEqual([
+        "Blocked by policy",
+      ]);
+      expect(events.find((event) => event.type === "error")?.error).toBe(
+        "Codex app-server settled without an attributable retry completion",
+      );
+      expect(events.filter((event) => event.rate_limit)).toHaveLength(0);
+      expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+      expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+    },
+  );
+
+  const delayedRetry = async (order: "beforeReply" | "afterReply", exact?: "fresh") => {
+    const successor = "turn-approval-3";
+    const start = (id: string): Frame => ({
+      method: "turn/started",
+      params: { threadId: "thread-approval", turn: { id } },
+    });
+    const events = await authorizedHandback(
+      {
+        [order]: [
+          answerItem(retry, "retry answer"),
+          completedRetry,
+          start(successor),
+          start(retry),
+          answerItem(successor, "successor answer"),
+          {
+            method: "turn/completed",
+            params: {
+              threadId: "thread-approval",
+              turn: { id: successor, status: "completed", items: [] },
+            },
+          },
+        ],
+      },
+      exact,
+    );
+    expect(events.filter((event) => event.final).at(-1)?.text).toBe("successor answer");
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(successor);
+    expect(events.filter((event) => event.type === "error" || event.rate_limit).length).toBe(0);
+  };
+  it.each([undefined, "fresh"] as const)(
+    "S3 wire: a delayed start of the reply-proven retry cannot reclaim its successor (exact: %s)",
+    (exact) => delayedRetry("afterReply", exact),
+  );
+  it.each([undefined, "fresh"] as const)(
+    "C4 wire: a buffered retry start cannot reclaim its successor (exact: %s)",
+    (exact) => delayedRetry("beforeReply", exact),
+  );
+
+  it("D1b wire: keeps the retry answer without reviving old narration or a delayed start", async () => {
+    const events = await authorizedHandback({
+      beforeReply: [answerItem(prior, "stale answer"), answerItem(retry, "new answer")],
+      afterReply: [
+        { method: "turn/started", params: { threadId: "thread-approval", turn: { id: retry } } },
+        completedRetry,
+      ],
+      closing: [failedQuotaTurn(prior)],
+    });
+    expect(events.filter((event) => event.final).at(-1)?.text).toBe("new answer");
+    expect(events.some((event) => event.text === "stale answer")).toBe(false);
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(retry);
+    expect(events.filter((event) => event.type === "error" || event.rate_limit).length).toBe(0);
+  });
 
   it.each([
     { name: "included window spent", used: 100 },
@@ -999,6 +1375,20 @@ describe("Codex app-server approval relay", () => {
     expect(events.some((event) => event.type === "error")).toBe(false);
     expect(events.filter((event) => event.final).at(-1)?.text).toBe("Blocked by policy");
   });
+
+  it.each([{ turnId: "earlier-turn" }, { threadId: "other-thread" }])(
+    "does not offer an early guardian denial from an unowned root (%j)",
+    async (foreign) => {
+      const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {}, foreign);
+      const run = startApprovalRun(peer, undefined, "workspace_write", undefined, {
+        exact: "fresh",
+      });
+      expect(await bounded(Promise.race([run.asked, run.done.then(() => null)]))).toBeNull();
+      const events = await bounded(run.done);
+      expect(events.filter((event) => event.final).at(-1)?.text).toBe("Blocked by policy");
+      expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
+    },
+  );
 
   it("maps Decline to native cancel when cancel is offered without decline", async () => {
     const peer = approvalPeer(

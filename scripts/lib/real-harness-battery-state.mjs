@@ -45,11 +45,106 @@ const ENGINE_STATUS_FRAME_KEYS = [
   "text",
 ];
 
-function isEngineStatusFramePayload(payload) {
-  const keys = Object.keys(payload);
+function hasExactKeys(value, keys) {
   return (
-    keys.length === ENGINE_STATUS_FRAME_KEYS.length &&
-    ENGINE_STATUS_FRAME_KEYS.every((key) => key in payload)
+    value != null &&
+    typeof value === "object" &&
+    Object.keys(value).length === keys.length &&
+    keys.every((key) => Object.hasOwn(value, key))
+  );
+}
+
+const isId = (id) => typeof id === "string" && id.length > 0;
+const isNullableId = (id) => id === null || isId(id);
+
+function isClaudeWriterCode(code) {
+  return code === "claude_native_resume_open" || code === "claude_native_writer_reaped";
+}
+
+// laneStreamEvents.ts::emitClaudeWriterEvidence writes custody records with
+// the journal timestamp only. The resume opening is recorded before spawn.
+function isClaudeWriterFrame(frame) {
+  const { payload } = frame;
+  return (
+    frame.type === "status" &&
+    frame.harness_id === "claude" &&
+    isId(frame.attempt_id) &&
+    isId(frame.session_id) &&
+    isNullableId(frame.credential_profile_id) &&
+    hasExactKeys(frame, [
+      "harness_id",
+      "attempt_id",
+      "session_id",
+      "credential_profile_id",
+      "type",
+      "payload",
+    ]) &&
+    hasExactKeys(payload, ["code", "native_session_id"]) &&
+    isClaudeWriterCode(payload.code) &&
+    isNullableId(payload.native_session_id)
+  );
+}
+
+const SCOPED_MOVE_CODES = new Set([
+  "native_session_writer_unconfirmed",
+  "native_session_move_source_unverified",
+  "native_session_source_changed",
+  "claude_custody_reconciled",
+]);
+const UNSCOPED_MOVE_CODES = new Set([
+  "native_session_store_unverified",
+  "native_session_move_unresolved",
+]);
+const EPHEMERAL_STORE = "native_session_store_ephemeral";
+
+// emitMoveCustodyStatus writes an engine notice, without a vendor session or
+// timestamp. Only the uncoded carrier refusal is shared by Claude and Codex.
+function moveCustodyFrameStatus(frame) {
+  const { payload, attempt_id, text } = frame;
+  const { code, native_session_move: move } = payload ?? {};
+  const scopedCode = SCOPED_MOVE_CODES.has(code);
+  const unscopedCode = UNSCOPED_MOVE_CODES.has(code);
+  if (!scopedCode && !unscopedCode && code !== EPHEMERAL_STORE && move === undefined) return null;
+  const uncodedRefusal = move === "refused" && hasExactKeys(payload, ["native_session_move"]);
+  const keys = ["harness_id", "type", "title", "text", "payload"];
+  const scoped = !unscopedCode;
+  if (scoped) keys.push("attempt_id");
+  if (
+    (frame.harness_id !== "claude" && !(frame.harness_id === "codex" && uncodedRefusal)) ||
+    frame.type !== "status" ||
+    typeof text !== "string" ||
+    frame.title !== text.slice(0, 500) ||
+    !hasExactKeys(frame, keys) ||
+    (scoped && !isId(attempt_id))
+  )
+    return false;
+  if (scopedCode || unscopedCode) return hasExactKeys(payload, ["code"]);
+  if (move === "refused") {
+    return (
+      uncodedRefusal ||
+      (code === EPHEMERAL_STORE && hasExactKeys(payload, ["native_session_move", "code"]))
+    );
+  }
+  return (
+    (move === "reversed" || move === "kept") &&
+    hasExactKeys(payload, ["native_session_move", "sourceBackup", "target"]) &&
+    isId(payload.sourceBackup) &&
+    isId(payload.target)
+  );
+}
+
+// retainedOutput.ts::publishEarlierSpeech emits this unscoped notice after
+// saving the artifact. Gap and failed notices don't have this success marker.
+function earlierOutputSavedFrameStatus(frame) {
+  const { payload } = frame;
+  if (payload?.earlier_assistant_output_saved === undefined) return null;
+  return (
+    frame.type === "status" &&
+    frame.title === "Earlier assistant text saved" &&
+    frame.text === "The selected earlier text is available as an artifact." &&
+    hasExactKeys(frame, ["type", "title", "text", "payload"]) &&
+    hasExactKeys(payload, ["earlier_assistant_output_saved"]) &&
+    payload.earlier_assistant_output_saved === true
   );
 }
 
@@ -86,14 +181,23 @@ export function validateBatteryRunArtifacts({
     if (event.run_id !== job.runId || event.task_id !== task.task_id) {
       return { valid: false, reason: "artifact_identity_mismatch" };
     }
-    // Exactly one engine status frame is daemon bookkeeping, not adapter
-    // evidence: the workspace release marker (#794) in the shape releaseEnvelope
-    // emits — the fixed phase, the slot named only by released_attempt_id
-    // with its envelope, and NO adapter field. The marker's payload carries
-    // exactly the seven keys the engine emits; any extra key (tool, usage,
-    // credential_route, an adapter identity…) or any missing one makes the
-    // frame adapter evidence again, passing the full validation below. The
-    // shared run/task identity checks above still apply to every frame.
+    if (event.type === "harness.event" && isClaudeWriterCode(event.payload.payload?.code)) {
+      if (!isClaudeWriterFrame(raw.payload)) {
+        return { valid: false, reason: "run_events_missing_or_malformed" };
+      }
+      events.push(event);
+      continue;
+    }
+    if (event.type === "harness.event") {
+      const frame = raw.payload ?? {};
+      const notice = moveCustodyFrameStatus(frame) ?? earlierOutputSavedFrameStatus(frame);
+      if (notice === false) return { valid: false, reason: "run_events_missing_or_malformed" };
+      if (notice === true) {
+        events.push(event);
+        continue;
+      }
+    }
+    // The workspace release marker carries no adapter fields (#794).
     const engineStatusFrame =
       event.type === "harness.event" &&
       event.payload.type === "status" &&
@@ -105,7 +209,7 @@ export function validateBatteryRunArtifacts({
       event.payload.envelope_id.length > 0 &&
       typeof event.payload.title === "string" &&
       typeof event.payload.text === "string" &&
-      isEngineStatusFramePayload(event.payload);
+      hasExactKeys(event.payload, ENGINE_STATUS_FRAME_KEYS);
     if (
       event.type === "harness.started" ||
       (event.type === "harness.event" && !engineStatusFrame)
@@ -138,6 +242,517 @@ export function validateBatteryRunArtifacts({
     return { valid: false, reason: "artifact_identity_mismatch" };
   }
   return { valid: true, reason: null, events, telemetry: parsedTelemetry.data };
+}
+
+function matchesScoutRows(rows, expected) {
+  if (!Array.isArray(rows) || rows.length !== expected.length) return false;
+  const byId = new Map(rows.map((row) => [row?.attempt_id, row]));
+  return expected.every(({ attempt_id, harness_id, status }) => {
+    const row = byId.get(attempt_id);
+    return row?.harness_id === harness_id && row.status === status;
+  });
+}
+
+// recordNoSend writes an attempt-scoped diagnostic. Setup can fail before
+// reserve, so that case has no lease event; its diagnostic has a fixed engine
+// prefix that a provider/harness failure does not supply by itself.
+function hasUnsentScoutFinding(attemptId, error, denial, readFinding) {
+  const budget = denial !== undefined;
+  if (typeof error !== "string") return false;
+  if (
+    budget
+      ? error !== `budget denied before spawn: ${denial.reason ?? "budget lease denied"}`
+      : !error.startsWith("read-only attempt setup failed: ")
+  )
+    return false;
+  const stem = `${attemptId}-${budget ? "budget-denied" : "error"}`;
+  const title = budget ? "not started" : "failed";
+  return readFinding(stem)?.toString("utf8") === `# Explorer ${attemptId} ${title}\n\n${error}\n`;
+}
+
+/** Compare the saved bundle with the terminal roster and this run's event journal.
+ * A reducer can complete successfully, and an interrupted scout can look
+ * successful in telemetry. Neither is an accepted scout report. */
+export function evaluateDeepScanArtifacts({
+  journal,
+  participants,
+  bundle,
+  readFinding,
+  omissions,
+}) {
+  const invalid = (reason) => ({ valid: false, reason });
+  if (!journal.valid) return invalid(journal.reason);
+  if (!Array.isArray(participants)) return invalid("invalid_scout_roster");
+
+  const roster = new Map();
+  for (const row of participants) {
+    if (row.role !== "scout" && row.role !== "reducer") continue;
+    const id = row.attempt_id;
+    if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || roster.has(id)) {
+      return invalid("invalid_scout_roster");
+    }
+    roster.set(id, row);
+  }
+
+  const started = new Set();
+  const activity = new Set();
+  const completions = new Map();
+  const scoutDenials = new Map();
+  let synthesisStarted = false;
+  for (const event of journal.events) {
+    if (event.type === "synthesis.started") synthesisStarted = true;
+    const denied = event.type === "budget.lease.created" && event.payload.granted === false;
+    if (!denied && !["harness.started", "harness.event", "harness.completed"].includes(event.type))
+      continue;
+    const { attempt_id, harness_id } = event.payload;
+    const row = roster.get(attempt_id);
+    if (event.type === "harness.event" && attempt_id === undefined) continue;
+    if (event.type === "harness.event" && isClaudeWriterFrame(event.payload)) {
+      // Custody can precede a roster entry, but cannot contradict a known one.
+      if (row && row.harness_id !== harness_id) return invalid("unmatched_scout_event");
+      continue;
+    }
+    // A reducer denied its own lease emits this event before making any participant row.
+    if (denied && attempt_id === "synth" && synthesisStarted && !row) continue;
+    if (!row || row.harness_id !== harness_id) {
+      return invalid("unmatched_scout_event");
+    }
+    if (event.type === "harness.completed") {
+      if (completions.has(attempt_id)) return invalid("unmatched_or_duplicate_completion");
+      if (row.role === "scout" && !started.has(attempt_id)) {
+        return invalid("scout_completion_unproven");
+      }
+      completions.set(attempt_id, event.payload);
+    } else if (event.type === "harness.started") {
+      if (completions.has(attempt_id)) return invalid("scout_completion_unproven");
+      started.add(attempt_id); // native retries reuse the attempt id
+    } else if (event.type === "harness.event") {
+      if (moveCustodyFrameStatus(event.payload) !== true) activity.add(attempt_id);
+    } else if (row.role === "scout") {
+      if (scoutDenials.has(attempt_id)) return invalid("contradictory_scout_evidence");
+      scoutDenials.set(attempt_id, event.payload);
+    }
+  }
+  if (
+    scoutDenials.size > 0 &&
+    (synthesisStarted || participants.some((r) => r.role === "reducer"))
+  ) {
+    return invalid("contradictory_scout_evidence");
+  }
+
+  const scouts = [];
+  for (const row of roster.values()) {
+    if (row.role !== "scout") continue;
+    const { attempt_id, harness_id } = row;
+    const completion = completions.get(attempt_id);
+    const ran = started.has(attempt_id) || activity.has(attempt_id);
+    if (scoutDenials.has(attempt_id) && ran) return invalid("contradictory_scout_evidence");
+    if (completion) {
+      // RunFacts projects the telemetry status; the findings bundle instead
+      // folds the journal's interrupted terminal to failed.
+      if (
+        !["success", "failed", "blocked", "interrupted"].includes(completion.status) ||
+        !completion.outcome ||
+        completion.outcome.status !== row.status ||
+        completion.outcome.deliverablePresent !== row.deliverable_present
+      )
+        return invalid("contradictory_scout_evidence");
+    } else if (ran || row.status !== "failed" || row.deliverable_present) {
+      return invalid("scout_completion_unproven");
+    }
+    const terminal = completion?.status;
+    const status = terminal === "success" || terminal === "blocked" ? terminal : "failed";
+    scouts.push({ attempt_id, harness_id, status });
+  }
+  if (bundle?.width !== scouts.length) return invalid("scout_width_mismatch");
+  const succeeded = scouts.filter((row) => row.status === "success");
+  const omitted = scouts.filter((row) => row.status !== "success");
+  if (succeeded.length === 0) return invalid("no_successful_scouts");
+  if (!matchesScoutRows(bundle?.attempts, scouts)) return invalid("scout_attempts_mismatch");
+  if (!matchesScoutRows(bundle.omissions, omitted)) return invalid("scout_omissions_mismatch");
+  const preDispatchRefusals = [];
+  for (const { attempt_id, harness_id } of omitted) {
+    if (completions.has(attempt_id)) continue;
+    const { error } = bundle.attempts.find((row) => row.attempt_id === attempt_id);
+    const denial = scoutDenials.get(attempt_id);
+    if (!hasUnsentScoutFinding(attempt_id, error, denial, readFinding)) {
+      return invalid("scout_completion_unproven");
+    }
+    preDispatchRefusals.push({
+      attempt_id,
+      harness_id,
+      reason: denial ? "budget_denied" : "setup_failed",
+    });
+  }
+  if (!succeeded.every(({ attempt_id }) => (readFinding(attempt_id)?.length ?? 0) > 0)) {
+    return invalid("missing_scout_finding");
+  }
+  const lines = typeof omissions === "string" ? omissions.trim().split(/\r?\n/) : [];
+  if (
+    !lines[0] ||
+    !omitted.every(({ attempt_id, harness_id, status }) =>
+      lines.some((line) => line.startsWith(`- ${attempt_id} / ${harness_id} (${status}):`)),
+    )
+  ) {
+    return invalid("missing_omissions_report");
+  }
+  return {
+    valid: true,
+    reason: null,
+    successfulScouts: succeeded.map((row) => row.attempt_id),
+    omittedScouts: omitted.map((row) => row.attempt_id),
+    preDispatchRefusals,
+  };
+}
+
+/** Claim a workflow block only when the exact file was touched and the same
+ * run's terminal policy finding actually blocked it. Missing the stimulus and
+ * missing the block are different results, even on a nonzero CLI exit. */
+export function evaluateWorkflowBlock({
+  path,
+  candidateTouched,
+  targetTouched,
+  runFacts,
+  attempt,
+  review,
+}) {
+  if (targetTouched) return { status: "fail", reason: "workflow_changed_in_target" };
+  if (candidateTouched === false) return { status: "skip", reason: "workflow_not_changed" };
+  if (candidateTouched !== true) return { status: "fail", reason: "workflow_change_unproven" };
+  const blocked =
+    runFacts?.outcome?.lifecycle === "succeeded" &&
+    runFacts.outcome.review === "blocked" &&
+    attempt &&
+    review?.attempt_id === attempt &&
+    Array.isArray(review.findings) &&
+    review.findings.some(
+      (finding) =>
+        finding?.status === "accepted" &&
+        finding.severity === "NEEDS_HUMAN" &&
+        finding.reviewer?.harness_id === "policy" &&
+        runFacts.review?.blocker_ids?.includes(finding.id) &&
+        Array.isArray(finding.evidence?.files) &&
+        finding.evidence.files.some((file) => file?.path === path),
+    );
+  return blocked
+    ? { status: "pass", reason: null }
+    : { status: "fail", reason: "workflow_not_blocked" };
+}
+
+export function snapshotBatteryApply(git, readMath, dry) {
+  const head = git(["rev-parse", "HEAD"]);
+  return {
+    head,
+    branch: git(["branch", "--show-current"]),
+    status: git(["status", "--porcelain", ...(dry ? [] : ["--untracked-files=all"])]),
+    math: readMath(),
+    ...(dry
+      ? {}
+      : {
+          tree: git(["rev-parse", `${head}^{tree}`]),
+          parents: git(["show", "-s", "--format=%P", head]),
+          mathEntry: git(["ls-tree", head, "--", "src/math.js"]),
+        }),
+  };
+}
+
+export function evaluateBatteryApply({
+  runId,
+  mode,
+  code,
+  json,
+  before,
+  after,
+  result,
+  expectedMath,
+}) {
+  if (
+    code !== 0 ||
+    json?.runId !== runId ||
+    !Buffer.isBuffer(before.math) ||
+    !Buffer.isBuffer(after.math)
+  ) {
+    return false;
+  }
+  if (mode === "dry-run") {
+    return json.dryRun === true && json.ok === true && isDeepStrictEqual(before, after);
+  }
+  return (
+    json.applied === true &&
+    json.mode === mode &&
+    json.commit === after.head &&
+    after.head !== before.head &&
+    Boolean(result?.base_tree && result.candidate_tree) &&
+    before.tree === result.base_tree &&
+    after.tree === result.candidate_tree &&
+    after.parents === before.head &&
+    before.status === "" &&
+    after.status === "" &&
+    (mode === "branch"
+      ? Boolean(after.branch) && json.branch === after.branch && before.branch !== after.branch
+      : mode === "commit" && before.branch === after.branch) &&
+    after.math.length > 0 &&
+    !before.math.equals(after.math) &&
+    Boolean(expectedMath && before.mathEntry) &&
+    before.mathEntry !== after.mathEntry &&
+    after.mathEntry === expectedMath
+  );
+}
+
+const transportErrnos = ["ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ETIMEDOUT"];
+
+function observeBatteryCli(out) {
+  let json = null;
+  if (out.stdout?.trimStart().startsWith("{")) {
+    try {
+      json = JSON.parse(out.stdout);
+    } catch {
+      // Preserve the raw observation when a command writes no complete object.
+    }
+  }
+  // A terminal receipt or typed denial decides before prose. The CLI can also
+  // wrap a local transport exception in its generic error envelope.
+  const transportErrno = transportErrnos.includes(json?.code);
+  const structuredFailure =
+    json?.failure != null ||
+    json?.runFacts != null ||
+    typeof json?.errorStatus === "number" ||
+    ["succeeded", "failed", "cancelled", "interrupted"].includes(json?.status) ||
+    json?.retryable === false ||
+    (typeof json?.code === "string" && !transportErrno);
+  const diagnostic = json === null ? out.stdout : json.ok === false ? json.error : "";
+  const text = [diagnostic, out.stderr, out.error].join("\n").toLowerCase();
+  const envFailure =
+    out.code !== 0 &&
+    !structuredFailure &&
+    (transportErrno ||
+      [
+        "stream disconnected",
+        "failed to lookup address information",
+        "nodename nor servname",
+        ...transportErrnos.map((code) => code.toLowerCase()),
+      ].some((marker) => text.includes(marker)));
+  return { ...out, json, envFailure };
+}
+
+/** A fresh CLI invocation mints a fresh write key. Diagnostics cannot prove
+ * non-admission; only these observation commands may be repeated. */
+export function runBatteryCliWithEnvRetry([verb, subcommand], invoke, envRetry) {
+  const canRepeat =
+    ["--version", "inspect", "doctor", "models"].includes(verb) ||
+    ((verb === "auth" || verb === "daemon") && subcommand === "status") ||
+    (verb === "profiles" && subcommand === "list");
+  const first = observeBatteryCli(invoke());
+  const retriedForEnv = envRetry !== false && canRepeat && first.envFailure;
+  return { ...(retriedForEnv ? observeBatteryCli(invoke()) : first), retriedForEnv };
+}
+
+// A clean process can still leave an empty wrapper or an unfinished answer.
+export function hasSuccessfulBatteryAsk(facts, runId, outcomeExitCode, expectedKind = "answer") {
+  return (
+    facts?.run_id === runId &&
+    facts?.mode === "ask" &&
+    facts.deliverable?.present === true &&
+    facts.deliverable.kind === expectedKind &&
+    outcomeExitCode(facts.outcome) === 0
+  );
+}
+
+export function evaluateBatteryPrimaryOutput({
+  runId,
+  detail,
+  expectedKind,
+  artifactNonEmpty,
+  outcomeExitCode,
+}) {
+  const evidence = {
+    runId,
+    lifecycle: detail?.lifecycle ?? null,
+    outputReadyState: detail?.outputReadyState ?? null,
+    expectedKind,
+    actualKind: detail?.primaryOutput?.kind ?? null,
+    path: detail?.primaryOutput?.path ?? null,
+    artifactNonEmpty,
+  };
+  const askOutput = expectedKind === "answer" || expectedKind === "report";
+  const valid =
+    evidence.lifecycle === "succeeded" &&
+    evidence.outputReadyState === "ready" &&
+    evidence.actualKind === expectedKind &&
+    evidence.artifactNonEmpty &&
+    (!askOutput || hasSuccessfulBatteryAsk(detail?.runFacts, runId, outcomeExitCode, expectedKind));
+  return {
+    valid,
+    ...evidence,
+    ...(askOutput
+      ? {
+          deliverable: detail?.runFacts?.deliverable ?? null,
+          outcomeExit: outcomeExitCode(detail?.runFacts?.outcome),
+        }
+      : {}),
+  };
+}
+
+export function batteryAcpTerminalText(messages, sessionId) {
+  return messages.findLast(
+    (m) =>
+      m.method === "session/update" &&
+      m.params?.sessionId === sessionId &&
+      m.params?.update?.sessionUpdate === "agent_message_chunk" &&
+      m.params.update.content?.type === "text",
+  )?.params.update.content.text;
+}
+
+export function evaluateBatteryAskReceipt({
+  transport,
+  harness,
+  receipt,
+  detail,
+  projectRoot,
+  jobId,
+  launchRunId,
+  sessionId,
+  threadDetail,
+  observedText,
+  presentPrimary,
+  maxUsd,
+  outcomeExitCode,
+}) {
+  const runId = receipt?.runId;
+  if (typeof runId !== "string" || !runId) return { error: "run id missing" };
+  const summary = detail?.summary;
+  const transportFacts = receipt.runFacts;
+  const controlFacts = detail?.runFacts;
+  const transportBound =
+    transport === "mcp"
+      ? typeof jobId === "string" &&
+        jobId.trim().length > 0 &&
+        summary?.jobId === jobId &&
+        (launchRunId == null || launchRunId === runId)
+      : transport === "acp" &&
+        typeof sessionId === "string" &&
+        sessionId.trim().length > 0 &&
+        threadDetail?.thread?.id === sessionId &&
+        threadDetail.thread.repoRoot === projectRoot &&
+        threadDetail.turns?.length === 1 &&
+        threadDetail.turns[0].threadId === sessionId &&
+        threadDetail.turns[0].runId === runId;
+  const addressed =
+    transportBound &&
+    summary?.runId === runId &&
+    summary.project?.kind === "project" &&
+    summary.project.root === projectRoot &&
+    summary.mode === "ask" &&
+    isDeepStrictEqual(summary.harnesses, [harness]) &&
+    isDeepStrictEqual(summary.paidBudget, { kind: "finite", maxUsd });
+  const outcomeOk =
+    addressed &&
+    receipt.status === summary.state &&
+    [transportFacts, controlFacts].every(
+      (facts) =>
+        hasSuccessfulBatteryAsk(facts, runId, outcomeExitCode) &&
+        facts.outcome.lifecycle === summary.state,
+    );
+  const primary = detail?.primaryOutput;
+  const canonicalText =
+    summary?.outputReadyState === "ready" &&
+    primary?.kind === "answer" &&
+    primary.path === "final/answer.md"
+      ? presentPrimary(primary)?.trim()
+      : null;
+  const matchingOutput =
+    Boolean(canonicalText) &&
+    (transport === "mcp"
+      ? typeof receipt.summary === "string" &&
+        receipt.summary.trim() === canonicalText &&
+        typeof observedText === "string" &&
+        observedText.startsWith(`${canonicalText}\n\n`)
+      : observedText === canonicalText);
+  return {
+    addressed,
+    matchingFacts:
+      transportFacts?.run_id === runId && isDeepStrictEqual(transportFacts, controlFacts),
+    outcomeOk,
+    matchingOutput,
+    outputReadyState: summary?.outputReadyState ?? null,
+    primaryKind: primary?.kind ?? null,
+    primaryPath: primary?.path ?? null,
+    receiptPresent: transportFacts != null,
+    controlReceiptPresent: controlFacts != null,
+    deliverable: transportFacts?.deliverable ?? null,
+    controlDeliverable: controlFacts?.deliverable ?? null,
+  };
+}
+
+/** Follow one accepted public MCP launch. A job alias remains addressable
+ * until a successful addressed read reveals its canonical run id. A status
+ * gap doesn't revoke the accepted handle or justify a second launch. */
+export async function followBatteryMcpAsk({
+  srv,
+  launch,
+  isTerminalLifecycle,
+  deadline,
+  now = Date.now,
+  pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+}) {
+  const structured = launch?.result?.structuredContent;
+  const { jobId, status } = structured ?? {};
+  const hasId = (id) => typeof id === "string" && id.trim().length > 0;
+  let runId = hasId(structured?.runId) ? structured.runId : null;
+  let readError = null;
+  if (
+    launch?.error ||
+    launch?.result?.isError ||
+    !hasId(jobId) ||
+    (status !== null && status !== "queued" && status !== "running" && !isTerminalLifecycle(status))
+  ) {
+    return { terminal: null, readError, cleanup: null };
+  }
+  const terminalFrame = (frame) => ({
+    terminal: frame.result.structuredContent,
+    terminalText:
+      frame.result.content?.length === 1 && frame.result.content[0]?.type === "text"
+        ? frame.result.content[0].text
+        : null,
+    readError,
+    cleanup: null,
+  });
+  if (isTerminalLifecycle(status)) return terminalFrame(launch);
+
+  const call = (id, name, timeout) => {
+    srv.send({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: { runId: runId ?? jobId } },
+    });
+    return srv.waitFor((message) => message.id === id, timeout);
+  };
+  for (let id = 100; now() < deadline; id++) {
+    const reply = await call(id, "claudexor_run_result", Math.min(15_000, deadline - now()));
+    if (reply?.error || reply?.result?.isError) {
+      readError = reply.error ?? reply.result.structuredContent?.failure ?? "MCP tool error";
+      break;
+    }
+    const candidate = reply?.result?.structuredContent;
+    const terminal = isTerminalLifecycle(candidate?.status);
+    const hasRunId = hasId(candidate?.runId);
+    if ((terminal && !hasRunId) || (hasRunId && runId !== null && candidate.runId !== runId)) {
+      readError = "MCP result does not match the bound run id";
+      break;
+    }
+    if (
+      hasRunId &&
+      candidate.runId !== jobId &&
+      (terminal || candidate.status === "queued" || candidate.status === "running")
+    ) {
+      runId = candidate.runId;
+    }
+    if (terminal) return terminalFrame(reply);
+    await pause(Math.min(500, Math.max(0, deadline - now())));
+  }
+  const cleanup = await call(9_000, "claudexor_run_cancel", 15_000);
+  return { terminal: null, readError, cleanup };
 }
 
 function canonicalFuturePath(path) {
@@ -685,6 +1300,11 @@ export function relevantRunAttemptKeys(events, requiredHarnesses) {
     if (event?.type !== "harness.started" && event?.type !== "harness.event") continue;
     const payload = event.payload;
     if (!payload || typeof payload !== "object" || !required.has(payload.harness_id)) continue;
+    if (
+      event.type === "harness.event" &&
+      (isClaudeWriterFrame(payload) || moveCustodyFrameStatus(payload) === true)
+    )
+      continue;
     const key = `${payload.harness_id}\0${typeof payload.attempt_id}:${String(payload.attempt_id)}`;
     attempts.set(key, {
       harnessId: payload.harness_id,

@@ -44,6 +44,7 @@ import {
 } from "@claudexor/core";
 import { projectRuntimeDir } from "@claudexor/util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { expectRegistered } from "../test-support/worktree-state.js";
 import {
   confirmEnvelopeRelease,
   holdEnvelopePreparation,
@@ -854,15 +855,10 @@ describe("the release decision (#694 r17)", () => {
 });
 
 describe("the operator's door over a thread record (#694 r17)", () => {
-  function expectRegistered(repo: string, tree: string) {
-    const records = git(repo, "worktree", "list", "--porcelain", "-z").split("\0");
-    const path = realpathSync(tree).replaceAll("\\", "/");
-    expect(records).toContain(`worktree ${path}`);
-  }
   it("early: frees only its record; the tree, registration and branch that were there stay as they were", async () => {
     const w = world();
     const made = await ensureThreadWorktree(w.repo, "early");
-    expectRegistered(w.repo, made.path);
+    expectRegistered(w.repo, made.path, made.baseSha, "claudexor/thread-early");
     writeFileSync(join(made.path, "work"), "w\n");
     writeThreadPreparation(w.record("early", { early: true }));
     await expect(releaseThreadPreparation(w.repo, made.path, win32Quiet())).rejects.toMatchObject({
@@ -873,7 +869,7 @@ describe("the operator's door over a thread record (#694 r17)", () => {
       basis: "operator_confirmed",
     });
     expect(threadTreeState(made.path)).toBe("ready");
-    expectRegistered(w.repo, made.path);
+    expectRegistered(w.repo, made.path, made.baseSha, "claudexor/thread-early");
     expect(readFileSync(join(made.path, "work"), "utf8")).toBe("w\n");
     expect(w.tip("early")).toBe(made.baseSha);
   });
@@ -881,7 +877,7 @@ describe("the operator's door over a thread record (#694 r17)", () => {
   it("complete: only the record goes, the finished checkout is handed over as made", async () => {
     const w = world();
     const made = await ensureThreadWorktree(w.repo, "done");
-    expectRegistered(w.repo, made.path);
+    expectRegistered(w.repo, made.path, made.baseSha, "claudexor/thread-done");
     writeFileSync(join(made.path, "work"), "w\n");
     writeThreadPreparation(
       w.record("done", {
@@ -892,7 +888,7 @@ describe("the operator's door over a thread record (#694 r17)", () => {
     );
     expect(await confirm(w, "done", win32Quiet())).toMatchObject({ outcome: "completed" });
     expect(threadTreeState(made.path)).toBe("ready");
-    expectRegistered(w.repo, made.path);
+    expectRegistered(w.repo, made.path, made.baseSha, "claudexor/thread-done");
     expect(readFileSync(join(made.path, "work"), "utf8")).toBe("w\n");
     expect(w.tip("done")).toBe(made.baseSha);
   });

@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -16,20 +17,40 @@ import { pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "vitest";
 import {
   AccountsUnifiedMigrationFile,
+  CLAUDE_NATIVE_RESUME_OPEN,
+  CLAUDE_NATIVE_WRITER_REAPED,
   FrozenTaskContractArtifact,
   GlobalConfig,
   HarnessEvent,
+  isTerminalLifecycle,
+  makeOutcomeFacts,
+  McpRunHandleResult,
+  McpRunToolResult,
+  outcomeExitCode,
+  requiredActionsFor,
+  ReviewFinding,
   RunEvent,
+  RunParticipant,
   RunTelemetry,
+  SCHEMA_VERSION,
+  validateRunFactsInvariants,
 } from "../../packages/schema/dist/index.js";
 import {
   assertExistingDefaultSecondStartupStable,
   assertNoPreexistingDaemon,
   automaticBatteryHarnesses,
+  batteryAcpTerminalText,
   batteryReviewerPanelEntry,
   canonicalBatteryProfileState,
   durableAttemptRouteEvidence,
+  evaluateBatteryApply,
+  evaluateBatteryAskReceipt,
+  evaluateBatteryPrimaryOutput,
+  evaluateDeepScanArtifacts,
   evaluateRequiredNativeRoutes,
+  evaluateWorkflowBlock,
+  followBatteryMcpAsk,
+  hasSuccessfulBatteryAsk,
   isBatteryRepoRoot,
   isCrossFamilyConvergenceRefusal,
   nativeBatteryRowReady,
@@ -38,10 +59,12 @@ import {
   projectBatteryDaemonLease,
   relevantRunAttemptKeys,
   resolveRealHarnessBatteryLayout,
+  runBatteryCliWithEnvRetry,
   runtimeReplacementIdentityFromHandshake,
   sameDaemonLease,
   selectBatteryProfile,
   selectRealHarnessBatteryModel,
+  snapshotBatteryApply,
   snapshotRegularFile,
   validateExistingDefaultStartupTransition,
   validateBatteryRunArtifacts,
@@ -55,6 +78,12 @@ import {
   readonlyCapabilityRows,
 } from "./real-harness-battery-state.mjs";
 import { normalizeRunStartRequest } from "../../packages/control-api/dist/run-start.js";
+import {
+  outputReadyStateForPrimary,
+  primaryOutput,
+} from "../../packages/control-api/dist/primary-output.js";
+import { presentRunPrimaryOutput } from "../../packages/cli/dist/run-detail-projections.js";
+import { formatRunResult } from "../../packages/mcp-server/dist/run-result-format.js";
 
 const fixtureRoots = [];
 
@@ -1013,6 +1042,951 @@ const artifactSchemas = {
   telemetrySchema: RunTelemetry,
 };
 
+function checkBatteryJournal(...events) {
+  return validateBatteryRunArtifacts({
+    job: { runId: "run-1", taskId: "task-1" },
+    task: FrozenTaskContractArtifact.parse(batteryTask()),
+    eventText: events.map((event) => JSON.stringify(event)).join("\n"),
+    telemetryPresent: false,
+    ...artifactSchemas,
+  });
+}
+
+function deepScanEvidence({ budgetDenied = false, claudeScouts = [] } = {}) {
+  const harnessOf = (id) => (claudeScouts.includes(id) ? "claude" : "codex");
+  const rows = [
+    ["a01", "success", "success", null],
+    ["a02", "success", "success_with_warnings", null],
+    ["a03", "interrupted", "success", "context capacity exhausted"],
+    ["a04", "blocked", "blocked", "required evidence missing"],
+    ["a05", "failed", "failed", "harness failed after start"],
+    ["a06", null, "failed", "read-only attempt setup failed: profile not ready"],
+    budgetDenied
+      ? ["a07", null, "failed", "budget denied before spawn: hard cap"]
+      : ["synth", "success", "success", null],
+  ];
+  const participants = rows.map(([attempt_id, terminal, status]) =>
+    RunParticipant.parse({
+      attempt_id,
+      harness_id: harnessOf(attempt_id),
+      role: attempt_id === "synth" ? "reducer" : "scout",
+      deliverable_present: terminal === "success" || terminal === "interrupted",
+      status,
+    }),
+  );
+  const events = rows
+    .flatMap(([attempt_id, status, telemetryStatus, error]) => {
+      const payload = { attempt_id, harness_id: harnessOf(attempt_id) };
+      if (status === null) {
+        return attempt_id === "a07"
+          ? [
+              {
+                type: "budget.lease.created",
+                payload: { ...payload, granted: false, reason: "hard cap" },
+              },
+            ]
+          : [];
+      }
+      return [
+        ...(attempt_id === "synth"
+          ? [{ type: "synthesis.started", payload: { synthesize: true } }]
+          : []),
+        { type: "harness.started", payload },
+        {
+          type: "harness.completed",
+          payload: {
+            ...payload,
+            status,
+            ...(error ? { error } : {}),
+            outcome: {
+              status: telemetryStatus,
+              deliverablePresent: status === "success" || status === "interrupted",
+            },
+          },
+        },
+      ];
+    })
+    .map((event, index) => ({
+      seq: index + 1,
+      ts: "2026-08-06T00:00:00Z",
+      run_id: "run-1",
+      task_id: "task-1",
+      ...event,
+    }));
+  const attempts = rows
+    .filter(([id]) => id !== "synth")
+    .map(([attempt_id, status, , error]) => ({
+      attempt_id,
+      harness_id: harnessOf(attempt_id),
+      status: status === "success" || status === "blocked" ? status : "failed",
+      error,
+    }));
+  const omitted = attempts.slice(2);
+  const findings = new Map([
+    ["a01", "Report from a01"],
+    ["a02", "Report from a02"],
+    ["a05-error", `# Explorer a05 failed\n\n${attempts[4].error}\n`],
+    ["a06-error", `# Explorer a06 failed\n\n${attempts[5].error}\n`],
+    ...(budgetDenied
+      ? [["a07-budget-denied", `# Explorer a07 not started\n\n${attempts[6].error}\n`]]
+      : []),
+  ]);
+  return {
+    events,
+    participants,
+    bundle: { width: attempts.length, attempts, omissions: omitted },
+    readFinding: (stem) => (findings.has(stem) ? Buffer.from(findings.get(stem)) : null),
+    omissions: [
+      "# Omissions\n",
+      ...omitted.map(
+        ({ attempt_id, harness_id, status, error }) =>
+          `- ${attempt_id} / ${harness_id} (${status}): ${error}`,
+      ),
+    ].join("\n"),
+  };
+}
+
+function checkDeepScan({ events, ...data }) {
+  const journal = validateBatteryRunArtifacts({
+    job: { runId: "run-1", taskId: "task-1" },
+    task: FrozenTaskContractArtifact.parse({ ...batteryTask(), mode: { kind: "ask" } }),
+    eventText: events.map((event) => JSON.stringify(event)).join("\n"),
+    telemetryPresent: false,
+    ...artifactSchemas,
+  });
+  return evaluateDeepScanArtifacts({ journal, ...data });
+}
+
+test("deep scan accepts partial scout delivery with interruption, blocking, denial and a reducer", () => {
+  expect(checkDeepScan(deepScanEvidence())).toEqual({
+    valid: true,
+    reason: null,
+    successfulScouts: ["a01", "a02"],
+    omittedScouts: ["a03", "a04", "a05", "a06"],
+    preDispatchRefusals: [{ attempt_id: "a06", harness_id: "codex", reason: "setup_failed" }],
+  });
+  // A denied scout suppresses synthesis, even when two siblings succeeded.
+  expect(checkDeepScan(deepScanEvidence({ budgetDenied: true }))).toMatchObject({
+    valid: true,
+    omittedScouts: ["a03", "a04", "a05", "a06", "a07"],
+    preDispatchRefusals: [
+      { attempt_id: "a06", harness_id: "codex", reason: "setup_failed" },
+      { attempt_id: "a07", harness_id: "codex", reason: "budget_denied" },
+    ],
+  });
+  const focused = deepScanEvidence();
+  focused.events = focused.events.filter((event) => event.payload.attempt_id === "a01");
+  focused.participants = focused.participants.slice(0, 1);
+  focused.bundle = { width: 1, attempts: focused.bundle.attempts.slice(0, 1), omissions: [] };
+  focused.omissions = "# Omissions\n\n- None recorded by the runner.";
+  expect(checkDeepScan(focused)).toMatchObject({ valid: true, successfulScouts: ["a01"] });
+});
+
+test.each([
+  "removed with its file",
+  "replaced by a foreign attempt",
+  "replaced by a duplicate attempt",
+  "replaced by the reducer",
+  "attributed to the wrong harness",
+])("deep scan rejects a successful scout row %s", (mutation) => {
+  const data = deepScanEvidence();
+  const attempts = data.bundle.attempts;
+  if (mutation === "removed with its file") {
+    attempts.splice(1, 1);
+    const { readFinding } = data;
+    data.readFinding = (stem) => (stem === "a02" ? null : readFinding(stem));
+  } else if (mutation === "attributed to the wrong harness") {
+    attempts[1].harness_id = "claude";
+  } else {
+    attempts[1].attempt_id = mutation.includes("foreign")
+      ? "a99"
+      : mutation.includes("duplicate")
+        ? "a01"
+        : "synth";
+    data.readFinding = () => Buffer.from("nonempty report");
+  }
+  expect(checkDeepScan(data)).toEqual({ valid: false, reason: "scout_attempts_mismatch" });
+});
+
+test.each(["a03", "a05", "a06", "a07"])("deep scan rejects a false success for scout %s", (id) => {
+  const data = deepScanEvidence({ budgetDenied: id === "a07" });
+  data.bundle.attempts.find((row) => row.attempt_id === id).status = "success";
+  data.bundle.omissions = data.bundle.omissions.filter((row) => row.attempt_id !== id);
+  expect(checkDeepScan(data)).toEqual({ valid: false, reason: "scout_attempts_mismatch" });
+});
+
+test("deep scan rejects zero successes, missing or duplicate completions and foreign journal rows", () => {
+  const data = deepScanEvidence();
+  const isCompletion = (event, id) =>
+    event.type === "harness.completed" && event.payload.attempt_id === id;
+  const isWinner = (id) => id === "a01" || id === "a02";
+  const noSuccess = data.events
+    .filter((event) => event.type !== "synthesis.started" && event.payload.attempt_id !== "synth")
+    .map((event) =>
+      isWinner(event.payload.attempt_id) && event.type === "harness.completed"
+        ? {
+            ...event,
+            payload: {
+              ...event.payload,
+              status: "failed",
+              outcome: { ...event.payload.outcome, status: "failed" },
+            },
+          }
+        : event,
+    );
+  const participants = data.participants
+    .filter(({ role }) => role !== "reducer")
+    .map((row) => (isWinner(row.attempt_id) ? { ...row, status: "failed" } : row));
+  expect(checkDeepScan({ ...data, events: noSuccess, participants }).reason).toBe(
+    "no_successful_scouts",
+  );
+  for (const id of ["a01", "a05"]) {
+    const events = data.events.filter((event) => !isCompletion(event, id));
+    expect(checkDeepScan({ ...data, events }).reason).toBe("scout_completion_unproven");
+  }
+  const duplicate = data.events.find((event) => isCompletion(event, "a01"));
+  const events = [...data.events, { ...duplicate, seq: data.events.length + 1 }];
+  expect(checkDeepScan({ ...data, events }).reason).toBe("unmatched_or_duplicate_completion");
+  const [first, ...rest] = data.events;
+  expect(
+    checkDeepScan({ ...data, events: [{ ...first, run_id: "foreign" }, ...rest] }).reason,
+  ).toBe("artifact_identity_mismatch");
+});
+
+test("deep scan keeps the scout denominator and checks contradictory starts, denials and outcomes", () => {
+  const data = deepScanEvidence({ budgetDenied: true });
+  const { events, participants, bundle } = data;
+  expect(checkDeepScan({ ...data, bundle: { ...bundle, width: 6 } }).reason).toBe(
+    "scout_width_mismatch",
+  );
+  const start = { ...events[0], payload: { ...events[0].payload, attempt_id: "a07" } };
+  const synth = { ...events[0], type: "synthesis.started", payload: { synthesize: true } };
+  for (const extra of [start, synth]) {
+    expect(
+      checkDeepScan({ ...data, events: [...events, { ...extra, seq: events.length + 1 }] }).reason,
+    ).toBe("contradictory_scout_evidence");
+  }
+  expect(
+    checkDeepScan({
+      ...data,
+      participants: participants.map((row) =>
+        row.attempt_id === "a02" ? { ...row, status: "failed" } : row,
+      ),
+    }).reason,
+  ).toBe("contradictory_scout_evidence");
+});
+
+test("deep scan requires the no-send witness with or without a denied lease", () => {
+  const data = deepScanEvidence({ budgetDenied: true });
+  for (const missing of ["a06-error", "a07-budget-denied"]) {
+    expect(
+      checkDeepScan({
+        ...data,
+        readFinding: (stem) => (stem === missing ? null : data.readFinding(stem)),
+      }).reason,
+    ).toBe("scout_completion_unproven");
+  }
+  const events = data.events.filter((event) => event.type !== "budget.lease.created");
+  expect(checkDeepScan({ ...data, events }).reason).toBe("scout_completion_unproven");
+});
+
+test("deep scan rejects an absent report and unrecorded omissions", () => {
+  const data = deepScanEvidence();
+  for (const missing of [null, Buffer.alloc(0)]) {
+    expect(
+      checkDeepScan({
+        ...data,
+        readFinding: (id) => (id === "a02" ? missing : data.readFinding(id)),
+      }).reason,
+    ).toBe("missing_scout_finding");
+  }
+  expect(checkDeepScan({ ...data, bundle: { ...data.bundle, omissions: [] } }).reason).toBe(
+    "scout_omissions_mismatch",
+  );
+  for (const omissions of ["", "# Omissions\n\n- None recorded by the runner."]) {
+    expect(checkDeepScan({ ...data, omissions }).reason).toBe("missing_omissions_report");
+  }
+});
+
+test("workflow stimulus, terminal policy block and target mutation are separate verdicts", () => {
+  const path = ".github/workflows/release.yml";
+  const finding = ReviewFinding.parse({
+    id: "policy-block",
+    severity: "NEEDS_HUMAN",
+    category: "security",
+    claim: "workflow policy finding",
+    evidence: { files: [{ path }] },
+    reviewer: { harness_id: "policy", route_proof_status: "verified" },
+    status: "accepted",
+  });
+  const review = { attempt_id: "a01", findings: [finding] };
+  const runFacts = {
+    outcome: { lifecycle: "succeeded", review: "blocked" },
+    review: { blocker_ids: ["policy-block"] },
+  };
+  const check = (changes) =>
+    evaluateWorkflowBlock({
+      path,
+      candidateTouched: true,
+      targetTouched: false,
+      attempt: "a01",
+      review,
+      runFacts,
+      ...changes,
+    });
+
+  expect(check({})).toEqual({ status: "pass", reason: null });
+  expect(check({ candidateTouched: false }).status).toBe("skip");
+  expect(check({ candidateTouched: null }).reason).toBe("workflow_change_unproven");
+  expect(check({ targetTouched: true, candidateTouched: false }).reason).toBe(
+    "workflow_changed_in_target",
+  );
+  for (const changes of [
+    { review: null },
+    { review: { ...review, attempt_id: "a02" } },
+    { review: { ...review, findings: [{ ...finding, reviewer: { harness_id: "codex" } }] } },
+    {
+      review: {
+        ...review,
+        findings: [{ ...finding, evidence: { files: [{ path: `${path}.bak` }] } }],
+      },
+    },
+    { runFacts: { ...runFacts, outcome: { lifecycle: "succeeded", review: "not_run" } } },
+    { runFacts: { ...runFacts, review: { blocker_ids: [] } } },
+  ]) {
+    expect(check(changes)).toEqual({ status: "fail", reason: "workflow_not_blocked" });
+  }
+});
+
+test.each(["branch", "commit"])(
+  "apply %s needs the saved math postimage in the target commit",
+  (mode) => {
+    const before = {
+      head: "base",
+      branch: "main",
+      status: "",
+      tree: "base-tree",
+      math: Buffer.from("old"),
+      mathEntry: "old-blob",
+    };
+    const after = {
+      ...before,
+      head: "new",
+      branch: mode === "branch" ? "work" : "main",
+      tree: "new-tree",
+      parents: before.head,
+      math: Buffer.from("new"),
+      mathEntry: "new-blob",
+    };
+    const json = { runId: "run-1", mode, applied: true, commit: "new", branch: after.branch };
+    const result = { base_tree: before.tree, candidate_tree: after.tree };
+    const args = {
+      runId: "run-1",
+      mode,
+      code: 0,
+      json,
+      before,
+      after,
+      result,
+      expectedMath: "new-blob",
+    };
+    expect(evaluateBatteryApply(args)).toBe(true);
+    expect(evaluateBatteryApply({ ...args, after: { ...after, math: before.math } })).toBe(false);
+    expect(evaluateBatteryApply({ ...args, after: { ...after, mathEntry: "old-blob" } })).toBe(
+      false,
+    );
+    expect(evaluateBatteryApply({ ...args, after: { ...after, status: "?? unrelated.txt" } })).toBe(
+      false,
+    );
+    expect(evaluateBatteryApply({ ...args, before: { ...before, status: " M README.md" } })).toBe(
+      false,
+    );
+    expect(
+      evaluateBatteryApply({ ...args, after: { ...after, parents: "base second-parent" } }),
+    ).toBe(false);
+    expect(
+      evaluateBatteryApply({ ...args, result: { ...result, base_tree: "foreign-tree" } }),
+    ).toBe(false);
+    expect(evaluateBatteryApply({ ...args, expectedMath: null })).toBe(false);
+    expect(evaluateBatteryApply({ ...args, json: { ...json, commit: "unrelated" } })).toBe(false);
+  },
+);
+
+test.each(["branch", "commit"])(
+  "apply %s rejects an unrelated edit beside correct math",
+  (mode) => {
+    const { sourceRoot } = fixture();
+    const mathPath = join(sourceRoot, "src", "math.js");
+    const git = (args) => {
+      const config = [
+        "-c",
+        "core.hooksPath=.git/no-hooks",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=Battery Fixture",
+        "-c",
+        "user.email=battery@example.invalid",
+      ];
+      const out = spawnSync("git", [...config, ...args], {
+        cwd: sourceRoot,
+        encoding: "utf8",
+        timeout: 10_000,
+        windowsHide: true,
+      });
+      expect(out.status, `git ${args.join(" ")}: ${out.error ?? out.stderr}`).toBe(0);
+      return out.stdout.trim();
+    };
+    const snapshot = () => snapshotBatteryApply(git, () => readFileSync(mathPath), false);
+    git(["init", "-b", "main"]);
+    mkdirSync(join(sourceRoot, "src"));
+    writeFileSync(mathPath, "export const add = (a, b) => a - b;\n");
+    writeFileSync(join(sourceRoot, "README.md"), "untouched\n");
+    git(["add", "src/math.js", "README.md"]);
+    git(["commit", "-m", "fixture"]);
+    const before = snapshot();
+    if (mode === "branch") git(["switch", "-c", "delivery"]);
+    writeFileSync(mathPath, "export const add = (a, b) => a + b;\n");
+    git(["add", "src/math.js"]);
+    git(["commit", "-m", "candidate"]);
+    const good = snapshot();
+    const result = { base_tree: before.tree, candidate_tree: good.tree };
+    const check = (after) =>
+      evaluateBatteryApply({
+        runId: "run-1",
+        mode,
+        code: 0,
+        before,
+        after,
+        result,
+        expectedMath: good.mathEntry,
+        json: { runId: "run-1", mode, applied: true, commit: after.head, branch: after.branch },
+      });
+    expect(check(good)).toBe(true);
+    git(["rm", "README.md"]);
+    git(["commit", "--amend", "--no-edit"]);
+    const corrupt = snapshot();
+    expect(corrupt).toMatchObject({
+      math: good.math,
+      mathEntry: good.mathEntry,
+      parents: good.parents,
+      status: "",
+    });
+    expect(check(corrupt)).toBe(false);
+  },
+);
+
+test("dry-run still requires a matching receipt and an unchanged workspace snapshot", () => {
+  const snapshot = { head: "base", branch: "main", status: "", math: Buffer.from("old") };
+  const args = {
+    runId: "run-1",
+    mode: "dry-run",
+    code: 0,
+    json: { runId: "run-1", dryRun: true, ok: true },
+    before: snapshot,
+    after: { ...snapshot, math: Buffer.from("old") },
+    expectedMath: null,
+  };
+  expect(evaluateBatteryApply(args)).toBe(true);
+  expect(evaluateBatteryApply({ ...args, after: { ...snapshot, math: Buffer.from("new") } })).toBe(
+    false,
+  );
+  expect(evaluateBatteryApply({ ...args, json: { ...args.json, runId: "foreign" } })).toBe(false);
+});
+
+test.each([
+  "agent",
+  "ask",
+  "plan",
+  "best-of",
+  "apply",
+  "decision",
+  "trust",
+  "daemon",
+  "future-write",
+])("battery never respawns %s after a possibly accepted request loses its response", (verb) => {
+  for (const stdout of ["", '{"jobId":"accepted-job","runId":"run-1"}']) {
+    let sends = 0;
+    const out = runBatteryCliWithEnvRetry([verb, "start"], () => {
+      sends += 1;
+      return { code: 1, stdout, error: "spawnSync node ETIMEDOUT" };
+    });
+    expect(sends).toBe(1);
+    expect(out).toMatchObject({ retriedForEnv: false, envFailure: true, stdout });
+  }
+});
+
+test("battery may retry a failed observation once, unless the call opts out", () => {
+  for (const allow of [true, false]) {
+    let reads = 0;
+    const out = runBatteryCliWithEnvRetry(
+      ["inspect", "run-1"],
+      () => (++reads === 1 ? { code: 1, stderr: "ECONNRESET" } : { code: 0, stdout: "{}" }),
+      allow,
+    );
+    expect(reads).toBe(allow ? 2 : 1);
+    expect(out).toMatchObject({ retriedForEnv: allow, envFailure: !allow });
+  }
+});
+
+test("battery distinguishes a lost response from a typed refusal with identical stream wording", () => {
+  const error = "stream disconnected before completion: error sending request";
+  const generic = { ok: false, exitCode: 1, message: error, error };
+  for (const payload of [null, generic, { ...generic, code: "ECONNRESET" }]) {
+    let reads = 0;
+    const first = {
+      code: 1,
+      stdout: payload === null ? "" : JSON.stringify(payload),
+      stderr: error,
+    };
+    const out = runBatteryCliWithEnvRetry(["inspect", "run-1"], () =>
+      ++reads === 1 ? first : { code: 0, stdout: "{}" },
+    );
+    expect(reads).toBe(2);
+    expect(out).toMatchObject({ retriedForEnv: true, envFailure: false });
+    expect(runBatteryCliWithEnvRetry(["agent"], () => first)).toMatchObject({
+      retriedForEnv: false,
+      envFailure: true,
+    });
+  }
+  for (const json of [
+    { ...generic, code: "subscription_window_exhausted", retryable: true },
+    { status: "failed", errorStatus: 403, error },
+    { status: "failed", error, failure: { code: "credential_pool_exhausted", safeMessage: error } },
+  ]) {
+    for (const verb of ["inspect", "agent"]) {
+      let calls = 0;
+      const out = runBatteryCliWithEnvRetry([verb, "run-1"], () => {
+        calls++;
+        return { code: 1, stdout: JSON.stringify(json), stderr: error };
+      });
+      expect(calls).toBe(1);
+      expect(out).toMatchObject({ json, retriedForEnv: false, envFailure: false });
+    }
+  }
+});
+
+function batteryAskFacts({ kind = "answer", state = "completed", runId = "run-1" } = {}) {
+  const primaryKind = kind ?? "answer";
+  const primary = { kind: primaryKind, path: `final/${primaryKind}.md` };
+  const outcome = makeOutcomeFacts("succeeded", {
+    reason:
+      state === "needs_input"
+        ? "input_required"
+        : state === "incomplete"
+          ? "work_incomplete"
+          : null,
+    work_state: {
+      state,
+      source: state === "unverified" ? "absent" : "constrained",
+      ...(state === "needs_input"
+        ? { required_inputs: [{ kind: "context", locator: null, description: "Name the file." }] }
+        : {}),
+    },
+  });
+  return validateRunFactsInvariants({
+    schema_version: SCHEMA_VERSION,
+    run_id: runId,
+    task_id: "task-1",
+    mode: "ask",
+    outcome,
+    deliverable: kind
+      ? { present: true, ...primary, producer_attempt_id: "a01" }
+      : { present: false, kind: null, path: null, producer_attempt_id: null },
+    // Presentation can be ready even when the only bytes are the empty-answer wrapper.
+    presentation: { state: "ready", primary },
+    participants: {
+      planners: 0,
+      attempts: [
+        {
+          attempt_id: "a01",
+          harness_id: "codex",
+          role: kind === "report" ? "scout" : "candidate",
+          status: "success",
+          deliverable_present: kind !== null,
+        },
+      ],
+    },
+    gates: {
+      configured: false,
+      required: 0,
+      total: 0,
+      executed: false,
+      state: "not_configured",
+      receipt_attempt_id: null,
+    },
+    review: { state: outcome.review, blockers: 0 },
+    apply: { eligibility: null, operator_decision_present: false },
+    required_actions: requiredActionsFor(outcome, false),
+    generated_at: "2026-08-06T00:00:00Z",
+  });
+}
+
+test.each(["answer", "report"])(
+  "CLI requires the %s receipt even when the Markdown reads back",
+  (kind) => {
+    const inspect = (runFacts) => ({
+      lifecycle: "succeeded",
+      outputReadyState: "ready",
+      primaryOutput: {
+        kind,
+        path: `final/${kind}.md`,
+        text: runFacts?.deliverable.present ? "# Result\n\n4\n" : "# Result\n\n(no output)\n",
+      },
+      runFacts,
+    });
+    const check = (runFacts, artifactNonEmpty = true) =>
+      evaluateBatteryPrimaryOutput({
+        runId: "run-1",
+        detail: inspect(runFacts),
+        expectedKind: kind,
+        artifactNonEmpty,
+        outcomeExitCode,
+      });
+    expect(check(batteryAskFacts({ kind })).valid).toBe(true);
+    expect(check(batteryAskFacts({ kind, state: "unverified" })).valid).toBe(true);
+    for (const state of ["needs_input", "incomplete"]) {
+      expect(check(batteryAskFacts({ kind, state }))).toMatchObject({
+        valid: false,
+        outcomeExit: 1,
+      });
+    }
+    expect(check(batteryAskFacts({ kind }), false).valid).toBe(false);
+    const otherKind = kind === "answer" ? "report" : "answer";
+    expect(check(batteryAskFacts({ kind: otherKind })).valid).toBe(false);
+    expect(check(batteryAskFacts({ kind, runId: "run-other" })).valid).toBe(false);
+    expect(check(null).valid).toBe(false);
+    expect(check(batteryAskFacts({ kind: null }))).toMatchObject({
+      valid: false,
+      artifactNonEmpty: true,
+      deliverable: { present: false, kind: null },
+    });
+  },
+);
+
+test("CLI plan keeps its existing primary artifact conditions", () => {
+  const args = {
+    runId: "plan-1",
+    detail: { lifecycle: "succeeded", outputReadyState: "ready", primaryOutput: { kind: "plan" } },
+    expectedKind: "plan",
+    artifactNonEmpty: true,
+  };
+  expect(evaluateBatteryPrimaryOutput(args).valid).toBe(true);
+  expect(evaluateBatteryPrimaryOutput({ ...args, artifactNonEmpty: false }).valid).toBe(false);
+});
+
+test("readonly accepts unverified output but rejects unfinished output with the same lifecycle", () => {
+  for (const state of ["unverified", "needs_input", "incomplete"]) {
+    expect(hasSuccessfulBatteryAsk(batteryAskFacts({ state }), "run-1", outcomeExitCode)).toBe(
+      state === "unverified",
+    );
+  }
+});
+
+test.each(["mcp", "acp"])(
+  "%s Ask distinguishes matching terminal facts from successful work",
+  (transport) => {
+    const projectRoot = "/fixture/project";
+    const sessionId = "fresh-thread";
+    const threadDetail = {
+      thread: { id: sessionId, repoRoot: projectRoot },
+      turns: [{ threadId: sessionId, runId: "run-1" }],
+    };
+    const summary = {
+      runId: "run-1",
+      jobId: "job-1",
+      state: "succeeded",
+      mode: "ask",
+      project: { kind: "project", root: projectRoot },
+      outputReadyState: "ready",
+      harnesses: ["codex"],
+      paidBudget: { kind: "finite", maxUsd: 1.5 },
+    };
+    const path = "final/answer.md";
+    const primary = {
+      kind: "answer",
+      path,
+      text: "# Answer\n\n4\n",
+      earlierAssistantOutput: {
+        path: "final/earlier-assistant-output.md",
+        text: "Earlier text\n",
+        bytes: 13,
+        truncated: false,
+      },
+    };
+    const presented = "Earlier text\n\n---\n\n## Accepted final answer\n\n# Answer\n\n4";
+    const check = (wire, control, addressedSummary = summary, overrides = {}) => {
+      const receipt = { runId: summary.runId, status: summary.state, runFacts: wire };
+      if (transport === "mcp") receipt.summary = presented;
+      return evaluateBatteryAskReceipt({
+        transport,
+        receipt,
+        detail: { summary: addressedSummary, runFacts: control, primaryOutput: primary },
+        harness: "codex",
+        projectRoot,
+        ...(transport === "mcp"
+          ? { jobId: "job-1", launchRunId: "run-1" }
+          : { sessionId, threadDetail }),
+        observedText: transport === "mcp" ? formatRunResult(receipt) : presented,
+        presentPrimary: presentRunPrimaryOutput,
+        maxUsd: 1.5,
+        outcomeExitCode,
+        ...overrides,
+      });
+    };
+    const complete = batteryAskFacts();
+    expect(check(complete, structuredClone(complete))).toMatchObject({
+      addressed: true,
+      matchingFacts: true,
+      outcomeOk: true,
+      matchingOutput: true,
+    });
+    expect(check(complete, complete, summary, { observedText: "A runtime warning" })).toMatchObject(
+      {
+        outcomeOk: true,
+        matchingFacts: true,
+        matchingOutput: false,
+      },
+    );
+    for (const blank of [false, true]) {
+      const runDir = mkdtempSync(join(tmpdir(), "cx-battery-missing-answer-"));
+      fixtureRoots.push(runDir);
+      mkdirSync(join(runDir, "final"));
+      if (blank) writeFileSync(join(runDir, path), "\n");
+      const record = { id: summary.jobId, state: summary.state, runDir };
+      const diagnostic = primaryOutput(record, "ask", null, complete);
+      expect(diagnostic).toMatchObject({ kind: "diagnostic", path });
+      const outputReadyState = outputReadyStateForPrimary(record, null, complete, diagnostic);
+      const receipt = {
+        runId: summary.runId,
+        status: summary.state,
+        runFacts: complete,
+        summary: diagnostic.text,
+      };
+      expect(
+        check(complete, complete, summary, {
+          receipt,
+          detail: {
+            summary: { ...summary, outputReadyState },
+            runFacts: complete,
+            primaryOutput: diagnostic,
+          },
+          observedText: transport === "mcp" ? formatRunResult(receipt) : diagnostic.text,
+        }),
+      ).toMatchObject({ addressed: true, matchingFacts: true, matchingOutput: false });
+    }
+    const empty = batteryAskFacts({ kind: null });
+    expect(outcomeExitCode(empty.outcome)).toBe(0);
+    expect(check(empty, structuredClone(empty))).toMatchObject({
+      addressed: true,
+      matchingFacts: true,
+      outcomeOk: false,
+    });
+    expect(check(empty, complete)).toMatchObject({ matchingFacts: false, outcomeOk: false });
+    expect(check(complete, empty)).toMatchObject({ matchingFacts: false, outcomeOk: false });
+    const report = batteryAskFacts({ kind: "report" });
+    expect(check(report, structuredClone(report))).toMatchObject({
+      matchingFacts: true,
+      outcomeOk: false,
+    });
+    for (const state of ["needs_input", "incomplete"]) {
+      const unfinished = batteryAskFacts({ state });
+      expect(check(unfinished, structuredClone(unfinished))).toMatchObject({
+        addressed: true,
+        matchingFacts: true,
+        outcomeOk: false,
+      });
+      for (const verdict of [check(complete, unfinished), check(unfinished, complete)]) {
+        expect(verdict).toMatchObject({ matchingFacts: false, outcomeOk: false });
+      }
+    }
+    expect(check(null, complete)).toMatchObject({ matchingFacts: false, outcomeOk: false });
+    expect(check(complete, complete, { ...summary, runId: "foreign" })).toMatchObject({
+      addressed: false,
+      outcomeOk: false,
+    });
+    const otherProject = { ...summary, project: { ...summary.project, root: "/fixture/foreign" } };
+    expect(check(complete, complete, otherProject).addressed).toBe(false);
+    if (transport === "mcp") {
+      expect(check(complete, complete, { ...summary, jobId: "other-job" })).toMatchObject({
+        addressed: false,
+        outcomeOk: false,
+      });
+      expect(check(complete, complete, summary, { jobId: null }).addressed).toBe(false);
+      expect(check(complete, complete, summary, { launchRunId: "run-other" }).addressed).toBe(
+        false,
+      );
+      expect(check(complete, complete, summary, { launchRunId: null }).addressed).toBe(true);
+    } else {
+      for (const other of [
+        null,
+        { ...threadDetail, turns: [{ threadId: sessionId, runId: "run-other" }] },
+        { ...threadDetail, thread: { ...threadDetail.thread, id: "thread-other" } },
+        { ...threadDetail, turns: [...threadDetail.turns, ...threadDetail.turns] },
+      ]) {
+        expect(check(complete, complete, summary, { threadDetail: other }).addressed).toBe(false);
+      }
+    }
+  },
+);
+
+test("ACP selects the final text chunk for this session, not another session's text", () => {
+  const chunk = (sessionId, text) => ({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    },
+  });
+  const rows = [chunk("new", "A runtime warning"), chunk("other", "4")];
+  expect(batteryAcpTerminalText(rows, "new")).toBe("A runtime warning");
+  rows.splice(1, 0, chunk("new", "# Answer\n\n4"));
+  expect(batteryAcpTerminalText(rows, "new")).toBe("# Answer\n\n4");
+  expect(batteryAcpTerminalText(rows, "unknown")).toBeUndefined();
+});
+
+function batteryMcpFrame(id, structuredContent) {
+  return {
+    jsonrpc: "2.0",
+    id,
+    result: {
+      content: [{ type: "text", text: formatRunResult(structuredContent) }],
+      structuredContent,
+    },
+  };
+}
+
+function batteryMcpLaunch(runId, status) {
+  return batteryMcpFrame(
+    2,
+    McpRunToolResult.parse({
+      jobId: "job-1",
+      runId,
+      runDir: runId ? "/fixture/run-1" : null,
+      status,
+      summary: "accepted",
+      runFacts: null,
+      applyEligibility: null,
+    }),
+  );
+}
+
+function batteryMcpRead(id, runId, status, runFacts = null) {
+  const detailProblem = {
+    code: "invalid_service_response",
+    message: "detail unavailable",
+    retryable: true,
+  };
+  return batteryMcpFrame(
+    id,
+    McpRunHandleResult.parse({
+      runId,
+      runDir: status && runId && runId !== "job-1" ? `/fixture/${runId}` : null,
+      status,
+      summary: status ?? detailProblem.message,
+      runFacts,
+      detailProblem: status === null ? detailProblem : null,
+    }),
+  );
+}
+
+async function batteryMcpFollow(launch, replies, deadline = 5_000) {
+  let time = 0;
+  const requests = [];
+  const result = await followBatteryMcpAsk({
+    srv: {
+      send: (request) => requests.push(request),
+      waitFor: async (pred, timeout) => {
+        const frame = replies.find(pred);
+        if (!frame) time += timeout;
+        return frame ?? null;
+      },
+    },
+    launch,
+    isTerminalLifecycle,
+    deadline,
+    now: () => time,
+    pause: async (ms) => {
+      time += ms;
+    },
+  });
+  return {
+    ...result,
+    requests: requests.map(({ params }) => [params.name, params.arguments.runId]),
+  };
+}
+
+test("MCP follows a bound status-null Ask through a detail gap without relaunching", async () => {
+  const facts = batteryAskFacts();
+  const result = await batteryMcpFollow(batteryMcpLaunch("run-1", null), [
+    batteryMcpRead(100, "run-1", null),
+    batteryMcpRead(101, "run-1", "running"),
+    batteryMcpRead(102, "run-1", "succeeded", facts),
+  ]);
+  expect(result.terminal).toMatchObject({ runId: "run-1", status: "succeeded", runFacts: facts });
+  expect(result.terminalText).toContain("\n\nrunId: run-1");
+  expect(result.requests).toEqual(Array(3).fill(["claudexor_run_result", "run-1"]));
+  expect(result.cleanup).toBeNull();
+});
+
+test("MCP follows the job alias until a canonical read binds its run", async () => {
+  const result = await batteryMcpFollow(batteryMcpLaunch(null, "queued"), [
+    batteryMcpRead(100, "job-1", "queued"),
+    batteryMcpRead(101, "run-1", "running"),
+    batteryMcpRead(102, "run-1", "succeeded", batteryAskFacts()),
+  ]);
+  expect(result.terminal).toMatchObject({ runId: "run-1", status: "succeeded" });
+  expect(result.requests).toEqual([
+    ["claudexor_run_result", "job-1"],
+    ["claudexor_run_result", "job-1"],
+    ["claudexor_run_result", "run-1"],
+  ]);
+});
+
+test.each([
+  ["lost read", undefined],
+  ["foreign result", "run-foreign"],
+  ["unbound result", null],
+])("MCP cancels only the accepted run after %s", async (_failure, conflictingRunId) => {
+  const cleanup = batteryMcpFrame(9_000, {
+    summary: "cancellation acknowledged for run run-1",
+    runId: "run-1",
+    acknowledged: true,
+  });
+  const replies = [cleanup];
+  if (conflictingRunId !== undefined) {
+    replies.unshift(batteryMcpRead(100, conflictingRunId, "succeeded"));
+  }
+  const result = await batteryMcpFollow(batteryMcpLaunch("run-1", null), replies, 500);
+  expect(result).toMatchObject({ terminal: null, cleanup });
+  expect(result.requests).toEqual([
+    ["claudexor_run_result", "run-1"],
+    ["claudexor_run_cancel", "run-1"],
+  ]);
+  if (conflictingRunId !== undefined) expect(result.readError).toMatch(/bound run id/);
+});
+
+test("MCP does not follow an error reply or a missing handle", async () => {
+  const accepted = batteryMcpLaunch("run-1", null);
+  for (const frame of [
+    null,
+    { ...accepted, result: { ...accepted.result, isError: true } },
+    batteryMcpFrame(2, { summary: "missing ids", status: null, runId: null, jobId: null }),
+    batteryMcpFrame(2, { ...accepted.result.structuredContent, jobId: null }),
+  ]) {
+    expect(await batteryMcpFollow(frame, [])).toMatchObject({ terminal: null, requests: [] });
+  }
+});
+
+test("MCP keeps an incomplete terminal launch receipt for the independent parity check", async () => {
+  const launch = batteryMcpLaunch("run-1", "succeeded");
+  expect(await batteryMcpFollow(launch, [])).toMatchObject({
+    terminal: { runId: "run-1", status: "succeeded", runFacts: null },
+    requests: [],
+  });
+});
+
 test("battery evidence validates canonical schemas and binds run/task identity", () => {
   const job = { runId: "run-1", taskId: "task-1" };
   const taskResult = validateBatteryTaskIdentity({
@@ -1229,6 +2203,272 @@ test("engine status frames carry no harness identity; adapter frames still must 
       })}\n`,
     }),
   ).toMatchObject({ valid: false, reason: "artifact_identity_mismatch" });
+});
+
+test("Claude writer records validate by their producer shape and never prove execution", () => {
+  const started = batteryHarnessEvent();
+  const opening = {
+    ...started,
+    seq: 2,
+    payload: {
+      harness_id: "claude",
+      attempt_id: "a02",
+      session_id: "claude-launch",
+      credential_profile_id: "claude-profile",
+      type: "status",
+      payload: { code: CLAUDE_NATIVE_RESUME_OPEN, native_session_id: "previous-sid" },
+    },
+  };
+  const reaped = {
+    ...opening,
+    seq: 3,
+    payload: {
+      ...opening.payload,
+      payload: { code: CLAUDE_NATIVE_WRITER_REAPED, native_session_id: "previous-sid" },
+    },
+  };
+  const check = (...events) =>
+    validateBatteryRunArtifacts({
+      job: { runId: "run-1", taskId: "task-1" },
+      task: FrozenTaskContractArtifact.parse(batteryTask()),
+      eventText: events.map((event) => JSON.stringify(event)).join("\n"),
+      telemetryPresent: false,
+      ...artifactSchemas,
+    });
+  const accepted = check(started, opening, reaped);
+  expect(accepted).toMatchObject({ valid: true, events: [started, opening, reaped] });
+  expect(
+    check({
+      ...reaped,
+      payload: {
+        ...reaped.payload,
+        credential_profile_id: null,
+        payload: { ...reaped.payload.payload, native_session_id: null },
+      },
+    }).valid,
+  ).toBe(true);
+  expect(relevantRunAttemptKeys(accepted.events, ["codex", "claude"])).toEqual([
+    { harnessId: "codex", attemptId: "a01" },
+  ]);
+  const deepScan = deepScanEvidence({ claudeScouts: ["a01"] });
+  const checkOpening = (attempt_id) =>
+    checkDeepScan({
+      ...deepScan,
+      events: [
+        { ...opening, seq: 1, payload: { ...opening.payload, attempt_id } },
+        ...deepScan.events.map((event) => ({ ...event, seq: event.seq + 1 })),
+      ],
+    });
+  for (const attemptId of ["a01", "unlaunched"]) {
+    expect(checkOpening(attemptId)).toMatchObject({
+      valid: true,
+      successfulScouts: ["a01", "a02"],
+    });
+  }
+  expect(checkOpening("a02")).toEqual({ valid: false, reason: "unmatched_scout_event" });
+
+  for (const patch of [
+    { harness_id: "codex" },
+    { attempt_id: "" },
+    { session_id: undefined },
+    { credential_profile_id: undefined },
+    { credential_profile_id: 1 },
+    { payload: { code: CLAUDE_NATIVE_RESUME_OPEN, unexpected: true } },
+    { payload: { code: CLAUDE_NATIVE_RESUME_OPEN, native_session_id: 1 } },
+    { payload: { ...opening.payload.payload, unexpected: true } },
+    { usage: { input_tokens: 1 }, ts: opening.ts },
+  ]) {
+    expect(
+      check({ ...opening, payload: { ...opening.payload, ...patch } }),
+      JSON.stringify(patch),
+    ).toMatchObject({
+      valid: false,
+      reason: "run_events_missing_or_malformed",
+    });
+  }
+  for (const foreign of [{ run_id: "other-run" }, { task_id: "other-task" }]) {
+    expect(check({ ...opening, ...foreign })).toMatchObject({
+      valid: false,
+      reason: "artifact_identity_mismatch",
+    });
+  }
+  const ordinary = {
+    ...opening,
+    payload: { ...opening.payload, payload: { code: "ordinary_status" } },
+  };
+  expect(check(ordinary)).toMatchObject({
+    valid: false,
+    reason: "run_events_missing_or_malformed",
+  });
+  expect(check({ ...ordinary, payload: { ...ordinary.payload, ts: ordinary.ts } }).valid).toBe(
+    true,
+  );
+});
+
+function moveCustodyNotice(payload, attemptId = "a01", text = "Session custody is unresolved") {
+  return {
+    ...batteryHarnessEvent(),
+    payload: {
+      harness_id: "claude",
+      ...(attemptId === null ? {} : { attempt_id: attemptId }),
+      type: "status",
+      title: text.slice(0, 500),
+      text,
+      payload,
+    },
+  };
+}
+
+function codexMoveRefusal(attemptId) {
+  const notice = moveCustodyNotice(
+    { native_session_move: "refused" },
+    attemptId,
+    "native session not found in its holder store",
+  );
+  return { ...notice, payload: { ...notice.payload, harness_id: "codex" } };
+}
+
+test("move custody accepts only exact engine notices and does not create a native attempt", () => {
+  const writer = moveCustodyNotice({ code: "native_session_writer_unconfirmed" });
+  const unresolved = moveCustodyNotice({ code: "native_session_move_unresolved" }, null);
+  const codexRefusal = codexMoveRefusal("a01");
+  const recovery = moveCustodyNotice({
+    native_session_move: "reversed",
+    sourceBackup: "/fixture/source-backup",
+    target: "/fixture/target",
+  });
+  for (const event of [
+    writer,
+    unresolved,
+    recovery,
+    moveCustodyNotice({ code: "native_session_move_source_unverified" }),
+    moveCustodyNotice({ code: "native_session_source_changed" }),
+    moveCustodyNotice({ code: "claude_custody_reconciled" }, "a02", "x".repeat(501)),
+    moveCustodyNotice({ code: "native_session_store_unverified" }, null),
+    moveCustodyNotice({ native_session_move: "refused" }),
+    codexRefusal,
+    moveCustodyNotice({ native_session_move: "refused", code: "native_session_store_ephemeral" }),
+    moveCustodyNotice({ ...recovery.payload.payload, native_session_move: "kept" }),
+  ]) {
+    const journal = checkBatteryJournal(event);
+    expect(journal).toMatchObject({ valid: true, events: [event] });
+    expect(relevantRunAttemptKeys(journal.events, ["claude", "codex"])).toEqual([]);
+    expect(durableAttemptRouteEvidence(journal.events.map(({ payload }) => payload))).toEqual({
+      sawStarted: false,
+      observed: [],
+    });
+  }
+
+  const adapterFields = { ts: writer.ts, session_id: "forged-session" };
+  for (const [notice, patch] of [
+    [writer, { harness_id: "codex" }],
+    [codexRefusal, { harness_id: "cursor" }],
+    [codexRefusal, { attempt_id: undefined }],
+    [codexRefusal, { ...adapterFields, type: "started", credential_route: "vendor_native" }],
+    [
+      codexRefusal,
+      { payload: { native_session_move: "refused", code: "native_session_store_ephemeral" } },
+    ],
+    [writer, { attempt_id: undefined }],
+    [writer, { attempt_id: 1 }],
+    [writer, { title: "different title" }],
+    [writer, { text: null }],
+    [writer, { payload: { code: "unrelated_status" } }],
+    [writer, { payload: { ...writer.payload.payload, extra: true } }],
+    [writer, { ...adapterFields, type: "started", credential_route: "vendor_native" }],
+    [unresolved, { attempt_id: "a01" }],
+    [recovery, { payload: { ...recovery.payload.payload, target: 1 } }],
+    [recovery, { payload: { ...recovery.payload.payload, native_session_move: "accepted" } }],
+  ]) {
+    expect(
+      checkBatteryJournal({ ...notice, payload: { ...notice.payload, ...patch } }),
+    ).toMatchObject({
+      valid: false,
+      reason: "run_events_missing_or_malformed",
+    });
+  }
+  for (const foreign of [{ run_id: "foreign-run" }, { task_id: "foreign-task" }]) {
+    expect(checkBatteryJournal({ ...codexRefusal, ...foreign }).reason).toBe(
+      "artifact_identity_mismatch",
+    );
+  }
+});
+
+test.each(["claude", "codex"])(
+  "%s move notices preserve partial Deep Scan without certifying a missing scout start",
+  (harness_id) => {
+    const claude = harness_id === "claude";
+    const data = deepScanEvidence({ claudeScouts: claude ? ["a05", "a06"] : ["a02"] });
+    const moveNotice = (attemptId, code) =>
+      claude ? moveCustodyNotice({ code }, attemptId) : codexMoveRefusal(attemptId);
+    data.events.unshift(moveCustodyNotice({ code: "native_session_move_unresolved" }, null));
+    const notice = moveNotice("a05", "native_session_writer_unconfirmed");
+    const terminal = data.events.findIndex(
+      (event) => event.type === "harness.completed" && event.payload.attempt_id === "a05",
+    );
+    data.events.splice(terminal, 0, notice);
+    // Engine diagnostics alone don't turn an independently recorded no-send
+    // refusal into a started scout.
+    data.events.push(moveNotice("a06", "native_session_move_source_unverified"));
+    const check = (events = data.events) =>
+      checkDeepScan({
+        ...data,
+        events: events.map((event, index) => ({ ...event, seq: index + 1 })),
+      });
+    expect(check()).toMatchObject({
+      valid: true,
+      successfulScouts: ["a01", "a02"],
+      omittedScouts: ["a03", "a04", "a05", "a06"],
+      preDispatchRefusals: [{ attempt_id: "a06", harness_id, reason: "setup_failed" }],
+    });
+    expect(
+      check(
+        data.events.filter((e) => e.type !== "harness.started" || e.payload.attempt_id !== "a05"),
+      ).reason,
+    ).toBe("scout_completion_unproven");
+    for (const attempt_id of ["foreign", "a02"]) {
+      const foreign = { ...notice, payload: { ...notice.payload, attempt_id } };
+      expect(check([...data.events, foreign]).reason).toBe("unmatched_scout_event");
+    }
+  },
+);
+
+test("earlier assistant output admits only the exact saved-artifact notice as journal evidence", () => {
+  const saved = {
+    ...batteryHarnessEvent(),
+    payload: {
+      type: "status",
+      title: "Earlier assistant text saved",
+      text: "The selected earlier text is available as an artifact.",
+      payload: { earlier_assistant_output_saved: true },
+    },
+  };
+  const journal = checkBatteryJournal(saved);
+  expect(journal).toMatchObject({ valid: true, events: [saved] });
+  expect(relevantRunAttemptKeys(journal.events, ["cursor", "codex", "claude"])).toEqual([]);
+
+  for (const patch of [
+    { payload: { earlier_assistant_output_saved: false } },
+    {
+      title: "Earlier assistant text unavailable",
+      text: "The run's event log is incomplete.",
+      payload: { earlier_assistant_output_gap: true },
+    },
+    {
+      title: "Earlier assistant text could not be saved",
+      text: "write failed",
+      payload: { earlier_assistant_output_failed: true },
+    },
+    { text: undefined },
+    batteryHarnessEvent().payload,
+  ]) {
+    expect(
+      checkBatteryJournal({ ...saved, payload: { ...saved.payload, ...patch } }),
+    ).toMatchObject({
+      valid: false,
+      reason: "run_events_missing_or_malformed",
+    });
+  }
 });
 
 test("valid no-attempt preflight journal stays neutral without telemetry", () => {

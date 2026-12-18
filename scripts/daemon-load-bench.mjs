@@ -36,6 +36,7 @@ import {
   instrumentSyncFunction,
   loopTail,
   runSummary,
+  sameModulePath,
   trialOrder,
 } from "./lib/daemon-load-bench.mjs";
 
@@ -92,6 +93,7 @@ async function bundle(tree, label) {
   // Older trees kept detailFor in daemon-server before bulk projection moved.
   const projection = join(tree, "packages/control-api/src/run-projection.ts");
   const detailSource = existsSync(projection) ? projection : aliases["@fixture/http"];
+  let detailInstrumented = false;
   const outfile = join(scratch, `claudexord-${label}.mjs`);
   await build({
     entryPoints: [join(repo, "scripts/benchmarks/daemon-load-fixture.mjs")],
@@ -113,7 +115,10 @@ async function bundle(tree, label) {
             { filter: /[\\/](external-files|daemon-server|run-projection)\.ts$/ },
             ({ path }) => {
               const external = path.endsWith("external-files.ts");
-              if (!external && path !== detailSource) return;
+              // esbuild reports the physical path: a tree spelled through a
+              // symlinked tmpdir must not silently skip the chosen module.
+              if (!external && !sameModulePath(path, detailSource)) return;
+              if (!external) detailInstrumented = true;
               return {
                 contents: instrumentSyncFunction(
                   readFileSync(path, "utf8"),
@@ -129,6 +134,10 @@ async function bundle(tree, label) {
     ],
     logLevel: "warning",
   });
+  // Pin the module choice: the detail source must actually be part of this
+  // bundle, or the trial would later fail with an unexplained zero count.
+  if (!detailInstrumented)
+    throw new Error(`run-detail module was never instrumented: ${detailSource}`);
   return outfile;
 }
 

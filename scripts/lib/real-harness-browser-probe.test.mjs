@@ -3,6 +3,7 @@ import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
+import { afterEachClosed } from "../../packages/cli/src/test-support/after-each-closed.ts";
 import { createClaudeParser } from "../../packages/harness-claude/dist/parse.js";
 import { codexAppServerEvents } from "../../packages/harness-codex/dist/app-server-run.js";
 import { harnessEventPayload } from "../../packages/orchestrator/dist/runSupport.js";
@@ -12,7 +13,6 @@ import {
   readRunJournal,
   startBrowserProbePage,
 } from "./real-harness-browser-probe.mjs";
-import { afterEachClosed } from "../../packages/cli/src/test-support/after-each-closed.ts";
 
 const cleanups = [];
 const removals = [];
@@ -52,9 +52,17 @@ const pageText = lines(
   "### Snapshot r1",
   "- [Snapshot](page.yml)",
 );
+// Every event names the harness, attempt and session that emitted it.
 const harness = (type, tool, extra = {}) => ({
   type: "harness.event",
-  payload: { type, tool, ...extra },
+  payload: {
+    harness_id: "harness-1",
+    attempt_id: "attempt-1",
+    session_id: "session-1",
+    type,
+    tool,
+    ...extra,
+  },
 });
 const codexCall = { name: "browser_navigate", kind: "mcp", use_id: "mcp-1" };
 const codex = { ...codexCall, target: "browser:browser_navigate" };
@@ -64,6 +72,8 @@ const claude = {
   use_id: "toolu_1",
   target: `mcp__browser__browser_navigate: ${url}`,
 };
+const close = { ...codex, name: "browser_close", target: "browser:browser_close" };
+const ok = (tool, content = pageText) => ({ ...tool, status: "ok", content_summary: content });
 const proven = (journal, requests = served) =>
   evaluateBrowserPageEvidence(journal, { url, value, requests }).proven;
 
@@ -106,25 +116,18 @@ test("accepts a correlated ok Browser result carrying the exact URL and the page
 });
 
 test("rejects names, closes, failures, prose, commands, foreign servers and uncorrelated results", () => {
-  const ok = (tool, content = pageText) => ({ ...tool, status: "ok", content_summary: content });
   const cases = {
     "tool name alone": [harness("tool_call", codex)],
     "close names the URL only": [
-      harness("tool_call", { ...codex, name: "browser_close", target: "browser:browser_close" }),
+      harness("tool_call", close),
       harness(
         "tool_result",
-        ok(
-          { ...codex, name: "browser_close", target: "browser:browser_close" },
-          lines("### Result", "No open tabs.", "### Page", `- Page URL: ${url}`),
-        ),
+        ok(close, lines("### Result", "No open tabs.", "### Page", `- Page URL: ${url}`)),
       ),
     ],
     "Codex close carrying the full page text": [
-      harness("tool_call", { ...codex, name: "browser_close", target: "browser:browser_close" }),
-      harness(
-        "tool_result",
-        ok({ ...codex, name: "browser_close", target: "browser:browser_close" }),
-      ),
+      harness("tool_call", close),
+      harness("tool_result", ok(close)),
     ],
     "Claude close carrying the full page text": [
       harness("tool_call", { ...claude, name: "mcp__browser__browser_close", target: undefined }),
@@ -225,6 +228,25 @@ test("rejects names, closes, failures, prose, commands, foreign servers and unco
       harness("tool_call", { ...codexCall, target: "playwright:browser_navigate" }),
       harness("tool_result", ok({ ...codexCall, target: "playwright:browser_navigate" })),
     ],
+    "a foreign server's tool that is itself named like Claude's Browser tool": [
+      harness("tool_call", { ...claude, target: "other:mcp__browser__browser_navigate" }),
+      harness("tool_result", ok({ ...claude, target: "other:mcp__browser__browser_navigate" })),
+    ],
+    "Claude's tool name with the target of another of its tools": [
+      harness("tool_call", { ...claude, target: `mcp__browser__browser_snapshot: ${url}` }),
+      harness("tool_result", ok({ ...claude, target: `mcp__browser__browser_snapshot: ${url}` })),
+    ],
+    "Codex's native name with Claude's target shape": [
+      harness("tool_call", { ...codexCall, target: `mcp__browser__browser_navigate: ${url}` }),
+      harness(
+        "tool_result",
+        ok({ ...codexCall, target: `mcp__browser__browser_navigate: ${url}` }),
+      ),
+    ],
+    "Claude's prefix with a target of the Codex shape": [
+      harness("tool_call", { ...claude, target: "browser:mcp__browser__browser_navigate" }),
+      harness("tool_result", ok({ ...claude, target: "browser:mcp__browser__browser_navigate" })),
+    ],
     "result without its call": [harness("tool_result", ok(codex))],
     "result before its call": [harness("tool_result", ok(codex)), harness("tool_call", codex)],
     "result of another call": [
@@ -257,6 +279,24 @@ test("rejects names, closes, failures, prose, commands, foreign servers and unco
       harness("tool_call", codex, { [key]: "a" }),
       harness("tool_result", ok(codex), { [key]: "b" }),
     ];
+    for (const [label, missing] of [
+      ["missing", undefined],
+      ["empty", ""],
+    ]) {
+      const origin = { [key]: missing };
+      cases[`${label} ${key} on the call`] = [
+        harness("tool_call", codex, origin),
+        harness("tool_result", ok(codex)),
+      ];
+      cases[`${label} ${key} on the result`] = [
+        harness("tool_call", codex),
+        harness("tool_result", ok(codex), origin),
+      ];
+      cases[`${label} ${key} on both events`] = [
+        harness("tool_call", codex, origin),
+        harness("tool_result", ok(codex), origin),
+      ];
+    }
   }
   const verdicts = Object.fromEntries(
     Object.entries(cases).map(([name, journal]) => [name, proven(journal)]),
@@ -264,12 +304,10 @@ test("rejects names, closes, failures, prose, commands, foreign servers and unco
   expect(verdicts).toEqual(Object.fromEntries(Object.keys(cases).map((name) => [name, false])));
   const journal = [harness("tool_call", codex), harness("tool_result", ok(codex))];
   // A later call with a reused id cannot change an earlier result.
-  expect(proven([...journal, harness("tool_call", { ...codex, name: "browser_close" })])).toBe(
-    true,
-  );
+  expect(proven([...journal, harness("tool_call", close)])).toBe(true);
   const inFlight = [
     harness("tool_call", codex, { attempt_id: "a" }),
-    harness("tool_call", { ...codex, name: "browser_close" }, { attempt_id: "b" }),
+    harness("tool_call", close, { attempt_id: "b" }),
     harness("tool_result", ok(codex), { attempt_id: "a" }),
   ];
   expect(evaluateBrowserPageEvidence(inFlight, { url, value, requests: served })).toMatchObject({
@@ -675,9 +713,9 @@ const pinned = {
 
 /** One Browser call and its result as each adapter journals it. */
 const journalVia = {
-  codex([tool, , text], useId) {
+  codex([tool, args, text], useId, server = "browser") {
     const state = { startedEmitted: true };
-    const item = { type: "mcpToolCall", id: useId, server: "browser", tool, arguments: {} };
+    const item = { type: "mcpToolCall", id: useId, server, tool, arguments: args };
     const result = { content: [{ type: "text", text }] };
     return [
       { method: "item/started", params: { item: { ...item, status: "inProgress", result: null } } },
@@ -760,4 +798,42 @@ test("real pinned Browser MCP echoes, fake or cut-off Page blocks and longer tit
   );
   expect(proven).toEqual(Object.fromEntries(verdicts.map((v) => [v.name, [false, false]])));
   expect(Object.keys(proven)).toHaveLength(13);
+});
+
+test("each adapter journals the injected Browser server in one shape of its own", () => {
+  const read = ["browser_navigate", { url }, pageText];
+  for (const [adapter, name, target] of [
+    ["codex", "browser_navigate", "browser:browser_navigate"],
+    ["claude", "mcp__browser__browser_navigate", `mcp__browser__browser_navigate: ${url}`],
+  ]) {
+    const [call, result] = journalVia[adapter](read, `${adapter}-call`);
+    const [, anotherResult] = journalVia[adapter](read, `${adapter}-other`);
+    const identity = {
+      harness_id: adapter,
+      attempt_id: "att-pinned",
+      session_id: "ses-pinned",
+      tool: { name, target, kind: "mcp", use_id: `${adapter}-call` },
+    };
+    expect(call.payload).toMatchObject({ ...identity, type: "tool_call" });
+    expect(result.payload).toMatchObject({
+      ...identity,
+      type: "tool_result",
+      tool: { ...identity.tool, status: "ok", content_summary: pageText },
+    });
+    expect(proven([call, result])).toBe(true);
+    expect(proven([call, anotherResult])).toBe(false);
+  }
+
+  // A Codex server can expose a tool whose name looks like Claude's Browser name.
+  const foreignName = "mcp__browser__browser_navigate";
+  const foreign = journalVia.codex([foreignName, { url }, pageText], "foreign", "other");
+  expect(foreign.map(({ payload }) => payload.type)).toEqual(["tool_call", "tool_result"]);
+  for (const { payload } of foreign) {
+    expect(payload.tool).toMatchObject({ name: foreignName, target: `other:${foreignName}` });
+  }
+  expect(evaluateBrowserPageEvidence(foreign, { url, value, requests: served })).toMatchObject({
+    proven: false,
+    calls: 0,
+    results: 0,
+  });
 });

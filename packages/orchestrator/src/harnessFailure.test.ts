@@ -34,6 +34,15 @@ const attempt = (attemptId: string, tries: Record<string, unknown>[]) => {
 };
 
 describe("harnessFailureNextActions", () => {
+  it("never says 'crash' for a harness that reported its own error", () => {
+    const voiced = classifyCompletedCrash({ exit_code: 1, harness_reported_error: true });
+    expect(voiced?.category).toBe("unknown_harness_error");
+    expect(harnessFailureNextActions(voiced?.category ?? null)).toEqual([
+      "Open diagnostics",
+      "Retry the run",
+    ]);
+  });
+
   it("keeps the crash guidance byte-identical for a real crash", () => {
     const crash = classifyCompletedCrash({ exit_signal: "SIGKILL", harness_reported_error: true });
     expect(harnessFailureNextActions(crash?.category ?? null)).toEqual([

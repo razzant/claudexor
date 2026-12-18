@@ -40,6 +40,12 @@ import { projectRemovalService } from "./project-removal.js";
 import { sqlActivityRecords } from "./sql-daemon-queries.js";
 import { threadPurgeEffect, threadPurgeOwner } from "./thread-purge.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
+import {
+  branchExists,
+  expectRegistered,
+  expectRegistrationGone,
+  registrations,
+} from "../../workspace/test-support/worktree-state.js";
 
 let root: string;
 let store: EngineStore;
@@ -97,22 +103,11 @@ async function isolatedThread(projectRoot: string) {
   return { thread, tree, branch: `claudexor/thread-${thread.id}` };
 }
 
-async function branchExists(repo: string, branch: string): Promise<boolean> {
-  const { code, stderr } = await git(repo, [
-    "show-ref",
-    "--verify",
-    "--quiet",
-    `refs/heads/${branch}`,
-  ]);
-  expect([0, 1], stderr).toContain(code);
-  if (code === 1) expect(stderr).toBe("");
-  return code === 0;
-}
-async function registrations(repo: string): Promise<string> {
-  const { code, stderr, stdout } = await git(repo, ["worktree", "list", "--porcelain"]);
-  expect(code, stderr).toBe(0);
-  return stdout;
-}
+/** Git still lists the thread: a worktree directory or its branch names it. */
+const stillListed = (repo: string, threadId: string): boolean =>
+  registrations(repo).some(
+    ({ path, branch }) => path.includes(threadId) || (branch ?? "").includes(threadId),
+  );
 const sentinel = (dir: string): string => readFileSync(join(dir, "USER-SENTINEL"), "utf8");
 const openPurges = () =>
   graph.obligations.open().map((row) => ({ kind: row.kind, key: row.key, state: row.state }));
@@ -134,6 +129,13 @@ function syncedDirectories(): () => string[] {
 async function moveRepository(from: string, to: string): Promise<void> {
   renameSync(from, to);
   expect((await git(to, ["worktree", "repair"])).code).toBe(0);
+}
+
+function movableProjectFixture() {
+  // Isolate the repository move from a short TEMP spelling: once the project
+  // is gone, the runtime lookup can no longer expand that spelling.
+  const parent = realpathSync.native(root);
+  return { project: userProject(join(parent, "project")), moved: join(parent, "project-moved") };
 }
 
 describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
@@ -211,14 +213,19 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
       },
     ]);
     expect(readFileSync(join(tree.path, "UNMERGED"), "utf8")).toBe("thread-owned change");
-    expect(await registrations(project.root)).toContain(realpathSync(tree.path));
+    // The same directory whatever spelling Git printed for it (Windows short
+    // names differ from realpath), still on its branch at its head.
+    const registered = expectRegistered(project.root, tree.path, tree.baseSha, branch);
     expect(await branchExists(project.root, branch)).toBe(true);
     expect((await replay()).failed).toMatchObject([{ kind: "purge_fs", key: thread.id }]);
     expect(existsSync(tree.path)).toBe(true);
 
     expect((await git(project.root, ["worktree", "unlock", tree.path])).code).toBe(0);
     expect((await replay()).completed).toEqual([{ kind: "purge_fs", key: thread.id }]);
-    expect(await registrations(project.root)).not.toContain(thread.id);
+    // Removal is proven against the registration Git itself recorded; the
+    // directory's absence could not prove that.
+    expectRegistrationGone(project.root, registered);
+    expect(stillListed(project.root, thread.id)).toBe(false);
     expect(await branchExists(project.root, branch)).toBe(false);
     expect(existsSync(dirname(tree.path))).toBe(false);
     expect(openPurges()).toEqual([]);
@@ -256,7 +263,7 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
     for (const { thread, tree, branch } of [ordinary, gone]) {
       expect(existsSync(dirname(tree.path))).toBe(false);
       expect(await branchExists(project.root, branch)).toBe(false);
-      expect(await registrations(project.root)).not.toContain(thread.id);
+      expect(stillListed(project.root, thread.id)).toBe(false);
     }
     expect(existsSync(join(projectRuntimeDir(project.root), "lanes", asked.id))).toBe(false);
     expect(readFileSync(other, "utf8")).toBe("not owned");
@@ -267,10 +274,9 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
   });
 
   it("keeps the cleanup pending when the repository moved without a relink, until Git repairs it", async () => {
-    const project = userProject(join(root, "project"));
+    const { project, moved } = movableProjectFixture();
     const { thread, tree, branch } = await isolatedThread(project.root);
     graph.threads.trashThread(thread.id);
-    const moved = join(root, "project-moved");
     renameSync(project.root, moved);
 
     const receipt = await removeWithTrashedThreads(project.id);
@@ -281,8 +287,9 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
         cleanupError: expect.stringContaining("git worktree repair"),
       },
     ]);
-    // Nothing the moved repository still records is touched or forgotten.
-    expect(await registrations(moved)).toContain(realpathSync(tree.path));
+    // Nothing the moved repository still records is touched or forgotten: the
+    // same directory (whatever spelling Git printed), on its branch at its head.
+    const registered = expectRegistered(moved, tree.path, tree.baseSha, branch);
     expect(await branchExists(moved, branch)).toBe(true);
     expect(readFileSync(join(tree.path, "UNMERGED"), "utf8")).toBe("thread-owned change");
     expect(openPurges()).toEqual([{ kind: "purge_fs", key: thread.id, state: "pending" }]);
@@ -291,7 +298,10 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
     // The disclosed recovery: Git repairs the worktree's link to the moved repository.
     expect((await git(moved, ["worktree", "repair"])).code).toBe(0);
     expect((await replay()).completed).toEqual([{ kind: "purge_fs", key: thread.id }]);
-    expect(await registrations(moved)).not.toContain(thread.id);
+    // The registration Git itself recorded is gone; a vanished directory
+    // would not prove that.
+    expectRegistrationGone(moved, registered);
+    expect(stillListed(moved, thread.id)).toBe(false);
     expect(await branchExists(moved, branch)).toBe(false);
     expect(existsSync(dirname(tree.path))).toBe(false);
     expect(openPurges()).toEqual([]);
@@ -299,10 +309,9 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
   });
 
   it("finishes a moved repository's ref-locked cleanup there, not in a repository now at the old path", async () => {
-    const project = userProject(join(root, "project"));
+    const { project, moved } = movableProjectFixture();
     const { thread, tree, branch } = await isolatedThread(project.root);
     graph.threads.trashThread(thread.id);
-    const moved = join(root, "project-moved");
     await moveRepository(project.root, moved);
     const lock = join(moved, ".git", "refs", "heads", `${branch}.lock`);
     writeFileSync(lock, "held by a concurrent git process");
@@ -328,7 +337,7 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
     const synced = syncedDirectories();
     expect((await replay()).completed).toEqual([{ kind: "purge_fs", key: thread.id }]);
     expect(await branchExists(moved, branch)).toBe(false);
-    expect(await registrations(moved)).not.toContain(thread.id);
+    expect(stillListed(moved, thread.id)).toBe(false);
     expect(synced()).toContain(join(moved, ".git"));
     expect(existsSync(dirname(tree.path))).toBe(false);
     expect(openPurges()).toEqual([]);
@@ -337,10 +346,9 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
   });
 
   it("syncs the moved repository it cleaned, also when a restart replays the completed cleanup", async () => {
-    const project = userProject(join(root, "project"));
+    const { project, moved } = movableProjectFixture();
     const { thread, tree, branch } = await isolatedThread(project.root);
     graph.threads.trashThread(thread.id);
-    const moved = join(root, "project-moved");
     await moveRepository(project.root, moved);
     const synced = syncedDirectories();
 
@@ -383,7 +391,7 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
       },
     ]);
     // Git dropped the stale registration in the project folder's repository, which the obligation kept.
-    expect(await registrations(project.root)).not.toContain(thread.id);
+    expect(stillListed(project.root, thread.id)).toBe(false);
     expect(graph.obligations.get("purge_fs", thread.id)?.payload).toMatchObject({
       repository: { gitDir: join(project.root, ".git"), identity: expect.any(String) },
     });
@@ -474,7 +482,7 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
       ]);
       // Git dropped the registration although it failed on the directory, which
       // keeps the `.git` file naming it; the obligation kept the repository.
-      expect(await registrations(project.root)).not.toContain(thread.id);
+      expect(stillListed(project.root, thread.id)).toBe(false);
       expect(existsSync(join(tree.path, ".git"))).toBe(true);
       expect(await branchExists(project.root, branch)).toBe(true);
       expect(graph.obligations.get("purge_fs", thread.id)?.payload).toMatchObject({

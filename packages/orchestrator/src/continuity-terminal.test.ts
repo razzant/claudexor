@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type { RunResumable } from "@claudexor/schema";
 import {
   carryingAttempts,
+  continuityWorkspace,
+  reasoningModeTerminal,
   resumableOf,
   type ContinuityTerminalFacts,
 } from "./continuity-terminal.js";
@@ -53,6 +55,49 @@ function runLog(activity: Record<string, string[]>): string {
   writeFileSync(join(dir, "events.jsonl"), rows.join("\n") + "\n");
   return dir;
 }
+
+describe("where a run's work and native history outlive it", () => {
+  const envelope = { worktree_path: "/repo", repo_root: "/repo", home_dir: "/runs/e/home" };
+  const lane = () => ({ HOME: "/lanes/t/home" });
+  it.each([
+    ["an isolated envelope", { ...envelope, worktree_path: "/runs/e/tree" }, null, "/runs/e"],
+    ["an in-place attempt under the operator's HOME", envelope, { homeDir: null }, undefined],
+    ["a one-shot attempt under its own HOME", envelope, { homeDir: "/runs/e/home" }, "/runs/e"],
+    [
+      "a thread lane's durable HOME",
+      envelope,
+      { homeDir: "/lanes/t/home", laneHomeFor: lane },
+      undefined,
+    ],
+    ["a run with no envelope or HOME", null, null, undefined],
+  ])("%s names the directory removed with it", (_name, env, home, disposableRoot) => {
+    const isolated = env !== null && env.worktree_path !== env.repo_root;
+    expect(continuityWorkspace(env, "/repo", home)).toEqual({
+      workspace: isolated ? { kind: "none", root: null } : { kind: "in_place", root: "/repo" },
+      ...(disposableRoot ? { disposableRoot } : {}),
+    });
+  });
+
+  it("makes a refused effort terminal for a moved session, and for an explicit mode as before", () => {
+    const rejected = {
+      requested: "high",
+      submitted: null,
+      resolution: "rejected",
+      effective: null,
+      reason: "fixture cannot place this effort",
+    } as never;
+    expect(reasoningModeTerminal({}, rejected)).toBeNull();
+    expect(reasoningModeTerminal({}, rejected, true)).toMatchObject({
+      code: "effort_preference_rejected",
+      category: "config_error",
+      message: expect.stringContaining("fixture cannot place this effort"),
+    });
+    expect(
+      reasoningModeTerminal({ reasoning_mode: "ultra" } as never, rejected)?.message,
+    ).toContain("reasoning mode");
+    expect(reasoningModeTerminal({}, undefined, true)).toBeNull();
+  });
+});
 
 describe("the carrying attempt of a serial Ask chain", () => {
   it("is the newest started attempt whose own recorded activity progressed; idle or unstarted fallbacks never evict it", () => {

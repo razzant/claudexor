@@ -175,3 +175,46 @@ it.each([
     expect(unregisterChildProcess).toHaveBeenCalledExactlyOnceWith(registration);
   },
 );
+
+it.each([
+  { name: "a confirmed reap", end: "running", state: "confirmed", told: true },
+  { name: "an unconfirmed reap", end: "running", state: "unconfirmed", told: false },
+  { name: "the child's own complete exit", end: "closed", state: null, told: true },
+  { name: "an exit whose pipe was still held", end: "held", state: null, told: false },
+])("a reader that stops early learns of $name: $told", async ({ end, state, told }) => {
+  const { child, exit, close } = fakeChild();
+  const onTerminationConfirmed = vi.fn();
+  const onTerminationUnconfirmed = vi.fn();
+  const reap = vi.fn(async () =>
+    state === "confirmed"
+      ? { state: "confirmed" as const, pgids: [child.pid] }
+      : { state: "unconfirmed" as const, survivors: [child.pid], unresolved: [] },
+  );
+  const stream = spawnProcess(process.execPath, [], {
+    reap,
+    cancelKillDelayMs: 1,
+    exitDrainMs: 50,
+    onTerminationConfirmed,
+    onTerminationUnconfirmed,
+  });
+  try {
+    const first = stream.next();
+    child.stdout.write("ready\n");
+    expect((await first).value).toMatchObject({ type: "stdout", line: "ready" });
+    if (end !== "running") exit();
+    if (end === "held") await vi.waitFor(() => expect(child.stdout.destroyed).toBe(true));
+    if (end !== "running") {
+      close();
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    }
+    await stream.return(undefined);
+    expect(reap).toHaveBeenCalledTimes(end === "running" ? 1 : 0);
+    expect(onTerminationConfirmed).toHaveBeenCalledTimes(told ? 1 : 0);
+    expect(onTerminationUnconfirmed).toHaveBeenCalledTimes(state === "unconfirmed" ? 1 : 0);
+  } finally {
+    if (child.exitCode === null) {
+      exit();
+      close();
+    }
+  }
+});

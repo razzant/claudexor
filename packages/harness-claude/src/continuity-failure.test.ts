@@ -1,15 +1,22 @@
 import { expect, it, vi } from "vitest";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { claudeContinuity, claudeProjectDirName } from "./continuity.js";
 
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
-  return { ...fs, copyFileSync: vi.fn(fs.copyFileSync), cpSync: vi.fn(fs.cpSync) };
+  return { ...fs, copyFileSync: vi.fn(fs.copyFileSync) };
 });
 
 it.each(["size", "sidecar"])(
-  "cleans every destination after a %s verification/copy failure",
+  "leaves public destinations absent after a %s verification/copy failure",
   async (failure) => {
     const config = process.env.CLAUDEXOR_CONFIG_DIR!;
     const a = join(config, "profiles", `a-${failure}`),
@@ -22,14 +29,16 @@ it.each(["size", "sidecar"])(
       target = join(b, rel, "sid.jsonl");
     writeFileSync(source, "complete history");
     writeFileSync(join(sidecar, "result.txt"), "tool output");
-    if (failure === "size")
-      vi.mocked(copyFileSync).mockImplementationOnce((_source, dest) => writeFileSync(dest, "cut"));
-    else
-      vi.mocked(cpSync).mockImplementationOnce((_source, dest) => {
-        mkdirSync(dest, { recursive: true });
-        writeFileSync(join(String(dest), "partial.txt"), "partial");
-        throw new Error("fixture sidecar failure");
-      });
+    const copy = vi.mocked(copyFileSync);
+    const copyNormally = copy.getMockImplementation()!;
+    if (failure === "sidecar") copy.mockImplementationOnce(copyNormally);
+    copy.mockImplementationOnce((from, dest) => {
+      expect(realpathSync(from)).toBe(
+        realpathSync(failure === "size" ? source : join(sidecar, "result.txt")),
+      );
+      writeFileSync(dest, "cut");
+      if (failure === "sidecar") throw new Error("fixture sidecar failure");
+    });
     const moved = await claudeContinuity.move(
       { file: source, sidecars: [sidecar], nativeSessionId: "sid" },
       { CLAUDEXOR_PROFILE_LOCATOR: a },
@@ -38,7 +47,9 @@ it.each(["size", "sidecar"])(
     );
     expect(moved).toMatchObject({
       ok: false,
-      reason: failure === "size" ? "transcript copy size mismatch" : "fixture sidecar failure",
+      reason: expect.stringContaining(
+        failure === "size" ? "Copy verification failed" : "fixture sidecar failure",
+      ),
     });
     expect(existsSync(target)).toBe(false);
     expect(existsSync(join(b, rel, "sid"))).toBe(false);

@@ -48,7 +48,7 @@ describe("pre-generation Codex capability refusal", () => {
   ])("preserves non-capability classification %j", (body) => {
     expect(classify(body)).toEqual(providerProblem(400, body));
   });
-  it.each([401, 403, 429, 500])("does not reinterpret status %i", (status) => {
+  it.each([401, 403, 429, 500, 200])("does not reinterpret status %i", (status) => {
     const body = { error: { code: "model_not_found", message: exact("gpt-6.1-sol") } };
     expect(classify(body, status)).toEqual(providerProblem(status, body));
   });

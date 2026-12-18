@@ -1,4 +1,4 @@
-import { accessSync } from "node:fs";
+import { accessSync, writeFileSync } from "node:fs";
 import type { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
@@ -6,13 +6,23 @@ import { describe, expect, it } from "vitest";
 import { updateGlobalConfig } from "@claudexor/config";
 import { DaemonControlApiServer, type DaemonControlApiOptions } from "@claudexor/control-api";
 import { QuotaRegistry } from "@claudexor/daemon";
-import { profileQuotaBlock } from "@claudexor/orchestrator";
+import {
+  profileQuotaBlock,
+  resolveAccountForRun,
+  type AccountResolutionContext,
+} from "@claudexor/orchestrator";
 import {
   AccountCreditClient,
   ControlAccountCreditsResponse,
   GlobalConfig,
+  HarnessRunSpec,
   type QuotaSnapshot,
 } from "@claudexor/schema";
+import { admitCodexPhysicalSend } from "../../harness-codex/src/processing-session.js";
+import {
+  armNativeQuotaAssertion,
+  familyMemberBlock,
+} from "../../orchestrator/src/family-account-admission.js";
 import { removeProfileFromRegistry } from "./profile-registration.js";
 import {
   accountCreditsControlServices,
@@ -22,8 +32,61 @@ import {
 } from "./credit-admission.js";
 import { bustLoginCredentialState } from "./credential-status-invalidation.js";
 import { refreshCodexQuota } from "./codex-quota-source.js";
+import { createModelAccountAdmission } from "./model-account-admission.js";
+import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { quotaControlServices } from "./quota-services.js";
 import { setup } from "./test-support/credit-consent-fixture.js";
+
+function quotaRpc(result: unknown, beforeReply?: () => void): typeof spawn {
+  return (() => {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const child = new EventEmitter();
+    const stdin = new Writable({
+      write(chunk, _encoding, done) {
+        const { id, method } = JSON.parse(String(chunk));
+        if (id !== undefined)
+          queueMicrotask(() => {
+            const quota = method === "account/rateLimits/read";
+            if (quota) beforeReply?.();
+            stdout.write(
+              JSON.stringify({
+                id,
+                result: quota ? result : {},
+              }) + "\n",
+            );
+          });
+        done();
+      },
+    });
+    return Object.assign(child, {
+      stdout,
+      stderr,
+      stdin,
+      kill() {
+        stdout.end();
+        stderr.end();
+        child.emit("exit", 0, null);
+        return true;
+      },
+    });
+  }) as unknown as typeof spawn;
+}
+
+function pollQuota(result: unknown, beforeReply?: () => void) {
+  return refreshCodexQuota({
+    bin: process.execPath,
+    spawn: quotaRpc(result, beforeReply),
+    cycle: { target: { harness: "codex", profile_id: "work" }, foreground: true },
+  });
+}
+
+function legacyQuotaReply(usedPercent: number) {
+  return {
+    accountId: "example-account",
+    rateLimits: { limitId: "codex", primary: { usedPercent, resetsAt: null } },
+  };
+}
 
 describe("account credit consent", () => {
   it("stamps only the exact unchanged managed payer across the app-server RPC", async () => {
@@ -35,46 +98,6 @@ describe("account credit consent", () => {
       individualLimit: { used: "7.75", limit: "100.00" },
       spendControlReached: true,
     };
-    const makeSpawn = (result: unknown, change: boolean) =>
-      (() => {
-        const stdout = new PassThrough();
-        const stderr = new PassThrough();
-        const child = new EventEmitter();
-        const stdin = new Writable({
-          write(chunk, _encoding, done) {
-            const { id, method } = JSON.parse(String(chunk));
-            if (id !== undefined)
-              queueMicrotask(() => {
-                const quota = method === "account/rateLimits/read";
-                if (quota && change) f.writeFixtureIdentity("different-account");
-                stdout.write(
-                  JSON.stringify({
-                    id,
-                    result: quota ? result : {},
-                  }) + "\n",
-                );
-              });
-            done();
-          },
-        });
-        return Object.assign(child, {
-          stdout,
-          stderr,
-          stdin,
-          kill() {
-            stdout.end();
-            stderr.end();
-            child.emit("exit", 0, null);
-            return true;
-          },
-        });
-      }) as unknown as typeof spawn;
-    const poll = (result: unknown, change = false) =>
-      refreshCodexQuota({
-        bin: process.execPath,
-        spawn: makeSpawn(result, change),
-        cycle: { target: { harness: "codex", profile_id: "work" }, foreground: true },
-      });
     const wire = {
       accountId: "example-account",
       ordinaryUsageAllowed: false,
@@ -82,7 +105,7 @@ describe("account credit consent", () => {
       rateLimitsByLimitId: { codex },
       rateLimitResetCredits: { availableCount: 7, credits: null },
     };
-    const stable = await poll(wire);
+    const stable = await pollQuota(wire);
     expect(stable.codexCreditPayers).toEqual([
       {
         profileId: "work",
@@ -103,10 +126,10 @@ describe("account credit consent", () => {
       { ...wire, accountId: null },
       { ...wire, rateLimitsByLimitId: { proxy: codex } },
     ]) {
-      const result = await poll(unsafe);
+      const result = await pollQuota(unsafe);
       expect(result.codexCreditPayers).toBeUndefined();
-      expect(result.snapshots[0]?.freshness).toBe("unknown");
-      expect(result.snapshots[0]?.constraints[0]?.used_ratio).toBe(1);
+      expect(result.snapshots).toEqual([]);
+      expect(result.absences?.[0]?.reason).toBe("refresh_failed");
       expect(result.resources?.[0]?.diagnostics?.value).toContainEqual({
         code: "ordinaryUsageAllowed",
         detail: "Included subscription usage permission not confirmed",
@@ -114,8 +137,8 @@ describe("account credit consent", () => {
       const unknown = {
         value: null,
         freshness: "unknown",
-        observed_at: result.snapshots[0]?.observed_at,
-        last_attempt_at: result.snapshots[0]?.observed_at,
+        observed_at: result.absences?.[0]?.observed_at,
+        last_attempt_at: result.absences?.[0]?.observed_at,
         last_error: "payer_unconfirmed",
       };
       expect(result.resources?.[0]).toMatchObject({
@@ -127,9 +150,10 @@ describe("account credit consent", () => {
         expect.objectContaining({ code: "spend_control_reached" }),
       );
     }
-    const legacy = await poll({ rateLimits: { ...codex, ordinaryUsageAllowed: false } });
+    const legacy = await pollQuota({ rateLimits: { ...codex, ordinaryUsageAllowed: false } });
     expect(legacy.codexCreditPayers).toBeUndefined();
     expect(legacy.snapshots[0]?.freshness).toBe("fresh");
+    expect(legacy.snapshots[0]?.constraints[0]?.used_ratio).toBe(1);
     expect(legacy.resources?.[0]).toMatchObject({
       balances: { freshness: "fresh", value: [{ amount: "4.25" }] },
       spending: { freshness: "fresh", value: [{ used: "7.75" }] },
@@ -138,8 +162,11 @@ describe("account credit consent", () => {
     // Banner-era Codex had a nullable accountId but no ordinaryUsageAllowed.
     const { ordinaryUsageAllowed: _unsupported, ...bannerEra } = wire;
     for (const accountId of [null, wire.accountId, "different-account"]) {
-      const read = await poll({ ...bannerEra, accountId });
+      const read = await pollQuota({ ...bannerEra, accountId });
       expect(read.codexCreditPayers).toBeUndefined();
+      expect(read.snapshots.map(({ freshness }) => freshness)).toEqual(
+        accountId === wire.accountId ? ["fresh"] : [],
+      );
       expect(read.resources?.[0]?.resets).toMatchObject(
         accountId === "different-account"
           ? { freshness: "unknown", value: null, last_error: "payer_unconfirmed" }
@@ -148,7 +175,7 @@ describe("account credit consent", () => {
     }
     const other = "different-account";
     f.writeFixtureIdentity(other);
-    const next = await poll({ ...wire, accountId: other, rateLimitResetCredits: null });
+    const next = await pollQuota({ ...wire, accountId: other, rateLimitResetCredits: null });
     expect(next.codexCreditPayers).toHaveLength(1);
     expect(next.resources?.[0]?.resets).toMatchObject({
       value: null,
@@ -158,13 +185,205 @@ describe("account credit consent", () => {
       last_error: "not_reported_for_confirmed_payer",
     });
     f.writeFixtureIdentity();
-    const changed = await poll(wire, true);
+    const changed = await pollQuota(wire, () => f.writeFixtureIdentity("different-account"));
     expect(changed.codexCreditPayers).toBeUndefined();
-    expect(changed.snapshots[0]?.constraints[0]?.used_ratio).toBe(1);
+    expect(changed.snapshots).toEqual([]);
     expect(changed.resources?.[0]?.balances).toMatchObject({
       value: null,
       last_error: "payer_unconfirmed",
     });
+  });
+
+  it.each([
+    [100, 1, "provider_window"],
+    [90, 0.8, "owner_reserve"],
+  ] as const)(
+    "applies an unchanged legacy %i percent poll at reserve %f (%s)",
+    async (used, threshold, basis) => {
+      const f = setup();
+      const target = { harness: "codex", profile_id: "work" };
+      const poll = () => pollQuota(legacyQuotaReply(used));
+      const registry = new QuotaRegistry(f.journal, [poll]);
+      const quota = quotaControlServices(() => registry);
+      const model = "gpt-6.3-astra";
+      const context = (): AccountResolutionContext => ({
+        harnessId: "codex",
+        registry: [f.profile],
+        policy: { limit_action: "rotate", rotation_eligible: [], headroom_threshold: threshold },
+        snapshots: registry.readAdmission().snapshots,
+        quota: { ...registry.read(), ...registry.readAdmission() },
+        unusable: [],
+        probe: async (profile) => ({
+          profile_id: profile.profile_id,
+          harness_id: profile.harness_id,
+          availability: "available",
+          verification: "passed",
+          verification_source: "local_store",
+          detail: "test probe",
+          last_verified_at: null,
+        }),
+        pinnedProfile: f.profile,
+        boundProfileId: null,
+        threadId: null,
+        model,
+        requestKind: "text",
+        defaultRoute: "local_session",
+        nativeCredentialsDisabled: false,
+        authPreference: "subscription",
+        notePoolApiKeyRoute: () => undefined,
+        emit: () => {},
+      });
+      const spec = HarnessRunSpec.parse({
+        session_id: "fixture",
+        intent: "explain",
+        prompt: "fixture",
+        cwd: f.profile.isolation_locator,
+        credential_profile: f.profile,
+      });
+      armNativeQuotaAssertion(
+        spec,
+        model,
+        familyMemberBlock(
+          () => registry.readAdmission().snapshots,
+          "codex",
+          "local_session",
+          undefined,
+          () => threshold,
+        ),
+      );
+      const sendCheck = () =>
+        admitCodexPhysicalSend({ spec, env: {}, managedSubscription: true }, model, false);
+      expect(sendCheck).not.toThrow();
+      await expect(resolveAccountForRun({ ...context(), pinnedProfile: null })).resolves.toEqual(
+        f.profile,
+      );
+
+      const reply = await quota.refreshQuota({ target, view: "resources", model });
+      expect(reply.snapshots[0]?.freshness, "legacy poll freshness").toBe("fresh");
+      expect(reply.snapshots[0]).toMatchObject({
+        freshness: "fresh",
+        constraints: [{ used_ratio: used / 100, resets_at: null }],
+      });
+      expect(registry.codexCredits.read("work")).toBeUndefined();
+      const refusal = {
+        code: "subscription_window_exhausted",
+        quotaRefusal: { basis, constraintId: "codex:primary", usedRatio: used / 100, threshold },
+      };
+      await expect(resolveAccountForRun(context())).rejects.toMatchObject(refusal);
+      await expect(
+        resolveAccountForRun({ ...context(), pinnedProfile: null }),
+      ).rejects.toMatchObject({
+        code: "credential_pool_exhausted",
+      });
+      expect(sendCheck).toThrow(expect.objectContaining({ ...refusal, accountScoped: true }));
+      // Raw text's post-wait refusal reads the same live registry, independently
+      // of the run pin/Auto and native quota assertion paths above.
+      const policy = context().policy;
+      const readiness = new ModelLoginReadiness(f.accounts.credentials);
+      try {
+        const raw = createModelAccountAdmission({
+          deps: { ...f.accounts, quota: () => registry },
+          capabilities: f.accounts.capabilities,
+          config: () =>
+            GlobalConfig.parse({
+              credential_profiles: [f.profile],
+              harnesses: { codex: { profile_policy: policy } },
+            }),
+          registry: new Map(),
+          readiness,
+        });
+        await expect(
+          raw.recheck(
+            {
+              sourceId: "codex",
+              harnessId: "codex",
+              policy,
+              profiles: [f.profile],
+              probe: undefined,
+              pinnedProfile: f.profile,
+              signal: new AbortController().signal,
+            },
+            model,
+            "text",
+            "work",
+          ),
+        ).resolves.toMatchObject({ refusal });
+      } finally {
+        readiness.close();
+      }
+      // A saved reserve is an admission policy, not vendor exhaustion.
+      const expected =
+        used === 100
+          ? { state: "exhausted", blocking_constraints: ["codex:primary"], resets_at: null }
+          : { state: "available" };
+      expect(reply.snapshots[0]?.availability).toMatchObject(expected);
+      const views = [
+        undefined,
+        "resources",
+        "constraint_freshness",
+        "resources_freshness",
+      ] as const;
+      for (const view of views) {
+        expect((await quota.quota({ view, model })).snapshots[0]?.availability).toMatchObject(
+          expected,
+        );
+      }
+      const image = await quota.quota({ requestKind: "image", model });
+      expect(image.snapshots[0]?.availability?.state).toBe("available");
+    },
+  );
+
+  it("replaces a full legacy inventory without refreshing text usage from an image reading", async () => {
+    const f = setup();
+    let reply: unknown = legacyQuotaReply(100);
+    const registry = new QuotaRegistry(f.journal, [() => pollQuota(reply)]);
+    await registry.refresh();
+    expect(registry.readAdmission().snapshots[0]?.constraints[0]?.used_ratio).toBe(1);
+    const codex = { limitId: "codex", primary: { usedPercent: null, resetsAt: null } };
+    reply = {
+      accountId: "example-account",
+      rateLimits: codex,
+      rateLimitsByLimitId: {
+        codex,
+        image_gen: { limitId: "image_gen", primary: { usedPercent: 20, resetsAt: null } },
+      },
+    };
+    await registry.refresh();
+    expect(registry.readAdmission().snapshots).toMatchObject([
+      {
+        constraints: [
+          { id: "codex:primary", used_ratio: null, applies_to_request_kinds: ["text"] },
+          { id: "image_gen:primary", used_ratio: 0.2, applies_to_request_kinds: ["image"] },
+        ],
+      },
+    ]);
+    expect(registry.codexCredits.read("work")).toBeUndefined();
+  });
+
+  it.each([
+    { label: "changed principal in the same workspace", during: "changed" },
+    { label: "malformed local identity", during: "malformed" },
+    { label: "different workspace", fields: { accountId: "other-workspace" } },
+    { label: "malformed workspace", fields: { accountId: 42 } },
+    { label: "null banner workspace", fields: { accountId: null } },
+    { label: "pre-ID reply across a change", fields: { accountId: undefined }, during: "changed" },
+    { label: "modern reply without attestation", fields: { ordinaryUsageAllowed: null } },
+    { label: "no measured usage", fields: { rateLimits: null, rateLimitsByLimitId: {} } },
+  ])("does not replace a prior full refusal: $label", async ({ during, fields }) => {
+    const f = setup();
+    let read = () => pollQuota(legacyQuotaReply(100));
+    const registry = new QuotaRegistry(f.journal, [() => read()]);
+    await registry.refresh();
+    const prior = registry.readAdmission().snapshots;
+    expect(prior[0]?.constraints[0]?.used_ratio).toBe(1);
+    read = () =>
+      pollQuota({ ...legacyQuotaReply(10), ...fields }, () => {
+        if (during === "changed") f.writeFixtureIdentity("example-account", "different-person");
+        if (during === "malformed") writeFileSync(f.authFile, "not valid JSON");
+      });
+    await registry.refresh();
+    expect(registry.readAdmission().snapshots).toEqual(prior);
+    expect(registry.codexCredits.read("work")).toBeUndefined();
   });
 
   it("uses separate consent, leaves quota spent, and never reads eligibility without approval", async () => {

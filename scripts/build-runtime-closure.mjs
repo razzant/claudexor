@@ -123,8 +123,8 @@ function compareSemver(a, b) {
 }
 
 /** Short release note for the manifest: the CHANGELOG's WHOLE logical entry for
- * this version, so `claudexor release check` and the app chip can show WHAT
- * changed. The changelog wraps one entry across many physical lines (QA-033b);
+ * this version for `claudexor release check`. The macOS update chip links to
+ * the release instead. Entries wrap across many physical lines (QA-033b);
  * reading a single physical line truncated the note mid-sentence, so this
  * collects every continuation line up to the next `- **vX.Y.Z**` entry, joins
  * them, strips the leading "(date) — " prefix, and bounds the length. Falls

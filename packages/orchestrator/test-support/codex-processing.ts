@@ -6,9 +6,9 @@ import { CredentialProfile, type HarnessEvent, type HarnessRunSpec } from "@clau
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { clearCodexEffortCache, createCodexAdapter } from "../../harness-codex/src/index.js";
 import { readModelListEfforts } from "../../harness-codex/src/effort-probe.js";
+import { codexUsageRefusal } from "../../harness-codex/src/retry-signals.js";
 import { Orchestrator, type RunInput } from "../src/orchestrator.js";
 
-const reset = () => new Date(Date.now() + 3_600_000).toISOString();
 type Account = "first" | "second";
 
 /** A pair of subscription accounts whose native settings, catalog and limits can change between runs. */
@@ -74,7 +74,7 @@ export function codexProcessingFixture() {
       const raw = state.exhausted.has(account)
         ? [
             { type: "thread.started", thread_id: `native-${launches.length}` },
-            { type: "turn.failed", error: { message: "usage limit reached", resets_at: reset() } },
+            { type: "turn.failed", error: { message: "usage limit reached" } },
           ]
         : [
             { type: "thread.started", thread_id: `native-${launches.length}` },
@@ -95,6 +95,10 @@ export function codexProcessingFixture() {
         type: "completed",
         session_id: options.spec.session_id,
         ts: new Date().toISOString(),
+        // The words above are a diagnostic; only this typed refusal rotates the account.
+        ...(state.exhausted.has(account)
+          ? { rate_limit: codexUsageRefusal("usage_limit_exceeded")! }
+          : {}),
       };
     },
   });

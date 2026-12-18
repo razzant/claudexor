@@ -811,6 +811,28 @@ it.each([true, false])("retains fallback provenance with native-start=%s", async
   }
 });
 
+// Windows cannot prove a whole tree dead, so its early reader hears nothing.
+it.skipIf(process.platform === "win32")(
+  "tells the adapter that a real process it stopped reading is gone",
+  async () => {
+    const facts: string[] = [];
+    for await (const event of runCliHarness({
+      bin: process.execPath,
+      args: ["-e", "console.log('{}'); setInterval(() => {}, 1000)"],
+      spec: spec(),
+      parseEvent: (_obj, session_id) => [
+        { type: "started", session_id, ts: new Date().toISOString() },
+      ],
+      onLaunched: () => facts.push("launched"),
+      onTerminationConfirmed: () => facts.push("gone"),
+    })) {
+      expect(event.type).toBe("started");
+      break;
+    }
+    expect(facts).toEqual(["launched", "gone"]);
+  },
+);
+
 it("checks Stop right before spawn (including after async prepareNativeProgram) without spawning", async () => {
   const preAborted = new AbortController();
   preAborted.abort();

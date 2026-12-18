@@ -38,7 +38,7 @@ describe("native carrier custody", () => {
     expect(o.receipts.map((r) => r["carrier"])).toEqual(["packet", "packet"]);
   });
 
-  it("publishes the target capsule before retiring the source", async () => {
+  it("legacy custody retires the source after the capsule is published, before target launch", async () => {
     const order: string[] = [];
     const store = fileStoreContinuity();
     const o = await run({

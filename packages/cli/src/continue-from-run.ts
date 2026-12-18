@@ -71,6 +71,13 @@ export function continuationForRun(
   }
   // An explicit live root or another project runs elsewhere: the kept envelope stays kept.
   const chain = predecessorChain(commands, predecessor);
+  const chainIds = new Set(chain.map(({ runId }) => runId));
+  const unresolvedAncestors = new Set<string>();
+  for (const record of chain) {
+    const parent = paramsOf(record)["continueFrom"];
+    if (typeof parent === "string" && !chainIds.has(parent)) unresolvedAncestors.add(parent);
+    if (record.runId && !record.runDir) unresolvedAncestors.add(record.runId);
+  }
   const expiredAncestors: string[] = [];
   const sources = chain.flatMap((record) => {
     if (!record.runId || !record.runDir) return [];
@@ -109,6 +116,7 @@ export function continuationForRun(
         .join("\n\n"),
       ancestors: sources.slice(1),
       ...(expiredAncestors.length ? { expiredAncestors } : {}),
+      ...(unresolvedAncestors.size ? { unresolvedAncestors: [...unresolvedAncestors] } : {}),
       preference: p.continueCarrier ?? "auto",
       inheritModel: p.continueModelInherited ?? (p.model === undefined && p.models === undefined),
     },

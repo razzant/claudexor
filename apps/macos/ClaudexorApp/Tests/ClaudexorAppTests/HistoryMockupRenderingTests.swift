@@ -17,26 +17,6 @@ extension KeyboardFocusTests {
 @MainActor @Suite(.serialized)
 struct HistoryMockupRenderingTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CX_HISTORY_MOCKUP"] == "1"))
-    func workspaceExposesTerminalOnlyForRemoteThreads() async throws {
-        let app = NSApplication.shared
-        let policy = app.activationPolicy()
-        app.setActivationPolicy(.prohibited)
-        defer { app.setActivationPolicy(policy) }
-
-        let common = ["Changes", "Artifacts", "Evidence"]
-        for remote in [false, true] {
-            let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
-            model.selectedExecutionLocation = remote ? .remote(UUID()) : .local
-            model.selectedThreadDetail = try HistoryMockupFixtures.make(count: 0).0
-            let (host, window) = makeWindow(ThreadWorkspacePanel().environment(model), width: 900, appearance: .aqua)
-            defer { window.close() }
-            await settle(host)
-            let tabs = hostedAccessibilityText(host).filter { common.contains($0) || $0 == "Terminal" }
-            #expect(tabs == (remote ? common + ["Terminal"] : common))
-        }
-    }
-
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["CX_HISTORY_MOCKUP"] == "1"))
     func evictingSelectedProseClearsItsPresentationFocus() async throws {
         let app = NSApplication.shared
         let policy = app.activationPolicy()

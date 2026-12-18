@@ -531,6 +531,10 @@
                 "$ref": "#/definitions/GlobalConfig/properties/routing/properties/auth_preference",
                 "default": "auto",
                 "description": "Preferred auth route: subscription (native/OAuth session), api_key (a stored API key), or auto (engine picks subscription-first with policy fallback). A preference, not a secret."
+              },
+              "allow_account_switch": {
+                "type": "boolean",
+                "description": "Claude only (default: on). Use Claude's advertised account-switch consent for engine moves within one subscription pool and later resumes of those recorded moves. The other account receives the conversation history. Never used for API keys or environment-only accounts."
               }
             },
             "additionalProperties": false,

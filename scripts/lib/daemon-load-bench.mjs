@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { parseArgs } from "node:util";
 import ts from "typescript-api";
 
@@ -54,6 +55,13 @@ export function instrumentSyncFunction(source, name, operation) {
     "});" +
     source.slice(end)
   );
+}
+
+/** esbuild reports the PHYSICAL module path, so a checkout or tmpdir spelled
+ * through a symlink (macOS /var vs /private/var) must not change which module
+ * is instrumented: module identity compares real paths, never spellings. */
+export function sameModulePath(a, b) {
+  return realpathSync.native(a) === realpathSync.native(b);
 }
 
 const maximum = (values) => {

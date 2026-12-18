@@ -5,12 +5,57 @@
  * would have split the consumers' view of the same machinery.
  */
 import { reportedUsageCostUsd } from "@claudexor/budget";
-import type { RunEventType } from "@claudexor/schema";
+import type {
+  CLAUDE_NATIVE_RESUME_OPEN,
+  CLAUDE_NATIVE_WRITER_REAPED,
+  RunEventType,
+} from "@claudexor/schema";
+import { redactSecrets } from "@claudexor/util";
 import { transientRetryDelayMs, type TransientRetryPolicy } from "./runSupport.js";
 import { classifyAdapterThrow, type AttemptTelemetry } from "./attemptTelemetry.js";
 import type { AttemptUsageCost } from "./attemptUsageCost.js";
+import { isDispatchRefusal, type DispatchRefusal } from "./dispatch-refusal.js";
+import { isAccountScopedRefusal, recordAccountRefusal } from "./family-account-admission.js";
 
 type Emit = (type: RunEventType, payload: Record<string, unknown>) => void;
+
+/** Engine-authored writer evidence: no vendor diagnostic or visible progress row. */
+export function emitClaudeWriterEvidence<T>(
+  emit: (type: "harness.event", payload: Record<string, unknown>, publish: false) => T,
+  identity: { attempt_id: string; session_id: string; credential_profile_id: string | null },
+  payload: {
+    code: typeof CLAUDE_NATIVE_RESUME_OPEN | typeof CLAUDE_NATIVE_WRITER_REAPED;
+    native_session_id: string | null;
+  },
+): T {
+  return emit(
+    "harness.event",
+    { harness_id: "claude", ...identity, type: "status", payload },
+    false,
+  );
+}
+
+/** An engine decision before spawn has no vendor session id. Mask its own
+ * diagnostic here, without manufacturing a harness lifecycle event. */
+export function emitMoveCustodyStatus(
+  emit: Emit,
+  harnessId: string,
+  text: string,
+  payload: Record<string, string | undefined>,
+  attemptId?: string,
+): void {
+  const safeText = redactSecrets(text);
+  emit("harness.event", {
+    harness_id: harnessId,
+    ...(attemptId === undefined ? {} : { attempt_id: attemptId }),
+    type: "status",
+    title: safeText.slice(0, 500),
+    text: safeText,
+    payload: Object.fromEntries(
+      Object.entries(payload).map(([k, v]) => [k, v === undefined ? v : redactSecrets(v)]),
+    ),
+  });
+}
 
 /** Live plan checklist: forward the adapter's typed plan progress as a run
  * event (LAST WINS; the UI renders the latest). No-op without plan_progress. */
@@ -138,10 +183,31 @@ export function emitTransientExhausted(
 
 /** Effort refusal is a terminal preparation fact, not an availability failure.
  * Return whether ordinary retry/rotation handling applies to this thrown error. */
-export function recordAdapterThrow(telemetry: AttemptTelemetry, error: unknown): boolean {
+function recordAdapterThrow(telemetry: AttemptTelemetry, error: unknown): boolean {
   if (telemetry.effortResolution?.resolution === "rejected") return false;
   telemetry.transientFailures.push(
     classifyAdapterThrow({ errorName: error instanceof Error ? error.name : null }),
   );
   return true;
+}
+
+/** Both lanes must settle a try that owns a pending move, even on a request
+ * or effort refusal that ordinarily exits before retry handling. */
+export function recordTryThrow(
+  telemetry: AttemptTelemetry,
+  error: unknown,
+  pendingMove: boolean,
+  rawRefused?: (error: unknown) => boolean,
+): { refusal: DispatchRefusal | null; settle: boolean } {
+  if (isDispatchRefusal(error))
+    return { refusal: error, settle: recordAccountRefusal(telemetry, error) || pendingMove };
+  const refused = rawRefused?.(error);
+  return {
+    refusal: null,
+    settle: Boolean(refused) || recordAdapterThrow(telemetry, error) || pendingMove,
+  };
+}
+
+export function tryRequestRefused(telemetry: AttemptTelemetry, refusal: DispatchRefusal | null) {
+  return Boolean(telemetry.requestRefusal || (refusal && !isAccountScopedRefusal(refusal)));
 }

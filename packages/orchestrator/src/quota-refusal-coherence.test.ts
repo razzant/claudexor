@@ -6,10 +6,15 @@
  * windows or from another candidate. Admission itself is unchanged.
  */
 import { describe, expect, it } from "vitest";
-import type { CredentialProfile, QuotaConstraint, QuotaSnapshot } from "@claudexor/schema";
+import type {
+  CredentialProfile,
+  QuotaConstraint,
+  QuotaRefusal,
+  QuotaSnapshot,
+} from "@claudexor/schema";
 import { resolveAccountForRun } from "./account-resolution.js";
 import { rankAccountPool } from "./account-pool.js";
-import { type CandidateRun, unanimousDeclaredFailure } from "./candidateEvidence.js";
+import { unanimousDeclaredFailure } from "./candidateEvidence.js";
 import { profileQuotaBlock } from "./credential-cooldown.js";
 import { preflightDefaultSubject } from "./credential-preflight.js";
 import type { DeclaredFailure } from "./runTerminalResults.js";
@@ -206,30 +211,52 @@ describe("a provider-spent window with an unknown reset after a softer reserve",
 });
 
 describe("multi-candidate reduction keeps only shared refusal details", () => {
-  const limited = (constraintId: string, resetsAt: string): CandidateRun =>
-    ({
-      attemptId: constraintId,
-      harnessId: "claude",
-      errored: true,
-      declaredFailure: {
-        category: "harness_unavailable",
-        code: "subscription_window_exhausted",
-        resetsAt,
-        quotaRefusal: {
-          basis: "provider_cooldown",
-          constraintId,
-          usedRatio: null,
-          threshold: null,
-        },
-      } satisfies DeclaredFailure,
-    }) as CandidateRun;
+  const limited = (quotaRefusal: QuotaRefusal, resetsAt: string) => ({
+    declaredFailure: {
+      category: "harness_unavailable",
+      code: "subscription_window_exhausted",
+      resetsAt,
+      quotaRefusal,
+    } satisfies DeclaredFailure,
+  });
 
-  it("keeps a window every candidate shares", () => {
-    expect(
-      unanimousDeclaredFailure([limited("five_hour", in1h), limited("five_hour", in2h)]),
-    ).toMatchObject({
+  it.each([
+    ["five_hour", "five_hour"],
+    ["weekly", null],
+  ] as const)(
+    "reports the later provider reset and only a shared window (%s on the later try)",
+    (laterWindow, sharedWindow) => {
+      const shared = {
+        basis: "provider_cooldown",
+        constraintId: "five_hour",
+        usedRatio: null,
+        threshold: null,
+      } as const;
+      expect(
+        unanimousDeclaredFailure([
+          limited(shared, in1h),
+          limited({ ...shared, constraintId: laterWindow }, in2h),
+        ]),
+      ).toMatchObject({ resetsAt: in2h, quotaRefusal: { ...shared, constraintId: sharedWindow } });
+    },
+  );
+
+  it.each([
+    ["constraintId", "weekly"],
+    ["usedRatio", 0.97],
+    ["threshold", 0.85],
+  ] as const)("drops only a differing %s and keeps the later reset", (field, different) => {
+    const shared: QuotaRefusal = {
+      basis: "owner_reserve",
+      constraintId: "five_hour",
+      usedRatio: 0.95,
+      threshold: 0.9,
+    };
+    const earlier = limited(shared, in1h);
+    const later = limited({ ...shared, [field]: different }, in2h);
+    expect(unanimousDeclaredFailure([earlier, later])).toMatchObject({
       resetsAt: in2h,
-      quotaRefusal: { basis: "provider_cooldown", constraintId: "five_hour" },
+      quotaRefusal: { ...shared, [field]: null },
     });
   });
 });

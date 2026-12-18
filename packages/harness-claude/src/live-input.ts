@@ -157,7 +157,12 @@ export interface ClaudeLiveInput {
    * receipt/refusal status events to the parser's events. The events of a
    * result that answered another turn come back rebuilt as diagnostics.
    */
-  observe(obj: Json, events: HarnessEvent[] | null, sessionId: string): HarnessEvent[] | null;
+  observe(
+    obj: Json,
+    events: HarnessEvent[] | null,
+    sessionId: string,
+    forCustody?: boolean,
+  ): HarnessEvent[] | null;
   /** runloop `session.closeStdinOn`: true when nothing keeps the session open,
    * or once its own command met the API's quota refusal (#627). */
   closeStdinOn(sessionId: string, obj: Json): boolean;
@@ -304,7 +309,7 @@ export function createClaudeLiveInput(options: ClaudeLiveInputOptions = {}): Cla
       loseTransport(session);
     },
 
-    observe(obj, events, sessionId) {
+    observe(obj, events, sessionId, forCustody) {
       const session = sessions.get(sessionId);
       if (!session) return events;
       const receipts: HarnessEvent[] = [];
@@ -383,15 +388,23 @@ export function createClaudeLiveInput(options: ClaudeLiveInputOptions = {}): Cla
         let own =
           (prompt !== null && named.includes(prompt.uuid)) ||
           named.some((uuid) => session.pending.has(uuid));
+        if (prompt && (!prompt.ended || forCustody) && named.length > 0 && !own) {
+          prompt.reported = true;
+          return events?.length
+            ? events.map((event) => foreignResultEvent(event, named))
+            : [
+                {
+                  type: "status",
+                  session_id: sessionId,
+                  ts: nowIso(),
+                  payload: { code: FOREIGN_RESULT },
+                },
+              ];
+        }
         // Ownership follows the stream, never whether stdin is still open (#627).
         if (prompt && !prompt.ended) {
           if (named.includes(prompt.uuid)) prompt.ended = true;
-          // Only commands this session never sent: another turn's result, so
-          // none of them is pending and there is no receipt to add.
-          else if (named.length > 0 && !own) {
-            prompt.reported = true;
-            return events && events.map((event) => foreignResultEvent(event, named));
-          } else if (named.length === 0 && !isSuccessResultFrame(obj)) {
+          else if (named.length === 0 && !isSuccessResultFrame(obj)) {
             // An error naming no command ends the prompt: it is the prompt's own.
             prompt.ended = true;
             own = true;

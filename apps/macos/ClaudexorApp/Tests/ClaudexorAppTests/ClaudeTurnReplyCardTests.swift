@@ -62,7 +62,7 @@ import Vision
             try await Task.sleep(for: .milliseconds(150))
             host.frame.size.height = host.fittingSize.height.rounded(.up)
             host.layoutSubtreeIfNeeded()
-            host.displayIfNeeded()
+            let bitmap = try RenderQABitmap.capture(host)
             #expect(host.window == nil && !app.isActive)
             if let repeated {
                 func prose(in view: NSView) -> [ProseTextView] {
@@ -74,8 +74,6 @@ import Vision
                 #expect(copies.count == 2 && Set(copies.compactMap(\.shownID)).count == 2)
                 #expect(copies.allSatisfy { $0.messageID == source.detail.turns[0].id })
             }
-            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
             let png = try #require(bitmap.representation(using: .png, properties: [:]))
             if let path = ProcessInfo.processInfo.environment["CX_CLAUDE_TURN_RENDER_OUTPUT"] {
                 let dir = URL(fileURLWithPath: path, isDirectory: true)

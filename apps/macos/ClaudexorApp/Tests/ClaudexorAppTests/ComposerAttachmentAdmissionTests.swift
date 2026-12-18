@@ -50,6 +50,15 @@ import Testing
         #expect(lanes.map(\.id) == ["claude"])
     }
 
+    /// No lane at all is its own refusal: nothing was rejected, yet nothing can
+    /// receive the files.
+    @Test func attachmentsWithNoCandidateLanesAreRefused() {
+        let result = ComposerAttachmentAdmission.resolve(
+            poolMode: .auto, attachments: [attachment], lanes: [])
+        #expect(result.outcome == .refused && !result.canSend)
+        #expect(result.admittedLaneIDs.isEmpty)
+    }
+
     @Test func autoMixedPoolDegradesAndDeduplicatesIdentity() {
         let result = ComposerAttachmentAdmission.resolve(
             poolMode: .auto,

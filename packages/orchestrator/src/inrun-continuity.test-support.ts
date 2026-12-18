@@ -9,7 +9,11 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HarnessAdapter, HarnessContinuityCapability } from "@claudexor/core";
+import type {
+  HarnessAdapter,
+  HarnessContinuityCapability,
+  HarnessRunContext,
+} from "@claudexor/core";
 import {
   ConformanceReport,
   CredentialProfile,
@@ -39,24 +43,33 @@ interface Spawn {
 }
 
 type Script = (
-  ctx: Spawn & { spec: HarnessRunSpec; emit: (ev: Partial<HarnessEvent>) => HarnessEvent },
-) => Generator<HarnessEvent>;
+  ctx: Spawn & {
+    spec: HarnessRunSpec;
+    context?: HarnessRunContext;
+    emit: (ev: Partial<HarnessEvent>) => HarnessEvent;
+  },
+) => Generator<HarnessEvent> | AsyncGenerator<HarnessEvent>;
 
 interface Scenario {
   mode: "agent" | "ask" | "plan";
   profiles: string[];
+  harnessId?: string;
   script: Script;
   continuity?: HarnessContinuityCapability | null;
   pinned?: string;
   limitAction?: "auto" | "rotate" | "fail" | "ask";
   /** The saved quota reserve (`profile_policy.headroom_threshold`; default 1). */
   headroomThreshold?: number;
+  rotationEligible?: string[];
   /** Extra settings of the fake harness entry (e.g. `fallback_model`). */
   harnessSettings?: Record<string, unknown>;
   maxRetries?: number;
+  inactivityTimeoutMs?: number;
+  retryDelayMs?: number;
   /** The run's requested model; null = none (the harness default). */
   model?: string | null;
-  input?: Partial<RunInput>;
+  /** Extra run input, or a function of the fixture repository it needs to name. */
+  input?: Partial<RunInput> | ((repoRoot: string) => Partial<RunInput>);
   snapshots?: QuotaSnapshot[];
   reviewers?: ReviewerSpec[];
   capabilities?: Partial<HarnessManifest["capabilities"]>;
@@ -73,6 +86,9 @@ interface Scenario {
    * workspace (`tempStoreRoot`), a session move leaves the captured tree as it
    * was, as production stores do. */
   storeRoot?: string;
+  /** The script itself calls `beforeMovedResume` (or never does), as an adapter
+   * that refuses or fails before its process exists. Default: marked up front. */
+  scriptedLaunch?: boolean;
 }
 
 export const RESET = "2026-10-06T21:00:00.000Z";
@@ -109,7 +125,11 @@ export function fileStoreContinuity(
       const target = fileFor(toEnv, sid);
       execFileSync("mkdir", ["-p", join(target, "..")]);
       writeFileSync(target, readFileSync(located.file));
-      return { ok: true, resumeRef: { nativeSessionId: sid }, retire: () => rmSync(located.file) };
+      return {
+        ok: true,
+        resumeRef: { nativeSessionId: sid },
+        retire: () => rmSync(located.file),
+      };
     },
     ...over,
   };
@@ -124,6 +144,7 @@ export function tempStoreRoot(): string {
 
 export async function run(scenario: Scenario) {
   const root = gitRepo();
+  const harnessId = scenario.harnessId ?? "fake";
   const configDir = process.env.CLAUDEXOR_CONFIG_DIR!;
   const storeRoot = scenario.storeRoot ?? root;
   const stores = Object.fromEntries(
@@ -132,7 +153,7 @@ export async function run(scenario: Scenario) {
   const profiles = scenario.profiles.map((id) =>
     CredentialProfile.parse({
       profile_id: id,
-      harness_id: "fake",
+      harness_id: harnessId,
       display_name: id,
       credential_kind: "config_dir_login",
       isolation_locator: stores[id],
@@ -142,18 +163,22 @@ export async function run(scenario: Scenario) {
     join(configDir, "config.yaml"),
     JSON.stringify({
       runtime: {
+        ...(scenario.inactivityTimeoutMs !== undefined
+          ? { harness_inactivity_timeout_ms: scenario.inactivityTimeoutMs }
+          : {}),
         transient_retry: {
           max_retries: scenario.maxRetries ?? 2,
-          initial_delay_ms: 1,
-          max_delay_ms: 2,
+          initial_delay_ms: scenario.retryDelayMs ?? 1,
+          max_delay_ms: scenario.retryDelayMs ?? 2,
         },
       },
       credential_profiles: scenario.registryProfiles?.(profiles) ?? profiles,
       harnesses: {
-        fake: {
+        [harnessId]: {
           ...scenario.harnessSettings,
           profile_policy: {
             limit_action: scenario.limitAction ?? "rotate",
+            ...(scenario.rotationEligible ? { rotation_eligible: scenario.rotationEligible } : {}),
             ...(scenario.headroomThreshold
               ? { headroom_threshold: scenario.headroomThreshold }
               : {}),
@@ -165,14 +190,14 @@ export async function run(scenario: Scenario) {
   const spawns: Spawn[] = [];
   const perProfile = new Map<string, number>();
   const adapter: HarnessAdapter = {
-    id: "fake",
+    id: harnessId,
     ...scenario.adapterControls,
     ...(scenario.continuity === null
       ? {}
       : { continuity: scenario.continuity ?? fileStoreContinuity() }),
     async discover() {
       return HarnessManifest.parse({
-        id: "fake",
+        id: harnessId,
         display_name: "fake",
         kind: "local_cli",
         provider_family: "local",
@@ -192,7 +217,7 @@ export async function run(scenario: Scenario) {
     },
     async doctor() {
       return ConformanceReport.parse({
-        harness_id: "fake",
+        harness_id: harnessId,
         status: "ok",
         enabled_intents: ["implement", "repair", "explain", "audit", "plan"],
         auth_sources: [
@@ -204,7 +229,7 @@ export async function run(scenario: Scenario) {
       await scenario.onProbe?.(profile.profile_id);
       return {
         profile_id: profile.profile_id,
-        harness_id: "fake",
+        harness_id: harnessId,
         availability: "available",
         verification: "passed",
         verification_source: "local_store",
@@ -215,7 +240,14 @@ export async function run(scenario: Scenario) {
       if (scenario.models) return scenario.models(query?.credentialProfile?.profile_id ?? null);
       return [{ id: "m1", label: null, context_window: null, routes: null }];
     },
-    async *run(spec) {
+    run(spec) {
+      return adapter.runWithContext!(spec, {});
+    },
+    async *runWithContext(spec, context) {
+      if (!scenario.scriptedLaunch) {
+        await context?.beforeClaudeResume?.();
+        context?.beforeMovedResume?.(spec.env ?? {});
+      }
       const profile = spec.credential_profile!.profile_id;
       const tryOfProfile = (perProfile.get(profile) ?? 0) + 1;
       perProfile.set(profile, tryOfProfile);
@@ -235,12 +267,19 @@ export async function run(scenario: Scenario) {
           credential_profile_id: profile,
           ...ev,
         }) as HarnessEvent;
-      yield* scenario.script({ ...ctx, spec, emit });
+      yield* scenario.script({
+        ...ctx,
+        spec,
+        emit,
+        context:
+          context.beforeMovedResume || context.mayConsentToAccountSwitch ? context : undefined,
+      });
     },
   };
   const events: RunEvent[] = [];
+  const runInput = typeof scenario.input === "function" ? scenario.input(root) : scenario.input;
   const result = await new Orchestrator({
-    registry: new Map([["fake", adapter]]),
+    registry: new Map([[harnessId, adapter]]),
     reviewers: scenario.reviewers ?? [],
     quotaSnapshots: () => scenario.snapshots ?? [],
     ...(scenario.deps?.accountCredits ? { accountCreditHarnesses: [adapter.id] } : {}),
@@ -250,15 +289,18 @@ export async function run(scenario: Scenario) {
     ...(scenario.mode === "agent" ? { inPlace: true } : {}),
     mode: scenario.mode,
     prompt: "WORK-ORDER-7f3a: build the dashboard",
-    harnesses: ["fake"],
+    harnesses: [harnessId],
     review: false,
-    ...(scenario.model === null ? {} : { models: { fake: scenario.model ?? "m1" } }),
+    ...(scenario.model === null ? {} : { models: { [harnessId]: scenario.model ?? "m1" } }),
     effort: "high",
     authPreference: "subscription",
     web: "off",
     ...(scenario.pinned ? { credentialProfileId: scenario.pinned } : {}),
-    ...scenario.input,
-    onEvent: (event) => events.push(event),
+    ...runInput,
+    onEvent: (event) => {
+      events.push(event);
+      runInput?.onEvent?.(event);
+    },
   });
   const attemptsDir = join(result.runDir, "attempts");
   const attemptId = existsSync(attemptsDir) ? readdirSync(attemptsDir).sort()[0] : undefined;

@@ -558,13 +558,19 @@ async function joined(scenario: Scenario): Promise<void> {
       if (scenario.cancel) expect(result.lifecycle).toBe("cancelled");
       else {
         const failure = adapterEvents.find((event) => event.type === "error");
-        if (scenario.frames) {
-          expect(failure?.error).toContain("invalidated during process teardown");
-          if (scenario.cleanup === "confirmed" && process.platform !== "win32") {
-            expect(failure?.payload?.code).toBe("codex_app_server_failure");
-            expect(failure?.payload).not.toHaveProperty("termination_unconfirmed");
-          }
-        } else expect(failure?.error).toContain("termination could not be confirmed");
+        const confirmed = scenario.cleanup === "confirmed" && process.platform !== "win32";
+        // Unproven process death outranks the late frame; a late systemError keeps its own words.
+        expect(failure?.error).toContain(
+          !confirmed
+            ? "termination could not be confirmed"
+            : scenario.frames?.includes(rootFrames[0]!)
+              ? "settled in systemError"
+              : "invalidated during process teardown",
+        );
+        if (confirmed) {
+          expect(failure?.payload?.code).toBe("codex_app_server_failure");
+          expect(failure?.payload).not.toHaveProperty("termination_unconfirmed");
+        }
         if (scenario.cleanup !== "confirmed") {
           const { pid, parent: pgid } = JSON.parse(readFileSync(identity, "utf8"));
           const unresolved =

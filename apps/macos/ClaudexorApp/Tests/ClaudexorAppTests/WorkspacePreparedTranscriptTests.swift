@@ -204,10 +204,8 @@ struct WorkspacePreparedTranscriptTests {
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(150))
         host.layoutSubtreeIfNeeded()
-        host.displayIfNeeded()
+        let bitmap = try RenderQABitmap.capture(host)
         #expect(!window.isVisible && !window.isKeyWindow)
-        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
         let png = try #require(bitmap.representation(using: .png, properties: [:]))
         return Shot(png: png, measured: [
             "requested_width_points": Double(width),
@@ -336,7 +334,7 @@ struct WorkspacePreparedTranscriptTests {
                 let message = text.contains(reason)
                 let button = text.contains("Open run")
                 #expect(text.contains("Create the output in the copied folder"), "\(name)")
-                #expect(message == expected, "\(name)")
+                #expect(message == expected, "\(name): OCR:\n\(text)")
                 #expect(button == expected, "\(name)")
                 #expect(text.contains("Input warning") == (variant != "no-notice"), "\(name)")
                 var row = shot.measured

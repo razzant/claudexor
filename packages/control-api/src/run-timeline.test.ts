@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { COMMAND_EXIT_OBSERVED, makeOutcomeFacts } from "@claudexor/schema";
 import { timelineEvents } from "./run-timeline.js";
 
+it("fix9 omits Claude's two writer records but keeps an ordinary status", () => {
+  const events = ["claude_native_resume_open", "claude_native_writer_reaped", "other_status"].map(
+    (code) => ({
+      type: "harness.event",
+      payload: { harness_id: "claude", type: "status", title: code, payload: { code } },
+    }),
+  );
+  expect(timelineEvents({}, events).map((row) => row.title)).toEqual(["other_status"]);
+  expect(events).toHaveLength(3);
+});
+
 describe("timeline preparation stop disclosure", () => {
   it("keeps historical held paths separate from an empty terminal list", () => {
     const stop = { survivors: [], unresolved: [], reason: "output_held" };

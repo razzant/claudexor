@@ -184,18 +184,22 @@ struct HistorySnapshotOrderingTests {
             default: return (404, Data())
             }
         }
+        // The initial stream creates its live box before it can deliver seq 3.
+        _ = model.ensureLiveBox(id)
         model.ingestStreamEnvelope(BusEnvelope(seq: 3, kind: "budget.observation",
             event: .object(["type": .string("budget.observation")])), to: id)
         await model.loadRunDetail(id)
         #expect(model.snapshotReplayFences[id] == 9)
         #expect(model.lastEventIds[id] == 3)
+        #expect(model.liveBox(id)?.spendKnown == true && model.liveBox(id)?.spendUsd == 7)
         #expect((model.liveBox(id)?.transcript.claudeTurnReplies.rows ?? []).isEmpty)
         model.stream(runId: id)
         let stream = try #require(model.streamTasks[id])
         try await reconciliation.entered()
         #expect(requestedCursor == 3)
+        #expect(model.lastEventIds[id] == 7 && model.snapshotReplayFences[id] == 9)
         #expect(model.liveBox(id)?.transcript.claudeTurnReplies.rows.map(\.text) == ["Missed while disconnected"])
-        #expect(model.liveBox(id)?.spendUsd == 7)
+        #expect(model.liveBox(id)?.spendKnown == true && model.liveBox(id)?.spendUsd == 7)
         #expect(model.task(id)?.phase == .running)
         reconciliation.release()
         await stream.value

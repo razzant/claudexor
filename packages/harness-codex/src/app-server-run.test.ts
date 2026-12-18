@@ -30,6 +30,8 @@ type Push = (message: unknown) => void;
 function rpcPeer(
   script: (request: Request, push: Push, close: () => void) => void,
   afterFrame?: (frame: Record<string, unknown>) => void,
+  /** What the peer still writes once the client ends the pipe. */
+  onEnd?: () => void,
 ) {
   const writes: Request[] = [];
   const replies: string[] = [];
@@ -52,7 +54,10 @@ function rpcPeer(
         if (request.method === "initialize") push({ id: request.id, result: {} });
         else script(request, push, close);
       },
-      end: close,
+      end() {
+        onEnd?.();
+        close();
+      },
       closed: Promise.resolve(),
     });
     options.abortSignal?.addEventListener("abort", close, { once: true });
@@ -767,6 +772,10 @@ describe("Codex app-server transport", () => {
         expect.objectContaining({ type: "error", error: "native failed" }),
       );
       expect(events.at(-1)?.type).toBe("completed");
+      // An unkeyed legacy failure supplies a diagnostic, not retry evidence.
+      expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+      expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+      expect(events.some((event) => event.transient || event.rate_limit)).toBe(false);
     },
   );
 
@@ -1742,19 +1751,24 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
     script: (request: Request, push: Push) => void,
     lifecycle: (method: string) => { status: string; goal?: unknown; background?: unknown[] },
     afterFrame?: (frame: Record<string, unknown>) => void,
+    onEnd?: () => void,
   ) {
-    return rpcPeer((request, push) => {
-      if (request.method === "thread/read")
-        push({
-          id: request.id,
-          result: { thread: { status: { type: lifecycle(request.method).status } } },
-        });
-      else if (request.method === "thread/goal/get")
-        push({ id: request.id, result: { goal: lifecycle(request.method).goal ?? null } });
-      else if (request.method === "thread/backgroundTerminals/list")
-        push({ id: request.id, result: { data: lifecycle(request.method).background ?? [] } });
-      else script(request, push);
-    }, afterFrame);
+    return rpcPeer(
+      (request, push) => {
+        if (request.method === "thread/read")
+          push({
+            id: request.id,
+            result: { thread: { status: { type: lifecycle(request.method).status } } },
+          });
+        else if (request.method === "thread/goal/get")
+          push({ id: request.id, result: { goal: lifecycle(request.method).goal ?? null } });
+        else if (request.method === "thread/backgroundTerminals/list")
+          push({ id: request.id, result: { data: lifecycle(request.method).background ?? [] } });
+        else script(request, push);
+      },
+      afterFrame,
+      onEnd,
+    );
   }
   const agentMessage = (threadId: string, turnId: string, id: string, text: string): unknown => ({
     method: "item/completed",
@@ -1973,6 +1987,51 @@ describe("Codex app-server root-thread ownership (native sub-agents)", () => {
       expect(events.at(-1)?.payload).toMatchObject({ harness_reported_error: true });
     },
   );
+
+  it("keeps the generic status when the pushed systemError lands during teardown", async () => {
+    // The poll already reported systemError and the failed turn carried only its
+    // own message; the pushed status arrives once the client ends the pipe.
+    const server = scriptedServer(
+      (request, push) => {
+        if (request.method === "thread/start") {
+          push({ id: request.id, result: { thread: { id: ROOT } } });
+        } else if (request.method === "turn/start") {
+          push({ id: request.id, result: { turn: { id: "turn-root" } } });
+          // Legacy frames carry no explicit thread identity here, so the first
+          // diagnosis cannot come from an independently attributed vendor error.
+          push({ method: "turn/started", params: { turn: { id: "turn-root" } } });
+          push({
+            method: "turn/completed",
+            params: {
+              turn: {
+                id: "turn-root",
+                status: "failed",
+                error: { message: "native failed" },
+                items: [],
+              },
+            },
+          });
+        }
+      },
+      () => ({ status: "systemError" }),
+      undefined,
+      () =>
+        server.push({
+          method: "thread/status/changed",
+          params: { threadId: ROOT, status: { type: "systemError" } },
+        }),
+    );
+    const events = await collect(server.spawn);
+    expect(events.filter((event) => event.type === "error")).toEqual([
+      expect.objectContaining({ error: "Codex app-server thread settled in systemError" }),
+    ]);
+    expect(events.some((event) => event.transient || event.rate_limit)).toBe(false);
+    expect(events.at(-1)).toMatchObject({
+      type: "completed",
+      payload: { harness_reported_error: true },
+    });
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+  });
 
   it("binds a resumed root before the reply so an early root turn can be steered", async () => {
     const controller = new CodexAppServerController();

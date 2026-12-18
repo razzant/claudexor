@@ -25,8 +25,14 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { projectRuntimeDir } from "@claudexor/util";
-import { git, worktreeRemoveRegistered } from "./git.js";
-import { branchExists, registrations } from "../test-support/worktree-state.js";
+import { git, revParse, worktreeRemoveRegistered } from "./git.js";
+import {
+  branchExists,
+  expectRegistered,
+  expectRegistrationGone,
+  findLiveRegistration,
+  registrations,
+} from "../test-support/worktree-state.js";
 import {
   holdThreadPreparation,
   PreparationCleanupFailed,
@@ -70,6 +76,7 @@ const unixUser = it.skipIf(process.platform === "win32" || process.getuid?.() ==
  * directory, which stays with the `.git` file naming the registration now gone. */
 async function partlyRemoved(repo: string, threadId: string) {
   const tree = await ensureThreadWorktree(repo, threadId);
+  const entry = expectRegistered(repo, tree.path, tree.baseSha, `claudexor/thread-${threadId}`);
   const recorded: PurgeRepositoryRecord[] = [];
   const recordRepository = async (repository: PurgeRepositoryRecord) =>
     void recorded.push(repository);
@@ -81,7 +88,7 @@ async function partlyRemoved(repo: string, threadId: string) {
   } finally {
     chmodSync(tree.path, 0o755);
   }
-  expect(await registrations(repo)).not.toContain(threadId);
+  expectRegistrationGone(repo, entry);
   expect(existsSync(join(tree.path, ".git"))).toBe(true);
   expect(recorded).toEqual([{ gitDir: join(repo, ".git"), identity: expect.any(String) }]);
   return { tree, recorded, recordRepository };
@@ -98,13 +105,13 @@ describe("isolated thread purge", () => {
       /git worktree remove failed/,
     );
     expect(readFileSync(join(tree.path, "unapplied.txt"), "utf8")).toBe("thread work\n");
-    expect(await registrations(repo)).toContain(realpathSync(tree.path));
+    const entry = expectRegistered(repo, tree.path, tree.baseSha, "claudexor/thread-th-locked");
     expect(await branchExists(repo, "claudexor/thread-th-locked")).toBe(true);
 
     expect((await git(repo, ["worktree", "unlock", tree.path])).code).toBe(0);
     await purgeThreadWorktree(repo, "th-locked");
     expect(existsSync(dirname(tree.path))).toBe(false);
-    expect(await registrations(repo)).not.toContain("th-locked");
+    expectRegistrationGone(repo, entry);
     expect(await branchExists(repo, "claudexor/thread-th-locked")).toBe(false);
   });
 
@@ -130,6 +137,7 @@ describe("isolated thread purge", () => {
     const moved = join(tempDir("claudexor-purge-moved-"), "repo");
     renameSync(project, moved);
     expect((await git(moved, ["worktree", "repair"])).code).toBe(0);
+    const entry = expectRegistered(moved, tree.path, tree.baseSha, "claudexor/thread-th-moved");
     const common = join(moved, ".git");
     const lock = join(common, "refs", "heads", "claudexor", "thread-th-moved.lock");
     writeFileSync(lock, "held by a concurrent git process\n");
@@ -154,7 +162,7 @@ describe("isolated thread purge", () => {
       purgeThreadWorktree(project, "th-moved", { repository: recorded[0], recordRepository }),
     ).resolves.toBe(common);
     expect(await branchExists(moved, "claudexor/thread-th-moved")).toBe(false);
-    expect(await registrations(moved)).not.toContain("th-moved");
+    expectRegistrationGone(moved, entry);
     expect(existsSync(dirname(tree.path))).toBe(false);
     expect(recorded).toHaveLength(1);
   });
@@ -193,12 +201,13 @@ describe("isolated thread purge", () => {
   it("records the project folder's repository before Git changes it when the worktree directory is gone", async () => {
     const project = await userRepo();
     const tree = await ensureThreadWorktree(project, "th-dirless");
+    const entry = expectRegistered(project, tree.path, tree.baseSha, "claudexor/thread-th-dirless");
     rmSync(tree.path, { recursive: true, force: true });
     const lock = join(project, ".git", "refs", "heads", "claudexor", "thread-th-dirless.lock");
     writeFileSync(lock, "held by a concurrent git process\n");
     const recorded: PurgeRepositoryRecord[] = [];
     const recordRepository = async (repository: PurgeRepositoryRecord) => {
-      expect(await registrations(project)).toContain("th-dirless");
+      expect(registrations(project)).toContainEqual(entry);
       recorded.push(repository);
     };
 
@@ -206,7 +215,7 @@ describe("isolated thread purge", () => {
       /git branch -D/,
     );
     expect(recorded).toEqual([{ gitDir: join(project, ".git"), identity: expect.any(String) }]);
-    expect(await registrations(project)).not.toContain("th-dirless");
+    expectRegistrationGone(project, entry);
     rmSync(lock);
     const elsewhere = join(tempDir("claudexor-purge-moved-"), "repo");
     renameSync(project, elsewhere);
@@ -255,21 +264,33 @@ describe("isolated thread purge", () => {
     if (!existsSync(respelled)) context.skip(); // a case-sensitive filesystem
     vi.stubEnv("CLAUDEXOR_CONFIG_DIR", respelled);
     const repo = await userRepo();
-    await ensureThreadWorktree(repo, "th-case");
+    const tree = await ensureThreadWorktree(repo, "th-case");
+    const entry = expectRegistered(repo, tree.path, tree.baseSha, "claudexor/thread-th-case");
 
     await purgeThreadWorktree(repo, "th-case");
-    expect(await registrations(repo)).not.toContain("th-case");
+    expectRegistrationGone(repo, entry);
     expect(await branchExists(repo, "claudexor/thread-th-case")).toBe(false);
   });
 
   it("drops a registration and branch left behind after the directory went", async () => {
     const repo = await userRepo();
     const tree = await ensureThreadWorktree(repo, "th-stale");
+    const entry = expectRegistered(repo, tree.path, tree.baseSha, "claudexor/thread-th-stale");
+    const other = join(tempDir("claudexor-purge-neighbor-"), "tree");
+    expect((await git(repo, ["worktree", "add", "-q", "--detach", other, tree.baseSha])).code).toBe(
+      0,
+    );
     rmSync(dirname(tree.path), { recursive: true, force: true });
+    expect(registrations(repo)).toContainEqual(entry);
 
     await expect(purgeThreadWorktree(repo, "th-stale")).resolves.toBe(join(repo, ".git"));
-    expect(await registrations(repo)).not.toContain("th-stale");
+    expectRegistrationGone(repo, entry);
+    expect(existsSync(dirname(tree.path))).toBe(false);
     expect(await branchExists(repo, "claudexor/thread-th-stale")).toBe(false);
+    expectRegistered(repo, other, tree.baseSha, null);
+    mkdirSync(tree.path, { recursive: true });
+    // The directory exists again but only the other `tree` is registered.
+    expect(findLiveRegistration(repo, tree.path)).toBeUndefined();
   });
 
   it("purges a thread that never had a worktree, also outside any repository", async () => {
@@ -340,7 +361,7 @@ describe("isolated thread purge", () => {
     ).resolves.toBe(join(repo, ".git"));
     expect(existsSync(dirname(tree.path))).toBe(false);
     expect(await branchExists(repo, "claudexor/thread-th-partial-reused")).toBe(false);
-    expect(await registrations(repo)).toContain(realpathSync(newer.path));
+    expectRegistered(repo, newer.path, newer.baseSha, "claudexor/thread-th-newer");
     expect(await branchExists(repo, "claudexor/thread-th-newer")).toBe(true);
     expect(readFileSync(join(newer.path, "README.md"), "utf8")).toBe("user file\n");
   });
@@ -387,13 +408,13 @@ describe("isolated thread purge", () => {
   it.skipIf(process.platform === "win32")(
     "finds the registration of a runtime path with quotes, tabs and non-ASCII letters",
     async () => {
-      // Git prints worktree paths raw in porcelain output; only lock reasons are quoted.
       vi.stubEnv("CLAUDEXOR_CONFIG_DIR", join(tempDir("claudexor-purge-cfg-"), 'q"uote\tПроект é'));
       const repo = await userRepo();
       const tree = await ensureThreadWorktree(repo, "th-unusual");
+      const entry = expectRegistered(repo, tree.path, tree.baseSha, "claudexor/thread-th-unusual");
 
       await purgeThreadWorktree(repo, "th-unusual");
-      expect(await registrations(repo)).not.toContain("th-unusual");
+      expectRegistrationGone(repo, entry);
       expect(await branchExists(repo, "claudexor/thread-th-unusual")).toBe(false);
       expect(existsSync(dirname(tree.path))).toBe(false);
     },
@@ -411,7 +432,7 @@ describe("isolated thread purge", () => {
       expect((await git(repo, ["branch", "-D", "claudexor/thread-th-newline"])).code).toBe(0);
 
       await expect(purgeThreadWorktree(repo, "th-newline")).rejects.toThrow(/line break/);
-      expect(await registrations(repo)).toContain("th-newline");
+      expectRegistered(repo, tree.path, tree.baseSha, null);
       expect(existsSync(join(tree.path, ".git"))).toBe(true);
     },
   );
@@ -425,7 +446,7 @@ describe("isolated thread purge", () => {
     expect((await git(repo, ["worktree", "add", "-q", "--detach", other])).code).toBe(0);
 
     await worktreeRemoveRegistered(repo, join(base, "case", "tree"));
-    expect(await registrations(repo)).toContain(other);
+    expectRegistered(repo, other, await revParse(repo, "HEAD"), null);
     expect(existsSync(join(other, "README.md"))).toBe(true);
   });
 
@@ -434,10 +455,11 @@ describe("isolated thread purge", () => {
     const project = join(repo, "packages", "app");
     mkdirSync(project, { recursive: true });
     const tree = await ensureThreadWorktree(project, "th-subfolder");
+    const entry = expectRegistered(repo, tree.path, tree.baseSha, "claudexor/thread-th-subfolder");
     rmSync(project, { recursive: true, force: true });
 
     await expect(purgeThreadWorktree(project, "th-subfolder")).resolves.toBe(join(repo, ".git"));
-    expect(await registrations(repo)).not.toContain("th-subfolder");
+    expectRegistrationGone(repo, entry);
     expect(await branchExists(repo, "claudexor/thread-th-subfolder")).toBe(false);
     expect(existsSync(dirname(tree.path))).toBe(false);
   });
@@ -470,7 +492,7 @@ describe("isolated thread purge", () => {
     await purgeThreadWorktree(repo, "th-final");
     expect(lstatSync(join(threads, "th-final"), { throwIfNoEntry: false })).toBeUndefined();
     expect(readFileSync(join(user, "tree", "uncommitted.txt"), "utf8")).toBe("user work\n");
-    expect(await registrations(repo)).toContain(join(user, "tree"));
+    expectRegistered(repo, join(user, "tree"), await revParse(repo, "HEAD"), "feature");
     expect(await branchExists(repo, "feature")).toBe(true);
   });
 });
@@ -506,6 +528,7 @@ describe("isolated thread purge over a preparation record (#694)", () => {
       const moved = join(tempDir("claudexor-purge-moved-"), "repo");
       renameSync(project, moved);
       expect((await git(moved, ["worktree", "repair"])).code).toBe(0);
+      const entry = expectRegistered(moved, tree.path, tree.baseSha, branch);
       // A different repository with the SAME branch and tip is not its owner.
       expect((await git(moved, ["clone", "-q", "--no-hardlinks", moved, project])).code).toBe(0);
       expect((await git(project, ["branch", branch, tree.baseSha])).code).toBe(0);
@@ -540,7 +563,7 @@ describe("isolated thread purge over a preparation record (#694)", () => {
       expect(owner).toBe(common);
       expect(recorded).toEqual([{ gitDir: common, identity: expect.any(String) }]);
       expect(await branchExists(moved, branch)).toBe(false);
-      expect(await registrations(moved)).not.toContain(id);
+      expectRegistrationGone(moved, entry);
       expect(existsSync(dirname(tree.path))).toBe(false);
     },
   );
@@ -569,11 +592,12 @@ describe("isolated thread purge over a preparation record (#694)", () => {
       }),
     ).rejects.toThrow(/purge journal unavailable/);
     expect(readFileSync(join(tree.path, ".git"), "utf8")).toBe(pointer);
-    expect(await registrations(project)).toContain(realpathSync(tree.path));
+    const entry = expectRegistered(project, tree.path, tree.baseSha, branch);
     expect(await branchExists(project, branch)).toBe(true);
     expect(existsSync(threadPreparationRecordPath(tree.path))).toBe(true);
     await purgeThreadWorktree(project, id, { quiet: provenEnd });
     expect(existsSync(dirname(tree.path))).toBe(false);
+    expectRegistrationGone(project, entry);
     expect(await branchExists(project, branch)).toBe(false);
   });
 
@@ -656,6 +680,12 @@ describe("isolated thread purge over a preparation record (#694)", () => {
         w.head,
       ]);
       expect(added.code).toBe(0);
+      const halfEntry = expectRegistered(
+        w.repo,
+        w.tree("th-half"),
+        w.head,
+        "claudexor/thread-th-half",
+      );
       writeThreadPreparation(
         w.record("th-half", {
           own_registration: true,
@@ -664,16 +694,22 @@ describe("isolated thread purge over a preparation record (#694)", () => {
       );
       await purgeThreadWorktree(w.repo, "th-half", { quiet: provenEnd });
       expect(existsSync(dirname(w.tree("th-half")))).toBe(false);
-      expect(await registrations(w.repo)).not.toContain("th-half");
+      expectRegistrationGone(w.repo, halfEntry);
       expect(await branchExists(w.repo, "claudexor/thread-th-half")).toBe(false);
 
       // A finished checkout whose record came back (its scope was unsettled then).
       const done = await ensureThreadWorktree(w.repo, "th-done");
       expect(done.path).toBe(w.tree("th-done"));
+      const doneEntry = expectRegistered(
+        w.repo,
+        done.path,
+        done.baseSha,
+        "claudexor/thread-th-done",
+      );
       writeThreadPreparation(w.record("th-done", { complete: true, own_registration: true }));
       await purgeThreadWorktree(w.repo, "th-done", { quiet: provenEnd });
       expect(existsSync(dirname(done.path))).toBe(false);
-      expect(await registrations(w.repo)).not.toContain("th-done");
+      expectRegistrationGone(w.repo, doneEntry);
       expect(await branchExists(w.repo, "claudexor/thread-th-done")).toBe(false);
     },
   );

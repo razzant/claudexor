@@ -1,7 +1,7 @@
 import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { asObject, type JsonObject } from "./app-server-protocol.js";
-import { observeCodexRootError } from "./app-server-threads.js";
+import { codexSystemError, observeCodexRootError } from "./app-server-threads.js";
 import type { CodexParseState } from "./parse.js";
 
 /** The declared range of Codex's `clock.sleep` tool (`duration_ms`, codex-cli 0.177.1). */
@@ -9,7 +9,12 @@ const CODEX_SLEEP_MAX_MS = 43_200_000;
 
 type SleepWait = { turnId: string; itemId: string; durationMs: number };
 
-type FrameTurns = { running: string | null | undefined; latest: string | null | undefined };
+type FrameTurns = {
+  running: string | null | undefined;
+  latest: string | null | undefined;
+  /** Root systemError was bound to this turn, not to a later one. */
+  systemError?: boolean;
+};
 
 /**
  * A ROOT turn's native sleep frame and its identity, from the v2 `item/started`
@@ -69,8 +74,8 @@ function sleepEvent(
 }
 
 /**
- * An exact-mode run's own root turns, decided in arrival order (the order the
- * run drains its queue). The proven turn (`bind`) becomes this run's at its own
+ * Root turns in arrival order, used by all runs for failure attribution and
+ * by exact runs for waits, controls and answers. The proven turn (`bind`) becomes this run's at its own
  * `turn/started`; a root turn that starts after it (a goal continuation, an
  * authorized retry) supersedes it, and a root `turn/completed` of the running
  * turn, or one naming none, ends it. A turn starts once: a repeated
@@ -88,8 +93,9 @@ function sleepEvent(
  * ended or did not count, changes nothing.
  */
 export class CodexExactTurns {
-  private readonly frames = new WeakMap<JsonObject, FrameTurns>();
-  private readonly boundaries = new WeakSet<JsonObject>();
+  private frames = new WeakMap<JsonObject, FrameTurns>();
+  private boundaries = new WeakSet<JsonObject>();
+  private readonly identifiedRoot = new WeakSet<JsonObject>();
   private readonly started = new Set<string>();
   private readonly open = new Map<string, SleepWait>();
   private readonly ended = new Set<string>();
@@ -99,6 +105,17 @@ export class CodexExactTurns {
   private told: string | null | undefined;
   private freshApproval: string | null | undefined;
   private negative: JsonObject | null = null;
+  private failureTurnId: string | null = null;
+  private handback = false;
+  private awaitingHandbackStart: string | null = null;
+
+  get strictBoundaries(): boolean {
+    return this.handback;
+  }
+
+  get bindingHandback(): boolean {
+    return this.handback && this.pending !== null;
+  }
 
   constructor(
     private readonly sessionId: string,
@@ -109,6 +126,7 @@ export class CodexExactTurns {
 
   /** Records one root notification; false is a previously seen start. */
   arrive(notification: JsonObject, identifiedRoot = false): boolean {
+    if (identifiedRoot) this.identifiedRoot.add(notification);
     const method = notification["method"];
     const turn = asObject(asObject(notification["params"])?.["turn"])?.["id"];
     if (method === "turn/started") {
@@ -138,26 +156,38 @@ export class CodexExactTurns {
     const status = completed?.["status"];
     const negative = status === "failed" || status === "interrupted";
     const { running, latest } = this.currentTurns;
+    if (this.handback && (method === "turn/started" || method === "turn/completed")) {
+      if (!turn || !this.identifiedRoot.has(notification)) return;
+      if (this.awaitingHandbackStart !== null) {
+        if (turn !== this.awaitingHandbackStart) return;
+        this.started.add(turn);
+        this.awaitingHandbackStart = null;
+        // The correlated reply opened this turn. A delayed start is not a second transition.
+        if (method === "turn/started") return;
+      } else if (method === "turn/started" && (turn === this.anchor || turn === latest)) {
+        // The start can already be buffered behind this retry's completion and its successor.
+        return;
+      }
+    }
     if (
       method === "turn/started" &&
       (latest !== undefined || (turn !== null && turn === this.anchor))
     ) {
       this.currentTurns = { running: turn, latest: turn };
       this.negative = null;
+      this.failureTurnId = this.identifiedRoot.has(notification) ? turn : null;
+      if (this.parseState) this.parseState.rootFailure = undefined;
     } else if (
       method === "turn/completed" &&
       ((running !== undefined && (turn === null || turn === running)) ||
         (negative && turn !== null && turn === latest))
     ) {
       this.boundaries.add(notification);
-      this.currentTurns = { running: undefined, latest };
+      this.currentTurns = { ...this.currentTurns, running: undefined };
       if (completed && negative && (status === "failed" || !this.negative))
         this.negative = completed;
-    } else if (
-      method === "thread/status/changed" &&
-      asObject(params?.["status"])?.["type"] === "systemError"
-    ) {
-      this.currentTurns = { running: undefined, latest };
+    } else if (codexSystemError(notification)) {
+      this.recordSystemError(this.identifiedRoot.has(notification) ? this.failureTurnId : null);
     }
     if (
       method === "error" &&
@@ -167,23 +197,81 @@ export class CodexExactTurns {
     )
       this.boundaries.add(notification);
     // Pre-reply frames reach here only after binding, in the same order as live frames.
+    const errorTurn = method === "error" ? params?.["turnId"] : turn;
     if (
       this.parseState &&
+      this.failureTurnId !== null &&
+      this.identifiedRoot.has(notification) &&
       this.boundaries.has(notification) &&
-      this.currentTurns.latest !== undefined
+      errorTurn === this.failureTurnId
     )
-      observeCodexRootError(this.parseState, method, params, true);
+      observeCodexRootError(this.parseState, method, params);
     this.frames.set(notification, this.currentTurns);
   }
 
-  /** Binds the proven turn (null when none is) once its start arrived; later
-   * own turns are told as the run drains their starts, so telling never runs ahead. */
-  bind(turnId: string | null): void {
+  /** Binds the proven turn (null when none is) once its start arrived. An
+   * observer sees owned material at its original position, before later
+   * completion or another turn advances the current identity. */
+  bind(turnId: string | null, visit?: (notification: JsonObject) => void): void {
     this.anchor = turnId;
     this.freshApproval = undefined;
-    for (const notification of this.pending ?? []) this.record(notification);
+    for (const notification of this.pending ?? []) {
+      this.record(notification);
+      if (visit && this.acceptsAnswer(notification)) visit(notification);
+    }
     this.pending = null;
     this.tell(turnId ?? undefined);
+  }
+
+  /** The next admitted physical send retires every authority of the preceding turn. */
+  admitHandback(): void {
+    const previous = this.currentTurns.latest;
+    if (previous) this.started.add(previous);
+    this.handback = true;
+    this.pending = [];
+    // Old frames may already be queued but not drained. Their arrival facts no longer own anything.
+    this.frames = new WeakMap();
+    this.boundaries = new WeakSet();
+    this.freshApproval = undefined;
+    this.currentTurns = { running: undefined, latest: undefined };
+    this.failureTurnId = this.negative = this.awaitingHandbackStart = null;
+    if (this.parseState) {
+      this.parseState.rootFailure = undefined;
+      this.parseState.lastAgentMessage = undefined;
+    }
+    this.tell(null);
+  }
+
+  /** The correlated reply can prove the turn even if the start notification is late or absent. */
+  confirmHandback(
+    turnId: string,
+    visit: (notification: JsonObject) => void,
+    started: () => void,
+  ): void {
+    const pending = this.pending ?? [];
+    // A repeated start never entered pending. A start seen before the send cannot prove it.
+    if (this.started.has(turnId) && !pending.some((frame) => this.isIdentifiedStart(frame, turnId)))
+      throw new Error("Codex named a previous turn for its native authorization retry");
+    this.anchor = this.awaitingHandbackStart = this.failureTurnId = turnId;
+    this.currentTurns = { running: turnId, latest: turnId };
+    this.pending = null;
+    this.freshApproval = undefined;
+    this.tell(turnId);
+    started();
+    for (const notification of pending) {
+      // This buffer starts at the admitted write. A terminal thread status can
+      // accompany a keyed error; the status alone never establishes a refusal.
+      this.record(notification);
+      if (this.acceptsBoundary(notification)) visit(notification);
+    }
+  }
+
+  private isIdentifiedStart(frame: JsonObject, id: string): boolean {
+    return (
+      frame["method"] === "turn/started" &&
+      asObject(asObject(frame["params"])?.["turn"])?.["id"] === id &&
+      this.identifiedRoot.has(frame)
+    );
   }
 
   /** The own turn running now: the only one a steer may reach. */
@@ -193,6 +281,24 @@ export class CodexExactTurns {
 
   latest(): string | null {
     return this.currentTurns.latest ?? null;
+  }
+
+  /** A status without an identified turn closes control but proves no failure identity. */
+  recordSystemError(observedTurn: string | null): void {
+    if (observedTurn !== null && observedTurn !== this.failureTurnId) return;
+    this.currentTurns = {
+      ...this.currentTurns,
+      running: undefined,
+      systemError: this.currentTurns.systemError || observedTurn !== null,
+    };
+  }
+
+  /** A thread-only fatal status may supply evidence only for the turn it observed. */
+  failureTurn(requireTerminal = false): string | null {
+    const id = this.failureTurnId;
+    return !requireTerminal || this.currentTurns.systemError || this.negative?.["id"] === id
+      ? id
+      : null;
   }
 
   /** The first identified start after dispatch on a fresh thread may ask for an
@@ -214,15 +320,27 @@ export class CodexExactTurns {
    * Without a proven anchor, retain the existing lifecycle fallback, never failure evidence. */
   acceptsBoundary(notification: JsonObject): boolean {
     const method = notification["method"];
+    if (this.bindingHandback) return false;
     if (method === "turn/started")
       return (
         this.boundaries.has(notification) &&
         (this.anchor === null || this.frames.get(notification)?.latest !== undefined)
       );
     if (method === "turn/completed")
-      return this.anchor === null || this.boundaries.has(notification);
+      return (!this.handback && this.anchor === null) || this.boundaries.has(notification);
     if (method === "error") return this.boundaries.has(notification);
     return true;
+  }
+
+  /** Answer material must name the own root turn running when it arrived. */
+  acceptsAnswer(notification: JsonObject): boolean {
+    const params = asObject(notification["params"]);
+    const turnId = params?.["turnId"];
+    return (
+      typeof params?.["threadId"] === "string" &&
+      typeof turnId === "string" &&
+      this.frames.get(notification)?.running === turnId
+    );
   }
 
   /** Maps one drained root sleep frame; null leaves it to the next mapper. */

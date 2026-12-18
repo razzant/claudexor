@@ -283,9 +283,11 @@ describe("final-messages discovery and bytes over HTTP", () => {
             location: "header",
             required: false,
             repeatable: false,
-            enum: ["1"],
+            enum: ["1", "2"],
             schemaRef: null,
-            description: expect.stringContaining("accepted by 6.6.4 strict readers"),
+            description: expect.stringContaining(
+              "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`.",
+            ),
           },
           {
             name: "x-claudexor-account-credits",

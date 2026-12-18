@@ -94,4 +94,31 @@ describe("codexTerminalEvents", () => {
       }),
     ).toEqual({ events: [], reportedError: null });
   });
+
+  it.each([
+    { pushed: false, vendor: false, expected: "native detail" },
+    { pushed: true, vendor: false, expected: "Codex app-server thread settled in systemError" },
+    { pushed: false, vendor: true, expected: "Codex app-server thread settled in systemError" },
+  ])(
+    "keeps a legacy failure diagnostic when the poll is its only companion (%j)",
+    ({ pushed, vendor, expected }) => {
+      const { events } = codexTerminalEvents({
+        pendingTerminal: { id: "turn-root", status: "failed", error: { message: "native detail" } },
+        systemError: true,
+        pushedSystemError: pushed,
+        sessionId: "ses",
+        parseState: vendor
+          ? {
+              rootFailure: {
+                vendor: { code: null, message: "native detail", source: "codex_app_server" },
+                retryBlocked: false,
+                transient: undefined,
+              },
+            }
+          : {},
+      });
+      expect(events.map((event) => event.error)).toEqual([expected]);
+      expect(events.some((event) => event.transient || event.rate_limit)).toBe(false);
+    },
+  );
 });

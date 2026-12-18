@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { credentialPoolExhausted } from "./credential-cooldown.js";
 import { quotaRefusalWithScope } from "./quota-refusal-scope.js";
 
 describe("known request scope beside typed quota refusal", () => {
@@ -24,5 +25,30 @@ describe("known request scope beside typed quota refusal", () => {
       constraint_id: "3p-weekly",
     });
     expect(error.message).toBe("opaque vendor-independent message");
+  });
+
+  it.each([
+    ["text", "requested-text", "text-profile"],
+    ["image", "requested-image", "image-profile"],
+  ] as const)("a pool exhaustion keeps the %s request scope", (requestKind, model, profileId) => {
+    const error = credentialPoolExhausted({
+      harnessId: "agy",
+      profileId,
+      model,
+      requestKind,
+      reason: "profile_headroom_preflight",
+      subjectLimit: null,
+      candidates: [],
+    });
+    expect(error).toMatchObject({
+      code: "credential_pool_exhausted",
+      problem: {
+        context: {
+          model,
+          requestKind,
+          subject: { harness: "agy", profile_id: profileId },
+        },
+      },
+    });
   });
 });

@@ -1,7 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { ArtifactStore } from "@claudexor/artifact-store";
+import { moveReversalEvidencePath } from "@claudexor/core";
+import { threadContinuityRequest } from "./continuity-facts.js";
+import { buildContinuation } from "./continuity.js";
+import { continuationNotice } from "./continuity-notice.js";
+import * as evidenceIO from "./continuation-evidence-io.js";
 import {
   EVIDENCE_SECTION_BUDGET_BYTES,
   EVIDENCE_TOTAL_BUDGET_BYTES,
@@ -12,12 +18,69 @@ import {
 import {
   collectEvidenceIndexInput,
   diffStatFromPatch,
+  noteMoveThreadCorrections,
   steeringFromRunLog,
   toolCallIndex,
+  unacceptedMoveWork,
 } from "./continuation-evidence-io.js";
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((r) => rmSync(r, { recursive: true, force: true })), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
+
+it("fix7 A3: an ordinary current Claude checkpoint does not need its full journal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cx-current-checkpoint-"));
+  roots.push(dir);
+  const store = new ArtifactStore(dir, { claudexorDir: dir });
+  const { eventsPath } = store.createRun("current-turn");
+  writeFileSync(
+    eventsPath,
+    JSON.stringify({
+      type: "message.delivered",
+      payload: { message_id: "id", text: "already held" },
+    }),
+  );
+  const lane = { harness: "claude", profileId: "a" };
+  const read = vi.spyOn(evidenceIO, "threadReversalCorrections");
+  try {
+    const result = await threadContinuityRequest(
+      {
+        priorTurns: [{ id: "head", prompt: "already held", runId: "current-turn" }],
+        laneCheckpoints: [{ ...lane, turnId: "head" }],
+      },
+      lane,
+      true,
+      store,
+      dir,
+    );
+    expect(read).not.toHaveBeenCalled();
+    expect(result.correctionEvidence).toEqual([]);
+  } finally {
+    read.mockRestore();
+  }
+});
+
+it("fix7 A4b control: ordinary delivery_unknown remains a labelled reference, not a delivered message", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cx-uncertain-ordinary-"));
+  roots.push(dir);
+  const message = { message_id: "id", text: "Inspect the earlier result" };
+  writeFileSync(
+    join(dir, "events.jsonl"),
+    [
+      { type: "message.accepted", payload: message },
+      { type: "message.refused", payload: { ...message, outcome: "delivery_unknown" } },
+    ]
+      .map((row) => JSON.stringify(row))
+      .join("\n"),
+  );
+  expect(steeringFromRunLog(dir)).toEqual([{ text: message.text, delivery: "uncertain" }]);
+  const notice = continuationNotice({
+    cause: "other",
+    uncertainInput: message.text,
+    callerText: null,
+  });
+  expect(notice).toContain("may not have been delivered");
+  expect(notice).toContain("do not replay it blindly");
+});
 
 function input(over: Partial<EvidenceIndexInput> = {}): EvidenceIndexInput {
   return {
@@ -224,6 +287,166 @@ describe("evidence collector (I/O)", () => {
       { name: "Grep for x", target: null, resolved: false },
     ]);
   });
+
+  it("retains steering and tools from a reversed physical try as reconciliation evidence, not part of the restored history", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cx-reversed-evidence-"));
+    roots.push(dir);
+    const row = (type: string, payload: Record<string, unknown>) =>
+      JSON.stringify({ type, payload });
+    const delivered = (id: string, nativeTry: string) => [
+      row("message.accepted", { message_id: id, text: id }),
+      row("harness.event", {
+        attempt_id: "a01",
+        session_id: nativeTry,
+        type: "status",
+        payload: { code: "live_input_delivered", message_id: id },
+      }),
+      row("message.delivered", { attempt_id: "a01", message_id: id, text: id }),
+    ];
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      [
+        ...delivered("A correction", "try-a"),
+        ...delivered("B correction", "try-b"),
+        row("harness.event", {
+          attempt_id: "a01",
+          session_id: "try-a",
+          type: "tool_call",
+          tool: { name: "Read" },
+        }),
+        row("harness.event", {
+          attempt_id: "a01",
+          session_id: "try-b",
+          type: "tool_call",
+          tool: { name: "Edit" },
+        }),
+        row("run.continuity", {
+          harness_id: "claude",
+          attempt_id: "a01",
+          session_id: "try-b",
+          move_outcome: "reversed",
+        }),
+      ].join("\n"),
+    );
+    expect(steeringFromRunLog(dir)).toEqual([
+      { text: "A correction", delivery: "confirmed" },
+      { text: "B correction", delivery: "uncertain" },
+    ]);
+    expect(unacceptedMoveWork(dir, new Set(["a01"]))).toContain("1 recorded tool action(s)");
+    expect(unacceptedMoveWork(dir, new Set(["other"]))).toBe("");
+  });
+
+  it("carries a correction past a native thread checkpoint after a crash before the reversal receipt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cx-reversed-thread-"));
+    roots.push(dir);
+    const store = new ArtifactStore(dir, { claudexorDir: dir });
+    const { root, eventsPath } = store.createRun("failed-turn");
+    const delivery = (message_id: string, session_id: string) => [
+      { type: "message.accepted", payload: { message_id, text: message_id } },
+      {
+        type: "harness.event",
+        payload: {
+          attempt_id: "a01",
+          session_id,
+          type: "status",
+          payload: { code: "live_input_delivered", message_id },
+        },
+      },
+      { type: "message.delivered", payload: { attempt_id: "a01", message_id, text: message_id } },
+    ];
+    writeFileSync(
+      eventsPath,
+      [...delivery("A correction", "try-a"), ...delivery("B correction", "try-b")]
+        .map((row) => JSON.stringify(row))
+        .join("\n"),
+    );
+    const intent = moveReversalEvidencePath(root, "a01", "try-b");
+    mkdirSync(dirname(intent), { recursive: true });
+    writeFileSync(intent, "", { flag: "wx" });
+    expect(steeringFromRunLog(root)).toEqual([
+      { text: "A correction", delivery: "confirmed" },
+      { text: "B correction", delivery: "uncertain" },
+    ]);
+    const lane = { harness: "claude", profileId: "a" };
+    const req = await threadContinuityRequest(
+      {
+        priorTurns: [
+          { id: "t1", prompt: "initial instruction already held", runId: "failed-turn" },
+        ],
+        laneCheckpoints: [{ ...lane, turnId: "t1" }],
+      },
+      lane,
+      true,
+      store,
+      dir,
+    );
+    const built = buildContinuation(req);
+    expect(built.disclosure.kind).toBe("native_resume");
+    expect(built.inlineMarkdown).toContain("B correction");
+    expect(built.inlineMarkdown).not.toContain("A correction");
+    expect(built.inlineMarkdown).not.toContain("initial instruction already held");
+  });
+
+  it.each(["reversed", "kept"])(
+    "B6: reads late correction evidence in a %s thread try without a reversal file",
+    async (move_outcome) => {
+      const dir = mkdtempSync(join(tmpdir(), "cx-uncertain-thread-"));
+      roots.push(dir);
+      const store = new ArtifactStore(dir, { claudexorDir: dir });
+      const { root, eventsPath } = store.createRun("unaccepted-turn");
+      noteMoveThreadCorrections(root);
+      const attempt_id = "a01";
+      const session_id = "try-b";
+      const message_id = "late-b";
+      const text = "Correction for the unaccepted turn";
+      const denied = { message_id: "denied", text: "outside permissions" };
+      writeFileSync(
+        eventsPath,
+        [
+          { type: "message.accepted", payload: { message_id, text } },
+          {
+            type: "message.refused",
+            payload: { message_id, text, attempt_id, outcome: "delivery_unknown" },
+          },
+          {
+            type: "harness.event",
+            payload: {
+              type: "status",
+              attempt_id,
+              session_id,
+              payload: { code: "live_input_delivered", message_id },
+            },
+          },
+          { type: "message.accepted", payload: denied },
+          { type: "message.refused", payload: { ...denied, attempt_id, outcome: "rejected" } },
+          {
+            type: "run.continuity",
+            payload: { harness_id: "claude", attempt_id, session_id, move_outcome },
+          },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n"),
+      );
+      const lane = { harness: "claude", profileId: "a" };
+      const req = await threadContinuityRequest(
+        {
+          priorTurns: [{ id: "t1", prompt: "work already held", runId: "unaccepted-turn" }],
+          laneCheckpoints: [{ ...lane, turnId: "t1" }],
+        },
+        lane,
+        true,
+        store,
+        dir,
+      );
+      expect(req.correctionEvidence).toEqual([{ source: eventsPath, text }]);
+      const built = buildContinuation(req);
+      expect(built.disclosure.kind).toBe("native_resume");
+      expect(built.inlineMarkdown).toContain("uncertain delivery");
+      expect(built.inlineMarkdown).toContain(text);
+      expect(built.inlineMarkdown).not.toContain(denied.text);
+      expect(steeringFromRunLog(root)).toEqual([{ text, delivery: "uncertain" }]);
+    },
+  );
 
   it("a repeated untyped edit frame (pre-#410 codex log) is one call whose completion is not confirmed", () => {
     const edit = (session: string) => ({

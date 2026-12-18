@@ -97,6 +97,25 @@ describe("exact failed Responses evidence", () => {
     },
   );
 
+  it("does not start timing from a zero-length chunk", async () => {
+    const response = brokenReader(new Uint8Array(), socketError());
+    const result = await readResponsesStream(response, route, true);
+    expect(result.problem).toMatchObject({
+      code: "transport_unknown",
+      context: { stage: "read", receivedBytes: 0, eventCount: 0, lastEventType: null },
+    });
+    for (const key of [
+      "timeToFirstChunkMs",
+      "silenceMs",
+      "largestSilenceMs",
+      "lastChunkAfterResponseMs",
+      "lastEventAfterResponseMs",
+      "eventSilenceMs",
+    ])
+      expect(result.problem?.context).not.toHaveProperty(key);
+    expect(result.failureEvidence).toMatchObject({ receivedBytes: 0, bodyComplete: false });
+  });
+
   it("retains the received prefix when the final UTF-8 decoder flush fails", async () => {
     const bytes = Buffer.from([195]);
     const result = await readResponsesStream(new Response(bytes), route, true);

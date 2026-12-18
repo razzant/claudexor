@@ -174,16 +174,18 @@ describe("Claude native API failure evidence", () => {
   });
 
   it.each(["2.1.288", "2.1.165"])(
-    "masks the CLI's synthetic API-error turn (%s) but never a model's message",
+    "marks and masks the CLI's synthetic API-error turn (%s) but never a model's message",
     (version) => {
       const secret = ["sk-ant-api03", "Cl4udeSyntheticTurn7Lm2Xv9Rk4Tz8Nw3Bp6Hs1Jd5Gf0"].join("-");
       const synthetic = structuredClone(recording(version)[1]!);
       expect(synthetic.message.model).toBe("<synthetic>");
       synthetic.message.content[0].text = `API Error: 401 key ${secret}`;
       const parse = withClaudeApiFailureParser(createClaudeParser(), binaryPath);
-      expect(parse(synthetic, "fixture")!.find((event) => event.type === "message")?.text).toBe(
-        "API Error: 401 key [redacted]",
-      );
+      // Typed: the words of a refusal are not an answer (a moved session's B reads it).
+      expect(parse(synthetic, "fixture")!.find((event) => event.type === "message")).toMatchObject({
+        text: "API Error: 401 key [redacted]",
+        payload: { api_error_message: true },
+      });
       const model = {
         type: "assistant",
         message: {
@@ -191,9 +193,9 @@ describe("Claude native API failure evidence", () => {
           content: [{ type: "text", text: `const key = "${secret}";` }],
         },
       };
-      expect(parse(model, "fixture")!.find((event) => event.type === "message")?.text).toBe(
-        `const key = "${secret}";`,
-      );
+      const message = parse(model, "fixture")!.find((event) => event.type === "message");
+      expect(message?.text).toBe(`const key = "${secret}";`);
+      expect(message?.payload?.["api_error_message"]).toBeUndefined();
     },
   );
 

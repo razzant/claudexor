@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   RunScopeSpentError,
   observeRunOwnedLaunches,
@@ -232,6 +232,16 @@ describe("spawnRunOwned", () => {
       { marker, shared: undefined },
       { marker: undefined, shared: "status-cache" },
     ]);
+  });
+
+  it("reports a launch at once, and only for a child the OS created", () => {
+    const onLaunched = vi.fn();
+    // A failed spawn returns a handle with no pid; its error event comes later.
+    spawnRunOwned("missing", [], { env: {} }, { spawnFn: fakeSpawn().spawnFn, onLaunched });
+    expect(onLaunched).not.toHaveBeenCalled();
+    const spawnFn = () => Object.assign(new EventEmitter(), { pid: 313 }) as never;
+    spawnRunOwned("present", [], { env: {} }, { spawnFn, onLaunched });
+    expect(onLaunched).toHaveBeenCalledOnce();
   });
 
   it("registers the child under its run's marker when asked", () => {

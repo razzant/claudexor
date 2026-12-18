@@ -12,7 +12,6 @@ import {
   codexRateLimitEvents,
   parseCodexRateLimitsResponse,
 } from "../../harness-codex/src/quota.js";
-import { parseCodexStderrFailure } from "../../harness-codex/src/parse.js";
 import { QuotaRegistry } from "./quota-registry.js";
 import type { QuotaVendorRefresher } from "./quota-poll-lanes.js";
 import { journalFoldPolicy } from "./journal-fold-policy.js";
@@ -889,18 +888,20 @@ describe.each([
         expect(blocked(f)).toEqual(BOTH);
       }));
 
-    /** Today's real Codex refusal classifier scopes its generic cooldown to text. */
-    const textRefusal = (signal: Partial<RateLimitSignal> = {}) => {
-      const event = parseCodexStderrFailure("stream error: 429 Too Many Requests", "s", undefined)!;
-      expect(event.rate_limit?.applies_to_request_kinds).toEqual(["text"]);
-      return {
-        ...event,
-        ts: iso(0),
-        credential_route: "vendor_native" as const,
-        credential_profile_id: "work",
-        rate_limit: { ...event.rate_limit!, ...signal },
-      };
-    };
+    /** Registry fixture for a generic cooldown, not a Codex refusal producer. */
+    const textRefusal = (signal: Partial<RateLimitSignal> = {}) => ({
+      type: "error" as const,
+      session_id: "s",
+      ts: iso(0),
+      credential_route: "vendor_native" as const,
+      credential_profile_id: "work",
+      rate_limit: {
+        applies_to_request_kinds: ["text" as const],
+        resets_at: null,
+        retry_delay_ms: null,
+        ...signal,
+      },
+    });
     const TEXT = { text: true, image: false };
 
     it.each([

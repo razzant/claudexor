@@ -10,15 +10,26 @@ import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 
-/** The engine-injected Browser namespace (QA-040): Claude names its tools
- * `mcp__browser__<tool>`; Codex keeps the native tool name and records the
- * server boundary in `target` as `browser:<tool>`. */
-function isBrowserTool(tool) {
-  if (!tool || tool.kind !== "mcp") return false;
-  return (
-    (typeof tool.name === "string" && tool.name.startsWith("mcp__browser__")) ||
-    (typeof tool.target === "string" && tool.target.startsWith("browser:"))
-  );
+const CLAUDE_BROWSER_PREFIX = "mcp__browser__";
+
+/**
+ * The engine-injected Browser MCP as each adapter journals it (QA-040), and the
+ * native tool name behind the reference. Claude names its tools
+ * `mcp__browser__<tool>` and records the call's first URL, query or path as
+ * `<name>: <value>`. Codex keeps the native tool name and records the server
+ * boundary as `browser:<tool>`. A name of one form with the target of another
+ * is some other MCP server's tool: a foreign server may carry a tool that is
+ * itself named `mcp__browser__browser_navigate`.
+ */
+function browserToolName(tool) {
+  if (!tool || tool.kind !== "mcp" || typeof tool.name !== "string") return null;
+  const { name, target } = tool;
+  if (name.startsWith(CLAUDE_BROWSER_PREFIX)) {
+    const ownTarget =
+      target == null || (typeof target === "string" && target.startsWith(`${name}: `));
+    return ownTarget ? name.slice(CLAUDE_BROWSER_PREFIX.length) : null;
+  }
+  return target === `browser:${name}` ? name : null;
 }
 
 const probeTitle = (value) => `Claudexor Browser probe ${value}`;
@@ -106,9 +117,7 @@ export function readRunJournal(runDir) {
  */
 const PAGE_READS = new Set(["browser_navigate", "browser_snapshot"]);
 
-function showsProbePage(tool, url, value) {
-  const name = typeof tool.name === "string" ? tool.name : "";
-  const native = name.startsWith("mcp__browser__") ? name.slice("mcp__browser__".length) : name;
+function showsProbePage(native, tool, url, value) {
   if (!PAGE_READS.has(native)) return false;
   const content = typeof tool.content_summary === "string" ? tool.content_summary : "";
   const blocks = [];
@@ -132,10 +141,11 @@ function showsProbePage(tool, url, value) {
 
 /**
  * A navigation or snapshot result of the Browser MCP with typed `ok` status,
- * whose call came first in the same attempt and session with a matching use id,
- * name and target. Its Page block must list the exact URL and page-only title,
- * and the server must have served that path. Tool names, model prose, command
- * output, failed calls, other Browser tools (closing, evaluating, running code)
+ * whose call came first in the same harness, attempt and session, each named,
+ * with a matching use id, name and target. Its Page block must list the exact
+ * URL and page-only title, and the server must have served that path. Tool
+ * names, model prose, command output, failed calls, other Browser tools
+ * (closing, evaluating, running code)
  * and echoed or cut-off text cannot satisfy it.
  */
 export function evaluateBrowserPageEvidence(journal, { url, value, requests }) {
@@ -145,11 +155,17 @@ export function evaluateBrowserPageEvidence(journal, { url, value, requests }) {
   let proof;
   for (const entry of journal) {
     const event = entry?.type === "harness.event" ? entry.payload : null;
-    if (!isBrowserTool(event?.tool)) continue;
+    const native = browserToolName(event?.tool);
+    if (native === null) continue;
     const { tool } = event;
     // Vendor call IDs are local to the attempt and session that emitted them.
+    // An event without a named harness, attempt and session cannot be placed
+    // in one, so it pairs with nothing.
+    const origin = [event.harness_id, event.attempt_id, event.session_id];
     const key =
-      typeof tool.use_id === "string" && tool.use_id.length > 0
+      typeof tool.use_id === "string" &&
+      tool.use_id.length > 0 &&
+      origin.every((part) => typeof part === "string" && part.length > 0)
         ? JSON.stringify([event.harness_id, event.attempt_id, event.session_id, tool.use_id])
         : null;
     if (event.type === "tool_call" && key) calls.set(key, tool);
@@ -163,7 +179,7 @@ export function evaluateBrowserPageEvidence(journal, { url, value, requests }) {
       call &&
       call.name === tool.name &&
       (call.target ?? null) === (tool.target ?? null) &&
-      showsProbePage(tool, url, value)
+      showsProbePage(native, tool, url, value)
     )
       proof = tool;
   }

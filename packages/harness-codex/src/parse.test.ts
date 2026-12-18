@@ -101,20 +101,14 @@ describe("parseCodexEvent", () => {
     },
   );
 
-  it("classifies a stderr-shaped vendor rate limit into the typed rate_limit signal (A1 parity)", () => {
-    // Before A1 parseCodexStderrFailure typed ONLY the MCP-startup fatal: a
-    // vendor limit that reached stderr (instead of a JSON error frame) stayed
-    // a generic exit disclosure with no rate_limit signal, so reactive
-    // credential rotation could never fire on it.
-    const out = parseCodexStderrFailure(
-      "stream error: 429 Too Many Requests; Please try again later",
-      "s-stderr-limit",
-      undefined,
-    );
-    expect(out).toMatchObject({
-      type: "error",
-      rate_limit: { resets_at: null, retry_delay_ms: null, applies_to_request_kinds: ["text"] },
-    });
+  it("leaves a printed 429 to the ordinary stderr disclosure, not quota classification", () => {
+    expect(
+      parseCodexStderrFailure(
+        "stream error: 429 Too Many Requests; Please try again later",
+        "s-stderr-limit",
+        undefined,
+      ),
+    ).toBeNull();
   });
 
   it("still returns null for unclassified stderr so the generic exit disclosure stays authoritative", () => {
@@ -564,51 +558,30 @@ describe("parseCodexEvent", () => {
     expect(none?.text).toBe("web search");
   });
 
-  it("sets the typed rate_limit signal from native error phrasing (conservatively)", () => {
-    for (const message of [
-      "HTTP 429 Too Many Requests",
-      "UsageLimitExceeded",
-      "rate limited, retry later",
-    ]) {
-      const event = parseCodexEvent({ type: "error", message }, "s1")?.[0];
-      expect(event).toMatchObject({
-        type: "error",
-        error: message,
-        rate_limit: { resets_at: null, retry_delay_ms: null, applies_to_request_kinds: ["text"] },
-      });
-    }
-    for (const message of ["boom", "received 429 items", "the quota field is missing"]) {
-      const event = parseCodexEvent({ type: "error", message }, "s1")?.[0];
-      expect(event).toMatchObject({ type: "error", error: message });
-      expect(event?.rate_limit).toBeUndefined();
-    }
-    // A resets_at hint is carried through onto the typed signal.
-    const withReset = parseCodexEvent(
-      { type: "error", message: "rate limit", resets_at: "2026-06-12T09:00:00Z" },
-      "s1",
-    )?.[0];
-    expect(withReset?.rate_limit?.resets_at).toBe("2026-06-12T09:00:00Z");
-  });
-
-  it("sets the typed rate_limit signal on a turn.failed (not only top-level error)", () => {
-    // codex surfaces a rate limit via EITHER event; both must produce the typed signal.
-    const failed = parseCodexEvent(
-      {
-        type: "turn.failed",
-        error: { message: "HTTP 429 Too Many Requests", resets_at: "2026-06-12T10:00:00Z" },
-      },
-      "s1",
-    )?.[0];
-    expect(failed?.type).toBe("error");
-    expect(failed?.rate_limit).toBeTruthy();
-    expect(failed?.rate_limit?.resets_at).toBe("2026-06-12T10:00:00Z");
-    // A non-rate-limit turn.failed carries NO false signal.
-    for (const message of ["x", "compile error"]) {
-      const benign = parseCodexEvent({ type: "turn.failed", error: { message } }, "s1")?.[0];
-      expect(benign).toMatchObject({ type: "error", error: message });
-      expect(benign?.rate_limit).toBeUndefined();
-    }
-  });
+  it.each(["error", "turn.failed"])(
+    "keeps untyped %s text and a reset hint as diagnostics only",
+    (type) => {
+      // Only a typed native code names a limit; neither wording nor a hint does.
+      for (const message of [
+        "HTTP 429 Too Many Requests",
+        "UsageLimitExceeded",
+        "rate limited, retry later",
+        "received 429 items",
+        "the quota field is missing",
+        "boom",
+        "compile error",
+      ]) {
+        const error = { message, resets_at: "2026-06-12T10:00:00Z" };
+        // A top-level error may carry these fields on the frame itself.
+        for (const fields of type === "error" ? [{ error }, error] : [{ error }]) {
+          const raw = { type, ...fields };
+          const event = parseCodexEvent(raw, "s1")?.[0];
+          expect(event).toMatchObject({ type: "error", error: message, payload: raw });
+          expect(event?.rate_limit).toBeUndefined();
+        }
+      }
+    },
+  );
 
   it("sets the typed transient signal on native network/stream disconnect errors", () => {
     const stream = parseCodexEvent(

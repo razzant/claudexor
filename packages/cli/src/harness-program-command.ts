@@ -72,6 +72,7 @@ export async function prepareProgramCommand(
   selectedPath: string | null,
   version: string | null,
   fetcher?: typeof fetch,
+  scriptEnvironment?: (env: NodeJS.ProcessEnv, folder: string) => NodeJS.ProcessEnv,
 ) {
   const replace = (value: string) =>
     programPath(value, runtime.sourceEnv)
@@ -107,7 +108,12 @@ export async function prepareProgramCommand(
       args = command.args.map(replace);
     }
     const declared = { ...runtime.environment, ...env };
-    const environment = runtime.platform === "win32" ? windowsSystemFirst(declared) : declared;
+    const environment =
+      runtime.platform === "win32"
+        ? windowsSystemFirst(declared)
+        : command.kind === "script"
+          ? (scriptEnvironment?.(declared, folder) ?? declared)
+          : declared;
     // An external Windows command may be an OS app execution alias rather than
     // a readable image. Let CreateProcess resolve it; selected vendor programs
     // and the script interpreter still use the shared resolver/interpreter

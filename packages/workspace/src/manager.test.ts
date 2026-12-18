@@ -31,7 +31,7 @@ import { createRevertAnchor, readRevertPair } from "./anchor-store.js";
 import { treeOf } from "./git-result.js";
 import { importIntoRepository } from "./object-store.js";
 import { holdsObject } from "../test-support/git.js";
-import { branchExists, registrations } from "../test-support/worktree-state.js";
+import { branchExists, expectRegistered, registrations } from "../test-support/worktree-state.js";
 import { revertDeliveryPair } from "./object-revert.js";
 import {
   CLAUDE_BRIDGE_CONTENT,
@@ -1257,10 +1257,12 @@ describe("disposeOrphan (crash GC)", () => {
       const tree = join(base, "tree");
       const marker = join(base, "private-clone-v1");
       const collision = kind === "private with same-name source branch";
+      const userHead = await revParse(repo, "HEAD");
+      const sourceRegistrations = registrations(repo);
       if (kind === "legacy") {
         mkdirSync(base, { recursive: true });
         expect((await git(repo, ["worktree", "add", "-b", branch, tree, "HEAD"])).code).toBe(0);
-        expect(await registrations(repo)).toContain(realpathSync(tree));
+        expectRegistered(repo, tree, userHead, branch);
         expect(existsSync(marker)).toBe(false);
       } else {
         const env = await new WorkspaceManager(repo).create({ taskId, attemptId: "a01" });
@@ -1270,11 +1272,9 @@ describe("disposeOrphan (crash GC)", () => {
         if (collision) expect((await git(repo, ["branch", branch, "HEAD"])).code).toBe(0);
       }
       expect(await branchExists(tree, branch)).toBe(true);
-      const userHead = await revParse(repo, "HEAD");
-      const path = realpathSync(tree);
       await new WorkspaceManager(repo).disposeOrphan(taskId, "a01");
       expect(existsSync(dirname(base))).toBe(false);
-      expect(await registrations(repo)).not.toContain(path);
+      expect(registrations(repo)).toEqual(sourceRegistrations);
       const branches = execFileSync(
         "git",
         ["-C", repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/claudexor"],

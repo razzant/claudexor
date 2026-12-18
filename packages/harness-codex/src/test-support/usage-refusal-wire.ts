@@ -1,4 +1,6 @@
 import type { spawnProcess } from "@claudexor/core";
+import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
+import { runCodexAppServer } from "../app-server-run.js";
 
 type Frame = Record<string, unknown>;
 export const THREAD = "thread-usage";
@@ -13,6 +15,8 @@ export function vendor(opts: {
   threadId?: string;
   turnId?: string;
   afterTurn: Frame[];
+  beforeStart?: Frame[];
+  replyLast?: boolean;
   status: "idle" | "systemError";
   closing?: Frame[];
   /** Owned background reads that still report the command before it is gone. */
@@ -44,9 +48,11 @@ export function vendor(opts: {
         if (request.method === "initialize" || request.method === "config/read") reply({});
         if (request.method === "thread/start") reply({ thread: { id: threadId } });
         if (request.method === "turn/start") {
-          reply({ turn: { id: turnId } });
+          if (!opts.replyLast) reply({ turn: { id: turnId } });
+          push(...(opts.beforeStart ?? []));
           push({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
           push(...opts.afterTurn);
+          if (opts.replyLast) reply({ turn: { id: turnId } });
         }
         if (request.method === "thread/read") reply({ thread: { status: { type: opts.status } } });
         if (request.method === "thread/goal/get") reply({ goal: null });
@@ -67,4 +73,25 @@ export function vendor(opts: {
     }
   };
   return { spawn, reads: () => reads };
+}
+
+const spec = HarnessRunSpec.parse({
+  session_id: "session-usage",
+  intent: "implement",
+  prompt: "work",
+  cwd: process.cwd(),
+});
+
+export async function wire(server: ReturnType<typeof vendor>): Promise<HarnessEvent[]> {
+  const events: HarnessEvent[] = [];
+  for await (const event of runCodexAppServer({
+    bin: "codex",
+    args: [],
+    spec,
+    env: {},
+    spawn: server.spawn,
+    pollIntervalMs: 0,
+  }))
+    events.push(event);
+  return events;
 }

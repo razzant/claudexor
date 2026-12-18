@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -46,7 +47,7 @@ describe("claude continuity", () => {
     expect(claudeStoreDir({ [CONTINUITY_PROFILE_LOCATOR_ENV]: a })).toBe(a);
   });
 
-  it("locates the transcript under the cwd's project dir, with its tool-results sidecar; newest wins elsewhere", async () => {
+  it("locates the unique transcript and its tool-results even after a change of cwd", async () => {
     const root = process.env.CLAUDEXOR_CONFIG_DIR!;
     const a = store(root, "a");
     const env = { [CONTINUITY_PROFILE_LOCATOR_ENV]: a };
@@ -78,6 +79,24 @@ describe("claude continuity", () => {
     });
   });
 
+  it("fix7 A4a: a cwd change keeps the newest owned history for ordinary resume but not for transfer", async () => {
+    const a = store(process.env.CLAUDEXOR_CONFIG_DIR!, "ambiguous");
+    const b = store(process.env.CLAUDEXOR_CONFIG_DIR!, "ambiguous-target");
+    const env = { [CONTINUITY_PROFILE_LOCATOR_ENV]: a };
+    const old = seed(a, "/w", "ambiguous", false);
+    const latest = seed(a, "/other", "ambiguous", true);
+    utimesSync(old, 100, 100);
+    const located = await claudeContinuity.locate({ nativeSessionId: "ambiguous", cwd: "/w" }, env);
+    expect(located).toMatchObject({ found: true, file: latest });
+    if (!located.found) throw new Error("fixture not located");
+    expect(
+      await claudeContinuity.move(located, env, { [CONTINUITY_PROFILE_LOCATOR_ENV]: b }, "/w"),
+    ).toMatchObject({ ok: false });
+    expect(existsSync(old)).toBe(true);
+    expect(existsSync(latest)).toBe(true);
+    expect(existsSync(join(b, "projects"))).toBe(false);
+  });
+
   it("moves the transcript and its sidecar into the target store at the target cwd, then retires the source", async () => {
     const root = process.env.CLAUDEXOR_CONFIG_DIR!;
     const a = store(root, "a");
@@ -95,21 +114,29 @@ describe("claude continuity", () => {
       "/w2",
     );
     expect(moved).toMatchObject({ ok: true, resumeRef: { nativeSessionId: "sid-2" } });
-    expect(existsSync(file)).toBe(true);
-    if (!moved.ok) throw new Error(moved.reason);
+    if (!moved.ok || !moved.custody) throw new Error("missing move custody");
+    const { custody } = moved;
+    const { sourceBackup } = custody.recoveryPaths;
+    const original = '{"type":"user","session_id":"sid-2"}\n';
+    const appended = '{"type":"assistant"}\n';
+    expect(existsSync(file)).toBe(false);
+    expect(readFileSync(sourceBackup, "utf8")).toBe(original);
     const targetDir = join(b, "projects", claudeProjectDirName("/w2"));
-    const checkCopy = () => {
-      expect(readFileSync(join(targetDir, "sid-2.jsonl"), "utf8")).toBe(
-        '{"type":"user","session_id":"sid-2"}\n',
-      );
+    const checkCopy = (text: string) => {
+      expect(readFileSync(join(targetDir, "sid-2.jsonl"), "utf8")).toBe(text);
       expect(readFileSync(join(targetDir, "sid-2", "tool-results", "big.txt"), "utf8")).toBe(
         "spilled output\n",
       );
       expect(existsSync(join(b, ".claude.json"))).toBe(false);
     };
-    checkCopy();
-    await moved.retire?.();
-    checkCopy();
+    checkCopy(original);
+    expect(custody.targetContinued()).toBe(false);
+    expect(custody.target.file).toBe(join(targetDir, "sid-2.jsonl"));
+    appendFileSync(custody.target.file, appended);
+    expect(custody.targetContinued()).toBe(true);
+    expect(await custody.retire()).toBeNull();
+    checkCopy(original + appended);
+    expect(existsSync(sourceBackup)).toBe(false);
     expect(existsSync(file)).toBe(false);
     expect(existsSync(join(a, "projects", claudeProjectDirName("/w"), "sid-2"))).toBe(false);
     // The target resume now locates it; a → b → a would move it back the same way.
@@ -178,19 +205,27 @@ describe("claude continuity", () => {
   });
 });
 
-it("a failed sidecar copy removes the copied destination transcript and keeps the source", async () => {
+it("refuses a foreign sidecar before transfer and preserves the source files", async () => {
   const a = store(process.env.CLAUDEXOR_CONFIG_DIR!, "failed-a");
   const b = store(process.env.CLAUDEXOR_CONFIG_DIR!, "failed-b");
   const file = seed(a, "/w", "sid-failed", true);
+  const projectDir = join(a, "projects", claudeProjectDirName("/w"));
+  const expectedSidecar = join(projectDir, "sid-failed");
+  const foreignSidecar = join(projectDir, "other-session");
+  mkdirSync(foreignSidecar);
   const moved = await claudeContinuity.move(
-    { file, sidecars: [join(a, "missing-sidecar")] },
-    { CLAUDEXOR_PROFILE_LOCATOR: a },
-    { CLAUDEXOR_PROFILE_LOCATOR: b },
+    { file, sidecars: [foreignSidecar] },
+    { [CONTINUITY_PROFILE_LOCATOR_ENV]: a },
+    { [CONTINUITY_PROFILE_LOCATOR_ENV]: b },
     "/w",
   );
-  expect(moved).toMatchObject({ ok: false, reason: expect.stringContaining("missing-sidecar") });
-  expect(existsSync(file)).toBe(true);
-  expect(existsSync(join(b, "projects", claudeProjectDirName("/w"), "sid-failed.jsonl"))).toBe(
-    false,
+  expect(moved).toEqual({
+    ok: false,
+    reason: `The located Claude sidecar no longer matches ${expectedSidecar}`,
+  });
+  expect(readFileSync(file, "utf8")).toBe('{"type":"user","session_id":"sid-failed"}\n');
+  expect(readFileSync(join(expectedSidecar, "tool-results", "big.txt"), "utf8")).toBe(
+    "spilled output\n",
   );
+  expect(existsSync(join(b, "projects"))).toBe(false);
 });

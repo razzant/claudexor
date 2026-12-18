@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  acceptedTryOutput,
+  AnswerAssembly,
   streamExpectationViolations,
   validateTypedStream,
   type FixtureStreamExpectations,
@@ -127,15 +129,14 @@ describe("codex adapter conformance fixtures", () => {
         expect(stats.errorToolResults).toBeGreaterThan(0); // synthetic fixture exercises the failure path
       }
       if (name.startsWith("session-resume")) {
-        // v0.9 contract: the native session id is surfaced for thread resume,
-        // and a 429 becomes the TYPED rate_limit signal (never prose-matched).
+        // The native session id is surfaced for resume. This fixture's 429 is
+        // only a sentence: preserve the error, not a vendor quota refusal.
         const started = events.find((e) => (e as { type?: string }).type === "started") as
           { payload?: Record<string, unknown> } | undefined;
         expect(started?.payload?.["native_session_id"]).toBeTruthy();
-        const limited = events.find(
-          (e) => (e as { rate_limit?: unknown }).rate_limit !== undefined,
+        expect(events).toContainEqual(
+          expect.objectContaining({ type: "error", error: expect.stringContaining("429") }),
         );
-        expect(limited).toBeTruthy();
       }
       if (name.startsWith("recorded-plan-progress")) {
         const planSnapshots = events.filter(
@@ -235,6 +236,100 @@ function appServerReplay(lines: string[]): {
   };
   return { spawn, writes };
 }
+
+describe("Codex exact-mode answer ownership fixture (CX68-01)", () => {
+  it.each([true, false])("accepts only the latest turn's answer (present: %s)", async (present) => {
+    const name = "app-server/synthetic-persistent-turn-finality-0.177.1.jsonl";
+    const lines = readFileSync(join(FIXTURES, name), "utf8").trim().split("\n");
+    const { spawn, writes } = appServerReplay(
+      lines.filter((line) => present || JSON.parse(line).params?.item?.id !== "current"),
+    );
+    const own: Array<string | null> = [];
+    const events: HarnessEvent[] = [];
+    for await (const event of runCodexAppServer({
+      bin: "codex",
+      args: [],
+      env: {},
+      managedSubscription: true,
+      effort: "persistent",
+      spawn,
+      pollIntervalMs: 0,
+      ownTurn: (id) => void own.push(id),
+      spec: HarnessRunSpec.parse({
+        session_id: "ses-persistent",
+        intent: "explain",
+        prompt: "Fixture prompt",
+        cwd: process.cwd(),
+        access: "readonly",
+        model_hint: "fixture-model",
+        reasoning_mode: "persistent",
+        resume_session_id: "thread-persistent",
+        output_schema: { type: "object" },
+      }),
+    }))
+      events.push(event);
+
+    expect(writes.map(({ method }) => method)).toEqual([
+      "initialize",
+      "initialized",
+      "model/list",
+      "thread/resume",
+      "turn/start",
+      "thread/read",
+      "thread/goal/get",
+      "thread/backgroundTerminals/list",
+    ]);
+    expect(own).toEqual(["turn-1", "turn-2"]);
+    expect(events[0]).toMatchObject({
+      type: "started",
+      payload: { native_turn_id: "turn-1" },
+      effort_resolution: { submitted: "persistent", observed: null },
+    });
+    expect(events.at(-1)).toMatchObject({
+      type: "completed",
+      payload: { native_session_id: "thread-persistent", native_turn_id: "turn-2" },
+    });
+    const stats = validateTypedStream(events);
+    expect(stats.started).toBe(1);
+    expect(stats.completed).toBe(1);
+    expect(stats.toolCalls).toBe(1);
+    expect(stats.toolResults).toBe(1);
+    expect(stats.statuslessToolResults).toBe(0);
+    expect(stats.usageEvents).toBe(1);
+    expect(events.flatMap((event) => (event.native_wait ? [event.native_wait] : []))).toEqual(
+      ["started", "completed"].map((phase) => ({
+        kind: "sleep",
+        item_id: "turn-2/wait-2",
+        duration_ms: 1_000,
+        phase,
+      })),
+    );
+    expect(events.some((event) => event.text === "First turn progress.")).toBe(true);
+    expect(events.some((event) => event.payload?.["delivery"] === "async")).toBe(true);
+    expect(events.some((event) => event.text === "Earlier turn answer.")).toBe(false);
+    const answer = new AnswerAssembly();
+    for (const event of events) answer.observe(event);
+    if (present) {
+      expect(streamExpectationViolations(events, manifest.fixtures[name]!.expectations!)).toEqual(
+        [],
+      );
+      expect(stats.errors).toBe(0);
+      expect(answer.text()).toBe("Second turn answer.");
+      expect(JSON.parse(answer.machineText())).toEqual({
+        work_report: { state: "completed", required_inputs: [] },
+        output: "Second turn answer.",
+      });
+    } else {
+      expect(answer.hasFinal()).toBe(false);
+      expect(stats.errors).toBe(1);
+      expect(events.at(-1)?.payload?.["native_failure_unproven"]).toBe(true);
+      expect(events.find((event) => event.type === "error")?.error).toContain(
+        "without an attributable answer",
+      );
+      expect(acceptedTryOutput(answer, true)).toBe("");
+    }
+  });
+});
 
 describe("codex live-message fixture (turn/steer)", () => {
   it("replays the recorded 0.156.1 steer stream through the run: accepted, then the echo delivers", async () => {

@@ -312,10 +312,9 @@ function rateLimitsFromRecord(obj: unknown): CodexQuota | null {
  * last started turn; and its `started_at` (whole seconds) must not precede the
  * second this process was spawned (`notBeforeMs`). Best-effort exactly like the
  * quota reader: any miss, torn line, or ambiguity returns null, never throws.
- * An exact-mode caller additionally requires that the completion name its proven turn id.
- * Disclosed residual: an earlier turn that failed within the SAME wall-clock
- * second as this spawn, when this run wrote no turn marker of its own, is
- * indistinguishable here.
+ * App-server runs require the proven turn id. Legacy exec has only the clock
+ * fence: another failure in that second is indistinguishable there, so the
+ * unbound record is diagnostic, not authority for a retry.
  */
 export function codexTranscriptVendorFailure(
   codexHome: string | null | undefined,

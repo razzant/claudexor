@@ -777,7 +777,7 @@ async function* runCodex(
       model,
     };
     const decorate = (event: HarnessEvent): HarnessEvent => decorateCodexEvent(event, decoration);
-
+    const thread = () => decoration.nativeThreadId;
     if (runtime.runAppServer) {
       const native = runtime.runAppServer({
         bin: resolveCodexBin(),
@@ -792,7 +792,7 @@ async function* runCodex(
       const decorated = (async function* (): AsyncGenerator<HarnessEvent> {
         for await (const event of native) yield decorate(event);
       })();
-      yield* withCodexVendorFailure(decorated, spec, env, () => decoration.nativeThreadId);
+      yield* withCodexVendorFailure(decorated, spec, env, thread, { appServer: true });
       return;
     }
     admitCodexPhysicalSend(
@@ -829,7 +829,7 @@ async function* runCodex(
         return event;
       },
     });
-    yield* withCodexVendorFailure(stream, spec, env, () => decoration.nativeThreadId);
+    yield* withCodexVendorFailure(stream, spec, env, thread);
   } finally {
     if (tempCodexHome) {
       try {

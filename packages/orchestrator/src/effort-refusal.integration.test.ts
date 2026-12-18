@@ -10,6 +10,7 @@ import {
   HarnessManifest,
   RunTelemetry,
   type HarnessEvent,
+  type HarnessRunSpec,
 } from "@claudexor/schema";
 import { createCodexAdapter, clearCodexEffortCache } from "../../harness-codex/src/index.js";
 import { createClaudeAdapter } from "../../harness-claude/src/index.js";
@@ -84,6 +85,7 @@ it.each([
       }),
     );
     const generation = vi.fn();
+    const switchProbe = vi.fn(async () => "omitted" as const);
     async function* transport({ spec }: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
       if (!rejected && spec.credential_profile?.profile_id === "a")
         throw new Error("fixture transport unavailable before generation");
@@ -121,6 +123,7 @@ it.each([
               probeError: null,
             }),
             probeEffortLevels: async () => ({ levels: ["low", "high"], live: true }),
+            probeAccountSwitch: switchProbe,
             runCliHarness: transport,
           });
     const runs: Array<{
@@ -171,20 +174,30 @@ it.each([
         }),
       };
     }
+    const recordDispatch = (spec: HarnessRunSpec) =>
+      runs.push({
+        harness,
+        profile: spec.credential_profile?.profile_id ?? null,
+        model: spec.model_hint,
+        effort: spec.effort_hint,
+      });
     const adapter: HarnessAdapter = {
       ...native,
       ...ready(harness),
       prepareProcessing: undefined,
       models: undefined,
-      async *run(spec) {
-        runs.push({
-          harness,
-          profile: spec.credential_profile?.profile_id ?? null,
-          model: spec.model_hint,
-          effort: spec.effort_hint,
-        });
-        yield* native.run(spec);
+      run(spec) {
+        recordDispatch(spec);
+        return native.run(spec);
       },
+      ...(native.runWithContext
+        ? {
+            runWithContext(spec, context) {
+              recordDispatch(spec);
+              return native.runWithContext!(spec, context);
+            },
+          }
+        : {}),
     };
     const sibling: HarnessAdapter = {
       id: "sibling",
@@ -241,6 +254,7 @@ it.each([
       ...(!rejected ? [{ harness, profile: "b", model: "fixture", effort }] : []),
     ]);
     expect(generation).toHaveBeenCalledTimes(rejected ? 0 : 1);
+    expect(switchProbe).not.toHaveBeenCalled();
     if (rejected)
       expect(
         events.filter((type) =>
